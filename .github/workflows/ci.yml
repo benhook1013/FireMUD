@@ -337,6 +337,9 @@ jobs:
           distribution: temurin
           java-version: '25'
 
+      - name: Restore Gradle dependencies
+        uses: ./.github/actions/gradle-dependency-cache
+
       - name: Set up Gradle for remote generator compatibility proof
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
 
@@ -525,6 +528,10 @@ jobs:
         with:
           distribution: temurin
           java-version: '25'
+
+      - name: Restore Gradle dependencies
+        if: ${{ needs.changes.outputs.lightweight_only != 'true' }}
+        uses: ./.github/actions/gradle-dependency-cache
 
       - name: Set up Gradle for task-graph contracts
         if: ${{ needs.changes.outputs.lightweight_only != 'true' }}
@@ -826,13 +833,16 @@ jobs:
         with:
           node-version-file: '.node-version'
 
+      - name: Restore Gradle dependencies
+        uses: ./.github/actions/gradle-dependency-cache
+
       - name: ⚙️ Set Up Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
         with:
           build-scan-publish: true
           build-scan-terms-of-use-url: 'https://gradle.com/help/legal-terms-of-use'
           build-scan-terms-of-use-agree: 'yes'
-          cache-read-only: false
+          cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/develop' }}
 
       - name: Set up Python for Flyway validation and Gradle recovery
         uses: ./.github/actions/setup-python
@@ -869,13 +879,16 @@ jobs:
         with:
           node-version-file: '.node-version'
 
+      - name: Restore Gradle dependencies
+        uses: ./.github/actions/gradle-dependency-cache
+
       - name: ⚙️ Set Up Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
         with:
           build-scan-publish: true
           build-scan-terms-of-use-url: 'https://gradle.com/help/legal-terms-of-use'
           build-scan-terms-of-use-agree: 'yes'
-          cache-read-only: false
+          cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/develop' }}
 
       - name: Set up Python for Gradle recovery
         uses: ./.github/actions/setup-python

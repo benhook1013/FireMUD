@@ -116,8 +116,11 @@ if target~='none' then
  if target~='hash' or redis.call('PTTL',KEYS[1])~=-1 or redis.call('HLEN',KEYS[1])~=3
   or redis.call('HGET',KEYS[1],'binding')~=binding or redis.call('HGET',KEYS[1],'digest')~=digest
   or redis.call('HGET',KEYS[1],'state')~='AUTHORIZED' then return {-1,winner,state} end
+ if not redis.acl_check_cmd('HSET',KEYS[1],'state','FENCED_INDETERMINATE','fenceDispatchId',dispatch) then return {-1,winner,state} end
+ redis.call('HSET',KEYS[1],'state','FENCED_INDETERMINATE','fenceDispatchId',dispatch)
+else
+ if not redis.acl_check_cmd('HSET',KEYS[1],'binding',binding,'digest',digest,'state','FENCED_INDETERMINATE','fenceDispatchId',dispatch) then return {-1,winner,state} end
+ redis.call('HSET',KEYS[1],'binding',binding,'digest',digest,'state','FENCED_INDETERMINATE','fenceDispatchId',dispatch)
 end
-if not redis.acl_check_cmd('HSET',KEYS[1],'binding',binding,'digest',digest,'state','FENCED_INDETERMINATE','fenceDispatchId',dispatch) then return {-1,winner,state} end
-redis.call('HSET',KEYS[1],'binding',binding,'digest',digest,'state','FENCED_INDETERMINATE','fenceDispatchId',dispatch)
 redis.call('HSET',KEYS[2],'state','APPLIED')
 return {5,winner,'APPLIED'}

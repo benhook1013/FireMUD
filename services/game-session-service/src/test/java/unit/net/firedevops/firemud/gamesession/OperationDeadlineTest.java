@@ -7,6 +7,7 @@ import static org.mockito.Mockito.when;
 
 import io.grpc.Deadline;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.concurrent.TimeUnit;
@@ -68,16 +69,75 @@ class OperationDeadlineTest {
 
     assertThat(operation.toEpochCutoff(steppedClock)).isEqualTo(1_900L);
     assertThat(
-            operation.toRedisCutoff(() -> {
-              time.advance(300);
-              return 75_000L;
-            }))
+            operation.toRedisCutoff(
+                steppedClock,
+                () -> {
+                  time.advance(300);
+                  return 75_000L;
+                }))
         .isEqualTo(76_500L);
     assertThat(operation.toSqlStatementTimeout()).isEqualTo(1_500L);
 
     time.advance(1_500);
     assertThat(operation.isExpired()).isTrue();
     assertThatThrownBy(operation::toSqlStatementTimeout).isInstanceOf(IllegalStateException.class);
+  }
+
+  @Test
+  void redisProjectionUsesTheEarlierWallLimitAfterSampling() {
+    var time = new ManualTicker();
+    Clock clock = mock(Clock.class);
+    when(clock.instant()).thenReturn(WALL_CLOCK.instant());
+    var operation = OperationDeadline.testing(time).withWallLimit(clock, WALL_MILLIS + 2_000);
+
+    long cutoff =
+        operation.toRedisCutoff(
+            clock,
+            () -> {
+              when(clock.instant()).thenReturn(WALL_CLOCK.instant().plusMillis(1_750));
+              time.advance(100);
+              return 75_000L;
+            });
+
+    assertThat(cutoff).isEqualTo(75_250L);
+    assertThat(operation.remainingNanos()).isEqualTo(TimeUnit.MILLISECONDS.toNanos(1_900));
+  }
+
+  @Test
+  void redisProjectionRefusesExpiredEvidenceWithMonotonicTimeRemaining() {
+    var time = new ManualTicker();
+    Clock clock = mock(Clock.class);
+    when(clock.instant()).thenReturn(WALL_CLOCK.instant());
+    var operation = OperationDeadline.testing(time).withWallLimit(clock, WALL_MILLIS + 2_000);
+
+    assertThatThrownBy(() ->
+            operation.toRedisCutoff(
+                clock,
+                () -> {
+                  when(clock.instant()).thenReturn(WALL_CLOCK.instant().plusMillis(2_000));
+                  return 75_000L;
+                }))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(operation.isExpired()).isFalse();
+  }
+
+  @Test
+  void forwardWallClockStepCannotExtendThePublishedExpiryOfAComposedDeadline() {
+    var time = new ManualTicker();
+    var fixedExpiry =
+        OperationDeadline.testing(time).withWallLimit(WALL_CLOCK, WALL_MILLIS + 2_000);
+    time.advance(200);
+    var operation = OperationDeadline.testing(time).withLimit(fixedExpiry);
+    var steppedClock = Clock.offset(WALL_CLOCK, Duration.ofMillis(1_000));
+
+    assertThat(operation.toEpochCutoff(steppedClock)).isEqualTo(WALL_MILLIS + 2_000);
+    assertThat(operation.toSqlStatementTimeout()).isEqualTo(1_800);
+    assertThat(operation.isExpiredIncludingWallCutoff(steppedClock)).isFalse();
+    var atExpiry = Clock.offset(WALL_CLOCK, Duration.ofMillis(2_000));
+    assertThat(operation.isExpiredIncludingWallCutoff(atExpiry)).isTrue();
+    assertThat(operation.isExpired()).isFalse();
+    assertThatThrownBy(() -> operation.toEpochCutoff(atExpiry))
+        .isInstanceOf(IllegalStateException.class);
   }
 
   @Test
@@ -100,16 +160,32 @@ class OperationDeadlineTest {
   }
 
   @Test
+  void instantExpiryKeepsTheLastMicrosecondsWithinTheSameWallMillisecond() {
+    var time = new ManualTicker();
+    var expiry = WALL_CLOCK.instant().plusNanos(825_000);
+    var clock = Clock.fixed(expiry.minusNanos(75_000), ZoneOffset.UTC);
+    var deadline = OperationDeadline.testing(time).withWallLimit(clock, expiry);
+
+    time.advanceNanos(74_999);
+    assertThat(deadline.remainingNanos()).isEqualTo(1);
+    assertThat(deadline.isExpired()).isFalse();
+    time.advanceNanos(1);
+    assertThat(deadline.isExpired()).isTrue();
+  }
+
+  @Test
   void extremeWallLimitsExpireOrKeepTheEarlierNativeCap() {
     var time = new ManualTicker();
     var operation = OperationDeadline.testing(time);
     assertThat(operation.withWallLimit(WALL_CLOCK, Long.MIN_VALUE).isExpired()).isTrue();
     var earlyWall = Clock.fixed(Instant.MIN, ZoneOffset.UTC);
-    assertThat(operation.withWallLimit(earlyWall, Long.MAX_VALUE - 1)).isSameAs(operation);
+    assertThat(operation.withWallLimit(earlyWall, Long.MAX_VALUE - 1).toGrpcDeadline())
+        .isSameAs(operation.toGrpcDeadline());
     assertThat(operation.withWallLimit(earlyWall, Long.MAX_VALUE)).isSameAs(operation);
 
     var earlier = operation.withLimit(Deadline.after(300, TimeUnit.MILLISECONDS, time));
-    assertThat(earlier.withWallLimit(earlyWall, Long.MAX_VALUE - 1)).isSameAs(earlier);
+    assertThat(earlier.withWallLimit(earlyWall, Long.MAX_VALUE - 1).toGrpcDeadline())
+        .isSameAs(earlier.toGrpcDeadline());
     assertThat(earlier.toSqlStatementTimeout()).isEqualTo(300L);
     assertThat(operation.toSqlStatementTimeout()).isEqualTo(OperationDeadline.MAX_MILLIS);
   }

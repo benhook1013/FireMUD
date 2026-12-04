@@ -522,10 +522,10 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
 
           @Override
           public CanonicalGameplayTenantGameplayTagRepository.Assignment readAssignment(
-              UUID transitionId,
+              CanonicalGameplayRegionOwnerTransferObservationSource.Context context,
               CanonicalGameplayTenantGameplayTagRepository sourceTags,
               CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-            return repository.readAssignment(transitionId, sourceTags, budget);
+            return repository.readAssignment(context, sourceTags, budget);
           }
         };
     var receiver =
@@ -817,7 +817,7 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     var refuseFinalWorldRead = new AtomicBoolean();
     org.mockito.Mockito.doAnswer(
             invocation -> {
-              if (refuseFinalWorldRead.get() && resumeWorldReads.incrementAndGet() == 2) {
+              if (refuseFinalWorldRead.get() && resumeWorldReads.incrementAndGet() == 3) {
                 throw new IllegalStateException("Controlled final World source unavailable");
               }
               return invocation.callRealMethod();
@@ -855,17 +855,23 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     long fenceSequence = regionFenceSequence();
     if (fault == EmptyHandoffFault.BEFORE_INSTALL_COMMIT) {
       assertThat(installed).isEqualTo(original.status);
+      String retainedSql = sqlImage();
+      resumeWorldReads.set(0);
       refuseFinalWorldRead.set(true);
       try {
         assertThatThrownBy(() -> owner.resumeCompletedTransfer(interrupted, deadline()))
             .isInstanceOf(CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed.class)
-            .cause()
-            .hasMessage("Controlled final World source unavailable");
+            .hasRootCauseMessage("Controlled final World source unavailable");
       } finally {
         refuseFinalWorldRead.set(false);
       }
+      assertThat(resumeWorldReads.get()).isEqualTo(3);
       assertThat(statusRepository.find(original.source)).contains(installed);
-      assertThat(regionFenceSequence()).isEqualTo(fenceSequence);
+      assertThat(sqlImage()).isEqualTo(retainedSql);
+      // nextval is not transactional: the commit-guard failure rolls back rows but consumes a
+      // fence.
+      assertThat(regionFenceSequence()).isEqualTo(fenceSequence + 1);
+      fenceSequence++;
     }
     var successor = owner.resumeCompletedTransfer(interrupted, deadline());
     if (fault == EmptyHandoffFault.BEFORE_INSTALL_COMMIT) {

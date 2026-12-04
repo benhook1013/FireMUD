@@ -90,11 +90,17 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
 
   /** Reads retained topology in a single snapshot without locking inventory or allocating a tag. */
   Assignment readAssignmentForRetainedCapacityExecution(UUID transitionId) {
+    return readAssignmentForRetainedCapacityExecution(transitionId, workloadNamespace);
+  }
+
+  Assignment readAssignmentForRetainedCapacityExecution(
+      UUID transitionId, String retainedBridgeNamespace) {
     requireNonNil(transitionId, "transitionId");
     return dsl.transactionResult(configuration -> {
       DSLContext transaction = DSL.using(configuration);
       transaction.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
-      return readAssignmentForRetainedCapacityExecution(transaction, transitionId);
+      return readAssignmentForRetainedCapacityExecution(
+          transaction, transitionId, retainedBridgeNamespace);
     });
   }
 
@@ -136,8 +142,10 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
     return loadBindingTarget(transaction, transitionId, null, aborted, lock);
   }
 
-  /** Reads the immutable allocation without changing the transfer's region-lock order. */
-  int requireRetainedAllocation(DSLContext transaction, UUID tenantId, String expectedTag) {
+  /** Reads the exact claim and immutable allocation without changing the region-lock order. */
+  int requireRetainedAllocation(
+      DSLContext transaction, UUID tenantId, String expectedTag, String retainedNamespace) {
+    requireTenantClaim(transaction, tenantId, retainedNamespace);
     Record mapping =
         transaction.fetchOne(
             "SELECT allocation_version, tenant_gameplay_tag FROM "

@@ -126,6 +126,59 @@ class CanonicalPreseededActorRuntimeReferenceClientTest {
   }
 
   @Test
+  void serviceDeadlineCapsLongerNativeCallerDeadline() throws Exception {
+    var channel = mock(ManagedChannel.class);
+    var wireRequest = request();
+    var response = assignedResponse(wireRequest);
+    var method =
+        CanonicalPreseededActorAssignmentServiceGrpc.getReadPreseededActorRuntimeReferenceMethod();
+    when(channel.newCall(org.mockito.ArgumentMatchers.eq(method), any(CallOptions.class)))
+        .thenAnswer(ignored ->
+            new ClientCall<
+                ReadPreseededActorRuntimeReferenceRequest,
+                ReadPreseededActorRuntimeReferenceResponse>() {
+              private Listener<ReadPreseededActorRuntimeReferenceResponse> listener;
+
+              @Override
+              public void start(
+                  Listener<ReadPreseededActorRuntimeReferenceResponse> listener, Metadata headers) {
+                this.listener = listener;
+              }
+
+              @Override
+              public void request(int messages) {}
+
+              @Override
+              public void cancel(String message, Throwable cause) {}
+
+              @Override
+              public void halfClose() {
+                listener.onMessage(response);
+                listener.onClose(Status.OK, new Metadata());
+              }
+
+              @Override
+              public void sendMessage(ReadPreseededActorRuntimeReferenceRequest message) {
+                assertThat(message).isEqualTo(wireRequest);
+              }
+            });
+    Deadline callerDeadline = Deadline.after(30, TimeUnit.SECONDS);
+    try (var client =
+        client(CanonicalPreseededActorAssignmentServiceGrpc.newBlockingStub(channel))) {
+      assertThat(client.read(wireRequest, callerDeadline).runtimeEntityId().value())
+          .isEqualTo(7301);
+      var options = org.mockito.ArgumentCaptor.forClass(CallOptions.class);
+      verify(channel).newCall(org.mockito.ArgumentMatchers.eq(method), options.capture());
+      long serviceBoundRemainingNanos =
+          options.getValue().getDeadline().timeRemaining(TimeUnit.NANOSECONDS);
+      assertThat(serviceBoundRemainingNanos)
+          .isPositive()
+          .isLessThanOrEqualTo(TimeUnit.SECONDS.toNanos(20))
+          .isGreaterThan(TimeUnit.SECONDS.toNanos(19));
+    }
+  }
+
+  @Test
   void rejectsChangedTupleDigestGenerationOpenCoreAndUnboundedResponses() throws Exception {
     var base = assignedResponse(request());
     var unknown =

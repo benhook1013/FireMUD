@@ -264,6 +264,9 @@ final class CanonicalGameplayRegionLeaseOwner {
     boolean recoveringRetainedGrant = false;
     if (prior == null) {
       if (existingRegionInstallation != null) throw unavailable();
+      if (transferOwner == null && admittedBudget != null) {
+        requireInitialInstallationLeaseWindow(admittedBudget);
+      }
       preparation =
           withTransferStatusRepository(
                   statusRepository,
@@ -568,9 +571,7 @@ final class CanonicalGameplayRegionLeaseOwner {
         if (transferOwner == null && prior == null && admittedBudget != null) {
           // Redis begins renewal after this observation, so its earliest expiry must
           // cover the entire bounded initial SQL installation.
-          Deadline guaranteedRenewal = Deadline.after(leaseTtl.toMillis(), TimeUnit.MILLISECONDS);
-          if (!admittedBudget.deadline().toGrpcDeadline().isBefore(guaranteedRenewal))
-            throw unavailable();
+          requireInitialInstallationLeaseWindow(admittedBudget);
         }
         if (reusingRegionGrant && completedInstallationTransfer != null) {
           transferFreshness =
@@ -1166,15 +1167,25 @@ final class CanonicalGameplayRegionLeaseOwner {
             .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
     if (!installation.status.equals(current) || current.paused()) throw unavailable();
     var transferFreshness = requireCurrentCompletedTransfer(installation);
-    if (transferFreshness == null) redisOwner.renew(installation.grant, leaseTtl);
-    else redisOwner.renew(installation.grant, leaseTtl, clock, transferFreshness);
+    OperationDeadline grantDeadline = null;
+    if (transferFreshness == null) {
+      redisOwner.renew(installation.grant, leaseTtl);
+    } else {
+      grantDeadline = renewedInstallationDeadline(transferFreshness);
+      redisOwner.renew(installation.grant, leaseTtl, clock, transferFreshness);
+    }
     redisOwner.requireCurrent(installation.grant);
     redisOwner.verifyInitializedTimeline(installation.grant, installation.preparation);
     requireSameIncarnation(installation.incarnation, readCurrentIncarnation(currentSource));
     redisOwner.requireCurrent(installation.grant);
     requireLiveTransferFreshness(transferFreshness);
     return new BridgeContext(
-        evidence, currentSource, current, resolved.resolvedRegion, transferFreshness);
+        evidence,
+        currentSource,
+        current,
+        resolved.resolvedRegion,
+        transferFreshness,
+        grantDeadline);
   }
 
   /**
@@ -1671,16 +1682,18 @@ final class CanonicalGameplayRegionLeaseOwner {
                     finalContext.status,
                     readback,
                     clock.instant());
-    var freshness = finalContext.transferFreshness();
-    if (freshness == null) return acknowledge.apply(bindingInventory);
+    var ackDeadline = finalContext.grantDeadline();
+    if (ackDeadline == null) return acknowledge.apply(bindingInventory);
     return CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
         clock,
-        freshness,
+        ackDeadline,
         budget ->
             acknowledge.apply(
                 bindingInventory.forBudgetWithCommitGuard(
                     budget,
-                    () -> CanonicalGameplayRegionOwnerTransferRepository.requireLive(freshness))));
+                    () -> {
+                      if (ackDeadline.isExpiredIncludingWallCutoff(clock)) throw unavailable();
+                    })));
   }
 
   private void requireOwnedContext(Installation installation, BridgeContext context) {
@@ -1991,7 +2004,7 @@ final class CanonicalGameplayRegionLeaseOwner {
     // Anchor before sending renew so response latency cannot restart its SQL commit window.
     long ttlMillis = leaseTtl.toMillis();
     if (ttlMillis <= 0L) throw unavailable();
-    return deadline.withLimit(Deadline.after(ttlMillis, TimeUnit.MILLISECONDS));
+    return deadline.withElapsedLimit(Duration.ofMillis(ttlMillis));
   }
 
   private static <T> T withInstallationStatusRepository(
@@ -2006,6 +2019,12 @@ final class CanonicalGameplayRegionLeaseOwner {
         ? operation.apply(statusRepository)
         : transferOwner.withInstallationStatusRepository(
             deadline, prepareCurrentSourceCheck, requireCurrentGrant, operation);
+  }
+
+  private void requireInitialInstallationLeaseWindow(
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    Deadline guaranteedRenewal = Deadline.after(leaseTtl.toMillis(), TimeUnit.MILLISECONDS);
+    if (!budget.deadline().toGrpcDeadline().isBefore(guaranteedRenewal)) throw unavailable();
   }
 
   static long renewedGrantDeadline(long renewalStartedAt, Duration leaseTtl, long deadline) {
@@ -2161,7 +2180,8 @@ final class CanonicalGameplayRegionLeaseOwner {
       CanonicalGameplayRegionRuntimeStatusRepository.Source source,
       CanonicalGameplayRegionRuntimeStatus status,
       CanonicalInitialPlayerLocationRegionResolver.ResolvedRegion resolvedRegion,
-      OperationDeadline transferFreshness) {}
+      OperationDeadline transferFreshness,
+      OperationDeadline grantDeadline) {}
 
   record RegionBridgePreimage(
       BridgeContext context,

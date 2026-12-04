@@ -85,6 +85,9 @@ public final class CanonicalPlayerCreatedRuntimeReferenceClient
       PlayerCreatedActorRuntimeReferenceRequest request, Deadline operationDeadline) {
     requireNoAmbientSql("PLAYER_CREATED runtime reference RPC requires no ambient SQL");
     requireRequest(request, namespace);
+    if (operationDeadline != null && operationDeadline.isExpired()) {
+      throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+    }
     var response =
         withPublishedInitializedStub(
             "Entity PLAYER_CREATED runtime reference client is unavailable",

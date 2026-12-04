@@ -18,6 +18,9 @@ import org.springframework.boot.gradle.tasks.run.BootRun
 import org.gradle.testing.jacoco.tasks.JacocoReport
 
 buildscript {
+    repositories {
+        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
+    }
     dependencies {
         // The Flyway Gradle plugin resolves database support from the buildscript classpath,
         // not from each service's runtime dependencies.
@@ -120,6 +123,7 @@ val checkedInPlatformSettingsReference = file("design/architecture/generated/pla
 
 allprojects {
     repositories {
+        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
         mavenCentral()
     }
 }

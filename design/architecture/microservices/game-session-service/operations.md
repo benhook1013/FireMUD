@@ -81,6 +81,8 @@ Before deploying the new Game Session admission validation, Automation must alre
 
 The [normal-handoff contract](./runtime-and-data.md#normal-handoff-future-execution-fencing) defines future-execution fencing without resolving an original capacity outcome. The manually composed source supports a qualified successor installation through the bounded transfer path. The installed deployment has no authorized operator continuation procedure through these unregistered components. An incomplete census, lost marker, unavailable or changed protected storage source, missing positive serving proof or failed lease/currentness check keeps the affected scope held. There is no manual SQL/Redis repair, reset adoption, Account release/rearm or cleanup permission. A sealed completion is read-only currentness evidence, not permission to replay installation. These source components remain unregistered and do not supply a deployed incident-remediation procedure.
 
+Activation of deadline-bound region binding APPLY requires evidence that all v1 creating writers are fenced from the affected scope and all previously submitted v1 commands have drained. While any v2 transfer custody still depends on the cutoff, keep that exclusion in force through rollback. If that evidence is unavailable, hold activation or rollback before reopening writes under the [Redis rollout and compatibility contract](../../system-architecture-redis-script-rollout-and-compatibility.md).
+
 ### Visible public-production pointer cardinality preflight
 
 Before applying the existing V1053 cardinality migration, run this read-only query against the deployed Game Session schema:

@@ -249,7 +249,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
 
   VerifiedIncarnation observeForInitialAccountBarrier(
       UUID originalRequestId, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    requireNoAmbientTransaction();
+    requireNoAmbientTransaction(OwnerKind.INITIAL_ACCOUNT_BARRIER, budget);
     requireNonNil(originalRequestId, "originalRequestId");
     requireAvailable(OwnerKind.INITIAL_ACCOUNT_BARRIER);
     if (budget != null) budget.check();
@@ -336,6 +336,9 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     } catch (ArithmeticException | IllegalStateException invalid) {
       throw new ObservationUnavailableException("Protected observation time window is invalid");
     }
+    if (expiresAt <= issuedAt) {
+      throw new ObservationUnavailableException("Protected observation time window is invalid");
+    }
     byte[] nonceBytes = new byte[32];
     secureRandom.nextBytes(nonceBytes);
     String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(nonceBytes);
@@ -351,7 +354,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
             trustedConfiguration.coordOpsRoAclDigest(),
             trustedConfiguration.coordRedisConfigObservedDigest());
 
-    requireNoAmbientTransaction();
+    requireNoAmbientTransaction(before.ownerKind(), budget);
     if (budget != null) budget.check();
     if (clock.millis() >= expiresAt || observationDeadline.isExpired()) {
       throw new ObservationUnavailableException("Protected observation deadline expired");
@@ -365,7 +368,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
       throw new ObservationUnavailableException("Protected observation source is unavailable");
     }
     long receivedAt = clock.millis();
-    requireNoAmbientTransaction();
+    requireNoAmbientTransaction(before.ownerKind(), budget);
     if (signed == null) {
       throw new ObservationUnavailableException("Protected observation source returned no bytes");
     }
@@ -483,7 +486,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
 
   private CurrentContext loadInitialCurrentContext(
       UUID originalRequestId, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    requireNoAmbientTransaction();
+    if (budget == null) requireNoAmbientTransaction();
     if (budget != null) budget.check();
     CanonicalGameplayAccountInitialBarrierInitializerRepository.InitialObservationContext context =
         (budget == null ? initialRepository : initialRepository.forBudget(budget))
@@ -541,8 +544,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
       throw new ObservationRejectedException("Protected transfer observation source differs");
     }
     CanonicalGameplayTenantGameplayTagRepository.Assignment assignment =
-        regionOwnerTransferSource.readAssignment(
-            context.transitionId(), tenantTagRepository, budget);
+        regionOwnerTransferSource.readAssignment(context, tenantTagRepository, budget);
     if (assignment == null
         || !assignment.isBindingTransition()
         || !context.transitionId().equals(assignment.transitionId())
@@ -759,6 +761,17 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     List<String> sorted = new ArrayList<>(nodes);
     Collections.sort(sorted);
     return sorted.equals(nodes);
+  }
+
+  private void requireNoAmbientTransaction(
+      OwnerKind ownerKind, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    if (budget != null
+        && ownerKind == OwnerKind.INITIAL_ACCOUNT_BARRIER
+        && initialRepository != null) {
+      initialRepository.requireNoAmbientSpringTransaction();
+    } else {
+      requireNoAmbientTransaction();
+    }
   }
 
   private void requireNoAmbientTransaction() {

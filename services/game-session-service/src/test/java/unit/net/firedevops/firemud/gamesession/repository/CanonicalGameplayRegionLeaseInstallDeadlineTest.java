@@ -4,39 +4,36 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 
+import io.grpc.Deadline;
 import java.time.Clock;
 import java.time.Duration;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocationRegionResolver;
 import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
 
 class CanonicalGameplayRegionLeaseInstallDeadlineTest {
   @Test
   void shortGrantBoundsInstallBeforeLongerHandoffBudget() {
     var leaseOwner = leaseOwner(Duration.ofMillis(100));
-    var handoff = OperationDeadline.start(Clock.systemUTC(), Long.MAX_VALUE);
+    var handoff = stoppedTickerDeadline();
 
     var installation = leaseOwner.renewedInstallationDeadline(handoff);
 
-    assertThat(installation.remainingNanos())
-        .isPositive()
-        .isLessThanOrEqualTo(Duration.ofMillis(100).toNanos());
+    assertThat(installation.remainingNanos()).isEqualTo(Duration.ofMillis(100).toNanos());
   }
 
   @Test
   void longerGrantNeverExtendsHandoffBudget() {
     var leaseOwner = leaseOwner(Duration.ofSeconds(30));
-    var handoff =
-        OperationDeadline.start(
-            Clock.systemUTC(), System.currentTimeMillis() + Duration.ofSeconds(1).toMillis());
+    var handoff = stoppedTickerDeadline().withElapsedLimit(Duration.ofSeconds(1));
     long handoffRemainingNanos = handoff.remainingNanos();
 
     var installation = leaseOwner.renewedInstallationDeadline(handoff);
 
-    assertThat(installation.remainingNanos())
-        .isPositive()
-        .isLessThanOrEqualTo(handoffRemainingNanos);
+    assertThat(handoffRemainingNanos).isEqualTo(Duration.ofSeconds(1).toNanos());
+    assertThat(installation.remainingNanos()).isEqualTo(handoffRemainingNanos);
   }
 
   @Test
@@ -46,6 +43,18 @@ class CanonicalGameplayRegionLeaseInstallDeadlineTest {
                 .renewedInstallationDeadline(
                     OperationDeadline.start(Clock.systemUTC(), Long.MAX_VALUE)))
         .isInstanceOf(IllegalStateException.class);
+  }
+
+  private static OperationDeadline stoppedTickerDeadline() {
+    return ReflectionTestUtils.invokeMethod(
+        OperationDeadline.class,
+        "testing",
+        new Deadline.Ticker() {
+          @Override
+          public long nanoTime() {
+            return 0;
+          }
+        });
   }
 
   private static CanonicalGameplayRegionLeaseOwner leaseOwner(Duration ttl) {

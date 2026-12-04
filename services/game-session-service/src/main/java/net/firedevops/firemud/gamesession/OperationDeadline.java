@@ -15,23 +15,25 @@ public final class OperationDeadline {
   private static final Duration MAX_DURATION = Duration.ofMillis(MAX_MILLIS);
 
   private final Deadline cutoff;
+  private final Instant wallCutoff;
 
-  private OperationDeadline(Deadline cutoff) {
+  private OperationDeadline(Deadline cutoff, Instant wallCutoff) {
     this.cutoff = cutoff;
+    this.wallCutoff = wallCutoff;
   }
 
   public static OperationDeadline start(Clock wallClock, long expiresAtMillis) {
-    return new OperationDeadline(Deadline.after(MAX_MILLIS, TimeUnit.MILLISECONDS))
+    return new OperationDeadline(Deadline.after(MAX_MILLIS, TimeUnit.MILLISECONDS), null)
         .withLimit(Context.current().getDeadline())
         .withWallLimit(wallClock, expiresAtMillis);
   }
 
   static OperationDeadline testing(Deadline.Ticker ticker) {
-    return new OperationDeadline(Deadline.after(MAX_MILLIS, TimeUnit.MILLISECONDS, ticker));
+    return new OperationDeadline(Deadline.after(MAX_MILLIS, TimeUnit.MILLISECONDS, ticker), null);
   }
 
   public OperationDeadline withLimit(OperationDeadline other) {
-    return withLimit(other.cutoff);
+    return withLimit(other.cutoff).retainWallCutoff(other.wallCutoff);
   }
 
   public OperationDeadline withLimit(Deadline other) {
@@ -48,16 +50,39 @@ public final class OperationDeadline {
     if (expiresAtMillis == Long.MAX_VALUE) {
       return this;
     }
+    return withWallLimit(wallClock, Instant.ofEpochMilli(expiresAtMillis));
+  }
+
+  public OperationDeadline withWallLimit(Clock wallClock, Instant expiresAt) {
     var sampledAt = now();
-    Duration remaining =
-        Duration.between(wallClock.instant(), Instant.ofEpochMilli(expiresAtMillis));
-    if (remaining.isNegative() || remaining.isZero()) return earlier(sampledAt);
-    if (remaining.compareTo(MAX_DURATION) >= 0) return this;
-    return earlier(sampledAt.offset(remaining.toNanos(), TimeUnit.NANOSECONDS));
+    Duration remaining = Duration.between(wallClock.instant(), expiresAt);
+    return withElapsedLimit(sampledAt, remaining).retainWallCutoff(expiresAt);
+  }
+
+  public OperationDeadline withElapsedLimit(Duration duration) {
+    return withElapsedLimit(now(), duration);
+  }
+
+  private OperationDeadline withElapsedLimit(Deadline sampledAt, Duration duration) {
+    if (duration.isNegative() || duration.isZero()) return earlier(sampledAt);
+    if (duration.compareTo(MAX_DURATION) >= 0) return this;
+    return earlier(sampledAt.offset(duration.toNanos(), TimeUnit.NANOSECONDS));
+  }
+
+  private OperationDeadline retainWallCutoff(Instant candidate) {
+    if (candidate == null || (wallCutoff != null && !candidate.isBefore(wallCutoff))) {
+      return this;
+    }
+    return new OperationDeadline(cutoff, candidate);
   }
 
   public boolean isExpired() {
     return cutoff.isExpired();
+  }
+
+  /** Evidence with a retained absolute expiry must also be current on its owning clock. */
+  public boolean isExpiredIncludingWallCutoff(Clock wallClock) {
+    return (wallCutoff != null && !wallClock.instant().isBefore(wallCutoff)) || isExpired();
   }
 
   public long remainingNanos() {
@@ -68,20 +93,36 @@ public final class OperationDeadline {
     return cutoff;
   }
 
+  /** Narrows a transmitted deadline when absolute evidence has less time left. */
+  public Deadline toGrpcDeadline(Clock wallClock) {
+    return remainingAt(wallClock).toGrpcDeadline();
+  }
+
   public long toSqlStatementTimeout() {
     return wholeRemainingMillis();
   }
 
-  /** Sample Redis TIME on the mutation connection, then convert only what still remains. */
-  public long toRedisCutoff(LongSupplier redisTimeMillis) {
+  /** Sample Redis TIME, then project the remaining operation and evidence lifetime. */
+  public long toRedisCutoff(Clock wallClock, LongSupplier redisTimeMillis) {
     long redisNow = Objects.requireNonNull(redisTimeMillis).getAsLong();
-    return Math.addExact(redisNow, wholeRemainingMillis());
+    return Math.addExact(redisNow, remainingAt(wallClock).wholeRemainingMillis());
+  }
+
+  private OperationDeadline remainingAt(Clock wallClock) {
+    return wallCutoff == null ? this : withWallLimit(wallClock, wallCutoff);
   }
 
   /** Converts a retained operation cutoff for an epoch-based protocol field. */
   public long toEpochCutoff(Clock wallClock) {
     long nowMillis = wallClock.millis();
-    return Math.addExact(nowMillis, wholeRemainingMillis());
+    long projected = Math.addExact(nowMillis, wholeRemainingMillis());
+    if (wallCutoff != null && wallCutoff.isBefore(Instant.ofEpochMilli(projected))) {
+      projected = wallCutoff.toEpochMilli();
+    }
+    if (projected <= nowMillis) {
+      throw new IllegalStateException("No whole millisecond remains before the wall cutoff");
+    }
+    return projected;
   }
 
   private long wholeRemainingMillis() {
@@ -98,6 +139,6 @@ public final class OperationDeadline {
 
   private OperationDeadline earlier(Deadline deadline) {
     Deadline earliest = cutoff.minimum(deadline);
-    return earliest == cutoff ? this : new OperationDeadline(earliest);
+    return earliest == cutoff ? this : new OperationDeadline(earliest, wallCutoff);
   }
 }
