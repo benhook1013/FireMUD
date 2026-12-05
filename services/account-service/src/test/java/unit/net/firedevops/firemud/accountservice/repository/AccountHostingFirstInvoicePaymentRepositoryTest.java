@@ -33,6 +33,7 @@ import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObs
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver.OperationType;
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier.VerifiedEvent;
 import net.firedevops.firemud.accountservice.client.StripeVerifiedPaymentIntent;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimBearerBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProviderDispatch;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProvisioningClaim;
 import net.firedevops.firemud.accountservice.repository.AccountSubscriptionCreateRequest.OwnerFence;
@@ -663,8 +664,9 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                 f.evidence,
                 COMMAND_BUDGET,
                 bearerExpiry))
-        .isInstanceOf(IllegalStateException.class)
-        .hasMessage("Exact current first-invoice owner/payment evidence refused");
+        .isInstanceOfSatisfying(
+            ClaimBearerBudgetRefused.class, refusal -> refusal.requireClaim(claim))
+        .hasMessage("The original bearer lacks the required confirmation transport window");
     assertThat(f.commandClaimed).isTrue();
   }
 
@@ -732,8 +734,9 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     assertThatThrownBy(() ->
             f.repository.authorizeClaimedDispatch(
                 dispatch, claim, actor, f.evidence, COMMAND_BUDGET, bearerExpiry))
-        .isExactlyInstanceOf(IllegalStateException.class)
-        .hasMessage("Exact current first-invoice owner/payment evidence refused");
+        .isInstanceOfSatisfying(
+            ClaimBearerBudgetRefused.class, refusal -> refusal.requireClaim(claim))
+        .hasMessage("The original bearer lacks the required confirmation transport window");
     assertThat(f.commandClaimed).isTrue();
   }
 

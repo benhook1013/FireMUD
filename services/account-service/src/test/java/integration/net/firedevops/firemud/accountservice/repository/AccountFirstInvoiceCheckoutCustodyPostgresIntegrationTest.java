@@ -157,12 +157,18 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
                         AND auth.reauthentication_evidence_id = consent.reauthentication_evidence_id
                         AND auth.created_transaction_id = consent.created_transaction_id
                         AND dispatch.created_transaction_id = consent.created_transaction_id
+                        AND EXISTS (SELECT 1 FROM account_recent_reauthentication_consumptions used
+                            WHERE used.evidence_id = auth.reauthentication_evidence_id)
+                        AND NOT EXISTS (SELECT 1 FROM account_recent_reauthentication_consumptions used
+                            WHERE used.evidence_id = opening.reauthentication_evidence_id)
                     FROM subscription_first_invoice_confirmations consent
                     JOIN subscription_first_invoice_dispatches dispatch
                         USING (request_id, subscription_id)
                     JOIN subscription_first_invoice_authorizations auth
                         USING (request_id, subscription_id)
+                    JOIN subscription_first_invoice_operation_fences opening USING (subscription_id)
                     WHERE consent.subscription_id = ?
+                      AND opening.reauthentication_evidence_id <> auth.reauthentication_evidence_id
                     """,
                     Boolean.class,
                     dispatch.requestId(),

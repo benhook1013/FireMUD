@@ -655,11 +655,6 @@ public final class CanonicalHostingSubscriptionTestFixture {
             var evidence =
                 reauthentication.requireCurrentBillingEvidenceLocked(
                     openingEvidenceId, invoice.ownerAccountId(), requestId);
-            reauthentication.validateAndConsumeLocked(
-                evidence,
-                invoice.ownerAccountId(),
-                AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
-                requestId);
             payments.bindReauthenticationContext(
                 invoice.ownerAccountId(),
                 invoice.subscriptionId(),

@@ -234,8 +234,12 @@ public final class AccountHostingSubscriptionLifecycleRepository {
       }
       requireObservedBinding(prepared.binding, observed);
       Record failed = operationForUpdate(request.failedRequestId());
+      Record paid = firstPaymentProof(request.subscriptionId(), request.failedRequestId());
       paidFirstInvoiceCancellation =
-          PAID_FIRST_INVOICE_PROVIDER_CANCELED.equals(failed.get("failure_reason", String.class));
+          paid != null
+              && failed.get("provisioning_attempt_id") == null
+              && Objects.equals(
+                  paid.get("expected_row_version"), failed.get("expected_row_version"));
       var decision = retainedPolicy(failed).evaluate(observed, evaluated, null);
       if (!decision.resolved() || decision.status() != Status.CANCELED) {
         throw new FenceRejectedException("Terminal cancellation evidence expired or is unresolved");

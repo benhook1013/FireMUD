@@ -486,13 +486,17 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
+  @CsvSource({
+    PAID_FIRST_INVOICE_PROVIDER_CANCELED + ", false",
+    PAID_FIRST_INVOICE_PROVIDER_CANCELED + ", true",
+    "ATTEMPT_OR_STALL_BUDGET, false",
+    "ATTEMPT_OR_STALL_BUDGET, true"
+  })
   void signedPaidFailureReplayReportsCanceledOnlyAfterExactCommittedCancellation(
-      boolean cancellationCommitted) throws Exception {
+      String reason, boolean cancellationCommitted) throws Exception {
     var candidate = signedCandidate();
     var invoice = candidate.invoice();
     UUID lifecycleRequestId = candidate.lifecycleRequestId();
-    String reason = PAID_FIRST_INVOICE_PROVIDER_CANCELED;
     var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
     var retained = new RetainedSuccess(candidate.requestId(), lifecycleRequestId, true, reason);
     when(verifier.verify("signed", "header")).thenReturn(event);
@@ -520,6 +524,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     verify(payments).hasRetainedCancellationForPaidFailure(invoice, lifecycleRequestId);
     verifyNoInteractions(provider);
     verify(payments, never()).retainSignedSuccess(any(), any());
+    verify(payments, never()).retainSignedOutcome(any(), any());
   }
 
   @Test
@@ -725,6 +730,8 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             Consumer<AccountRecentReauthenticationPolicy.Effective> check = call.getArgument(3);
             check.accept(effective);
           }
+          Consumer<AccountRecentReauthenticationEvidence> bind = call.getArgument(4);
+          bind.accept(evidence);
           return evidence;
         });
     var refusal = new IllegalStateException("First invoice is no longer payable");
@@ -752,8 +759,25 @@ class AccountHostingFirstInvoicePaymentServiceTest {
                 "test-only-secret");
     if ("settled".equals(checkout)) {
       assertThatThrownBy(request::get).isSameAs(refusal);
+      verify(payments, never()).bindReauthenticationContext(any(), any(), any(), any());
     } else {
       assertThat(request.get()).isEqualTo(evidenceId);
+      verify(payments)
+          .bindReauthenticationContext(
+              invoice.ownerAccountId(),
+              invoice.subscriptionId(),
+              new AccountRecentReauthenticationEvidence.BillingContext(
+                  invoice.ownerAccountId(),
+                  invoice.subscriptionId(),
+                  original,
+                  invoice.digest(),
+                  rowVersion,
+                  invoice.expiresAt(),
+                  original,
+                  0L,
+                  AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose
+                      .INITIAL_CONFIRMATION),
+              evidence);
     }
     verify(payments, org.mockito.Mockito.times(exactReplay ? 0 : 1))
         .requireReauthenticationEligible(invoice, invoice.ownerAccountId());
@@ -1130,9 +1154,11 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           .verify(payments)
           .authorizeClaimedDispatch(dispatch, claim, account, proof, transportBudget, bearerExpiry);
     }
-    finalAuthorization
-        .verify(actors, times(authorized || "final_bearer_check".equals(refusalPoint) ? 1 : 0))
-        .requireCurrentOriginalToken(actor);
+    if (authorized || "final_bearer_check".equals(refusalPoint)) {
+      finalAuthorization.verify(actors).requireCurrentOriginalToken(actor);
+    } else {
+      verify(actors, never()).requireCurrentOriginalToken(actor);
+    }
     if (authorized || verificationUnavailable) {
       verify(payments, never())
           .requireClaimTransportAvailable(dispatch, claim, account, transportBudget);

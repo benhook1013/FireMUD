@@ -248,7 +248,13 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
         .containsEntry("tenantAuthorityGeneration", "2");
     var retained = f.retainedCapacity.get(value.fields().get("evaluationIdentity"));
     assertThat(retained.get("original_paid_cutoff", java.time.OffsetDateTime.class).toInstant())
-        .isEqualTo(NOW.plusSeconds(60));
+        .isEqualTo(NOW.plusSeconds(120));
+    assertThat(retained.get("expires_at", java.time.OffsetDateTime.class).toInstant())
+        .isEqualTo(NOW.plusSeconds(15));
+    assertThat(((Map<?, ?>) value.fields().get("target")).get("connectScopeExpiresAt"))
+        .isEqualTo(NOW.plusSeconds(60).toString());
+    assertThat(((Map<?, ?>) value.fields().get("sourceReferences")).get("paidReceiptValidUntil"))
+        .isEqualTo(NOW.plusSeconds(120).toString());
     boolean available = status != Status.SUSPENDED && status != Status.CANCELED;
     assertThat(value.fields())
         .containsEntry("gameplayAvailable", available)
@@ -1203,7 +1209,7 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
           null,
           null,
           NOW,
-          NOW.plusSeconds(60));
+          NOW.plusSeconds(120));
     }
 
     private Snapshot snapshot(boolean exists) {

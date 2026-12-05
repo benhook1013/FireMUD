@@ -502,6 +502,24 @@ public final class AccountHostingFirstInvoicePaymentRepository {
              AND receipt.subscription_id = resolution.subscription_id
              AND receipt.receipt_digest = resolution.receipt_digest
              AND receipt.subscription_row_version = resolution.result_row_version
+            JOIN subscription_first_invoices invoice
+              ON invoice.subscription_id = resolution.subscription_id
+             AND invoice.creation_request_id = resolution.creation_request_id
+             AND invoice.tenant_id = resolution.tenant_id
+            JOIN subscription_lifecycle_operations failed
+              ON failed.request_id = resolution.failed_request_id
+             AND failed.subscription_id = invoice.subscription_id
+             AND failed.creation_request_id = invoice.creation_request_id
+             AND failed.provider_subscription_id = invoice.provider_subscription_id
+             AND failed.provisioning_attempt_id IS NULL
+            JOIN subscription_first_invoice_confirmations confirmation
+              ON confirmation.lifecycle_request_id = failed.request_id
+             AND confirmation.subscription_id = invoice.subscription_id
+             AND confirmation.expected_row_version = failed.expected_row_version
+             AND confirmation.tuple_digest = invoice.tuple_digest
+            JOIN subscription_first_invoice_success_evidence success
+              ON (success.request_id, success.subscription_id, success.tuple_digest) =
+                 (confirmation.request_id, confirmation.subscription_id, confirmation.tuple_digest)
             WHERE resolution.failed_request_id = ? AND resolution.subscription_id = ?
               AND resolution.creation_request_id = ? AND resolution.tenant_id = ?
               AND resolution.state = 'COMMITTED' AND receipt.status = 'canceled'

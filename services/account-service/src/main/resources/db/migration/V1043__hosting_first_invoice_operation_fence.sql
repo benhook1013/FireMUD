@@ -1,3 +1,10 @@
+-- Keep the checkout owner lock order during the migration. An active older writer can retry
+-- before the migration takes the inbox schema lock.
+-- [jooq ignore start]
+SET LOCAL lock_timeout = '5s';
+LOCK TABLE subscription IN SHARE ROW EXCLUSIVE MODE NOWAIT;
+-- [jooq ignore stop]
+
 -- New Stripe inbox writes keep the original signed digest and only selected payment facts.
 -- Previously retained rows remain append-only, byte-for-byte, for their existing obligations.
 ALTER TABLE stripe_event_inbox ADD COLUMN verified_payment_intent JSON;
@@ -7,7 +14,7 @@ ALTER TABLE stripe_event_inbox ALTER COLUMN raw_payload DROP NOT NULL;
 ALTER TABLE stripe_event_inbox ADD CONSTRAINT stripe_event_inbox_projected_payment_fields CHECK (
         verified_payment_intent IS NULL OR (
             raw_payload IS NULL AND event_type = 'payment_intent.succeeded'
-            AND json_typeof(verified_payment_intent) = 'object'
+            AND verified_payment_intent IS JSON OBJECT WITH UNIQUE KEYS
             AND verified_payment_intent::jsonb - ARRAY['id','object','status','livemode','customer',
                 'payment_method','amount','amount_received','currency'] = '{}'::jsonb
             AND COALESCE(json_typeof(verified_payment_intent->'id'), 'null') IN ('string','null')
@@ -454,7 +461,6 @@ $$;
 -- Refuse upgrade rather than infer payment, rewrite receipts or demote retained positives.
 -- Account V1047 belongs to the downstream control-ui replay-failure budget migration.
 -- [jooq ignore start]
-SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '5s';
 DO $$
 BEGIN
@@ -464,8 +470,7 @@ BEGIN
     END IF;
 END;
 $$;
--- Serialize the inspection and trigger installation against both INSERT and UPDATE writers.
-LOCK TABLE subscription IN SHARE ROW EXCLUSIVE MODE;
+-- The initial lock serializes the inspection and trigger installation against writers.
 DO $$
 BEGIN
     IF EXISTS (
@@ -575,7 +580,6 @@ LANGUAGE SQL STABLE STRICT AS $$
             AND failed.provider_subscription_id = invoice.provider_subscription_id
             AND failed.provisioning_attempt_id IS NULL
             AND failed.state = 'BILLING_RECONCILIATION_TERMINAL_FAILURE'
-            AND failed.failure_reason = 'PAID_FIRST_INVOICE_PROVIDER_CANCELED'
             AND confirmation.tuple_digest = invoice.tuple_digest
     );
 $$;

@@ -516,6 +516,25 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
         .isEqualTo(verified.successfulPaymentIntent());
     assertThat(retained.get("payload_sha256", String.class)).isEqualTo(verified.payloadSha256());
     assertThat(retained.get("processing_status", String.class)).isEqualTo("PENDING");
+    assertThatThrownBy(() ->
+            in(
+                c,
+                () ->
+                    c.dsl()
+                        .execute(
+                            """
+                            INSERT INTO stripe_event_inbox (
+                                provider_event_id, verified_payment_intent, payload_sha256, event_type,
+                                provider_created_at_epoch_seconds, provider_api_version, livemode,
+                                received_at, processing_status)
+                            SELECT provider_event_id || '_duplicate', ?::json, payload_sha256, event_type,
+                                provider_created_at_epoch_seconds, provider_api_version, livemode,
+                                received_at, processing_status
+                            FROM stripe_event_inbox WHERE provider_event_id = ?
+                            """,
+                            "{\"amount\":\"invalid\",\"amount\":1200}",
+                            verified.providerEventId())))
+        .hasMessageContaining("stripe_event_inbox_projected_payment_fields");
     verifyNoInteractions(provider, lifecycle);
   }
 
@@ -3511,6 +3530,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
         .isEqualTo("PENDING");
     assertThat(checkout.confirmations()).isZero();
     assertThat(checkout.providerReads()).isEqualTo(providerReads);
+    advanceWithDatabaseTime(c, f.clock(), Duration.ZERO);
     f.transport().json = response(f, "canceled");
     assertThat(
             f.service()
@@ -4162,9 +4182,15 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"false, true", "true, true", "false, false"})
+  @CsvSource({
+    "false, true, false",
+    "true, true, false",
+    "false, false, false",
+    "false, true, true"
+  })
   void paidFirstInvoiceWithCanceledProviderKeepsCustodyAndRecordsOperatorWork(
-      boolean effectiveCancellation, boolean commandClaimed) throws Exception {
+      boolean effectiveCancellation, boolean commandClaimed, boolean exhaustReadBudget)
+      throws Exception {
     Context c = context("latest");
     Fixture f = fixture(c);
     var checkout =
@@ -4207,9 +4233,16 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             checkout.verifier(),
             f.service(),
             new DataSourceTransactionManager(c.source()));
+    if (exhaustReadBudget) f.transport().failure = mock(StripeException.class);
     var signed = checkout.signedSuccess();
     var result = owner.completeSigned(signed.payload(), signed.signature());
-    if (effectiveCancellation) {
+    if (exhaustReadBudget) {
+      assertThat(result.state()).isEqualTo("RECONCILING");
+      f.clock().advance(Duration.ofSeconds(2));
+      var retry = checkout.signedSuccess();
+      assertThat(owner.completeSigned(retry.payload(), retry.signature()).state())
+          .isEqualTo("RECONCILING");
+    } else if (effectiveCancellation) {
       assertThat(result.state()).isEqualTo("RECONCILING");
       assertThat(result.reason()).isEqualTo("TERMINAL_CANCELLATION_UNCONFIRMED");
       assertThat(count(c, "subscription_lifecycle_operator_outbox")).isZero();
@@ -4221,13 +4254,15 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     }
     assertThat(result.requestId()).isEqualTo(paid.requestId());
 
-    f.clock().advance(Duration.ofSeconds(1));
+    f.clock().advance(Duration.ofSeconds(exhaustReadBudget ? 2 : 1));
     var redelivery = checkout.signedSuccess();
     assertThat(redelivery.payload()).isEqualTo(signed.payload());
     var confirmed = owner.completeSigned(redelivery.payload(), redelivery.signature());
     assertThat(confirmed.state()).isEqualTo("OPERATOR_RECONCILIATION_REQUIRED");
     assertThat(confirmed.requestId()).isEqualTo(paid.requestId());
-    assertThat(confirmed.reason()).isEqualTo("PAID_FIRST_INVOICE_PROVIDER_CANCELED");
+    String retainedReason =
+        exhaustReadBudget ? "ATTEMPT_OR_STALL_BUDGET" : "PAID_FIRST_INVOICE_PROVIDER_CANCELED";
+    assertThat(confirmed.reason()).isEqualTo(retainedReason);
     assertThat(owner.completeSigned(redelivery.payload(), redelivery.signature()))
         .isEqualTo(confirmed);
     assertThat(checkout.confirmations()).isEqualTo(expectedClaims);
@@ -4238,7 +4273,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                     "SELECT reason FROM subscription_lifecycle_operator_outbox WHERE request_id = ?",
                     paid.lifecycleRequestId())
                 .get("reason", String.class))
-        .isEqualTo("PAID_FIRST_INVOICE_PROVIDER_CANCELED");
+        .isEqualTo(retainedReason);
     var held =
         one(
             c,
@@ -4277,6 +4312,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             "a".repeat(64),
             UUID.randomUUID(),
             "Audited synthetic paid cancellation");
+    f.transport().failure = null;
     var prepared = in(c, () -> f.owner().prepareTerminalResolution(request));
     var canceledObservation = f.observer().observe(prepared.binding());
     var resolved =

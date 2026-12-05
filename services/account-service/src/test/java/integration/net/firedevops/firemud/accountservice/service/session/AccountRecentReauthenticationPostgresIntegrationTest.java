@@ -1797,6 +1797,18 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
             assertThat(exactWaitsObserved)
                 .as("the two replay backends wait behind this fixture's retained request lock")
                 .isTrue();
+            try (var probe = c.source().getConnection()) {
+              assertThatThrownBy(() ->
+                      DSL.using(probe)
+                          .fetchOne(
+                              "SELECT account_uuid FROM accounts WHERE account_uuid = ? FOR UPDATE NOWAIT",
+                              account.getAccountUuid()))
+                  .isInstanceOfSatisfying(
+                      DataAccessException.class,
+                      failure -> assertThat(failure.sqlState()).isEqualTo("55P03"));
+            } catch (java.sql.SQLException failure) {
+              throw new AssertionError("Account row lock probe could not connect", failure);
+            }
             return List.of(first, second);
           });
       for (var replay : replays) {

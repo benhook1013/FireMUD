@@ -1004,12 +1004,21 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
 
       // A reservation can expire before the evaluation that authorized it. Check its cutoff
       // while the evaluation is demonstrably still fresh on PostgreSQL's clock.
-      Instant reservationExpiry = databaseNow(dsl).plusSeconds(3);
-      var reservationExpiresFirst =
-          acceptedAttempt(databaseNow(dsl), reservationExpiry.plusSeconds(30), reservationExpiry);
       assertThatThrownBy(() ->
               transaction.executeWithoutResult(status -> {
+                Instant sampledAt = databaseNow(dsl);
+                Instant reservationExpiry = sampledAt.plusSeconds(3);
+                var reservationExpiresFirst =
+                    acceptedAttempt(
+                        sampledAt, reservationExpiry.plusSeconds(30), reservationExpiry);
                 insertAcceptedCapacityAttempt(dsl, tenantId, reservationExpiresFirst, 1, 2);
+                assertThat(
+                        dsl.fetchSingle(
+                                "SELECT clock_timestamp() < ?::timestamptz AS fresh",
+                                AccountTenantCapacityRepository.at(reservationExpiry))
+                            .get("fresh", Boolean.class))
+                    .as("the reservation is live immediately after staging")
+                    .isTrue();
                 dsl.execute("SET LOCAL statement_timeout = '10s'");
                 dsl.execute(
                     "SELECT pg_sleep_until(?::timestamptz)",
