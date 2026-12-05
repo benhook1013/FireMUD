@@ -532,8 +532,8 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     return Math.max(1, TimeUnit.NANOSECONDS.toMillis(remainingNanos()));
   }
 
-  /** Caps an already opened, explicitly read-only PostgreSQL transaction. */
-  void boundReadOnlyTransaction(DSLContext transaction) {
+  /** Caps the PostgreSQL transaction and statements before issuing bounded reads. */
+  void boundPostgresReadTransaction(DSLContext transaction) {
     // Cap the whole read, including later statements that wait on locks even after
     // the JDBC loan has been retired. Preserve stricter server timeouts.
     long timeoutMillis = deadline.toSqlStatementTimeout();
