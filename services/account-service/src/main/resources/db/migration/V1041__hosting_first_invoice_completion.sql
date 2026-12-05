@@ -724,7 +724,7 @@ BEGIN
                     AND dispatch.first_attempt_id IS NOT NULL
             ) THEN
             RAISE EXCEPTION 'Canonical provisioning provider mapping requires the exact live dispatch claim'
-                USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_provider_link_custody';
+                USING ERRCODE = '23514', CONSTRAINT = 'canonical_provisioning_dispatch_claim_custody';
         END IF;
     END IF;
     RETURN NEW;
@@ -913,7 +913,7 @@ BEGIN
         WHERE intake.provider_event_id = NEW.provider_event_id
             AND intake.provider_created_at_epoch_seconds >= floor(extract(epoch FROM consent.consented_at))
     ) THEN
-        RAISE EXCEPTION 'First invoice success requires signed payment at or after exact checkout consent'
+        RAISE EXCEPTION 'First invoice success requires a signed payment second at or after the checkout consent second'
             USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_success_chronology';
     END IF;
     RETURN NEW;

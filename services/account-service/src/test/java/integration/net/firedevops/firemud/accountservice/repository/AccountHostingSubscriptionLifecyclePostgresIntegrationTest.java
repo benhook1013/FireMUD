@@ -1990,7 +1990,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     assertSqlState(
         "23514",
         "Canonical provisioning provider mapping requires the exact live dispatch claim",
-        "first_invoice_provider_link_custody",
+        "canonical_provisioning_dispatch_claim_custody",
         () ->
             c.dsl()
                 .execute(
