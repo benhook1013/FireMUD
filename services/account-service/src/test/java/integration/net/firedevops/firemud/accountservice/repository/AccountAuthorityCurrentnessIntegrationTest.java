@@ -69,17 +69,20 @@ class AccountAuthorityCurrentnessIntegrationTest {
     DSLContext dsl =
         DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
     var fixture = CanonicalHostingSubscriptionTestFixture.create(dataSource, custodyRoot);
-    var original =
-        fixture.awaitFirstInvoice().authorizeAndRetainSuccess(
-            CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    var originalConfirmation =
+        fixture
+            .awaitFirstInvoice()
+            .authorizeAndRetainSuccess(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
     fixture.providerStatus("active");
     var initialCommit =
-        fixture.service().reconcile(
-            original.lifecycleRequestId(),
-            fixture.creation().requestId(),
-            original.expectedRowVersion(),
-            fixture.providerId(),
-            null);
+        fixture
+            .service()
+            .reconcile(
+                originalConfirmation.lifecycleRequestId(),
+                fixture.creation().requestId(),
+                originalConfirmation.expectedRowVersion(),
+                fixture.providerId(),
+                null);
     assertThat(initialCommit.outcome()).isEqualTo(Outcome.COMMITTED);
     var initial = fixture.service().readCurrent(fixture.tenantId());
     assertThat(initial.entitlementVersion()).isOne();
@@ -89,9 +92,9 @@ class AccountAuthorityCurrentnessIntegrationTest {
             fixture
                 .service()
                 .reconcile(
-                    original.lifecycleRequestId(),
+                    originalConfirmation.lifecycleRequestId(),
                     fixture.creation().requestId(),
-                    original.expectedRowVersion(),
+                    originalConfirmation.expectedRowVersion(),
                     fixture.providerId(),
                     null))
         .isEqualTo(initialCommit);
