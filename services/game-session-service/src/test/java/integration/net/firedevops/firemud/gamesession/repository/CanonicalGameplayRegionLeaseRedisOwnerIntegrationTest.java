@@ -77,7 +77,7 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         String deadline = live ? Long.toString(nowMillis + 30_000L) : "1";
         for (String action : java.util.List.of("PROBE", "INITIALIZE")) {
           byte[][] args = {
-            ascii("gs_region_timeline_init/v2"),
+            ascii("gs_region_timeline_init/v3"),
             ascii(action),
             ascii(token),
             ascii("1"),
@@ -85,6 +85,7 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
             ascii(sourceDigest),
             // Request a TTL longer than the remaining deadline so the cap is observable.
             ascii("120000"),
+            ascii("-1"),
             ascii("1"),
             ascii(deadline)
           };
@@ -101,6 +102,35 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
             assertThat(redis.admin().hget(keys[1], ascii("first_timeline_source_digest")))
                 .containsExactly(ascii(sourceDigest));
             assertThat(redis.admin().pttl(keys[1])).isEqualTo(-1L);
+
+            args[1] = ascii("VERIFY");
+            args[8] = ascii("0");
+            assertThat(
+                    commands.<Long>evalsha(
+                        sha, io.lettuce.core.ScriptOutputType.INTEGER, keys, args))
+                .isEqualTo(3L);
+            args[7] = ascii("0");
+            assertThat(
+                    commands.<Long>evalsha(
+                        sha, io.lettuce.core.ScriptOutputType.INTEGER, keys, args))
+                .isEqualTo(0L);
+            redis.admin().hset(keys[1], ascii("current_tick_id"), ascii("9007199254740992"));
+            redis.admin().hset(keys[1], ascii("current_tick_state"), ascii("STAGED"));
+            args[7] = ascii("9007199254740993");
+            assertThat(
+                    commands.<Long>evalsha(
+                        sha, io.lettuce.core.ScriptOutputType.INTEGER, keys, args))
+                .isEqualTo(0L);
+            args[7] = ascii("9007199254740992");
+            assertThat(
+                    commands.<Long>evalsha(
+                        sha, io.lettuce.core.ScriptOutputType.INTEGER, keys, args))
+                .isEqualTo(3L);
+            args[7] = ascii("9007199254740991");
+            assertThat(
+                    commands.<Long>evalsha(
+                        sha, io.lettuce.core.ScriptOutputType.INTEGER, keys, args))
+                .isEqualTo(3L);
           } else {
             assertThat(redis.admin().type(keys[0])).isEqualTo("none");
             assertThat(redis.admin().type(keys[1])).isEqualTo("none");
@@ -341,8 +371,17 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
 
         // Freshness now outlives the operation. The Redis projection must use the other bound.
         long shortHandoffMillis = 1_000;
+        freshnessElapsedNanos.set(0L);
         var shortHandoff =
-            OperationDeadline.start(freshnessClock, freshnessClock.millis() + shortHandoffMillis);
+            java.util.Objects.requireNonNull(
+                    org.springframework.test.util.ReflectionTestUtils
+                        .<OperationDeadline>invokeMethod(
+                            OperationDeadline.class, "testing", freshnessTicker))
+                .withWallLimit(
+                    freshnessClock, freshnessClock.instant().plusMillis(shortHandoffMillis));
+        freshnessElapsedNanos.set(TimeUnit.MILLISECONDS.toNanos(250));
+        long remainingHandoffMillis = TimeUnit.NANOSECONDS.toMillis(shortHandoff.remainingNanos());
+        assertThat(remainingHandoffMillis).isEqualTo(750L);
         var longerFreshness =
             OperationDeadline.start(freshnessClock, freshnessClock.millis() + handoffMillis);
         assertThat(longerFreshness.remainingNanos())
@@ -354,7 +393,7 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         assertThat(ownerTimes).hasSize(precedingSamples + 1);
         sampledRedisTime = ownerTimes.getLast();
         assertThat(cutoffs.getLast())
-            .isBetween(sampledRedisTime + 1, sampledRedisTime + shortHandoffMillis);
+            .isBetween(sampledRedisTime + 1, sampledRedisTime + remainingHandoffMillis);
         assertThat(redis.admin().pttl(leaseKey)).isGreaterThan(75_000);
       } finally {
         redis.ownerClient().removeListener(cutoffRecorder);

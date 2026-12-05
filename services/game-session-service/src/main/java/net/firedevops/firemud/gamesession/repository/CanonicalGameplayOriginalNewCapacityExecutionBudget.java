@@ -441,11 +441,11 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         throw startupFailure;
       }
       @SuppressWarnings("unchecked")
-      T value = (T) budget.result.get(budget.remainingNanos(), TimeUnit.NANOSECONDS);
+      T value = (T) budget.result.get(budget.remainingCallerWaitNanos(), TimeUnit.NANOSECONDS);
       budget.checkIncludingWallCutoff();
       if (deferRelease) {
         // The slot stays reserved until exposure or abandonment wins this deadline check.
-        budget.resourcesDrained.get(budget.remainingNanos(), TimeUnit.NANOSECONDS);
+        budget.resourcesDrained.get(budget.remainingCallerWaitNanos(), TimeUnit.NANOSECONDS);
         budget.checkIncludingWallCutoff();
         if (ownedResult.exposePermit() != null && ownedResult.needsSettlement().test(value)) {
           ownedResult.exposePermit().accept(budget::finishSendClaim);
@@ -460,7 +460,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         // Do not let the next SQL phase race the physical release of a claimed heap result.
         boolean exposed = false;
         try {
-          budget.physicallyReleased.get(budget.remainingNanos(), TimeUnit.NANOSECONDS);
+          budget.physicallyReleased.get(budget.remainingCallerWaitNanos(), TimeUnit.NANOSECONDS);
           budget.checkIncludingWallCutoff();
           exposed = true;
         } finally {
@@ -517,6 +517,13 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
   long remainingNanos() {
     if (cancelled.get() || caller.isCancelled()) throw unavailable();
     long nanos = deadline.remainingNanos();
+    if (nanos <= 0) throw unavailable();
+    return nanos;
+  }
+
+  private long remainingCallerWaitNanos() {
+    check();
+    long nanos = deadline.toGrpcDeadline(clock).timeRemaining(TimeUnit.NANOSECONDS);
     if (nanos <= 0) throw unavailable();
     return nanos;
   }
@@ -674,9 +681,15 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
 
   /** Waits for one Redis close attempt only through this operation's deadline. */
   void awaitAsyncClose(CompletableFuture<Void> closeAttempt) {
+    awaitAsyncClose(closeAttempt, deadline.toGrpcDeadline());
+  }
+
+  void awaitAsyncClose(CompletableFuture<Void> closeAttempt, Deadline closeDeadline) {
     retainUntilAsyncClose(closeAttempt);
     try {
-      closeAttempt.get(remainingNanos(), TimeUnit.NANOSECONDS);
+      long remaining =
+          Math.min(remainingNanos(), closeDeadline.timeRemaining(TimeUnit.NANOSECONDS));
+      closeAttempt.get(Math.max(0, remaining), TimeUnit.NANOSECONDS);
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
       // The permit stays held until the pending close completes; report it like a timeout.

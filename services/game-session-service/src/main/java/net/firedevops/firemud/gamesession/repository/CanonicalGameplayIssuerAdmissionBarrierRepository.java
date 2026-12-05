@@ -321,10 +321,14 @@ final class CanonicalGameplayIssuerAdmissionBarrierRepository
                   + " WHERE operation_id = ? AND issuer_id = ? FOR UPDATE",
               initializer.operationId(),
               ISSUER);
-      readFrozenInitializer(transaction, saved, prepared.assignment(), anchor, control, current);
-      if (confirmedOnly
-          && !"OPEN_CONFIRMED".equals(saved.get("initialization_state", String.class))) {
-        throw conflict("The exact issuer OPEN readback is not retained");
+      var retained =
+          readFrozenInitializer(
+              transaction, saved, prepared.assignment(), anchor, control, current);
+      if (confirmedOnly) {
+        if (!"OPEN_CONFIRMED".equals(saved.get("initialization_state", String.class))) {
+          throw conflict("The exact issuer OPEN readback is not retained");
+        }
+        requireOpenReadbackReceipt(transaction, retained);
       }
       return null;
     });
@@ -410,19 +414,7 @@ final class CanonicalGameplayIssuerAdmissionBarrierRepository
           value.exactBytes(),
           value.exactDigest(),
           (short) readback.scriptOutcome());
-      Record receipt =
-          transaction.fetchOne(
-              "SELECT * FROM "
-                  + INITIALIZER_RECEIPT
-                  + " WHERE operation_id = ? AND issuer_id = ? FOR UPDATE",
-              value.initializer().operationId(),
-              ISSUER);
-      if (receipt == null
-          || !Arrays.equals(requireBytes(receipt, "exact_open_payload_bytes"), value.exactBytes())
-          || !value.exactDigest().equals(receipt.get("exact_open_payload_digest", String.class))
-          || !List.of((short) 1, (short) 2).contains(receipt.get("script_outcome", Short.class))) {
-        throw conflict("Original OPEN readback receipt conflicts with durable initializer bytes");
-      }
+      requireOpenReadbackReceipt(transaction, value);
       if ("INITIALIZING".equals(initializationState)) {
         int confirmed =
             transaction.execute(
@@ -658,6 +650,23 @@ final class CanonicalGameplayIssuerAdmissionBarrierRepository
             targetBytes,
             CanonicalGameplayIssuerAdmissionBarrierValue.sha256(targetBytes));
     return new CanonicalGameplayAdmissionBarrierTuple(initializer);
+  }
+
+  private static void requireOpenReadbackReceipt(
+      DSLContext transaction, CanonicalGameplayIssuerAdmissionBarrierValue value) {
+    Record receipt =
+        transaction.fetchOne(
+            "SELECT * FROM "
+                + INITIALIZER_RECEIPT
+                + " WHERE operation_id = ? AND issuer_id = ? FOR UPDATE",
+            value.initializer().operationId(),
+            ISSUER);
+    if (receipt == null
+        || !Arrays.equals(requireBytes(receipt, "exact_open_payload_bytes"), value.exactBytes())
+        || !value.exactDigest().equals(receipt.get("exact_open_payload_digest", String.class))
+        || !List.of((short) 1, (short) 2).contains(receipt.get("script_outcome", Short.class))) {
+      throw conflict("Original OPEN readback receipt conflicts with durable initializer bytes");
+    }
   }
 
   private CanonicalGameplayIssuerAdmissionBarrierValue readFrozenInitializer(

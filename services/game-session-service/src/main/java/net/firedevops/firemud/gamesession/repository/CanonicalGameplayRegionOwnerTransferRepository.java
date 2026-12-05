@@ -419,14 +419,18 @@ final class CanonicalGameplayRegionOwnerTransferRepository
   }
 
   /** Requalifies the existing no-item installation path without synthesizing an observation. */
-  void requireTerminalOnlyCompletion(UUID transferId, CompletedTransfer expected) {
+  void requireTerminalOnlyCompletion(
+      UUID transferId, CompletedTransfer expected, boolean allowCommittedProgress) {
     var status = expected.status();
     if (expected.incarnationDigest() != null
         || exists(sql(), "SELECT 1 FROM " + ITEM + " WHERE transfer_id=?", transferId))
       throw unavailable();
     Record retained = requireCompleted(transferId);
+    var current = CanonicalGameplayRegionRuntimeStatusRepository.toStatus(retained);
+    boolean matches =
+        allowCommittedProgress ? isCurrentSuccessorStatus(status, current) : status.equals(current);
     if (retained.get("incarnation_digest") != null
-        || !status.equals(CanonicalGameplayRegionRuntimeStatusRepository.toStatus(retained))
+        || !matches
         || exists(
             sql(),
             "SELECT 1" + PENDING + " AND e.selected_owner_fence<=?",
@@ -447,6 +451,17 @@ final class CanonicalGameplayRegionOwnerTransferRepository
   }
 
   record CompletedTransfer(CanonicalGameplayRegionRuntimeStatus status, String incarnationDigest) {}
+
+  static boolean isCurrentSuccessorStatus(
+      CanonicalGameplayRegionRuntimeStatus expected, CanonicalGameplayRegionRuntimeStatus current) {
+    return !expected.paused()
+        && !current.paused()
+        && sourceDigest(expected).equals(sourceDigest(current))
+        && (current.lastCommittedTickId() > expected.lastCommittedTickId()
+            || current.lastCommittedTickId() == expected.lastCommittedTickId()
+                && Objects.equals(
+                    current.lastCommittedTickBatchId(), expected.lastCommittedTickBatchId()));
+  }
 
   private List<Item> readOrdinalPage(
       UUID transferId, long afterOrdinal, Function<DSLContext, Record> transferRead) {
@@ -1674,6 +1689,21 @@ final class CanonicalGameplayRegionOwnerTransferRepository
       this.incarnationDigest = incarnationDigest;
       this.round = round;
       this.freshness = freshness;
+    }
+
+    void requireCapturedOriginal(DSLContext transaction, FrozenOriginal original) {
+      if (round == null
+          || !transferId.equals(original.transferId())
+          || !exists(
+              transaction,
+              "SELECT 1 FROM "
+                  + ITEM
+                  + " WHERE transfer_id=? AND execution_digest=? AND candidate_digest=?",
+              transferId,
+              original.executionDigest(),
+              digest(original.candidate().canonicalBytes()))) {
+        throw unavailable();
+      }
     }
 
     void requireFresh() {

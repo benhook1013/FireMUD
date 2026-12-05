@@ -26,8 +26,10 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAccountIndexMember;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIssuerIndexObligation;
@@ -36,6 +38,8 @@ import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseCl
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.AdditionalAnswers;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.testcontainers.containers.GenericContainer;
@@ -304,8 +308,171 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     verifyNoInteractions(accountClient);
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void finalRegionProofDoesNotReadEntityAfterTheRetainedWallExpiry(boolean expiresAfterFirstRead)
+      throws Exception {
+    var committed = commitOriginalForRegionProof();
+    var now = new AtomicReference<>(CLOCK.instant());
+    var wallClock = mock(Clock.class);
+    when(wallClock.instant()).thenAnswer(ignored -> now.get());
+    var wallExpiry = now.get().plusSeconds(4);
+    var deadline =
+        OperationDeadline.start(wallClock, Long.MAX_VALUE).withWallLimit(wallClock, wallExpiry);
+    var entityReads = new AtomicInteger();
+    sources.beforeEntityReply =
+        () -> {
+          entityReads.incrementAndGet();
+          if (expiresAfterFirstRead) now.set(wallExpiry);
+        };
+    if (!expiresAfterFirstRead) now.set(wallExpiry);
+
+    assertThatThrownBy(() ->
+            regionBinding
+                .owner()
+                .revalidateOriginalNewFinalBinding(
+                    regionBinding.installation(), committed, deadline, wallClock))
+        .isInstanceOf(RuntimeException.class);
+    assertThat(entityReads).hasValue(expiresAfterFirstRead ? 1 : 0);
+    assertThat(deadline.isExpired()).isFalse();
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void finalRegionProofRefusesLossOfAuthorityDuringSecondEntityReadAndKeepsReceipt(
+      boolean pauseWithLiveGrant) throws Exception {
+    var committed = commitOriginalForRegionProof();
+    var receipt = committed.finalReceipt().orElseThrow();
+
+    var installation = regionBinding.installation();
+    byte[] grantKey = ascii(installation.grant.key());
+    byte[] originalGrant = admin.get(grantKey);
+    assertThat(originalGrant).isNotEmpty();
+    var entityReads = new AtomicInteger();
+    var pausedRows = new AtomicInteger();
+    sources.beforeEntityReply =
+        () -> {
+          if (entityReads.incrementAndGet() != 2) return;
+          if (pauseWithLiveGrant) {
+            pausedRows.set(
+                fixture
+                    .dsl()
+                    .execute(
+                        "UPDATE game_session_region_runtime_status SET paused = TRUE"
+                            + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
+                        installation.source.tenantId(),
+                        installation.source.gameInstanceId(),
+                        installation.source.regionId()));
+          } else {
+            admin.pexpire(grantKey, 0);
+          }
+        };
+
+    assertThatThrownBy(() ->
+            regionBinding
+                .owner()
+                .revalidateOriginalNewFinalBinding(
+                    installation, committed, OperationDeadline.start(CLOCK, deadline()), CLOCK))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage(
+            pauseWithLiveGrant
+                ? "Canonical Game Session region owner requires current exact assignment and lease evidence"
+                : "Canonical Game Session region lease is unavailable");
+    assertThat(entityReads.get()).isEqualTo(2);
+    if (pauseWithLiveGrant) {
+      assertThat(pausedRows.get()).isEqualTo(1);
+      assertThat(admin.get(grantKey)).containsExactly(originalGrant);
+    } else {
+      assertThat(admin.get(grantKey)).isNull();
+    }
+    assertThat(inventory.readOriginalNewFinalAdmissionSource(decision).finalReceipt())
+        .contains(receipt);
+  }
+
   @Test
-  void finalRegionProofRefusesGrantLostDuringSecondEntityReadAndKeepsReceipt() throws Exception {
+  void transferredOriginalRecheckAllowsSameSuccessorToCommitATickDuringReadback() throws Exception {
+    var committed = commitOriginalForRegionProof();
+    var original = regionBinding.installation();
+    var transferRepository =
+        new CanonicalGameplayRegionOwnerTransferRepository(fixture.dsl(), CLOCK, tags);
+    var transfer =
+        new CanonicalGameplayRegionOwnerTransferCoordinator(
+            fixture.dsl(),
+            CLOCK,
+            transferRepository,
+            capacityOwner(),
+            new CanonicalGameplayControlledRegionTransferObservationFixture()
+                .receiver(transferRepository, tags));
+    var duringIncarnationRead = new AtomicReference<Runnable>();
+    var successor =
+        CanonicalGameplayRegionLeaseOwnerFactory.compose(
+            fixture.dsl(),
+            ownerClient,
+            ownerUri,
+            catalog,
+            scope -> {
+              var advance = duringIncarnationRead.getAndSet(null);
+              if (advance != null) advance.run();
+              return original.incarnation;
+            },
+            sources.resolver,
+            new RuntimeIdentity(
+                "game-session-service",
+                "tick-progress-successor",
+                "localhost",
+                CLOCK.instant(),
+                "test",
+                "test",
+                "controlled-image"),
+            Duration.ofSeconds(30),
+            CLOCK);
+    assertThat(admin.pexpire(ascii(original.grant.key()), 0)).isTrue();
+    var installed =
+        successor.installForTransition(
+            null, original.transitionId, sources.request, transfer, deadline());
+    assertThat(installed.status.lastCommittedTickId()).isEqualTo(-1L);
+    var source = installed.source;
+    var meta =
+        ascii(
+            CanonicalGameplayRegionRedisKeys.meta(
+                source.tenantId(), source.gameInstanceId(), source.regionId()));
+    var updatedRows = new AtomicInteger();
+    duringIncarnationRead.set(() -> {
+      admin.hset(
+          meta,
+          Map.of(
+              ascii("current_tick_id"), ascii("0"),
+              ascii("current_tick_state"), ascii("APPLIED"),
+              ascii("current_tick_terminal_at_ms"), ascii(Long.toString(CLOCK.millis()))));
+      updatedRows.set(
+          fixture
+              .dsl()
+              .execute(
+                  "UPDATE game_session_region_runtime_status"
+                      + " SET last_committed_tick_id = 0, last_committed_tick_batch_id = 'batch-0'"
+                      + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
+                  source.tenantId(),
+                  source.gameInstanceId(),
+                  source.regionId()));
+    });
+
+    successor.requireCurrentTransferredOriginal(
+        installed, committed, OperationDeadline.start(CLOCK, deadline()));
+
+    assertThat(updatedRows).hasValue(1);
+    var current =
+        new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl())
+            .find(source)
+            .orElseThrow();
+    assertThat(current.lastCommittedTickId()).isZero();
+    assertThat(current.executorFence()).isEqualTo(installed.status.executorFence());
+    assertThat(current.leaseTokenCorrelation()).isEqualTo(installed.status.leaseTokenCorrelation());
+    assertThat(inventory.readOriginalNewFinalAdmissionSource(decision).finalReceipt())
+        .isEqualTo(committed.finalReceipt());
+  }
+
+  private CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
+      commitOriginalForRegionProof() throws Exception {
     repairAccountMember();
     bridge();
     var source = inventory.readOriginalNewFinalAdmissionSource(decision);
@@ -321,28 +488,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
       assertThat(inventory.commitOriginalNewFinalAdmission(readback).status())
           .isEqualTo(CanonicalGameplayBindingTransitionSnapshot.Status.COMMITTED);
     }
-    var committed = inventory.readOriginalNewFinalAdmissionSource(decision);
-    var receipt = committed.finalReceipt().orElseThrow();
-
-    var installation = regionBinding.installation();
-    byte[] grantKey = ascii(installation.grant.key());
-    var entityReads = new java.util.concurrent.atomic.AtomicInteger();
-    sources.beforeEntityReply =
-        () -> {
-          if (entityReads.incrementAndGet() == 2) admin.pexpire(grantKey, 0);
-        };
-
-    assertThatThrownBy(() ->
-            regionBinding
-                .owner()
-                .revalidateOriginalNewFinalBinding(
-                    installation, committed, OperationDeadline.start(CLOCK, deadline())))
-        .isInstanceOf(IllegalStateException.class)
-        .hasMessage("Canonical Game Session region lease is unavailable");
-    assertThat(entityReads.get()).isEqualTo(2);
-    assertThat(admin.get(grantKey)).isNull();
-    assertThat(inventory.readOriginalNewFinalAdmissionSource(decision).finalReceipt())
-        .contains(receipt);
+    return inventory.readOriginalNewFinalAdmissionSource(decision);
   }
 
   @Test
@@ -374,7 +520,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                 .revalidateOriginalNewFinalBinding(
                     regionBinding.installation(),
                     source,
-                    OperationDeadline.start(CLOCK, deadline()));
+                    OperationDeadline.start(CLOCK, deadline()),
+                    CLOCK);
         assertThat(currentness.proof()).isNotNull();
         assertThat(currentness.grantDeadline().isExpired()).isFalse();
         assertThat(background.availablePermits()).isZero();
@@ -418,7 +565,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                       .revalidateOriginalNewFinalBinding(
                           regionBinding.installation(),
                           source,
-                          OperationDeadline.start(CLOCK, wallCutoff).withLimit(cutoff));
+                          OperationDeadline.start(CLOCK, wallCutoff).withLimit(cutoff),
+                          CLOCK);
                 } finally {
                   remainingAtReturn.set(cutoff.timeRemaining(TimeUnit.MILLISECONDS));
                   var worldDeadline = sources.dispatchedWorldReadDeadline;

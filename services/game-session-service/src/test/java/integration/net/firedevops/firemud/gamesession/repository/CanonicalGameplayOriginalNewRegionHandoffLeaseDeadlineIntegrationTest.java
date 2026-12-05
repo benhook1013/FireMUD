@@ -941,16 +941,15 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     String beforeSql = sqlImage();
     Map<String, String> beforeRedis = physicalImage();
     sources.withholdWorldRead = stalledRead;
-    Duration handoffBudget = Duration.ofMillis(1500);
-    var handoffStarted = Deadline.after(0, TimeUnit.NANOSECONDS);
-    long handoffDeadline = CLOCK.millis() + handoffBudget.toMillis();
-    var originalCutoff = handoffStarted.offset(handoffBudget.toNanos(), TimeUnit.NANOSECONDS);
+    var originalCutoff = Deadline.after(1_500, TimeUnit.MILLISECONDS);
+    long handoffDeadline = CLOCK.millis() + 5_000L;
     var watchdog = Deadline.after(3500, TimeUnit.MILLISECONDS);
     // Spend part of the original budget before dispatch to distinguish a reset from propagation.
     Thread.sleep(Duration.ofMillis(150));
     var workers = Executors.newVirtualThreadPerTaskExecutor();
     var callerReturned = new java.util.concurrent.atomic.AtomicReference<Deadline>();
-    try (var context = Context.ROOT.withCancellation()) {
+    try (var deadlineScheduler = Executors.newSingleThreadScheduledExecutor();
+        var context = Context.ROOT.withDeadline(originalCutoff, deadlineScheduler)) {
       var handoff =
           workers.submit(
               context.wrap(() -> {
@@ -993,16 +992,9 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
         .as("handoff caller returns by the original cutoff plus scheduling allowance")
         .isNotNull()
         .isLessThanOrEqualTo(originalCutoff.offset(250, TimeUnit.MILLISECONDS));
-    var dispatched = sources.dispatchedWorldReadDeadline;
-    assertThat(dispatched).isNotNull();
-    assertThat(
-            dispatched.compareTo(
-                originalCutoff.offset(25, java.util.concurrent.TimeUnit.MILLISECONDS)))
-        .as("outgoing World RPC deadline honors the original handoff cutoff")
-        .isLessThanOrEqualTo(0);
-    assertThat(dispatched.compareTo(originalCutoff.offset(-100, TimeUnit.MILLISECONDS)))
-        .as("outgoing World RPC preserves the original remaining handoff window")
-        .isGreaterThanOrEqualTo(0);
+    assertThat(sources.dispatchedWorldReadDeadline)
+        .as("outgoing World RPC inherits the caller's monotonic cutoff")
+        .isEqualTo(originalCutoff);
     assertThat(sqlImage()).isEqualTo(beforeSql);
     assertThat(physicalImage()).isEqualTo(beforeRedis);
     assertThat(admin.get(regionLeaseKey)).isNull();
@@ -1059,10 +1051,10 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     var locked = new CountDownLatch(1);
     var completed = new CountDownLatch(1);
     var reads = new AtomicInteger();
-    var originalMonotonicCutoff = new java.util.concurrent.atomic.AtomicReference<Deadline>();
     var inventoryMonotonicCutoff = new java.util.concurrent.atomic.AtomicReference<Deadline>();
     var workers = Executors.newVirtualThreadPerTaskExecutor();
-    try (var context = Context.ROOT.withCancellation();
+    try (var deadlineScheduler = Executors.newSingleThreadScheduledExecutor();
+        var context = Context.ROOT.withCancellation();
         var lock =
             java.sql.DriverManager.getConnection(
                 POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
@@ -1142,13 +1134,13 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
               CLOCK,
               true);
       admin.pexpire(ascii(original.grant.key()), 0);
-      try {
+      var originalMonotonicCutoff = Deadline.after(4_000, TimeUnit.MILLISECONDS);
+      try (var handoffContext = context.withDeadline(originalMonotonicCutoff, deadlineScheduler)) {
         var handoff =
             workers.submit(
-                context.wrap(() -> {
+                handoffContext.wrap(() -> {
                   long started = System.nanoTime();
-                  long handoffDeadline = CLOCK.millis() + 4000;
-                  originalMonotonicCutoff.set(Deadline.after(4_000, TimeUnit.MILLISECONDS));
+                  long handoffDeadline = CLOCK.millis() + 8_000L;
                   assertThatThrownBy(() ->
                           successor.installForTransition(
                               null,
@@ -1173,12 +1165,12 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
             .as("PostgreSQL returned the PID of the selected blocked inventory read")
             .isPositive();
         assertThat(inventoryMonotonicCutoff.get())
-            .isNotNull()
-            .isLessThanOrEqualTo(originalMonotonicCutoff.get().offset(25, TimeUnit.MILLISECONDS));
+            .as("the blocked SQL read inherits the caller's monotonic cutoff")
+            .isEqualTo(originalMonotonicCutoff);
         awaitBackendReadStopped(
             blockedBackendPid,
             "game_session_canonical_binding_inventory_clock",
-            originalMonotonicCutoff.get().offset(650, TimeUnit.MILLISECONDS));
+            originalMonotonicCutoff.offset(650, TimeUnit.MILLISECONDS));
         assertThat(TimeUnit.NANOSECONDS.toMillis(handoff.get(6, TimeUnit.SECONDS)))
             .as("four-second handoff cutoff plus 650 ms scheduling allowance")
             .isLessThanOrEqualTo(4650);
@@ -1543,11 +1535,16 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 calls,
                 redisReply,
                 dispatchedAt));
+    var worker = Executors.newVirtualThreadPerTaskExecutor();
     try (var credential =
             new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
         var raw = credential.template();
         var template = raw.bindCapacityExecution(controlledCapacity);
-        var worker = Executors.newSingleThreadExecutor()) {
+        AutoCloseable stopWorker =
+            () -> {
+              worker.shutdownNow();
+              assertThat(worker.awaitTermination(2, TimeUnit.SECONDS)).isTrue();
+            }) {
       var account = controlledAccountOpen();
       var issuer = issuerOpen();
       long frozenDeadline = CLOCK.millis() + 5000L;
@@ -1616,8 +1613,8 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
             .containsExactly(ascii("FENCED_INDETERMINATE"));
       } finally {
         cancelled.set(true);
-        old.cancel(true);
         release.countDown();
+        old.cancel(true);
       }
     }
   }

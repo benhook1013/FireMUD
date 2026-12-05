@@ -48,6 +48,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -465,6 +466,7 @@ class AccountTenantCapacityClientMtlsTest {
     var outcomeReads = new AtomicInteger();
     var requestedReservationMillis = new AtomicLong();
     var requestedOutcomeMillis = new AtomicLong();
+    var channelFactory = new CallOptionsCapturingChannelFactory();
     var now = new AtomicReference<>(CapacityAdmissionTestFixture.NOW);
     var clock = mock(Clock.class);
     when(clock.instant()).thenAnswer(ignored -> now.get());
@@ -530,7 +532,7 @@ class AccountTenantCapacityClientMtlsTest {
         client(
             server,
             pki.clientProperties(directory, pki.identity("client")),
-            new GrpcChannelFactory(),
+            channelFactory,
             clock)) {
       client.init();
       assertThatThrownBy(() -> client.commit(request, deadline()))
@@ -552,7 +554,21 @@ class AccountTenantCapacityClientMtlsTest {
       assertThat(commits).hasValue(1);
       assertThat(reservationReads).hasValue(1);
       assertThat(outcomeReads).hasValue(reservationForbidden ? 0 : 1);
-      if (!reservationForbidden) {
+      var reservationDeadline =
+          channelFactory.capturedDeadlines.get(
+              AccountServiceGrpc.getReadTenantCapacityAdmissionReservationMethod()
+                  .getFullMethodName());
+      var outcomeDeadline =
+          channelFactory.capturedDeadlines.get(
+              AccountServiceGrpc.getReadTenantCapacityAdmissionOutcomeMethod().getFullMethodName());
+      assertThat(reservationDeadline).isNotNull();
+      if (reservationForbidden) {
+        assertThat(outcomeDeadline).isNull();
+      } else {
+        assertThat(outcomeDeadline).isNotNull();
+        assertThat(reservationDeadline.isBefore(outcomeDeadline))
+            .as("the outcome fallback did not renew the reservation read deadline")
+            .isFalse();
         assertThat(requestedOutcomeMillis.get()).isPositive().isLessThanOrEqualTo(5_000);
         if (wallCorrectionMillis > 0) {
           assertThat(requestedReservationMillis.get()).isGreaterThan(1_500);
@@ -960,6 +976,45 @@ class AccountTenantCapacityClientMtlsTest {
       assertThat(channelFactory.callsCreated).hasValue(1);
       assertThat(bodies).hasValue(0);
       assertThat(calls).hasValue(0);
+    } finally {
+      stop(server);
+    }
+  }
+
+  @Test
+  void creatingRpcUsesRemainingWallBudgetAfterSendClaim() throws Exception {
+    var calls = new AtomicInteger();
+    var server = server("account", calls, false);
+    var channelFactory = new CallOptionsCapturingChannelFactory();
+    var request = CapacityAdmissionTestFixture.playerRequest();
+    var now = new AtomicReference<>(request.evidence().expiresAt().minusSeconds(4));
+    var clock = mock(Clock.class);
+    when(clock.instant()).thenAnswer(ignored -> now.get());
+    when(clock.millis()).thenAnswer(ignored -> now.get().toEpochMilli());
+    long cutoff = now.get().plusSeconds(3).toEpochMilli();
+    var operation = testDeadline(new AtomicLong()).withWallLimit(clock, cutoff);
+    try (var client =
+        client(
+            server,
+            pki.clientProperties(directory, pki.identity("client")),
+            channelFactory,
+            clock)) {
+      client.init();
+      var result =
+          client.commitWithOwnedSendBoundary(
+              request,
+              operation,
+              claimDeadline -> {
+                assertThat(claimDeadline.remainingNanos()).isEqualTo(TimeUnit.SECONDS.toNanos(3));
+                now.updateAndGet(value -> value.plusMillis(1_500));
+                return new AccountTenantCapacityClient.SendClaim(
+                    AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW, ignored -> {});
+              });
+      assertThat(result.identity()).isEqualTo(request.identity());
+      assertThat(calls).hasValue(1);
+      var rpcDeadline = channelFactory.capturedDeadline.get();
+      assertThat(rpcDeadline).isNotNull();
+      assertThat(rpcDeadline.timeRemaining(TimeUnit.MILLISECONDS)).isEqualTo(1_500);
     } finally {
       stop(server);
     }
@@ -2307,6 +2362,7 @@ class AccountTenantCapacityClientMtlsTest {
 
   private static final class CallOptionsCapturingChannelFactory extends GrpcChannelFactory {
     private final AtomicReference<Deadline> capturedDeadline = new AtomicReference<>();
+    private final Map<String, Deadline> capturedDeadlines = new ConcurrentHashMap<>();
     private final AtomicInteger callsCreated = new AtomicInteger();
     private Runnable beforeNewCall;
     private Runnable afterCallStart;
@@ -2348,7 +2404,10 @@ class AccountTenantCapacityClientMtlsTest {
     public <RequestT, ResponseT> ClientCall<RequestT, ResponseT> newCall(
         MethodDescriptor<RequestT, ResponseT> methodDescriptor, CallOptions callOptions) {
       capture.callsCreated.incrementAndGet();
-      capture.capturedDeadline.set(callOptions.getDeadline());
+      var deadline = callOptions.getDeadline();
+      capture.capturedDeadline.set(deadline);
+      if (deadline != null)
+        capture.capturedDeadlines.put(methodDescriptor.getFullMethodName(), deadline);
       if (capture.beforeNewCall != null) capture.beforeNewCall.run();
       var call = delegate.newCall(methodDescriptor, callOptions);
       if (capture.afterCallStart == null

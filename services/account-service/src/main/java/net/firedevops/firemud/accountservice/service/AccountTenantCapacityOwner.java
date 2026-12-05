@@ -237,18 +237,20 @@ public final class AccountTenantCapacityOwner {
           .start(() -> {
             T value;
             try {
-              Context previous = work.attach();
               try {
-                value = transaction.get();
+                Context previous = work.attach();
+                try {
+                  value = transaction.get();
+                } finally {
+                  work.detach(previous);
+                }
               } finally {
-                work.detach(previous);
+                // Spring owns the connection until execute returns, including late rollback/close.
+                RETAINED_ADMISSION_READ_SLOTS.release();
               }
             } catch (RuntimeException | Error failure) {
               result.completeExceptionally(failure);
               return;
-            } finally {
-              // Spring owns this connection until execute returns, including late rollback/close.
-              RETAINED_ADMISSION_READ_SLOTS.release();
             }
             result.complete(value);
           });

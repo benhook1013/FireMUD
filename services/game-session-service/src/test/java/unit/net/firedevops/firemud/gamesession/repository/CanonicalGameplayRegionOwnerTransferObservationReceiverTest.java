@@ -97,15 +97,14 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
     fixture.controlledTickerMillis = new AtomicLong();
     var receiver = fixture.receiver();
     var transfer = fixture.original;
-    long startedAt = System.nanoTime();
     var first =
         receiver.observeForRegionOwnerTransfer(
             transfer.transferId(), transfer.targetOrdinal(), NOW + 60_000L);
-    long elapsedMillis = (System.nanoTime() - startedAt + 999_999L) / 1_000_000L;
     var second =
         receiver.observeForRegionOwnerTransfer(
             transfer.transferId(), transfer.targetOrdinal(), NOW + 60_000L);
-    assertThat(first.expiresAtEpochMillis()).isBetween(NOW + 2_000L - elapsedMillis, NOW + 2_000L);
+    assertThat(first.expiresAtEpochMillis()).isEqualTo(NOW + 2_000L);
+    assertThat(second.expiresAtEpochMillis()).isEqualTo(NOW + 2_000L);
     assertThat(second.observationNonce()).isNotEqualTo(first.observationNonce());
     assertThat(second.incarnationDigest()).isEqualTo(first.incarnationDigest());
   }
@@ -495,6 +494,24 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
   }
 
   @Test
+  void observationExpiringDuringTheSecondSourceReadIsRejected() {
+    var fixture = new Fixture();
+    fixture.ttl = Duration.ofSeconds(3);
+    fixture.onSourceRead =
+        () -> {
+          if (fixture.sourceReads.get() == 2) {
+            fixture.now.set(NOW + fixture.ttl.toMillis());
+          }
+        };
+    assertThatThrownBy(() -> fixture.observe(NOW + 5_000L))
+        .isInstanceOf(
+            CanonicalGameplayProtectedIncarnationReceiver.ObservationRejectedException.class)
+        .hasMessage("Protected observation is expired or out of window");
+    assertThat(fixture.sourceReads).hasValue(2);
+    assertThat(fixture.channelCalls).hasValue(1);
+  }
+
+  @Test
   void futureObservationAtReceiptSkipsReloadEvenIfClockCouldCatchUp() {
     var fixture = new Fixture();
     fixture.mutation = root -> root.put("observationObservedAtEpochMillis", NOW + 1L);
@@ -650,6 +667,12 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
       // time for a delayed test worker to enter the channel stall before exercising the cutoff.
       long requestedMillis = 3_000L;
       long deadline = NOW + requestedMillis;
+      var callerStartedNanos = new AtomicLong();
+      var projectionToleranceMillis = new AtomicLong();
+      fixture.onSourceRead =
+          () ->
+              projectionToleranceMillis.set(
+                  TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - callerStartedNanos.get()) + 1L);
       var admittedDeadline = new AtomicReference<io.grpc.Deadline>();
       fixture.beforeObservation = budget -> admittedDeadline.set(budget.operationDeadline());
       var stopped = new java.util.concurrent.CompletableFuture<io.grpc.Deadline>();
@@ -657,6 +680,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
           Thread.ofVirtual()
               .unstarted(() -> {
                 try {
+                  callerStartedNanos.set(System.nanoTime());
                   fixture.observe(deadline);
                   stopped.completeExceptionally(
                       new AssertionError("Stalled observation returned a result"));
@@ -673,9 +697,10 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
       assertThat(entered.await(2, TimeUnit.SECONDS))
           .as("the resource worker reaches the controlled channel stall within the setup window")
           .isTrue();
+      // The projection can lose the measured setup time and a whole-millisecond rounding.
       assertThat(fixture.admittedCutoffMillis.get())
-          .isGreaterThan(NOW)
-          .isLessThanOrEqualTo(deadline);
+          .as("the source inherits the requested observation cutoff")
+          .isBetween(deadline - projectionToleranceMillis.get(), deadline);
       var cutoff = admittedDeadline.get();
       var readCutoff = fixture.readDeadline.get();
       assertThat(readCutoff.isBefore(cutoff.offset(-125, TimeUnit.MILLISECONDS))).isFalse();
