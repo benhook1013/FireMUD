@@ -445,7 +445,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
     var candidate = requireSource(source);
     requireExecutionBinding(source, execution);
     var assignment =
-        tenantTags.readAssignmentForRetainedCapacityExecution(execution.transitionId());
+        tenantTags.readAssignmentForRetainedCapacityExecution(
+            execution.transitionId(), execution.request().targetNamespace());
     requireAssignment(assignment, candidate);
     String accountKey =
         ACCOUNT_PREFIX
