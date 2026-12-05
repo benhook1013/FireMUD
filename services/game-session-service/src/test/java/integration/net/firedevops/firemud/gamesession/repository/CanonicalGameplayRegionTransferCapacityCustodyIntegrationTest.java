@@ -1840,7 +1840,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                       admission_attempt_id, tenant_id, request_id, admission_id, capacity_rearm_fence,
                       mutation_digest, candidate_digest, selected_owner_id, selected_owner_fence,
                       reserved_binding_bytes, account_send_state, account_send_evidence_expires_at)
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1048576, 'UNCLAIMED', ?)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1048576, 'UNCLAIMED', CAST(? AS timestamptz))
                   """,
                   later.request().admissionAttemptId(),
                   laterIdentity.tenantId(),
@@ -1856,8 +1856,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           .isInstanceOfSatisfying(
               org.jooq.exception.DataAccessException.class,
               failure -> {
-                assertThat(failure.sqlState()).isEqualTo("23514");
                 assertThat(failure).hasMessageContaining("Capacity evidence budget is exhausted");
+                assertThat(failure.sqlState()).isEqualTo("23514");
               });
       assertThatThrownBy(() -> proof.precharge(later)).isInstanceOf(IllegalStateException.class);
       var denial = UUID.randomUUID();
