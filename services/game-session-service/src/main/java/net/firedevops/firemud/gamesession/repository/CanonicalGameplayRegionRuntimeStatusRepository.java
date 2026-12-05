@@ -102,7 +102,7 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
       return dsl.transactionResult(configuration -> {
         DSLContext transaction = DSL.using(configuration);
         transaction.execute("SET TRANSACTION READ ONLY");
-        installationBudget.boundReadOnlyTransaction(transaction);
+        installationBudget.boundPostgresReadTransaction(transaction);
         return transaction.fetchOne(query, parameters);
       });
     } catch (DataAccessException failure) {

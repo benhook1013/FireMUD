@@ -1063,7 +1063,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
           .transactionResult(configuration -> {
             DSLContext transaction = DSL.using(configuration);
             transaction.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
-            budget.boundReadOnlyTransaction(transaction);
+            budget.boundPostgresReadTransaction(transaction);
             return read.apply(transaction);
           });
     } catch (DataAccessException failure) {
