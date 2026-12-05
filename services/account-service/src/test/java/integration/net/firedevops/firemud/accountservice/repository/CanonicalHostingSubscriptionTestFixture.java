@@ -394,11 +394,19 @@ public final class CanonicalHostingSubscriptionTestFixture {
       AccountHostingSubscriptionLifecycleRepository lifecycle,
       Instant providerSubscriptionCreatedAt) {
     return prepareFirstInvoiceWithCaptureTime(
-        checkoutDirectory, source, dsl, transaction, creation, instrument, providerId, clock,
-        lifecycle, () -> providerSubscriptionCreatedAt);
+        checkoutDirectory,
+        source,
+        dsl,
+        transaction,
+        creation,
+        instrument,
+        providerId,
+        clock,
+        lifecycle,
+        () -> providerSubscriptionCreatedAt);
   }
 
-  static FirstInvoiceCheckout prepareFirstInvoiceWithCaptureTime(
+  public static FirstInvoiceCheckout prepareFirstInvoiceWithCaptureTime(
       Path checkoutDirectory,
       DataSource source,
       DSLContext dsl,
