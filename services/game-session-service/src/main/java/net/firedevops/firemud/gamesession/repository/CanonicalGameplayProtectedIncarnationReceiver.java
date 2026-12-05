@@ -321,21 +321,22 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
       CurrentContext before,
       java.util.function.Supplier<CurrentContext> reload,
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    OperationDeadline admitted = budget == null ? null : budget.deadline();
-    // Anchor the local observation lifetime before sampling the signed wall timestamp.
-    Deadline issuedMonotonic = Deadline.after(0, TimeUnit.NANOSECONDS);
+    long ttlMillis = trustedConfiguration.observationTtlMillis();
+    // Anchor the observation lifetime on the admitted operation ticker before reading the wall.
+    var bounded =
+        budget == null ? null : budget.deadline().withElapsedLimit(Duration.ofMillis(ttlMillis));
+    Deadline observationDeadline =
+        bounded == null
+            ? Deadline.after(ttlMillis, TimeUnit.MILLISECONDS)
+            : bounded.toGrpcDeadline();
     long issuedAt = clock.millis();
     if (issuedAt <= 0L) {
       throw new ObservationUnavailableException("Protected observation clock is unavailable");
     }
     long expiresAt;
-    Deadline observationDeadline =
-        issuedMonotonic.offset(trustedConfiguration.observationTtlMillis(), TimeUnit.MILLISECONDS);
     try {
-      expiresAt = Math.addExact(issuedAt, trustedConfiguration.observationTtlMillis());
-      if (admitted != null) {
-        var bounded = admitted.withLimit(observationDeadline);
-        observationDeadline = bounded.toGrpcDeadline();
+      expiresAt = Math.addExact(issuedAt, ttlMillis);
+      if (bounded != null) {
         expiresAt = Math.min(expiresAt, bounded.toEpochCutoff(clock));
       }
     } catch (ArithmeticException | IllegalStateException invalid) {
