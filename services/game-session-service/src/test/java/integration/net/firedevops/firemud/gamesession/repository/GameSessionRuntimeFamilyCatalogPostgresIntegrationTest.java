@@ -2016,9 +2016,24 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           .hasSize(guards.size() + 4)
           .containsAllEntriesOf(guards)
           .containsKeys(
-              "game_session_canonical_binding_transition.gs_original_capacity_abort_guard",
               "game_session_region_owner_transfer_item.gs_region_dispatch_prepare_guard",
               "game_session_region_owner_transfer_item.gs_region_dispatch_apply_guard")
+          .hasEntrySatisfying(
+              "game_session_canonical_binding_transition.gs_original_capacity_abort_guard",
+              guard -> {
+                assertThat(guard).endsWith(":O");
+                var shape =
+                    guard
+                        .toLowerCase(java.util.Locale.ROOT)
+                        .replace("::text", "")
+                        .replaceAll("[\\s()]", "");
+                assertThat(shape)
+                    .startsWith("createtriggergs_original_capacity_abort_guardafterupdateon")
+                    .contains(
+                        "foreachrowwhenold.status='provisional'andnew.status='aborted'"
+                            + "andold.original_new_candidate_digestisnotnull",
+                        "executefunctionguard_gs_original_capacity_abort");
+              })
           .hasEntrySatisfying(
               "game_session_region_owner_transfer_item.gs_region_active_predecessor_guard",
               guard -> assertThat(guard).endsWith(":O"));
