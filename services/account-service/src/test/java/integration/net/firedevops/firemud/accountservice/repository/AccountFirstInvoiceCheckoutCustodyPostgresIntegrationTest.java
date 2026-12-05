@@ -289,7 +289,9 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
             .execute(status -> fixture.lifecycleRepository().readProviderDispatch(prepared));
     assertThat(dispatch).isNotNull();
     var observedAt =
-        fixture.jdbc().queryForObject("SELECT clock_timestamp()", OffsetDateTime.class).toInstant();
+        java.util.Objects.requireNonNull(
+                fixture.jdbc().queryForObject("SELECT clock_timestamp()", OffsetDateTime.class))
+            .toInstant();
     String suffix = creation.subscriptionId().toString().replace("-", "");
     var observation = mock(Observation.class);
     when(observation.providerSubscriptionId()).thenReturn(fixture.providerId());
