@@ -468,6 +468,126 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         .hasMessageContaining("billing reauthentication window must exceed");
   }
 
+  @Test
+  void freshBillingReauthenticationChecksPayableOwnerBeforePrimaryProof()
+      throws com.stripe.exception.StripeException {
+    var invoice = signedCandidate().invoice();
+    var liveService = serviceAt(invoice.expiresAt().minusSeconds(60));
+    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+    when(actor.accountId()).thenReturn(invoice.ownerAccountId());
+    when(actors.withCurrentAccount(eq("bearer"), any()))
+        .thenAnswer(call -> {
+          Function<AccountControlUiActorService.AccountAuthenticatedActor, Object> action =
+              call.getArgument(1);
+          return action.apply(actor);
+        });
+    when(payments.requireOwner(invoice.subscriptionId(), invoice.ownerAccountId()))
+        .thenReturn(invoice);
+    when(provider.confirmationTransportBudget()).thenReturn(Duration.ofSeconds(7));
+    var effective = mock(AccountRecentReauthenticationPolicy.Effective.class);
+    when(effective.recentAgeSeconds()).thenReturn(60L);
+    when(effective.maxClockSkewSeconds()).thenReturn(0L);
+    var evidence = mock(AccountRecentReauthenticationEvidence.class);
+    UUID evidenceId = UUID.randomUUID();
+    when(evidence.evidenceId()).thenReturn(evidenceId);
+    when(reauthentication.reauthenticate(any(), any()))
+        .thenAnswer(call -> {
+          Consumer<AccountRecentReauthenticationPolicy.Effective> check = call.getArgument(1);
+          check.accept(effective);
+          return evidence;
+        });
+
+    assertThat(
+            liveService.reauthenticate(
+                "bearer",
+                invoice.subscriptionId(),
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                "person@example.test",
+                "test-only-secret"))
+        .isEqualTo(evidenceId);
+
+    verify(payments).requireReauthenticationEligible(invoice, invoice.ownerAccountId());
+    verify(provider, never()).confirm(any(), any(), any());
+  }
+
+  @Test
+  void settledInvoiceRefusesFreshBillingReauthenticationAtPrePrimaryCheck()
+      throws com.stripe.exception.StripeException {
+    var invoice = signedCandidate().invoice();
+    var liveService = serviceAt(invoice.expiresAt().minusSeconds(60));
+    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+    when(actor.accountId()).thenReturn(invoice.ownerAccountId());
+    when(actors.withCurrentAccount(eq("bearer"), any()))
+        .thenAnswer(call -> {
+          Function<AccountControlUiActorService.AccountAuthenticatedActor, Object> action =
+              call.getArgument(1);
+          return action.apply(actor);
+        });
+    when(payments.requireOwner(invoice.subscriptionId(), invoice.ownerAccountId()))
+        .thenReturn(invoice);
+    when(provider.confirmationTransportBudget()).thenReturn(Duration.ofSeconds(7));
+    var effective = mock(AccountRecentReauthenticationPolicy.Effective.class);
+    when(effective.recentAgeSeconds()).thenReturn(60L);
+    when(effective.maxClockSkewSeconds()).thenReturn(0L);
+    var refusal = new IllegalStateException("First invoice is no longer payable");
+    when(reauthentication.reauthenticate(any(), any()))
+        .thenAnswer(call -> {
+          Consumer<AccountRecentReauthenticationPolicy.Effective> check = call.getArgument(1);
+          check.accept(effective);
+          return null;
+        });
+    org.mockito.Mockito.doThrow(refusal)
+        .when(payments)
+        .requireReauthenticationEligible(invoice, invoice.ownerAccountId());
+
+    assertThatThrownBy(() ->
+            liveService.reauthenticate(
+                "bearer",
+                invoice.subscriptionId(),
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                "person@example.test",
+                "test-only-secret"))
+        .isSameAs(refusal);
+    verify(payments).requireReauthenticationEligible(invoice, invoice.ownerAccountId());
+    verify(provider, never()).confirm(any(), any(), any());
+  }
+
+  @Test
+  void exactBillingReauthenticationReplayKeepsItsExistingReplayPath() {
+    var invoice = signedCandidate().invoice();
+    var liveService = serviceAt(invoice.expiresAt().minusSeconds(60));
+    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+    when(actor.accountId()).thenReturn(invoice.ownerAccountId());
+    when(actors.withCurrentAccount(eq("bearer"), any()))
+        .thenAnswer(call -> {
+          Function<AccountControlUiActorService.AccountAuthenticatedActor, Object> action =
+              call.getArgument(1);
+          return action.apply(actor);
+        });
+    when(payments.requireOwner(invoice.subscriptionId(), invoice.ownerAccountId()))
+        .thenReturn(invoice);
+    var existing = mock(AccountRecentReauthenticationEvidence.class);
+    UUID existingEvidenceId = UUID.randomUUID();
+    when(existing.evidenceId()).thenReturn(existingEvidenceId);
+    when(reauthentication.reauthenticate(any(), any())).thenReturn(existing);
+    org.mockito.Mockito.doThrow(new IllegalStateException("Invoice moved"))
+        .when(payments)
+        .requireReauthenticationEligible(invoice, invoice.ownerAccountId());
+
+    assertThat(
+            liveService.reauthenticate(
+                "bearer",
+                invoice.subscriptionId(),
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                "person@example.test",
+                "test-only-secret"))
+        .isEqualTo(existingEvidenceId);
+    verify(payments, never()).requireReauthenticationEligible(invoice, invoice.ownerAccountId());
+  }
+
   private AccountHostingFirstInvoicePaymentService serviceAt(Instant now) {
     return new AccountHostingFirstInvoicePaymentService(
         actors,

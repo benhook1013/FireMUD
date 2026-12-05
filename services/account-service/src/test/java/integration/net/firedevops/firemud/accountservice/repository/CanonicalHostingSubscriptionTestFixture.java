@@ -862,7 +862,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
   }
 
   private static <T> T in(TransactionTemplate transaction, Supplier<T> body) {
-    return Objects.requireNonNull(transaction.execute(status -> body.get()));
+    return transaction.execute(status -> body.get());
   }
 
   public static final class Fixture {

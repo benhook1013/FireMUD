@@ -461,6 +461,17 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
         .thenAnswer(invocation -> {
           VerifiedEvent candidate = invocation.getArgument(0);
           assertThat(candidate.providerEventId()).isEqualTo(verified.providerEventId());
+          var committedIntake =
+              c.setup()
+                  .fetchSingle(
+                      "SELECT raw_payload, payload_sha256, processing_status "
+                          + "FROM stripe_event_inbox WHERE provider_event_id = ?",
+                      verified.providerEventId());
+          assertThat(committedIntake.get("raw_payload", byte[].class))
+              .containsExactly(delivery.payload().getBytes(StandardCharsets.UTF_8));
+          assertThat(committedIntake.get("payload_sha256", String.class))
+              .isEqualTo(verified.payloadSha256());
+          assertThat(committedIntake.get("processing_status", String.class)).isEqualTo("PENDING");
           throw new IllegalStateException("Controlled candidate lookup refusal");
         });
     var owner =

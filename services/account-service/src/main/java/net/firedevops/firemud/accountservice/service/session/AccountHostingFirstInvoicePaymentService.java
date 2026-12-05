@@ -143,9 +143,13 @@ public final class AccountHostingFirstInvoicePaymentService {
                 confirmationRequestId,
                 email,
                 secret),
-            policy ->
-                requireCompatibleBillingWindow(
-                    policy.recentAgeSeconds(), policy.maxClockSkewSeconds()));
+            policy -> {
+              // The owner invokes this callback only for a new proof; exact request replay
+              // returns its retained evidence before the fresh-state check.
+              requireCompatibleBillingWindow(
+                  policy.recentAgeSeconds(), policy.maxClockSkewSeconds());
+              payments.requireReauthenticationEligible(invoice, invoice.ownerAccountId());
+            });
     return evidence.evidenceId();
   }
 
