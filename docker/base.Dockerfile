@@ -1,5 +1,5 @@
 # Shared base image for FireMUD services
-FROM eclipse-temurin:25.0.5.1_2-jre@sha256:4ed132f6832e9804b123e89a849a7b4502756ae64a4ee08ebab939d9d5d0a9fa
+FROM eclipse-temurin:25.0.5.1_2-jre@sha256:9d77fb5aea608a432ba5d27f56955e785b8f7f2f646672f702d1c662d4de556c
 LABEL org.opencontainers.image.source="https://github.com/benhook1013/FireMUD"
 RUN set -eu; \
     sources="/etc/apt/sources.list.d/ubuntu.sources"; \
