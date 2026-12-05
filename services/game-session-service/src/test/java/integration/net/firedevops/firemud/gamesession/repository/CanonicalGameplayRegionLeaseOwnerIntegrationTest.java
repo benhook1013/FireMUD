@@ -480,6 +480,23 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
             .isEqualTo(
                 CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.INSTALLED);
         assertThat(status.hasExactInstalledTimeline(committedTimeline, committedOwner)).isTrue();
+        assertThat(
+                independent
+                    .fetchSingle(
+                        """
+                        SELECT owner.xmin = marker.xmin AS same_transaction
+                        FROM game_session_region_runtime_status owner
+                        JOIN game_session_region_timeline_preparation marker
+                          USING (tenant_id, game_instance_id, region_id)
+                        WHERE marker.initialization_operation_id = ?
+                          AND owner.tenant_id = ? AND owner.game_instance_id = ? AND owner.region_id = ?
+                        """,
+                        committedTimeline.operationId(),
+                        source.tenantId(),
+                        source.gameInstanceId(),
+                        source.regionId())
+                    .get("same_transaction", Boolean.class))
+            .isTrue();
       }
       assertThat(installationSourceChecks).hasValue(2);
     } finally {
@@ -975,7 +992,10 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       assertThatThrownBy(() ->
               fifthOwner.installForTransition(
                   null, TRANSITION_ID, world.request(), transfer, transferClock.millis() + 5_000L))
-          .isInstanceOf(IllegalStateException.class);
+          .isInstanceOf(IllegalStateException.class)
+          .hasStackTraceContaining("CanonicalGameplayRegionLeaseOwner.requireSameSource(")
+          .hasStackTraceContaining("prepareInstallationSourceCheck");
+      assertThat(world.replacementReplySupplied).isTrue();
       assertThat(statusRepository.find(qualifiedSource)).contains(thirdStatus);
       redis.admin().pexpire(redisKey, 0L);
 
@@ -1093,13 +1113,14 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
               CanonicalGameplayRegionRedisKeys.meta(ACCOUNT_ID, CHARACTER_ID, CANONICAL_REGION_ID));
       byte[][] keys = {leaseKey, metaKey};
       byte[][] arguments = {
-        ascii("gs_region_timeline_init/v2"),
+        ascii("gs_region_timeline_init/v3"),
         ascii("INITIALIZE"),
         ascii("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
         ascii("1"),
         ascii("cccccccc-cccc-4ccc-8ccc-cccccccccccc"),
         ascii("a".repeat(64)),
         ascii("30000"),
+        ascii("-1"),
         ascii("1"),
         ascii("1")
       };
@@ -1108,14 +1129,14 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       assertThat(redis.admin().type(leaseKey)).isEqualTo("none");
       assertThat(redis.admin().type(metaKey)).isEqualTo("none");
 
-      arguments[8] = ascii("9007199254740993");
+      arguments[9] = ascii("9007199254740993");
       Long unrepresentable = redis.admin().eval(script, ScriptOutputType.INTEGER, keys, arguments);
       assertThat(unrepresentable).isEqualTo(-1L);
       assertThat(redis.admin().type(leaseKey)).isEqualTo("none");
       assertThat(redis.admin().type(metaKey)).isEqualTo("none");
 
       long submittedDeadline = redisTimeMillis(redis.admin()) + 10_000L;
-      arguments[8] = ascii(Long.toString(submittedDeadline));
+      arguments[9] = ascii(Long.toString(submittedDeadline));
       Long initialized = redis.admin().eval(script, ScriptOutputType.INTEGER, keys, arguments);
       assertThat(initialized).isEqualTo(1L);
       assertThat(redis.admin().pttl(leaseKey)).isPositive();
@@ -1128,7 +1149,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       assertThat(redis.admin().pexpire(leaseKey, 0)).isTrue();
       arguments[2] = ascii("dddddddd-dddd-4ddd-8ddd-dddddddddddd");
       arguments[7] = ascii("0");
-      arguments[8] = ascii(Long.toString(redisTimeMillis(redis.admin()) + 10_000L));
+      arguments[9] = ascii(Long.toString(redisTimeMillis(redis.admin()) + 10_000L));
       Long retainedWithoutLease =
           redis.admin().eval(script, ScriptOutputType.INTEGER, keys, arguments);
       assertThat(retainedWithoutLease).isZero();
@@ -3974,6 +3995,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     private final WorldCanonicalInstanceLifecycleClient lifecycleClient;
     private final AtomicReference<WorldCanonicalInstanceLifecycleEvidence> current;
     private final AtomicInteger reads = new AtomicInteger();
+    private final AtomicBoolean replacementReplySupplied = new AtomicBoolean();
     private volatile int replaceOnRead = -1;
     private volatile WorldCanonicalInstanceLifecycleEvidence replacement;
     private volatile int callbackOnRead = -1;
@@ -3999,6 +4021,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
             if (read == replaceOnRead) current.set(replacement);
             CanonicalInitialPlayerLocationRegionResponse response =
                 regionResponse(request, current.get());
+            if (read == replaceOnRead) replacementReplySupplied.set(true);
             if (read == callbackOnRead) afterRead.run();
             return response;
           });
@@ -4084,6 +4107,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
 
     void resetReads() {
       reads.set(0);
+      replacementReplySupplied.set(false);
       current.set(original);
       replaceOnRead = -1;
       replacement = null;

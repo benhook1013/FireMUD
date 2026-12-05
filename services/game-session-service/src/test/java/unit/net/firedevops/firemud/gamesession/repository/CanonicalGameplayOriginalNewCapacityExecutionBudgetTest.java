@@ -52,6 +52,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -1127,11 +1128,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
             .isEqualTo("PROBE");
         assertThat(new String(arguments[1], java.nio.charset.StandardCharsets.US_ASCII))
             .isEqualTo("INITIALIZE");
-        assertThat(new String(arguments[7], java.nio.charset.StandardCharsets.US_ASCII))
+        assertThat(new String(arguments[8], java.nio.charset.StandardCharsets.US_ASCII))
             .isEqualTo("1");
-        assertThat(arguments[8]).containsExactly(probe[8]);
+        assertThat(arguments[9]).containsExactly(probe[9]);
         long redisDeadline =
-            Long.parseLong(new String(arguments[8], java.nio.charset.StandardCharsets.US_ASCII));
+            Long.parseLong(new String(arguments[9], java.nio.charset.StandardCharsets.US_ASCII));
         assertThat(sampledTime).isTrue();
         assertThat(redisDeadline)
             .isBetween(
@@ -2222,6 +2223,48 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
       close.complete(null);
       Metrics.removeRegistry(registry);
       registry.close();
+    }
+  }
+
+  @Test
+  void redisCloseUsesShorterHandoffDeadlineAndRetainsPermitUntilCloseCompletes() throws Exception {
+    var elapsedMillis = new AtomicLong();
+    var operation = testDeadline(elapsedMillis::get);
+    var handoff = operation.withElapsedLimit(Duration.ofMillis(25)).toGrpcDeadline();
+    var close =
+        new CompletableFuture<Void>() {
+          @Override
+          public Void get(long timeout, TimeUnit unit) throws TimeoutException {
+            assertThat(unit.toNanos(timeout)).isEqualTo(TimeUnit.MILLISECONDS.toNanos(25));
+            elapsedMillis.set(25);
+            throw new TimeoutException("Controlled Redis close is still pending");
+          }
+        };
+    var permits = operationPermits();
+    int previousPermits = permits.availablePermits();
+    var released = new CompletableFuture<Void>();
+    try {
+      CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
+          CLOCK,
+          operation,
+          budget -> {
+            assertThatThrownBy(() -> budget.awaitAsyncClose(close, handoff))
+                .isExactlyInstanceOf(
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+            assertThat(handoff.isExpired()).isTrue();
+            assertThat(budget.remainingNanos()).isPositive();
+            return null;
+          },
+          () -> released.complete(null));
+
+      assertThat(close).isNotDone();
+      assertThat(released).isNotDone();
+      assertThat(permits.availablePermits()).isEqualTo(previousPermits - 1);
+      assertThat(close.complete(null)).isTrue();
+      released.get(2, TimeUnit.SECONDS);
+      assertThat(permits.availablePermits()).isEqualTo(previousPermits);
+    } finally {
+      close.complete(null);
     }
   }
 

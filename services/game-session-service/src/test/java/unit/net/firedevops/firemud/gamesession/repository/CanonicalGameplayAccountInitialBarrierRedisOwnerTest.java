@@ -5,7 +5,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.after;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.inOrder;
@@ -37,6 +36,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
@@ -494,8 +494,13 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     var receiver = mock(CanonicalGameplayProtectedIncarnationReceiver.class);
     when(receiver.isObservationWallCutoffExpired(anyLong()))
         .thenAnswer(invocation -> wallTime.get() >= invocation.<Long>getArgument(0));
+    var readbackCompleted = new AtomicBoolean();
     when(receiver.observeForInitialAccountBarrier(requestId))
-        .thenReturn(beforeReadback, afterReadback);
+        .thenReturn(beforeReadback)
+        .thenAnswer(ignored -> {
+          assertThat(readbackCompleted.get()).as("Redis readback completed").isTrue();
+          return afterReadback;
+        });
     when(repository.readCurrent(requestId))
         .thenReturn(snapshot)
         .thenAnswer(ignored -> {
@@ -533,6 +538,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
           if (!releaseReadback.await(5, TimeUnit.SECONDS)) {
             throw new IllegalStateException("Controlled Redis readback was not released");
           }
+          readbackCompleted.set(true);
           return raw;
         });
     doReturn(redisReadback).when(commands).hgetall(any(byte[].class));
@@ -547,7 +553,6 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
                 original, mock(CanonicalGameplayLoginResult.class), tenantId, namespaceId));
     try {
       assertThat(readbackEntered.await(2, TimeUnit.SECONDS)).isTrue();
-      verify(receiver, after(100).times(1)).observeForInitialAccountBarrier(requestId);
       assertThat(proofFuture).isNotDone();
       if (expiresDuringReadback) elapsed.set(TimeUnit.SECONDS.toNanos(20));
     } finally {

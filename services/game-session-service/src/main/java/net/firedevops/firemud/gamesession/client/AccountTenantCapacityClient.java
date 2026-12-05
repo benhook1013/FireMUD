@@ -215,7 +215,8 @@ public final class AccountTenantCapacityClient
         MethodDescriptor<ReqT, RespT> method, CallOptions options, Channel next) {
       ClientCall<ReqT, RespT> call;
       try {
-        call = next.newCall(method, options);
+        var cutoff = sendDeadline.withLimit(options.getDeadline()).toGrpcDeadline(clock);
+        call = next.newCall(method, options.withDeadline(cutoff));
       } catch (RuntimeException failure) {
         // Channel call construction has not received the creating request body and cannot
         // have entered this call's send delegate.

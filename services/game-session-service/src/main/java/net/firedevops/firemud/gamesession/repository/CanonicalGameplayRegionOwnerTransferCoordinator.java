@@ -312,7 +312,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
             var completed =
                 repository.completedSuccessor(transferId, ownerInstanceId, leaseCorrelation);
             if (!installed.equals(completed.status())) throw held();
-            repository.requireTerminalOnlyCompletion(transferId, completed);
+            repository.requireTerminalOnlyCompletion(transferId, completed, false);
             return new VerifiedSuccessor(installed, budget.deadline());
           }
           var owner = capacity.forTransferBudget(budget);
@@ -366,7 +366,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
                 return new VerifiedSuccessor(
                     installed,
                     requireCompletedInventory(
-                        transferId, completed, completedFirst, budget, reader));
+                        transferId, completed, completedFirst, budget, reader, false));
               });
           repository.requireLiveObservation(verified.freshness());
           return verified;
@@ -395,7 +395,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
   VerifiedSuccessor recoverCompleted(
       UUID transferId, String ownerInstance, String correlation, OperationDeadline deadline) {
     return repository.within(
-        deadline, budget -> readCompleted(transferId, ownerInstance, correlation, budget));
+        deadline, budget -> readCompleted(transferId, ownerInstance, correlation, budget, null));
   }
 
   VerifiedSuccessor recoverCompleted(
@@ -404,25 +404,44 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
       String correlation,
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     return repository.withinAdmitted(
-        budget, admitted -> readCompleted(transferId, ownerInstance, correlation, admitted));
+        budget, admitted -> readCompleted(transferId, ownerInstance, correlation, admitted, null));
+  }
+
+  /** Rechecks a serving successor of a committed original under the existing read budget. */
+  VerifiedSuccessor recheckCommittedSuccessor(
+      UUID transferId,
+      String ownerInstance,
+      String correlation,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
+      CanonicalGameplayRegionRuntimeStatus minimumStatus) {
+    Objects.requireNonNull(minimumStatus, "minimumStatus");
+    return repository.withinAdmitted(
+        budget,
+        admitted -> readCompleted(transferId, ownerInstance, correlation, admitted, minimumStatus));
   }
 
   private VerifiedSuccessor readCompleted(
       UUID transferId,
       String ownerInstance,
       String correlation,
-      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
+      CanonicalGameplayRegionRuntimeStatus minimumStatus) {
     var completed = repository.completedSuccessor(transferId, ownerInstance, correlation);
+    boolean allowCommittedProgress = minimumStatus != null;
+    if (allowCommittedProgress
+        && !CanonicalGameplayRegionOwnerTransferRepository.isCurrentSuccessorStatus(
+            minimumStatus, completed.status())) throw held();
     var firstPage = repository.completedPage(transferId, -1);
     if (firstPage.isEmpty()) {
-      repository.requireTerminalOnlyCompletion(transferId, completed);
+      repository.requireTerminalOnlyCompletion(transferId, completed, allowCommittedProgress);
       return new VerifiedSuccessor(completed.status(), budget.deadline());
     }
     var freshness =
         capacity
             .forTransferBudget(budget)
             .withTransferReadback(reader ->
-                requireCompletedInventory(transferId, completed, firstPage, budget, reader));
+                requireCompletedInventory(
+                    transferId, completed, firstPage, budget, reader, allowCommittedProgress));
     repository.requireLiveObservation(freshness);
     return new VerifiedSuccessor(completed.status(), freshness);
   }
@@ -433,7 +452,8 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
       CanonicalGameplayRegionOwnerTransferRepository.CompletedTransfer completed,
       List<CanonicalGameplayRegionOwnerTransferRepository.Item> firstPage,
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
-      CanonicalGameplayOriginalNewCapacityExecutionOwner reader) {
+      CanonicalGameplayOriginalNewCapacityExecutionOwner reader,
+      boolean allowCommittedProgress) {
     var first = firstPage.getFirst();
     var before = observe(first, budget);
     if (!before.incarnationDigest().equals(completed.incarnationDigest())) throw held();
@@ -444,13 +464,21 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
             before,
             budget,
             reader);
-    if (!inventory.primaryAfter().incarnationDigest().equals(completed.incarnationDigest())
-        || !completed.equals(
-            repository.completedSuccessor(
-                transferId,
-                completed.status().ownerInstanceId(),
-                completed.status().leaseTokenCorrelation()))
-        || inventory.freshness().isExpiredIncludingWallCutoff(clock)) {
+    if (!inventory.primaryAfter().incarnationDigest().equals(completed.incarnationDigest())) {
+      throw held();
+    }
+    var current =
+        repository.completedSuccessor(
+            transferId,
+            completed.status().ownerInstanceId(),
+            completed.status().leaseTokenCorrelation());
+    boolean matches =
+        allowCommittedProgress
+            ? Objects.equals(completed.incarnationDigest(), current.incarnationDigest())
+                && CanonicalGameplayRegionOwnerTransferRepository.isCurrentSuccessorStatus(
+                    completed.status(), current.status())
+            : completed.equals(current);
+    if (!matches || inventory.freshness().isExpiredIncludingWallCutoff(clock)) {
       throw held();
     }
     return inventory.freshness();

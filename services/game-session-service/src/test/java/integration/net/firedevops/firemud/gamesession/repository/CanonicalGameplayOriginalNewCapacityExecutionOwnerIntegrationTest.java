@@ -880,87 +880,81 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
         }
       }
       inventoryLock.rollback();
-      assertThat(
-              dsl.fetchSingle(
-                      "SELECT account_send_evidence_expires_at > clock_timestamp()"
-                          + " FROM game_session_capacity_evidence_charge"
-                          + " WHERE admission_attempt_id=?",
-                      request.admissionAttemptId())
-                  .get(0, Boolean.class))
-          .as("PostgreSQL send window remains live before retry")
-          .isTrue();
-      long evidenceCutoff = request.evidence().expiresAt().toEpochMilli();
-      assertThat(CLOCK.millis())
-          .as("the original capacity evidence is still live before the retry")
-          .isLessThan(evidenceCutoff);
-      var releasedRetry =
-          owner.authorizeAccountSendOwned(
-              source, request, selected, OperationDeadline.start(CLOCK, evidenceCutoff));
-      assertThat(releasedRetry.disposition()).isEqualTo(SendDisposition.EXPIRED_UNSENT);
-      assertThat(CLOCK.millis())
-          .as("the retry remained inside the original capacity evidence window")
-          .isLessThan(evidenceCutoff);
-      assertThat(
-              dsl.fetchSingle(
-                      "SELECT account_send_evidence_expires_at > clock_timestamp()"
-                          + " FROM game_session_capacity_evidence_charge"
-                          + " WHERE admission_attempt_id=?",
-                      request.admissionAttemptId())
-                  .get(0, Boolean.class))
-          .as("PostgreSQL send window remains live after retry")
-          .isTrue();
-      assertThatThrownBy(() ->
-              client.commitWithOwnedSendBoundary(
-                  request,
-                  OperationDeadline.start(CLOCK, deadline()),
-                  deadline -> owner.authorizeAccountSendOwned(source, request, selected, deadline)))
-          .isInstanceOfSatisfying(
-              io.grpc.StatusRuntimeException.class,
-              refusal ->
-                  assertThat(refusal.getStatus().getCode())
-                      .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
       verify(channel, never()).newCall(any(), any());
-      var counts =
-          dsl.fetchSingle(
-              "SELECT count(*), count(*) FILTER (WHERE account_denial_id IS NULL"
-                  + " AND account_send_state IS DISTINCT FROM 'RELEASED_UNSENT')"
-                  + " FROM game_session_capacity_evidence_charge WHERE tenant_id = ?",
-              request.identity().tenantId());
-      assertThat(counts.get(0, Long.class)).isEqualTo(1L);
-      assertThat(counts.get(1, Long.class)).isZero();
-
-      var originalEvidence = request.evidence();
-      var nextRequest = freshChargeRequest(request);
-      assertThat(request.evidence()).isSameAs(originalEvidence);
-      assertThat(nextRequest.evidence()).isNotSameAs(originalEvidence);
-      insertChargeForRequest(nextRequest, request.admissionAttemptId());
-      var freshRetry =
-          owner.authorizeAccountSendOwned(
-              source,
-              nextRequest,
-              selected,
-              OperationDeadline.start(CLOCK, nextRequest.evidence().expiresAt().toEpochMilli()));
-      assertThat(freshRetry.disposition()).isEqualTo(SendDisposition.AUTHORIZE_NEW);
-      freshRetry.finish().accept(false);
-      org.awaitility.Awaitility.await()
-          .atMost(5, TimeUnit.SECONDS)
-          .untilAsserted(() ->
-              assertThat(
-                      dsl.fetchSingle(rowSql, nextRequest.admissionAttemptId())
-                          .get("account_send_state", String.class))
-                  .isEqualTo("RELEASED_UNSENT"));
-      var retainedStates =
-          dsl.fetch(
-                  "SELECT admission_attempt_id, account_send_state"
-                      + " FROM game_session_capacity_evidence_charge WHERE tenant_id = ?",
-                  request.identity().tenantId())
-              .intoMap(row -> row.get(0, UUID.class), row -> row.get(1, String.class));
-      assertThat(retainedStates)
-          .containsExactlyInAnyOrderEntriesOf(
-              java.util.Map.of(
-                  request.admissionAttemptId(), "RELEASED_UNSENT",
-                  nextRequest.admissionAttemptId(), "RELEASED_UNSENT"));
     }
+  }
+
+  @Test
+  void releasedSendClaimRefusesExactRetryButAllowsFreshCharge() throws Exception {
+    repairAccountMember();
+    bridge(false, 1, 134217728L, 2);
+    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
+    var owner = capacityOwner();
+    var request = controlledCapacity.request();
+    var selected =
+        new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
+            controlledCapacity.selectedOwnerId(), controlledCapacity.selectedOwnerFence());
+    var dsl = fixture.dsl();
+    String stateSql =
+        "SELECT account_send_state FROM game_session_capacity_evidence_charge"
+            + " WHERE admission_attempt_id=?";
+    long evidenceCutoff = request.evidence().expiresAt().toEpochMilli();
+    var originalClaim =
+        owner.authorizeAccountSendOwned(
+            source, request, selected, OperationDeadline.start(CLOCK, evidenceCutoff));
+    assertThat(originalClaim.disposition()).isEqualTo(SendDisposition.AUTHORIZE_NEW);
+    originalClaim.finish().accept(false);
+    org.awaitility.Awaitility.await()
+        .atMost(5, TimeUnit.SECONDS)
+        .untilAsserted(() ->
+            assertThat(dsl.fetchSingle(stateSql, request.admissionAttemptId()).get(0, String.class))
+                .isEqualTo("RELEASED_UNSENT"));
+
+    var releasedRetry =
+        owner.authorizeAccountSendOwned(
+            source, request, selected, OperationDeadline.start(CLOCK, evidenceCutoff));
+    assertThat(releasedRetry.disposition()).isEqualTo(SendDisposition.EXPIRED_UNSENT);
+    assertThat(CLOCK.millis())
+        .as("the exact retry remained inside the original capacity evidence window")
+        .isLessThan(evidenceCutoff);
+    assertThat(
+            dsl.fetchSingle(
+                    "SELECT account_send_evidence_expires_at > clock_timestamp()"
+                        + " FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?",
+                    request.admissionAttemptId())
+                .get(0, Boolean.class))
+        .as("the durable send window remained live through the exact retry")
+        .isTrue();
+
+    var nextRequest = freshChargeRequest(request);
+    assertThat(nextRequest.evidence()).isNotSameAs(request.evidence());
+    insertChargeForRequest(nextRequest, request.admissionAttemptId());
+    var freshRetry =
+        owner.authorizeAccountSendOwned(
+            source,
+            nextRequest,
+            selected,
+            OperationDeadline.start(CLOCK, nextRequest.evidence().expiresAt().toEpochMilli()));
+    assertThat(freshRetry.disposition()).isEqualTo(SendDisposition.AUTHORIZE_NEW);
+    freshRetry.finish().accept(false);
+    org.awaitility.Awaitility.await()
+        .atMost(5, TimeUnit.SECONDS)
+        .untilAsserted(() ->
+            assertThat(
+                    dsl.fetchSingle(stateSql, nextRequest.admissionAttemptId())
+                        .get(0, String.class))
+                .isEqualTo("RELEASED_UNSENT"));
+    var retainedStates =
+        dsl.fetch(
+                "SELECT admission_attempt_id, account_send_state"
+                    + " FROM game_session_capacity_evidence_charge WHERE tenant_id=?",
+                request.identity().tenantId())
+            .intoMap(row -> row.get(0, UUID.class), row -> row.get(1, String.class));
+    assertThat(retainedStates)
+        .containsExactlyInAnyOrderEntriesOf(
+            java.util.Map.of(
+                request.admissionAttemptId(), "RELEASED_UNSENT",
+                nextRequest.admissionAttemptId(), "RELEASED_UNSENT"));
   }
 
   private static void awaitAllOperationSlots() {
@@ -1591,15 +1585,12 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     bridge(false);
     var source = inventory.readOriginalNewFinalAdmissionSource(decision);
     authorizeKnownAccountSend(source);
-    var accountOpen = controlledAccountOpen();
+    var accountOpen = controlledAccountOpen(java.time.Clock.offset(CLOCK, Duration.ofSeconds(-55)));
     var issuerOpen = issuerOpen();
+    var expiredOpenAt = java.time.Instant.ofEpochMilli(accountOpen.expiresAtEpochMillis());
     var clock = mock(java.time.Clock.class);
     var stepped = new AtomicBoolean();
-    when(clock.instant())
-        .thenAnswer(ignored ->
-            stepped.get()
-                ? java.time.Instant.ofEpochMilli(accountOpen.expiresAtEpochMillis())
-                : CLOCK.instant());
+    when(clock.instant()).thenAnswer(ignored -> stepped.get() ? expiredOpenAt : CLOCK.instant());
     when(clock.millis()).thenAnswer(ignored -> clock.instant().toEpochMilli());
     var markerInserted = new AtomicBoolean();
     var afterInsert =
@@ -1618,7 +1609,13 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
         new TransactionListener() {
           @Override
           public void commitStart(TransactionContext context) {
-            if (markerInserted.get()) stepped.set(true);
+            if (markerInserted.get()) {
+              assertThat(CLOCK.instant()).isBefore(expiredOpenAt);
+              assertThat(expiredOpenAt)
+                  .as("the reservation remains live at the injected OPEN expiry")
+                  .isBefore(controlledCapacity.reservation().expiresAt());
+              stepped.set(true);
+            }
           }
         };
     var observed =

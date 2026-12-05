@@ -351,16 +351,17 @@ public final class CanonicalGameplayBindingInventoryRepository {
 
   void lockInitialTimelineBindingScope(
       DSLContext transaction, CanonicalGameplayBindingProvisionalCasEvidence expected) {
+    lockInitialTimelineBindingScope(
+        transaction, expected.transition().transitionId(), expected.candidate().bindingRef());
+  }
+
+  void lockInitialTimelineBindingScope(
+      DSLContext transaction, UUID transitionId, CanonicalGameplayBindingRef bindingRef) {
     lockInventoryRevision(transaction);
     String runtimeStatus =
-        lockLeaseBoundRuntimeBeforeTransition(
-            transaction,
-            expected.transition().transitionId(),
-            expected.candidate().bindingRef().bytes(),
-            null);
+        lockLeaseBoundRuntimeBeforeTransition(transaction, transitionId, bindingRef.bytes(), null);
     // A stopped runtime, or a binding with no locked launch row, cannot gain a timeline claim.
-    if (runtimeStatus == null
-        && findTransition(transaction, expected.transition().transitionId()) == null) {
+    if (runtimeStatus == null && findTransition(transaction, transitionId) == null) {
       throw conflict("Durable binding transition does not exist");
     }
     if (!"RUNNING".equals(runtimeStatus)) {
@@ -1284,17 +1285,58 @@ public final class CanonicalGameplayBindingInventoryRepository {
     return CanonicalGameplayOriginalNewCandidate.fromOriginalSources(expectedOriginal, decision);
   }
 
+  record RegionTransferTopologyCandidate(
+      CanonicalGameplayOriginalNewCandidate candidate,
+      CanonicalGameplayRegionOwnerTransferRepository.FrozenOriginal frozenProvisional) {}
+
   record RegionTransferOriginalObservation(
       OriginalNewRegionTopologyObservation committedSource,
-      CanonicalGameplayOriginalNewCandidate abortedCandidate) {}
+      CanonicalGameplayOriginalNewCandidate abortedCandidate,
+      CanonicalGameplayRegionOwnerTransferRepository.FrozenOriginal frozenProvisional) {
+    RegionTransferOriginalObservation(
+        OriginalNewRegionTopologyObservation committedSource,
+        CanonicalGameplayOriginalNewCandidate abortedCandidate) {
+      this(committedSource, abortedCandidate, null);
+    }
+
+    RegionTransferTopologyCandidate topologyCandidate() {
+      if (frozenProvisional != null) {
+        return new RegionTransferTopologyCandidate(
+            frozenProvisional.candidate(), frozenProvisional);
+      }
+      return abortedCandidate == null
+          ? null
+          : new RegionTransferTopologyCandidate(abortedCandidate, null);
+    }
+  }
 
   private record RegionTransferOriginalSelection(
       CanonicalGameplayBindingTransitionSnapshot.Status status,
-      CanonicalGameplayOriginalNewCandidate candidate) {}
+      CanonicalGameplayOriginalNewCandidate candidate,
+      boolean frozenProvisional) {
+    private RegionTransferOriginalSelection(
+        CanonicalGameplayBindingTransitionSnapshot.Status status,
+        CanonicalGameplayOriginalNewCandidate candidate) {
+      this(status, candidate, false);
+    }
+  }
 
   /** Classifies a first-NEW transfer source from one exact inventory snapshot. */
   RegionTransferOriginalObservation readRegionTransferOriginal(
       UUID transitionId, CanonicalGameplayOriginalNewCandidate pinnedOriginal) {
+    return readRegionTransferOriginal(transitionId, pinnedOriginal, null);
+  }
+
+  RegionTransferOriginalObservation readFrozenRegionTransferOriginal(
+      CanonicalGameplayRegionOwnerTransferRepository.FrozenOriginal original) {
+    var pinned = original.candidate();
+    return readRegionTransferOriginal(pinned.bindingDecisionId(), pinned, original);
+  }
+
+  private RegionTransferOriginalObservation readRegionTransferOriginal(
+      UUID transitionId,
+      CanonicalGameplayOriginalNewCandidate pinnedOriginal,
+      CanonicalGameplayRegionOwnerTransferRepository.FrozenOriginal frozenOriginal) {
     requireNoAmbientTransaction();
     Objects.requireNonNull(transitionId, "transitionId");
     if (pinnedOriginal != null && !pinnedOriginal.bindingDecisionId().equals(transitionId)) {
@@ -1308,6 +1350,18 @@ public final class CanonicalGameplayBindingInventoryRepository {
           if (row == null) throw conflict("Region transfer original transition is missing");
           String status = row.get("status", String.class);
           if ("PROVISIONAL".equals(status)) {
+            if (frozenOriginal != null) {
+              var control = readRegionTopologyAccountControl(transaction, pinnedOriginal);
+              if (control != null
+                  && "ACQUISITION_INTENT".equals(control.get("state", String.class))) {
+                requireFrozenProvisionalRegionTransferCandidate(
+                    transaction, row, pinnedOriginal, control, false);
+                return new RegionTransferOriginalSelection(
+                    CanonicalGameplayBindingTransitionSnapshot.Status.PROVISIONAL,
+                    pinnedOriginal,
+                    true);
+              }
+            }
             if (pinnedOriginal != null) {
               var provisional = loadProvisionalCasEvidence(transaction, transitionId, false);
               var decision = toAdmissionDecision(row, provisional);
@@ -1340,9 +1394,76 @@ public final class CanonicalGameplayBindingInventoryRepository {
       case COMMITTED ->
           new RegionTransferOriginalObservation(
               readOriginalNewRegionTopologyObservation(transitionId, selected.candidate()), null);
-      case PROVISIONAL -> new RegionTransferOriginalObservation(null, null);
+      case PROVISIONAL ->
+          new RegionTransferOriginalObservation(
+              null, null, selected.frozenProvisional() ? frozenOriginal : null);
       default -> throw conflict("Region transfer original has no current installation lifecycle");
     };
+  }
+
+  CanonicalGameplayOriginalNewCandidate readFrozenProvisionalRegionTransferCandidate(
+      CanonicalGameplayRegionOwnerTransferRepository.FrozenOriginal original) {
+    var candidate = original.candidate();
+    requireNoAmbientTransaction();
+    return dsl.transactionResult(configuration -> {
+      DSLContext transaction = DSL.using(configuration);
+      beginReadOnlySnapshot(transaction);
+      var row = readTransition(transaction, candidate.bindingDecisionId());
+      requireFrozenProvisionalRegionTransferCandidate(
+          transaction,
+          row,
+          candidate,
+          readRegionTopologyAccountControl(transaction, candidate),
+          false);
+      return candidate;
+    });
+  }
+
+  void requireFrozenProvisionalRegionTransferCandidate(
+      DSLContext transaction,
+      CanonicalGameplayRegionOwnerTransferRepository.FrozenOriginal original) {
+    var candidate = original.candidate();
+    Record row =
+        transaction.fetchOne(
+            "SELECT * FROM " + TRANSITION + " WHERE transition_id = ? FOR UPDATE",
+            candidate.bindingDecisionId());
+    requireFrozenProvisionalRegionTransferCandidate(
+        transaction,
+        row,
+        candidate,
+        readRegionTopologyAccountControl(transaction, candidate),
+        true);
+  }
+
+  private static Record readRegionTopologyAccountControl(
+      DSLContext transaction, CanonicalGameplayOriginalNewCandidate candidate) {
+    return transaction.fetchOne(
+        "SELECT * FROM game_session_canonical_account_coverage_control WHERE account_id = ?",
+        candidate.bindingIdentity().accountId());
+  }
+
+  private static void requireFrozenProvisionalRegionTransferCandidate(
+      DSLContext transaction,
+      Record row,
+      CanonicalGameplayOriginalNewCandidate candidate,
+      Record control,
+      boolean forUpdate) {
+    var transitionId = candidate.bindingDecisionId();
+    if (row == null
+        || !"PROVISIONAL".equals(row.get("status", String.class))
+        || !"READBACK_CONFIRMED".equals(row.get("original_new_candidate_state", String.class))
+        || !candidate.equals(readRetainedRegionTransferCandidate(row, transitionId))
+        || control == null
+        || !"ACQUISITION_INTENT".equals(control.get("state", String.class))) {
+      throw conflict("Frozen region transfer lost its exact provisional source");
+    }
+    requireNoOriginalNewFinalAdmissionReceipt(row);
+    var provisional =
+        loadProvisionalCasEvidence(transaction, transitionId, forUpdate, false, control);
+    if (!candidate.matchesProvisionalSources(provisional)
+        || !candidate.matchesOriginalDecision(toAdmissionDecision(row, provisional))) {
+      throw conflict("Frozen region transfer changed its exact provisional binding");
+    }
   }
 
   Optional<OriginalNewRegionTopologyObservation> readRegionTransferCommittedSource(
@@ -3959,6 +4080,16 @@ public final class CanonicalGameplayBindingInventoryRepository {
       UUID transitionId,
       boolean forUpdate,
       boolean requireCurrentAccountControl) {
+    return loadProvisionalCasEvidence(
+        transaction, transitionId, forUpdate, requireCurrentAccountControl, null);
+  }
+
+  private static CanonicalGameplayBindingProvisionalCasEvidence loadProvisionalCasEvidence(
+      DSLContext transaction,
+      UUID transitionId,
+      boolean forUpdate,
+      boolean requireCurrentAccountControl,
+      Record topologyAccountControl) {
     String lock = forUpdate ? " FOR UPDATE" : "";
     Record transition =
         transaction.fetchOne(
@@ -4090,7 +4221,22 @@ public final class CanonicalGameplayBindingInventoryRepository {
     CanonicalGameplayBindingRegionBridgeObligation regionObligation =
         regionObligationRow == null ? null : toProvisionalRegionObligation(regionObligationRow);
     requireExactProvisionalRows(evidence, accountObligations, issuerObligation, regionObligation);
-    if (!accountObligations.isEmpty()
+    if (topologyAccountControl != null) {
+      requireOrdinaryNewMemberRepairTransition(evidence);
+      if (accountObligations.size() != 1
+          || accountObligations.getFirst().status()
+              != CanonicalGameplayBindingAccountIndexObligation.Status.ACKNOWLEDGED) {
+        throw conflict("Frozen provisional transfer lacks its exact member acknowledgement");
+      }
+      requireCompletedMemberRepairAcknowledgement(
+          transaction,
+          transitionSnapshot,
+          candidate,
+          accountObligations.getFirst(),
+          true,
+          topologyAccountControl,
+          readCurrentInventoryRevision(transaction));
+    } else if (!accountObligations.isEmpty()
         && accountObligations.getFirst().status()
             == CanonicalGameplayBindingAccountIndexObligation.Status.ACKNOWLEDGED) {
       requireCompletedMemberRepairAcknowledgement(
@@ -4693,7 +4839,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
               ? null
               : transaction.fetchOne(
                   "SELECT operation_id, account_id, operation_fence,"
-                      + " planned_account_admission_fence, intent_state"
+                      + " planned_account_admission_fence, intent_state, inventory_snapshot_revision"
                       + " FROM game_session_canonical_account_admission_fence_intent"
                       + " WHERE operation_id = ? AND account_id = ?",
                   intentId,
@@ -4707,6 +4853,8 @@ public final class CanonicalGameplayBindingInventoryRepository {
           || !intentId.equals(intent.get("operation_id", UUID.class))
           || !accountId.equals(intent.get("account_id", UUID.class))
           || !currentEpoch.equals(readBigInteger(intent, "operation_fence"))
+          || !readBigInteger(control, "inventory_snapshot_revision")
+              .equals(readBigInteger(intent, "inventory_snapshot_revision"))
           || !"ACQUISITION_INTENT".equals(intent.get("intent_state", String.class))
           || control.get("historical_account_admission_fence", UUID.class) != null
           || control.get("coverage_fence", UUID.class) != null

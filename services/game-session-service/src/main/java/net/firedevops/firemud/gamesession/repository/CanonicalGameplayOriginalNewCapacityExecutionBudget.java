@@ -674,9 +674,15 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
 
   /** Waits for one Redis close attempt only through this operation's deadline. */
   void awaitAsyncClose(CompletableFuture<Void> closeAttempt) {
+    awaitAsyncClose(closeAttempt, deadline.toGrpcDeadline());
+  }
+
+  void awaitAsyncClose(CompletableFuture<Void> closeAttempt, Deadline closeDeadline) {
     retainUntilAsyncClose(closeAttempt);
     try {
-      closeAttempt.get(remainingNanos(), TimeUnit.NANOSECONDS);
+      long remaining =
+          Math.min(remainingNanos(), closeDeadline.timeRemaining(TimeUnit.NANOSECONDS));
+      closeAttempt.get(Math.max(0, remaining), TimeUnit.NANOSECONDS);
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
       // The permit stays held until the pending close completes; report it like a timeout.

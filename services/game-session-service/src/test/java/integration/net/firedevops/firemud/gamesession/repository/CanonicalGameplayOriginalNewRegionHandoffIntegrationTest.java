@@ -1047,6 +1047,119 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
                 .readExact(controlledCapacity.request(), controlledCapacity.reservation())
                 .canonicalReadback())
         .containsExactly(terminal.canonicalReadback());
+
+    // A mismatched retained revision cannot authenticate the current acquisition intent.
+    assertThat(
+            fixture
+                .dsl()
+                .execute(
+                    "UPDATE game_session_canonical_account_coverage_control"
+                        + " SET inventory_snapshot_revision = inventory_snapshot_revision + 1"
+                        + " WHERE account_id = ? AND state = 'ACQUISITION_INTENT'",
+                    source.candidate().bindingIdentity().accountId()))
+        .isOne();
+    assertThatThrownBy(
+            () -> inventory.readRegionTransferOriginalSource(fixture.transitionId(), retained))
+        .isExactlyInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
+        .hasMessage("Current Account acquisition intent is not its exact retained fence owner");
+  }
+
+  @Test
+  void frozenProvisionalOriginalResumesUnderExactAccountAcquisitionIntent() throws Exception {
+    repairAccountMember();
+    bridge();
+    var original = regionBinding.installation();
+    var candidate = inventory.readOriginalNewFinalAdmissionSource(decision).candidate();
+    var refuseFirstInstall = new AtomicBoolean(true);
+    var installationSql =
+        DSL.using(
+            fixture
+                .dsl()
+                .configuration()
+                .deriveAppending(
+                    new DefaultExecuteListener() {
+                      @Override
+                      public void executeStart(ExecuteContext context) {
+                        if (context.sql() != null
+                            && context
+                                .sql()
+                                .startsWith(
+                                    "UPDATE game_session_region_runtime_status SET executor_fence")
+                            && refuseFirstInstall.compareAndSet(true, false)) {
+                          throw new IllegalStateException("Controlled first installation refusal");
+                        }
+                      }
+                    }));
+    var repository =
+        new CanonicalGameplayRegionOwnerTransferRepository(installationSql, CLOCK, tags);
+    var receiver =
+        new CanonicalGameplayControlledRegionTransferObservationFixture()
+            .receiver(repository, tags);
+    var transfer =
+        new CanonicalGameplayRegionOwnerTransferCoordinator(
+            installationSql, CLOCK, repository, capacityOwner(), receiver);
+    var successor =
+        CanonicalGameplayRegionLeaseOwnerFactory.compose(
+            installationSql,
+            ownerClient,
+            ownerUri,
+            catalog,
+            scope -> original.incarnation,
+            sources.resolver,
+            new net.firedevops.firemud.common.runtime.RuntimeIdentity(
+                "game-session-service",
+                "frozen-provisional-successor",
+                "localhost",
+                CLOCK.instant(),
+                "test",
+                "test",
+                "controlled-test-image"),
+            Duration.ofSeconds(30),
+            CLOCK);
+    byte[] leaseKey = ascii(original.grant.key());
+    assertThat(admin.pexpire(leaseKey, 0)).isTrue();
+    var interrupted =
+        org.junit.jupiter.api.Assertions.assertThrows(
+            CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed.class,
+            () ->
+                successor.installForTransition(
+                    null, original.transitionId, original.worldRequest, transfer, deadline()));
+    assertThat(refuseFirstInstall).isFalse();
+    var frozen = transfer.frozenOriginal(original.transitionId, deadline());
+    assertThat(frozen).isNotNull();
+    assertThat(frozen.candidate()).isEqualTo(candidate);
+    byte[] retainedGrant = admin.get(leaseKey);
+    assertThat(retainedGrant).isNotEmpty();
+
+    var intent =
+        new CanonicalGameplayAccountAdmissionBarrierRepository(fixture.dsl())
+            .beginFenceIntent(candidate.bindingIdentity().accountId(), UUID.randomUUID());
+    assertThat(intent.state().name()).isEqualTo("ACQUISITION_INTENT");
+    assertThatThrownBy(() -> inventory.readOriginalNewFinalAdmissionSource(decision))
+        .isExactlyInstanceOf(CanonicalGameplayBindingInventoryConflictException.class);
+
+    var resumed = successor.resumeCompletedTransfer(interrupted, deadline());
+    assertThat(resumed.evidence).isNull();
+    assertThat(resumed.status.executorFence()).isGreaterThan(original.status.executorFence());
+    assertThat(admin.get(leaseKey)).containsExactly(retainedGrant);
+    assertThat(
+            fixture
+                .dsl()
+                .fetchSingle(
+                    "SELECT state FROM game_session_region_owner_transfer WHERE transfer_id = ?",
+                    frozen.transferId())
+                .get(0, String.class))
+        .isEqualTo("COMPLETED");
+    assertThat(
+            fixture
+                .dsl()
+                .fetchSingle(
+                    "SELECT status FROM game_session_canonical_binding_transition WHERE transition_id = ?",
+                    original.transitionId)
+                .get(0, String.class))
+        .isEqualTo("PROVISIONAL");
+    assertThatThrownBy(() -> inventory.readOriginalNewFinalAdmissionSource(decision))
+        .isExactlyInstanceOf(CanonicalGameplayBindingInventoryConflictException.class);
   }
 
   @ParameterizedTest

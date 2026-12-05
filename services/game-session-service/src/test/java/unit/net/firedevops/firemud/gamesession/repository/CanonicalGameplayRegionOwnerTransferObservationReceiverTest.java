@@ -495,6 +495,24 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
   }
 
   @Test
+  void observationExpiringDuringTheSecondSourceReadIsRejected() {
+    var fixture = new Fixture();
+    fixture.ttl = Duration.ofSeconds(3);
+    fixture.onSourceRead =
+        () -> {
+          if (fixture.sourceReads.get() == 2) {
+            fixture.now.set(NOW + fixture.ttl.toMillis());
+          }
+        };
+    assertThatThrownBy(() -> fixture.observe(NOW + 5_000L))
+        .isInstanceOf(
+            CanonicalGameplayProtectedIncarnationReceiver.ObservationRejectedException.class)
+        .hasMessage("Protected observation is expired or out of window");
+    assertThat(fixture.sourceReads).hasValue(2);
+    assertThat(fixture.channelCalls).hasValue(1);
+  }
+
+  @Test
   void futureObservationAtReceiptSkipsReloadEvenIfClockCouldCatchUp() {
     var fixture = new Fixture();
     fixture.mutation = root -> root.put("observationObservedAtEpochMillis", NOW + 1L);

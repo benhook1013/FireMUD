@@ -34,11 +34,14 @@ CREATE INDEX gs_capacity_evidence_charge_unclaimed_expiry
     ON game_session_capacity_evidence_charge(tenant_id, account_send_evidence_expires_at, admission_attempt_id)
     WHERE account_send_state='UNCLAIMED';
 
--- [jooq ignore start]
 ALTER TABLE game_session_region_owner_transfer_item
     ADD COLUMN fence_prepare_ids UUID[],
     ADD COLUMN fence_prepare_seal UUID,
-    ADD COLUMN fence_apply_issued BOOLEAN NOT NULL DEFAULT false,
+    ADD COLUMN fence_apply_issued BOOLEAN NOT NULL DEFAULT false;
+
+-- [jooq ignore start]
+-- PostgreSQL transaction identifiers and the matching constraint use the native schema.
+ALTER TABLE game_session_region_owner_transfer_item
     ADD COLUMN fence_apply_issuance_xid xid8,
     ADD CONSTRAINT gs_region_dispatch_prepare_tuple CHECK (
         (fence_prepare_ids IS NULL AND fence_prepare_seal IS NULL AND NOT fence_apply_issued)
@@ -785,7 +788,6 @@ CREATE TRIGGER gs_region_active_predecessor_guard
 -- The receipt must be newer than the frozen inventory snapshot and no later than repair completion.
 -- Preserve an exact completed per-binding region bridge as abort source evidence.
 -- The ACK remains unresolved cleanup input; it is not a cleanup or admission claim.
--- [jooq ignore start]
 CREATE OR REPLACE FUNCTION require_first_new_abort_source_complete()
 RETURNS trigger
 LANGUAGE plpgsql

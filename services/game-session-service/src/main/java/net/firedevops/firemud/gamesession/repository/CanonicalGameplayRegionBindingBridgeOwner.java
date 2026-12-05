@@ -203,7 +203,7 @@ final class CanonicalGameplayRegionBindingBridgeOwner {
         || !currentness.proof().matchesCurrentEntityReference(after)) {
       throw unavailable();
     }
-    regionLeaseOwner.requireCurrentFinalBindingGrant(installation, freshness, operation);
+    regionLeaseOwner.requireCurrentFinalBindingOwner(installation, currentness, readback);
     return currentness;
   }
 
