@@ -347,8 +347,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     verify(provider).release(raw);
   }
 
-  @Test
-  void retainedCompanionCleanupReleasesOnlyItsOwnConnections() throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void retainedCompanionCleanupReleasesOnlyItsOwnConnections(boolean companionFinishesFirst)
+      throws Exception {
     ConnectionProvider provider = mock();
     Connection ownerRaw = mock();
     Connection companionRaw = mock();
@@ -387,14 +389,23 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
             companionThread.set(worker);
             try {
               assertThat(companionAcquired.await(2, TimeUnit.SECONDS)).isTrue();
+              if (companionFinishesFirst) {
+                finishCompanion.countDown();
+                assertThat(companionExited.get(2, TimeUnit.SECONDS)).isNull();
+                verify(provider).release(companionRaw);
+                verify(provider, never()).release(ownerRaw);
+              }
             } catch (InterruptedException interrupted) {
               Thread.currentThread().interrupt();
               throw new AssertionError("Companion acquisition was interrupted", interrupted);
+            } catch (java.util.concurrent.TimeoutException
+                | java.util.concurrent.ExecutionException failure) {
+              throw new AssertionError("Companion cleanup did not finish", failure);
             }
             return null;
           });
       verify(provider).release(ownerRaw);
-      verify(provider, never()).release(companionRaw);
+      if (!companionFinishesFirst) verify(provider, never()).release(companionRaw);
     } finally {
       finishCompanion.countDown();
       Thread worker = companionThread.get();
@@ -707,12 +718,12 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     CompletableFuture<StatefulRedisConnection<byte[], byte[]>> handshake =
         new CompletableFuture<>() {
           @Override
-          public <U> CompletableFuture<U> handle(
-              java.util.function.BiFunction<
-                      ? super StatefulRedisConnection<byte[], byte[]>, Throwable, ? extends U>
+          public CompletableFuture<StatefulRedisConnection<byte[], byte[]>> whenComplete(
+              java.util.function.BiConsumer<
+                      ? super StatefulRedisConnection<byte[], byte[]>, ? super Throwable>
                   fn) {
             lateCleanupEntered.countDown();
-            return super.handle(fn);
+            return super.whenComplete(fn);
           }
         };
     StatefulRedisConnection<byte[], byte[]> connection = mock();
@@ -1463,6 +1474,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
           caller.submit(() -> {
             long started = System.nanoTime();
             long deadlineMillis = CLOCK.millis() + 1000;
+            long sampledAt = System.nanoTime();
             try {
               return inventory.withinTransferRead(
                   CLOCK,
@@ -1471,7 +1483,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
                     var budget =
                         (CanonicalGameplayOriginalNewCapacityExecutionBudget)
                             ReflectionTestUtils.getField(scoped, "budget");
-                    assertOriginalReadCutoff(budget, started);
+                    assertOriginalReadCutoff(budget, sampledAt);
                     return scoped.readRegionTransferCommittedSource(transitionId, candidate);
                   });
             } finally {
@@ -1566,6 +1578,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
           caller.submit(() -> {
             long started = System.nanoTime();
             long deadlineMillis = CLOCK.millis() + 1000;
+            long sampledAt = System.nanoTime();
             try {
               return transfer.withStatusRepository(
                   deadlineMillis,
@@ -1573,7 +1586,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
                     var budget =
                         (CanonicalGameplayOriginalNewCapacityExecutionBudget)
                             ReflectionTestUtils.getField(statusRepository, "installationBudget");
-                    assertOriginalReadCutoff(budget, started);
+                    assertOriginalReadCutoff(budget, sampledAt);
                     return statusRepository.findTimelinePreparation(regionSource);
                   });
             } finally {
@@ -1595,9 +1608,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
   }
 
   private static void assertOriginalReadCutoff(
-      CanonicalGameplayOriginalNewCapacityExecutionBudget budget, long started) {
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget, long sampledAt) {
     assertThat(budget).isNotNull();
-    long elapsed = System.nanoTime() - started;
+    long elapsed = System.nanoTime() - sampledAt;
     assertThat(elapsed + budget.remainingNanos())
         .isLessThanOrEqualTo(Duration.ofMillis(1_050L).toNanos());
   }
@@ -2217,6 +2230,47 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
   }
 
   @Test
+  void startedRedisCloseIsReportedWhenRetainedWallCutoffAlreadyPassed() {
+    var retained =
+        (AtomicInteger)
+            java.util.Objects.requireNonNull(
+                ReflectionTestUtils.getField(
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.class,
+                    "REDIS_CLOSE_FAILURE_RETAINED_OPERATIONS"));
+    int priorRetained = retained.get();
+    Clock clock = mock();
+    var now = new AtomicLong(1_800_000_000_000L);
+    when(clock.millis()).thenAnswer(ignored -> now.get());
+    when(clock.instant()).thenAnswer(ignored -> Instant.ofEpochMilli(now.get()));
+    long cutoff = now.get() + 4_000L;
+    var deadline = testDeadline(() -> 0L).withWallLimit(clock, cutoff);
+    var close = new CompletableFuture<Void>();
+    try {
+      assertThatThrownBy(() ->
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+                  clock,
+                  deadline,
+                  budget -> {
+                    now.set(cutoff);
+                    assertThat(deadline.isExpired()).isFalse();
+                    budget.retainUntilAsyncClose(close);
+                    return null;
+                  }))
+          .isInstanceOf(
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+      Awaitility.await()
+          .atMost(1, TimeUnit.SECONDS)
+          .untilAsserted(() -> {
+            assertThat(retained).hasValue(priorRetained + 1);
+            assertThat(close).isNotDone();
+          });
+    } finally {
+      close.complete(null);
+    }
+    assertThat(retained).hasValue(priorRetained);
+  }
+
+  @Test
   void cancellationAfterPoolReturnCannotCancelAReusedConnectionStatement() throws Exception {
     ConnectionProvider delegate = mock();
     var provider = new ControlledConnectionProvider(delegate);
@@ -2459,7 +2513,6 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     var wallClock = Clock.fixed(Instant.ofEpochMilli(CLOCK.millis()), CLOCK.getZone());
     long cutoff = wallClock.millis() + 2_000L;
     var deadline = testDeadline(elapsedMillis::get).withWallLimit(wallClock, cutoff);
-    CountDownLatch second = new CountDownLatch(1), release = new CountDownLatch(1);
     doAnswer(
             invocation -> {
               queryTimeout.set(invocation.getArgument(0));
@@ -2474,35 +2527,25 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
           } else {
             secondTimeout.set(queryTimeout.get());
             remainingAtSecond.set(admittedBudget.get().remainingNanos());
-            second.countDown();
-            awaitUninterruptibly(release);
           }
           return true;
         });
     DSLContext dsl = source(provider);
-    try (var caller =
-        new WatchdogCaller(
-            CompletableFuture.runAsync(() ->
-                CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
-                    wallClock,
-                    deadline,
-                    budget -> {
-                      admittedBudget.set(budget);
-                      var sql = budget.sql(dsl);
-                      execute(sql);
-                      return execute(sql);
-                    })),
-            release::countDown)) {
-      assertThat(second.await(1, TimeUnit.SECONDS)).isTrue();
-      assertThat(remainingAtSecond)
-          .as("the second query uses the remaining original budget")
-          .hasValue(TimeUnit.MILLISECONDS.toNanos(500));
-      assertThat(secondTimeout)
-          .as("JDBC rounds the remaining 500 ms up to a one-second query timeout")
-          .hasValue(1);
-      release.countDown();
-      caller.result().get(1, TimeUnit.SECONDS);
-    }
+    CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+        wallClock,
+        deadline,
+        budget -> {
+          admittedBudget.set(budget);
+          var sql = budget.sql(dsl);
+          execute(sql);
+          return execute(sql);
+        });
+    assertThat(remainingAtSecond)
+        .as("the second query uses the remaining original budget")
+        .hasValue(TimeUnit.MILLISECONDS.toNanos(500));
+    assertThat(secondTimeout)
+        .as("JDBC rounds the remaining 500 ms up to a one-second query timeout")
+        .hasValue(1);
   }
 
   @org.junit.jupiter.params.ParameterizedTest

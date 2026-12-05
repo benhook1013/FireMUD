@@ -442,11 +442,11 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       }
       @SuppressWarnings("unchecked")
       T value = (T) budget.result.get(budget.remainingNanos(), TimeUnit.NANOSECONDS);
-      budget.check();
+      budget.checkIncludingWallCutoff();
       if (deferRelease) {
         // The slot stays reserved until exposure or abandonment wins this deadline check.
         budget.resourcesDrained.get(budget.remainingNanos(), TimeUnit.NANOSECONDS);
-        budget.check();
+        budget.checkIncludingWallCutoff();
         if (ownedResult.exposePermit() != null && ownedResult.needsSettlement().test(value)) {
           ownedResult.exposePermit().accept(budget::finishSendClaim);
           permitExposed = true;
@@ -461,7 +461,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         boolean exposed = false;
         try {
           budget.physicallyReleased.get(budget.remainingNanos(), TimeUnit.NANOSECONDS);
-          budget.check();
+          budget.checkIncludingWallCutoff();
           exposed = true;
         } finally {
           if (!exposed && value != null) ownedResult.disposeAbandoned().accept(budget, value);
@@ -507,7 +507,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       return;
     }
     try {
-      check();
+      checkIncludingWallCutoff();
       result.complete(value);
     } catch (RuntimeException expired) {
       result.completeExceptionally(expired);
@@ -622,7 +622,9 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     // whichever ends first) even when no caller awaits it.
     long effectiveRemainingNanos;
     try {
-      effectiveRemainingNanos = remainingNanos();
+      check();
+      effectiveRemainingNanos =
+          Math.max(0L, deadline.toGrpcDeadline(clock).timeRemaining(TimeUnit.NANOSECONDS));
     } catch (RuntimeException expired) {
       effectiveRemainingNanos = 0L;
     }

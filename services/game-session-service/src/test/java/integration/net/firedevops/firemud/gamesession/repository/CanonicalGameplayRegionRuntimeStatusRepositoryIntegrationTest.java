@@ -10,7 +10,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import net.firedevops.firemud.test.TestContainerImages;
+import org.jooq.DSLContext;
 import org.jooq.ExecuteContext;
 import org.jooq.SQLDialect;
 import org.jooq.exception.DataAccessException;
@@ -95,47 +97,55 @@ class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest
   }
 
   @Test
-  void pausedPredecessorRefusesReplacementWithoutConsumingFenceAndAllowsExactReplay() {
-    Instant now = Instant.parse("2026-10-26T00:00:01Z");
-    var initial =
-        repository.installOwner(
-            source, 1L, null, FIRST_LEASE_CORRELATION, "game-session-service", "instance-a", now);
-    dsl.execute(
-        "UPDATE game_session_region_runtime_status SET paused = true"
-            + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
-        TENANT_ID,
-        source.gameInstanceId(),
-        OPERATIONAL_REGION_ID);
-    var paused = repository.find(source).orElseThrow();
-    assertThat(paused.paused()).isTrue();
-    long fenceBefore = fenceSequenceValue();
+  void pausedPredecessorRefusesReplacementWithoutConsumingFenceAndAllowsExactReplay()
+      throws Exception {
+    try (var proof = new TransferSqlProof()) {
+      Instant now = Instant.parse("2026-10-26T00:00:01Z");
+      var statusRepository = new CanonicalGameplayRegionRuntimeStatusRepository(proof.sql);
+      var initial = proof.prior;
+      var preparation = statusRepository.findTimelinePreparation(proof.scope).orElseThrow();
+      proof.sql.execute(
+          "UPDATE game_session_region_runtime_status SET paused = true"
+              + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
+          proof.scope.tenantId(),
+          proof.scope.gameInstanceId(),
+          proof.scope.regionId());
+      var paused = statusRepository.find(proof.scope).orElseThrow();
+      assertThat(paused.paused()).isTrue();
+      long fenceBefore = fenceSequenceValue(proof.sql);
 
-    for (var prior : java.util.List.of(initial, paused)) {
-      assertThatThrownBy(() ->
-              repository.installOwner(
-                  source,
+      for (var prior : java.util.List.of(initial, paused)) {
+        assertThatThrownBy(() ->
+                statusRepository.installOwner(
+                    proof.scope,
+                    1L,
+                    prior,
+                    SECOND_LEASE_CORRELATION,
+                    "game-session-service",
+                    "instance-b",
+                    now,
+                    null,
+                    preparation))
+            .hasMessage("Canonical Game Session region ownership is unavailable")
+            .hasRootCauseInstanceOf(
+                CanonicalGameplayRegionRuntimeStatusRepository.ExistingOwnerReplacementRefused
+                    .class);
+      }
+      assertThat(
+              statusRepository.installOwner(
+                  proof.scope,
                   1L,
-                  prior,
-                  SECOND_LEASE_CORRELATION,
-                  "game-session-service",
-                  "instance-b",
-                  now))
-          .hasMessage("Canonical Game Session region ownership is unavailable")
-          .hasRootCauseInstanceOf(
-              CanonicalGameplayRegionRuntimeStatusRepository.ExistingOwnerReplacementRefused.class);
+                  paused,
+                  initial.leaseTokenCorrelation(),
+                  initial.ownerService(),
+                  initial.ownerInstanceId(),
+                  now,
+                  null,
+                  preparation))
+          .isEqualTo(paused);
+      assertThat(statusRepository.find(proof.scope)).contains(paused);
+      assertThat(fenceSequenceValue(proof.sql)).isEqualTo(fenceBefore);
     }
-    assertThat(
-            repository.installOwner(
-                source,
-                1L,
-                paused,
-                FIRST_LEASE_CORRELATION,
-                "game-session-service",
-                "instance-a",
-                now))
-        .isEqualTo(paused);
-    assertThat(repository.find(source)).contains(paused);
-    assertThat(fenceSequenceValue()).isEqualTo(fenceBefore);
   }
 
   @Test
@@ -236,66 +246,93 @@ class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest
   }
 
   @Test
-  void replacementGrantPreservesRegionTimelineAndRefusesStaleOwner() {
-    var initial =
-        repository.installOwner(
-            source,
-            1L,
-            null,
-            FIRST_LEASE_CORRELATION,
-            "game-session-service",
-            "instance-a",
-            Instant.parse("2026-10-26T00:00:01Z"));
-    long sequenceAfterInstall = fenceSequenceValue();
-    var sameGrantRetry =
-        repository.installOwner(
-            source,
-            1L,
-            initial,
-            FIRST_LEASE_CORRELATION,
-            "game-session-service",
-            "instance-a",
-            Instant.parse("2026-10-26T00:00:01Z"));
+  void replacementPreservesAdvancedTimelineAndAtomicallyAdvancesInstalledMarker() throws Exception {
+    try (var proof = new TransferSqlProof()) {
+      var statusRepository = new CanonicalGameplayRegionRuntimeStatusRepository(proof.sql);
+      var initial = proof.prior;
+      var preparation = statusRepository.findTimelinePreparation(proof.scope).orElseThrow();
+      assertThat(preparation.phase())
+          .isEqualTo(
+              CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.INSTALLED);
+      long sequenceAfterInstall = fenceSequenceValue(proof.sql);
+      var sameGrantRetry =
+          statusRepository.installOwner(
+              proof.scope,
+              1L,
+              initial,
+              initial.leaseTokenCorrelation(),
+              initial.ownerService(),
+              initial.ownerInstanceId(),
+              Instant.parse("2026-10-26T00:00:01Z"),
+              null,
+              preparation);
 
-    assertThat(sameGrantRetry).isEqualTo(initial);
-    assertThat(fenceSequenceValue()).isEqualTo(sequenceAfterInstall);
+      assertThat(sameGrantRetry).isEqualTo(initial);
+      assertThat(fenceSequenceValue(proof.sql)).isEqualTo(sequenceAfterInstall);
 
-    dsl.execute(
-        "UPDATE game_session_region_runtime_status"
-            + " SET last_committed_tick_batch_id = 'batch-7', last_committed_tick_id = 7"
-            + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
-        TENANT_ID,
-        source.gameInstanceId(),
-        OPERATIONAL_REGION_ID);
-    var current = repository.find(source).orElseThrow();
+      proof.sql.execute(
+          "UPDATE game_session_region_runtime_status"
+              + " SET last_committed_tick_batch_id = 'batch-7', last_committed_tick_id = 7"
+              + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
+          proof.scope.tenantId(),
+          proof.scope.gameInstanceId(),
+          proof.scope.regionId());
+      var current = statusRepository.find(proof.scope).orElseThrow();
+      var candidate = statusRepository.findTimelinePreparation(proof.scope).orElseThrow();
+      assertThat(
+              statusRepository.matchesCurrentInstalledTimelineInitialization(
+                  preparation,
+                  candidate,
+                  proof.scope,
+                  proof.region.installation().incarnation,
+                  current))
+          .isTrue();
 
-    var retry =
-        repository.installOwner(
-            source,
-            1L,
-            current,
-            SECOND_LEASE_CORRELATION,
-            "game-session-service",
-            "instance-b",
-            Instant.parse("2026-10-26T00:00:02Z"));
+      var replacement =
+          statusRepository.installOwner(
+              proof.scope,
+              1L,
+              current,
+              SECOND_LEASE_CORRELATION,
+              "game-session-service",
+              "instance-b",
+              Instant.parse("2026-10-26T00:00:02Z"),
+              null,
+              candidate);
 
-    assertThat(retry.regionEpoch()).isEqualTo(1L);
-    assertThat(retry.executorFence()).isGreaterThan(initial.executorFence());
-    assertThat(retry.leaseTokenCorrelation()).isEqualTo(SECOND_LEASE_CORRELATION);
-    assertThat(retry.ownerInstanceId()).isEqualTo("instance-b");
-    assertThat(retry.lastCommittedTickId()).isEqualTo(7L);
-    assertThat(retry.lastCommittedTickBatchId()).isEqualTo("batch-7");
-    assertThatThrownBy(() ->
-            repository.installOwner(
-                source,
-                1L,
-                current,
-                FIRST_LEASE_CORRELATION,
-                "game-session-service",
-                "instance-a",
-                Instant.parse("2026-10-26T00:00:03Z")))
-        .isInstanceOf(IllegalStateException.class);
-    assertThat(repository.find(source)).contains(retry);
+      assertThat(replacement.regionEpoch()).isEqualTo(1L);
+      assertThat(replacement.executorFence()).isGreaterThan(initial.executorFence());
+      assertThat(replacement.leaseTokenCorrelation()).isEqualTo(SECOND_LEASE_CORRELATION);
+      assertThat(replacement.ownerInstanceId()).isEqualTo("instance-b");
+      assertThat(replacement.lastCommittedTickId()).isEqualTo(7L);
+      assertThat(replacement.lastCommittedTickBatchId()).isEqualTo("batch-7");
+      var installedMarker = statusRepository.findTimelinePreparation(proof.scope).orElseThrow();
+      assertThat(installedMarker.leaseTokenCorrelation()).isEqualTo(SECOND_LEASE_CORRELATION);
+      assertThat(installedMarker.executorFence()).isEqualTo(replacement.executorFence());
+      assertThat(installedMarker.lastCommittedTickId()).isEqualTo(-1L);
+      assertThat(
+              statusRepository.matchesCurrentInstalledTimelineInitialization(
+                  candidate,
+                  installedMarker,
+                  proof.scope,
+                  proof.region.installation().incarnation,
+                  replacement))
+          .isTrue();
+
+      assertThatThrownBy(() ->
+              statusRepository.installOwner(
+                  proof.scope,
+                  1L,
+                  current,
+                  FIRST_LEASE_CORRELATION,
+                  "game-session-service",
+                  "instance-a",
+                  Instant.parse("2026-10-26T00:00:03Z"),
+                  null,
+                  candidate))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(statusRepository.find(proof.scope)).contains(replacement);
+    }
   }
 
   @Test
@@ -317,65 +354,68 @@ class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest
   }
 
   @Test
-  void ownerGrantAcceptsOnlyChangedLifecycleReadCorrelationAndKeepsInitialRequestBytes() {
-    var initial =
-        repository.installOwner(
-            source,
-            1L,
-            null,
-            FIRST_LEASE_CORRELATION,
-            "game-session-service",
-            "instance-a",
-            Instant.parse("2026-10-26T00:00:01Z"));
-    var laterRequest =
-        lifecycleRequest(
-            source.lifecycleRequest(),
-            UUID.fromString("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
-            source.lifecycleRequest().controlPlaneRequestId());
-    var laterSource = source(source, laterRequest);
+  void ownerGrantAcceptsOnlyChangedLifecycleReadCorrelationAndKeepsInitialRequestBytes()
+      throws Exception {
+    try (var proof = new TransferSqlProof()) {
+      var statusRepository = new CanonicalGameplayRegionRuntimeStatusRepository(proof.sql);
+      var initial = proof.prior;
+      var preparation = statusRepository.findTimelinePreparation(proof.scope).orElseThrow();
+      var laterRequest =
+          lifecycleRequest(
+              proof.scope.lifecycleRequest(),
+              UUID.fromString("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
+              proof.scope.lifecycleRequest().controlPlaneRequestId());
+      var laterSource = source(proof.scope, laterRequest);
 
-    var later =
-        repository.installOwner(
-            laterSource,
-            1L,
-            initial,
-            SECOND_LEASE_CORRELATION,
-            "game-session-service",
-            "instance-b",
-            Instant.parse("2026-10-26T00:00:02Z"));
+      var later =
+          statusRepository.installOwner(
+              laterSource,
+              1L,
+              initial,
+              SECOND_LEASE_CORRELATION,
+              "game-session-service",
+              "instance-b",
+              Instant.parse("2026-10-26T00:00:02Z"),
+              null,
+              preparation);
 
-    assertThat(later.executorFence()).isGreaterThan(initial.executorFence());
-    assertThat(later.regionEpoch()).isEqualTo(1L);
-    assertThat(later.lastCommittedTickId()).isEqualTo(-1L);
-    assertThat(
-            dsl.fetchSingle(
-                    "SELECT lifecycle_request_bytes FROM game_session_region_runtime_status"
-                        + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
-                    TENANT_ID,
-                    source.gameInstanceId(),
-                    OPERATIONAL_REGION_ID)
-                .get("lifecycle_request_bytes", byte[].class))
-        .containsExactly(source.lifecycleRequest().canonicalBytes());
-    assertThat(repository.find(laterSource)).contains(later);
+      assertThat(later.executorFence()).isGreaterThan(initial.executorFence());
+      assertThat(later.regionEpoch()).isEqualTo(1L);
+      assertThat(later.lastCommittedTickId()).isEqualTo(-1L);
+      assertThat(
+              proof
+                  .sql
+                  .fetchSingle(
+                      "SELECT lifecycle_request_bytes FROM game_session_region_runtime_status"
+                          + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
+                      proof.scope.tenantId(),
+                      proof.scope.gameInstanceId(),
+                      proof.scope.regionId())
+                  .get("lifecycle_request_bytes", byte[].class))
+          .containsExactly(proof.scope.lifecycleRequest().canonicalBytes());
+      assertThat(statusRepository.find(laterSource)).contains(later);
 
-    var changedTargetSelector =
-        source(
-            source,
-            lifecycleRequest(
-                laterRequest, laterRequest.readRequestId(), "different-control-plane-request"));
-    assertThatThrownBy(() -> repository.find(changedTargetSelector))
-        .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(() ->
-            repository.installOwner(
-                changedTargetSelector,
-                later.regionEpoch(),
-                later,
-                "c".repeat(64),
-                "game-session-service",
-                "instance-c",
-                Instant.parse("2026-10-26T00:00:03Z")))
-        .isInstanceOf(IllegalStateException.class);
-    assertThat(repository.find(laterSource)).contains(later);
+      var changedTargetSelector =
+          source(
+              proof.scope,
+              lifecycleRequest(
+                  laterRequest, laterRequest.readRequestId(), "different-control-plane-request"));
+      assertThatThrownBy(() -> statusRepository.find(changedTargetSelector))
+          .isInstanceOf(IllegalStateException.class);
+      assertThatThrownBy(() ->
+              statusRepository.installOwner(
+                  changedTargetSelector,
+                  later.regionEpoch(),
+                  later,
+                  "c".repeat(64),
+                  "game-session-service",
+                  "instance-c",
+                  Instant.parse("2026-10-26T00:00:03Z"),
+                  null,
+                  preparation))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(statusRepository.find(laterSource)).contains(later);
+    }
   }
 
   @Test
@@ -407,7 +447,7 @@ class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest
   }
 
   @Test
-  void databaseFailureDoesNotCountAsAReplacementRefusal() {
+  void replacementWithoutTimelinePreparationRefusesBeforeDatabaseAccess() {
     var prior =
         repository.installOwner(
             source,
@@ -418,6 +458,7 @@ class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest
             "instance-prior",
             Instant.parse("2026-10-26T00:00:01Z"));
     long sequenceBefore = fenceSequenceValue();
+    var ownerReadAttempted = new AtomicBoolean();
     var failOwnerRead =
         new DefaultExecuteListener() {
           @Override
@@ -426,6 +467,7 @@ class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest
             if (statement != null
                 && statement.contains("game_session_region_runtime_status")
                 && statement.contains("FOR UPDATE")) {
+              ownerReadAttempted.set(true);
               throw new DataAccessException("Injected owner-row database failure");
             }
           }
@@ -435,127 +477,221 @@ class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest
             DSL.using(
                 dsl.configuration().derive(new DefaultExecuteListenerProvider(failOwnerRead))));
     assertThatThrownBy(() ->
-            installAfterBarrier(
-                failingRepository,
+            failingRepository.installOwner(
+                source,
+                1L,
                 prior,
                 SECOND_LEASE_CORRELATION,
+                "game-session-service",
                 "instance-failure",
-                new CountDownLatch(1),
-                new CountDownLatch(0)))
+                Instant.parse("2026-10-26T00:00:02Z")))
         .isInstanceOf(IllegalStateException.class)
-        .hasMessage("Canonical Game Session region ownership is unavailable")
-        .hasRootCauseMessage("Injected owner-row database failure");
+        .hasMessage("Canonical Game Session region ownership is unavailable");
+    assertThat(ownerReadAttempted).isFalse();
     assertThat(repository.find(source)).contains(prior);
     assertThat(fenceSequenceValue()).isEqualTo(sequenceBefore);
   }
 
   @Test
-  void concurrentNewGrantsFromOnePriorOwnerInstallOnlyOneNewFence() throws Exception {
-    var prior =
-        repository.installOwner(
-            source,
-            1L,
-            null,
-            FIRST_LEASE_CORRELATION,
-            "game-session-service",
-            "instance-prior",
-            Instant.parse("2026-10-26T00:00:01Z"));
-    long sequenceBefore = fenceSequenceValue();
-    var firstLocked = new java.util.concurrent.CompletableFuture<Integer>();
-    var releaseFirst = new CountDownLatch(1);
-    var firstLockObserver =
-        new DefaultExecuteListener() {
-          @Override
-          public void executeEnd(ExecuteContext context) {
-            String sql = context.sql();
-            if (sql == null
-                || !sql.contains("FROM game_session_region_runtime_status")
-                || !sql.endsWith("FOR UPDATE")) return;
-            try {
-              int pid =
-                  context.connection().unwrap(org.postgresql.PGConnection.class).getBackendPID();
-              firstLocked.complete(pid);
-              assertThat(releaseFirst.await(8, TimeUnit.SECONDS)).isTrue();
-            } catch (java.sql.SQLException failed) {
-              throw new AssertionError("Could not identify first replacement backend", failed);
-            } catch (InterruptedException interrupted) {
-              Thread.currentThread().interrupt();
-              throw new AssertionError(
-                  "First replacement interrupted at its SQL lock", interrupted);
+  void databaseFailureDoesNotCountAsAReplacementRefusal() throws Exception {
+    try (var proof = new TransferSqlProof()) {
+      var statusRepository = new CanonicalGameplayRegionRuntimeStatusRepository(proof.sql);
+      var preparation = statusRepository.findTimelinePreparation(proof.scope).orElseThrow();
+      var failOwnerRead =
+          new DefaultExecuteListener() {
+            @Override
+            public void executeStart(ExecuteContext context) {
+              String statement = context.sql();
+              if (statement != null
+                  && statement.contains("game_session_region_runtime_status")
+                  && statement.contains("FOR UPDATE")) {
+                throw new DataAccessException("Injected owner-row database failure");
+              }
             }
-          }
-        };
-    var workerDataSource = new DriverManagerDataSource();
-    workerDataSource.setDriverClassName(postgresContainer().getDriverClassName());
-    String jdbcUrl = postgresContainer().getJdbcUrl();
-    workerDataSource.setUrl(
-        jdbcUrl
-            + (jdbcUrl.contains("?") ? "&" : "?")
-            + "currentSchema="
-            + dsl.fetchSingle("SELECT current_schema()").get(0, String.class)
-            + "&connectTimeout=3&socketTimeout=30");
-    workerDataSource.setUsername(postgresContainer().getUsername());
-    workerDataSource.setPassword(postgresContainer().getPassword());
-    var workerDsl = DSL.using(workerDataSource, SQLDialect.POSTGRES);
-    var firstRepository =
-        new CanonicalGameplayRegionRuntimeStatusRepository(
-            DSL.using(
-                workerDsl
-                    .configuration()
-                    .derive(new DefaultExecuteListenerProvider(firstLockObserver))));
-    var secondRepository = new CanonicalGameplayRegionRuntimeStatusRepository(workerDsl);
+          };
+      var failingRepository =
+          new CanonicalGameplayRegionRuntimeStatusRepository(
+              DSL.using(
+                  proof
+                      .sql
+                      .configuration()
+                      .derive(new DefaultExecuteListenerProvider(failOwnerRead))));
+      assertThatThrownBy(() ->
+              failingRepository.installOwner(
+                  proof.scope,
+                  1L,
+                  proof.prior,
+                  SECOND_LEASE_CORRELATION,
+                  "game-session-service",
+                  "instance-failure",
+                  Instant.parse("2026-10-26T00:00:02Z"),
+                  null,
+                  preparation))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Canonical Game Session region ownership is unavailable")
+          .hasRootCauseMessage("Injected owner-row database failure");
+      assertThat(statusRepository.find(proof.scope)).contains(proof.prior);
+    }
+  }
 
-    try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
-      var first =
-          executor.submit(() ->
-              installAfterBarrier(
-                  firstRepository,
-                  prior,
-                  "e".repeat(64),
-                  "instance-a",
-                  new CountDownLatch(1),
-                  new CountDownLatch(0)));
-      Future<net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus> second;
-      try {
-        int firstPid = firstLocked.get(5, TimeUnit.SECONDS);
-        second =
+  @Test
+  void concurrentNewGrantsFromOnePriorOwnerInstallOnlyOneNewFence() throws Exception {
+    try (var proof = new TransferSqlProof()) {
+      var prior = proof.prior;
+      var preparation =
+          new CanonicalGameplayRegionRuntimeStatusRepository(proof.sql)
+              .findTimelinePreparation(proof.scope)
+              .orElseThrow();
+      long sequenceBefore = fenceSequenceValue(proof.sql);
+      var firstLocked = new java.util.concurrent.CompletableFuture<Integer>();
+      var releaseFirst = new CountDownLatch(1);
+      var firstLockObserver =
+          new DefaultExecuteListener() {
+            @Override
+            public void executeEnd(ExecuteContext context) {
+              String sql = context.sql();
+              if (sql == null
+                  || !sql.contains("FROM game_session_region_runtime_status")
+                  || !sql.endsWith("FOR UPDATE")) return;
+              try {
+                int pid =
+                    context.connection().unwrap(org.postgresql.PGConnection.class).getBackendPID();
+                firstLocked.complete(pid);
+                assertThat(releaseFirst.await(8, TimeUnit.SECONDS)).isTrue();
+              } catch (java.sql.SQLException failed) {
+                throw new AssertionError("Could not identify first replacement backend", failed);
+              } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(
+                    "First replacement interrupted at its SQL lock", interrupted);
+              }
+            }
+          };
+      var workerDataSource = new DriverManagerDataSource();
+      workerDataSource.setDriverClassName(postgresContainer().getDriverClassName());
+      String jdbcUrl = postgresContainer().getJdbcUrl();
+      workerDataSource.setUrl(
+          jdbcUrl
+              + (jdbcUrl.contains("?") ? "&" : "?")
+              + "currentSchema="
+              + proof.sql.fetchSingle("SELECT current_schema()").get(0, String.class)
+              + "&connectTimeout=3&socketTimeout=30");
+      workerDataSource.setUsername(postgresContainer().getUsername());
+      workerDataSource.setPassword(postgresContainer().getPassword());
+      var workerDsl = DSL.using(workerDataSource, SQLDialect.POSTGRES);
+      var firstRepository =
+          new CanonicalGameplayRegionRuntimeStatusRepository(
+              DSL.using(
+                  workerDsl
+                      .configuration()
+                      .derive(new DefaultExecuteListenerProvider(firstLockObserver))));
+      var secondRepository = new CanonicalGameplayRegionRuntimeStatusRepository(workerDsl);
+
+      try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
+        var first =
             executor.submit(() ->
-                installAfterBarrier(
-                    secondRepository,
+                installAfterBarrierWithPreparation(
+                    firstRepository,
+                    proof.scope,
                     prior,
-                    "f".repeat(64),
-                    "instance-b",
+                    preparation,
+                    "e".repeat(64),
+                    "instance-a",
                     new CountDownLatch(1),
                     new CountDownLatch(0)));
-        assertDatabaseWaitsFor(dsl, firstPid);
-        assertThat(second.isDone()).isFalse();
-      } finally {
-        releaseFirst.countDown();
+        Future<net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus>
+            second;
+        try {
+          int firstPid = firstLocked.get(5, TimeUnit.SECONDS);
+          second =
+              executor.submit(() ->
+                  installAfterBarrierWithPreparation(
+                      secondRepository,
+                      proof.scope,
+                      prior,
+                      preparation,
+                      "f".repeat(64),
+                      "instance-b",
+                      new CountDownLatch(1),
+                      new CountDownLatch(0)));
+          assertDatabaseWaitsFor(proof.sql, firstPid);
+          assertThat(second.isDone()).isFalse();
+        } finally {
+          releaseFirst.countDown();
+        }
+        var firstResult = first.get(10, TimeUnit.SECONDS);
+        var secondResult = second.get(10, TimeUnit.SECONDS);
+        assertThat(firstResult).isNotNull();
+        assertThat(secondResult).isNull();
+
+        var statusRepository = new CanonicalGameplayRegionRuntimeStatusRepository(proof.sql);
+        var committed = statusRepository.find(proof.scope).orElseThrow();
+        assertThat(committed.executorFence()).isGreaterThan(prior.executorFence());
+        assertThat(committed.regionEpoch()).isEqualTo(prior.regionEpoch());
+        assertThat(fenceSequenceValue(proof.sql)).isEqualTo(sequenceBefore + 1L);
+        assertThat(committed).isEqualTo(firstResult);
+        assertThat(committed.lastCommittedTickId()).isEqualTo(prior.lastCommittedTickId());
+        assertThat(committed.lastCommittedTickBatchId())
+            .isEqualTo(prior.lastCommittedTickBatchId());
+        var installedMarker = statusRepository.findTimelinePreparation(proof.scope).orElseThrow();
+        assertThat(installedMarker.leaseTokenCorrelation())
+            .isEqualTo(committed.leaseTokenCorrelation());
+        assertThat(installedMarker.executorFence()).isEqualTo(committed.executorFence());
+
+        var currentGrantRetry =
+            statusRepository.installOwner(
+                proof.scope,
+                committed.regionEpoch(),
+                prior,
+                committed.leaseTokenCorrelation(),
+                committed.ownerService(),
+                committed.ownerInstanceId(),
+                Instant.parse("2026-10-26T00:00:03Z"),
+                null,
+                installedMarker);
+        assertThat(currentGrantRetry).isEqualTo(committed);
+        assertThat(fenceSequenceValue(proof.sql)).isEqualTo(sequenceBefore + 1L);
       }
-      var firstResult = first.get(10, TimeUnit.SECONDS);
-      var secondResult = second.get(10, TimeUnit.SECONDS);
-      assertThat(firstResult).isNotNull();
-      assertThat(secondResult).isNull();
+    }
+  }
 
-      var committed = repository.find(source).orElseThrow();
-      assertThat(committed.executorFence()).isGreaterThan(prior.executorFence());
-      assertThat(committed.regionEpoch()).isEqualTo(prior.regionEpoch());
-      assertThat(fenceSequenceValue()).isEqualTo(sequenceBefore + 1L);
-      assertThat(committed).isEqualTo(firstResult);
-      assertThat(committed.lastCommittedTickId()).isEqualTo(prior.lastCommittedTickId());
-      assertThat(committed.lastCommittedTickBatchId()).isEqualTo(prior.lastCommittedTickBatchId());
+  private static long fenceSequenceValue(DSLContext context) {
+    return context
+        .fetchSingle("SELECT last_value FROM game_session_region_executor_fence_seq")
+        .get(0, Long.class);
+  }
 
-      var currentGrantRetry =
-          repository.installOwner(
-              source,
-              committed.regionEpoch(),
-              prior,
-              committed.leaseTokenCorrelation(),
-              committed.ownerService(),
-              committed.ownerInstanceId(),
-              Instant.parse("2026-10-26T00:00:03Z"));
-      assertThat(currentGrantRetry).isEqualTo(committed);
-      assertThat(fenceSequenceValue()).isEqualTo(sequenceBefore + 1L);
+  private static net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus
+      installAfterBarrierWithPreparation(
+          CanonicalGameplayRegionRuntimeStatusRepository workerRepository,
+          CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+          net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus prior,
+          CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparation preparation,
+          String correlation,
+          String ownerInstanceId,
+          CountDownLatch ready,
+          CountDownLatch start)
+          throws InterruptedException {
+    ready.countDown();
+    assertThat(start.await(5, TimeUnit.SECONDS)).isTrue();
+    try {
+      return workerRepository.installOwner(
+          source,
+          1L,
+          prior,
+          correlation,
+          "game-session-service",
+          ownerInstanceId,
+          Instant.parse("2026-10-26T00:00:02Z"),
+          null,
+          preparation);
+    } catch (IllegalStateException failure) {
+      if (failure.getCause()
+          instanceof
+          CanonicalGameplayRegionRuntimeStatusRepository.ExistingOwnerReplacementRefused) {
+        return null;
+      }
+      throw failure;
     }
   }
 }

@@ -45,13 +45,14 @@ final class CanonicalGameplayCapacityEvidenceBudget {
     lockBudget(tx, tenantId, tag);
 
     // The database trigger records the immutable release time and independently refuses any
-    // attempt with execution custody. Recheck state and expiry after acquiring the budget lock.
+    // attempt with execution custody. Leave contended charges held so they still fence abort.
     tx.execute(
-        "UPDATE game_session_capacity_evidence_charge"
-            + " SET account_send_state = 'RELEASED_UNSENT'"
+        "WITH candidates AS (SELECT admission_attempt_id FROM game_session_capacity_evidence_charge"
             + " WHERE tenant_id = ? AND admission_id = ?"
             + " AND account_send_state = 'UNCLAIMED' AND account_denial_id IS NULL"
-            + " AND account_send_evidence_expires_at <= statement_timestamp()",
+            + " AND account_send_evidence_expires_at <= statement_timestamp() FOR UPDATE SKIP LOCKED)"
+            + " UPDATE game_session_capacity_evidence_charge c SET account_send_state = 'RELEASED_UNSENT'"
+            + " FROM candidates WHERE c.admission_attempt_id = candidates.admission_attempt_id",
         tenantId,
         admissionId);
   }
