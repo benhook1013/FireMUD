@@ -393,6 +393,22 @@ public final class CanonicalHostingSubscriptionTestFixture {
       MutableClock clock,
       AccountHostingSubscriptionLifecycleRepository lifecycle,
       Instant providerSubscriptionCreatedAt) {
+    return prepareFirstInvoiceWithCaptureTime(
+        checkoutDirectory, source, dsl, transaction, creation, instrument, providerId, clock,
+        lifecycle, () -> providerSubscriptionCreatedAt);
+  }
+
+  static FirstInvoiceCheckout prepareFirstInvoiceWithCaptureTime(
+      Path checkoutDirectory,
+      DataSource source,
+      DSLContext dsl,
+      TransactionTemplate transaction,
+      AccountSubscriptionCreationRecord creation,
+      AccountPaymentInstrumentRecord instrument,
+      String providerId,
+      MutableClock clock,
+      AccountHostingSubscriptionLifecycleRepository lifecycle,
+      Supplier<Instant> providerSubscriptionCreatedAt) {
     Objects.requireNonNull(checkoutDirectory, "test-owned checkout directory required");
     AccountControlUiKeyring keyring = createCheckoutKeyring(checkoutDirectory);
     in(
@@ -418,7 +434,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     var dispatch = in(transaction, () -> lifecycle.readProviderDispatch(prepared));
     var transport =
         new ControlledFirstInvoiceTransport(
-            creation, instrument, providerId, false, clock, providerSubscriptionCreatedAt);
+            creation, instrument, providerId, false, clock, providerSubscriptionCreatedAt.get());
     var provider =
         new StripeHostingFirstInvoicePaymentClient(
             new com.stripe.StripeClient(transport),

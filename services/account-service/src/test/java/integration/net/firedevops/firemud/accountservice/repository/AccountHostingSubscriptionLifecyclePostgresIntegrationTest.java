@@ -2793,9 +2793,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   void naturallyExpiredUnclaimedFirstInvoiceReleasesOnlyWithExactTerminalProof() {
     Context c = context("latest");
     Fixture f = fixture(c);
-    Instant providerCreatedAt = databaseClock(c).minus(Duration.ofHours(23)).plusSeconds(8);
     var checkout =
-        CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
+        CanonicalHostingSubscriptionTestFixture.prepareFirstInvoiceWithCaptureTime(
             invoiceCheckoutDirectory,
             c.source(),
             c.dsl(),
@@ -2805,7 +2804,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             f.providerId(),
             f.clock(),
             f.owner(),
-            providerCreatedAt);
+            () -> databaseClock(c).minus(Duration.ofHours(23)).plusSeconds(8));
     var invoice = checkout.invoice();
     UUID cancellationId = UUID.randomUUID();
     long version =
@@ -2816,6 +2815,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                     .payments()
                     .ownerRowVersion(invoice.subscriptionId(), invoice.ownerAccountId()));
     f.transport().json = naturalExpiryResponse(f, invoice);
+    assertThat(databaseClock(c)).isBefore(invoice.expiresAt());
     assertThat(f.clock().instant()).isBefore(invoice.expiresAt());
 
     var premature =
