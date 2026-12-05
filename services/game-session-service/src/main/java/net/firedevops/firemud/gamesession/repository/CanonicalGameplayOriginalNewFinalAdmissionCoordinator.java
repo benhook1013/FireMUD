@@ -184,10 +184,15 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
         }
         requireDeadline(operation);
       }
-      var accountOpen = readAccountOpen(source, operation);
-      Currentness beforeEffects =
-          currentness(source, privateRegionInstallation, accountOpen, operation);
-      source = readSameSource(source, originalDecision, false, operation);
+      Currentness beforeEffects;
+      try {
+        var accountOpen = readAccountOpen(source, operation);
+        beforeEffects = currentness(source, privateRegionInstallation, accountOpen, operation);
+        source = readSameSource(source, originalDecision, false, operation);
+      } catch (RuntimeException staleSource) {
+        throw reconcileAbortedDenialOrOriginalFailure(
+            originalDecision, capacityRequest, privateRegionInstallation, operation, staleSource);
+      }
 
       CanonicalGameplayOriginalNewCapacityExecutionOwner.CommittedCapacitySource committedCapacity =
           null;
@@ -225,33 +230,43 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                 credential,
                 credentialVerifier,
                 canonicalSessionDurationMillis)) {
-          CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
-              afterCredential = readSameSource(source, originalDecision, false, operation);
-          Currentness beforeFinalCas =
-              currentness(afterCredential, privateRegionInstallation, operation);
-          requireSameCurrentness(beforeEffects, beforeFinalCas);
-          source = afterCredential;
-          requireDeadline(operation);
+          Currentness beforeFinalCas;
+          boolean precharge;
+          OperationDeadline creatingSendDeadline;
+          CanonicalGameplayCapacityEvidenceBudget.RetainedCharge retainedCharge;
+          try {
+            source = readSameSource(source, originalDecision, false, operation);
+            beforeFinalCas = currentness(source, privateRegionInstallation, operation);
+            requireSameCurrentness(beforeEffects, beforeFinalCas);
+            requireDeadline(operation);
 
-          // This is the actual final owner boundary, after all original player evidence and
-          // credential/currentness checks. The Account commitment is never a quota preflight.
-          if (!selectedOwner.equals(
-              capacityExecution.requireRequestBinding(source, capacityRequest, operation)))
-            throw unavailable();
-          boolean precharge =
-              capacityRequest.evidence().permitsCreation()
-                  && source.transitionStatus()
-                      != CanonicalGameplayBindingTransitionSnapshot.Status.COMMITTED;
-          var creatingSendDeadline =
-              operation
-                  .withLimit(beforeFinalCas.accountOpen.observationDeadline())
-                  .withWallLimit(clock, beforeFinalCas.accountOpen.expiresAtEpochMillis())
-                  .withLimit(beforeFinalCas.regionCurrent.grantDeadline());
-          var retainedCharge =
-              precharge
-                  ? capacityExecution.precharge(
-                      source, capacityRequest, selectedOwner, creatingSendDeadline)
-                  : null;
+            // This is the actual final owner boundary, after all original player evidence and
+            // credential/currentness checks. The Account commitment is never a quota preflight.
+            if (!selectedOwner.equals(
+                capacityExecution.requireRequestBinding(source, capacityRequest, operation)))
+              throw unavailable();
+            precharge =
+                capacityRequest.evidence().permitsCreation()
+                    && source.transitionStatus()
+                        != CanonicalGameplayBindingTransitionSnapshot.Status.COMMITTED;
+            creatingSendDeadline =
+                operation
+                    .withLimit(beforeFinalCas.accountOpen.observationDeadline())
+                    .withWallLimit(clock, beforeFinalCas.accountOpen.expiresAtEpochMillis())
+                    .withLimit(beforeFinalCas.regionCurrent.grantDeadline());
+            retainedCharge =
+                precharge
+                    ? capacityExecution.precharge(
+                        source, capacityRequest, selectedOwner, creatingSendDeadline)
+                    : null;
+          } catch (RuntimeException staleSourceOrCharge) {
+            throw reconcileAbortedDenialOrOriginalFailure(
+                originalDecision,
+                capacityRequest,
+                privateRegionInstallation,
+                operation,
+                staleSourceOrCharge);
+          }
           if (retainedCharge != null && retainedCharge.accountDenial() != null)
             throw CapacityRefusedException.retainedAdmissionDenial(retainedCharge.accountDenial());
           final TenantCapacityAdmission.Result reservation;
@@ -285,6 +300,14 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                   operation);
             }
             throw refusal;
+          } catch (RuntimeException sendFailure) {
+            if (!precharge) throw sendFailure;
+            throw reconcileAbortedDenialOrOriginalFailure(
+                originalDecision,
+                capacityRequest,
+                privateRegionInstallation,
+                operation,
+                sendFailure);
           }
           var execution =
               capacityExecution.bind(

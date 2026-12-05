@@ -57,6 +57,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
   @Test
   void verifiesExactFrozenItemTwiceWithRealSignatureAndCapsAtOperationDeadline() {
     var fixture = new Fixture();
+    fixture.controlledTickerMillis = new AtomicLong();
     var proof = fixture.observe(NOW + 500L);
 
     assertThat(proof.ownerKind())
@@ -76,7 +77,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
     assertThat(proof.tenantGameplayTag()).isEqualTo(fixture.original.tenantGameplayTag());
     assertThat(proof.issuedAtEpochMillis()).isEqualTo(NOW);
     assertThat(proof.observedAtEpochMillis()).isEqualTo(NOW);
-    assertThat(proof.expiresAtEpochMillis()).isGreaterThan(NOW).isLessThanOrEqualTo(NOW + 500L);
+    assertThat(proof.expiresAtEpochMillis()).isEqualTo(NOW + 500L);
     assertThat(proof.observationNonce()).matches("[A-Za-z0-9_-]{43}");
     assertThat(proof.payloadDigest()).matches("sha256:[0-9a-f]{64}");
     assertThat(proof.incarnationDigest()).matches("sha256:[0-9a-f]{64}");
@@ -703,10 +704,9 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
           .isBetween(deadline - projectionToleranceMillis.get(), deadline);
       var cutoff = admittedDeadline.get();
       var readCutoff = fixture.readDeadline.get();
-      assertThat(readCutoff.isBefore(cutoff.offset(-125, TimeUnit.MILLISECONDS))).isFalse();
-      assertThat(cutoff.offset(125, TimeUnit.MILLISECONDS).isBefore(readCutoff))
-          .as("the worker reads within the original admitted deadline")
-          .isFalse();
+      assertThat(readCutoff)
+          .as("the source reads with the original admitted cutoff")
+          .isEqualTo(cutoff);
       var returnedAt = stopped.get(4, TimeUnit.SECONDS);
       assertThat(returnedAt.isBefore(cutoff.offset(-50, TimeUnit.MILLISECONDS))).isFalse();
       assertThat(cutoff.offset(500, TimeUnit.MILLISECONDS).isBefore(returnedAt))

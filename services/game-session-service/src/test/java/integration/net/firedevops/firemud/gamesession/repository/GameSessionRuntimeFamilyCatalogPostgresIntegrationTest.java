@@ -1963,6 +1963,28 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       assertThat(itemAfter.get("fence_dispatch_incarnation", String.class))
           .isEqualTo(itemBefore.get("fence_dispatch_incarnation", String.class));
       assertThat(itemAfter.get("preparatory_defaults", Boolean.class)).isTrue();
+      String itemImageSql =
+          "SELECT to_jsonb(i)::text||':'||xmin::text FROM "
+              + transferItem
+              + " i WHERE transfer_id=? AND target_ordinal=0";
+      String retainedItemImage = f.dsl.fetchSingle(itemImageSql, transferId).get(0, String.class);
+      assertThatThrownBy(() ->
+              f.dsl.execute(
+                  "UPDATE "
+                      + transferItem
+                      + " SET fence_prepare_ids=ARRAY[CAST(? AS uuid)]"
+                      + " WHERE transfer_id=? AND target_ordinal=0",
+                  UUID.randomUUID(),
+                  transferId))
+          .isInstanceOfSatisfying(
+              org.jooq.exception.DataAccessException.class,
+              failure -> {
+                assertThat(failure.sqlState()).isEqualTo("23514");
+                assertThat(failure)
+                    .hasMessageContaining("Historical or sealed dispatch cannot be rearmed");
+              });
+      assertThat(f.dsl.fetchSingle(itemImageSql, transferId).get(0, String.class))
+          .isEqualTo(retainedItemImage);
       assertThat(f.classificationRows()).isEqualTo(classifications);
       assertThat(
               f.dsl
@@ -1994,9 +2016,24 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           .hasSize(guards.size() + 4)
           .containsAllEntriesOf(guards)
           .containsKeys(
-              "game_session_canonical_binding_transition.gs_original_capacity_abort_guard",
               "game_session_region_owner_transfer_item.gs_region_dispatch_prepare_guard",
               "game_session_region_owner_transfer_item.gs_region_dispatch_apply_guard")
+          .hasEntrySatisfying(
+              "game_session_canonical_binding_transition.gs_original_capacity_abort_guard",
+              guard -> {
+                assertThat(guard).endsWith(":O");
+                var shape =
+                    guard
+                        .toLowerCase(java.util.Locale.ROOT)
+                        .replace("::text", "")
+                        .replaceAll("[\\s()]", "");
+                assertThat(shape)
+                    .startsWith("createtriggergs_original_capacity_abort_guardafterupdateon")
+                    .contains(
+                        "foreachrowwhenold.status='provisional'andnew.status='aborted'"
+                            + "andold.original_new_candidate_digestisnotnull",
+                        "executefunctionguard_gs_original_capacity_abort");
+              })
           .hasEntrySatisfying(
               "game_session_region_owner_transfer_item.gs_region_active_predecessor_guard",
               guard -> assertThat(guard).endsWith(":O"));

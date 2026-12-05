@@ -492,6 +492,47 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
   }
 
   @Test
+  void retainedFinalGrantAcceptsCommittedProgressAndRejectsRedisBehindSql() throws Exception {
+    repairAccountMember();
+    bridge();
+    var installation = regionBinding.installation();
+    var owner = regionBinding.owner();
+    var finalSource = inventory.readOriginalNewFinalAdmissionSource(decision);
+    assertThat(installation.status.lastCommittedTickId()).isEqualTo(-1L);
+    var baseline = owner.revalidateOriginalNewFinalBinding(installation, finalSource);
+
+    var source = installation.source;
+    byte[] meta =
+        ascii(
+            CanonicalGameplayRegionRedisKeys.meta(
+                source.tenantId(), source.gameInstanceId(), source.regionId()));
+    admin.hset(
+        meta,
+        Map.of(
+            ascii("current_tick_id"), ascii("1"),
+            ascii("current_tick_state"), ascii("APPLIED"),
+            ascii("current_tick_terminal_at_ms"), ascii(Long.toString(CLOCK.millis()))));
+    assertThat(
+            fixture
+                .dsl()
+                .execute(
+                    "UPDATE game_session_region_runtime_status"
+                        + " SET last_committed_tick_id = 1, last_committed_tick_batch_id = 'batch-1'"
+                        + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
+                    source.tenantId(),
+                    source.gameInstanceId(),
+                    source.regionId()))
+        .isEqualTo(1);
+    var advanced = owner.revalidateOriginalNewFinalBinding(installation, finalSource);
+    assertThat(baseline.proof().sameRetainedBindingEvidenceAs(advanced.proof())).isTrue();
+
+    admin.hset(meta, ascii("current_tick_id"), ascii("0"));
+    assertThatThrownBy(() -> owner.revalidateOriginalNewFinalBinding(installation, finalSource))
+        .isInstanceOf(IllegalStateException.class)
+        .hasStackTraceContaining("verifyInitializedTimeline");
+  }
+
+  @Test
   void finalRegionProofUsesForegroundCapacityWhileBackgroundQuotaIsFull()
       throws InterruptedException {
     repairAccountMember();
@@ -1890,13 +1931,29 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
       blocker.setSchema(schema);
       blocker.setAutoCommit(false);
       var worker = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
-      try (var statement = blocker.createStatement()) {
+      var physicalRelease = new AtomicReference<java.util.concurrent.CompletableFuture<?>>();
+      try (AutoCloseable drainTopologyRead =
+              () -> {
+                try {
+                  blocker.rollback();
+                } finally {
+                  worker.shutdownNow();
+                  try {
+                    assertThat(worker.awaitTermination(5, TimeUnit.SECONDS))
+                        .as("committed topology reader exits before fixture teardown")
+                        .isTrue();
+                  } finally {
+                    var released = physicalRelease.get();
+                    if (released != null) released.get(5, TimeUnit.SECONDS);
+                  }
+                }
+              };
+          var statement = blocker.createStatement()) {
         statement
             .executeQuery(
                 "SELECT inventory_revision FROM game_session_canonical_binding_inventory_clock"
                     + " WHERE singleton_id=1 FOR UPDATE")
             .close();
-        var physicalRelease = new AtomicReference<java.util.concurrent.CompletableFuture<?>>();
         var pending =
             worker.submit(() ->
                 inventory.withinTransferRead(
@@ -1916,15 +1973,6 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
         assertThat(observed.finalReceipt()).isPresent();
         assertThat(physicalRelease.get()).isNotNull();
         physicalRelease.get().get(5, TimeUnit.SECONDS);
-      } finally {
-        try {
-          blocker.rollback();
-        } finally {
-          worker.shutdownNow();
-          assertThat(worker.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS))
-              .as("committed topology reader exits before fixture teardown")
-              .isTrue();
-        }
       }
     }
   }
@@ -2158,8 +2206,21 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     var expired = Deadline.after(-1, TimeUnit.NANOSECONDS);
     var owner =
         new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(ownerClient, catalog, CLOCK, tags);
+    var finalCommands = new AtomicInteger();
+    var recorder =
+        new io.lettuce.core.event.command.CommandListener() {
+          @Override
+          public void commandStarted(io.lettuce.core.event.command.CommandStartedEvent event) {
+            if (event.getCommand().getType() == io.lettuce.core.protocol.CommandType.EVALSHA
+                && event.getCommand().getArgs().toCommandString().contains("value<FINAL>")) {
+              finalCommands.incrementAndGet();
+            }
+          }
+        };
+    ownerClient.addListener(recorder);
 
-    try (var credential =
+    try (AutoCloseable removeRecorder = () -> ownerClient.removeListener(recorder);
+        var credential =
             new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
         var template = credential.template();
         var bound = template.bindCapacityExecution(controlledCapacity)) {
@@ -2175,12 +2236,14 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                   OperationDeadline.start(CLOCK, deadline()).withLimit(expired),
                   null))
           .isInstanceOf(IllegalStateException.class);
+      assertThat(finalCommands).hasValue(0);
       assertThat(sqlImage()).isEqualTo(beforeSql);
       assertThat(physicalImage()).isEqualTo(beforeRedis);
 
       try (var actual =
           owner.finalizeOriginalNewOnce(
               source, bound, accountOpen, issuerOpen, controlledCapacity, deadline())) {
+        assertThat(finalCommands).hasValue(1);
         assertThatThrownBy(() ->
                 inventory.commitOriginalNewFinalAdmission(
                     actual, CLOCK, OperationDeadline.start(CLOCK, deadline()).withLimit(expired)))

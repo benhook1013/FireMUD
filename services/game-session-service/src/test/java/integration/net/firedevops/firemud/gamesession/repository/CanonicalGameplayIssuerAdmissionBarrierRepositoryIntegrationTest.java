@@ -222,12 +222,19 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
         .allSatisfy(deadline -> assertThat(deadline).isSameAs(operation.toGrpcDeadline()));
   }
 
-  @Test
-  void acknowledgedFirstCreateSubmitsOnceWhenTheCallerBudgetExpiresAtCommit() {
+  @ParameterizedTest
+  @ValueSource(strings = {"LIVE", "MONOTONIC_EXPIRED", "WALL_EXPIRED"})
+  void acknowledgedFirstCreateSubmitsOnlyWhileItsCutoffsRemainCurrent(String cutoffState) {
     FixtureState state = fixtureState();
     UUID operationId = state.fixture().originalOperationId();
     var prepared = state.repository().readPreparedInitializer(operationId);
     var elapsedNanos = new java.util.concurrent.atomic.AtomicLong();
+    var wallTimeMillis = new java.util.concurrent.atomic.AtomicLong(Clock.systemUTC().millis());
+    long wallCutoff = wallTimeMillis.get() + OperationDeadline.MAX_MILLIS;
+    var clock = mock(Clock.class);
+    when(clock.millis()).thenAnswer(ignored -> wallTimeMillis.get());
+    when(clock.instant())
+        .thenAnswer(ignored -> java.time.Instant.ofEpochMilli(wallTimeMillis.get()));
     var ticker =
         new Deadline.Ticker() {
           @Override
@@ -237,8 +244,9 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
         };
     var operation =
         java.util.Objects.requireNonNull(
-            org.springframework.test.util.ReflectionTestUtils.<OperationDeadline>invokeMethod(
-                OperationDeadline.class, "testing", ticker));
+                org.springframework.test.util.ReflectionTestUtils.<OperationDeadline>invokeMethod(
+                    OperationDeadline.class, "testing", ticker))
+            .withWallLimit(clock, wallCutoff);
     var initialized = new AtomicBoolean();
     var trackClaim =
         new DefaultExecuteListener() {
@@ -255,7 +263,11 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
           @Override
           public void commitEnd(org.jooq.TransactionContext context) {
             if (initialized.get()) {
-              elapsedNanos.set(TimeUnit.MILLISECONDS.toNanos(OperationDeadline.MAX_MILLIS));
+              if ("MONOTONIC_EXPIRED".equals(cutoffState)) {
+                elapsedNanos.set(TimeUnit.MILLISECONDS.toNanos(OperationDeadline.MAX_MILLIS));
+              } else if ("WALL_EXPIRED".equals(cutoffState)) {
+                wallTimeMillis.set(wallCutoff);
+              }
             }
           }
         };
@@ -285,27 +297,57 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
           public void commandStarted(io.lettuce.core.event.command.CommandStartedEvent event) {
             if (event.getCommand().getType() != CommandType.EVALSHA) return;
             String args = event.getCommand().getArgs().toCommandString();
-            if (args.contains("value<CREATE_ONCE>")) openCommands.add("CREATE_ONCE");
-            if (args.contains("value<REPLAY_ONLY>")) openCommands.add("REPLAY_ONLY");
+            String modeArgument = args.substring(args.lastIndexOf(' ') + 1);
+            openCommands.add(
+                switch (modeArgument) {
+                  case "value<CREATE_ONCE>" -> "CREATE_ONCE";
+                  case "value<REPLAY_ONLY>" -> "REPLAY_ONLY";
+                  default -> "UNEXPECTED_MODE";
+                });
           }
         };
     ownerClient.addListener(recorder);
     try {
-      assertThatThrownBy(() -> owner.initializeAndRead(operationId, Clock.systemUTC(), operation))
-          .isInstanceOf(IllegalStateException.class);
+      if ("LIVE".equals(cutoffState)) {
+        assertThat(owner.initializeAndRead(operationId, clock, operation).scriptOutcome()).isOne();
+        assertThat(initialized).isTrue();
+        assertThat(initializationState(state, operationId)).isEqualTo("OPEN_CONFIRMED");
+        assertThat(countReceipt(state, operationId)).isOne();
+        assertThat(openCommands).containsExactly("CREATE_ONCE");
+        assertThat(state.owner().initializeAndRead(operationId).scriptOutcome()).isEqualTo(2L);
+        assertThat(countReceipt(state, operationId)).isOne();
+        assertThat(openCommands).containsExactly("CREATE_ONCE", "REPLAY_ONLY");
+      } else {
+        assertThatThrownBy(() -> owner.initializeAndRead(operationId, clock, operation))
+            .isInstanceOf(IllegalStateException.class);
 
-      assertThat(initialized).isTrue();
-      assertThat(operation.isExpired()).isTrue();
-      assertThat(initializationState(state, operationId)).isEqualTo("INITIALIZING");
-      assertThat(countReceipt(state, operationId)).isZero();
-      org.awaitility.Awaitility.await()
-          .atMost(Duration.ofSeconds(2))
-          .untilAsserted(
-              () -> assertThat(administratorCommands.exists(bytes(prepared.key()))).isOne());
-      assertThat(openCommands).containsExactly("CREATE_ONCE");
-      assertThat(state.owner().initializeAndRead(operationId).scriptOutcome()).isEqualTo(2L);
-      assertThat(countReceipt(state, operationId)).isOne();
-      assertThat(openCommands).containsExactly("CREATE_ONCE", "REPLAY_ONLY");
+        var operationSlots =
+            (java.util.concurrent.Semaphore)
+                java.util.Objects.requireNonNull(
+                    org.springframework.test.util.ReflectionTestUtils.getField(
+                        CanonicalGameplayOriginalNewCapacityExecutionBudget.class, "OPERATIONS"));
+        // A caller whose monotonic budget expired can return before its worker stops.
+        org.awaitility.Awaitility.await()
+            .atMost(Duration.ofSeconds(5))
+            .untilAsserted(() ->
+                assertThat(operationSlots.availablePermits())
+                    .isEqualTo(
+                        CanonicalGameplayOriginalNewCapacityExecutionBudget
+                            .MAX_IN_FLIGHT_OPERATIONS));
+        assertThat(initialized).isTrue();
+        assertThat(operation.isExpired()).isEqualTo("MONOTONIC_EXPIRED".equals(cutoffState));
+        assertThat(operation.isExpiredIncludingWallCutoff(clock)).isTrue();
+        assertThat(initializationState(state, operationId)).isEqualTo("INITIALIZING");
+        assertThat(countReceipt(state, operationId)).isZero();
+        assertThat(administratorCommands.exists(bytes(prepared.key()))).isZero();
+        assertThat(openCommands).isEmpty();
+        assertThatThrownBy(() -> state.owner().initializeAndRead(operationId))
+            .isInstanceOf(IllegalStateException.class);
+        assertThat(openCommands).containsExactly("REPLAY_ONLY");
+        assertThat(administratorCommands.exists(bytes(prepared.key()))).isZero();
+        assertThat(initializationState(state, operationId)).isEqualTo("INITIALIZING");
+        assertThat(countReceipt(state, operationId)).isZero();
+      }
     } finally {
       ownerClient.removeListener(recorder);
     }

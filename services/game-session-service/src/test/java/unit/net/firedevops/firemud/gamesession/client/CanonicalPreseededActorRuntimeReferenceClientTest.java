@@ -75,7 +75,6 @@ class CanonicalPreseededActorRuntimeReferenceClientTest {
     var channel = mock(ManagedChannel.class);
     var wireRequest = request();
     var method = stubSuccessfulUnaryCall(channel, wireRequest);
-    Deadline callerDeadline = Deadline.after(5, TimeUnit.SECONDS);
     try (var client =
         client(CanonicalPreseededActorAssignmentServiceGrpc.newBlockingStub(channel))) {
       assertThatThrownBy(() -> client.read(wireRequest, Deadline.after(0, TimeUnit.NANOSECONDS)))
@@ -85,6 +84,7 @@ class CanonicalPreseededActorRuntimeReferenceClientTest {
                   assertThat(failure.getStatus().getCode())
                       .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
       verify(channel, never()).newCall(any(), any());
+      Deadline callerDeadline = Deadline.after(5, TimeUnit.SECONDS);
       assertThat(client.read(wireRequest, callerDeadline).runtimeEntityId().value())
           .isEqualTo(7301);
       var options = org.mockito.ArgumentCaptor.forClass(CallOptions.class);

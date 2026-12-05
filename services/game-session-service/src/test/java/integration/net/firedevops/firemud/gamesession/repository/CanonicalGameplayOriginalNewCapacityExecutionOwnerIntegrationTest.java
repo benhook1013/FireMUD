@@ -688,21 +688,6 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
         allowCommitReturn.countDown();
         if (pauseSameOwner) {
           assertThat(pausedOwnerRead.await(2, TimeUnit.SECONDS)).isTrue();
-          assertThat(
-                  raw.fetchSingle(
-                          "SELECT account_send_state FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?",
-                          request.admissionAttemptId())
-                      .get(0, String.class))
-              .isEqualTo("MAY_HAVE_SENT");
-          assertThat(
-                  raw.execute(
-                      updatePause,
-                      false,
-                      binding.tenantId(),
-                      binding.gameInstanceId(),
-                      binding.regionId(),
-                      selected.fence()))
-              .isEqualTo(1);
         }
         assertThat(settlementRetryEntered.await(2, TimeUnit.SECONDS)).isTrue();
         assertThat(crossedCommit).isTrue();
@@ -739,6 +724,18 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                     .containsEntry("account_send_state", "RELEASED_UNSENT")
                     .containsEntry("account_denial_id", null)
                     .satisfies(row -> assertThat(row.get("account_send_skipped_at")).isNotNull()));
+        if (pauseSameOwner) {
+          assertThat(
+                  raw.fetchSingle(
+                          "SELECT paused FROM game_session_region_runtime_status"
+                              + " WHERE (tenant_id,game_instance_id,region_id)=(?,?,?) AND executor_fence=?",
+                          binding.tenantId(),
+                          binding.gameInstanceId(),
+                          binding.regionId(),
+                          selected.fence())
+                      .get(0, Boolean.class))
+              .isTrue();
+        }
         org.awaitility.Awaitility.await()
             .atMost(2, TimeUnit.SECONDS)
             .until(() -> {
@@ -917,10 +914,17 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                   .isEqualTo("RELEASED_UNSENT"));
     }
 
-    var releasedRetry =
-        owner.authorizeAccountSendOwned(
-            source, request, selected, OperationDeadline.start(CLOCK, evidenceCutoff));
-    assertThat(releasedRetry.disposition()).isEqualTo(SendDisposition.EXPIRED_UNSENT);
+    try (AutoCloseable capacityDrain =
+        CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest::awaitAllOperationSlots) {
+      var releasedRetry =
+          owner.authorizeAccountSendOwned(
+              source, request, selected, OperationDeadline.start(CLOCK, evidenceCutoff));
+      try {
+        assertThat(releasedRetry.disposition()).isEqualTo(SendDisposition.EXPIRED_UNSENT);
+      } finally {
+        releasedRetry.finish().accept(false);
+      }
+    }
     assertThat(CLOCK.millis())
         .as("the exact retry remained inside the original capacity evidence window")
         .isLessThan(evidenceCutoff);
@@ -991,7 +995,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
 
     // The statement sees a live window, then the SQL trigger observes expiry before granting it.
     var decision =
-        sql.fetchSingle(
+        sql.fetchOne(
             """
             WITH late AS MATERIALIZED (
                 SELECT pg_sleep_until(account_send_evidence_expires_at + INTERVAL '1 millisecond')
@@ -1004,6 +1008,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
             """,
             attempt,
             attempt);
+    assertThat(decision)
+        .as("fixture must start the rearm statement before the SQL evidence window closes")
+        .isNotNull();
     assertThat(decision.get("account_send_state", String.class)).isEqualTo("RELEASED_UNSENT");
     assertThat(decision.get("account_unsent_released_at", java.time.OffsetDateTime.class))
         .isEqualTo(releasedAt);

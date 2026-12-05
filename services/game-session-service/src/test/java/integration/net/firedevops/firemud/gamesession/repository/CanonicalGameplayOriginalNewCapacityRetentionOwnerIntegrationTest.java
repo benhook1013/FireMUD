@@ -138,10 +138,16 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
               capacityOwner()
                   .readExact(controlledCapacity.request(), controlledCapacity.reservation()))
           .isInstanceOf(IllegalStateException.class);
+      // A replacement configured for a new namespace must recover the original, already applied
+      // effect using the namespace bound to the exact stored request.
+      var replacementTags =
+          new CanonicalGameplayTenantGameplayTagRepository(fixture.dsl(), "replacement", 1);
+      var replacementOwner =
+          new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+              fixture.dsl(), ownerClient, catalog, CLOCK, replacementTags);
       var recovered =
-          capacityOwner()
-              .retainCommittedBeforeCleanup(
-                  controlledCapacity.request(), controlledCapacity.reservation(), deadline());
+          replacementOwner.retainCommittedBeforeCleanup(
+              controlledCapacity.request(), controlledCapacity.reservation(), deadline());
       assertThat(recovered.disposition()).isEqualTo("COMMITTED");
       assertThat(recovered.physicalDigest()).isEqualTo("sha256:" + readback.finalSessionSha256());
       assertThat(

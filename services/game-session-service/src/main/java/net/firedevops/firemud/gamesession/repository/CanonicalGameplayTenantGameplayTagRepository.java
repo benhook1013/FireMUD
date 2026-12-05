@@ -496,7 +496,7 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
             tenantId);
     if (row == null) {
       throw conflict(
-          "The durable tenant claim is not associated with this configured Game Session workload");
+          "The durable tenant claim is not associated with the required workload namespace");
     }
   }
 

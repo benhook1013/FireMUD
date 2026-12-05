@@ -854,6 +854,57 @@ class AccountTenantCapacityClientMtlsTest {
   }
 
   @Test
+  void earlierEffectiveCallDeadlineStopsTheCreatingBodyAfterAWallClockStep() throws Exception {
+    var calls = new AtomicInteger();
+    var server = server("account", calls, false);
+    var channelFactory = new CallOptionsCapturingChannelFactory();
+    var finishes = new CopyOnWriteArrayList<Boolean>();
+    var request = CapacityAdmissionTestFixture.playerRequest();
+    Instant base = request.evidence().expiresAt().minusSeconds(10);
+    var now = new AtomicReference<>(base);
+    var clock = mock(Clock.class);
+    when(clock.instant()).thenAnswer(ignored -> now.get());
+    when(clock.millis()).thenAnswer(ignored -> now.get().toEpochMilli());
+    var bodies = new AtomicInteger();
+    channelFactory.beforeSendMessage = bodies::incrementAndGet;
+    try (var client =
+        client(
+            server,
+            pki.clientProperties(directory, pki.identity("client")),
+            channelFactory,
+            clock)) {
+      client.init();
+      var operation = OperationDeadline.start(clock, base.plusSeconds(4).toEpochMilli());
+      now.set(base.plusMillis(3400));
+      channelFactory.afterCallStart =
+          () ->
+              org.awaitility.Awaitility.await()
+                  .atMost(2, TimeUnit.SECONDS)
+                  .until(() -> channelFactory.capturedDeadline.get().isExpired());
+      assertThatThrownBy(() ->
+              client.commitWithOwnedSendBoundary(
+                  request,
+                  operation,
+                  deadline -> {
+                    now.set(base);
+                    return new AccountTenantCapacityClient.SendClaim(
+                        AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW, finishes::add);
+                  }))
+          .isInstanceOfSatisfying(
+              AccountTenantCapacityClient.SendClaimNotInvoked.class,
+              proof -> {
+                assertThat(proof.matches(request)).isTrue();
+                assertThat(proof.getStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED);
+              });
+      assertThat(finishes).containsExactly(false);
+      assertThat(bodies).hasValue(0);
+      assertThat(calls).hasValue(0);
+    } finally {
+      stop(server);
+    }
+  }
+
+  @Test
   void pauseAfterTheSendWallSampleCannotExtendTheEvidenceWindow() throws Exception {
     var calls = new AtomicInteger();
     var server = server("account", calls, false);
