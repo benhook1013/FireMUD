@@ -304,6 +304,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
         throw new TransportBudgetBeforePost(dispatch.requestId(), beforePost);
       var params =
           PaymentIntentConfirmParams.builder()
+              .setAmountToConfirm(dispatch.invoice().amount())
               .setPaymentMethod(dispatch.invoice().providerPaymentMethodId())
               .setUseStripeSdk(true)
               .build();

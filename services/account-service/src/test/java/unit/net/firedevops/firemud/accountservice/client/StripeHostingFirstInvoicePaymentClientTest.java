@@ -173,6 +173,7 @@ class StripeHostingFirstInvoicePaymentClientTest {
         .containsExactly(RequestMethod.GET, RequestMethod.GET, RequestMethod.POST);
     assertThat(transport.methods.stream().filter(RequestMethod.GET::equals).count()).isEqualTo(2);
     assertThat(transport.params.get(2))
+        .containsEntry("amount_to_confirm", INVOICE.amount())
         .containsEntry("payment_method", "pm_exact")
         .containsEntry("use_stripe_sdk", true);
     assertThat(transport.options.get(2).getIdempotencyKey()).isEqualTo(KEY.toString());
@@ -256,7 +257,9 @@ class StripeHostingFirstInvoicePaymentClientTest {
         .isEqualTo("requires_action");
     assertThat(transport.methods)
         .containsExactly(RequestMethod.GET, RequestMethod.GET, RequestMethod.POST);
-    assertThat(transport.params.get(2)).containsEntry("payment_method", "pm_exact");
+    assertThat(transport.params.get(2))
+        .containsEntry("amount_to_confirm", INVOICE.amount())
+        .containsEntry("payment_method", "pm_exact");
     assertThat(transport.options.get(2).getIdempotencyKey()).isEqualTo(KEY.toString());
   }
 
