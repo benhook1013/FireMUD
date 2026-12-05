@@ -333,9 +333,10 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     verify(firstInvoices, times(2)).findPayableAwaitingPayment(claim);
   }
 
-  @Test
-  void expiredCheckoutClaimGuardRollsBackThenReadsBackAndDefersWithoutRetryingProvider()
-      throws com.stripe.exception.StripeException {
+  @ParameterizedTest
+  @ValueSource(strings = {"provisioning_checkout_claim_live", "first_invoice_checkout_invoice_live"})
+  void expiredCheckoutCustodyRollsBackThenReadsBackAndDefersWithoutRetryingProvider(
+      String constraint) throws com.stripe.exception.StripeException {
     ProviderDispatch dispatch = mock(ProviderDispatch.class);
     when(dispatch.claim()).thenReturn(claim);
     when(repository.prepareProviderDispatch(any(), any())).thenReturn(dispatch);
@@ -350,12 +351,16 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     var serverError = mock(ServerErrorMessage.class);
     when(postgresFailure.getSQLState()).thenReturn("23514");
     when(postgresFailure.getServerErrorMessage()).thenReturn(serverError);
-    when(serverError.getConstraint()).thenReturn("provisioning_checkout_claim_live");
+    when(serverError.getConstraint()).thenReturn(constraint);
     var claimExpiredAtCommit =
-        new org.springframework.transaction.TransactionSystemException(
-            "deferred checkout claim guard", postgresFailure);
+        new org.springframework.dao.DataIntegrityViolationException(
+            "deferred checkout custody guard", postgresFailure);
+    var retained = mock(AccountHostingFirstInvoicePayment.class);
     when(firstInvoices.retainAwaitingPayment(dispatch, "sub_exact", observed))
-        .thenThrow(claimExpiredAtCommit);
+        .thenAnswer(call -> {
+          transactions.commitRefusal = claimExpiredAtCommit;
+          return retained;
+        });
     when(repository.deferUnresolved(claim))
         .thenAnswer(call -> {
           assertThat(transactions.rollbacks).isOne();
@@ -753,6 +758,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
   private static final class LocalTransactions extends AbstractPlatformTransactionManager {
     private int commits;
     private int rollbacks;
+    private RuntimeException commitRefusal;
 
     @Override
     protected Object doGetTransaction() {
@@ -764,6 +770,11 @@ class AccountHostingSubscriptionProvisioningServiceTest {
 
     @Override
     protected void doCommit(DefaultTransactionStatus status) {
+      if (commitRefusal != null) {
+        var refusal = commitRefusal;
+        commitRefusal = null;
+        throw refusal;
+      }
       commits++;
     }
 

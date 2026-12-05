@@ -611,31 +611,6 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
     if (retainedReader != null && !"OBSERVE".equals(action)) throw unavailable();
     requireAssignment(assignment, candidate);
     requireExecutionBinding(candidate, execution);
-    RedisScriptDescriptor descriptor = catalog.require("game-session.region-transfer-receipt.v1");
-    if (!"game-session-service".equals(descriptor.owner())
-        || !PRINCIPAL.equals(descriptor.principal())
-        || descriptor.role() != RedisScriptDescriptor.RedisRole.COORDINATION
-        || !"redis/lua/game-session-region-transfer-receipt.lua".equals(descriptor.resourcePath())
-        || !List.of(
-                key("capacityExecution", "session:game:capacity-execution:"),
-                key("transferReceipt", "session:game:capacity-transfer-receipt:"))
-            .equals(descriptor.keys())
-        || !List.of(
-                argument("action"),
-                argument("capacityExecutionBytes"),
-                argument("executionDigest"),
-                argument("dispatchId"),
-                argument("incarnationDigest"),
-                argument("preparationNonce"),
-                argument("absoluteDeadlineMillis"),
-                argument("tenantGameplayTag"),
-                argument("tenantId"))
-            .equals(descriptor.arguments())
-        || descriptor.category() != RedisScriptDescriptor.ScriptCategory.SESSION_CAS
-        || descriptor.resetSensitivity() != RedisScriptDescriptor.ResetSensitivity.CLUSTER
-        || descriptor.lossClass()
-            != RedisScriptDescriptor.LossClass.EMPTY_REDIS_COLD_START_OR_RESET) throw unavailable();
-    byte[] script = scriptSource(descriptor);
     StatefulRedisConnection<byte[], byte[]> connection = null;
     Throwable operationFailure = null;
     try {
@@ -647,9 +622,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       if (retainedReader != null && retainedReader.scriptSha != null) {
         sha = retainedReader.scriptSha;
       } else {
-        requirePrincipal(awaitCommand(commands::aclWhoami));
-        sha = awaitCommand(() -> commands.scriptLoad(script));
-        if (!digest("SHA-1", script).equals(sha)) throw unavailable();
+        sha = loadTransferReceiptScript(commands);
         if (retainedReader != null) retainedReader.scriptSha = sha;
       }
       String tenantGameplayTag = assignment.tenantGameplayTag();
@@ -755,7 +728,6 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       operationFailure = failure;
       throw failure;
     } finally {
-      wipe(script);
       if (connection != null && retainedReader == null) {
         var acquiredConnection = connection;
         closeTransferReceiptConnection(
@@ -765,6 +737,42 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
                         acquiredConnection)),
             operationFailure);
       }
+    }
+  }
+
+  private String loadTransferReceiptScript(RedisAsyncCommands<byte[], byte[]> commands) {
+    RedisScriptDescriptor descriptor = catalog.require("game-session.region-transfer-receipt.v1");
+    if (!"game-session-service".equals(descriptor.owner())
+        || !PRINCIPAL.equals(descriptor.principal())
+        || descriptor.role() != RedisScriptDescriptor.RedisRole.COORDINATION
+        || !"redis/lua/game-session-region-transfer-receipt.lua".equals(descriptor.resourcePath())
+        || !List.of(
+                key("capacityExecution", "session:game:capacity-execution:"),
+                key("transferReceipt", "session:game:capacity-transfer-receipt:"))
+            .equals(descriptor.keys())
+        || !List.of(
+                argument("action"),
+                argument("capacityExecutionBytes"),
+                argument("executionDigest"),
+                argument("dispatchId"),
+                argument("incarnationDigest"),
+                argument("preparationNonce"),
+                argument("absoluteDeadlineMillis"),
+                argument("tenantGameplayTag"),
+                argument("tenantId"))
+            .equals(descriptor.arguments())
+        || descriptor.category() != RedisScriptDescriptor.ScriptCategory.SESSION_CAS
+        || descriptor.resetSensitivity() != RedisScriptDescriptor.ResetSensitivity.CLUSTER
+        || descriptor.lossClass()
+            != RedisScriptDescriptor.LossClass.EMPTY_REDIS_COLD_START_OR_RESET) throw unavailable();
+    byte[] script = scriptSource(descriptor);
+    try {
+      requirePrincipal(awaitCommand(commands::aclWhoami));
+      String sha = awaitCommand(() -> commands.scriptLoad(script));
+      if (!digest("SHA-1", script).equals(sha)) throw unavailable();
+      return sha;
+    } finally {
+      wipe(script);
     }
   }
 

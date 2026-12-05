@@ -309,6 +309,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     Objects.requireNonNull(invoice);
     var retained = requireOwner(invoice.subscriptionId(), actor);
     if (!retained.equals(invoice)) throw refused();
+    requireCurrentReservedInstrument(retained);
     requireCheckoutCurrent(retained);
     Record row =
         dsl.fetchOne(AWAITING_PAYMENT_SQL, retained.subscriptionId(), retained.creationRequestId());

@@ -247,6 +247,10 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     return observeForInitialAccountBarrier(originalRequestId, null);
   }
 
+  boolean isObservationWallCutoffExpired(long expiresAtEpochMillis) {
+    return clock.millis() >= expiresAtEpochMillis;
+  }
+
   VerifiedIncarnation observeForInitialAccountBarrier(
       UUID originalRequestId, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     requireNoAmbientTransaction(OwnerKind.INITIAL_ACCOUNT_BARRIER, budget);

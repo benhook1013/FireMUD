@@ -504,14 +504,16 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
     }
   }
 
-  private static CanonicalGameplayAccountInitialOpenProof currentProof(
+  private CanonicalGameplayAccountInitialOpenProof currentProof(
       CanonicalGameplayAccountInitialBarrierInitializerRepository.InitializerSnapshot snapshot,
       String key,
       Map<String, String> fields,
       CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation before,
       CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation after) {
     var observationDeadline = before.observationDeadline().minimum(after.observationDeadline());
-    if (observationDeadline.isExpired()) {
+    long observationExpiry = Math.min(before.expiresAtEpochMillis(), after.expiresAtEpochMillis());
+    if (observationDeadline.isExpired()
+        || incarnationReceiver.isObservationWallCutoffExpired(observationExpiry)) {
       return refused(
           CanonicalGameplayAccountInitialOpenProof.Reason.PROTECTED_OBSERVATION_UNAVAILABLE);
     }
@@ -530,7 +532,7 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
         snapshot.sourceControlDigest(),
         snapshot.beforeIncarnationDigest(),
         after.issuedAtEpochMillis(),
-        Math.min(before.expiresAtEpochMillis(), after.expiresAtEpochMillis()),
+        observationExpiry,
         observationDeadline,
         fields);
   }

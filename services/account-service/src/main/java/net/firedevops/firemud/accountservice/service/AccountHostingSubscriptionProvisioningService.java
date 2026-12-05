@@ -113,7 +113,7 @@ public final class AccountHostingSubscriptionProvisioningService {
       // Retention rolled back. Check for an exact winner before deferring on this claim.
       pendingReason = "FIRST_INVOICE_BILLING_POLICY_UNAVAILABLE";
     } catch (RuntimeException refused) {
-      if (!isExpiredCheckoutClaimConstraint(refused)) throw refused;
+      if (!isExpiredCheckoutCustodyConstraint(refused)) throw refused;
       // The deferred guard rejected this checkout at commit. Read back before any deferral.
     }
     return qualifyFirstInvoice(dispatch.claim(), providerId, observed, retained, pendingReason);
@@ -288,14 +288,15 @@ public final class AccountHostingSubscriptionProvisioningService {
         && observed.currency().equals(invoice.currency());
   }
 
-  private static boolean isExpiredCheckoutClaimConstraint(RuntimeException failure) {
+  private static boolean isExpiredCheckoutCustodyConstraint(RuntimeException failure) {
     Throwable cause = failure;
     while (cause != null) {
       if (cause instanceof org.postgresql.util.PSQLException postgresFailure) {
         var serverError = postgresFailure.getServerErrorMessage();
         return "23514".equals(postgresFailure.getSQLState())
             && serverError != null
-            && "provisioning_checkout_claim_live".equals(serverError.getConstraint());
+            && ("provisioning_checkout_claim_live".equals(serverError.getConstraint())
+                || "first_invoice_checkout_invoice_live".equals(serverError.getConstraint()));
       }
       cause = cause.getCause();
     }

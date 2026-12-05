@@ -613,6 +613,33 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
   }
 
   @Test
+  void freshBillingProofRequiresTheOriginalReservedInstrument() {
+    var f = new RenewalFixture();
+    doReturn(
+            row(
+                Map.of(
+                    "status", "provisioning",
+                    "phase", "AWAITING_PAYMENT",
+                    "provider_subscription_id", f.invoice.providerSubscriptionId())))
+        .when(f.dsl)
+        .fetchOne(
+            AccountHostingFirstInvoicePaymentRepository.AWAITING_PAYMENT_SQL,
+            f.invoice.subscriptionId(),
+            f.invoice.creationRequestId());
+
+    f.repository.requireReauthenticationEligible(f.invoice, f.invoice.ownerAccountId());
+
+    f.reservedInstrumentCurrent = false;
+    assertThatThrownBy(() ->
+            f.repository.requireReauthenticationEligible(f.invoice, f.invoice.ownerAccountId()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Exact current first-invoice owner/payment evidence refused");
+    assertThat(f.repository.requireOwner(f.invoice.subscriptionId(), f.invoice.ownerAccountId()))
+        .isEqualTo(f.invoice);
+    verify(f.dsl, never()).execute(anyString(), any(Object[].class));
+  }
+
+  @Test
   void changedReservedInstrumentCannotConsumeCommandClaim() {
     var f = new RenewalFixture();
     var prepared = f.renew();

@@ -369,6 +369,15 @@ BEGIN
         RAISE EXCEPTION 'First invoice requires the current commercial policy'
             USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_current_commercial_policy';
     END IF;
+    -- Match the RFC 8785 preimage in AccountHostingBillingPolicyRepository.Policy.digest.
+    -- The policy table restricts the string inputs to ASCII that needs no JSON escaping.
+    IF NEW.billing_policy_digest IS DISTINCT FROM 'sha256:' || encode(sha256(convert_to(format(
+        '{"amount":"%s","currency":"%s","providerPriceId":"%s","quantity":"%s","schemaVersion":"account-hosting-billing-policy/v1","version":"%s"}',
+        commercial.amount, commercial.currency, commercial.provider_price_id, commercial.quantity, commercial.policy_version
+    ), 'UTF8')), 'hex') THEN
+        RAISE EXCEPTION 'First invoice requires the exact commercial policy digest'
+            USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_commercial_policy_digest';
+    END IF;
     IF current_row.status <> 'provisioning' OR current_row.superseded_at IS NOT NULL OR current_row.current_receipt_request_id IS NOT NULL
         OR (NEW.provider_price_id, NEW.provider_quantity) IS DISTINCT FROM (creation.provider_price_id, creation.provider_quantity)
         OR (NEW.provider_quantity, NEW.amount, NEW.currency) IS DISTINCT FROM (commercial.quantity, commercial.amount, commercial.currency)
@@ -610,7 +619,9 @@ CREATE TRIGGER provisioning_checkout_stamp
 -- The invoice source trigger already checks the full reserved creation and billing tuple.
 -- Validate its exact work and provider binding when both writes are visible.
 CREATE FUNCTION account_first_invoice_checkout_custody() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-DECLARE checkout_request_id UUID;
+DECLARE
+    checkout_request_id UUID;
+    checkout_invoice_expiry TIMESTAMPTZ;
 BEGIN
     IF TG_TABLE_NAME = 'subscription_first_invoices' THEN
         checkout_request_id := NEW.creation_request_id;
@@ -626,8 +637,8 @@ BEGIN
         END IF;
     END IF;
 
-    IF NOT EXISTS (
-        SELECT 1 FROM subscription_first_invoices invoice
+    SELECT invoice.expires_at INTO checkout_invoice_expiry
+        FROM subscription_first_invoices invoice
         JOIN subscription_provisioning_work work
             ON (work.request_id, work.subscription_id) = (invoice.creation_request_id, invoice.subscription_id)
         JOIN subscription current_subscription
@@ -647,10 +658,14 @@ BEGIN
             AND current_subscription.superseded_at IS NULL
             AND current_subscription.current_receipt_request_id IS NULL
             AND provider.role = 'canonical'
-            AND provider.evidence_digest = invoice.tuple_digest
-    ) THEN
+            AND provider.evidence_digest = invoice.tuple_digest;
+    IF NOT FOUND THEN
         RAISE EXCEPTION 'First invoice and exact awaiting-payment custody must commit together'
             USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_checkout_custody';
+    END IF;
+    IF checkout_invoice_expiry <= clock_timestamp() THEN
+        RAISE EXCEPTION 'Checkout custody requires a live first invoice at commit'
+            USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_checkout_invoice_live';
     END IF;
     RETURN NULL;
 END;

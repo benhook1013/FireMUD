@@ -68,17 +68,18 @@ class AccountAuthorityCurrentnessIntegrationTest {
     JdbcTemplate jdbc = new JdbcTemplate(dataSource);
     DSLContext dsl =
         DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
-    var fixture = CanonicalHostingSubscriptionTestFixture.create(dataSource);
+    var fixture = CanonicalHostingSubscriptionTestFixture.create(dataSource).withCheckoutDirectory(invoiceCheckoutDirectory);
+    var original =
+        fixture.awaitFirstInvoice().authorizeAndRetainSuccess(
+            CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    fixture.providerStatus("active");
     var initialCommit =
-        fixture.withCheckoutDirectory(invoiceCheckoutDirectory).completeFirstInvoice();
-    UUID initialRequest = initialCommit.requestId();
-    long initialExpectedVersion =
-        fixture
-            .dsl()
-            .fetchSingle(
-                "SELECT expected_row_version FROM subscription_lifecycle_operations WHERE request_id = ?",
-                initialRequest)
-            .get(0, Long.class);
+        fixture.service().reconcile(
+            original.lifecycleRequestId(),
+            fixture.creation().requestId(),
+            original.expectedRowVersion(),
+            fixture.providerId(),
+            null);
     assertThat(initialCommit.outcome()).isEqualTo(Outcome.COMMITTED);
     var initial = fixture.service().readCurrent(fixture.tenantId());
     assertThat(initial.entitlementVersion()).isOne();
@@ -88,9 +89,9 @@ class AccountAuthorityCurrentnessIntegrationTest {
             fixture
                 .service()
                 .reconcile(
-                    initialRequest,
+                    original.lifecycleRequestId(),
                     fixture.creation().requestId(),
-                    initialExpectedVersion,
+                    original.expectedRowVersion(),
                     fixture.providerId(),
                     null))
         .isEqualTo(initialCommit);

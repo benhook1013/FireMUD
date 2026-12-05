@@ -456,13 +456,19 @@ class AccountTenantCapacityClientMtlsTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void lostCommitReplyFallsBackOnlyAfterReservationUnavailable(boolean reservationForbidden)
-      throws Exception {
+  @CsvSource({"false, 0", "true, 0", "false, 3500", "false, -3500"})
+  void lostCommitReplyFallsBackOnlyAfterReservationUnavailable(
+      boolean reservationForbidden, long wallCorrectionMillis) throws Exception {
     var request = CapacityAdmissionTestFixture.playerRequest();
     var commits = new AtomicInteger();
     var reservationReads = new AtomicInteger();
     var outcomeReads = new AtomicInteger();
+    var requestedReservationMillis = new AtomicLong();
+    var requestedOutcomeMillis = new AtomicLong();
+    var now = new AtomicReference<>(CapacityAdmissionTestFixture.NOW);
+    var clock = mock(Clock.class);
+    when(clock.instant()).thenAnswer(ignored -> now.get());
+    when(clock.millis()).thenAnswer(ignored -> now.get().toEpochMilli());
     var retainedResponse = new AtomicReference<CommitTenantCapacityAdmissionResponse>();
     var retainedResult =
         new TenantCapacityAdmission.Result(
@@ -499,6 +505,9 @@ class AccountTenantCapacityClientMtlsTest {
                   StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
                 assertThat(TenantCapacityAdmissionGrpcCodec.parseRequest(wire)).isEqualTo(request);
                 reservationReads.incrementAndGet();
+                requestedReservationMillis.set(
+                    Context.current().getDeadline().timeRemaining(TimeUnit.MILLISECONDS));
+                now.updateAndGet(value -> value.plusMillis(wallCorrectionMillis));
                 observer.onError(
                     (reservationForbidden ? Status.PERMISSION_DENIED : Status.UNAVAILABLE)
                         .asRuntimeException());
@@ -510,12 +519,19 @@ class AccountTenantCapacityClientMtlsTest {
                   StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
                 assertThat(reservationReads).hasValue(1);
                 outcomeReads.incrementAndGet();
+                requestedOutcomeMillis.set(
+                    Context.current().getDeadline().timeRemaining(TimeUnit.MILLISECONDS));
                 assertThat(TenantCapacityAdmissionGrpcCodec.parseRequest(wire)).isEqualTo(request);
                 observer.onNext(Objects.requireNonNull(retainedResponse.get()));
                 observer.onCompleted();
               }
             });
-    try (var client = client(server)) {
+    try (var client =
+        client(
+            server,
+            pki.clientProperties(directory, pki.identity("client")),
+            new GrpcChannelFactory(),
+            clock)) {
       client.init();
       assertThatThrownBy(() -> client.commit(request, deadline()))
           .isInstanceOfSatisfying(
@@ -536,6 +552,13 @@ class AccountTenantCapacityClientMtlsTest {
       assertThat(commits).hasValue(1);
       assertThat(reservationReads).hasValue(1);
       assertThat(outcomeReads).hasValue(reservationForbidden ? 0 : 1);
+      if (!reservationForbidden) {
+        assertThat(requestedOutcomeMillis.get()).isPositive().isLessThanOrEqualTo(5_000);
+        if (wallCorrectionMillis > 0) {
+          assertThat(requestedReservationMillis.get()).isGreaterThan(1_500);
+          assertThat(requestedOutcomeMillis.get()).isLessThanOrEqualTo(1_500);
+        }
+      }
     } finally {
       stop(server);
     }

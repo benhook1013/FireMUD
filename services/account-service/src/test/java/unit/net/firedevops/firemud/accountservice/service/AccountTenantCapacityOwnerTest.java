@@ -198,7 +198,10 @@ class AccountTenantCapacityOwnerTest {
             "prod");
     String peer = f.request.evidence().callerWorkload();
     var elapsed = new AtomicLong();
-    try (var caller = controlledDeadline(elapsed, 750)) {
+    // Cancellation branches need time to prove cancellation, rather than the deadline, wins.
+    // Keep the no-cancellation branches on the short deadline so the timeout backstop stays
+    // covered.
+    try (var caller = controlledDeadline(elapsed, cancelCaller ? 5_000 : 750)) {
       var invocation =
           new FutureTask<>(() -> {
             caller
@@ -947,9 +950,18 @@ class AccountTenantCapacityOwnerTest {
     }
     // PostgreSQL bounds each attempt by the exact remaining milliseconds; Spring's whole-second
     // timeout is only a backstop. No transaction starts once the budget is spent.
-    assertThat(f.statementTimeouts)
-        .containsExactly("SET LOCAL statement_timeout = 1900", "SET LOCAL statement_timeout = 900");
+    String timeoutPrefix = "SET LOCAL statement_timeout = ";
+    assertThat(
+            f.statementTimeouts.stream()
+                .map(sql -> {
+                  assertThat(sql).startsWith(timeoutPrefix);
+                  return Integer.parseInt(sql.substring(timeoutPrefix.length()));
+                })
+                .toList())
+        .containsExactly(1900, 900);
     assertThat(f.timeouts).containsExactly(2, 1);
+    verify(f.accounts, times(2)).findByAccountUuidForUpdate(CapacityAdmissionTestFixture.ACCOUNT);
+    verify(f.dsl, never()).execute(anyString(), any(Object[].class));
   }
 
   private static Context.CancellableContext controlledDeadline(AtomicLong elapsed) {

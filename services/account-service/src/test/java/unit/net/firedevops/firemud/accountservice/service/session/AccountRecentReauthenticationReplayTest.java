@@ -160,9 +160,15 @@ class AccountRecentReauthenticationReplayTest {
   }
 
   @Test
-  void billingPolicyValidatorRefusesFreshEvidenceBeforePrimaryAuthentication() {
+  void freshBillingProofLocksAccountBeforeCheckoutAndPrimaryAuthentication() {
     var f = new Fixture(AccountRecentReauthenticationPolicy.BILLING_PURPOSE);
     when(f.repository.findByRequest(f.requestId)).thenReturn(Optional.empty());
+    var account = new Account();
+    account.setId(7L);
+    account.setAccountUuid(f.account);
+    account.setAccountUuidSourceNumericId(7L);
+    account.setAccountUuidProvenance(AccountIdentityProvenance.ACCOUNT_REPOSITORY_INSERT);
+    when(f.accounts.findByAccountUuidForUpdate(f.account)).thenReturn(Optional.of(account));
     var policy = mock(AccountRecentReauthenticationPolicy.Effective.class);
     when(f.policies.resolveCurrentForPurpose(f.purpose)).thenReturn(policy);
     var request =
@@ -191,6 +197,7 @@ class AccountRecentReauthenticationReplayTest {
                 "controlled-bearer",
                 effective -> {
                   assertThat(effective).isSameAs(policy);
+                  verify(f.accounts).findByAccountUuidForUpdate(f.account);
                   throw new IllegalStateException("Insufficient effective billing window");
                 },
                 evidence -> {
@@ -200,6 +207,7 @@ class AccountRecentReauthenticationReplayTest {
     verify(f.primary)
         .preverifyBillingPrimaryCredential(f.account, "person@example.test", "test-only-secret");
     verify(f.primary, never()).applyBillingPrimaryVerification(any(), any());
+    verify(f.repository, never()).insert(any(), any(), any());
   }
 
   @Test

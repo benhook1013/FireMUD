@@ -292,6 +292,7 @@ final class CanonicalGameplayIssuerAdmissionBarrierRedisOwner {
     requireNoAmbientTransaction();
     byte[] keyBytes = ascii(key);
     var connection = connect(budget);
+    Throwable readFailure = null;
     try {
       RedisAsyncCommands<byte[], byte[]> commands = requireCommands(connection);
       requirePrincipal(await(budget, commands::aclWhoami));
@@ -324,9 +325,19 @@ final class CanonicalGameplayIssuerAdmissionBarrierRedisOwner {
           || !decoded.exactDigest().equals(expected.exactDigest())) throw unavailable();
       return payload.clone();
     } catch (RuntimeException failure) {
-      throw unavailable(failure);
+      var refused = unavailable(failure);
+      readFailure = refused;
+      throw refused;
+    } catch (Error failure) {
+      readFailure = failure;
+      throw failure;
     } finally {
-      close(connection, budget);
+      try {
+        close(connection, budget);
+      } catch (RuntimeException | Error closeFailure) {
+        if (readFailure == null) throw closeFailure;
+        if (readFailure != closeFailure) readFailure.addSuppressed(closeFailure);
+      }
     }
   }
 

@@ -26,7 +26,7 @@ class CanonicalGameplayRegionLeaseInstallDeadlineTest {
 
   @Test
   void longerGrantNeverExtendsHandoffBudget() {
-    var leaseOwner = leaseOwner(Duration.ofSeconds(30));
+    var leaseOwner = leaseOwner(Duration.ofSeconds(2));
     var handoff = stoppedTickerDeadline().withElapsedLimit(Duration.ofSeconds(1));
     long handoffRemainingNanos = handoff.remainingNanos();
 
