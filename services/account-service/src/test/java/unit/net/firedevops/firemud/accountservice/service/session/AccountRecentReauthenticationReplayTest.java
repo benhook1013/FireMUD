@@ -204,8 +204,11 @@ class AccountRecentReauthenticationReplayTest {
                   throw new AssertionError("Checkout binding must stay untouched");
                 }))
         .hasMessage("Insufficient effective billing window");
-    verify(f.primary)
+    var billingOrder = inOrder(f.primary, actors);
+    billingOrder
+        .verify(f.primary)
         .preverifyBillingPrimaryCredential(f.account, "person@example.test", "test-only-secret");
+    billingOrder.verify(actors).withCurrentAccount(eq("controlled-bearer"), any());
     verify(f.primary, never()).applyBillingPrimaryVerification(any(), any());
     verify(f.repository, never()).insert(any(), any(), any());
   }

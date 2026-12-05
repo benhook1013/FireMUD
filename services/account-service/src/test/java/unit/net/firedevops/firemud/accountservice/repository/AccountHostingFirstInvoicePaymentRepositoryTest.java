@@ -212,7 +212,9 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     var receiptTimes =
         Map.of(
             "evt_019", providerSecond.plusNanos(200_000_000),
-            "evt_027", providerSecond.plusNanos(700_000_000));
+            "evt_027", providerSecond.plusNanos(700_000_000),
+            "evt_062", providerSecond.plusNanos(700_000_000),
+            "evt_063", providerSecond.plusNanos(700_000_000));
     List<List<Object>> boundLookups = new ArrayList<>();
     when(dsl.fetchOne(anyString(), any(Object[].class)))
         .thenAnswer(call -> {
@@ -245,6 +247,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                   "valid_until",
                   OffsetDateTime.parse("2026-11-07T00:02:00Z")));
           result.put("first_received_at", firstReceivedAt);
+          if ("evt_063".equals(values[0])) result.put("consented_at", null);
           return row(result);
         });
 
@@ -256,6 +259,16 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
         repository.classifySignedEvent(signedPaymentIntentEvent("evt_041", "pi_exact"));
     assertThat(missingReceipt.candidate()).isNull();
     assertThat(missingReceipt.reconciliationOnly()).isTrue();
+
+    var oldProviderSecond = signedPaymentIntentEvent("evt_062", "pi_exact");
+    when(oldProviderSecond.eventCreatedAtEpochSeconds())
+        .thenReturn(providerSecond.toEpochSecond() - 1);
+    assertThat(repository.classifySignedEvent(oldProviderSecond))
+        .isEqualTo(
+            new AccountHostingFirstInvoicePaymentRepository.SignedClassification(null, true));
+    assertThat(repository.classifySignedEvent(signedPaymentIntentEvent("evt_063", "pi_exact")))
+        .isEqualTo(
+            new AccountHostingFirstInvoicePaymentRepository.SignedClassification(null, true));
 
     var exact = repository.classifySignedEvent(signedPaymentIntentEvent("evt_027", "pi_exact"));
     assertThat(exact.reconciliationOnly()).isFalse();
@@ -274,6 +287,8 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
         .containsExactly(
             List.of("evt_019", "pi_exact"),
             List.of("evt_041", "pi_exact"),
+            List.of("evt_062", "pi_exact"),
+            List.of("evt_063", "pi_exact"),
             List.of("evt_027", "pi_exact"),
             List.of("evt_041", "pi_renewal"),
             List.of("evt_052", "pi_unrelated"));

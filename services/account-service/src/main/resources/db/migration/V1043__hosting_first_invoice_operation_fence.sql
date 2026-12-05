@@ -1117,8 +1117,9 @@ BEGIN
 END;
 $$;
 
--- Intake and terminal release serialize on the immutable subscription row. If intake wins, the
--- cancellation journal observes the retained success and refuses. If cancellation wins, intake
+-- Signed intake and unpaid settlement share the exact (livemode, payment_intent_id) advisory
+-- lock. Intake need not take a subscription lock; settlement holds the subscription lock first.
+-- Settlement that follows intake sees retained success and refuses. Intake that follows settlement
 -- remains available for the separate late-payment conflict journal.
 CREATE FUNCTION account_first_invoice_success_intake_lock() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE intent_id TEXT;
