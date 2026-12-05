@@ -335,9 +335,6 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         // A separate renewal gets a fresh enclosing budget. The captured command cutoff then
         // distinguishes its much shorter freshness limit independently of the previous reads.
         var freshnessClock = Clock.fixed(applicationClock.instant(), applicationClock.getZone());
-        var renewalBudget =
-            OperationDeadline.start(freshnessClock, freshnessClock.millis() + handoffMillis);
-        var freshnessOwner = owner.forHandoffDeadline(freshnessClock, renewalBudget);
         long freshnessMillis = 500;
         var freshnessElapsedNanos = new java.util.concurrent.atomic.AtomicLong();
         io.grpc.Deadline.Ticker freshnessTicker =
@@ -347,11 +344,18 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
                 return freshnessElapsedNanos.get();
               }
             };
-        var transferFreshness =
-            java.util.Objects.requireNonNull(
+        java.util.function.Supplier<OperationDeadline> operation =
+            () ->
+                java.util.Objects.requireNonNull(
                     org.springframework.test.util.ReflectionTestUtils
                         .<OperationDeadline>invokeMethod(
-                            OperationDeadline.class, "testing", freshnessTicker))
+                            OperationDeadline.class, "testing", freshnessTicker));
+        var renewalBudget =
+            operation.get().withWallLimit(freshnessClock, freshnessClock.millis() + handoffMillis);
+        var freshnessOwner = owner.forHandoffDeadline(freshnessClock, renewalBudget);
+        var transferFreshness =
+            operation
+                .get()
                 .withElapsedLimit(Duration.ofMillis(freshnessMillis))
                 .withWallLimit(
                     freshnessClock, freshnessClock.instant().plusMillis(freshnessMillis));
@@ -366,24 +370,23 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         assertThat(ownerTimes).hasSize(precedingSamples + 1);
         long sampledRedisTime = ownerTimes.getLast();
         assertThat(cutoffs.getLast())
-            .isBetween(sampledRedisTime + 1, sampledRedisTime + remainingAtSample);
+            .isBetween(
+                sampledRedisTime + remainingAtSample - 2, sampledRedisTime + remainingAtSample);
         assertThat(redis.admin().pttl(leaseKey)).isGreaterThan(60_000);
 
         // Freshness now outlives the operation. The Redis projection must use the other bound.
         long shortHandoffMillis = 1_000;
         freshnessElapsedNanos.set(0L);
         var shortHandoff =
-            java.util.Objects.requireNonNull(
-                    org.springframework.test.util.ReflectionTestUtils
-                        .<OperationDeadline>invokeMethod(
-                            OperationDeadline.class, "testing", freshnessTicker))
+            operation
+                .get()
                 .withWallLimit(
                     freshnessClock, freshnessClock.instant().plusMillis(shortHandoffMillis));
         freshnessElapsedNanos.set(TimeUnit.MILLISECONDS.toNanos(250));
         long remainingHandoffMillis = TimeUnit.NANOSECONDS.toMillis(shortHandoff.remainingNanos());
         assertThat(remainingHandoffMillis).isEqualTo(750L);
         var longerFreshness =
-            OperationDeadline.start(freshnessClock, freshnessClock.millis() + handoffMillis);
+            operation.get().withWallLimit(freshnessClock, freshnessClock.millis() + handoffMillis);
         assertThat(longerFreshness.remainingNanos())
             .isGreaterThan(shortHandoff.remainingNanos() + TimeUnit.SECONDS.toNanos(1));
         precedingSamples = ownerTimes.size();
@@ -393,7 +396,9 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         assertThat(ownerTimes).hasSize(precedingSamples + 1);
         sampledRedisTime = ownerTimes.getLast();
         assertThat(cutoffs.getLast())
-            .isBetween(sampledRedisTime + 1, sampledRedisTime + remainingHandoffMillis);
+            .isBetween(
+                sampledRedisTime + remainingHandoffMillis - 2,
+                sampledRedisTime + remainingHandoffMillis);
         assertThat(redis.admin().pttl(leaseKey)).isGreaterThan(75_000);
       } finally {
         redis.ownerClient().removeListener(cutoffRecorder);

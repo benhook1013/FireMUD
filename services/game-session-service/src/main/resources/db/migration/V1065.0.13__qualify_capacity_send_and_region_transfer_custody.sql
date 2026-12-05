@@ -50,7 +50,8 @@ ALTER TABLE game_session_region_owner_transfer_item
             AND (NOT fence_apply_issued OR fence_prepare_seal IS NOT NULL)));
 
 CREATE FUNCTION require_gs_capacity_send_owner(
-    p_tenant UUID, p_admission UUID, p_owner TEXT, p_fence BIGINT
+    p_tenant UUID, p_admission UUID, p_owner TEXT, p_fence BIGINT,
+    p_allow_paused_skipped_settlement BOOLEAN DEFAULT false
 ) RETURNS VOID LANGUAGE plpgsql AS $$
 DECLARE scope RECORD; current_owner RECORD;
 BEGIN
@@ -69,7 +70,8 @@ BEGIN
         FOR UPDATE;
     IF NOT FOUND OR scope.tenant_id IS DISTINCT FROM p_tenant
         OR current_owner.owner_service IS DISTINCT FROM 'game-session-service'
-        OR current_owner.paused IS DISTINCT FROM false
+        OR (current_owner.paused IS DISTINCT FROM false
+            AND NOT (p_allow_paused_skipped_settlement IS TRUE AND current_owner.paused IS TRUE))
         OR current_owner.owner_instance_id IS DISTINCT FROM p_owner
         OR current_owner.executor_fence IS DISTINCT FROM p_fence
         OR EXISTS (SELECT 1 FROM game_session_region_owner_transfer t
@@ -110,7 +112,7 @@ BEGIN
         OR NEW.account_denial_id IS NOT NULL THEN
         RAISE EXCEPTION 'Capacity evidence requires a fresh unclaimed charge and READ COMMITTED' USING ERRCODE='23514';
     END IF;
-    PERFORM require_gs_capacity_send_owner(NEW.tenant_id,NEW.admission_id,NEW.selected_owner_id,NEW.selected_owner_fence);
+    PERFORM require_gs_capacity_send_owner(NEW.tenant_id,NEW.admission_id,NEW.selected_owner_id,NEW.selected_owner_fence,false);
     -- Lock the transition before the budget (region -> transition -> budget) so a concurrent
     -- abort cannot commit ABORTED between this PROVISIONAL check and the insert.
     PERFORM 1 FROM game_session_canonical_binding_transition
@@ -220,7 +222,9 @@ BEGIN
         END IF;
         RETURN NEW;
     END IF;
-    PERFORM require_gs_capacity_send_owner(OLD.tenant_id,OLD.admission_id,OLD.selected_owner_id,OLD.selected_owner_fence);
+    -- Pausing denies dispatch. It does not prevent the current owner from recording its exact
+    -- one-shot no-invocation witness without making a provider call.
+    PERFORM require_gs_capacity_send_owner(OLD.tenant_id,OLD.admission_id,OLD.selected_owner_id,OLD.selected_owner_fence,skipped_send);
     claiming_send := OLD.account_send_state IN ('UNCLAIMED','RELEASED_UNSENT')
         AND NEW.account_send_state='MAY_HAVE_SENT';
     -- Installation and precharge both lock region -> transition -> tenant budget.

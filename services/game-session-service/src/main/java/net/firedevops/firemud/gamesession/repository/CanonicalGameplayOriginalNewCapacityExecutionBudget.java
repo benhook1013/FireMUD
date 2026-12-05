@@ -441,11 +441,11 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         throw startupFailure;
       }
       @SuppressWarnings("unchecked")
-      T value = (T) budget.result.get(budget.remainingCallerWaitNanos(), TimeUnit.NANOSECONDS);
+      T value = (T) budget.result.get(budget.remainingNanos(), TimeUnit.NANOSECONDS);
       budget.checkIncludingWallCutoff();
       if (deferRelease) {
         // The slot stays reserved until exposure or abandonment wins this deadline check.
-        budget.resourcesDrained.get(budget.remainingCallerWaitNanos(), TimeUnit.NANOSECONDS);
+        budget.resourcesDrained.get(budget.remainingNanos(), TimeUnit.NANOSECONDS);
         budget.checkIncludingWallCutoff();
         if (ownedResult.exposePermit() != null && ownedResult.needsSettlement().test(value)) {
           ownedResult.exposePermit().accept(budget::finishSendClaim);
@@ -460,7 +460,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         // Do not let the next SQL phase race the physical release of a claimed heap result.
         boolean exposed = false;
         try {
-          budget.physicallyReleased.get(budget.remainingCallerWaitNanos(), TimeUnit.NANOSECONDS);
+          budget.physicallyReleased.get(budget.remainingNanos(), TimeUnit.NANOSECONDS);
           budget.checkIncludingWallCutoff();
           exposed = true;
         } finally {
@@ -516,13 +516,6 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
 
   long remainingNanos() {
     if (cancelled.get() || caller.isCancelled()) throw unavailable();
-    long nanos = deadline.remainingNanos();
-    if (nanos <= 0) throw unavailable();
-    return nanos;
-  }
-
-  private long remainingCallerWaitNanos() {
-    check();
     long nanos = deadline.toGrpcDeadline(clock).timeRemaining(TimeUnit.NANOSECONDS);
     if (nanos <= 0) throw unavailable();
     return nanos;
@@ -532,11 +525,18 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     return Math.max(1, TimeUnit.NANOSECONDS.toMillis(remainingNanos()));
   }
 
+  private long remainingPostgresMillis() {
+    long millis = TimeUnit.NANOSECONDS.toMillis(remainingNanos());
+    // Zero disables PostgreSQL's timer, so a fractional final millisecond cannot arm it.
+    if (millis == 0) throw unavailable();
+    return millis;
+  }
+
   /** Caps the PostgreSQL transaction and statements before issuing bounded reads. */
   void boundPostgresReadTransaction(DSLContext transaction) {
     // Cap the whole read, including later statements that wait on locks even after
     // the JDBC loan has been retired. Preserve stricter server timeouts.
-    long timeoutMillis = deadline.toSqlStatementTimeout();
+    long timeoutMillis = remainingPostgresMillis();
     transaction.fetchSingle(
         "SELECT set_config('statement_timeout', LEAST(?::bigint,"
             + " COALESCE(NULLIF(setting::bigint, 0), ?::bigint))::text, true)"
@@ -545,7 +545,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         timeoutMillis);
     // PostgreSQL does not shorten an already active transaction timer just by setting
     // another nonzero duration. Rearm it only if its current deadline is later.
-    timeoutMillis = deadline.toSqlStatementTimeout();
+    timeoutMillis = remainingPostgresMillis();
     transaction
         .fetchOptional(
             """
@@ -587,7 +587,6 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
 
   void checkIncludingWallCutoff() {
     check();
-    if (deadline.isExpiredIncludingWallCutoff(clock)) throw unavailable();
   }
 
   /** Releases the resource permit only after the registered Redis disposal succeeds. */
@@ -629,9 +628,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     // whichever ends first) even when no caller awaits it.
     long effectiveRemainingNanos;
     try {
-      check();
-      effectiveRemainingNanos =
-          Math.max(0L, deadline.toGrpcDeadline(clock).timeRemaining(TimeUnit.NANOSECONDS));
+      effectiveRemainingNanos = remainingNanos();
     } catch (RuntimeException expired) {
       effectiveRemainingNanos = 0L;
     }

@@ -1430,7 +1430,9 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
         var raw = credential.template();
         var template = raw.bindCapacityExecution(proof.execution);
         var gate = new RegionRowLockGate();
+        var workerDataSource = boundedWorkerDataSource(proof);
         ExecutorService executor = Executors.newFixedThreadPool(2)) {
+      useBoundedBridgeSql(proof, workerDataSource);
       var account = proof.controlledAccountOpen();
       var issuer = proof.issuerOpen();
       proof.authorizeAccountSend(proof.execution);
@@ -1469,7 +1471,9 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
   void frozenContinuationWaitsBeforeRegionWhileAcknowledgedBridgeOwnsInventory() throws Exception {
     try (var gate = new InventoryRowLockGate();
         var proof = new TransferSqlProof(gate);
+        var workerDataSource = boundedWorkerDataSource(proof);
         ExecutorService executor = Executors.newFixedThreadPool(2)) {
+      useBoundedBridgeSql(proof, workerDataSource);
       proof.seedUndeliveredDispatch(proof.execution);
       UUID id = proof.begin();
       var captured =
@@ -2133,6 +2137,19 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       assertThat(proof.sql.execute(receiptSql, readback, digest, digest, digest, second))
           .isEqualTo(1);
     }
+  }
+
+  private static void useBoundedBridgeSql(
+      TransferSqlProof proof, HikariDataSource workerDataSource) {
+    // Keep the installed owner and lock listeners. The two workers and observer can borrow
+    // concurrently from the timeout-configured pool.
+    workerDataSource.setMaximumPoolSize(4);
+    var provider = new org.jooq.impl.DataSourceConnectionProvider(workerDataSource);
+    proof
+        .sql
+        .configuration()
+        .set(provider)
+        .set(new org.jooq.impl.DefaultTransactionProvider(provider));
   }
 
   /** Raw worker connections get finite timeouts so a stalled reply cannot hang the test. */

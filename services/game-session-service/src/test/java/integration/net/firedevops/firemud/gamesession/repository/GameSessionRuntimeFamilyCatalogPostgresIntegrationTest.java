@@ -1963,6 +1963,28 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       assertThat(itemAfter.get("fence_dispatch_incarnation", String.class))
           .isEqualTo(itemBefore.get("fence_dispatch_incarnation", String.class));
       assertThat(itemAfter.get("preparatory_defaults", Boolean.class)).isTrue();
+      String itemImageSql =
+          "SELECT to_jsonb(i)::text||':'||xmin::text FROM "
+              + transferItem
+              + " i WHERE transfer_id=? AND target_ordinal=0";
+      String retainedItemImage = f.dsl.fetchSingle(itemImageSql, transferId).get(0, String.class);
+      assertThatThrownBy(() ->
+              f.dsl.execute(
+                  "UPDATE "
+                      + transferItem
+                      + " SET fence_prepare_ids=ARRAY[CAST(? AS uuid)]"
+                      + " WHERE transfer_id=? AND target_ordinal=0",
+                  UUID.randomUUID(),
+                  transferId))
+          .isInstanceOfSatisfying(
+              org.jooq.exception.DataAccessException.class,
+              failure -> {
+                assertThat(failure.sqlState()).isEqualTo("23514");
+                assertThat(failure)
+                    .hasMessageContaining("Historical or sealed dispatch cannot be rearmed");
+              });
+      assertThat(f.dsl.fetchSingle(itemImageSql, transferId).get(0, String.class))
+          .isEqualTo(retainedItemImage);
       assertThat(f.classificationRows()).isEqualTo(classifications);
       assertThat(
               f.dsl

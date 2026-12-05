@@ -7,6 +7,7 @@ import static org.mockito.Mockito.mock;
 import io.grpc.Deadline;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.concurrent.atomic.AtomicLong;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocationRegionResolver;
@@ -27,13 +28,14 @@ class CanonicalGameplayRegionLeaseInstallDeadlineTest {
   @Test
   void longerGrantNeverExtendsHandoffBudget() {
     var leaseOwner = leaseOwner(Duration.ofSeconds(2));
-    var handoff = stoppedTickerDeadline().withElapsedLimit(Duration.ofSeconds(1));
-    long handoffRemainingNanos = handoff.remainingNanos();
+    var elapsedNanos = new AtomicLong();
+    var handoff = tickerDeadline(elapsedNanos).withElapsedLimit(Duration.ofSeconds(1));
+    elapsedNanos.set(Duration.ofMillis(250).toNanos());
 
     var installation = leaseOwner.renewedInstallationDeadline(handoff);
 
-    assertThat(handoffRemainingNanos).isEqualTo(Duration.ofSeconds(1).toNanos());
-    assertThat(installation.remainingNanos()).isEqualTo(handoffRemainingNanos);
+    assertThat(installation.remainingNanos()).isEqualTo(Duration.ofMillis(750).toNanos());
+    assertThat(installation.toGrpcDeadline()).isEqualTo(handoff.toGrpcDeadline());
   }
 
   @Test
@@ -46,13 +48,17 @@ class CanonicalGameplayRegionLeaseInstallDeadlineTest {
   }
 
   private static OperationDeadline stoppedTickerDeadline() {
+    return tickerDeadline(new AtomicLong());
+  }
+
+  private static OperationDeadline tickerDeadline(AtomicLong elapsedNanos) {
     return ReflectionTestUtils.invokeMethod(
         OperationDeadline.class,
         "testing",
         new Deadline.Ticker() {
           @Override
           public long nanoTime() {
-            return 0;
+            return elapsedNanos.get();
           }
         });
   }

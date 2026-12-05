@@ -214,8 +214,9 @@ public final class AccountTenantCapacityClient
     public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
         MethodDescriptor<ReqT, RespT> method, CallOptions options, Channel next) {
       ClientCall<ReqT, RespT> call;
+      Deadline cutoff;
       try {
-        var cutoff = sendDeadline.withLimit(options.getDeadline()).toGrpcDeadline(clock);
+        cutoff = sendDeadline.withLimit(options.getDeadline()).toGrpcDeadline(clock);
         call = next.newCall(method, options.withDeadline(cutoff));
       } catch (RuntimeException failure) {
         // Channel call construction has not received the creating request body and cannot
@@ -238,7 +239,7 @@ public final class AccountTenantCapacityClient
         public void sendMessage(ReqT message) {
           // Call setup can consume the remaining budget. Only this call can hand the creating
           // request to gRPC, so a stop here proves that the Account handler cannot receive it.
-          requireOpen();
+          requireOpen(cutoff);
           bodyDelegateEntered = true;
           try {
             super.sendMessage(message);
@@ -251,7 +252,14 @@ public final class AccountTenantCapacityClient
     }
 
     private void requireOpen() {
+      requireOpen(null);
+    }
+
+    private void requireOpen(Deadline cutoff) {
       Status stopped = localStop(sendDeadline, caller);
+      if (stopped == null && cutoff != null && cutoff.isExpired()) {
+        stopped = Status.DEADLINE_EXCEEDED;
+      }
       if (stopped != null) {
         finish(false);
         throw new SendClaimNotInvoked(request, stopped);

@@ -22,6 +22,8 @@ import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
@@ -374,7 +376,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
                 execution,
                 "FINAL",
                 () -> openMutationDeadline(accountOpen, grantDeadline),
-                null);
+                null,
+                Supplier::get);
         if (result != 1L && result != 2L) throw unavailable();
         // FINAL already verified the two OPEN records in the atomic effect. Their later closure
         // must still allow exact positive-effect retention, before the coordinator checks serving.
@@ -908,7 +911,13 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
         deadline,
         owner ->
             owner.terminalCapacityMutation(
-                execution, candidate, assignment, "FENCE", dispatchId.toString(), beforeFence));
+                execution,
+                candidate,
+                assignment,
+                "FENCE",
+                dispatchId.toString(),
+                beforeFence,
+                Supplier::get));
   }
 
   long closeCapacityExecutionOnce(
@@ -925,11 +934,20 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       CanonicalGameplayOriginalNewCandidate candidate,
       CanonicalGameplayTenantGameplayTagRepository.Assignment assignment,
       OperationDeadline deadline) {
+    return closeCapacityExecutionOnce(execution, candidate, assignment, deadline, Supplier::get);
+  }
+
+  long closeCapacityExecutionOnce(
+      OriginalNewCapacityExecution execution,
+      CanonicalGameplayOriginalNewCandidate candidate,
+      CanonicalGameplayTenantGameplayTagRepository.Assignment assignment,
+      OperationDeadline deadline,
+      Function<Supplier<RedisFuture<Long>>, RedisFuture<Long>> submit) {
     return withinConnectionBudget(
         deadline,
         owner ->
             owner.terminalCapacityMutation(
-                execution, candidate, assignment, "CLOSE", "closure", null));
+                execution, candidate, assignment, "CLOSE", "closure", null, submit));
   }
 
   private long terminalCapacityMutation(
@@ -938,7 +956,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       CanonicalGameplayTenantGameplayTagRepository.Assignment assignment,
       String action,
       String payload,
-      Runnable beforeMutation) {
+      Runnable beforeMutation,
+      Function<Supplier<RedisFuture<Long>>, RedisFuture<Long>> submit) {
     requireNoAmbientTransaction();
     requireAssignment(assignment, candidate);
     requireExecutionBinding(candidate, execution);
@@ -968,7 +987,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
           execution,
           action,
           () -> operationDeadline,
-          beforeMutation);
+          beforeMutation,
+          submit);
     } finally {
       wipe(script);
     }
@@ -1012,7 +1032,10 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       OperationDeadline mutationDeadline = openMutationDeadline(accountOpen, null);
       var sampleStarted = Deadline.after(0, TimeUnit.NANOSECONDS);
       long redisNow = redisTimeMillis(awaitCommand(commands::time));
-      long wireDeadline = mutationDeadline.toRedisCutoff(clock, () -> redisNow);
+      long wireDeadline =
+          Math.min(
+              mutationDeadline.toRedisCutoff(clock, () -> redisNow),
+              execution.reservation().expiresAt().toEpochMilli());
       // Redis sampled TIME after this local anchor. Account for the wire cutoff's millisecond
       // rounding as well, so SQL cannot commit custody after the projected dispatch window.
       var readinessDeadline =
@@ -1040,7 +1063,9 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
                       wireDeadline,
                       issuerPayload,
                       execution,
-                      "INSTALL"));
+                      "INSTALL",
+                      readinessDeadline,
+                      Supplier::get));
       preparedSuccessfully = true;
       return install;
     } catch (RuntimeException preparationFailure) {
@@ -1470,8 +1495,9 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       byte[] issuerPayload,
       OriginalNewCapacityExecution execution,
       String action,
-      java.util.function.Supplier<OperationDeadline> mutationDeadline,
-      Runnable beforeMutation) {
+      Supplier<OperationDeadline> mutationDeadline,
+      Runnable beforeMutation,
+      Function<Supplier<RedisFuture<Long>>, RedisFuture<Long>> submit) {
     requireNoAmbientTransaction();
     StatefulRedisConnection<byte[], byte[]> connection = null;
     try {
@@ -1501,7 +1527,9 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
           wireDeadlineMillis,
           issuerPayload,
           execution,
-          action);
+          action,
+          cutoff,
+          submit);
     } catch (RuntimeException failure) {
       throw unavailable();
     } finally {
@@ -1531,31 +1559,36 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       long wireDeadlineMillis,
       byte[] issuerPayload,
       OriginalNewCapacityExecution execution,
-      String action) {
+      String action,
+      OperationDeadline cutoff,
+      Function<Supplier<RedisFuture<Long>>, RedisFuture<Long>> submit) {
     return awaitCommand(() ->
-        commands.evalsha(
-            sha,
-            ScriptOutputType.INTEGER,
-            keyBytes(keys),
-            ascii(assignment.tenantId().toString()),
-            ascii(assignment.accountId().toString()),
-            ascii(assignment.playableStateNamespaceId().toString()),
-            ascii(candidate.bindingIdentity().characterId().toString()),
-            ascii(assignment.gameInstanceId().toString()),
-            ascii(assignment.sessionId()),
-            ascii(candidate.transition().bindingGeneration().toString()),
-            ascii(assignment.tenantGameplayTag()),
-            candidateBytes,
-            characterBytes,
-            templateBytes,
-            ascii(Long.toString(durationMillis)),
-            accountJson,
-            issuerJson,
-            ascii(Long.toString(wireDeadlineMillis)),
-            issuerPayload,
-            execution.canonicalBytes(),
-            ascii(action),
-            ascii(execution.digest())));
+        submit.apply(() -> {
+          if (cutoff.isExpiredIncludingWallCutoff(clock)) throw unavailable();
+          return commands.evalsha(
+              sha,
+              ScriptOutputType.INTEGER,
+              keyBytes(keys),
+              ascii(assignment.tenantId().toString()),
+              ascii(assignment.accountId().toString()),
+              ascii(assignment.playableStateNamespaceId().toString()),
+              ascii(candidate.bindingIdentity().characterId().toString()),
+              ascii(assignment.gameInstanceId().toString()),
+              ascii(assignment.sessionId()),
+              ascii(candidate.transition().bindingGeneration().toString()),
+              ascii(assignment.tenantGameplayTag()),
+              candidateBytes,
+              characterBytes,
+              templateBytes,
+              ascii(Long.toString(durationMillis)),
+              accountJson,
+              issuerJson,
+              ascii(Long.toString(wireDeadlineMillis)),
+              issuerPayload,
+              execution.canonicalBytes(),
+              ascii(action),
+              ascii(execution.digest()));
+        }));
   }
 
   private void closeScopedConnection(StatefulRedisConnection<byte[], byte[]> connection) {

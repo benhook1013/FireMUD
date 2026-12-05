@@ -1826,7 +1826,39 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
   void retainedDenialReleasesTheLastSlotAndAStoredDispatchRefusesLaterDenial() throws Exception {
     try (var proof = new TransferSqlProof(1, 1_048_576L, 3)) {
       var original = proof.execution;
+      assertThat(proof.authorizeAccountSend(original)).isEqualTo(SendDisposition.AUTHORIZE_NEW);
       var later = proof.newIndependentControlledOriginExecution();
+      var originalIdentity = original.request().identity();
+      var laterIdentity = later.request().identity();
+      assertThat(laterIdentity.tenantId()).isEqualTo(originalIdentity.tenantId());
+      assertThat(laterIdentity.admissionId()).isNotEqualTo(originalIdentity.admissionId());
+      assertThat(laterIdentity.requestId()).isNotEqualTo(originalIdentity.requestId());
+      assertThatThrownBy(() ->
+              proof.sql.execute(
+                  """
+                  INSERT INTO game_session_capacity_evidence_charge (
+                      admission_attempt_id, tenant_id, request_id, admission_id, capacity_rearm_fence,
+                      mutation_digest, candidate_digest, selected_owner_id, selected_owner_fence,
+                      reserved_binding_bytes, account_send_state, account_send_evidence_expires_at)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1048576, 'UNCLAIMED', ?)
+                  """,
+                  later.request().admissionAttemptId(),
+                  laterIdentity.tenantId(),
+                  laterIdentity.requestId(),
+                  laterIdentity.admissionId(),
+                  later.request().capacityRearmFence(),
+                  later.request().mutationDigest(),
+                  later.candidateDigest(),
+                  later.selectedOwnerId(),
+                  later.selectedOwnerFence(),
+                  java.time.OffsetDateTime.ofInstant(
+                      later.request().evidence().expiresAt(), java.time.ZoneOffset.UTC)))
+          .isInstanceOfSatisfying(
+              org.jooq.exception.DataAccessException.class,
+              failure -> {
+                assertThat(failure.sqlState()).isEqualTo("23514");
+                assertThat(failure).hasMessageContaining("Capacity evidence budget is exhausted");
+              });
       assertThatThrownBy(() -> proof.precharge(later)).isInstanceOf(IllegalStateException.class);
       var denial = UUID.randomUUID();
       proof.settle(original, denial);
@@ -2794,6 +2826,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       var wireDeadlines = new java.util.EnumMap<ReceiptAction, Long>(ReceiptAction.class);
       var redisTimeSample = new AtomicReference<List<byte[]>>();
       var redisTimeReads = new AtomicInteger();
+      var remainingAtRedisTime = new AtomicLong();
       proof.transfers.within(
           OperationDeadline.start(proof.clock, operationExpiry),
           budget -> {
@@ -2808,6 +2841,10 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
             if (!operationEndsFirst) {
               assertThat(observation.toGrpcDeadline().isBefore(mutation.toGrpcDeadline())).isTrue();
             }
+            var constrained =
+                mutation
+                    .withLimit(observation)
+                    .withWallLimit(proof.clock, dispatch.observationExpiry());
             var owner =
                 new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
                     proof.redis,
@@ -2820,18 +2857,17 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                                 proof.redis, budget),
                             wireDeadlines,
                             redisTimeSample,
-                            redisTimeReads),
+                            redisTimeReads,
+                            () ->
+                                remainingAtRedisTime.set(
+                                    constrained
+                                        .toGrpcDeadline(proof.clock)
+                                        .timeRemaining(TimeUnit.MILLISECONDS))),
                     budget::remainingMillis,
                     budget::awaitAsyncClose);
             dispatch.seal(
                 owner.prepareTransferReceipt(
                     item.execution(), item.candidate(), item.assignment(), dispatch, mutation));
-            long constrainedRemainingMillis =
-                Math.min(
-                    Math.min(
-                        mutation.toGrpcDeadline().timeRemaining(TimeUnit.MILLISECONDS),
-                        observation.toGrpcDeadline().timeRemaining(TimeUnit.MILLISECONDS)),
-                    budget.remainingMillis());
             assertThat(
                     owner.applyTransferReceipt(
                         item.execution(), item.candidate(), item.assignment(), dispatch, mutation))
@@ -2850,12 +2886,11 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                         / 1_000L;
             long projectedRemainingMillis =
                 wireDeadlines.get(ReceiptAction.APPLY) - redisSampleMillis;
+            long remainingAtReplyMillis = remainingAtRedisTime.get();
+            assertThat(remainingAtReplyMillis).isPositive();
             assertThat(projectedRemainingMillis)
-                .as("the wire cutoff uses the forwarded Redis TIME sample and constrained budget")
-                .isBetween(constrainedRemainingMillis - 500L, constrainedRemainingMillis);
-            assertThat(projectedRemainingMillis)
-                .as("whole-millisecond projection cannot extend the sampled Redis deadline")
-                .isLessThanOrEqualTo(constrainedRemainingMillis);
+                .as("the APPLY projection cannot extend the budget remaining after Redis TIME")
+                .isBetween(Math.max(1L, remainingAtReplyMillis - 100L), remainingAtReplyMillis);
             return null;
           });
       assertThat(proof.physicalExecutionExists(proof.execution)).isTrue();
@@ -2868,7 +2903,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]> real,
           java.util.EnumMap<ReceiptAction, Long> deadlines,
           AtomicReference<List<byte[]>> redisTimeSample,
-          AtomicInteger redisTimeReads) {
+          AtomicInteger redisTimeReads,
+          Runnable afterTimeReply) {
     return recordingTransferSubmission(
         real,
         (action, cutoff) -> {
@@ -2878,14 +2914,15 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
         },
         () -> {},
         redisTimeSample,
-        redisTimeReads);
+        redisTimeReads,
+        afterTimeReply);
   }
 
   private static io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]>
       recordingReceiptSubmission(
           io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]> real,
           java.util.function.BiConsumer<ReceiptAction, Long> onSubmission) {
-    return recordingTransferSubmission(real, onSubmission, () -> {}, null, null);
+    return recordingTransferSubmission(real, onSubmission, () -> {}, null, null, null);
   }
 
   private static RedisClient recordingTransferRedis(
@@ -2896,13 +2933,20 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
     org.mockito.Mockito.when(observed.connect(ByteArrayCodec.INSTANCE))
         .thenAnswer(ignored ->
             recordingTransferSubmission(
-                real.connect(ByteArrayCodec.INSTANCE), onSubmission, onLegacyFence, null, null));
+                real.connect(ByteArrayCodec.INSTANCE),
+                onSubmission,
+                onLegacyFence,
+                null,
+                null,
+                null));
     return observed;
   }
 
   @SuppressWarnings("unchecked")
   private static io.lettuce.core.RedisFuture<?> recordRedisTime(
-      io.lettuce.core.RedisFuture<?> actual, AtomicReference<List<byte[]>> redisTimeSample) {
+      io.lettuce.core.RedisFuture<?> actual,
+      AtomicReference<List<byte[]>> redisTimeSample,
+      Runnable afterTimeReply) {
     return (io.lettuce.core.RedisFuture<?>)
         java.lang.reflect.Proxy.newProxyInstance(
             io.lettuce.core.RedisFuture.class.getClassLoader(),
@@ -2920,6 +2964,9 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                   && values.get(0) instanceof byte[] seconds
                   && values.get(1) instanceof byte[] micros) {
                 redisTimeSample.set(List.of(seconds.clone(), micros.clone()));
+                // Spend time after Redis sampled TIME and before the owner receives the reply.
+                Thread.sleep(Duration.ofMillis(150));
+                afterTimeReply.run();
               }
               return result;
             });
@@ -2932,7 +2979,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           java.util.function.BiConsumer<ReceiptAction, Long> onSubmission,
           Runnable onLegacyFence,
           AtomicReference<List<byte[]>> redisTimeSample,
-          AtomicInteger redisTimeReads) {
+          AtomicInteger redisTimeReads,
+          Runnable afterTimeReply) {
     var actual = real.async();
     Object observed =
         java.lang.reflect.Proxy.newProxyInstance(
@@ -2943,7 +2991,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                 redisTimeReads.incrementAndGet();
                 return recordRedisTime(
                     (io.lettuce.core.RedisFuture<?>) invokeRedis(actual, method, arguments),
-                    redisTimeSample);
+                    redisTimeSample,
+                    afterTimeReply);
               }
               var values = transferSubmissionArguments(method, arguments);
               if (values != null) {
@@ -3235,17 +3284,17 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                 && observeStatement.compareAndSet(true, false)) observationEntered.countDown();
           }
         };
+    var postgres = postgresContainer();
+    String url = postgres.getJdbcUrl();
+    String boundedControlUrl =
+        url + (url.contains("?") ? "&" : "?") + "connectTimeout=3&socketTimeout=10";
     try (var proof = new TransferSqlProof(listener);
         var lock =
             java.sql.DriverManager.getConnection(
-                postgresContainer().getJdbcUrl(),
-                postgresContainer().getUsername(),
-                postgresContainer().getPassword());
+                boundedControlUrl, postgres.getUsername(), postgres.getPassword());
         var observer =
             java.sql.DriverManager.getConnection(
-                postgresContainer().getJdbcUrl(),
-                postgresContainer().getUsername(),
-                postgresContainer().getPassword())) {
+                boundedControlUrl, postgres.getUsername(), postgres.getPassword())) {
       proof.seedUndeliveredDispatch(proof.execution);
       UUID id = proof.begin();
       var captured =

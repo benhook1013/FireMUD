@@ -1227,24 +1227,33 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
   private static int awaitBlockedQuery(
       int blockerPid, String table, Future<?> handoff, long waitMillis) throws Exception {
     long stopAt = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMillis);
-    try (var connection =
-            java.sql.DriverManager.getConnection(
-                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-        var probe =
-            connection.prepareStatement(
-                "SELECT pid FROM pg_stat_activity WHERE pid <> pg_backend_pid()"
-                    + " AND ? = ANY(pg_blocking_pids(pid))"
-                    + " AND position(? in query) > 0 LIMIT 1")) {
-      probe.setQueryTimeout(1);
-      probe.setInt(1, blockerPid);
-      probe.setString(2, table);
-      while (System.nanoTime() < stopAt && !handoff.isDone()) {
-        try (var rows = probe.executeQuery()) {
-          if (rows.next()) return rows.getInt(1);
-        }
-        Thread.sleep(10);
-      }
+    var observation =
+        new java.util.concurrent.FutureTask<Integer>(() -> {
+          try (var connection = openObserverConnection();
+              var probe =
+                  connection.prepareStatement(
+                      "SELECT pid FROM pg_stat_activity WHERE pid <> pg_backend_pid()"
+                          + " AND ? = ANY(pg_blocking_pids(pid))"
+                          + " AND position(? in query) > 0 LIMIT 1")) {
+            probe.setQueryTimeout(1);
+            probe.setInt(1, blockerPid);
+            probe.setString(2, table);
+            while (System.nanoTime() < stopAt && !handoff.isDone()) {
+              try (var rows = probe.executeQuery()) {
+                if (rows.next()) return rows.getInt(1);
+              }
+              Thread.sleep(10);
+            }
+            return -1;
+          }
+        });
+    Thread.ofVirtual().start(observation);
+    try {
+      return observation.get(Math.max(0, stopAt - System.nanoTime()), TimeUnit.NANOSECONDS);
+    } catch (java.util.concurrent.TimeoutException expired) {
       return -1;
+    } finally {
+      observation.cancel(true);
     }
   }
 
@@ -1262,9 +1271,7 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
   }
 
   private static boolean isReadActive(int pid, String table) throws Exception {
-    try (var connection =
-            java.sql.DriverManager.getConnection(
-                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+    try (var connection = openObserverConnection();
         var probe =
             connection.prepareStatement(
                 "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=? AND state='active'"
@@ -1277,6 +1284,16 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
         return rows.getBoolean(1);
       }
     }
+  }
+
+  private static java.sql.Connection openObserverConnection() throws java.sql.SQLException {
+    var properties = new java.util.Properties();
+    properties.setProperty("user", POSTGRES.getUsername());
+    properties.setProperty("password", POSTGRES.getPassword());
+    properties.setProperty("connectTimeout", "1");
+    properties.setProperty("loginTimeout", "1");
+    properties.setProperty("socketTimeout", "1");
+    return java.sql.DriverManager.getConnection(POSTGRES.getJdbcUrl(), properties);
   }
 
   private static void releaseLockAndDrainHandoff(
@@ -1460,17 +1477,27 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     byte[] beforeFence = admin.dump(key);
     transfer.advanceWithSuccessorGrant(
         original.source, original.status, deadline(), null, budget -> budget.check());
-    if (fault.equals("ttl")) admin.pexpire(key, 10000);
-    else if (fault.equals("type")) {
+    assertThat(admin.type(key)).isEqualTo("hash");
+    assertThat(admin.pttl(key)).isEqualTo(-1L);
+    assertThat(admin.hget(key, ascii("state"))).containsExactly(ascii("FENCED_INDETERMINATE"));
+    if (fault.equals("ttl")) {
+      assertThat(admin.pexpire(key, 10000)).isTrue();
+      assertThat(admin.pttl(key)).isPositive();
+    } else if (fault.equals("type")) {
       byte[][] keysToDelete = {key};
-      admin.del(keysToDelete);
+      assertThat(admin.del(keysToDelete)).isOne();
       admin.set(key, ascii("wrong-type"));
+      assertThat(admin.type(key)).isEqualTo("string");
     } else if (fault.equals("restored-authorization")) {
       assertThat(beforeFence).isNotNull();
-      assertThat(admin.hget(key, ascii("state"))).containsExactly(ascii("FENCED_INDETERMINATE"));
       admin.restore(key, beforeFence, RestoreArgs.Builder.ttl(0L).replace());
       assertThat(admin.hget(key, ascii("state"))).containsExactly(ascii("AUTHORIZED"));
-    } else admin.hset(key, ascii("binding"), ascii("{}"));
+    } else {
+      var binding = ascii("binding");
+      assertThat(admin.hget(key, binding)).isNotEmpty().isNotEqualTo(ascii("{}"));
+      admin.hset(key, binding, ascii("{}"));
+      assertThat(admin.hget(key, binding)).containsExactly(ascii("{}"));
+    }
     byte[] physical =
         CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, key);
     String retained = sqlImage();

@@ -160,7 +160,13 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         String capacity = session.capacityImage();
         String decisions = session.capacityDecisionImage();
         var reservation =
-            session.dsl.fetchSingle("SELECT state FROM account_tenant_capacity_reservations");
+            session.dsl.fetchSingle(
+                "SELECT reservation_id, reservation_fence, state"
+                    + " FROM account_tenant_capacity_reservations"
+                    + " WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?",
+                session.capacityRequest.identity().tenantId(),
+                session.capacityRequest.identity().requestId(),
+                session.capacityRequest.identity().admissionId());
         assertThat(reservation.get("state", String.class)).isEqualTo("RESERVED");
         int commitsBefore = session.capacityCommitRpcCalls.get();
         int outcomeReadsBefore = session.capacityOutcomeRpcCalls.get();
@@ -182,6 +188,13 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         assertThat(retained.admissionAttemptId())
             .isEqualTo(session.capacityRequest.admissionAttemptId());
         assertThat(retained.mutationDigest()).isEqualTo(session.capacityRequest.mutationDigest());
+        assertThat(retained.reservationId())
+            .isEqualTo(reservation.get("reservation_id", UUID.class));
+        assertThat(retained.reservationFence())
+            .isEqualTo(reservation.get("reservation_fence", Long.class));
+        assertThat(retained.state())
+            .isEqualTo(
+                TenantCapacityAdmission.State.valueOf(reservation.get("state", String.class)));
         assertThat(session.durableImage()).isEqualTo(rows);
         assertThat(session.capacityImage()).isEqualTo(capacity);
         assertThat(session.capacityDecisionImage()).isEqualTo(decisions);
