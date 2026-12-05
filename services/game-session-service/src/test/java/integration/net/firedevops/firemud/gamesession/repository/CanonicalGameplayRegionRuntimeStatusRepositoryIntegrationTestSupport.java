@@ -77,9 +77,11 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
   CanonicalGameplayRegionRuntimeStatusRepository.Source source;
 
   @BeforeAll
-  void setUpRepository() {
+  void awaitRuntimeStatusPostgres() {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(postgresContainer());
+  }
 
+  void migratePublicRuntimeStatusSchema() {
     DriverManagerDataSource dataSource = new DriverManagerDataSource();
     dataSource.setDriverClassName(postgresContainer().getDriverClassName());
     dataSource.setUrl(postgresContainer().getJdbcUrl());

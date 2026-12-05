@@ -12,6 +12,9 @@ import io.lettuce.core.RestoreArgs;
 import io.lettuce.core.ScriptOutputType;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.codec.ByteArrayCodec;
+import io.lettuce.core.event.command.CommandListener;
+import io.lettuce.core.event.command.CommandStartedEvent;
+import io.lettuce.core.protocol.CommandType;
 import java.io.InputStream;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
@@ -88,7 +91,9 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     when(time.instant()).thenAnswer(ignored -> java.time.Instant.ofEpochMilli(wall.get()));
     var insideInstall = new java.util.concurrent.atomic.AtomicBoolean();
     var finalLockReached = new java.util.concurrent.atomic.AtomicBoolean();
-    var finalInstallExited = new CountDownLatch(1);
+    var finalInstallReleased =
+        new java.util.concurrent.atomic.AtomicReference<
+            java.util.concurrent.CompletableFuture<?>>();
     var installBudget = new java.util.concurrent.atomic.AtomicReference<OperationDeadline>();
     var enclosingCutoff = new java.util.concurrent.atomic.AtomicReference<OperationDeadline>();
     var sampledCutoff = new java.util.concurrent.atomic.AtomicReference<OperationDeadline>();
@@ -136,9 +141,18 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
               assertThat(cutoff.remainingNanos()).isLessThanOrEqualTo(remainingAtRenewal.get());
               java.util.function.Function<CanonicalGameplayRegionRuntimeStatusRepository, Object>
                   action = call.getArgument(3);
+              java.util.function.Function<
+                      CanonicalGameplayOriginalNewCapacityExecutionBudget, Runnable>
+                  prepareCurrentSourceCheck = call.getArgument(1);
               return actualTransfer.withInstallationStatusRepository(
                   cutoff,
-                  call.getArgument(1),
+                  budget -> {
+                    finalInstallReleased.set(
+                        (java.util.concurrent.CompletableFuture<?>)
+                            org.springframework.test.util.ReflectionTestUtils.getField(
+                                budget, "physicallyReleased"));
+                    return prepareCurrentSourceCheck.apply(budget);
+                  },
                   call.getArgument(2),
                   real -> {
                     var observed = org.mockito.Mockito.spy(real);
@@ -150,7 +164,6 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                                 return install.callRealMethod();
                               } finally {
                                 insideInstall.set(false);
-                                finalInstallExited.countDown();
                               }
                             })
                         .when(observed)
@@ -213,9 +226,10 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     assertThat(installBudget).hasValue(sampledCutoff.get());
     assertThat(sampledCutoff.get().isExpired()).isTrue();
     assertThat(enclosingCutoff.get().isExpired()).isFalse();
-    assertThat(finalInstallExited.await(5, TimeUnit.SECONDS))
-        .as("the final SQL scope has finished before its durable outcome is inspected")
-        .isTrue();
+    assertThat(finalInstallReleased.get())
+        .as("the final SQL scope uses a retained operation budget")
+        .isNotNull();
+    finalInstallReleased.get().get(5, TimeUnit.SECONDS);
     assertThat(
             fixture
                 .dsl()
@@ -315,15 +329,33 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     authorizeKnownAccountSend(source);
     var accountOpen = controlledAccountOpen();
     var issuerOpen = issuerOpen();
+    var redisEvalShaSubmissions = new AtomicInteger();
+    var redisDispatchCapture =
+        new CommandListener() {
+          @Override
+          public void commandStarted(CommandStartedEvent event) {
+            if (event.getCommand().getType() == CommandType.EVALSHA) {
+              redisEvalShaSubmissions.incrementAndGet();
+            }
+          }
+        };
     try (var credential =
             new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
         var rawTemplate = credential.template();
         var template = rawTemplate.bindCapacityExecution(controlledCapacity)) {
-      assertThatThrownBy(() ->
-              stoppingOwner.authorize(
-                  source, template, accountOpen, issuerOpen, controlledCapacity, deadline()))
-          .isInstanceOf(RuntimeException.class);
+      ownerClient.addListener(redisDispatchCapture);
+      try {
+        assertThatThrownBy(() ->
+                stoppingOwner.authorize(
+                    source, template, accountOpen, issuerOpen, controlledCapacity, deadline()))
+            .isInstanceOf(RuntimeException.class);
+      } finally {
+        ownerClient.removeListener(redisDispatchCapture);
+      }
       assertThat(stoppedAfterCommit).isTrue();
+      assertThat(redisEvalShaSubmissions)
+          .as("captured Redis script submissions before the lost commit reply is resolved")
+          .hasValue(0);
       String originalKey = capacityKey(tags.assignmentForTransition(fixture.transitionId()));
       assertThat(admin.type(ascii(originalKey))).isEqualTo("none");
       assertThat(
@@ -1349,7 +1381,9 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
             fixture.dsl().fetchSingle(readState, request.admissionAttemptId()).get(0, String.class))
         .isEqualTo("UNCLAIMED");
     if (replaceOwner) {
-      replaceRegionOwner("successor-before-capacity-dispatch");
+      admin.pexpire(ascii(regionBinding.installation().grant.key()), 0);
+      var successor = actualTransferHandoff().status;
+      assertThat(successor.executorFence().longValueExact()).isGreaterThan(selected.fence());
     }
 
     String rows = sqlImage();
@@ -1409,7 +1443,7 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     assertThat(
             new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl()).find(original.source))
         .contains(original.status);
-    var successor = replaceRegionOwner("successor-after-closure");
+    var successor = actualTransferHandoff().status;
     assertThat(successor.executorFence().longValueExact())
         .isGreaterThan(controlledCapacity.selectedOwnerFence());
     assertThat(

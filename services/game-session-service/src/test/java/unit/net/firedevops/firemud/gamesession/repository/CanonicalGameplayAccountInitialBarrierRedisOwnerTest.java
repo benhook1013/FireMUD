@@ -424,10 +424,12 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
+  @ValueSource(strings = {"live", "redis wait", "final wall expiry", "second observation expiry"})
   @SuppressWarnings({"unchecked", "rawtypes"})
-  void exactSameOriginalOpenReplayRequiresBothObservationWindows(boolean expiresDuringReadback)
-      throws Exception {
+  void exactSameOriginalOpenReplayRequiresBothObservationWindows(String phase) throws Exception {
+    boolean expiresDuringReadback = "redis wait".equals(phase);
+    boolean expiresOnWall = "final wall expiry".equals(phase);
+    boolean secondObservationExpires = "second observation expiry".equals(phase);
     UUID requestId = UUID.randomUUID();
     UUID callerContextId = UUID.randomUUID();
     UUID initializerId = UUID.randomUUID();
@@ -469,12 +471,12 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     when(assignment.tenantGameplayTag()).thenReturn(tag);
     var repository = mock(CanonicalGameplayAccountInitialBarrierInitializerRepository.class);
     when(repository.beginOrRead(any(), any(), any(), any())).thenReturn(snapshot);
-    when(repository.readCurrent(requestId)).thenReturn(snapshot);
     var tenantTags = mock(CanonicalGameplayTenantGameplayTagRepository.class);
     when(tenantTags.assignmentForInitialBarrierTarget(requestId)).thenReturn(assignment);
     var beforeReadback = initialObservation(snapshot);
     var afterReadback = initialObservation(snapshot);
     var elapsed = new AtomicLong();
+    var wallTime = new AtomicLong(2_100L);
     Deadline.Ticker ticker =
         new Deadline.Ticker() {
           @Override
@@ -483,15 +485,24 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
           }
         };
     when(beforeReadback.observationDeadline())
-        .thenReturn(Deadline.after(20, TimeUnit.SECONDS, ticker));
+        .thenReturn(Deadline.after(secondObservationExpires ? 40 : 20, TimeUnit.SECONDS, ticker));
     when(beforeReadback.expiresAtEpochMillis()).thenReturn(21_000L);
     when(afterReadback.observationDeadline())
-        .thenAnswer(ignored -> Deadline.after(30, TimeUnit.SECONDS, ticker));
+        .thenReturn(Deadline.after(30, TimeUnit.SECONDS, ticker));
     when(afterReadback.issuedAtEpochMillis()).thenReturn(2_000L);
     when(afterReadback.observedAtEpochMillis()).thenReturn(2_100L);
     var receiver = mock(CanonicalGameplayProtectedIncarnationReceiver.class);
+    when(receiver.isObservationWallCutoffExpired(anyLong()))
+        .thenAnswer(invocation -> wallTime.get() >= invocation.<Long>getArgument(0));
     when(receiver.observeForInitialAccountBarrier(requestId))
         .thenReturn(beforeReadback, afterReadback);
+    when(repository.readCurrent(requestId))
+        .thenReturn(snapshot)
+        .thenAnswer(ignored -> {
+          if (expiresOnWall) wallTime.set(21_000L);
+          if (secondObservationExpires) elapsed.set(TimeUnit.SECONDS.toNanos(30));
+          return snapshot;
+        });
 
     var expected =
         CanonicalGameplayAccountInitialBarrierValue.open(
@@ -544,7 +555,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     }
     var proof = proofFuture.get(5, TimeUnit.SECONDS);
 
-    if (expiresDuringReadback) {
+    if (expiresDuringReadback || expiresOnWall || secondObservationExpires) {
       assertThat(proof)
           .isEqualTo(
               new CanonicalGameplayAccountInitialOpenProof.Refused(

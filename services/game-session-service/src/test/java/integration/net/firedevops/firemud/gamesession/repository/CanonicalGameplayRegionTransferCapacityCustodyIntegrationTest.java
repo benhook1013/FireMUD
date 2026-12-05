@@ -148,6 +148,40 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
   }
 
   @Test
+  void retainedDenialUsesItsExactBridgeNamespaceAfterSuccessorInstallation() throws Exception {
+    try (var proof = new TransferSqlProof(true)) {
+      var original = proof.execution;
+      var denial = UUID.randomUUID();
+      proof.settle(original, denial);
+      var decision = proof.fixture.recordOriginalAccountAbort().originalDecision();
+
+      UUID transferId = proof.begin();
+      var installed = installSuccessor(proof, transferId);
+      var readerTags = new CanonicalGameplayTenantGameplayTagRepository(proof.sql, "reader", 1);
+      var retained =
+          new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+                  proof.sql, proof.redis, proof.scripts, proof.clock, readerTags)
+              .reconcileAbortedDenial(decision, original.request(), installed, transferDeadline());
+
+      assertThat(retained)
+          .isNotNull()
+          .extracting(CanonicalGameplayCapacityEvidenceBudget.RetainedCharge::accountDenial)
+          .isEqualTo(new Refusal(Failure.CAPACITY_QUOTA_EXCEEDED, denial));
+      assertThat(
+              proof.sql.fetchCount(
+                  DSL.table("game_session_tenant_canonical_claim"),
+                  DSL.field("target_namespace", String.class).eq("reader")))
+          .isZero();
+      assertThat(
+              proof.sql.fetchCount(
+                  DSL.table("game_session_tenant_canonical_claim"),
+                  DSL.field("target_namespace", String.class).eq("test")))
+          .isOne();
+      assertThat(proof.currentOwner()).isEqualTo(installed.status);
+    }
+  }
+
+  @Test
   void capacitySendOwnerClassifiesMissingBridgeScopeAsCheckViolation() throws Exception {
     try (var proof = new TransferSqlProof()) {
       var original = proof.execution;
@@ -373,26 +407,45 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
             for (int index = 1; index < 15; index++) {
               assertThat(dispatch.issuePreparation(claimCutoff)).isNotNull();
             }
+            var actions = new java.util.concurrent.CopyOnWriteArrayList<ReceiptAction>();
+            var observedRedis =
+                recordingTransferRedis(
+                    proof.redis,
+                    (action, cutoff) -> actions.add(action),
+                    () -> {
+                      throw new AssertionError("Preparation submitted a legacy FENCE");
+                    });
             var finalOwner =
                 new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
-                    proof.redis,
+                    observedRedis,
                     proof.scripts,
                     proof.clock,
                     proof.tags.withCapacityExecutionDsl(budget.sql(proof.sql)),
                     () ->
                         CanonicalGameplayOriginalNewCapacityExecutionOwner.connectForRead(
-                            proof.redis, budget),
+                            observedRedis, budget),
                     budget::remainingMillis,
                     budget::awaitAsyncClose);
             var lastPrepared =
                 finalOwner.prepareTransferReceipt(
                     item.execution(), item.candidate(), item.assignment(), dispatch, deadline);
             assertThat(dispatch.issuePreparation(claimCutoff)).isNull();
-            var recovered =
-                finalOwner.prepareTransferReceipt(
-                    item.execution(), item.candidate(), item.assignment(), dispatch, deadline);
-            assertThat(recovered.nonce()).isEqualTo(lastPrepared.nonce());
-            dispatch.seal(recovered);
+            String receiptKey =
+                CanonicalGameplaySessionRedisKeys.capacityTransferReceipt(
+                    item.assignment().tenantGameplayTag(),
+                    item.execution().request().admissionAttemptId());
+            try (var receiptReader = proof.redis.connect(io.lettuce.core.codec.StringCodec.UTF8)) {
+              var retained = receiptReader.sync().hgetall(receiptKey);
+              assertThat(retained).isNotEmpty();
+              var recovered =
+                  finalOwner.prepareTransferReceipt(
+                      item.execution(), item.candidate(), item.assignment(), dispatch, deadline);
+              assertThat(recovered.nonce()).isEqualTo(lastPrepared.nonce());
+              assertThat(actions)
+                  .containsExactly(ReceiptAction.PREPARE, ReceiptAction.READ_PREPARED);
+              assertThat(receiptReader.sync().hgetall(receiptKey)).isEqualTo(retained);
+              dispatch.seal(recovered);
+            }
             assertThat(dispatch.sealedNonce()).isEqualTo(lastPrepared.nonce());
             assertThat(proof.itemImage(id)).contains("\"fence_apply_issued\": false");
             return null;
@@ -492,14 +545,12 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       var broken =
           new CanonicalGameplayRegionOwnerTransferRepository(
               DSL.using(proof.sql.configuration().derive(provider)), proof.clock, proof.tags);
-      var applySubmissions = new AtomicInteger();
+      var receiptActions = new java.util.concurrent.CopyOnWriteArrayList<ReceiptAction>();
       var legacyFenceSubmissions = new AtomicInteger();
       var observedRedis =
           recordingTransferRedis(
               proof.redis,
-              (action, cutoff) -> {
-                if (action == ReceiptAction.APPLY) applySubmissions.incrementAndGet();
-              },
+              (action, cutoff) -> receiptActions.add(action),
               legacyFenceSubmissions::incrementAndGet);
       var capacity =
           new CanonicalGameplayOriginalNewCapacityExecutionOwner(
@@ -544,7 +595,9 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
             .hasStackTraceContaining("Controlled lost APPLY issuance commit acknowledgement");
       }
       assertThat(failed).isTrue();
-      assertThat(applySubmissions.get()).as("APPLY after ambiguous commit").isZero();
+      assertThat(receiptActions)
+          .as("receipt operations before recovery")
+          .containsExactly(ReceiptAction.PREPARE);
       assertThat(legacyFenceSubmissions.get()).as("legacy FENCE after ambiguous commit").isZero();
       assertThat(
               proof
@@ -562,7 +615,9 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
               proof.sql, observedRedis, proof.scripts, proof.clock, proof.tags);
       assertThatThrownBy(() -> proof.fence(item, recreatedCapacity))
           .isInstanceOf(IllegalStateException.class);
-      assertThat(applySubmissions.get()).as("APPLY on recreated-owner retry").isZero();
+      assertThat(receiptActions)
+          .as("recreated-owner retry only observes the receipt")
+          .containsExactly(ReceiptAction.PREPARE, ReceiptAction.OBSERVE);
       assertThat(legacyFenceSubmissions.get()).as("legacy FENCE on recreated-owner retry").isZero();
       assertThat(proof.itemImage(id)).isEqualTo(retained);
       assertThat(proof.physicalExecutionExists(item.execution())).isFalse();
@@ -2737,6 +2792,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       long operationExpiry = startedAt + OperationDeadline.MAX_MILLIS;
       long requestedMutationExpiry = operationEndsFirst ? startedAt + 3_500L : operationExpiry;
       var wireDeadlines = new java.util.EnumMap<ReceiptAction, Long>(ReceiptAction.class);
+      var redisTimeSample = new AtomicReference<List<byte[]>>();
+      var redisTimeReads = new AtomicInteger();
       proof.transfers.within(
           OperationDeadline.start(proof.clock, operationExpiry),
           budget -> {
@@ -2751,7 +2808,6 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
             if (!operationEndsFirst) {
               assertThat(observation.toGrpcDeadline().isBefore(mutation.toGrpcDeadline())).isTrue();
             }
-            long expectedCutoff = Math.min(requestedMutationExpiry, before.expiresAtEpochMillis());
             var owner =
                 new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
                     proof.redis,
@@ -2763,24 +2819,43 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                             CanonicalGameplayOriginalNewCapacityExecutionOwner.connectForRead(
                                 proof.redis, budget),
                             wireDeadlines,
-                            proof.clock),
+                            redisTimeSample,
+                            redisTimeReads),
                     budget::remainingMillis,
                     budget::awaitAsyncClose);
             dispatch.seal(
                 owner.prepareTransferReceipt(
                     item.execution(), item.candidate(), item.assignment(), dispatch, mutation));
+            long constrainedRemainingMillis =
+                Math.min(
+                    Math.min(
+                        mutation.toGrpcDeadline().timeRemaining(TimeUnit.MILLISECONDS),
+                        observation.toGrpcDeadline().timeRemaining(TimeUnit.MILLISECONDS)),
+                    budget.remainingMillis());
             assertThat(
                     owner.applyTransferReceipt(
                         item.execution(), item.candidate(), item.assignment(), dispatch, mutation))
                 .isEqualTo(
                     CanonicalGameplayOriginalNewFinalAdmissionRedisOwner
                         .CAPACITY_EXECUTION_FENCED_INDETERMINATE);
-            // The controlled Redis TIME sample and the local clock share the same coordinates.
-            // Sampling and monotonic rounding can only move the wire cutoff earlier.
             assertThat(wireDeadlines).containsOnlyKeys(ReceiptAction.PREPARE, ReceiptAction.APPLY);
             assertThat(wireDeadlines.get(ReceiptAction.PREPARE)).isEqualTo(1L);
-            assertThat(wireDeadlines.get(ReceiptAction.APPLY))
-                .isBetween(expectedCutoff - 2_000L, expectedCutoff);
+            assertThat(redisTimeReads).hasValue(1);
+            var sampledTime = redisTimeSample.get();
+            assertThat(sampledTime).isNotNull().hasSize(2);
+            long redisSampleMillis =
+                Long.parseLong(new String(sampledTime.getFirst(), StandardCharsets.US_ASCII))
+                        * 1_000L
+                    + Long.parseLong(new String(sampledTime.get(1), StandardCharsets.US_ASCII))
+                        / 1_000L;
+            long projectedRemainingMillis =
+                wireDeadlines.get(ReceiptAction.APPLY) - redisSampleMillis;
+            assertThat(projectedRemainingMillis)
+                .as("the wire cutoff uses the forwarded Redis TIME sample and constrained budget")
+                .isBetween(constrainedRemainingMillis - 500L, constrainedRemainingMillis);
+            assertThat(projectedRemainingMillis)
+                .as("whole-millisecond projection cannot extend the sampled Redis deadline")
+                .isLessThanOrEqualTo(constrainedRemainingMillis);
             return null;
           });
       assertThat(proof.physicalExecutionExists(proof.execution)).isTrue();
@@ -2792,7 +2867,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       recordingReceiptDeadline(
           io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]> real,
           java.util.EnumMap<ReceiptAction, Long> deadlines,
-          java.time.Clock sampleClock) {
+          AtomicReference<List<byte[]>> redisTimeSample,
+          AtomicInteger redisTimeReads) {
     return recordingTransferSubmission(
         real,
         (action, cutoff) -> {
@@ -2801,14 +2877,15 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           }
         },
         () -> {},
-        sampleClock);
+        redisTimeSample,
+        redisTimeReads);
   }
 
   private static io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]>
       recordingReceiptSubmission(
           io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]> real,
           java.util.function.BiConsumer<ReceiptAction, Long> onSubmission) {
-    return recordingTransferSubmission(real, onSubmission, () -> {}, null);
+    return recordingTransferSubmission(real, onSubmission, () -> {}, null, null);
   }
 
   private static RedisClient recordingTransferRedis(
@@ -2819,8 +2896,33 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
     org.mockito.Mockito.when(observed.connect(ByteArrayCodec.INSTANCE))
         .thenAnswer(ignored ->
             recordingTransferSubmission(
-                real.connect(ByteArrayCodec.INSTANCE), onSubmission, onLegacyFence, null));
+                real.connect(ByteArrayCodec.INSTANCE), onSubmission, onLegacyFence, null, null));
     return observed;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static io.lettuce.core.RedisFuture<?> recordRedisTime(
+      io.lettuce.core.RedisFuture<?> actual, AtomicReference<List<byte[]>> redisTimeSample) {
+    return (io.lettuce.core.RedisFuture<?>)
+        java.lang.reflect.Proxy.newProxyInstance(
+            io.lettuce.core.RedisFuture.class.getClassLoader(),
+            new Class<?>[] {io.lettuce.core.RedisFuture.class},
+            (proxy, method, arguments) -> {
+              Object result;
+              try {
+                result = method.invoke(actual, arguments);
+              } catch (java.lang.reflect.InvocationTargetException failure) {
+                throw failure.getCause();
+              }
+              if ("get".equals(method.getName())
+                  && result instanceof List<?> values
+                  && values.size() == 2
+                  && values.get(0) instanceof byte[] seconds
+                  && values.get(1) instanceof byte[] micros) {
+                redisTimeSample.set(List.of(seconds.clone(), micros.clone()));
+              }
+              return result;
+            });
   }
 
   @SuppressWarnings("unchecked")
@@ -2829,26 +2931,19 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]> real,
           java.util.function.BiConsumer<ReceiptAction, Long> onSubmission,
           Runnable onLegacyFence,
-          java.time.Clock sampleClock) {
+          AtomicReference<List<byte[]>> redisTimeSample,
+          AtomicInteger redisTimeReads) {
     var actual = real.async();
     Object observed =
         java.lang.reflect.Proxy.newProxyInstance(
             io.lettuce.core.api.async.RedisAsyncCommands.class.getClassLoader(),
             new Class<?>[] {io.lettuce.core.api.async.RedisAsyncCommands.class},
             (proxy, method, arguments) -> {
-              if (sampleClock != null && "time".equals(method.getName())) {
-                long now = sampleClock.millis();
-                io.lettuce.core.RedisFuture<List<byte[]>> sample =
-                    mock(io.lettuce.core.RedisFuture.class);
-                org.mockito.Mockito.when(
-                        sample.get(
-                            org.mockito.ArgumentMatchers.anyLong(),
-                            org.mockito.ArgumentMatchers.eq(TimeUnit.MILLISECONDS)))
-                    .thenReturn(
-                        List.of(
-                            ascii(Long.toString(now / 1_000L)),
-                            ascii(Long.toString((now % 1_000L) * 1_000L))));
-                return sample;
+              if (redisTimeSample != null && "time".equals(method.getName())) {
+                redisTimeReads.incrementAndGet();
+                return recordRedisTime(
+                    (io.lettuce.core.RedisFuture<?>) invokeRedis(actual, method, arguments),
+                    redisTimeSample);
               }
               var values = transferSubmissionArguments(method, arguments);
               if (values != null) {

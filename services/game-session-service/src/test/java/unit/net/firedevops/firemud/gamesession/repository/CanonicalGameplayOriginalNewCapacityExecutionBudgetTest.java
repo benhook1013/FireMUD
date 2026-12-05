@@ -766,9 +766,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
       try {
         assertThat(connected.await(4, TimeUnit.SECONDS)).isTrue();
         caller.get(4, TimeUnit.SECONDS);
-        // The admitted monotonic deadline itself is the lower bound; allow scheduler slack above.
+        // The handshake waits in whole milliseconds. Allow that truncation and scheduler slack.
         assertThat(callerReturned.get())
-            .isGreaterThanOrEqualTo(admittedCutoffNanos.get())
+            .isGreaterThanOrEqualTo(admittedCutoffNanos.get() - TimeUnit.MILLISECONDS.toNanos(1))
             .isLessThanOrEqualTo(admittedCutoffNanos.get() + TimeUnit.MILLISECONDS.toNanos(1_100));
         assertThat(handshake.isDone()).isFalse();
         assertPermitRemainsHeld(permits, maximum);
@@ -1473,17 +1473,19 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
       var read =
           caller.submit(() -> {
             long started = System.nanoTime();
-            long deadlineMillis = CLOCK.millis() + 1000;
-            long sampledAt = System.nanoTime();
+            var operation =
+                OperationDeadline.start(CLOCK, CLOCK.millis() + 1000)
+                    .withElapsedLimit(Duration.ofMillis(750));
             try {
               return inventory.withinTransferRead(
                   CLOCK,
-                  deadlineMillis,
+                  operation,
                   scoped -> {
                     var budget =
                         (CanonicalGameplayOriginalNewCapacityExecutionBudget)
                             ReflectionTestUtils.getField(scoped, "budget");
-                    assertOriginalReadCutoff(budget, sampledAt);
+                    assertThat(budget.operationDeadline())
+                        .isLessThanOrEqualTo(operation.toGrpcDeadline());
                     return scoped.readRegionTransferCommittedSource(transitionId, candidate);
                   });
             } finally {
@@ -1499,7 +1501,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
       // Timestamp the caller's own return, independent of when the asserting thread resumes.
       assertThat(elapsed.get())
           .as("transfer read returns at the original acquisition cutoff, with scheduling slack")
-          .isBetween(Duration.ofMillis(950).toNanos(), Duration.ofMillis(1950).toNanos());
+          .isBetween(Duration.ofMillis(700).toNanos(), Duration.ofMillis(1700).toNanos());
       verifyNoInteractions(connection);
     }
   }
@@ -1577,16 +1579,18 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
       var read =
           caller.submit(() -> {
             long started = System.nanoTime();
-            long deadlineMillis = CLOCK.millis() + 1000;
-            long sampledAt = System.nanoTime();
+            var operation =
+                OperationDeadline.start(CLOCK, CLOCK.millis() + 1000)
+                    .withElapsedLimit(Duration.ofMillis(750));
             try {
               return transfer.withStatusRepository(
-                  deadlineMillis,
+                  operation,
                   statusRepository -> {
                     var budget =
                         (CanonicalGameplayOriginalNewCapacityExecutionBudget)
                             ReflectionTestUtils.getField(statusRepository, "installationBudget");
-                    assertOriginalReadCutoff(budget, sampledAt);
+                    assertThat(budget.operationDeadline())
+                        .isLessThanOrEqualTo(operation.toGrpcDeadline());
                     return statusRepository.findTimelinePreparation(regionSource);
                   });
             } finally {
@@ -1602,17 +1606,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
       // Timestamp the caller's own return, independent of when the asserting thread resumes.
       assertThat(elapsed.get())
           .as("status read returns at the original acquisition cutoff, with scheduling slack")
-          .isBetween(Duration.ofMillis(950).toNanos(), Duration.ofMillis(1950).toNanos());
+          .isBetween(Duration.ofMillis(700).toNanos(), Duration.ofMillis(1700).toNanos());
       verifyNoInteractions(connection);
     }
-  }
-
-  private static void assertOriginalReadCutoff(
-      CanonicalGameplayOriginalNewCapacityExecutionBudget budget, long sampledAt) {
-    assertThat(budget).isNotNull();
-    long elapsed = System.nanoTime() - sampledAt;
-    assertThat(elapsed + budget.remainingNanos())
-        .isLessThanOrEqualTo(Duration.ofMillis(1_050L).toNanos());
   }
 
   @Test

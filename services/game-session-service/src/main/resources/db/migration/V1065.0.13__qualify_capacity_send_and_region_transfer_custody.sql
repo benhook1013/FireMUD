@@ -781,30 +781,6 @@ CREATE TRIGGER gs_region_active_predecessor_guard
     )
     EXECUTE FUNCTION require_gs_region_dispatch_active_predecessor();
 
--- Seal the postimage once with the canonical Flyway installer marker.
-CREATE OR REPLACE FUNCTION gs_runtime_family_catalog_installers()
-RETURNS TABLE (version TEXT, script TEXT)
-LANGUAGE SQL IMMUTABLE SET search_path = pg_catalog AS $$
-    VALUES
-        ('1057','V1057__game_session_owner_runtime_family_catalog.sql'),
-        ('1058','V1058__game_session_catalog_view_options.sql'),
-        ('1059','V1059__private_lifecycle_preparation_after_catalog_allocation.sql'),
-        ('1060','V1060__private_catalog_lifecycle_revisions.sql'),
-        ('1061','V1061__private_fresh_runtime_identity_allocation.sql'),
-        ('1062','V1062__private_preparation_source_protection.sql'),
-        ('1063','V1063__original_new_tenant_capacity_execution.sql'),
-        ('1065','V1065__original_new_capacity_owner_transfer_fencing.sql'),
-        ('1065.0.13','V1065.0.13__qualify_capacity_send_and_region_transfer_custody.sql');
-$$;
-
-INSERT INTO game_session_runtime_family_catalog_epoch(catalog_epoch,catalog_bytes,catalog_digest)
-SELECT epoch,bytes,'sha256:'||encode(sha256(bytes),'hex') FROM (
-    SELECT epoch,gs_runtime_family_catalog_bytes(epoch) AS bytes FROM (
-        SELECT coalesce(max(catalog_epoch),0)+1 AS epoch FROM game_session_runtime_family_catalog_epoch
-    ) next_epoch
-) seal;
--- [jooq ignore stop]
-
 -- Preserve an independently persisted exact PRESENT receipt across pending member repair.
 -- The receipt must be newer than the frozen inventory snapshot and no later than repair completion.
 -- Preserve an exact completed per-binding region bridge as abort source evidence.
@@ -813,6 +789,7 @@ SELECT epoch,bytes,'sha256:'||encode(sha256(bytes),'hex') FROM (
 CREATE OR REPLACE FUNCTION require_first_new_abort_source_complete()
 RETURNS trigger
 LANGUAGE plpgsql
+SET join_collapse_limit = 1
 AS $$
 DECLARE
     affected_transition_id uuid;
@@ -1002,10 +979,11 @@ BEGIN
                    AND region_obligation.entity_workload_namespace =
                        btrim(region_obligation.entity_workload_namespace)
                    AND region_obligation.entity_workload_namespace !~ '[[:cntrl:]]'
-                   AND region_obligation.assignment_uuid IS NOT NULL
-                   AND region_obligation.assignment_uuid <>
-                       '00000000-0000-0000-0000-000000000000'::uuid
-                   AND region_obligation.assignment_intent_digest ~ '^[0-9a-f]{64}$'
+                   AND "${flyway:defaultSchema}".gs_original_actor_origin_valid(
+                       region_obligation.assignment_uuid,
+                       region_obligation.assignment_intent_digest,
+                       region_obligation.entity_created_origin)
+                   AND "${flyway:defaultSchema}".gs_region_bridge_original_preparation_matches(region_obligation)
                    AND region_obligation.entity_reference_digest ~ '^[0-9a-f]{64}$'
                    AND region_obligation.world_source_digest ~ '^[0-9a-f]{64}$'
                    AND region_obligation.canonical_region_id IS NOT NULL
@@ -1038,4 +1016,30 @@ BEGIN
     RETURN NULL;
 END;
 $$;
+-- [jooq ignore stop]
+
+-- Seal the completed postimage once with the canonical Flyway installer marker.
+-- This follows the final routine replacement so the epoch hashes the exact migration result.
+-- [jooq ignore start]
+CREATE OR REPLACE FUNCTION gs_runtime_family_catalog_installers()
+RETURNS TABLE (version TEXT, script TEXT)
+LANGUAGE SQL IMMUTABLE SET search_path = pg_catalog AS $$
+    VALUES
+        ('1057','V1057__game_session_owner_runtime_family_catalog.sql'),
+        ('1058','V1058__game_session_catalog_view_options.sql'),
+        ('1059','V1059__private_lifecycle_preparation_after_catalog_allocation.sql'),
+        ('1060','V1060__private_catalog_lifecycle_revisions.sql'),
+        ('1061','V1061__private_fresh_runtime_identity_allocation.sql'),
+        ('1062','V1062__private_preparation_source_protection.sql'),
+        ('1063','V1063__original_new_tenant_capacity_execution.sql'),
+        ('1065','V1065__original_new_capacity_owner_transfer_fencing.sql'),
+        ('1065.0.13','V1065.0.13__qualify_capacity_send_and_region_transfer_custody.sql');
+$$;
+
+INSERT INTO game_session_runtime_family_catalog_epoch(catalog_epoch,catalog_bytes,catalog_digest)
+SELECT epoch,bytes,'sha256:'||encode(sha256(bytes),'hex') FROM (
+    SELECT epoch,gs_runtime_family_catalog_bytes(epoch) AS bytes FROM (
+        SELECT coalesce(max(catalog_epoch),0)+1 AS epoch FROM game_session_runtime_family_catalog_epoch
+    ) next_epoch
+) seal;
 -- [jooq ignore stop]

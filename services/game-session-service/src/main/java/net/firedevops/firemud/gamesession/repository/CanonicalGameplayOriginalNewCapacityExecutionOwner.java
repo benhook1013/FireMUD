@@ -280,7 +280,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
                       owner
                           .scopedTags()
                           .readAssignmentForRetainedCapacityExecution(
-                              tx, decision.bindingDecisionId());
+                              tx, decision.bindingDecisionId(), original.entityWorkloadNamespace());
                   if (selected.fence() == originalFence) {
                     if (!original
                         .leaseTokenCorrelation()
@@ -908,10 +908,12 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     sql()
         .transaction(configuration -> {
           var tx = DSL.using(configuration);
-          requireSelectedOwner(
-              tx,
-              candidate,
-              new CurrentOwner(execution.selectedOwnerId(), execution.selectedOwnerFence()));
+          var selected =
+              new CurrentOwner(execution.selectedOwnerId(), execution.selectedOwnerFence());
+          // Freeze blocks new admission work. The still-current owner can irreversibly close
+          // this exact retained attempt before or after the Account abort.
+          var current = lockSelectedOwner(tx, candidate, selected);
+          if (!Boolean.FALSE.equals(current.get("paused", Boolean.class))) throw unavailable();
           CanonicalGameplayCapacityEvidenceBudget.requireCharge(
               tx, execution, assignment.tenantGameplayTag());
         });
@@ -1292,6 +1294,17 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       CurrentOwner selected,
       boolean retryPausedSettlement) {
     var binding = candidate.bindingIdentity();
+    var current = lockSelectedOwner(tx, candidate, selected);
+    if (CanonicalGameplayRegionOwnerTransferRepository.frozen(
+        tx, binding.tenantId(), binding.gameInstanceId(), binding.regionId())) throw unavailable();
+    Boolean paused = current.get("paused", Boolean.class);
+    if (Boolean.TRUE.equals(paused) && retryPausedSettlement) throw new SkippedSendOwnerPaused();
+    if (!Boolean.FALSE.equals(paused)) throw unavailable();
+  }
+
+  private static Record lockSelectedOwner(
+      DSLContext tx, CanonicalGameplayOriginalNewCandidate candidate, CurrentOwner selected) {
+    var binding = candidate.bindingIdentity();
     Record current =
         tx.fetchOne(
             "SELECT owner_service, owner_instance_id, executor_fence, region_epoch, paused FROM game_session_region_runtime_status WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ? FOR UPDATE",
@@ -1304,13 +1317,9 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
         || !Long.valueOf(selected.fence()).equals(current.get("executor_fence", Long.class))
         || !binding
             .regionEpoch()
-            .equals(java.math.BigInteger.valueOf(current.get("region_epoch", Long.class)))
-        || CanonicalGameplayRegionOwnerTransferRepository.frozen(
-            tx, binding.tenantId(), binding.gameInstanceId(), binding.regionId()))
+            .equals(java.math.BigInteger.valueOf(current.get("region_epoch", Long.class))))
       throw unavailable();
-    Boolean paused = current.get("paused", Boolean.class);
-    if (Boolean.TRUE.equals(paused) && retryPausedSettlement) throw new SkippedSendOwnerPaused();
-    if (!Boolean.FALSE.equals(paused)) throw unavailable();
+    return current;
   }
 
   private static final class SkippedSendOwnerPaused extends IllegalStateException {

@@ -187,9 +187,25 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
         transfer.advanceWithSuccessorGrant(
             original.source, original.status, deadline(), null, budget -> budget.check());
     byte[] key = ascii(capacityKey(assignment));
+    assertThat(admin.dump(key))
+        .as("the current capacity fence exists before the fixture fault")
+        .isNotNull();
+    assertThat(admin.hget(key, ascii("binding")))
+        .as("the retained current capacity fence has its binding identity")
+        .isNotEmpty();
+    assertThat(admin.pttl(key))
+        .as("the retained current capacity fence is persistent before the fixture fault")
+        .isEqualTo(-1L);
     if (fault.equals("missing")) admin.del(java.util.List.of(key).toArray(byte[][]::new));
     else if (fault.equals("binding")) admin.hset(key, ascii("binding"), ascii("changed"));
     else admin.pexpire(key, 60_000L);
+    if (fault.equals("missing")) {
+      assertThat(admin.type(key)).isEqualTo("none");
+    } else if (fault.equals("binding")) {
+      assertThat(admin.hget(key, ascii("binding"))).containsExactly(ascii("changed"));
+    } else {
+      assertThat(admin.pttl(key)).isBetween(1L, 60_000L);
+    }
     byte[] altered =
         CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, key);
     String retained = sqlImage();
@@ -277,6 +293,11 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     var original = regionBinding.installation();
     var repository = new CanonicalGameplayRegionOwnerTransferRepository(fixture.dsl(), CLOCK, tags);
     var failAfterCommit = new AtomicBoolean(true);
+    var bridgeReads = new java.util.concurrent.atomic.AtomicInteger();
+    var blockPostRenewalRead = new AtomicBoolean();
+    var postRenewalReadEntered = new java.util.concurrent.CompletableFuture<Void>();
+    var releasePostRenewalRead = new java.util.concurrent.CompletableFuture<Void>();
+    var postRenewalReadExited = new java.util.concurrent.CompletableFuture<Void>();
     var statusRepository = new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl());
     var receiver =
         new CanonicalGameplayControlledRegionTransferObservationFixture()
@@ -308,6 +329,16 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
                             .executorFence())
                 && failAfterCommit.compareAndSet(true, false)) {
               throw new IllegalStateException("Controlled post-marker verification failure");
+            }
+          }
+          // The first bridge read precedes renewal. Stall the second read until explicitly
+          // released.
+          if (blockPostRenewalRead.get() && bridgeReads.incrementAndGet() == 2) {
+            postRenewalReadEntered.complete(null);
+            try {
+              releasePostRenewalRead.join();
+            } finally {
+              postRenewalReadExited.complete(null);
             }
           }
           return original.incarnation;
@@ -414,6 +445,22 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     assertThat(regionFenceSequence()).isEqualTo(completedFenceSequence);
 
     assertThat(restarted.currentBridgeContext(liveGrantRecovery).status()).isEqualTo(durable);
+    try (var workers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+      blockPostRenewalRead.set(true);
+      var bridge = workers.submit(() -> restarted.currentBridgeContext(liveGrantRecovery));
+      try {
+        postRenewalReadEntered.get(7, java.util.concurrent.TimeUnit.SECONDS);
+        assertThatThrownBy(() -> bridge.get(7, java.util.concurrent.TimeUnit.SECONDS))
+            .isInstanceOf(java.util.concurrent.ExecutionException.class)
+            .hasCauseInstanceOf(
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+        assertThat(postRenewalReadExited).isNotDone();
+      } finally {
+        blockPostRenewalRead.set(false);
+        releasePostRenewalRead.complete(null);
+      }
+    }
+    postRenewalReadExited.get(2, java.util.concurrent.TimeUnit.SECONDS);
     byte[] fenceKey = ascii(capacityKey(tags.assignmentForTransition(original.transitionId)));
     byte[] retainedFence = admin.dump(fenceKey);
     assertThat(retainedFence).isNotNull();
@@ -592,10 +639,14 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
                 .get(0, String.class))
         .isEqualTo("ABORTED");
 
+    var retainedSql = sqlImage();
+    var retainedRedis = physicalImage();
     var recovered = successor.resumeCompletedTransfer(interrupted, deadline());
     assertThat(recovered.status).isEqualTo(durable);
     assertThat(recovered.grant.tokenCorrelation()).isEqualTo(durable.leaseTokenCorrelation());
     assertThat(recovered.evidence).isNull();
+    assertThat(sqlImage()).isEqualTo(retainedSql);
+    assertThat(physicalImage()).isEqualTo(retainedRedis);
     assertThat(inventory.readRegionTransferAbortedCandidate(original.transitionId, pinnedCandidate))
         .contains(pinnedCandidate);
     assertThatThrownBy(() -> inventory.readProvisionalCasEvidence(original.transitionId))

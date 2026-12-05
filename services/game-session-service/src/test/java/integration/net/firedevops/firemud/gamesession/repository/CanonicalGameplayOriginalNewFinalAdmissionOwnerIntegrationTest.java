@@ -515,25 +515,43 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                       coordinator.settlePredecessorDenial(
                           decision, request, CLOCK.millis() + 5_000L)));
           int heldPid = blockerPid;
+          var blockedBackend = new AtomicReference<Integer>();
           org.awaitility.Awaitility.await()
               .atMost(3, TimeUnit.SECONDS)
               .untilAsserted(() ->
-                  assertThat(
-                          fixture
-                              .dsl()
-                              .fetchSingle(
-                                  "SELECT count(*) FROM pg_stat_activity"
-                                      + " WHERE ? = ANY(pg_blocking_pids(pid)) AND wait_event_type = 'Lock'"
-                                      + " AND query ILIKE '%game_session_canonical_binding_inventory_clock%'"
-                                      + " AND query ILIKE '%FOR UPDATE%'",
-                                  heldPid)
-                              .get(0, Long.class))
-                      .isEqualTo(1L));
+                  blockedBackend.set(
+                      fixture
+                          .dsl()
+                          .fetchSingle(
+                              "SELECT pid FROM pg_stat_activity"
+                                  + " WHERE ? = ANY(pg_blocking_pids(pid)) AND wait_event_type = 'Lock'"
+                                  + " AND query ILIKE '%game_session_canonical_binding_inventory_clock%'"
+                                  + " AND query ILIKE '%FOR UPDATE%'",
+                              heldPid)
+                          .get(0, Integer.class)));
           caller.cancel(
               new java.util.concurrent.TimeoutException("Controlled inventory-read cutoff"));
           assertThatThrownBy(() -> attempt.get(3, TimeUnit.SECONDS))
               .hasCauseInstanceOf(
                   CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+          int blockedPid = blockedBackend.get();
+          // The caller may return before JDBC cleanup. Keep the blocker held through the
+          // operation's five-second PostgreSQL deadline plus a scheduling allowance.
+          org.awaitility.Awaitility.await()
+              .atMost(6, TimeUnit.SECONDS)
+              .untilAsserted(() ->
+                  assertThat(
+                          fixture
+                              .dsl()
+                              .fetchSingle(
+                                  "SELECT count(*) FROM pg_stat_activity WHERE pid = ?"
+                                      + " AND state = 'active'"
+                                      + " AND query ILIKE '%game_session_canonical_binding_inventory_clock%'"
+                                      + " AND query ILIKE '%FOR UPDATE%'",
+                                  blockedPid)
+                              .get(0, Long.class))
+                      .as("the exact blocked PostgreSQL statement stopped before lock release")
+                      .isZero());
           verifyNoInteractions(capacity, capacityClient);
         } finally {
           blocker.rollback();
@@ -1089,8 +1107,9 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
         .isEqualTo(CanonicalGameplayBindingTransitionSnapshot.Status.COMMITTED);
     assertThat(fixture.dsl().fetchSingle(executionState, attemptId).get("status", String.class))
         .isEqualTo("COMMITTED");
-    var successor = replaceRegionOwner("successor-after-reconciliation");
-    assertThat(successor.ownerInstanceId()).isEqualTo("successor-after-reconciliation");
+    var successor = actualTransferHandoff().status;
+    assertThat(successor.ownerInstanceId()).isEqualTo("final-owner-handoff");
+    assertThat(statusRepository.find(regionBinding.installation().source)).contains(successor);
     assertThat(successor.executorFence().longValueExact())
         .isGreaterThan(controlledCapacity.selectedOwnerFence());
     controlledRemoveServingKeys(source, assignment);
@@ -1729,18 +1748,26 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                 "SELECT inventory_revision FROM game_session_canonical_binding_inventory_clock"
                     + " WHERE singleton_id=1 FOR UPDATE")
             .close();
+        var physicalRelease = new AtomicReference<java.util.concurrent.CompletableFuture<?>>();
         var pending =
             worker.submit(() ->
                 inventory.withinTransferRead(
                     CLOCK,
                     deadline(),
-                    repository ->
-                        repository.readRegionTransferOriginalSource(
-                            fixture.transitionId(), original)));
-        var observed = pending.get(6, java.util.concurrent.TimeUnit.SECONDS);
+                    repository -> {
+                      var budget = ReflectionTestUtils.getField(repository, "budget");
+                      physicalRelease.set(
+                          (java.util.concurrent.CompletableFuture<?>)
+                              ReflectionTestUtils.getField(budget, "physicallyReleased"));
+                      return repository.readRegionTransferOriginalSource(
+                          fixture.transitionId(), original);
+                    }));
+        var observed = pending.get(6, TimeUnit.SECONDS);
         assertThat(observed.transitionStatus())
             .isEqualTo(CanonicalGameplayBindingTransitionSnapshot.Status.COMMITTED);
         assertThat(observed.finalReceipt()).isPresent();
+        assertThat(physicalRelease.get()).isNotNull();
+        physicalRelease.get().get(5, TimeUnit.SECONDS);
       } finally {
         try {
           blocker.rollback();
