@@ -42,6 +42,29 @@ public final class AccountHostingSubscriptionLifecyclePolicy {
       StripeHostingSubscriptionObserver.Result result,
       Instant evaluatedAt,
       Instant retainedPastDueSince) {
+    return evaluate(result, evaluatedAt, retainedPastDueSince, false);
+  }
+
+  Decision evaluateUnpaidCancellation(
+      ObservedSubscription observed, Instant evaluatedAt, Instant invoiceExpiry) {
+    boolean expired = isNaturalUnpaidExpiry(observed, invoiceExpiry);
+    if (!expired && !observed.providerStatusIsCanceled()) {
+      return unavailable(Reason.PROVIDER_UNRESOLVED);
+    }
+    return evaluate(observed, evaluatedAt, null, expired);
+  }
+
+  static boolean isNaturalUnpaidExpiry(ObservedSubscription observed, Instant invoiceExpiry) {
+    return invoiceExpiry != null
+        && "incomplete_expired".equals(observed.providerStatus())
+        && !observed.readStartedAt().isBefore(invoiceExpiry);
+  }
+
+  private Decision evaluate(
+      StripeHostingSubscriptionObserver.Result result,
+      Instant evaluatedAt,
+      Instant retainedPastDueSince,
+      boolean naturalUnpaidExpiry) {
     Objects.requireNonNull(result, "Actual SDK read result is required");
     Objects.requireNonNull(evaluatedAt, "Account evaluation time is required");
     if (!(result instanceof ObservedSubscription observed)) {
@@ -60,7 +83,7 @@ public final class AccountHostingSubscriptionLifecyclePolicy {
     if (!evaluatedAt.isBefore(observationDeadline)) {
       return unavailable(Reason.OBSERVATION_EXPIRED);
     }
-    if (observed.providerStatusIsCanceled()) {
+    if (observed.providerStatusIsCanceled() || naturalUnpaidExpiry) {
       // canceled_at is the cancellation-request time for period-end cancellation, NOT paid-through.
       Instant endedAt =
           observed

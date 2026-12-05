@@ -61,7 +61,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 @SuppressWarnings("resource")
 @TestInstance(TestInstance.Lifecycle.PER_METHOD)
 class AccountRepositoryIntegrationTest {
-  @TempDir private Path custodyRoot;
+  @TempDir Path invoiceCheckoutDirectory;
 
   private static final UUID REALM_ID = UUID.fromString("4c4b57d8-e3a2-48fe-9977-e7df0fdce901");
   private static final String MIGRATION_LOCATION = "classpath:db/migration";
@@ -518,8 +518,12 @@ class AccountRepositoryIntegrationTest {
 
   @Test
   void canonicalSubscriptionOriginalBindingLocksRequiredOwnerChainThroughCommit() throws Exception {
-    var fixture = CanonicalHostingSubscriptionTestFixture.create(dataSource, custodyRoot);
-    assertThat(fixture.completeFirstInvoice().outcome())
+    var fixture = CanonicalHostingSubscriptionTestFixture.create(dataSource);
+    assertThat(
+            fixture
+                .withCheckoutDirectory(invoiceCheckoutDirectory)
+                .completeFirstInvoice()
+                .outcome())
         .isEqualTo(AccountHostingSubscriptionLifecycleRepository.Outcome.COMMITTED);
     var receipt = fixture.service().readCurrent(fixture.tenantId());
     JdbcTemplate jdbc = new JdbcTemplate(dataSource);
