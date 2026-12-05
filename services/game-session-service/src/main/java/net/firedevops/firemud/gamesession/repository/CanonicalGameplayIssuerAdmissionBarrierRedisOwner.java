@@ -138,13 +138,16 @@ final class CanonicalGameplayIssuerAdmissionBarrierRedisOwner {
         boolean firstCreate = projection.claimFirstCreatePermit(prepared);
         if (firstCreate) arguments[10] = createOnce;
         requireNoAmbientTransaction();
-        // An acknowledged one-time permit owns this submission on the preflighted connection.
-        // The deadline still bounds the reply and proof. A lost claim reply stays replay-only.
-        if (!firstCreate) checkBudget(budget);
+        // Acknowledgement consumes the sole create permit. Expiry before submission leaves
+        // the initializer replay-only, even if this holder never sent the command.
         Long reply =
             await(
-                commands.evalsha(sha, ScriptOutputType.INTEGER, new byte[][] {key}, arguments),
-                budget);
+                budget,
+                () -> {
+                  if (firstCreate && budget != null) budget.checkIncludingWallCutoff();
+                  return commands.evalsha(
+                      sha, ScriptOutputType.INTEGER, new byte[][] {key}, arguments);
+                });
         if (reply == null) throw unavailable();
         result = reply;
       } catch (RuntimeException | Error failure) {

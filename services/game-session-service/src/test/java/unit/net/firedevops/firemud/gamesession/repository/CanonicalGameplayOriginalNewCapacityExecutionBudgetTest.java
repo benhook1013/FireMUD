@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
@@ -45,6 +46,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -68,6 +70,7 @@ import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRe
 import org.awaitility.Awaitility;
 import org.jooq.ConnectionProvider;
 import org.jooq.DSLContext;
+import org.jooq.Record;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.jooq.impl.DataSourceConnectionProvider;
@@ -181,9 +184,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     ConnectionProvider provider = mock();
     Connection refusedRaw = mock();
     Connection freshRaw = mock();
+    PreparedStatement freshStatement = mock();
     when(provider.acquire()).thenReturn(refusedRaw, freshRaw);
     when(refusedRaw.getAutoCommit()).thenReturn(false);
     when(freshRaw.getAutoCommit()).thenReturn(false);
+    when(freshRaw.prepareStatement("SELECT 1")).thenReturn(freshStatement);
     var guardCalls = new AtomicInteger();
     Runnable commitGuard =
         () -> {
@@ -208,7 +213,14 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
           scoped.release(refused);
 
           Connection fresh = java.util.Objects.requireNonNull(scoped.acquire());
-          org.assertj.core.api.Assertions.assertThatCode(fresh::commit).doesNotThrowAnyException();
+          org.assertj.core.api.Assertions.assertThatCode(
+                  () -> {
+                    try (var statement = fresh.prepareStatement("SELECT 1")) {
+                      statement.execute();
+                    }
+                    fresh.commit();
+                  })
+              .doesNotThrowAnyException();
           // jOOQ's pool cleanup reset follows the successful commit without rechecking the guard.
           org.assertj.core.api.Assertions.assertThatCode(() -> fresh.setAutoCommit(true))
               .doesNotThrowAnyException();
@@ -219,8 +231,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     assertThat(guardCalls).hasValue(2);
     verify(refusedRaw, never()).commit();
     verify(refusedRaw).rollback();
-    verify(freshRaw).commit();
-    verify(freshRaw).setAutoCommit(true);
+    var freshCommit = inOrder(freshStatement, freshRaw);
+    freshCommit.verify(freshStatement).execute();
+    freshCommit.verify(freshRaw).commit();
+    freshCommit.verify(freshRaw).setAutoCommit(true);
     verify(provider).release(refusedRaw);
     verify(provider).release(freshRaw);
   }
@@ -1475,7 +1489,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
           caller.submit(() -> {
             long started = System.nanoTime();
             var operation =
-                OperationDeadline.start(CLOCK, CLOCK.millis() + 1000)
+                OperationDeadline.start(CLOCK, CLOCK.millis() + 3000)
                     .withElapsedLimit(Duration.ofMillis(750));
             try {
               return inventory.withinTransferRead(
@@ -1581,7 +1595,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
           caller.submit(() -> {
             long started = System.nanoTime();
             var operation =
-                OperationDeadline.start(CLOCK, CLOCK.millis() + 1000)
+                OperationDeadline.start(CLOCK, CLOCK.millis() + 3000)
                     .withElapsedLimit(Duration.ofMillis(750));
             try {
               return transfer.withStatusRepository(
@@ -2516,32 +2530,93 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     var cutoff = CLOCK.instant().plusSeconds(4);
     var deadline = testDeadline(() -> 0L).withWallLimit(CLOCK, cutoff);
     Clock steppedClock = mock(Clock.class);
+    var waitingThread = new AtomicReference<Thread>();
+    var callerSamples = new AtomicInteger();
     when(steppedClock.instant())
         .thenAnswer(ignored -> {
-          assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+          if (Thread.currentThread() == waitingThread.get()) {
+            if (callerSamples.incrementAndGet() == 1) return cutoff.minusSeconds(4);
+            assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+          }
           return cutoff.minusMillis(50);
         });
     var result =
-        CompletableFuture.runAsync(() ->
-            assertThatThrownBy(() ->
-                    CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
-                        steppedClock,
-                        deadline,
-                        budget -> {
-                          entered.countDown();
-                          release.join();
-                          return "late";
-                        }))
-                .isInstanceOf(
-                    CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class));
+        CompletableFuture.runAsync(() -> {
+          waitingThread.set(Thread.currentThread());
+          assertThatThrownBy(() ->
+                  CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+                      steppedClock,
+                      deadline,
+                      budget -> {
+                        assertThat(budget.remainingNanos())
+                            .isEqualTo(TimeUnit.MILLISECONDS.toNanos(50));
+                        entered.countDown();
+                        release.join();
+                        return "late";
+                      }))
+              .isInstanceOf(
+                  CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+        });
 
     try {
       assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
       result.get(2, TimeUnit.SECONDS);
       assertThat(deadline.isExpired()).isFalse();
+      assertThat(release).isNotDone();
+      var permits =
+          (Semaphore)
+              java.util.Objects.requireNonNull(
+                  ReflectionTestUtils.getField(
+                      CanonicalGameplayOriginalNewCapacityExecutionBudget.class, "OPERATIONS"));
+      assertThat(permits.availablePermits())
+          .isEqualTo(
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_IN_FLIGHT_OPERATIONS - 1);
     } finally {
       release.complete(null);
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void postgresTimeoutsResampleTheRetainedWallCutoffAndNeverBindZero(boolean expiresBetweenBinds) {
+    var now = new AtomicReference<>(CLOCK.instant());
+    Clock steppedClock = mock(Clock.class);
+    when(steppedClock.instant()).thenAnswer(ignored -> now.get());
+    var cutoff = now.get().plusSeconds(4);
+    var deadline = testDeadline(() -> 0L).withWallLimit(steppedClock, cutoff);
+    DSLContext transaction = mock();
+    when(transaction.fetchSingle(contains("statement_timeout"), anyLong(), anyLong()))
+        .thenAnswer(ignored -> {
+          now.set(expiresBetweenBinds ? cutoff.minusNanos(500_000L) : cutoff.minusMillis(500));
+          return mock(Record.class);
+        });
+    when(transaction.fetchOptional(
+            contains("transaction_timeout"), anyLong(), anyLong(), anyLong()))
+        .thenReturn(Optional.of(mock(Record.class)));
+    now.set(cutoff.minusMillis(1_000));
+
+    Runnable armPostgresTimeouts =
+        () ->
+            CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+                steppedClock,
+                deadline,
+                budget -> {
+                  budget.boundPostgresReadTransaction(transaction);
+                  return null;
+                });
+
+    if (expiresBetweenBinds) {
+      assertThatThrownBy(armPostgresTimeouts::run)
+          .isInstanceOf(
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+      verify(transaction, never())
+          .fetchOptional(contains("transaction_timeout"), anyLong(), anyLong(), anyLong());
+    } else {
+      armPostgresTimeouts.run();
+      verify(transaction)
+          .fetchOptional(contains("transaction_timeout"), eq(500L), eq(500L), eq(500L));
+    }
+    verify(transaction).fetchSingle(contains("statement_timeout"), eq(1_000L), eq(1_000L));
   }
 
   @Test

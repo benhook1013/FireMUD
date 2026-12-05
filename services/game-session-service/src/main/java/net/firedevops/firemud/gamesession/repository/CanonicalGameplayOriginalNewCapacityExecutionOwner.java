@@ -453,7 +453,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
                 try {
                   owner.retainSkippedSend(source, request, selected, settlement.deadline());
                   break;
-                } catch (DataAccessException | SkippedSendOwnerPaused failure) {
+                } catch (DataAccessException failure) {
                   // Replay only the exact local CAS within the inherited permit and deadline.
                   try {
                     TimeUnit.NANOSECONDS.sleep(
@@ -515,13 +515,20 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
         deadline,
         owner -> {
           var candidate = source.candidate();
-          var assignment =
-              owner.scopedTags().assignmentForTransition(candidate.bindingDecisionId());
           return owner
               .sql()
               .transactionResult(configuration -> {
                 var tx = DSL.using(configuration);
                 requireSelectedOwner(tx, candidate, selected);
+                if (tx.fetchOne(
+                        "SELECT 1 FROM game_session_capacity_evidence_charge WHERE admission_attempt_id=?",
+                        request.admissionAttemptId())
+                    == null) return null;
+                var assignment =
+                    owner
+                        .scopedTags()
+                        .readAssignmentForRetainedCapacityExecution(
+                            tx, candidate.bindingDecisionId());
                 return CanonicalGameplayCapacityEvidenceBudget.findExistingCharge(
                     tx,
                     request,
@@ -905,21 +912,29 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
             : scopedTags().assignmentForTransition(execution.transitionId());
     if (!assignment.tenantGameplayTag().equals(row.get("tenant_gameplay_tag", String.class)))
       throw unavailable();
-    sql()
-        .transaction(configuration -> {
-          var tx = DSL.using(configuration);
-          var selected =
-              new CurrentOwner(execution.selectedOwnerId(), execution.selectedOwnerFence());
-          // Freeze blocks new admission work. The still-current owner can irreversibly close
-          // this exact retained attempt before or after the Account abort.
-          var current = lockSelectedOwner(tx, candidate, selected);
-          if (!Boolean.FALSE.equals(current.get("paused", Boolean.class))) throw unavailable();
-          CanonicalGameplayCapacityEvidenceBudget.requireCharge(
-              tx, execution, assignment.tenantGameplayTag());
-        });
     long result =
         scopedFinalOwner()
-            .closeCapacityExecutionOnce(execution, candidate, assignment, budget.deadline());
+            .closeCapacityExecutionOnce(
+                execution,
+                candidate,
+                assignment,
+                budget.deadline(),
+                submit ->
+                    sql()
+                        .transactionResult(configuration -> {
+                          var tx = DSL.using(configuration);
+                          var selected =
+                              new CurrentOwner(
+                                  execution.selectedOwnerId(), execution.selectedOwnerFence());
+                          var current = lockSelectedOwner(tx, candidate, selected);
+                          if (!Boolean.FALSE.equals(current.get("paused", Boolean.class)))
+                            throw unavailable();
+                          CanonicalGameplayCapacityEvidenceBudget.requireCharge(
+                              tx, execution, assignment.tenantGameplayTag());
+                          // Serialize submission with pause. Redis setup and reply wait stay
+                          // outside SQL.
+                          return submit.get();
+                        }));
     if (result == CAPACITY_EXECUTION_COMMITTED_OBSERVED) {
       retainCommittedBeforeCleanup(request, reservation, budget.deadline());
       throw unavailable();
@@ -1292,14 +1307,13 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       DSLContext tx,
       CanonicalGameplayOriginalNewCandidate candidate,
       CurrentOwner selected,
-      boolean retryPausedSettlement) {
+      boolean allowPausedSkippedSettlement) {
     var binding = candidate.bindingIdentity();
     var current = lockSelectedOwner(tx, candidate, selected);
     if (CanonicalGameplayRegionOwnerTransferRepository.frozen(
         tx, binding.tenantId(), binding.gameInstanceId(), binding.regionId())) throw unavailable();
     Boolean paused = current.get("paused", Boolean.class);
-    if (Boolean.TRUE.equals(paused) && retryPausedSettlement) throw new SkippedSendOwnerPaused();
-    if (!Boolean.FALSE.equals(paused)) throw unavailable();
+    if (paused == null || (paused && !allowPausedSkippedSettlement)) throw unavailable();
   }
 
   private static Record lockSelectedOwner(
@@ -1320,10 +1334,6 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
             .equals(java.math.BigInteger.valueOf(current.get("region_epoch", Long.class))))
       throw unavailable();
     return current;
-  }
-
-  private static final class SkippedSendOwnerPaused extends IllegalStateException {
-    private static final long serialVersionUID = 1L;
   }
 
   private static void requireProvisionalTransitionForCapacity(DSLContext tx, UUID transitionId) {
