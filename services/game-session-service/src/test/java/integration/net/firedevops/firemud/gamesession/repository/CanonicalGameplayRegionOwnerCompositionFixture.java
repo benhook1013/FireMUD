@@ -8,8 +8,12 @@ import io.lettuce.core.RedisURI;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.api.sync.RedisCommands;
 import io.lettuce.core.codec.ByteArrayCodec;
+import io.lettuce.core.event.command.CommandListener;
+import io.lettuce.core.event.command.CommandStartedEvent;
 import io.lettuce.core.protocol.CommandKeyword;
 import io.lettuce.core.protocol.CommandType;
+import io.lettuce.core.protocol.RedisCommand;
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
@@ -89,7 +93,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
     var runtimeIdentity =
         new RuntimeIdentity(
             "game-session-service",
-            "final-owner-composition",
+            "game-session.worker-a",
             "localhost",
             Instant.now(),
             "test",
@@ -119,6 +123,113 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       CanonicalGameplayRegionBindingBridgeOwner owner,
       CanonicalGameplayRegionLeaseOwner.Installation installation,
       CanonicalGameplayBindingInventoryRepository.RegionBridgeAcknowledgement acknowledgement) {}
+
+  /**
+   * Native acquire, install, and revalidation with controlled placement and incarnation. The
+   * supplied coordinator may also use controlled transfer observations.
+   */
+  static CanonicalGameplayRegionLeaseOwner.Installation handoffExistingOriginal(
+      DSLContext dsl,
+      RedisClient coordinationRedis,
+      RedisURI coordinationUri,
+      RedisScriptCatalog catalog,
+      CanonicalGameplayRegionLeaseOwner.Installation original,
+      CanonicalInitialPlayerLocationRegionResolver resolver,
+      CanonicalGameplayRegionOwnerTransferCoordinator transfer,
+      long deadline) {
+    return handoffExistingOriginal(
+        dsl,
+        coordinationRedis,
+        coordinationUri,
+        catalog,
+        original,
+        resolver,
+        new ControlledStableIncarnationSource(),
+        transfer,
+        deadline);
+  }
+
+  static CanonicalGameplayRegionLeaseOwner.Installation handoffExistingOriginal(
+      DSLContext dsl,
+      RedisClient coordinationRedis,
+      RedisURI coordinationUri,
+      RedisScriptCatalog catalog,
+      CanonicalGameplayRegionLeaseOwner.Installation original,
+      CanonicalInitialPlayerLocationRegionResolver resolver,
+      CanonicalGameplayRegionOwnerTransferCoordinator transfer,
+      long deadline,
+      Clock clock) {
+    return handoffExistingOriginal(
+        dsl,
+        coordinationRedis,
+        coordinationUri,
+        catalog,
+        original,
+        resolver,
+        new ControlledStableIncarnationSource(),
+        transfer,
+        deadline,
+        clock);
+  }
+
+  /** Rechecks the same explicit current incarnation source used by the original installation. */
+  static CanonicalGameplayRegionLeaseOwner.Installation handoffExistingOriginal(
+      DSLContext dsl,
+      RedisClient coordinationRedis,
+      RedisURI coordinationUri,
+      RedisScriptCatalog catalog,
+      CanonicalGameplayRegionLeaseOwner.Installation original,
+      CanonicalInitialPlayerLocationRegionResolver resolver,
+      CanonicalGameplayRegionIncarnationSource incarnationSource,
+      CanonicalGameplayRegionOwnerTransferCoordinator transfer,
+      long deadline) {
+    return handoffExistingOriginal(
+        dsl,
+        coordinationRedis,
+        coordinationUri,
+        catalog,
+        original,
+        resolver,
+        incarnationSource,
+        transfer,
+        deadline,
+        Clock.systemUTC());
+  }
+
+  static CanonicalGameplayRegionLeaseOwner.Installation handoffExistingOriginal(
+      DSLContext dsl,
+      RedisClient coordinationRedis,
+      RedisURI coordinationUri,
+      RedisScriptCatalog catalog,
+      CanonicalGameplayRegionLeaseOwner.Installation original,
+      CanonicalInitialPlayerLocationRegionResolver resolver,
+      CanonicalGameplayRegionIncarnationSource incarnationSource,
+      CanonicalGameplayRegionOwnerTransferCoordinator transfer,
+      long deadline,
+      Clock clock) {
+    var identity =
+        new RuntimeIdentity(
+            "game-session-service",
+            "final-owner-handoff",
+            "localhost",
+            clock.instant(),
+            "test",
+            "test",
+            "controlled-test-image");
+    var successor =
+        CanonicalGameplayRegionLeaseOwnerFactory.compose(
+            dsl,
+            coordinationRedis,
+            coordinationUri,
+            catalog,
+            incarnationSource,
+            resolver,
+            identity,
+            Duration.ofSeconds(30),
+            clock);
+    return successor.installForTransition(
+        null, original.transitionId, original.worldRequest, transfer, deadline);
+  }
 
   /**
    * Creates one real first-NEW provisional candidate from the exact placement selector, installs
@@ -586,8 +697,10 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
         physical);
   }
 
-  /** Proves that refusing an expired grant replacement preserves the acknowledged bridge. */
-  public static ExpiredGrantProof installAndBridgeThenExpiredGrantReplacementRefuses(
+  /**
+   * Refuses compatibility takeover after lease expiry without mutating owner or bridge evidence.
+   */
+  public static CompatibilityTakeoverProof installAndBridgeThenCompatibilityTakeoverRefuses(
       DSLContext dsl,
       String redisHost,
       int redisPort,
@@ -596,7 +709,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       CanonicalInitialPlayerLocationRegionResolver worldRegionResolver,
       CanonicalPreseededActorRuntimeReferenceClient entityReferenceClient)
       throws Exception {
-    var capture = new AtomicReference<ExpiredGrantProof>();
+    var capture = new AtomicReference<CompatibilityTakeoverProof>();
     installAndBridgeInternal(
         dsl,
         redisHost,
@@ -607,7 +720,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
         entityReferenceClient,
         null,
         capture);
-    return Objects.requireNonNull(capture.get(), "expired-grant bridge proof");
+    return Objects.requireNonNull(capture.get(), "compatibility takeover proof");
   }
 
   /**
@@ -958,7 +1071,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       CanonicalInitialPlayerLocationRegionResolver worldRegionResolver,
       CanonicalPreseededActorRuntimeReferenceClient entityReferenceClient,
       SecondBinding secondBinding,
-      AtomicReference<ExpiredGrantProof> expiredGrantProofCapture)
+      AtomicReference<CompatibilityTakeoverProof> compatibilityTakeoverProofCapture)
       throws Exception {
     return installAndBridgeInternal(
         dsl,
@@ -969,7 +1082,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
         worldRegionResolver,
         entityReferenceClient,
         secondBinding,
-        expiredGrantProofCapture,
+        compatibilityTakeoverProofCapture,
         null,
         null,
         null);
@@ -984,7 +1097,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       CanonicalInitialPlayerLocationRegionResolver worldRegionResolver,
       CanonicalPreseededActorRuntimeReferenceClient entityReferenceClient,
       SecondBinding secondBinding,
-      AtomicReference<ExpiredGrantProof> expiredGrantProofCapture,
+      AtomicReference<CompatibilityTakeoverProof> compatibilityTakeoverProofCapture,
       CanonicalPlayerCreatedRuntimeReferenceClient createdReferenceClient,
       java.util.function.Consumer<ExistingBinding> afterBridge,
       BridgeSqlPhaseRunner phaseRunner)
@@ -1132,9 +1245,9 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
         afterBridge.accept(new ExistingBinding(bridgeOwner, installation, firstAcknowledgement));
       }
       if (secondBinding == null) {
-        if (expiredGrantProofCapture != null) {
-          expiredGrantProofCapture.set(
-              refuseReplacementAfterAcknowledgement(
+        if (compatibilityTakeoverProofCapture != null) {
+          compatibilityTakeoverProofCapture.set(
+              refuseCompatibilityTakeoverAfterAcknowledgement(
                   dsl,
                   redis,
                   scriptCatalog,
@@ -1218,21 +1331,106 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
               secondPrepared.bindingGeneration(),
               null,
               secondBinding.currentTarget()));
+      var reference =
+          secondBinding
+              .entityReferenceClient()
+              .read(preseededEntityRequest(secondBinding.worldRequest()));
+      var secondBindingKey =
+          ascii(
+              CanonicalGameplayRegionRedisKeys.sessionBinding(
+                  secondIdentity.tenantId(),
+                  secondIdentity.gameInstanceId(),
+                  secondIdentity.regionId(),
+                  reference.runtimeEntityId().value()));
+      if (!"none".equals(redis.admin().type(secondBindingKey))) {
+        throw new IllegalStateException("Fixture requires an unbridged second Redis binding");
+      }
+      byte[] firstBindingKey =
+          ascii(
+              CanonicalGameplayRegionRedisKeys.sessionBinding(
+                  identity.tenantId(),
+                  identity.gameInstanceId(),
+                  identity.regionId(),
+                  firstProof.runtimeEntityId()));
+      if (secondBinding.freshGrant()) {
+        // The first private handle is deliberately not reused. Expire only this test-owned lease.
+        if (!redis.admin().pexpire(redisKey, 0L)) {
+          throw new IllegalStateException("Fixture requires a live region grant to expire");
+        }
+        var compatibilityOwner =
+            CanonicalGameplayRegionBindingBridgeOwnerFactory.compose(
+                dsl,
+                redis.ownerClient(),
+                redis.ownerUri,
+                scriptCatalog,
+                stableSource,
+                secondBinding.worldRegionResolver(),
+                secondBinding.entityReferenceClient(),
+                new RuntimeIdentity(
+                    "game-session-service",
+                    "region-owner-composition-replacement",
+                    "localhost",
+                    Instant.now(),
+                    "test",
+                    "test",
+                    "controlled-test-image"),
+                Duration.ofSeconds(30),
+                Clock.systemUTC());
+        var beforeFenceSequence = regionFenceSequence(dsl);
+        var beforeTakeover =
+            snapshotRegionOwnerSqlState(
+                dsl, identity.tenantId(), identity.gameInstanceId(), identity.regionId());
+        var redisBeforeTakeover = snapshotRegionRedisState(redis, redisKey, initialMetaKey);
+        // Includes the second transition and its issuer reservation.
+        var bridgeSqlBeforeTakeover =
+            snapshotBridgeSqlState(
+                dsl,
+                identity.tenantId(),
+                identity.gameInstanceId(),
+                identity.regionId(),
+                secondTransitionId);
+        byte[] firstBindingBeforeTakeover = redis.admin().dump(firstBindingKey);
+        long firstBindingExpiryBeforeTakeover = redis.admin().pexpiretime(firstBindingKey);
+        if (firstBindingBeforeTakeover == null) {
+          throw new IllegalStateException("Fixture requires the first actor's Redis binding");
+        }
+        try {
+          requireNoCompatibilityLeaseAcquire(
+              redis,
+              () ->
+                  compatibilityOwner.installForTransition(
+                      secondTransitionId, secondBinding.worldRequest()));
+          throw new AssertionError("Compatibility takeover unexpectedly succeeded");
+        } catch (IllegalStateException expected) {
+          if (!CanonicalGameplayRegionLeaseOwner.TRANSFER_REQUIRED.equals(expected.getMessage())) {
+            throw new AssertionError(
+                "Compatibility takeover must be refused by the retained region lease", expected);
+          }
+          if (!redisBeforeTakeover.equals(snapshotRegionRedisState(redis, redisKey, initialMetaKey))
+              || !"none".equals(redis.admin().type(secondBindingKey))
+              || !Arrays.equals(firstBindingBeforeTakeover, redis.admin().dump(firstBindingKey))
+              || firstBindingExpiryBeforeTakeover != redis.admin().pexpiretime(firstBindingKey)
+              || !beforeFenceSequence.equals(regionFenceSequence(dsl))
+              || !bridgeSqlBeforeTakeover.equals(
+                  snapshotBridgeSqlState(
+                      dsl,
+                      identity.tenantId(),
+                      identity.gameInstanceId(),
+                      identity.regionId(),
+                      secondTransitionId))
+              || !beforeTakeover.equals(
+                  snapshotRegionOwnerSqlState(
+                      dsl, identity.tenantId(), identity.gameInstanceId(), identity.regionId()))) {
+            throw new AssertionError(
+                "Refused compatibility takeover changed region state", expected);
+          }
+          throw expected;
+        }
+      }
       var secondInstallation =
           bridgeOwner.installForTransition(
               installation, secondTransitionId, secondBinding.worldRequest());
       if (secondBinding.expireBeforeBridge()) {
-        var reference =
-            secondBinding
-                .entityReferenceClient()
-                .read(preseededEntityRequest(secondBinding.worldRequest()));
-        var secondBindingKey =
-            ascii(
-                CanonicalGameplayRegionRedisKeys.sessionBinding(
-                    secondIdentity.tenantId(),
-                    secondIdentity.gameInstanceId(),
-                    secondIdentity.regionId(),
-                    reference.runtimeEntityId().value()));
         if (!redis.admin().pexpire(redisKey, 0L)) {
           throw new IllegalStateException("Fixture requires a live reused region grant to expire");
         }
@@ -1248,13 +1446,6 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
             () -> snapshotRegionRedisState(redis, redisKey, initialMetaKey);
         var sqlBefore = readSql.get();
         var timelineBefore = readTimeline.get();
-        byte[] firstBindingKey =
-            ascii(
-                CanonicalGameplayRegionRedisKeys.sessionBinding(
-                    identity.tenantId(),
-                    identity.gameInstanceId(),
-                    identity.regionId(),
-                    firstProof.runtimeEntityId()));
         byte[] firstBindingBefore = redis.admin().dump(firstBindingKey);
         long firstBindingExpiryBefore = redis.admin().pexpiretime(firstBindingKey);
         if (timelineBefore.metadataTtlMillis() != -1L
@@ -1497,7 +1688,13 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
     };
   }
 
-  private static ExpiredGrantProof refuseReplacementAfterAcknowledgement(
+  private static Long regionFenceSequence(DSLContext dsl) {
+    return Objects.requireNonNull(
+        dsl.fetchSingle("SELECT last_value FROM game_session_region_executor_fence_seq")
+            .get(0, Long.class));
+  }
+
+  private static CompatibilityTakeoverProof refuseCompatibilityTakeoverAfterAcknowledgement(
       DSLContext dsl,
       RegionRedis redis,
       RedisScriptCatalog scriptCatalog,
@@ -1507,6 +1704,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       CanonicalInitialPlayerLocationRequest worldRequest,
       Proof acknowledged,
       CanonicalGameplayRegionLeaseOwner.Installation originalInstallation) {
+    String acknowledgedRowBeforeGrant = regionBridgeRowImage(dsl, acknowledged.transitionId());
     byte[] leaseKey =
         ascii(
             CanonicalGameplayRegionRedisKeys.lease(
@@ -1538,53 +1736,106 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
             replacementIdentity,
             Duration.ofSeconds(30),
             Clock.systemUTC());
-    var source = originalInstallation.source;
-    var sqlBeforeRefusal =
+    var inventory = new CanonicalGameplayBindingInventoryRepository(dsl);
+    var beforeInventory = inventory.readSnapshot();
+    var beforeRegion =
         snapshotRegionOwnerSqlState(
-            dsl, source.tenantId(), source.gameInstanceId(), source.regionId());
-    String acknowledgedRowBeforeRefusal = regionBridgeRowImage(dsl, acknowledged.transitionId());
+            dsl,
+            originalInstallation.source.tenantId(),
+            originalInstallation.source.gameInstanceId(),
+            originalInstallation.source.regionId());
     Record acknowledgedRow =
         Objects.requireNonNull(
             dsl.fetchOne(
-                "SELECT * FROM game_session_canonical_binding_region_bridge_obligation"
-                    + " WHERE transition_id = ?",
-                acknowledged.transitionId()),
-            "acknowledged bridge row before replacement refusal");
-    var physicalBridgeBeforeRefusal =
+                "SELECT * FROM game_session_canonical_binding_region_bridge_obligation WHERE transition_id = ?",
+                acknowledged.transitionId()));
+    var beforePhysical =
         snapshotRegionBridgeRedisState(redis, acknowledgedRow, acknowledged.runtimeEntityId());
-    var inventory = new CanonicalGameplayBindingInventoryRepository(dsl);
-    var inventoryBeforeRefusal = inventory.readSnapshot();
+    var beforeFenceSequence = regionFenceSequence(dsl);
     String metaKey =
         CanonicalGameplayRegionRedisKeys.meta(
-            source.tenantId(), source.gameInstanceId(), source.regionId());
-
-    boolean replacementRefused;
-    String refusalMessage;
+            originalInstallation.source.tenantId(),
+            originalInstallation.source.gameInstanceId(),
+            originalInstallation.source.regionId());
+    String refusalMessage = null;
     try {
-      replacementOwner.installForTransition(acknowledged.transitionId(), worldRequest);
-      replacementRefused = false;
-      refusalMessage = null;
+      requireNoCompatibilityLeaseAcquire(
+          redis,
+          () -> replacementOwner.installForTransition(acknowledged.transitionId(), worldRequest));
     } catch (IllegalStateException expected) {
-      // Count only the retained-grant identity refusal for the foreign owner, not an earlier
-      // World or budget failure.
-      replacementRefused = failedRedisGrantCheck(expected, "readRetainedInitialGrant");
       refusalMessage = expected.getMessage();
     }
-
-    return new ExpiredGrantProof(
-        acknowledged,
-        replacementRefused,
-        refusalMessage,
-        sqlBeforeRefusal.equals(
+    boolean replacementGrantInstalled = redis.admin().get(leaseKey) != null;
+    boolean takeoverRefused =
+        CanonicalGameplayRegionLeaseOwner.TRANSFER_REQUIRED.equals(refusalMessage)
+            && !replacementGrantInstalled;
+    var after =
+        new CanonicalGameplayRegionRuntimeStatusRepository(dsl)
+            .find(originalInstallation.source)
+            .orElseThrow();
+    if (!takeoverRefused
+        || !beforeFenceSequence.equals(regionFenceSequence(dsl))
+        || !beforeRegion.equals(
             snapshotRegionOwnerSqlState(
-                dsl, source.tenantId(), source.gameInstanceId(), source.regionId())),
-        acknowledgedRowBeforeRefusal.equals(regionBridgeRowImage(dsl, acknowledged.transitionId())),
-        inventoryBeforeRefusal.equals(inventory.readSnapshot()),
-        physicalBridgeBeforeRefusal.equals(
+                dsl,
+                originalInstallation.source.tenantId(),
+                originalInstallation.source.gameInstanceId(),
+                originalInstallation.source.regionId()))) {
+      throw new IllegalStateException("Compatibility takeover mutated retained owner state");
+    }
+    return new CompatibilityTakeoverProof(
+        acknowledged,
+        after.executorFence(),
+        replacementGrantInstalled,
+        takeoverRefused,
+        refusalMessage,
+        acknowledgedRowBeforeGrant.equals(regionBridgeRowImage(dsl, acknowledged.transitionId())),
+        beforeInventory.equals(inventory.readSnapshot()),
+        beforePhysical.equals(
                 snapshotRegionBridgeRedisState(
                     redis, acknowledgedRow, acknowledged.runtimeEntityId()))
             && "none".equals(redis.admin().type(leaseKey))
             && redis.admin().pttl(ascii(metaKey)) == -1L);
+  }
+
+  private static void requireNoCompatibilityLeaseAcquire(RegionRedis redis, Runnable attempt) {
+    String acquireSha;
+    try (var input =
+        CanonicalGameplayRegionOwnerCompositionFixture.class.getResourceAsStream(
+            "/" + CanonicalGameplayRegionLeaseRedisScriptContribution.ACQUIRE_PATH)) {
+      acquireSha = redis.admin().digest(Objects.requireNonNull(input).readAllBytes());
+    } catch (IOException failure) {
+      throw new AssertionError("Cannot identify the region lease acquire script", failure);
+    }
+    var acquireCommand = new AtomicReference<RedisCommand<?, ?, ?>>();
+    var listener =
+        new CommandListener() {
+          @Override
+          public void commandStarted(CommandStartedEvent event) {
+            var command = event.getCommand();
+            if (command.getType() == CommandType.EVALSHA
+                && acquireSha.equals(command.getArgs().getFirstString())) {
+              acquireCommand.compareAndSet(null, command);
+            }
+          }
+        };
+    redis.ownerClient().addListener(listener);
+    Throwable attemptFailure = null;
+    try {
+      attempt.run();
+    } catch (RuntimeException | Error failure) {
+      attemptFailure = failure;
+      throw failure;
+    } finally {
+      redis.ownerClient().removeListener(listener);
+      var command = acquireCommand.get();
+      if (command != null) {
+        throw new AssertionError(
+            "Compatibility takeover submitted a lease acquire with result "
+                + command.getOutput().get(),
+            attemptFailure);
+      }
+    }
   }
 
   private static String regionBridgeRowImage(DSLContext dsl, UUID transitionId) {
@@ -2016,8 +2267,8 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
     }
   }
 
-  private static CanonicalGameplayRegionIncarnationSource.StableEvidence
-      controlledStableIncarnation(CanonicalGameplayRegionIncarnationSource.RegionScope scope) {
+  static CanonicalGameplayRegionIncarnationSource.StableEvidence controlledStableIncarnation(
+      CanonicalGameplayRegionIncarnationSource.RegionScope scope) {
     var deployment =
         new CanonicalGameplayProtectedIncarnationReceiver.ExpectedTargetDeploymentEvidence(
             "controlled-region-deployment",
@@ -2095,6 +2346,15 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
                     + " AS image"
                     + " FROM game_session_canonical_binding_inventory_clock clock"
                     + " ORDER BY singleton_id")
+            .getValues("image", String.class),
+        dsl.fetch(
+                "SELECT (to_jsonb(transfer) || jsonb_build_object('xmin', transfer.xmin::text))::text"
+                    + " AS image FROM game_session_region_owner_transfer transfer"
+                    + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?"
+                    + " ORDER BY transfer_id",
+                tenantId,
+                gameInstanceId,
+                regionId)
             .getValues("image", String.class),
         // nextval is not rolled back, so a refused replacement must not consume a fence either.
         dsl.fetch(
@@ -2271,13 +2531,14 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       CanonicalPlayableTarget currentTarget,
       CanonicalInitialPlayerLocationRegionResolver worldRegionResolver,
       CanonicalPreseededActorRuntimeReferenceClient entityReferenceClient,
-      boolean expireBeforeBridge) {
+      boolean expireBeforeBridge,
+      boolean freshGrant) {
     public SecondBinding(
         CanonicalInitialPlayerLocationRequest worldRequest,
         CanonicalPlayableTarget currentTarget,
         CanonicalInitialPlayerLocationRegionResolver worldRegionResolver,
         CanonicalPreseededActorRuntimeReferenceClient entityReferenceClient) {
-      this(worldRequest, currentTarget, worldRegionResolver, entityReferenceClient, false);
+      this(worldRequest, currentTarget, worldRegionResolver, entityReferenceClient, false, false);
     }
   }
 
@@ -2318,11 +2579,12 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       boolean accountControlStatePreserved,
       boolean exactMemberRetryPreservedState) {}
 
-  public record ExpiredGrantProof(
+  public record CompatibilityTakeoverProof(
       Proof acknowledgedBridge,
-      boolean replacementRefused,
+      BigInteger retainedExecutorFence,
+      boolean replacementGrantInstalled,
+      boolean takeoverRefused,
       String refusalMessage,
-      boolean ownerSqlStatePreserved,
       boolean acknowledgementRowPreserved,
       boolean inventoryStatePreserved,
       boolean physicalBridgeStatePreserved) {}

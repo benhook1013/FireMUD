@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.Clock;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HexFormat;
@@ -19,8 +20,12 @@ import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptDescriptor;
+import net.firedevops.firemud.gamesession.OperationDeadline;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerState;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerStateSource;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayIssuerAdmissionBarrierRedisScriptContribution;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -49,15 +54,13 @@ final class CanonicalGameplayIssuerAdmissionBarrierRedisOwner {
   private final io.lettuce.core.RedisClient redisClient;
   private final RedisScriptCatalog catalog;
   private final ProjectionRepository repository;
-  private final CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerStateSource
-      currentStateSource;
+  private final CurrentIssuerStateSource currentStateSource;
 
   CanonicalGameplayIssuerAdmissionBarrierRedisOwner(
       io.lettuce.core.RedisClient redisClient,
       RedisScriptCatalog catalog,
       ProjectionRepository repository,
-      CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerStateSource
-          currentStateSource) {
+      CurrentIssuerStateSource currentStateSource) {
     this.redisClient = Objects.requireNonNull(redisClient, "Configured Redis client is required");
     this.catalog = Objects.requireNonNull(catalog, "Manual Redis script catalog is required");
     this.repository =
@@ -68,12 +71,35 @@ final class CanonicalGameplayIssuerAdmissionBarrierRedisOwner {
 
   /** Writes and independently reads back one exact original initializer's OPEN payload. */
   Readback initializeAndRead(UUID operationId) {
+    return initializeAndRead(operationId, null);
+  }
+
+  Readback initializeAndRead(UUID operationId, Clock clock, OperationDeadline operation) {
+    requireNoAmbientTransaction();
+    return CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+        clock, operation, budget -> initializeAndRead(operationId, budget));
+  }
+
+  private Readback initializeAndRead(
+      UUID operationId, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     Objects.requireNonNull(operationId, "operationId");
+    ProjectionRepository projection = repository;
+    CurrentIssuerStateSource source = currentStateSource;
+    if (budget != null) {
+      source = bindSourceToBudget(source, budget);
+      if (!(repository instanceof CanonicalGameplayIssuerAdmissionBarrierRepository stored)) {
+        throw new IllegalStateException("Budgeted issuer OPEN requires the scoped SQL owner");
+      }
+      projection = stored.forBudget(budget);
+    }
     try {
       requireNoAmbientTransaction();
-      PreparedInitializer prepared = repository.readPreparedInitializer(operationId);
-      requireCurrentState(prepared.value().initializer());
-      repository.requireStillCurrent(prepared);
+      checkBudget(budget);
+      PreparedInitializer prepared = projection.readPreparedInitializer(operationId);
+      checkBudget(budget);
+      requireCurrentState(prepared.value().initializer(), source);
+      checkBudget(budget);
+      projection.requireStillCurrent(prepared);
       RedisScriptDescriptor descriptor =
           requireDescriptor(
               CanonicalGameplayIssuerAdmissionBarrierRedisScriptContribution.OPEN_SCRIPT_ID,
@@ -100,33 +126,71 @@ final class CanonicalGameplayIssuerAdmissionBarrierRedisOwner {
       byte[] createOnce = ascii("CREATE_ONCE");
       long result;
       requireNoAmbientTransaction();
-      try (StatefulRedisConnection<byte[], byte[]> connection =
-          redisClient.connect(ByteArrayCodec.INSTANCE)) {
+      var connection = connect(budget);
+      Throwable commandFailure = null;
+      try {
         RedisAsyncCommands<byte[], byte[]> commands = requireCommands(connection);
-        requirePrincipal(await(commands.aclWhoami()));
-        String sha = await(commands.scriptLoad(script));
+        requirePrincipal(await(budget, commands::aclWhoami));
+        String sha = await(budget, () -> commands.scriptLoad(script));
         if (!digest("SHA-1", script).equals(sha)) throw unavailable();
         requireNoAmbientTransaction();
-        if (repository.claimFirstCreatePermit(prepared)) arguments[10] = createOnce;
-        // The claim commits before EVAL on this same preflighted connection. A lost SQL
-        // commit reply remains uncertain; later attempts retain replay-only behavior.
+        if (budget != null) budget.checkIncludingWallCutoff();
+        boolean firstCreate = projection.claimFirstCreatePermit(prepared);
+        if (firstCreate) arguments[10] = createOnce;
         requireNoAmbientTransaction();
+        // An acknowledged one-time permit owns this submission on the preflighted connection.
+        // The deadline still bounds the reply and proof. A lost claim reply stays replay-only.
+        if (!firstCreate) checkBudget(budget);
         Long reply =
-            await(commands.evalsha(sha, ScriptOutputType.INTEGER, new byte[][] {key}, arguments));
+            await(
+                commands.evalsha(sha, ScriptOutputType.INTEGER, new byte[][] {key}, arguments),
+                budget);
         if (reply == null) throw unavailable();
         result = reply;
+      } catch (RuntimeException | Error failure) {
+        commandFailure = failure;
+        throw failure;
+      } finally {
+        try {
+          close(connection, budget);
+        } catch (RuntimeException | Error closeFailure) {
+          if (commandFailure == null) throw closeFailure;
+          if (commandFailure != closeFailure) commandFailure.addSuppressed(closeFailure);
+        }
       }
       if (result < 1 || result > 2) throw unavailable();
-      byte[] observed = readExactPhysicalState(prepared.key(), value);
-      requireCurrentState(value.initializer());
-      repository.requireStillCurrent(prepared);
+      byte[] observed = readExactPhysicalState(prepared.key(), value, budget);
+      checkBudget(budget);
+      requireCurrentState(value.initializer(), source);
+      checkBudget(budget);
+      projection.requireStillCurrent(prepared);
       Readback readback = new Readback(value, result, observed);
-      repository.recordOpenReadback(prepared, readback);
+      checkBudget(budget);
+      projection.recordOpenReadback(prepared, readback);
       return readback;
     } catch (RuntimeException failure) {
       if (isUnavailable(failure)) throw failure;
       throw unavailable(failure);
     }
+  }
+
+  /** Observes existing confirmed OPEN without claiming, submitting or recording a write. */
+  CanonicalGameplayIssuerAdmissionBarrierValue readExistingOpen(
+      UUID operationId, Clock clock, OperationDeadline operation) {
+    if (!(repository instanceof CanonicalGameplayIssuerAdmissionBarrierRepository stored)) {
+      throw unavailable();
+    }
+    return CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+        clock,
+        operation,
+        budget -> {
+          var scoped = stored.forBudget(budget);
+          var prepared = scoped.readConfirmedInitializer(operationId);
+          var observed = readExactPhysicalState(prepared.key(), prepared.value(), budget);
+          if (!Arrays.equals(observed, prepared.value().exactBytes())) throw unavailable();
+          scoped.requireStillCurrent(prepared, true);
+          return prepared.value();
+        });
   }
 
   /** Closes one exact captured cutoff target and independently reads back its CLOSED payload. */
@@ -169,7 +233,7 @@ final class CanonicalGameplayIssuerAdmissionBarrierRedisOwner {
               expectedOpen == null ? new byte[0] : expectedOpen.exactBytes(),
               ascii(closed.state().name()));
       if (result < 1 || result > 3) throw unavailable();
-      byte[] observed = readExactPhysicalState(prepared.key(), closed);
+      byte[] observed = readExactPhysicalState(prepared.key(), closed, null);
       repository.requireStillCurrent(prepared);
       Readback readback = new Readback(closed, result, observed);
       repository.recordClosedReadback(prepared, readback);
@@ -180,31 +244,65 @@ final class CanonicalGameplayIssuerAdmissionBarrierRedisOwner {
     }
   }
 
-  private void requireCurrentState(
-      CanonicalGameplayIssuerAdmissionBarrierValue.Initializer initializer) {
+  private static void requireCurrentState(
+      CanonicalGameplayIssuerAdmissionBarrierValue.Initializer initializer,
+      CurrentIssuerStateSource source) {
     requireNoAmbientTransaction();
-    CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerState current;
+    CurrentIssuerState current;
     try {
-      current = currentStateSource.readFreshCurrentState();
+      current = source.readFreshCurrentState();
     } catch (RuntimeException failure) {
       throw unavailable(failure);
     }
     if (current == null || !initializer.matchesCurrentIssuerState(current)) throw unavailable();
   }
 
+  static CurrentIssuerStateSource bindSourceToBudget(
+      CurrentIssuerStateSource source, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    if (!(source instanceof BudgetedCurrentIssuerStateSource bounded)) {
+      throw new IllegalStateException("Budgeted issuer OPEN requires a budget-aware source");
+    }
+    return () -> {
+      budget.check();
+      CurrentIssuerState current = bounded.readFreshCurrentState(budget);
+      budget.check();
+      return current;
+    };
+  }
+
+  @FunctionalInterface
+  interface BudgetedCurrentIssuerStateSource extends CurrentIssuerStateSource {
+    /**
+     * For bounded OPEN, source I/O uses the supplied RPC deadline or scoped SQL provider.
+     * Explicitly unbudgeted issuer owners pass null.
+     */
+    CurrentIssuerState readFreshCurrentState(
+        CanonicalGameplayOriginalNewCapacityExecutionBudget budget);
+
+    @Override
+    default CurrentIssuerState readFreshCurrentState() {
+      return readFreshCurrentState(null);
+    }
+  }
+
   private byte[] readExactPhysicalState(
-      String key, CanonicalGameplayIssuerAdmissionBarrierValue expected) {
+      String key,
+      CanonicalGameplayIssuerAdmissionBarrierValue expected,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     requireNoAmbientTransaction();
     byte[] keyBytes = ascii(key);
-    try (StatefulRedisConnection<byte[], byte[]> connection =
-        redisClient.connect(ByteArrayCodec.INSTANCE)) {
+    var connection = connect(budget);
+    Throwable readFailure = null;
+    try {
       RedisAsyncCommands<byte[], byte[]> commands = requireCommands(connection);
-      requirePrincipal(await(commands.aclWhoami()));
-      if (!"hash".equals(await(commands.type(keyBytes)))
-          || !Long.valueOf(-1L).equals(await(commands.pttl(keyBytes)))) throw unavailable();
-      Long length = await(commands.hlen(keyBytes));
+      requirePrincipal(await(budget, commands::aclWhoami));
+      if (!"hash".equals(await(budget, () -> commands.type(keyBytes)))
+          || !Long.valueOf(-1L).equals(await(budget, () -> commands.pttl(keyBytes)))) {
+        throw unavailable();
+      }
+      Long length = await(budget, () -> commands.hlen(keyBytes));
       if (length == null || length != FIELDS.size()) throw unavailable();
-      Map<byte[], byte[]> raw = await(commands.hgetall(keyBytes));
+      Map<byte[], byte[]> raw = await(budget, () -> commands.hgetall(keyBytes));
       if (raw == null || raw.size() != FIELDS.size()) throw unavailable();
       Map<String, byte[]> actual = new HashMap<>();
       for (Map.Entry<byte[], byte[]> entry : raw.entrySet()) {
@@ -227,7 +325,19 @@ final class CanonicalGameplayIssuerAdmissionBarrierRedisOwner {
           || !decoded.exactDigest().equals(expected.exactDigest())) throw unavailable();
       return payload.clone();
     } catch (RuntimeException failure) {
-      throw unavailable(failure);
+      var refused = unavailable(failure);
+      readFailure = refused;
+      throw refused;
+    } catch (Error failure) {
+      readFailure = failure;
+      throw failure;
+    } finally {
+      try {
+        close(connection, budget);
+      } catch (RuntimeException | Error closeFailure) {
+        if (readFailure == null) throw closeFailure;
+        if (readFailure != closeFailure) readFailure.addSuppressed(closeFailure);
+      }
     }
   }
 
@@ -362,10 +472,51 @@ final class CanonicalGameplayIssuerAdmissionBarrierRedisOwner {
     }
   }
 
+  private StatefulRedisConnection<byte[], byte[]> connect(
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    return budget == null
+        ? redisClient.connect(ByteArrayCodec.INSTANCE)
+        : CanonicalGameplayOriginalNewCapacityExecutionOwner.connectForRead(redisClient, budget);
+  }
+
+  private static void close(
+      StatefulRedisConnection<byte[], byte[]> connection,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    if (budget == null) {
+      connection.close();
+    } else {
+      budget.awaitAsyncClose(
+          CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(connection));
+    }
+  }
+
+  private static void checkBudget(CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    if (budget != null) budget.check();
+  }
+
+  private static <T> T await(
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
+      Supplier<RedisFuture<T>> command) {
+    checkBudget(budget);
+    return await(command.get(), budget);
+  }
+
   private static <T> T await(RedisFuture<T> future) {
+    return await(future, null);
+  }
+
+  private static <T> T await(
+      RedisFuture<T> future, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     if (future == null) throw unavailable();
     try {
-      return future.get(COMMAND_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+      if (budget == null) return future.get(COMMAND_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+      T result =
+          future.get(
+              Math.min(
+                  TimeUnit.MILLISECONDS.toNanos(COMMAND_TIMEOUT_MILLIS), budget.remainingNanos()),
+              TimeUnit.NANOSECONDS);
+      budget.check();
+      return result;
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
       throw unavailable(interrupted);

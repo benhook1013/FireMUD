@@ -65,6 +65,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionReadRepositoryTest {
     when(repair.get("original_projection_member", String.class)).thenReturn(member);
     when(repair.get("original_projection_inventory_revision", BigDecimal.class))
         .thenReturn(originalRevision == null ? null : new BigDecimal(originalRevision));
+    when(repair.get("inventory_snapshot_revision", BigDecimal.class)).thenReturn(BigDecimal.TEN);
     when(repair.get("completed_inventory_revision", BigDecimal.class))
         .thenReturn(BigDecimal.valueOf(20));
     when(obligation.get("projection_inventory_revision", BigDecimal.class))

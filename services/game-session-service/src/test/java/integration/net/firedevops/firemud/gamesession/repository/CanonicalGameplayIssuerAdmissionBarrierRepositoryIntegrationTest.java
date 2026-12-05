@@ -9,6 +9,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
+import io.grpc.Deadline;
 import io.lettuce.core.AclSetuserArgs;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisClient;
@@ -21,7 +22,9 @@ import io.lettuce.core.protocol.CommandKeyword;
 import io.lettuce.core.protocol.CommandType;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -38,6 +41,7 @@ import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecis
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.Target;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
@@ -140,6 +144,171 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
     assertThat(state.repository().claimFirstCreatePermit(second)).isFalse();
     assertThat(state.owner().initializeAndRead(operationId).scriptOutcome()).isEqualTo(2L);
     assertThat(countReceipt(state, operationId)).isEqualTo(1L);
+  }
+
+  @Test
+  void confirmedInitializerRequiresItsExactRetainedOpenReceipt() {
+    FixtureState state = fixtureState();
+    UUID operationId = state.fixture().originalOperationId();
+    state.owner().initializeAndRead(operationId);
+    var prepared = state.repository().readPreparedInitializer(operationId);
+    state.repository().requireStillCurrent(prepared, true);
+
+    // This test's isolated schema represents a restored initializer with its receipt missing.
+    var dsl = state.fixture().dsl();
+    String table = EVIDENCE_PREFIX + "initializer_receipt";
+    String guard = "gs_issuer_admission_receipt_guard";
+    dsl.transaction(configuration -> {
+      var transaction = DSL.using(configuration);
+      transaction.execute("ALTER TABLE " + table + " DISABLE TRIGGER " + guard);
+      assertThat(
+              transaction.execute("DELETE FROM " + table + " WHERE operation_id = ?", operationId))
+          .isOne();
+      transaction.execute("ALTER TABLE " + table + " ENABLE TRIGGER " + guard);
+    });
+    assertThat(initializationState(state, operationId)).isEqualTo("OPEN_CONFIRMED");
+
+    assertThatThrownBy(() -> state.repository().requireStillCurrent(prepared, true))
+        .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
+        .hasMessageContaining("Original OPEN readback receipt conflicts");
+    assertThat(countReceipt(state, operationId)).isZero();
+  }
+
+  @Test
+  void boundedOpenPassesTheExactNativeDeadlineToEveryIssuerCurrentnessSource() {
+    FixtureState state = fixtureState();
+    UUID operationId = state.fixture().originalOperationId();
+    var sqlSourceDeadlines = new ArrayList<Deadline>();
+    var redisSourceDeadlines = new ArrayList<Deadline>();
+    CanonicalGameplayIssuerAdmissionBarrierRedisOwner.BudgetedCurrentIssuerStateSource sqlSource =
+        budget -> {
+          sqlSourceDeadlines.add(budget.operationDeadline());
+          return state.currentState().get();
+        };
+    CanonicalGameplayIssuerAdmissionBarrierRedisOwner.BudgetedCurrentIssuerStateSource redisSource =
+        budget -> {
+          redisSourceDeadlines.add(budget.operationDeadline());
+          return state.currentState().get();
+        };
+    DSLContext dsl = state.fixture().dsl();
+    var repository =
+        new CanonicalGameplayIssuerAdmissionBarrierRepository(
+            dsl,
+            new CanonicalGameplayTenantGameplayTagRepository(
+                dsl, state.fixture().target().targetNamespace(), 1),
+            sqlSource);
+    var owner =
+        CanonicalGameplayIssuerAdmissionBarrierRedisOwnerFactory.create(
+            ownerClient,
+            RedisScriptCatalog.fromContributions(
+                List.of(new CanonicalGameplayIssuerAdmissionBarrierRedisScriptContribution())),
+            repository,
+            redisSource);
+    Clock clock = Clock.systemUTC();
+    OperationDeadline operation =
+        OperationDeadline.start(clock, Long.MAX_VALUE)
+            .withLimit(Deadline.after(4, TimeUnit.SECONDS));
+
+    var opened = owner.initializeAndRead(operationId, clock, operation);
+
+    assertThat(opened.scriptOutcome()).isEqualTo(1L);
+    assertThat(initializationState(state, operationId)).isEqualTo("OPEN_CONFIRMED");
+    assertThat(countReceipt(state, operationId)).isEqualTo(1L);
+    assertThat(sqlSourceDeadlines)
+        .hasSize(8)
+        .allSatisfy(deadline -> assertThat(deadline).isSameAs(operation.toGrpcDeadline()));
+    assertThat(redisSourceDeadlines)
+        .hasSize(2)
+        .allSatisfy(deadline -> assertThat(deadline).isSameAs(operation.toGrpcDeadline()));
+  }
+
+  @Test
+  void acknowledgedFirstCreateSubmitsOnceWhenTheCallerBudgetExpiresAtCommit() {
+    FixtureState state = fixtureState();
+    UUID operationId = state.fixture().originalOperationId();
+    var prepared = state.repository().readPreparedInitializer(operationId);
+    var elapsedNanos = new java.util.concurrent.atomic.AtomicLong();
+    var ticker =
+        new Deadline.Ticker() {
+          @Override
+          public long nanoTime() {
+            return elapsedNanos.get();
+          }
+        };
+    var operation =
+        java.util.Objects.requireNonNull(
+            org.springframework.test.util.ReflectionTestUtils.<OperationDeadline>invokeMethod(
+                OperationDeadline.class, "testing", ticker));
+    var initialized = new AtomicBoolean();
+    var trackClaim =
+        new DefaultExecuteListener() {
+          @Override
+          public void executeEnd(ExecuteContext context) {
+            String sql = context.sql();
+            if (sql != null && sql.contains("SET initialization_state = 'INITIALIZING'")) {
+              initialized.set(true);
+            }
+          }
+        };
+    org.jooq.TransactionListener expireAfterCommit =
+        new org.jooq.TransactionListener() {
+          @Override
+          public void commitEnd(org.jooq.TransactionContext context) {
+            if (initialized.get()) {
+              elapsedNanos.set(TimeUnit.MILLISECONDS.toNanos(OperationDeadline.MAX_MILLIS));
+            }
+          }
+        };
+    var dsl =
+        DSL.using(
+            state.fixture().dsl().configuration().derive(trackClaim).derive(expireAfterCommit));
+    CanonicalGameplayIssuerAdmissionBarrierRedisOwner.BudgetedCurrentIssuerStateSource source =
+        budget -> state.currentState().get();
+    var repository =
+        new CanonicalGameplayIssuerAdmissionBarrierRepository(
+            dsl,
+            new CanonicalGameplayTenantGameplayTagRepository(
+                dsl, state.fixture().target().targetNamespace(), 1),
+            source);
+    var owner =
+        CanonicalGameplayIssuerAdmissionBarrierRedisOwnerFactory.create(
+            ownerClient,
+            RedisScriptCatalog.fromContributions(
+                List.of(new CanonicalGameplayIssuerAdmissionBarrierRedisScriptContribution())),
+            repository,
+            source);
+
+    var openCommands = new java.util.concurrent.CopyOnWriteArrayList<String>();
+    io.lettuce.core.event.command.CommandListener recorder =
+        new io.lettuce.core.event.command.CommandListener() {
+          @Override
+          public void commandStarted(io.lettuce.core.event.command.CommandStartedEvent event) {
+            if (event.getCommand().getType() != CommandType.EVALSHA) return;
+            String args = event.getCommand().getArgs().toCommandString();
+            if (args.contains("value<CREATE_ONCE>")) openCommands.add("CREATE_ONCE");
+            if (args.contains("value<REPLAY_ONLY>")) openCommands.add("REPLAY_ONLY");
+          }
+        };
+    ownerClient.addListener(recorder);
+    try {
+      assertThatThrownBy(() -> owner.initializeAndRead(operationId, Clock.systemUTC(), operation))
+          .isInstanceOf(IllegalStateException.class);
+
+      assertThat(initialized).isTrue();
+      assertThat(operation.isExpired()).isTrue();
+      assertThat(initializationState(state, operationId)).isEqualTo("INITIALIZING");
+      assertThat(countReceipt(state, operationId)).isZero();
+      org.awaitility.Awaitility.await()
+          .atMost(Duration.ofSeconds(2))
+          .untilAsserted(
+              () -> assertThat(administratorCommands.exists(bytes(prepared.key()))).isOne());
+      assertThat(openCommands).containsExactly("CREATE_ONCE");
+      assertThat(state.owner().initializeAndRead(operationId).scriptOutcome()).isEqualTo(2L);
+      assertThat(countReceipt(state, operationId)).isOne();
+      assertThat(openCommands).containsExactly("CREATE_ONCE", "REPLAY_ONLY");
+    } finally {
+      ownerClient.removeListener(recorder);
+    }
   }
 
   @ParameterizedTest
