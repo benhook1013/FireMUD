@@ -9,7 +9,9 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import integration.net.firedevops.firemud.accountservice.repository.AccountPostgresIntegrationFixture;
 import integration.net.firedevops.firemud.accountservice.repository.CanonicalHostingSubscriptionTestFixture;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -46,6 +48,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -62,6 +65,7 @@ class AccountPaidCanonicalFirstJoinPostgresIntegrationTest {
   private static final AccountPostgresIntegrationFixture POSTGRES =
       new AccountPostgresIntegrationFixture();
   private final Set<String> schemas = ConcurrentHashMap.newKeySet();
+  @TempDir private Path custodyRoot;
 
   @BeforeAll
   static void start() {
@@ -89,8 +93,10 @@ class AccountPaidCanonicalFirstJoinPostgresIntegrationTest {
     Context c = context(false);
     int reads = c.hosting.transport().reads();
     var first = c.commit(c.observed);
+    var committedAuditRows = c.auditRows();
     var replay = c.commit(c.observed);
     assertThat(replay).isEqualTo(first);
+    assertThat(c.auditRows()).isEqualTo(committedAuditRows);
     assertThat(c.hosting.transport().reads()).isEqualTo(reads);
     assertThat(c.scope.accountId()).isNotEqualTo(c.hosting.accountUuid());
     var retained =
@@ -104,7 +110,7 @@ class AccountPaidCanonicalFirstJoinPostgresIntegrationTest {
         .containsKey(c.hosting.tenantId().toString());
     assertThat(c.count("account_tenant_membership")).isEqualTo(1);
     assertThat(c.count("account_tenant_membership_role_snapshots")).isEqualTo(1);
-    assertThat(c.count("account_audit_outbox")).isEqualTo(1);
+    c.assertCommittedAudit(first);
     assertThat(c.operation().status()).isEqualTo("COMMITTED");
     assertThat(c.operation().terminalProof()).isEqualTo(first);
   }
@@ -125,7 +131,7 @@ class AccountPaidCanonicalFirstJoinPostgresIntegrationTest {
     var committed = c.commit(recovered);
     assertThat(committed.entitlementVersion()).isEqualTo(original.entitlementVersion());
     assertThat(c.count("account_tenant_membership")).isEqualTo(1);
-    assertThat(c.count("account_audit_outbox")).isEqualTo(1);
+    c.assertCommittedAudit(committed);
   }
 
   @Test
@@ -190,7 +196,8 @@ class AccountPaidCanonicalFirstJoinPostgresIntegrationTest {
         .locations("classpath:db/migration")
         .load()
         .migrate();
-    return new Context(CanonicalHostingSubscriptionTestFixture.create(source), wrongPolicy);
+    return new Context(
+        CanonicalHostingSubscriptionTestFixture.create(source, custodyRoot), wrongPolicy);
   }
 
   private static final class Context {
@@ -204,27 +211,17 @@ class AccountPaidCanonicalFirstJoinPostgresIntegrationTest {
     private final String requestId = UUID.randomUUID().toString();
     private final ReadFence fence;
     private final StripeHostingSubscriptionObserver.Result observed;
+    private final List<Map<String, Object>> paidAuditRows;
 
     private Context(CanonicalHostingSubscriptionTestFixture.Fixture hosting, boolean wrongPolicy) {
       this.hosting = hosting;
-      var claim =
-          hosting
-              .service()
-              .claimProvisioning(hosting.creation().requestId(), 1, UUID.randomUUID())
-              .claim();
-      var committed =
-          hosting
-              .service()
-              .reconcile(
-                  UUID.randomUUID(),
-                  hosting.creation().requestId(),
-                  claim.subscriptionRowVersion(),
-                  hosting.providerId(),
-                  claim.attemptId());
+      var committed = hosting.completeFirstInvoice();
       assertThat(committed.outcome())
           .isEqualTo(
               net.firedevops.firemud.accountservice.repository
                   .AccountHostingSubscriptionLifecycleRepository.Outcome.COMMITTED);
+      paidAuditRows = auditRows();
+      assertThat(paidAuditRows).isNotEmpty();
       hosting.transaction().setIsolationLevel(TransactionDefinition.ISOLATION_SERIALIZABLE);
       var dsl = hosting.dsl();
       var accounts = new AccountRepository(dsl);
@@ -331,6 +328,15 @@ class AccountPaidCanonicalFirstJoinPostgresIntegrationTest {
                 receipt.allowPublicJoin(),
                 receipt.entitlementVersion() + (wrongPolicy ? 1 : 0));
           });
+      assertThat(auditRows()).isEqualTo(paidAuditRows);
+      assertThat(
+              hosting
+                  .dsl()
+                  .fetchSingle(
+                      "SELECT COUNT(*) FROM account_audit_outbox "
+                          + "WHERE event_type = 'ACCOUNT_JOINED_PUBLIC_PRODUCTION'")
+                  .get(0, Long.class))
+          .isZero();
     }
 
     private AccountJoinOperationRepository.CanonicalJoinTerminalProof commit(
@@ -374,12 +380,47 @@ class AccountPaidCanonicalFirstJoinPostgresIntegrationTest {
       return hosting.dsl().fetchCount(DSL.table(table));
     }
 
+    private List<Map<String, Object>> auditRows() {
+      return hosting
+          .dsl()
+          .fetch(
+              "SELECT audit_event_id, row_to_json(audit)::text AS row_image, xmin::text AS row_xmin "
+                  + "FROM account_audit_outbox audit ORDER BY audit_event_id")
+          .intoMaps();
+    }
+
+    private void assertCommittedAudit(
+        AccountJoinOperationRepository.CanonicalJoinTerminalProof proof) {
+      assertThat(
+              hosting
+                  .dsl()
+                  .fetch(
+                      "SELECT audit_event_id, row_to_json(audit)::text AS row_image, xmin::text AS row_xmin "
+                          + "FROM account_audit_outbox audit WHERE audit_event_id <> ? ORDER BY audit_event_id",
+                      proof.auditEventId())
+                  .intoMaps())
+          .isEqualTo(paidAuditRows);
+      var joined =
+          Objects.requireNonNull(
+              hosting
+                  .transaction()
+                  .execute(status ->
+                      new AccountAuditOutboxRepository(hosting.dsl())
+                          .findCanonicalTenantEnvelopeForUpdate(proof.auditEventId())
+                          .orElseThrow()));
+      assertThat(joined.auditEventId()).isEqualTo(proof.auditEventId());
+      assertThat(joined.eventType()).isEqualTo("ACCOUNT_JOINED_PUBLIC_PRODUCTION");
+      assertThat(joined.tenantUuid()).isEqualTo(scope.tenantId());
+      assertThat(joined.payloadDigest()).isEqualTo(proof.auditPayloadDigest());
+      assertThat(joined.occurredAt()).isEqualTo(proof.auditOccurredAt());
+    }
+
     private void assertRolledBack(
         AccountJoinOperationRepository.CanonicalJoinOperationEvidence original) {
       assertThat(operation()).isEqualTo(original);
       assertThat(count("account_tenant_membership")).isZero();
       assertThat(count("account_tenant_membership_role_snapshots")).isZero();
-      assertThat(count("account_audit_outbox")).isZero();
+      assertThat(auditRows()).isEqualTo(paidAuditRows);
       var checkpoint = hosting.transaction().execute(status -> outbox.readCheckpoint(stream()));
       assertThat(checkpoint).isEmpty();
       var pair =

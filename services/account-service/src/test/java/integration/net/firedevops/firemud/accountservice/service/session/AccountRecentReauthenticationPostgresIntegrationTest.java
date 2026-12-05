@@ -1525,6 +1525,96 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
   }
 
   @Test
+  void concurrentExactBillingReplaysReturnTheSingleOriginalEvidence() throws Exception {
+    Context c = context();
+    Account account = c.account("PASSWORD");
+    c.tx(() -> {
+      c.dsl.execute(
+          "INSERT INTO account_billing_reauthentication_policy_values"
+              + " (policy_scope, policy_version, recent_age_seconds, max_clock_skew_seconds)"
+              + " VALUES ('PLATFORM', 1, 300, 30), ('DEPLOYMENT', 1, 300, 30)");
+      c.dsl.execute(
+          "INSERT INTO account_billing_reauthentication_policy_current"
+              + " (policy_scope, policy_version) VALUES ('PLATFORM', 1), ('DEPLOYMENT', 1)");
+      return null;
+    });
+    var request =
+        new AccountRecentReauthenticationService.Request(
+            UUID.randomUUID(),
+            account.getAccountUuid(),
+            AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
+            UUID.randomUUID(),
+            account.getEmail(),
+            PASSWORD);
+    var original = c.service.reauthenticate(request);
+    Record retained = c.evidenceRow(original.evidenceId());
+    var executor = Executors.newFixedThreadPool(2);
+    try {
+      var replays =
+          c.tx(() -> {
+            // The public method must start its own transaction. Hold its real request lock in a
+            // separate fixture transaction until both callers are waiting on that exact lock.
+            c.evidenceRepository.lockRequest(original.requestId());
+            var first = executor.submit(() -> c.service.reauthenticate(request));
+            var second = executor.submit(() -> c.service.reauthenticate(request));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            long waiting = 0;
+            while (waiting < 2 && System.nanoTime() < deadline) {
+              waiting =
+                  c.dsl
+                      .fetchSingle(
+                          """
+                          SELECT count(*)
+                          FROM pg_locks held
+                          JOIN pg_locks waiter USING (locktype, database, classid, objid, objsubid)
+                          WHERE held.pid = pg_backend_pid() AND held.locktype = 'advisory'
+                            AND held.granted AND NOT waiter.granted
+                          """)
+                      .get(0, Long.class);
+              if (waiting < 2) {
+                java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+              }
+            }
+            assertThat(waiting).as("replays waiting on the original request lock").isEqualTo(2L);
+            return List.of(first, second);
+          });
+      for (var replay : replays) {
+        assertThat(replay.get(10, TimeUnit.SECONDS)).usingRecursiveComparison().isEqualTo(original);
+      }
+    } finally {
+      executor.shutdownNow();
+      assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+    }
+    assertThat(c.evidenceRow(original.evidenceId())).isEqualTo(retained);
+    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_evidence"))
+        .isEqualTo(1L);
+    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_replay_failures"))
+        .isZero();
+  }
+
+  @Test
+  void billingEvidenceBoundaryRejectsGameCreationPurposeWithoutConsumption() {
+    Context c = context();
+    Account account = c.account("PASSWORD");
+    UUID operationId = UUID.randomUUID();
+    var gameCreationEvidence =
+        c.service.reauthenticate(c.request(account, UUID.randomUUID(), operationId, PASSWORD));
+    Record original = c.evidenceRow(gameCreationEvidence.evidenceId());
+
+    assertThat(gameCreationEvidence.purpose())
+        .isEqualTo(AccountRecentReauthenticationPolicy.PURPOSE);
+    assertThatThrownBy(() ->
+            c.tx(() ->
+                c.service.requireCurrentBillingEvidenceLocked(
+                    gameCreationEvidence.evidenceId(), account.getAccountUuid(), operationId)))
+        .isInstanceOf(AccountRecentReauthenticationService.IdempotencyConflictException.class);
+
+    assertThat(c.evidenceRow(gameCreationEvidence.evidenceId())).isEqualTo(original);
+    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_consumptions"))
+        .isZero();
+  }
+
+  @Test
   void pendingCreationRechecksActualAccountAuthorityAfterEarlierSuccessfulValidation() {
     Context c = context();
     Account account = c.account("PASSWORD");
