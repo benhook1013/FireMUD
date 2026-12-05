@@ -2811,6 +2811,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
         throw conflict("Redis readback member differs from the exact durable candidate tuple");
       }
       if (completed) {
+        requireCompletedMemberRepairProjection(stored, currentObligation, operationRow);
         return toMemberAcknowledgement(operationRow);
       }
 
@@ -2822,7 +2823,13 @@ public final class CanonicalGameplayBindingInventoryRepository {
         throw conflict("Binding-local evidence generation must advance beyond its snapshot");
       }
       persistMemberRepairAcknowledgement(
-          transaction, stored, current, nextRevision, coverageGeneration, actual.member());
+          transaction,
+          stored,
+          current,
+          currentObligation,
+          nextRevision,
+          coverageGeneration,
+          actual.member());
       return new CanonicalGameplayAccountMemberAcknowledgement(
           stored, coverageGeneration, actual.member());
     });
@@ -4292,12 +4299,10 @@ public final class CanonicalGameplayBindingInventoryRepository {
               .value()
               .equals(operation.member())
           || completedRevision.compareTo(operation.inventorySnapshotRevision()) <= 0
-          || completedRevision.compareTo(revision) >= 0
-          || (operation.originalObligation().projectionState()
-                  == CanonicalGameplayBindingAccountIndexObligation.ProjectionState.REQUIRED
-              && !completedRevision.equals(obligation.projectionInventoryRevision()))) {
+          || completedRevision.compareTo(revision) >= 0) {
         throw conflict("Retained abort changed the original completed account-member readback");
       }
+      requireCompletedMemberRepairProjection(operation, obligation, repair);
       if (!retainedDefinitiveAbortCleanup) {
         Record control =
             transaction.fetchOne(
@@ -4619,12 +4624,10 @@ public final class CanonicalGameplayBindingInventoryRepository {
     }
     if (completedRevision.compareTo(operation.inventorySnapshotRevision()) <= 0
         || (currentInventoryRevision != null
-            && completedRevision.compareTo(currentInventoryRevision) > 0)
-        || (operation.originalObligation().projectionState()
-                == CanonicalGameplayBindingAccountIndexObligation.ProjectionState.REQUIRED
-            && !completedRevision.equals(obligation.projectionInventoryRevision()))) {
+            && completedRevision.compareTo(currentInventoryRevision) > 0)) {
       throw conflict("Completed member repair lost its exact monotonic projection readback");
     }
+    requireCompletedMemberRepairProjection(operation, obligation, operationRow);
     if (regionTopologyOnly) {
       requireRegionTopologyAccountControl(
           transaction,
@@ -5480,6 +5483,18 @@ public final class CanonicalGameplayBindingInventoryRepository {
           throw conflict("Retained PRESENT observation differs from the exact repair member");
         }
         if (original.projectionState()
+                == CanonicalGameplayBindingAccountIndexObligation.ProjectionState.REQUIRED
+            && (current.projectionInventoryRevision() == null
+                || current
+                        .projectionInventoryRevision()
+                        .compareTo(operation.inventorySnapshotRevision())
+                    <= 0
+                || current.projectionInventoryRevision().compareTo(current.inventoryRevision())
+                    > 0)) {
+          throw conflict(
+              "Retained PRESENT observation is outside the exact repair revision window");
+        }
+        if (original.projectionState()
                 == CanonicalGameplayBindingAccountIndexObligation.ProjectionState
                     .PRESENT_AWAITING_COVERAGE
             && (!Objects.equals(original.projectedMember(), current.projectedMember())
@@ -5696,10 +5711,24 @@ public final class CanonicalGameplayBindingInventoryRepository {
     }
   }
 
+  private static void requireCompletedMemberRepairProjection(
+      CanonicalGameplayAccountMemberRepairOperation operation,
+      CanonicalGameplayBindingAccountIndexObligation obligation,
+      Record repair) {
+    if (!CanonicalGameplayOriginalNewFinalAdmissionReadRepository.projectionRevisionMatchesRepair(
+        operation.originalObligation().projectionInventoryRevision(),
+        operation.inventorySnapshotRevision(),
+        readBigInteger(repair, "completed_inventory_revision"),
+        obligation.projectionInventoryRevision())) {
+      throw conflict("Completed member repair lost its exact monotonic projection readback");
+    }
+  }
+
   private static void persistMemberRepairAcknowledgement(
       DSLContext transaction,
       CanonicalGameplayAccountMemberRepairOperation operation,
       CanonicalGameplayBindingProvisionalCasEvidence current,
+      CanonicalGameplayBindingAccountIndexObligation currentObligation,
       BigInteger nextRevision,
       BigInteger coverageGeneration,
       String member) {
@@ -5764,10 +5793,10 @@ public final class CanonicalGameplayBindingInventoryRepository {
                 + " OR (projection_state = 'PRESENT_AWAITING_COVERAGE' AND projection_member = ?))",
             member,
             decimal(
-                operation.originalObligation().projectionState()
+                currentObligation.projectionState()
                         == CanonicalGameplayBindingAccountIndexObligation.ProjectionState.REQUIRED
                     ? nextRevision
-                    : operation.originalObligation().projectionInventoryRevision()),
+                    : currentObligation.projectionInventoryRevision()),
             decimal(nextRevision),
             operation.transitionId(),
             operation.bindingRef().bytes(),

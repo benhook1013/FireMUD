@@ -198,7 +198,7 @@ class AccountTenantCapacityOwnerTest {
             "prod");
     String peer = f.request.evidence().callerWorkload();
     var elapsed = new AtomicLong();
-    try (var caller = controlledDeadline(elapsed)) {
+    try (var caller = controlledDeadline(elapsed, 750)) {
       var invocation =
           new FutureTask<>(() -> {
             caller
@@ -216,24 +216,32 @@ class AccountTenantCapacityOwnerTest {
                                     .isEqualTo(Failure.ENTITLEMENT_UNAVAILABLE)));
             return null;
           });
+      long invocationStartedNanos = System.nanoTime();
       Thread.ofPlatform().daemon(true).start(invocation);
-      assertThat(borrowing.await(5, TimeUnit.SECONDS)).isTrue();
-      assertThat(borrowerMarker.get()).isEqualTo("caller");
-      if (cancelCaller) {
-        assertThat(caller.getDeadline().isExpired()).isFalse();
-        caller.cancel(null);
-        invocation.get(1, TimeUnit.SECONDS);
-        assertThat(caller.getDeadline().isExpired()).isFalse();
-      } else {
-        // The scheduler never delivers cancellation. The read itself must bound the wait.
-        invocation.get(4, TimeUnit.SECONDS);
-        assertThat(caller.isCancelled()).isFalse();
+      try {
+        assertThat(borrowing.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(borrowerMarker.get()).isEqualTo("caller");
+        if (cancelCaller) {
+          assertThat(caller.getDeadline().isExpired()).isFalse();
+          assertThat(invocation.isDone()).isFalse();
+          caller.cancel(null);
+          invocation.get(1, TimeUnit.SECONDS);
+          assertThat(caller.getDeadline().isExpired()).isFalse();
+        } else {
+          // The scheduler never delivers cancellation. The read itself must bound the wait.
+          invocation.get(4, TimeUnit.SECONDS);
+          assertThat(caller.isCancelled()).isFalse();
+        }
+        assertThat(System.nanoTime() - invocationStartedNanos)
+            .as("caller returns while the connection borrow is still blocked")
+            .isLessThan(TimeUnit.SECONDS.toNanos(2));
+        assertThat(closed.getCount()).isEqualTo(1);
+      } finally {
+        allowBorrow.release();
       }
-      assertThat(closed.getCount()).isEqualTo(1);
-    } finally {
-      allowBorrow.release();
+      assertThat(closed.await(5, TimeUnit.SECONDS)).isTrue();
+      if (!cancelCaller) assertThat(caller.isCancelled()).isFalse();
     }
-    assertThat(closed.await(5, TimeUnit.SECONDS)).isTrue();
     verify(connection).rollback();
     verifyNoInteractions(f.dsl, f.accounts, f.memberships, f.issuances, f.scopes);
   }
@@ -945,6 +953,11 @@ class AccountTenantCapacityOwnerTest {
   }
 
   private static Context.CancellableContext controlledDeadline(AtomicLong elapsed) {
+    return controlledDeadline(elapsed, 1900);
+  }
+
+  private static Context.CancellableContext controlledDeadline(
+      AtomicLong elapsed, long deadlineMillis) {
     var ticker =
         new Deadline.Ticker() {
           @Override
@@ -958,7 +971,7 @@ class AccountTenantCapacityOwnerTest {
         .when(scheduler)
         .schedule(any(Runnable.class), org.mockito.ArgumentMatchers.anyLong(), any());
     return Context.current()
-        .withDeadline(Deadline.after(1900, TimeUnit.MILLISECONDS, ticker), scheduler);
+        .withDeadline(Deadline.after(deadlineMillis, TimeUnit.MILLISECONDS, ticker), scheduler);
   }
 
   private static org.jooq.exception.DataAccessException serializationFailure() {

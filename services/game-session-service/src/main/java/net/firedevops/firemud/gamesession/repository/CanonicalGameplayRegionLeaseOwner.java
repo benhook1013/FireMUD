@@ -590,8 +590,12 @@ final class CanonicalGameplayRegionLeaseOwner {
               worldRequest, evidence, source, transferSource, transferTopologyCandidate);
       Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> requireCurrentGrant =
           budget -> handoffRedisOwner.forInstallation(clock, budget).requireCurrent(grant);
+      boolean replacingOwner =
+          prior != null && !prior.leaseTokenCorrelation().equals(grant.tokenCorrelation());
       var handoffPreparation =
-          pending != null || transferOwner != null && prior == null ? preparation : null;
+          pending != null || replacingOwner || transferOwner != null && prior == null
+              ? preparation
+              : null;
       var provisionalSource =
           transferOwner != null
               ? provisionalInstallationSource(evidence, transferSource, transferTopologyCandidate)

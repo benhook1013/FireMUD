@@ -928,7 +928,10 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
               ordinaryGrant.tokenCorrelation(),
               ordinaryGrant.ownerService(),
               ordinaryGrant.ownerInstanceId(),
-              Instant.now());
+              Instant.now(),
+              null,
+              statusRepository.findTimelinePreparation(qualifiedSource).orElseThrow(),
+              null);
       redisOwner.requireGrantScope(ordinaryGrant, qualifiedSource, retainedEpoch, ordinaryIdentity);
       redisOwner.requireCurrent(ordinaryGrant);
       redisOwner.verifyInitializedTimeline(ordinaryGrant, preparation);
@@ -1815,6 +1818,23 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
         assertThat(callerDeadline.isExpired()).isTrue();
         assertThat(recheckDeadline).hasValue(callerDeadline);
         assertThat(recheckReleased.await(1, TimeUnit.SECONDS)).isTrue();
+        var backgroundPermits =
+            (java.util.concurrent.Semaphore)
+                java.util.Objects.requireNonNull(
+                    org.springframework.test.util.ReflectionTestUtils.getField(
+                        CanonicalGameplayOriginalNewCapacityExecutionBudget.class,
+                        "BACKGROUND_OPERATIONS"));
+        int backgroundPermitCount =
+            CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
+        boolean permitsRestored =
+            backgroundPermits.tryAcquire(backgroundPermitCount, 5, TimeUnit.SECONDS);
+        try {
+          assertThat(permitsRestored)
+              .as("the expired installation worker restores its background admission permit")
+              .isTrue();
+        } finally {
+          if (permitsRestored) backgroundPermits.release(backgroundPermitCount);
+        }
         assertThat(claims).hasValue(0);
         assertThat(evaluations).as("PROBE only, no INITIALIZE").hasValue(1);
       } finally {

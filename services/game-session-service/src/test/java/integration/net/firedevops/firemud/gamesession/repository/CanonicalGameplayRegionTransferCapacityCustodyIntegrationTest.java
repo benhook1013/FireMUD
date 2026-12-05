@@ -65,6 +65,22 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
   static final GenericContainer<?> REDIS =
       new GenericContainer<>(TestContainerImages.redis()).withExposedPorts(6379);
 
+  private DSLContext boundedWorkerSql(TransferSqlProof proof) {
+    var dataSource = new org.springframework.jdbc.datasource.DriverManagerDataSource();
+    dataSource.setDriverClassName("org.postgresql.Driver");
+    String jdbcUrl = postgresContainer().getJdbcUrl();
+    String schema = proof.sql.fetchSingle("SELECT current_schema()").get(0, String.class);
+    dataSource.setUrl(
+        jdbcUrl
+            + (jdbcUrl.contains("?") ? "&" : "?")
+            + "currentSchema="
+            + schema
+            + "&socketTimeout=20");
+    dataSource.setUsername(postgresContainer().getUsername());
+    dataSource.setPassword(postgresContainer().getPassword());
+    return DSL.using(dataSource, proof.sql.dialect());
+  }
+
   private static CanonicalGameplayOriginalNewFinalAdmissionCoordinator denialCoordinator(
       TransferSqlProof proof,
       CanonicalGameplayBindingInventoryRepository inventory,
@@ -256,12 +272,14 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
         var connection = proof.redis.connect(ByteArrayCodec.INSTANCE)) {
       var applySubmissions = new AtomicInteger();
       var recoveringRetainedReceipt = new AtomicBoolean();
+      var recoveredActions = new java.util.concurrent.ConcurrentLinkedQueue<ReceiptAction>();
       var legacyFencesDuringRecovery = new AtomicInteger();
       var observedRedis =
           recordingTransferRedis(
               proof.redis,
               (action, cutoff) -> {
                 if (action == ReceiptAction.APPLY) applySubmissions.incrementAndGet();
+                if (recoveringRetainedReceipt.get()) recoveredActions.add(action);
               },
               () -> {
                 if (recoveringRetainedReceipt.get()) legacyFencesDuringRecovery.incrementAndGet();
@@ -296,7 +314,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       // Simulate same-incarnation rollback, not a detectable reset. It must never grant APPLY
       // again.
       commands.hset(receipt, ascii("state"), ascii("PREPARED"));
-      proof.losePhysicalExecution(item.execution());
+      assertThat(proof.physicalExecutionExists(item.execution())).isTrue();
       String retained = proof.itemImage(id);
       proof.recreateTransferOwners();
       recoveringRetainedReceipt.set(true);
@@ -309,7 +327,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           .as("receipt recovery observes retained state without a legacy FENCE submission")
           .isZero();
       assertThat(applySubmissions.get()).as("APPLY submissions during recovery").isZero();
-      assertThat(proof.physicalExecutionExists(item.execution())).isFalse();
+      assertThat(recoveredActions).isNotEmpty().containsOnly(ReceiptAction.OBSERVE);
+      assertThat(proof.physicalExecutionExists(item.execution())).isTrue();
       assertThat(proof.itemImage(id)).isEqualTo(retained);
       assertThatThrownBy(() ->
               proof.sql.execute(
@@ -1461,6 +1480,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                       + " WHERE admission_attempt_id=?",
                   attemptId)
               .get(0, java.time.OffsetDateTime.class);
+      var workerSql = boundedWorkerSql(proof);
       var scope = proof.scope;
       lockSql.fetchSingle(
           "SELECT 1 FROM game_session_region_runtime_status"
@@ -1473,8 +1493,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       try {
         claim =
             worker.submit(() ->
-                proof
-                    .sql
+                workerSql
                     .fetchSingle(
                         "UPDATE game_session_capacity_evidence_charge SET account_send_state='MAY_HAVE_SENT'"
                             + " WHERE admission_attempt_id=? AND account_send_state='UNCLAIMED'"
@@ -1720,11 +1739,27 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       assertThat(released.get("account_send_state", String.class)).isEqualTo("RELEASED_UNSENT");
       assertThat(released.get("account_send_skipped_at", java.time.OffsetDateTime.class))
           .isNotNull();
-      proof.precharge(later);
+      var freshEvidence =
+          CanonicalGameplayOriginalNewFinalAdmissionTestFixture.controlledCapacity(
+              proof.sourceFor(later), proof.clock);
+      var refreshedLater =
+          new OriginalNewCapacityExecution(
+              freshEvidence.request(),
+              freshEvidence.reservation(),
+              freshEvidence.transitionId(),
+              freshEvidence.candidateDigest(),
+              later.selectedOwnerId(),
+              later.selectedOwnerFence());
+      assertThat(refreshedLater.transitionId()).isEqualTo(later.transitionId());
+      assertThat(refreshedLater.request().admissionAttemptId())
+          .isNotEqualTo(later.request().admissionAttemptId());
+      assertThat(refreshedLater.request().evidence().evaluatedAt())
+          .isAfter(later.request().evidence().evaluatedAt());
+      proof.precharge(refreshedLater);
       assertThat(
               proof
                   .sql
-                  .fetchSingle(charge, later.request().admissionAttemptId())
+                  .fetchSingle(charge, refreshedLater.request().admissionAttemptId())
                   .get("account_send_state", String.class))
           .isEqualTo("UNCLAIMED");
       assertThat(proof.sql.fetchSingle(charge, original.request().admissionAttemptId()).intoMap())
@@ -1863,14 +1898,15 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
               }
             }
           };
+      var workerSql = boundedWorkerSql(proof);
       var loserSql =
           DSL.using(
-              proof.sql.configuration().derive(new DefaultExecuteListenerProvider(loserListener)));
+              workerSql.configuration().derive(new DefaultExecuteListenerProvider(loserListener)));
       var tenantBudgetPid = new java.util.concurrent.CompletableFuture<Integer>();
       var releaseTenantBudget = new java.util.concurrent.CountDownLatch(1);
       Future<?> tenantBudgetLocker =
           callers.submit(() ->
-              proof.sql.transaction(configuration -> {
+              workerSql.transaction(configuration -> {
                 DSLContext tx = DSL.using(configuration);
                 tx.fetchSingle(
                     "SELECT tenant_id FROM game_session_capacity_evidence_budget"
@@ -1886,7 +1922,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
         int blockerPid = tenantBudgetPid.get(5, TimeUnit.SECONDS);
         Future<?> tenantBudgetContender =
             callers.submit(() ->
-                proof.sql.transaction(configuration -> {
+                workerSql.transaction(configuration -> {
                   DSLContext tx = DSL.using(configuration);
                   tx.execute("SAVEPOINT tenant_budget_lock_probe");
                   precharge.accept(tx, lockProbe);
@@ -1922,7 +1958,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       var second = proof.newIndependentControlledOriginExecution();
       Future<?> winner =
           callers.submit(() ->
-              proof.sql.transaction(configuration -> {
+              workerSql.transaction(configuration -> {
                 DSLContext tx = DSL.using(configuration);
                 precharge.accept(tx, first);
                 // Keep the winning charge active even if its original send window closes.
@@ -2269,7 +2305,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
               installingSql, proof.clock, transfers, proof.capacity(installingSql), observations);
 
       assertThatThrownBy(() -> proof.install(coordinator, id, transferDeadline()))
-          .isInstanceOf(IllegalStateException.class);
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Original NEW capacity execution is indeterminate");
 
       assertThat(lostAfterInstall).isTrue();
       assertThat(checkedAfterCommit).isTrue();
@@ -2964,7 +3001,10 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                     "e".repeat(64),
                     "game-session-service",
                     "sql-proof-successor",
-                    proof.clock.instant()))
+                    proof.clock.instant(),
+                    null,
+                    status.findTimelinePreparation(proof.scope).orElseThrow(),
+                    null))
             .isInstanceOf(IllegalStateException.class)
             .hasRootCauseMessage("Normal region owner transfer is held");
         assertThat(proof.currentOwner()).isEqualTo(proof.prior);

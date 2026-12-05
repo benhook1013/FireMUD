@@ -38,6 +38,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
@@ -47,6 +48,8 @@ import org.jooq.ConnectionProvider;
 import org.jooq.impl.DSL;
 import org.jooq.impl.DefaultConfiguration;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -420,9 +423,11 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     verify(commands).evalsha(any(), any(), any(byte[][].class), any(byte[][].class));
   }
 
-  @Test
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
   @SuppressWarnings({"unchecked", "rawtypes"})
-  void exactSameOriginalOpenReplayIsReadOnlyAndReturnsCurrentTypedProof() throws Exception {
+  void exactSameOriginalOpenReplayRequiresBothObservationWindows(boolean expiresDuringReadback)
+      throws Exception {
     UUID requestId = UUID.randomUUID();
     UUID callerContextId = UUID.randomUUID();
     UUID initializerId = UUID.randomUUID();
@@ -469,7 +474,21 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     when(tenantTags.assignmentForInitialBarrierTarget(requestId)).thenReturn(assignment);
     var beforeReadback = initialObservation(snapshot);
     var afterReadback = initialObservation(snapshot);
-    when(beforeReadback.observationDeadline()).thenReturn(Deadline.after(20, TimeUnit.SECONDS));
+    var elapsed = new AtomicLong();
+    Deadline.Ticker ticker =
+        new Deadline.Ticker() {
+          @Override
+          public long nanoTime() {
+            return elapsed.get();
+          }
+        };
+    when(beforeReadback.observationDeadline())
+        .thenReturn(Deadline.after(20, TimeUnit.SECONDS, ticker));
+    when(beforeReadback.expiresAtEpochMillis()).thenReturn(21_000L);
+    when(afterReadback.observationDeadline())
+        .thenAnswer(ignored -> Deadline.after(30, TimeUnit.SECONDS, ticker));
+    when(afterReadback.issuedAtEpochMillis()).thenReturn(2_000L);
+    when(afterReadback.observedAtEpochMillis()).thenReturn(2_100L);
     var receiver = mock(CanonicalGameplayProtectedIncarnationReceiver.class);
     when(receiver.observeForInitialAccountBarrier(requestId))
         .thenReturn(beforeReadback, afterReadback);
@@ -519,18 +538,29 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
       assertThat(readbackEntered.await(2, TimeUnit.SECONDS)).isTrue();
       verify(receiver, after(100).times(1)).observeForInitialAccountBarrier(requestId);
       assertThat(proofFuture).isNotDone();
+      if (expiresDuringReadback) elapsed.set(TimeUnit.SECONDS.toNanos(20));
     } finally {
       releaseReadback.countDown();
     }
     var proof = proofFuture.get(5, TimeUnit.SECONDS);
 
-    assertThat(proof).isInstanceOf(CanonicalGameplayAccountInitialOpenProof.CurrentOpen.class);
-    var current = (CanonicalGameplayAccountInitialOpenProof.CurrentOpen) proof;
-    assertThat(current.originalRequestId()).isEqualTo(requestId);
-    assertThat(current.sourceControlEpoch()).isEqualTo(BigInteger.valueOf(8));
-    assertThat(current.exactFields()).isEqualTo(expected.fields());
-    assertThat(current.observationDeadline()).isSameAs(afterReadback.observationDeadline());
-    verify(repository, org.mockito.Mockito.times(2)).readCurrent(requestId);
+    if (expiresDuringReadback) {
+      assertThat(proof)
+          .isEqualTo(
+              new CanonicalGameplayAccountInitialOpenProof.Refused(
+                  CanonicalGameplayAccountInitialOpenProof.Reason
+                      .PROTECTED_OBSERVATION_UNAVAILABLE));
+    } else {
+      assertThat(proof).isInstanceOf(CanonicalGameplayAccountInitialOpenProof.CurrentOpen.class);
+      var current = (CanonicalGameplayAccountInitialOpenProof.CurrentOpen) proof;
+      assertThat(current.originalRequestId()).isEqualTo(requestId);
+      assertThat(current.sourceControlEpoch()).isEqualTo(BigInteger.valueOf(8));
+      assertThat(current.exactFields()).isEqualTo(expected.fields());
+      assertThat(current.expiresAtEpochMillis()).isEqualTo(21_000L);
+      assertThat(current.observationDeadline()).isSameAs(beforeReadback.observationDeadline());
+    }
+    verify(repository, org.mockito.Mockito.times(expiresDuringReadback ? 1 : 2))
+        .readCurrent(requestId);
     verify(repository).beginOrRead(eq(original), any(), eq(tenantId), eq(namespaceId));
     verify(repository, org.mockito.Mockito.times(3)).requireNoAmbientTransaction();
     var observationOrder = org.mockito.Mockito.inOrder(receiver, commands, redisReadback);
@@ -632,7 +662,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     var current = (CanonicalGameplayAccountInitialOpenProof.CurrentOpen) proof;
     assertThat(current.originalRequestId()).isEqualTo(requestId);
     assertThat(current.exactFields()).isEqualTo(expected.fields());
-    assertThat(current.observationDeadline()).isSameAs(afterReadback.observationDeadline());
+    assertThat(current.observationDeadline()).isSameAs(beforeReadback.observationDeadline());
     verify(repository).readInstalledOpenForTarget(accountId, tenantId, namespaceId);
     verify(repository, org.mockito.Mockito.times(2)).readCurrent(requestId);
     verify(tenantTags).assignmentForInitialBarrierTarget(requestId);
@@ -719,10 +749,11 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     verifyNoInteractions(tenantTags, receiver, redis, catalog);
   }
 
-  @Test
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
   @SuppressWarnings({"unchecked", "rawtypes"})
-  void ambiguousDispatchRetryRequiresExactOpenReadbackBeforeCompletingOriginalReceipt()
-      throws Exception {
+  void ambiguousDispatchRetryRequiresExactOpenReadbackBeforeCompletingOriginalReceipt(
+      boolean attestationChanged) throws Exception {
     UUID requestId = UUID.randomUUID();
     UUID callerContextId = UUID.randomUUID();
     UUID initializerId = UUID.randomUUID();
@@ -794,6 +825,9 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     var beforeReadback = initialObservation(pending);
     var afterReadback = initialObservation(pending);
     when(beforeReadback.observationDeadline()).thenReturn(Deadline.after(20, TimeUnit.SECONDS));
+    if (attestationChanged) {
+      when(afterReadback.acceptedAttestationDigest()).thenReturn("sha256:" + "b".repeat(64));
+    }
     var receiver = mock(CanonicalGameplayProtectedIncarnationReceiver.class);
     when(receiver.observeForInitialAccountBarrier(requestId))
         .thenReturn(beforeReadback, afterReadback);
@@ -829,11 +863,23 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
         owner.initializeOnce(
             original, mock(CanonicalGameplayLoginResult.class), tenantId, namespaceId);
 
+    if (attestationChanged) {
+      assertThat(proof)
+          .isEqualTo(
+              new CanonicalGameplayAccountInitialOpenProof.Refused(
+                  CanonicalGameplayAccountInitialOpenProof.Reason
+                      .PROTECTED_OBSERVATION_UNAVAILABLE));
+      verify(repository, org.mockito.Mockito.never()).acceptOpenReadback(any(), any());
+      verify(commands).hgetall(any(byte[].class));
+      verify(commands, org.mockito.Mockito.never())
+          .evalsha(any(), any(), any(byte[][].class), any(byte[][].class));
+      return;
+    }
     assertThat(proof).isInstanceOf(CanonicalGameplayAccountInitialOpenProof.CurrentOpen.class);
     var current = (CanonicalGameplayAccountInitialOpenProof.CurrentOpen) proof;
     assertThat(current.originalRequestId()).isEqualTo(requestId);
     assertThat(current.exactFields()).isEqualTo(expected.fields());
-    assertThat(current.observationDeadline()).isSameAs(afterReadback.observationDeadline());
+    assertThat(current.observationDeadline()).isSameAs(beforeReadback.observationDeadline());
     verify(repository).readCurrent(requestId);
     var observationOrder =
         org.mockito.Mockito.inOrder(receiver, commands, redisReadback, repository);

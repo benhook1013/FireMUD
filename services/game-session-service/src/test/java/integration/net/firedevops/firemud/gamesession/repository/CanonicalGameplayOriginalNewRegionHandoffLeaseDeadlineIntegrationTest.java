@@ -88,6 +88,7 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     when(time.instant()).thenAnswer(ignored -> java.time.Instant.ofEpochMilli(wall.get()));
     var insideInstall = new java.util.concurrent.atomic.AtomicBoolean();
     var finalLockReached = new java.util.concurrent.atomic.AtomicBoolean();
+    var finalInstallExited = new CountDownLatch(1);
     var installBudget = new java.util.concurrent.atomic.AtomicReference<OperationDeadline>();
     var enclosingCutoff = new java.util.concurrent.atomic.AtomicReference<OperationDeadline>();
     var sampledCutoff = new java.util.concurrent.atomic.AtomicReference<OperationDeadline>();
@@ -149,6 +150,7 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                                 return install.callRealMethod();
                               } finally {
                                 insideInstall.set(false);
+                                finalInstallExited.countDown();
                               }
                             })
                         .when(observed)
@@ -211,6 +213,9 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     assertThat(installBudget).hasValue(sampledCutoff.get());
     assertThat(sampledCutoff.get().isExpired()).isTrue();
     assertThat(enclosingCutoff.get().isExpired()).isFalse();
+    assertThat(finalInstallExited.await(5, TimeUnit.SECONDS))
+        .as("the final SQL scope has finished before its durable outcome is inspected")
+        .isTrue();
     assertThat(
             fixture
                 .dsl()
@@ -963,6 +968,9 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 originalCutoff.offset(25, java.util.concurrent.TimeUnit.MILLISECONDS)))
         .as("outgoing World RPC deadline honors the original handoff cutoff")
         .isLessThanOrEqualTo(0);
+    assertThat(dispatched.compareTo(originalCutoff.offset(-100, TimeUnit.MILLISECONDS)))
+        .as("outgoing World RPC preserves the original remaining handoff window")
+        .isGreaterThanOrEqualTo(0);
     assertThat(sqlImage()).isEqualTo(beforeSql);
     assertThat(physicalImage()).isEqualTo(beforeRedis);
     assertThat(admin.get(regionLeaseKey)).isNull();

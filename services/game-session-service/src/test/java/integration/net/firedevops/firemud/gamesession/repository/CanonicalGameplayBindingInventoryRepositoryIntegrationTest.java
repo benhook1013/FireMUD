@@ -560,10 +560,12 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
       assertThat(acknowledgement.member()).isEqualTo(member);
       var completed = fixture.repository().readSnapshot();
       assertThat(completed.accountIndexObligations().getFirst().projectionInventoryRevision())
-          .isEqualTo(
-              observeAfterFreeze
-                  ? completed.inventoryRevision()
-                  : historicalObservation.projectionInventoryRevision());
+          .isEqualTo(historicalObservation.projectionInventoryRevision());
+      if (observeAfterFreeze) {
+        assertThat(historicalObservation.projectionInventoryRevision())
+            .isGreaterThan(operation.inventorySnapshotRevision())
+            .isLessThan(completed.inventoryRevision());
+      }
       String repairImageSql =
           "SELECT to_jsonb(repair)::text AS evidence, repair.xmin::text AS row_version FROM"
               + " game_session_canonical_account_member_repair_operation repair"
@@ -571,6 +573,7 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
       var immutableRepairBefore = testSchema.dsl().fetchSingle(repairImageSql, TRANSITION_ID);
       assertThat(fixture.repository().acknowledgeAccountMemberRepair(operation, readback))
           .isEqualTo(acknowledgement);
+      assertThat(acknowledgement.operation()).isEqualTo(operation);
       assertThat(testSchema.dsl().fetchSingle(repairImageSql, TRANSITION_ID))
           .isEqualTo(immutableRepairBefore);
       assertThat(fixture.repository().readSnapshot()).isEqualTo(completed);
