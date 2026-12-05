@@ -338,6 +338,24 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         assertThat(cutoffs.getLast())
             .isBetween(sampledRedisTime + 1, sampledRedisTime + remainingAtSample);
         assertThat(redis.admin().pttl(leaseKey)).isGreaterThan(60_000);
+
+        // Freshness now outlives the operation. The Redis projection must use the other bound.
+        long shortHandoffMillis = 1_000;
+        var shortHandoff =
+            OperationDeadline.start(freshnessClock, freshnessClock.millis() + shortHandoffMillis);
+        var longerFreshness =
+            OperationDeadline.start(freshnessClock, freshnessClock.millis() + handoffMillis);
+        assertThat(longerFreshness.remainingNanos())
+            .isGreaterThan(shortHandoff.remainingNanos() + TimeUnit.SECONDS.toNanos(1));
+        precedingSamples = ownerTimes.size();
+        owner
+            .forHandoffDeadline(freshnessClock, shortHandoff)
+            .renew(grant, Duration.ofSeconds(90), freshnessClock, longerFreshness);
+        assertThat(ownerTimes).hasSize(precedingSamples + 1);
+        sampledRedisTime = ownerTimes.getLast();
+        assertThat(cutoffs.getLast())
+            .isBetween(sampledRedisTime + 1, sampledRedisTime + shortHandoffMillis);
+        assertThat(redis.admin().pttl(leaseKey)).isGreaterThan(75_000);
       } finally {
         redis.ownerClient().removeListener(cutoffRecorder);
       }

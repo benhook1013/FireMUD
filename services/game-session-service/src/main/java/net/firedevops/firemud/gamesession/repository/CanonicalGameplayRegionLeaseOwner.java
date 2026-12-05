@@ -476,6 +476,14 @@ final class CanonicalGameplayRegionLeaseOwner {
                       inventory.readRegionTransferOriginalCandidate(transitionId, evidence));
         }
         CanonicalGameplayOriginalNewCandidate pinnedTransferCandidate = transferCandidate;
+        var currentPredecessor =
+            withTransferStatusRepository(
+                    statusRepository,
+                    transferOwner,
+                    handoffDeadline,
+                    repository -> repository.find(source))
+                .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
+        requireCurrentSuccessorOwnerStatus(source, prior, currentPredecessor);
         // A fresh-token acquire establishes scoped lease absence and refuses all live grants.
         grant = handoffRedisOwner.acquire(source, expectedRegionEpoch, leaseTtl, runtimeIdentity);
         pending =
@@ -1170,17 +1178,24 @@ final class CanonicalGameplayRegionLeaseOwner {
     if (!installation.status.equals(current) || current.paused()) throw unavailable();
     var transferFreshness = requireCurrentCompletedTransfer(installation);
     OperationDeadline grantDeadline = null;
+    var grantRedisOwner = redisOwner;
     if (transferFreshness == null) {
       redisOwner.renew(installation.grant, leaseTtl);
     } else {
       grantDeadline = renewedInstallationDeadline(transferFreshness);
-      redisOwner.renew(installation.grant, leaseTtl, clock, transferFreshness);
+      grantRedisOwner = redisOwner.forHandoffDeadline(clock, grantDeadline);
+      grantRedisOwner.renew(installation.grant, leaseTtl);
     }
-    redisOwner.requireCurrent(installation.grant);
-    redisOwner.verifyInitializedTimeline(installation.grant, installation.preparation);
-    requireSameIncarnation(installation.incarnation, readCurrentIncarnation(currentSource));
-    redisOwner.requireCurrent(installation.grant);
-    requireLiveTransferFreshness(transferFreshness);
+    grantRedisOwner.requireCurrent(installation.grant);
+    grantRedisOwner.verifyInitializedTimeline(installation.grant, installation.preparation);
+    var checkedIncarnation =
+        grantDeadline == null
+            ? readCurrentIncarnation(currentSource)
+            : readInstallationIncarnation(
+                installation.completedTransfer.owner(), grantDeadline, currentSource);
+    requireSameIncarnation(installation.incarnation, checkedIncarnation);
+    grantRedisOwner.requireCurrent(installation.grant);
+    requireLiveTransferFreshness(grantDeadline);
     return new BridgeContext(
         evidence,
         currentSource,
@@ -1213,6 +1228,13 @@ final class CanonicalGameplayRegionLeaseOwner {
           var inventory = bindingInventory.forBudget(budget);
           var topology =
               inventory.readRegionTransferOriginalSource(installation.transitionId, original);
+          var currentStatus =
+              statusRepository
+                  .forBudget(budget)
+                  .find(installation.source)
+                  .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
+          requireCurrentSuccessorOwnerStatus(
+              installation.source, installation.status, currentStatus);
           verifyInstallation(
               inventory,
               statusRepository.forBudget(budget),
@@ -1224,7 +1246,7 @@ final class CanonicalGameplayRegionLeaseOwner {
               installation.incarnation,
               installation.preparation,
               installation.grant,
-              installation.status,
+              currentStatus,
               topology,
               null,
               null,
@@ -1236,6 +1258,21 @@ final class CanonicalGameplayRegionLeaseOwner {
           budget.checkIncludingWallCutoff();
           return null;
         });
+  }
+
+  static void requireCurrentSuccessorOwnerStatus(
+      CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+      CanonicalGameplayRegionRuntimeStatus installed,
+      CanonicalGameplayRegionRuntimeStatus current) {
+    if (current.paused()
+        || current.lastCommittedTickId() < installed.lastCommittedTickId()
+        || current.lastCommittedTickId() == installed.lastCommittedTickId()
+            && !Objects.equals(
+                current.lastCommittedTickBatchId(), installed.lastCommittedTickBatchId())
+        || !CanonicalGameplayRegionOwnerTransferRepository.sourceDigest(source, installed)
+            .equals(CanonicalGameplayRegionOwnerTransferRepository.sourceDigest(source, current))) {
+      throw unavailable();
+    }
   }
 
   /**

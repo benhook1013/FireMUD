@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.sql.Connection;
 import java.time.Instant;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -10,8 +11,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.test.TestContainerImages;
+import org.jooq.ConnectionProvider;
 import org.jooq.DSLContext;
 import org.jooq.ExecuteContext;
 import org.jooq.SQLDialect;
@@ -19,6 +21,7 @@ import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.jooq.impl.DefaultExecuteListener;
 import org.jooq.impl.DefaultExecuteListenerProvider;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -49,6 +52,11 @@ class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest
   @Override
   GenericContainer<?> redisContainer() {
     return REDIS;
+  }
+
+  @BeforeAll
+  void initializePublicRuntimeStatusSchema() {
+    migratePublicRuntimeStatusSchema();
   }
 
   @Test
@@ -311,6 +319,25 @@ class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest
       assertThat(installedMarker.executorFence()).isEqualTo(replacement.executorFence());
       assertThat(installedMarker.lastCommittedTickId()).isEqualTo(-1L);
       assertThat(
+              proof
+                  .sql
+                  .fetchSingle(
+                      """
+                      SELECT owner.xmin = marker.xmin AS same_transaction
+                      FROM game_session_region_runtime_status owner
+                      JOIN game_session_region_timeline_preparation marker
+                        USING (tenant_id, game_instance_id, region_id)
+                      WHERE marker.initialization_operation_id = ?
+                        AND owner.tenant_id = ? AND owner.game_instance_id = ? AND owner.region_id = ?
+                      """,
+                      installedMarker.operationId(),
+                      proof.scope.tenantId(),
+                      proof.scope.gameInstanceId(),
+                      proof.scope.regionId())
+                  .get("same_transaction", Boolean.class))
+          .as("the exact owner and installed marker were written in the same transaction")
+          .isTrue();
+      assertThat(
               statusRepository.matchesCurrentInstalledTimelineInitialization(
                   candidate,
                   installedMarker,
@@ -458,24 +485,23 @@ class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest
             "instance-prior",
             Instant.parse("2026-10-26T00:00:01Z"));
     long sequenceBefore = fenceSequenceValue();
-    var ownerReadAttempted = new AtomicBoolean();
-    var failOwnerRead =
-        new DefaultExecuteListener() {
+    var connectionAcquisitions = new AtomicInteger();
+    var refuseConnectionAcquisition =
+        new ConnectionProvider() {
           @Override
-          public void executeStart(ExecuteContext context) {
-            String statement = context.sql();
-            if (statement != null
-                && statement.contains("game_session_region_runtime_status")
-                && statement.contains("FOR UPDATE")) {
-              ownerReadAttempted.set(true);
-              throw new DataAccessException("Injected owner-row database failure");
-            }
+          public Connection acquire() {
+            connectionAcquisitions.incrementAndGet();
+            throw new DataAccessException("Unexpected connection acquisition before refusal");
+          }
+
+          @Override
+          public void release(Connection connection) {
+            throw new AssertionError("No connection can be released when acquisition is refused");
           }
         };
     var failingRepository =
         new CanonicalGameplayRegionRuntimeStatusRepository(
-            DSL.using(
-                dsl.configuration().derive(new DefaultExecuteListenerProvider(failOwnerRead))));
+            DSL.using(dsl.configuration().derive(refuseConnectionAcquisition)));
     assertThatThrownBy(() ->
             failingRepository.installOwner(
                 source,
@@ -487,7 +513,7 @@ class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest
                 Instant.parse("2026-10-26T00:00:02Z")))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Canonical Game Session region ownership is unavailable");
-    assertThat(ownerReadAttempted).isFalse();
+    assertThat(connectionAcquisitions).hasValue(0);
     assertThat(repository.find(source)).contains(prior);
     assertThat(fenceSequenceValue()).isEqualTo(sequenceBefore);
   }

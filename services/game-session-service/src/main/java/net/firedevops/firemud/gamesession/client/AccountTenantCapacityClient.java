@@ -310,7 +310,10 @@ public final class AccountTenantCapacityClient
       requireRetainedReadOpen(deadline, caller);
       // Account may have committed after the reservation read. The outcome read
       // corroborates the exact reservation or proves a denial under the same deadline.
-      var response = stub.readTenantCapacityAdmissionOutcome(wire);
+      var fallbackDeadline =
+          deadline.withLimit(stub.getCallOptions().getDeadline()).toGrpcDeadline(clock);
+      if (fallbackDeadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+      var response = stub.withDeadline(fallbackDeadline).readTenantCapacityAdmissionOutcome(wire);
       requireRetainedReadOpen(deadline, caller);
       return readRetainedOutcome(request, response);
     }

@@ -94,6 +94,7 @@ import net.firedevops.firemud.gamesession.client.CanonicalInitialPlayerLocationC
 import net.firedevops.firemud.gamesession.client.CanonicalPlayerCreatedRuntimeReferenceClient;
 import net.firedevops.firemud.gamesession.client.CanonicalPreseededActorRuntimeReferenceClient;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
+import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocationRegionResolver;
 import net.firedevops.firemud.gamesession.service.CanonicalRegionBootstrapAssignmentResolver;
@@ -159,6 +160,114 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
             "Region member order test CA",
             new LoopbackMtlsTestPki.IdentitySpec("client", ENTITY_CLIENT_PEER, false),
             new LoopbackMtlsTestPki.IdentitySpec("entity-server", ENTITY_SERVER_PEER, true));
+  }
+
+  @Test
+  void transferredOriginalCurrentOwnerCheckAllowsCommittedTicksButRejectsPauseOrReplacement() {
+    UUID tenant = UUID.fromString("33333333-3333-4333-8333-333333333333");
+    UUID gameInstance = UUID.fromString("44444444-4444-4444-8444-444444444444");
+    UUID namespace = UUID.fromString("77777777-7777-4777-8777-777777777777");
+    UUID capture = UUID.fromString("88888888-8888-4888-8888-888888888888");
+    var request =
+        new WorldCanonicalInstanceLifecycleEvidence.Request(
+            WorldCanonicalInstanceLifecycleEvidence.Request.SCHEMA_VERSION,
+            UUID.fromString("99999999-9999-4999-8999-999999999999"),
+            "test",
+            tenant,
+            "test-world",
+            gameInstance,
+            namespace,
+            "SHARED",
+            true,
+            "transferred-original-current-status",
+            UUID.fromString("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
+            "sha256:" + "1".repeat(64),
+            "sha256:" + "2".repeat(64),
+            "sha256:" + "3".repeat(64));
+    var source =
+        new CanonicalGameplayRegionRuntimeStatusRepository.Source(
+            tenant,
+            gameInstance,
+            CANONICAL_REGION_ID,
+            OPERATIONAL_REGION_ID,
+            7L,
+            12L,
+            request,
+            capture,
+            "4".repeat(64),
+            "sha256:" + "5".repeat(64));
+    var installed =
+        currentOwnerStatus(
+            source, 9L, BigInteger.valueOf(11L), "6".repeat(64), false, "batch-20", 20L);
+    var successorAdvanced =
+        currentOwnerStatus(
+            source, 9L, BigInteger.valueOf(11L), "6".repeat(64), false, "batch-21", 21L);
+
+    assertThat(
+            catchThrowable(() ->
+                CanonicalGameplayRegionLeaseOwner.requireCurrentSuccessorOwnerStatus(
+                    source, installed, successorAdvanced)))
+        .isNull();
+    assertThatThrownBy(() ->
+            CanonicalGameplayRegionLeaseOwner.requireCurrentSuccessorOwnerStatus(
+                source,
+                installed,
+                currentOwnerStatus(
+                    source, 9L, BigInteger.valueOf(11L), "6".repeat(64), true, "batch-21", 21L)))
+        .isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() ->
+            CanonicalGameplayRegionLeaseOwner.requireCurrentSuccessorOwnerStatus(
+                source,
+                installed,
+                currentOwnerStatus(
+                    source, 9L, BigInteger.valueOf(12L), "6".repeat(64), false, "batch-21", 21L)))
+        .isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() ->
+            CanonicalGameplayRegionLeaseOwner.requireCurrentSuccessorOwnerStatus(
+                source,
+                installed,
+                currentOwnerStatus(
+                    source, 10L, BigInteger.valueOf(11L), "6".repeat(64), false, "batch-21", 21L)))
+        .isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() ->
+            CanonicalGameplayRegionLeaseOwner.requireCurrentSuccessorOwnerStatus(
+                source,
+                installed,
+                currentOwnerStatus(
+                    source, 9L, BigInteger.valueOf(11L), "7".repeat(64), false, "batch-21", 21L)))
+        .isInstanceOf(IllegalStateException.class);
+  }
+
+  private static CanonicalGameplayRegionRuntimeStatus currentOwnerStatus(
+      CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+      long regionEpoch,
+      BigInteger executorFence,
+      String leaseCorrelation,
+      boolean paused,
+      String tickBatchId,
+      long tickId) {
+    return new CanonicalGameplayRegionRuntimeStatus(
+        source.tenantId(),
+        source.gameInstanceId(),
+        source.canonicalRegionId(),
+        source.regionId(),
+        CanonicalGameplayRegionRedisKeys.tenantRegionTag(
+            source.tenantId(), source.gameInstanceId(), source.regionId()),
+        source.lifecycleEpoch(),
+        source.lifecycleRowVersion(),
+        source.lifecycleRequest(),
+        source.captureId(),
+        source.graphSha256(),
+        source.preparationInputDigest(),
+        regionEpoch,
+        executorFence,
+        leaseCorrelation,
+        "game-session-service",
+        "successor-instance",
+        paused,
+        tickBatchId,
+        tickId,
+        NOW);
   }
 
   @Test
@@ -233,7 +342,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
             physicalRelease.get().get(5, TimeUnit.SECONDS);
           }
         }) {
-      assertThat(blockedSource.entered.await(2, TimeUnit.SECONDS)).isTrue();
+      assertThat(blockedSource.entered.await(4, TimeUnit.SECONDS)).isTrue();
       // The source ignores interruption, so this longer wait is only a test watchdog.
       var outcome = read.get(4, TimeUnit.SECONDS);
       assertThat(blockedSource.exited.getCount()).isEqualTo(1L);
@@ -244,6 +353,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
           .hasMessage("Original NEW capacity execution budget is unavailable");
       Deadline cutoff = effectiveCutoff.get();
       assertThat(cutoff).isNotNull().isLessThanOrEqualTo(outcome.latestCutoff());
+      assertThat(blockedSource.enteredAt).isNotNull().isLessThanOrEqualTo(cutoff);
       assertThat(outcome.returnedAt())
           .as("caller returns by the effective cutoff plus JVM scheduling allowance")
           .isLessThanOrEqualTo(cutoff.offset(250, TimeUnit.MILLISECONDS));
@@ -3481,10 +3591,12 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     private final CountDownLatch entered = new CountDownLatch(1);
     private final CountDownLatch release = new CountDownLatch(1);
     private final CountDownLatch exited = new CountDownLatch(1);
+    private Deadline enteredAt;
 
     @Override
     public CanonicalGameplayRegionIncarnationSource.StableEvidence readCurrent(
         CanonicalGameplayRegionIncarnationSource.RegionScope scope) {
+      enteredAt = Deadline.after(0, TimeUnit.NANOSECONDS);
       entered.countDown();
       boolean interrupted = false;
       try {

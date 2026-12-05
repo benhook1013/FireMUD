@@ -934,6 +934,21 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
       assertThat(request.evidence()).isSameAs(originalEvidence);
       assertThat(nextRequest.evidence()).isNotSameAs(originalEvidence);
       insertChargeForRequest(nextRequest, request.admissionAttemptId());
+      var freshRetry =
+          owner.authorizeAccountSendOwned(
+              source,
+              nextRequest,
+              selected,
+              OperationDeadline.start(CLOCK, nextRequest.evidence().expiresAt().toEpochMilli()));
+      assertThat(freshRetry.disposition()).isEqualTo(SendDisposition.AUTHORIZE_NEW);
+      freshRetry.finish().accept(false);
+      org.awaitility.Awaitility.await()
+          .atMost(5, TimeUnit.SECONDS)
+          .untilAsserted(() ->
+              assertThat(
+                      dsl.fetchSingle(rowSql, nextRequest.admissionAttemptId())
+                          .get("account_send_state", String.class))
+                  .isEqualTo("RELEASED_UNSENT"));
       var retainedStates =
           dsl.fetch(
                   "SELECT admission_attempt_id, account_send_state"
@@ -944,7 +959,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
           .containsExactlyInAnyOrderEntriesOf(
               java.util.Map.of(
                   request.admissionAttemptId(), "RELEASED_UNSENT",
-                  nextRequest.admissionAttemptId(), "UNCLAIMED"));
+                  nextRequest.admissionAttemptId(), "RELEASED_UNSENT"));
     }
   }
 
@@ -1591,10 +1606,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
         new DefaultExecuteListener() {
           @Override
           public void executeEnd(ExecuteContext context) {
-            if (context.sql() != null
-                && context
-                    .sql()
-                    .startsWith("INSERT INTO game_session_original_new_capacity_execution")) {
+            String statement = context.sql();
+            if (statement != null
+                && statement.startsWith(
+                    "INSERT INTO game_session_original_new_capacity_execution")) {
               markerInserted.set(true);
             }
           }
