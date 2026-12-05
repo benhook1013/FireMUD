@@ -65,6 +65,7 @@ public final class AccountHostingSubscriptionProvisioningService {
               "FIRST_INVOICE_READBACK_UNCONFIRMED", null));
     }
     if (existing != null) return new AwaitingPayment(existing);
+
     ProviderDispatch dispatch;
     try {
       var prepared =
@@ -74,7 +75,7 @@ public final class AccountHostingSubscriptionProvisioningService {
           Objects.requireNonNull(
               transaction.execute(status -> repository.readProviderDispatch(prepared)));
     } catch (FenceRejectedException refused) {
-      // A winner may have committed the exact result while this claimant waited on its fence.
+      // Preserve an exact invoice or resume the original cancellation before deferring the claim.
       return recoverDispatchFence(claim, lifecycleRequestId);
     }
     requireNoAmbientTransaction();
@@ -87,35 +88,35 @@ public final class AccountHostingSubscriptionProvisioningService {
           dispatch.claim(), lifecycleRequestId, actual.providerSubscriptionId());
     }
     // DEFAULT_INCOMPLETE only locates an existing invoice. Provisioning never confirms or grants.
+    String providerId = actual.providerSubscriptionId();
+    StripeHostingFirstInvoicePaymentClient.Observation observed;
     try {
-      String providerId = actual.providerSubscriptionId();
-      var observed = firstInvoiceProvider.capture(dispatch, providerId);
-      AccountHostingFirstInvoicePayment retained = null;
-      String pendingReason = "FIRST_INVOICE_READBACK_UNCONFIRMED";
-      try {
-        retained =
-            Objects.requireNonNull(
-                transaction.execute(
-                    status -> firstInvoices.retainAwaitingPayment(dispatch, providerId, observed)));
-      } catch (FenceRejectedException refused) {
-        // The exact claim may already have mapped the provider invoice. Check before deferring.
-      } catch (CurrentPolicyRefused refused) {
-        // Retention rolled back. Check for an exact winner before deferring on this claim.
-        pendingReason = "FIRST_INVOICE_BILLING_POLICY_UNAVAILABLE";
-      } catch (RuntimeException refused) {
-        if (!isExpiredCheckoutCustodyConstraint(refused)) throw refused;
-        // The deferred checkout guard rejected expired custody at commit. TransactionTemplate
-        // has rolled back; qualifyFirstInvoice performs exact readback before any deferral.
-      }
-      return qualifyFirstInvoice(dispatch.claim(), providerId, observed, retained, pendingReason);
+      observed = firstInvoiceProvider.capture(dispatch, providerId);
     } catch (StripeHostingFirstInvoicePaymentClient.ProviderSubscriptionCanceled canceled) {
-      return reconcileCancellation(
-          dispatch.claim(), lifecycleRequestId, actual.providerSubscriptionId());
+      return reconcileCancellation(dispatch.claim(), lifecycleRequestId, providerId);
     } catch (ProviderEvidenceRefused unresolved) {
       return deferFirstInvoice(dispatch, null);
     } catch (com.stripe.exception.StripeException unresolved) {
       return deferFirstInvoice(dispatch, unresolved);
     }
+
+    AccountHostingFirstInvoicePayment retained = null;
+    String pendingReason = "FIRST_INVOICE_READBACK_UNCONFIRMED";
+    try {
+      retained =
+          Objects.requireNonNull(
+              transaction.execute(
+                  status -> firstInvoices.retainAwaitingPayment(dispatch, providerId, observed)));
+    } catch (FenceRejectedException refused) {
+      // The exact claim may already have mapped the provider invoice. Check before deferring.
+    } catch (CurrentPolicyRefused refused) {
+      // Retention rolled back. Check for an exact winner before deferring on this claim.
+      pendingReason = "FIRST_INVOICE_BILLING_POLICY_UNAVAILABLE";
+    } catch (RuntimeException refused) {
+      if (!isExpiredCheckoutCustodyConstraint(refused)) throw refused;
+      // The deferred guard rejected this checkout at commit. Read back before any deferral.
+    }
+    return qualifyFirstInvoice(dispatch.claim(), providerId, observed, retained, pendingReason);
   }
 
   private Result recoverDispatchFence(ProvisioningClaim claim, UUID lifecycleRequestId) {
@@ -251,7 +252,7 @@ public final class AccountHostingSubscriptionProvisioningService {
   private Result deferOrRecover(
       ProvisioningClaim claim, StripeHostingSubscriptionProvisioner.Result pendingResult) {
     try {
-      Disposition disposition =
+      var disposition =
           Objects.requireNonNull(transaction.execute(status -> repository.deferUnresolved(claim)));
       return new Pending(disposition, pendingResult);
     } catch (FenceRejectedException fenced) {
