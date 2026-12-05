@@ -20,8 +20,9 @@ class StripeVerifiedPaymentIntentTest {
         """
         {"id":"pi_example","object":"payment_intent","status":"succeeded",
          "livemode":false,"customer":"cus_example","payment_method":"pm_example",
-         "amount":%s,"amount_received":%s,"currency":"usd"}
+         "amount":AMOUNT_TOKEN,"amount_received":RECEIVED_TOKEN,"currency":"usd"}
         """
-            .formatted(amount, received));
+            .replace("AMOUNT_TOKEN", amount)
+            .replace("RECEIVED_TOKEN", received));
   }
 }
