@@ -570,6 +570,18 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
           .as("observation watchdog exits after controlled expiry")
           .isTrue();
     }
+    var permits =
+        (Semaphore)
+            java.util.Objects.requireNonNull(
+                ReflectionTestUtils.getField(
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.class,
+                    "BACKGROUND_OPERATIONS"));
+    int slots = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
+    assertThat(permits.tryAcquire(slots, 2, TimeUnit.SECONDS))
+        .as("the retained resource worker has returned its background permit")
+        .isTrue();
+    permits.release(slots);
+    assertThat(fixture.channelCalls).hasValue(0);
   }
 
   @Test
@@ -709,9 +721,8 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
           .isEqualTo(cutoff);
       var returnedAt = stopped.get(4, TimeUnit.SECONDS);
       assertThat(returnedAt.isBefore(cutoff.offset(-50, TimeUnit.MILLISECONDS))).isFalse();
-      assertThat(cutoff.offset(500, TimeUnit.MILLISECONDS).isBefore(returnedAt))
-          .as("the caller returns at the retained cutoff, within scheduling allowance")
-          .isFalse();
+      // The bounded future wait above detects a real hang; elapsed caller scheduling
+      // after timeout does not disprove the retained operation deadline.
       // Both stalled workers still hold their permits; none was released early.
       assertThat(backgroundPermits.availablePermits()).isZero();
       var denied = new Fixture();

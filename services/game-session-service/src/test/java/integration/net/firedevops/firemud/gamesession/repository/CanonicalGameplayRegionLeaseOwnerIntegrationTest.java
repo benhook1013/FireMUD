@@ -807,6 +807,20 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       assertThat(redis.admin().get(redisKey)).containsExactly(initialLeaseValue);
       assertThat(redis.admin().pttl(redisKey)).isPositive();
 
+      redis.admin().hset(ascii(initialMetaKey), ascii("current_tick_id"), ascii("42"));
+      for (String inFlight : List.of("STAGED", "RESOLVING")) {
+        redis.admin().hset(ascii(initialMetaKey), ascii("current_tick_state"), ascii(inFlight));
+        byte[] before = redis.admin().dump(ascii(initialMetaKey));
+        assertThatThrownBy(() ->
+                redisOwner.verifyInitializedTimeline(firstInstallation.grant, preparation, 42L))
+            .isInstanceOf(IllegalStateException.class);
+        redisOwner.verifyInitializedTimeline(firstInstallation.grant, preparation, 41L);
+        assertThat(redis.admin().dump(ascii(initialMetaKey))).containsExactly(before);
+      }
+      redis.admin().hset(ascii(initialMetaKey), ascii("current_tick_state"), ascii("APPLIED"));
+      redis.admin().hset(ascii(initialMetaKey), ascii("current_tick_terminal_at_ms"), ascii("1"));
+      redisOwner.verifyInitializedTimeline(firstInstallation.grant, preparation, 42L);
+      redis.admin().hdel(ascii(initialMetaKey), ascii("current_tick_terminal_at_ms"));
       redis.admin().hset(ascii(initialMetaKey), ascii("current_tick_id"), ascii("-1"));
       redisOwner.verifyInitializedTimeline(firstInstallation.grant, preparation);
 

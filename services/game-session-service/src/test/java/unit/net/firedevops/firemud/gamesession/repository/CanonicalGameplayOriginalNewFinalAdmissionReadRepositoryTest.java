@@ -44,6 +44,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionReadRepositoryTest {
     "REQUIRED,member,,20,false",
     "REQUIRED,,10,10,false",
     "REQUIRED,,,10,false",
+    "REQUIRED,,,9,false",
+    "REQUIRED,,,21,false",
     "PRESENT_AWAITING_COVERAGE,member,10,10,true",
     "PRESENT_AWAITING_COVERAGE,other,10,10,false",
     "PRESENT_AWAITING_COVERAGE,,10,10,false",

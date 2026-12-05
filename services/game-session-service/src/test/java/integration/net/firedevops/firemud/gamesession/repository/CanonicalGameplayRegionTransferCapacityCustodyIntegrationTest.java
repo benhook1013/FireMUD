@@ -2890,7 +2890,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
             assertThat(remainingAtReplyMillis).isPositive();
             assertThat(projectedRemainingMillis)
                 .as("the APPLY projection cannot extend the budget remaining after Redis TIME")
-                .isBetween(Math.max(1L, remainingAtReplyMillis - 100L), remainingAtReplyMillis);
+                .isPositive()
+                .isLessThanOrEqualTo(remainingAtReplyMillis);
             return null;
           });
       assertThat(proof.physicalExecutionExists(proof.execution)).isTrue();

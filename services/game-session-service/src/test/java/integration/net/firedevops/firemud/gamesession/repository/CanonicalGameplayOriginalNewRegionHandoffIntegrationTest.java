@@ -820,7 +820,7 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
             ? actualTransferHandoff()
             : exerciseEmptyTransfer(original, fault);
 
-    if (fault == EmptyHandoffFault.NONE) {
+    if (fault == EmptyHandoffFault.NONE || fault == EmptyHandoffFault.PREDECESSOR_COMMITS_TICK) {
       assertThat(fixture.dsl().fetchCount(DSL.table("game_session_region_owner_transfer")))
           .isZero();
     }

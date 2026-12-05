@@ -363,10 +363,8 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
                   throw held();
                 var completedFirst = repository.completedPage(transferId, -1);
                 if (completedFirst.isEmpty()) throw held();
-                return new VerifiedSuccessor(
-                    installed,
-                    requireCompletedInventory(
-                        transferId, completed, completedFirst, budget, reader, false));
+                return requireCompletedInventory(
+                    transferId, completed, completedFirst, budget, reader, false);
               });
           repository.requireLiveObservation(verified.freshness());
           return verified;
@@ -433,21 +431,22 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
             minimumStatus, completed.status())) throw held();
     var firstPage = repository.completedPage(transferId, -1);
     if (firstPage.isEmpty()) {
-      repository.requireTerminalOnlyCompletion(transferId, completed, allowCommittedProgress);
-      return new VerifiedSuccessor(completed.status(), budget.deadline());
+      return new VerifiedSuccessor(
+          repository.requireTerminalOnlyCompletion(transferId, completed, allowCommittedProgress),
+          budget.deadline());
     }
-    var freshness =
+    var verified =
         capacity
             .forTransferBudget(budget)
             .withTransferReadback(reader ->
                 requireCompletedInventory(
                     transferId, completed, firstPage, budget, reader, allowCommittedProgress));
-    repository.requireLiveObservation(freshness);
-    return new VerifiedSuccessor(completed.status(), freshness);
+    repository.requireLiveObservation(verified.freshness());
+    return verified;
   }
 
   /** Rechecks a nonempty completed transfer without mutation or a second operation budget. */
-  private OperationDeadline requireCompletedInventory(
+  private VerifiedSuccessor requireCompletedInventory(
       UUID transferId,
       CanonicalGameplayRegionOwnerTransferRepository.CompletedTransfer completed,
       List<CanonicalGameplayRegionOwnerTransferRepository.Item> firstPage,
@@ -481,7 +480,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
     if (!matches || inventory.freshness().isExpiredIncludingWallCutoff(clock)) {
       throw held();
     }
-    return inventory.freshness();
+    return new VerifiedSuccessor(current.status(), inventory.freshness());
   }
 
   record VerifiedSuccessor(

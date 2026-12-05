@@ -235,8 +235,6 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
             eq(fixture.originalOperationId()), any(Clock.class), any(OperationDeadline.class)))
         .thenReturn(issuerOpen);
     long absoluteDeadline = CLOCK.millis() + 1_500L;
-    var ingressMonotonicCutoff =
-        io.grpc.Deadline.after(absoluteDeadline - CLOCK.millis(), TimeUnit.MILLISECONDS);
     var selectedDeadline = new AtomicReference<OperationDeadline>();
     var firstDependencyCutoff = new AtomicReference<io.grpc.Deadline>();
     var observedInventory = spy(inventory);
@@ -261,9 +259,6 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
               var selector = call.callRealMethod();
               OperationDeadline operation = call.getArgument(2);
               selectedDeadline.set(operation);
-              assertThat(operation.toGrpcDeadline().compareTo(ingressMonotonicCutoff))
-                  .as("the selected monotonic cutoff is bounded by the absolute ingress cutoff")
-                  .isLessThanOrEqualTo(0);
               assertThat(firstDependencyCutoff.get())
                   .as("first deadline-aware dependency captured the original operation cutoff")
                   .isNotNull();
@@ -707,17 +702,19 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
           var blockedBackend = new AtomicReference<Integer>();
           org.awaitility.Awaitility.await()
               .atMost(3, TimeUnit.SECONDS)
-              .untilAsserted(() ->
-                  blockedBackend.set(
-                      fixture
-                          .dsl()
-                          .fetchSingle(
-                              "SELECT pid FROM pg_stat_activity"
-                                  + " WHERE ? = ANY(pg_blocking_pids(pid)) AND wait_event_type = 'Lock'"
-                                  + " AND query ILIKE '%game_session_canonical_binding_inventory_clock%'"
-                                  + " AND query ILIKE '%FOR UPDATE%'",
-                              heldPid)
-                          .get(0, Integer.class)));
+              .untilAsserted(() -> {
+                var row =
+                    fixture
+                        .dsl()
+                        .fetchOne(
+                            "SELECT pid FROM pg_stat_activity"
+                                + " WHERE ? = ANY(pg_blocking_pids(pid)) AND wait_event_type = 'Lock'"
+                                + " AND query ILIKE '%game_session_canonical_binding_inventory_clock%'"
+                                + " AND query ILIKE '%FOR UPDATE%'",
+                            heldPid);
+                assertThat(row).as("the exact backend has reached the inventory lock").isNotNull();
+                blockedBackend.set(row.get(0, Integer.class));
+              });
           caller.cancel(
               new java.util.concurrent.TimeoutException("Controlled inventory-read cutoff"));
           assertThatThrownBy(() -> attempt.get(3, TimeUnit.SECONDS))

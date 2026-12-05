@@ -419,7 +419,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
   }
 
   /** Requalifies the existing no-item installation path without synthesizing an observation. */
-  void requireTerminalOnlyCompletion(
+  CanonicalGameplayRegionRuntimeStatus requireTerminalOnlyCompletion(
       UUID transferId, CompletedTransfer expected, boolean allowCommittedProgress) {
     var status = expected.status();
     if (expected.incarnationDigest() != null
@@ -438,6 +438,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
             status.gameInstanceId(),
             status.regionId(),
             retained.get("old_owner_fence", Long.class))) throw unavailable();
+    return current;
   }
 
   private Record requireCompleted(UUID transferId) {

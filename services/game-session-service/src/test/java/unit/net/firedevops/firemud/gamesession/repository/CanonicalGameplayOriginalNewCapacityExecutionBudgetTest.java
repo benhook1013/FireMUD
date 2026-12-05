@@ -183,12 +183,19 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
   void scopedCommitGuardRefusalStillAllowsRollbackAndPoolRelease() throws SQLException {
     ConnectionProvider provider = mock();
     Connection refusedRaw = mock();
-    Connection freshRaw = mock();
     PreparedStatement freshStatement = mock();
+    Connection freshRaw =
+        mock(
+            Connection.class,
+            invocation ->
+                invocation.getMethod().getName().equals("prepareStatement")
+                        && invocation.getArguments().length == 1
+                        && "SELECT 1".equals(invocation.getArgument(0))
+                    ? freshStatement
+                    : org.mockito.Mockito.RETURNS_DEFAULTS.answer(invocation));
     when(provider.acquire()).thenReturn(refusedRaw, freshRaw);
     when(refusedRaw.getAutoCommit()).thenReturn(false);
     when(freshRaw.getAutoCommit()).thenReturn(false);
-    when(freshRaw.prepareStatement("SELECT 1")).thenReturn(freshStatement);
     var guardCalls = new AtomicInteger();
     Runnable commitGuard =
         () -> {
@@ -758,6 +765,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
                     "BACKGROUND_OPERATIONS"));
     int maximum = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
 
+    var wallClock = Clock.fixed(CLOCK.instant(), java.time.ZoneOffset.UTC);
     var admittedCutoffNanos = new AtomicLong();
     var callerReturned = new AtomicLong();
     try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
@@ -766,8 +774,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
           executor.submit(() -> {
             assertThatThrownBy(() ->
                     CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
-                        CLOCK,
-                        CLOCK.millis() + 2_000,
+                        wallClock,
+                        wallClock.millis() + 2_000,
                         budget -> {
                           long sampledAtNanos = System.nanoTime();
                           long remainingNanos =
@@ -2939,9 +2947,14 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
             testDeadline(elapsedMillis::get),
             budget -> {
               long deadline = budget.absoluteDeadlineMillis();
-              now.addAndGet(1000);
-              elapsedMillis.addAndGet(1000L);
-              assertThat(budget.absoluteDeadlineMillis()).isEqualTo(deadline);
+              assertThat(budget.operationDeadline().timeRemaining(TimeUnit.MILLISECONDS))
+                  .isEqualTo(5_000L);
+              now.addAndGet(7_000L);
+              assertThat(budget.operationDeadline().timeRemaining(TimeUnit.MILLISECONDS))
+                  .isEqualTo(5_000L);
+              elapsedMillis.addAndGet(1_000L);
+              assertThat(budget.operationDeadline().timeRemaining(TimeUnit.MILLISECONDS))
+                  .isEqualTo(4_000L);
               return deadline;
             });
 

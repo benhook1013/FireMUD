@@ -292,12 +292,14 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
       var applicationClock =
           java.time.Clock.fixed(java.time.Instant.now().plusSeconds(30), java.time.ZoneOffset.UTC);
       long handoffMillis = 4_000L;
+      long elapsedMillis = 1_000L;
       long wallCutoff = applicationClock.millis() + handoffMillis;
+      var tickerNanos = new java.util.concurrent.atomic.AtomicLong();
       var ticker =
           new io.grpc.Deadline.Ticker() {
             @Override
             public long nanoTime() {
-              return 0;
+              return tickerNanos.get();
             }
           };
       var operation =
@@ -305,6 +307,7 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
                   org.springframework.test.util.ReflectionTestUtils.<OperationDeadline>invokeMethod(
                       OperationDeadline.class, "testing", ticker))
               .withWallLimit(applicationClock, wallCutoff);
+      tickerNanos.set(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(elapsedMillis));
       var boundedOwner = owner.forHandoffDeadline(applicationClock, operation);
       var appliedCutoffs = new java.util.concurrent.CopyOnWriteArrayList<Long>();
       var timeSamples = new java.util.concurrent.CopyOnWriteArrayList<Long>();
@@ -315,11 +318,12 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
             grant, status, entity, SESSION_ID.toString(), generation);
         assertThat(appliedCutoffs).hasSize(1);
         assertThat(timeSamples).hasSize(1);
-        // No simulated time elapses during the Redis round trip.
+        // Exactly one second elapsed before dispatch; the wall clock did not move.
         assertThat(appliedCutoffs.getFirst())
             .as("handoff APPLY projects the available inherited budget onto Redis TIME")
             .isBetween(
-                timeSamples.getFirst() + handoffMillis - 2, timeSamples.getFirst() + handoffMillis);
+                timeSamples.getFirst() + handoffMillis - elapsedMillis - 2,
+                timeSamples.getFirst() + handoffMillis - elapsedMillis);
       } finally {
         redis.ownerClient().removeListener(cutoffRecorder);
       }

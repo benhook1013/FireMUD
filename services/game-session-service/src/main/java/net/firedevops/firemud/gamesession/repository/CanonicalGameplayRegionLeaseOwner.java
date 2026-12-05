@@ -1094,6 +1094,7 @@ final class CanonicalGameplayRegionLeaseOwner {
                     admittedBudget,
                     finalStatus);
         transferFreshness = handoffDeadline.withLimit(verified.freshness());
+        finalStatus = verified.status();
       } else {
         transferFreshness =
             requireCurrentCompletedTransfer(
@@ -1484,7 +1485,7 @@ final class CanonicalGameplayRegionLeaseOwner {
         resolveExactBridgeSource(
             installation.worldRequest,
             installation.evidence.candidate().identity(),
-            budget == null ? null : budget.deadline().toGrpcDeadline());
+            budget == null ? null : budget.deadline().toGrpcDeadline(clock));
     CanonicalGameplayRegionRuntimeStatusRepository.Source currentSource = resolved.source;
     requireSameSource(installation.source, currentSource);
     CanonicalGameplayRegionIncarnationSource.StableEvidence incarnation =
@@ -1549,7 +1550,7 @@ final class CanonicalGameplayRegionLeaseOwner {
         resolveExactBridgeSource(
             installation.worldRequest,
             installation.evidence.candidate().identity(),
-            budget == null ? null : budget.deadline().toGrpcDeadline());
+            budget == null ? null : budget.deadline().toGrpcDeadline(clock));
     requireSameSource(currentSource, afterReadback.source);
     String afterReadbackWorldDigest =
         CanonicalGameplayRegionBindingBridgeProofs.worldSourceDigest(
@@ -1966,7 +1967,8 @@ final class CanonicalGameplayRegionLeaseOwner {
       return () -> {
         requireSameSource(
             source,
-            resolveExactBridgeSource(request, identity, budget.deadline().toGrpcDeadline()).source);
+            resolveExactBridgeSource(request, identity, budget.deadline().toGrpcDeadline(clock))
+                .source);
         budget.check();
       };
     };
@@ -2088,8 +2090,8 @@ final class CanonicalGameplayRegionLeaseOwner {
     return resolveExactBridgeSource(request, evidence.candidate().identity(), null);
   }
 
-  private static Deadline grpcDeadline(OperationDeadline deadline) {
-    return deadline == null ? null : deadline.toGrpcDeadline();
+  private Deadline grpcDeadline(OperationDeadline deadline) {
+    return deadline == null ? null : deadline.toGrpcDeadline(clock);
   }
 
   private ResolvedBridgeSource resolveExactBridgeSource(

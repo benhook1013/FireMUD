@@ -428,6 +428,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
   @ValueSource(
       strings = {
         "live",
+        "second observation earlier while live",
         "redis wait",
         "final wall expiry",
         "final wall rewind",
@@ -440,6 +441,8 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     boolean expiresOnWall = "final wall expiry".equals(phase);
     boolean wallRewinds = "final wall rewind".equals(phase);
     boolean secondObservationExpires = "second observation expiry".equals(phase);
+    boolean secondObservationIsEarlier =
+        secondObservationExpires || "second observation earlier while live".equals(phase);
     boolean readAndCloseFail = "read and close fail".equals(phase);
     UUID requestId = UUID.randomUUID();
     UUID callerContextId = UUID.randomUUID();
@@ -496,7 +499,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
           }
         };
     when(beforeReadback.observationDeadline())
-        .thenReturn(Deadline.after(secondObservationExpires ? 40 : 20, TimeUnit.SECONDS, ticker));
+        .thenReturn(Deadline.after(secondObservationIsEarlier ? 40 : 20, TimeUnit.SECONDS, ticker));
     when(beforeReadback.expiresAtEpochMillis()).thenReturn(21_000L);
     when(afterReadback.observationDeadline())
         .thenReturn(Deadline.after(30, TimeUnit.SECONDS, ticker));
@@ -610,7 +613,11 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
       assertThat(current.sourceControlEpoch()).isEqualTo(BigInteger.valueOf(8));
       assertThat(current.exactFields()).isEqualTo(expected.fields());
       assertThat(current.expiresAtEpochMillis()).isEqualTo(21_000L);
-      assertThat(current.observationDeadline()).isSameAs(beforeReadback.observationDeadline());
+      assertThat(current.observationDeadline())
+          .isSameAs(
+              secondObservationIsEarlier
+                  ? afterReadback.observationDeadline()
+                  : beforeReadback.observationDeadline());
     }
     verify(repository, org.mockito.Mockito.times(expiresDuringReadback ? 1 : 2))
         .readCurrent(requestId);

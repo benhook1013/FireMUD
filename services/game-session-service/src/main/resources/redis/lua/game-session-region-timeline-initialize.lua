@@ -54,7 +54,10 @@ local function validTimelineMeta()
     and (string.len(tickId) < string.len(minimumCommittedTickId)
       or (string.len(tickId) == string.len(minimumCommittedTickId)
         and tickId < minimumCommittedTickId)) then return false end
-  if state == 'STAGED' or state == 'RESOLVING' then return not terminalAt end
+  if state == 'STAGED' or state == 'RESOLVING' then
+    -- A later tick may be in flight; the exact durable committed floor cannot be.
+    return tickId ~= minimumCommittedTickId and not terminalAt
+  end
   if state == 'APPLIED' or state == 'ABANDONED' then return positiveInt64(terminalAt or '') end
   return false
 end
