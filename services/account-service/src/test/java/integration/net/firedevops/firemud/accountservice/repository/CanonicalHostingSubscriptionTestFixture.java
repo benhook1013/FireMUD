@@ -649,19 +649,17 @@ public final class CanonicalHostingSubscriptionTestFixture {
               0L,
               AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose
                   .INITIAL_CONFIRMATION);
-      in(
-          transaction,
-          () -> {
-            var evidence =
-                reauthentication.requireCurrentBillingEvidenceLocked(
-                    openingEvidenceId, invoice.ownerAccountId(), requestId);
-            payments.bindReauthenticationContext(
-                invoice.ownerAccountId(),
-                invoice.subscriptionId(),
-                evidence.billingContext(),
-                evidence);
-            return true;
-          });
+      var opening =
+          dsl.fetchSingle(
+              """
+              SELECT request_id, reauthentication_evidence_id
+              FROM subscription_first_invoice_operation_fences
+              WHERE subscription_id = ?
+              """,
+              invoice.subscriptionId());
+      assertThat(opening.get("request_id", UUID.class)).isEqualTo(requestId);
+      assertThat(opening.get("reauthentication_evidence_id", UUID.class))
+          .isEqualTo(openingEvidenceId);
 
       UUID authorizationRequestId = UUID.randomUUID();
       UUID renewalEvidenceId =

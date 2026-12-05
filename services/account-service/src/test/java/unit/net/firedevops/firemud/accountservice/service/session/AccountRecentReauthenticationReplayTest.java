@@ -111,10 +111,13 @@ class AccountRecentReauthenticationReplayTest {
 
     assertThat(f.service.reauthenticate(f.request(f.operation))).isSameAs(retained.get());
 
-    var order = inOrder(f.accounts, f.repository);
+    var order = inOrder(f.accounts, f.repository, f.primary);
     order.verify(f.accounts).findByAccountUuidForUpdate(f.account);
     order.verify(f.repository).lockRequest(f.requestId);
     order.verify(f.repository).lockCreationOperation(f.operation);
+    order
+        .verify(f.primary)
+        .authenticateControlUiPrimaryIdentity("person@example.test", "test-only-secret");
     var inserted = ArgumentCaptor.forClass(AccountRecentReauthenticationEvidence.class);
     order.verify(f.repository).insert(inserted.capture(), any(), any());
     var evidence = inserted.getValue();

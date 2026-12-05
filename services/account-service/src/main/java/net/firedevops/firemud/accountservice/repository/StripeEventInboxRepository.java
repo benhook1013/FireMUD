@@ -60,14 +60,16 @@ public final class StripeEventInboxRepository {
     if (!sameStableEventIdentity(original, event)) {
       throw new StripeEventInboxConflictException(event.providerEventId());
     }
+    boolean samePayment = Objects.equals(original.successfulPaymentIntent(), payment);
     if (inserted == 1) {
-      if (!original.payloadSha256().equals(event.payloadSha256())
-          || !Objects.equals(original.successfulPaymentIntent(), payment)) {
+      if (!original.payloadSha256().equals(event.payloadSha256()) || !samePayment) {
         throw new IllegalStateException("Stripe event inbox first receipt changed on readback");
       }
       if (!original.receivedAt().equals(event.receivedAt())) {
         throw new IllegalStateException("Stripe event inbox receipt timestamp changed on readback");
       }
+    } else if (!samePayment) {
+      throw new StripeEventInboxConflictException(event.providerEventId());
     } else if (!original.payloadSha256().equals(event.payloadSha256())) {
       logger.debug(
           "Verified duplicate Stripe event had different delivery serialization; "

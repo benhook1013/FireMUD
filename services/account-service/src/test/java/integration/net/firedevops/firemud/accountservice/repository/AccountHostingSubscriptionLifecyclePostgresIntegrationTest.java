@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
@@ -535,6 +536,20 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                             "{\"amount\":\"invalid\",\"amount\":1200}",
                             verified.providerEventId())))
         .hasMessageContaining("stripe_event_inbox_projected_payment_fields");
+    var differingDelivery =
+        checkout.signWebhookPayload(
+            delivery
+                .payload()
+                .replaceFirst("\"amount_received\"\\s*:\\s*\\d+", "\"amount_received\":1"));
+    var different =
+        checkout.verifier().verify(differingDelivery.payload(), differingDelivery.signature());
+    assertThat(different.providerEventId()).isEqualTo(verified.providerEventId());
+    assertThat(different.successfulPaymentIntent())
+        .isNotEqualTo(verified.successfulPaymentIntent());
+    assertThatThrownBy(
+            () -> owner.completeSigned(differingDelivery.payload(), differingDelivery.signature()))
+        .isInstanceOf(StripeEventInboxConflictException.class);
+    verify(payments).classifySignedEvent(any());
     verifyNoInteractions(provider, lifecycle);
   }
 
@@ -1751,54 +1766,40 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   }
 
   @Test
-  void upgradeWaitsForAnExistingWriterAndRefusesItsCommittedCompletionGap() throws Exception {
+  void upgradeRefusesAnExistingWriterThenRefusesItsCommittedCompletionGap() throws Exception {
     Context c = context("1042");
     Fixture existing = fixture(c);
     assertThat(
             c.intents().findCurrentByTenant(existing.creation().tenantId()).orElseThrow().status())
         .isEqualTo("pending");
     dispatchedClaim(existing);
-    String migrationName = "hosting_gate_" + UUID.randomUUID().toString().replace("-", "");
     String migrationSql = retainedPositiveGateMigrationSql();
-    try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-      var migration =
-          in(
-              c,
-              () -> {
-                retainUnqualifiedPositive(existing, "active");
-                int writerPid =
-                    c.dsl().fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
-                var result =
-                    workers.submit(() -> {
-                      try (var connection = c.source().getConnection();
-                          var sql = connection.createStatement()) {
-                        connection.setAutoCommit(false);
-                        DSL.using(connection, SQLDialect.POSTGRES)
-                            .execute(
-                                "SELECT set_config('application_name', ?, true)", migrationName);
-                        assertThatThrownBy(() -> sql.execute(migrationSql))
-                            .isInstanceOfSatisfying(
-                                SQLException.class,
-                                failure -> {
-                                  assertThat(failure.getSQLState()).isEqualTo("23514");
-                                  assertThat(failure.getMessage())
-                                      .contains(
-                                          "Retained positive hosting subscriptions require evidence-preserving resolution before upgrade");
-                                });
-                        connection.rollback();
-                      }
-                      return null;
+    try (var connection = c.source().getConnection();
+        var sql = connection.createStatement()) {
+      connection.setAutoCommit(false);
+      c.tx()
+          .executeWithoutResult(ignored -> {
+            retainUnqualifiedPositive(existing, "active");
+            assertThatThrownBy(() -> sql.execute(migrationSql))
+                .isInstanceOfSatisfying(
+                    SQLException.class,
+                    failure -> {
+                      assertThat(failure.getSQLState()).isEqualTo("55P03");
+                      assertThat(failure.getMessage())
+                          .contains("could not obtain lock", "subscription");
                     });
-                try {
-                  awaitSubscriptionWriterLock(c, migrationName, writerPid);
-                } catch (InterruptedException interrupted) {
-                  Thread.currentThread().interrupt();
-                  throw new AssertionError(
-                      "Interrupted while waiting for the migration lock", interrupted);
-                }
-                return result;
+          });
+      connection.rollback();
+      assertThatThrownBy(() -> sql.execute(migrationSql))
+          .isInstanceOfSatisfying(
+              SQLException.class,
+              failure -> {
+                assertThat(failure.getSQLState()).isEqualTo("23514");
+                assertThat(failure.getMessage())
+                    .contains(
+                        "Retained positive hosting subscriptions require evidence-preserving resolution before upgrade");
               });
-      migration.get(5, TimeUnit.SECONDS);
+      connection.rollback();
     }
     assertThat(
             c.intents().findCurrentByTenant(existing.creation().tenantId()).orElseThrow().status())

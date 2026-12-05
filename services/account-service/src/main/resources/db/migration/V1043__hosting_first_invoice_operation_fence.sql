@@ -1620,6 +1620,15 @@ CREATE TRIGGER first_invoice_success_lookup_insert
     FOR EACH ROW WHEN (NEW.event_type = 'payment_intent.succeeded')
     EXECUTE FUNCTION account_first_invoice_success_lookup_insert();
 
+-- Both append-only relations use this guard. Identify the refusing relation in diagnostics.
+CREATE OR REPLACE FUNCTION stripe_event_inbox_no_mutation()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'Stripe event inbox evidence is append-only'
+        USING ERRCODE = '23514', TABLE = TG_TABLE_NAME;
+END;
+$$;
+
 CREATE TRIGGER stripe_first_invoice_success_lookup_immutable
     BEFORE UPDATE OR DELETE ON stripe_first_invoice_success_lookup
     FOR EACH ROW EXECUTE FUNCTION stripe_event_inbox_no_mutation();

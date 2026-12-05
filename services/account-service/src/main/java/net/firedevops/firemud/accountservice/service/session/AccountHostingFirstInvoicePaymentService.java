@@ -1,7 +1,5 @@
 package net.firedevops.firemud.accountservice.service.session;
 
-import static net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.PAID_FIRST_INVOICE_PROVIDER_CANCELED;
-
 import com.stripe.exception.SignatureVerificationException;
 import com.stripe.exception.StripeException;
 import java.sql.SQLException;
@@ -12,6 +10,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.LongSupplier;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.Handoff;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.NoSendBeforePost;
@@ -42,6 +41,7 @@ public final class AccountHostingFirstInvoicePaymentService {
   private final AccountHostingSubscriptionLifecycleService lifecycle;
   private final TransactionTemplate transaction;
   private final Clock clock;
+  private final LongSupplier monotonicTime;
 
   public AccountHostingFirstInvoicePaymentService(
       AccountControlUiActorService actors,
@@ -74,6 +74,30 @@ public final class AccountHostingFirstInvoicePaymentService {
       AccountHostingSubscriptionLifecycleService lifecycle,
       PlatformTransactionManager transactions,
       Clock clock) {
+    this(
+        actors,
+        reauthentication,
+        payments,
+        inbox,
+        provider,
+        verifier,
+        lifecycle,
+        transactions,
+        clock,
+        System::nanoTime);
+  }
+
+  AccountHostingFirstInvoicePaymentService(
+      AccountControlUiActorService actors,
+      AccountRecentReauthenticationService reauthentication,
+      AccountHostingFirstInvoicePaymentRepository payments,
+      StripeEventInboxRepository inbox,
+      StripeHostingFirstInvoicePaymentClient provider,
+      StripeHostingWebhookVerifier verifier,
+      AccountHostingSubscriptionLifecycleService lifecycle,
+      PlatformTransactionManager transactions,
+      Clock clock,
+      LongSupplier monotonicTime) {
     this.actors = Objects.requireNonNull(actors);
     this.reauthentication = Objects.requireNonNull(reauthentication);
     this.payments = Objects.requireNonNull(payments);
@@ -82,6 +106,7 @@ public final class AccountHostingFirstInvoicePaymentService {
     this.verifier = Objects.requireNonNull(verifier);
     this.lifecycle = Objects.requireNonNull(lifecycle);
     this.clock = Objects.requireNonNull(clock);
+    this.monotonicTime = Objects.requireNonNull(monotonicTime);
     transaction = new TransactionTemplate(Objects.requireNonNull(transactions));
     transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
   }
@@ -135,9 +160,7 @@ public final class AccountHostingFirstInvoicePaymentService {
                   invoice, success.lifecycleRequestId())) {
             return "CANCELED";
           }
-          return canceled || PAID_FIRST_INVOICE_PROVIDER_CANCELED.equals(success.failureReason())
-              ? "OPERATOR_RECONCILIATION_REQUIRED"
-              : "TERMINAL_FAILURE";
+          return "OPERATOR_RECONCILIATION_REQUIRED";
         })
         .orElse(canceled ? "CANCELED" : "AWAITING_PAYMENT");
   }
@@ -407,7 +430,7 @@ public final class AccountHostingFirstInvoicePaymentService {
   }
 
   private boolean retainOriginalNoSendObservation(NoSendBeforePost observation) {
-    long startedAt = System.nanoTime();
+    long startedAt = monotonicTime.getAsLong();
     for (int attempt = 0; attempt < 2; ++attempt) {
       try {
         Duration delay =
@@ -418,7 +441,8 @@ public final class AccountHostingFirstInvoicePaymentService {
                   return pending;
                 }));
         if (delay.isZero()) return true;
-        Duration remaining = MAX_OBSERVATION_CLOCK_WAIT.minusNanos(System.nanoTime() - startedAt);
+        Duration remaining =
+            MAX_OBSERVATION_CLOCK_WAIT.minusNanos(monotonicTime.getAsLong() - startedAt);
         if (delay.compareTo(remaining) > 0) {
           throw new IllegalStateException(
               "The original no-send observation is ahead of PostgreSQL");
@@ -435,7 +459,8 @@ public final class AccountHostingFirstInvoicePaymentService {
         observation.addSuppressed(retentionFailure);
         if (!isTransientNoSendRetentionFailure(retentionFailure)
             || Thread.currentThread().isInterrupted()
-            || System.nanoTime() - startedAt >= MAX_OBSERVATION_CLOCK_WAIT.toNanos()) return false;
+            || monotonicTime.getAsLong() - startedAt >= MAX_OBSERVATION_CLOCK_WAIT.toNanos())
+          return false;
       }
     }
     return false;
@@ -537,12 +562,13 @@ public final class AccountHostingFirstInvoicePaymentService {
   private AccountHostingFirstInvoicePaymentRepository.SignedOutcome retainOriginalSignedObservation(
       StripeHostingWebhookVerifier.VerifiedEvent event,
       StripeHostingFirstInvoicePaymentClient.Observation observed) {
-    long startedAt = System.nanoTime();
+    long startedAt = monotonicTime.getAsLong();
     var delay =
         Objects.requireNonNull(
             transaction.execute(status -> payments.signedSuccessObservationClockDelay(observed)));
     if (!delay.isZero()) {
-      Duration remaining = MAX_OBSERVATION_CLOCK_WAIT.minusNanos(System.nanoTime() - startedAt);
+      Duration remaining =
+          MAX_OBSERVATION_CLOCK_WAIT.minusNanos(monotonicTime.getAsLong() - startedAt);
       if (delay.compareTo(remaining) > 0) {
         throw new IllegalStateException("The original signed observation is ahead of PostgreSQL");
       }
@@ -552,7 +578,7 @@ public final class AccountHostingFirstInvoicePaymentService {
         Thread.currentThread().interrupt();
         throw new IllegalStateException("Signed observation clock wait interrupted", interrupted);
       }
-      if (System.nanoTime() - startedAt >= MAX_OBSERVATION_CLOCK_WAIT.toNanos()) {
+      if (monotonicTime.getAsLong() - startedAt >= MAX_OBSERVATION_CLOCK_WAIT.toNanos()) {
         throw new IllegalStateException("Signed observation clock wait expired");
       }
     }

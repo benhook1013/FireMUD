@@ -433,8 +433,22 @@ class StripeWebhookIntakePostgresIntegrationTest {
             .execute(
                 "DELETE FROM stripe_event_inbox WHERE provider_event_id = ?",
                 committed.providerEventId()));
-    assertAppendOnlyRejected(
-        () -> context.setupDsl().execute("TRUNCATE stripe_event_inbox CASCADE"));
+    for (String table :
+        java.util.List.of("stripe_event_inbox", "stripe_first_invoice_success_lookup")) {
+      assertThatThrownBy(() -> context.setupDsl().execute("TRUNCATE " + table + " CASCADE"))
+          .satisfies(failure ->
+              assertThat((Throwable) findSqlException(failure))
+                  .isInstanceOfSatisfying(
+                      org.postgresql.util.PSQLException.class,
+                      refusal -> {
+                        assertThat(refusal.getSQLState()).isEqualTo("23514");
+                        assertThat(refusal.getMessage())
+                            .contains("Stripe event inbox evidence is append-only");
+                        assertThat(
+                                Objects.requireNonNull(refusal.getServerErrorMessage()).getTable())
+                            .isEqualTo(table);
+                      }));
+    }
 
     assertThat(service.accept(payload, signatureHeader(SECRET, payload, NOW.getEpochSecond())))
         .isEqualTo(committed);

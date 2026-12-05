@@ -235,10 +235,11 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
           assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
           return observed;
         });
+    Instant paidReceiptCutoff = NOW.plusSeconds(90);
     when(f.hosting.readCurrent(fence, observed))
         .thenAnswer(invocation -> {
           assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
-          return f.receipt(status);
+          return f.receipt(status, paidReceiptCutoff);
         });
     var value = f.owner.evaluate(f.request, "controlled-token");
     assertThat(value.fields())
@@ -248,12 +249,15 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
         .containsEntry("tenantAuthorityGeneration", "2");
     var retained = f.retainedCapacity.get(value.fields().get("evaluationIdentity"));
     assertThat(retained.get("original_paid_cutoff", java.time.OffsetDateTime.class).toInstant())
-        .isEqualTo(NOW.plusSeconds(120));
+        .isEqualTo(paidReceiptCutoff);
     assertThat(retained.get("expires_at", java.time.OffsetDateTime.class).toInstant())
         .isEqualTo(NOW.plusSeconds(15));
     assertThat(((Map<?, ?>) value.fields().get("target")).get("connectScopeExpiresAt"))
         .isEqualTo(NOW.plusSeconds(60).toString());
-    assertThat(((Map<?, ?>) value.fields().get("sourceReferences")).get("paidReceiptValidUntil"))
+    var sourceReferences = (Map<?, ?>) value.fields().get("sourceReferences");
+    assertThat(sourceReferences.get("paidReceiptValidUntil"))
+        .isEqualTo(paidReceiptCutoff.toString());
+    assertThat(sourceReferences.get("callerTokenExpiresAt"))
         .isEqualTo(NOW.plusSeconds(120).toString());
     boolean available = status != Status.SUSPENDED && status != Status.CANCELED;
     assertThat(value.fields())
@@ -1182,7 +1186,7 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
               source.evidenceDigest()));
     }
 
-    private AccountHostingSubscriptionCurrentReceipt receipt(Status status) {
+    private AccountHostingSubscriptionCurrentReceipt receipt(Status status, Instant validUntil) {
       var current = mock(AccountSubscriptionCurrentRecord.class);
       when(current.tenantId()).thenReturn(TENANT);
       when(current.subscriptionId()).thenReturn(UUID.randomUUID());
@@ -1209,7 +1213,7 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
           null,
           null,
           NOW,
-          NOW.plusSeconds(120));
+          validUntil);
     }
 
     private Snapshot snapshot(boolean exists) {

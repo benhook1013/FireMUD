@@ -16,6 +16,7 @@ import static org.mockito.Mockito.when;
 import com.stripe.exception.StripeException;
 import java.time.Instant;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver.ExpectedBinding;
@@ -207,7 +208,14 @@ class AccountHostingSubscriptionProvisioningServiceTest {
   void fencedDeferralReturnsInvoiceRetainedByTheSameClaim(boolean captureFailure) throws Exception {
     var winner = mock(AccountHostingFirstInvoicePayment.class);
     var refusal = new FenceRejectedException("sibling retained invoice before deferral");
-    when(repository.deferUnresolved(claim)).thenThrow(refusal);
+    var winnerVisible = new AtomicBoolean();
+    when(firstInvoices.findPayableAwaitingPayment(claim))
+        .thenAnswer(ignored -> winnerVisible.get() ? winner : null);
+    when(repository.deferUnresolved(claim))
+        .thenAnswer(ignored -> {
+          winnerVisible.set(true);
+          throw refusal;
+        });
     if (captureFailure) {
       var dispatch = mock(ProviderDispatch.class);
       var located = mock(StripeHostingSubscriptionProvisioner.Located.class);
@@ -219,16 +227,16 @@ class AccountHostingSubscriptionProvisioningServiceTest {
       when(provider.provision(dispatch)).thenReturn(located);
       when(firstInvoiceProvider.capture(dispatch, "sub_original"))
           .thenThrow(mock(StripeException.class));
-      when(firstInvoices.findPayableAwaitingPayment(claim)).thenReturn(null, null, winner);
     } else {
       when(repository.prepareProviderDispatch(any(), any()))
           .thenThrow(new FenceRejectedException("dispatch refused"));
-      when(firstInvoices.findPayableAwaitingPayment(claim)).thenReturn(null, null, winner);
     }
 
     assertThat(service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
         .isEqualTo(new AccountHostingSubscriptionProvisioningService.AwaitingPayment(winner));
-    verify(repository).deferUnresolved(claim);
+    var order = org.mockito.Mockito.inOrder(firstInvoices, repository);
+    order.verify(repository).deferUnresolved(claim);
+    order.verify(firstInvoices).findPayableAwaitingPayment(claim);
     verify(firstInvoices, times(3)).findPayableAwaitingPayment(claim);
     verify(firstInvoices, never()).retainAwaitingPayment(any(), any(), any());
     if (captureFailure) {
@@ -590,10 +598,6 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     verify(provider).provision(dispatch);
     verify(firstInvoiceProvider).capture(dispatch, "sub_exact");
     verify(firstInvoices).retainAwaitingPayment(dispatch, "sub_exact", observed);
-  }
-
-  private static AccountHostingFirstInvoicePayment retainedInvoice(UUID scopeId, long amount) {
-    return retainedInvoice(scopeId, amount, "usd");
   }
 
   private static AccountHostingFirstInvoicePayment retainedInvoice(

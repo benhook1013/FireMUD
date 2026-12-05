@@ -378,12 +378,14 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @ParameterizedTest
-  @CsvSource({
-    PAID_FIRST_INVOICE_PROVIDER_CANCELED + ", OPERATOR_RECONCILIATION_REQUIRED",
-    "ATTEMPT_OR_STALL_BUDGET, TERMINAL_FAILURE"
-  })
+  @ValueSource(
+      strings = {
+        PAID_FIRST_INVOICE_PROVIDER_CANCELED,
+        "ATTEMPT_OR_STALL_BUDGET",
+        "ABSOLUTE_DEADLINE"
+      })
   void ownerReadsPaidCancellationAndItsCommittedResolutionWithoutProviderWork(
-      String failureReason, String unresolvedState) {
+      String failureReason) {
     var candidate = signedCandidate();
     var invoice = candidate.invoice();
     UUID subscriptionId = invoice.subscriptionId();
@@ -413,7 +415,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         .isEqualTo("AWAITING_PAYMENT");
     assertThat(service.describeOwner("bearer", subscriptionId).state()).isEqualTo("RECONCILING");
     var held = service.describeOwner("bearer", subscriptionId);
-    assertThat(held.state()).isEqualTo(unresolvedState);
+    assertThat(held.state()).isEqualTo("OPERATOR_RECONCILIATION_REQUIRED");
     assertThat(held.confirmationRequestId()).isEqualTo(confirmationId);
     verify(payments, never()).hasCommittedCancellationForPaidFailure(invoice, lifecycleRequestId);
 
@@ -927,7 +929,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"success", "transient", "permanent"})
+  @ValueSource(strings = {"success", "transient", "transient budget exhausted", "permanent"})
   void expiredBeforePostReturnsHeldHandoffOnlyAfterExactRetention(String retentionOutcome)
       throws Exception {
     UUID account = UUID.randomUUID(),
@@ -959,7 +961,21 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     var observation = mock(StripeHostingFirstInvoicePaymentClient.ExpiredBeforePost.class);
     when(provider.confirm(eq(dispatch), any(), any())).thenThrow(observation);
     when(payments.noSendObservationClockDelay(observation)).thenReturn(Duration.ZERO);
-    boolean transientFailure = "transient".equals(retentionOutcome);
+    boolean transientFailure = retentionOutcome.startsWith("transient");
+    boolean expectRetry = "transient".equals(retentionOutcome);
+    var time = new java.util.concurrent.atomic.AtomicLong();
+    var service =
+        new AccountHostingFirstInvoicePaymentService(
+            actors,
+            reauthentication,
+            payments,
+            inbox,
+            provider,
+            verifier,
+            lifecycle,
+            transactions,
+            Clock.systemUTC(),
+            time::get);
     int boundaryStart = transactions.boundaries.size();
     var firstRetentionTransaction = new AtomicReference<Object>();
     var retryRetentionTransaction = new AtomicReference<Object>();
@@ -968,6 +984,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
               call -> {
                 assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
                 firstRetentionTransaction.set(transactions.currentTransaction);
+                if (!expectRetry) time.addAndGet(Duration.ofSeconds(2).toNanos());
                 throw new TransientDataAccessResourceException("observation store busy");
               })
           .doAnswer(call -> {
@@ -982,6 +999,8 @@ class AccountHostingFirstInvoicePaymentServiceTest {
       org.mockito.Mockito.doThrow(new IllegalStateException("exact observation refused"))
           .when(payments)
           .retainNoSendBeforePost(observation);
+    }
+    if ("permanent".equals(retentionOutcome) || (transientFailure && !expectRetry)) {
       assertThatThrownBy(
               () -> service.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple"))
           .isSameAs(observation);
@@ -992,8 +1011,8 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     }
     var retention = inOrder(provider, payments);
     retention.verify(provider).confirm(eq(dispatch), any(), any());
-    retention.verify(payments, times(transientFailure ? 2 : 1)).retainNoSendBeforePost(observation);
-    if (transientFailure) {
+    retention.verify(payments, times(expectRetry ? 2 : 1)).retainNoSendBeforePost(observation);
+    if (expectRetry) {
       assertThat(retryRetentionTransaction.get())
           .as("retention retry runs in a distinct transaction")
           .isNotSameAs(firstRetentionTransaction.get());
@@ -1348,7 +1367,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     private static final long serialVersionUID = 1L;
 
     private transient Object currentTransaction;
-    private final List<TransactionBoundary> boundaries = new ArrayList<>();
+    private final transient List<TransactionBoundary> boundaries = new ArrayList<>();
     private boolean signedSuccessPending;
     private boolean signedSuccessCommitted;
 

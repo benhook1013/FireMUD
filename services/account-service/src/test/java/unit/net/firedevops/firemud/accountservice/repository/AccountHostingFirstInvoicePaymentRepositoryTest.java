@@ -88,6 +88,18 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                 .digest())
         .isNotEqualTo(
             invoice(
+                    invoice.invoiceId(),
+                    invoice.paymentIntentId(),
+                    invoice.amount(),
+                    invoice.currency(),
+                    invoice.paymentInstrumentId(),
+                    invoice.billingPolicyDigest(),
+                    invoice.capturedAt(),
+                    invoice.expiresAt(),
+                    "pm_other")
+                .digest())
+        .isNotEqualTo(
+            invoice(
                     "in_exact",
                     "pi_exact",
                     2400,
@@ -1279,6 +1291,28 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
       String billingPolicyDigest,
       Instant capturedAt,
       Instant expiresAt) {
+    return invoice(
+        invoice,
+        intent,
+        amount,
+        currency,
+        instrument,
+        billingPolicyDigest,
+        capturedAt,
+        expiresAt,
+        "pm_exact");
+  }
+
+  private static AccountHostingFirstInvoicePayment invoice(
+      String invoice,
+      String intent,
+      long amount,
+      String currency,
+      UUID instrument,
+      String billingPolicyDigest,
+      Instant capturedAt,
+      Instant expiresAt,
+      String providerPaymentMethodId) {
     return new AccountHostingFirstInvoicePayment(
         UUID.fromString("d4bc0143-4bf9-48ac-86a7-88f422146cfa"),
         UUID.fromString("8ea707d6-b84d-4b7b-81eb-cfcbf3d76a65"),
@@ -1288,7 +1322,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
         1,
         "sub_exact",
         "cus_exact",
-        "pm_exact",
+        providerPaymentMethodId,
         invoice,
         intent,
         amount,

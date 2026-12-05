@@ -1007,7 +1007,7 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
       assertThatThrownBy(() ->
               transaction.executeWithoutResult(status -> {
                 Instant sampledAt = databaseNow(dsl);
-                Instant reservationExpiry = sampledAt.plusSeconds(3);
+                Instant reservationExpiry = sampledAt.plusSeconds(10);
                 var reservationExpiresFirst =
                     acceptedAttempt(
                         sampledAt, reservationExpiry.plusSeconds(30), reservationExpiry);
@@ -1019,16 +1019,18 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
                             .get("fresh", Boolean.class))
                     .as("the reservation is live immediately after staging")
                     .isTrue();
-                dsl.execute("SET LOCAL statement_timeout = '10s'");
+                dsl.execute("SET LOCAL statement_timeout = '15s'");
                 dsl.execute(
                     "SELECT pg_sleep_until(?::timestamptz)",
                     AccountTenantCapacityRepository.at(reservationExpiry));
                 assertThat(
                         dsl.fetchSingle(
-                                "SELECT clock_timestamp() < ?::timestamptz AS fresh",
+                                "SELECT clock_timestamp() >= ?::timestamptz "
+                                    + "AND clock_timestamp() < ?::timestamptz AS only_reservation_expired",
+                                AccountTenantCapacityRepository.at(reservationExpiry),
                                 AccountTenantCapacityRepository.at(
                                     reservationExpiresFirst.evaluationExpiresAt()))
-                            .get("fresh", Boolean.class))
+                            .get("only_reservation_expired", Boolean.class))
                     .isTrue();
               }))
           .rootCause()
