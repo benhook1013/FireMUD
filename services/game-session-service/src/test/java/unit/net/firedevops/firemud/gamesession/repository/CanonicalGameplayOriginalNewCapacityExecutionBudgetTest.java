@@ -183,12 +183,19 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
   void scopedCommitGuardRefusalStillAllowsRollbackAndPoolRelease() throws SQLException {
     ConnectionProvider provider = mock();
     Connection refusedRaw = mock();
-    Connection freshRaw = mock();
     PreparedStatement freshStatement = mock();
+    Connection freshRaw =
+        mock(
+            Connection.class,
+            invocation ->
+                invocation.getMethod().getName().equals("prepareStatement")
+                        && invocation.getArguments().length == 1
+                        && "SELECT 1".equals(invocation.getArgument(0))
+                    ? freshStatement
+                    : org.mockito.Mockito.RETURNS_DEFAULTS.answer(invocation));
     when(provider.acquire()).thenReturn(refusedRaw, freshRaw);
     when(refusedRaw.getAutoCommit()).thenReturn(false);
     when(freshRaw.getAutoCommit()).thenReturn(false);
-    when(freshRaw.prepareStatement("SELECT 1")).thenReturn(freshStatement);
     var guardCalls = new AtomicInteger();
     Runnable commitGuard =
         () -> {
