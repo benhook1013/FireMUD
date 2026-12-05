@@ -1400,6 +1400,120 @@ public class AccountServiceImpl implements AccountService {
     return new ControlUiPrimaryIdentity(accountUuid);
   }
 
+  /** Evaluates the credential against a read-only snapshot before billing takes producer locks. */
+  public BillingPrimaryVerification preverifyBillingPrimaryCredential(
+      UUID accountId, String email, String secret) {
+    Account account =
+        accountRepository.findByAccountUuid(accountId).orElseThrow(this::invalidCredentials);
+    requireAuthenticationPersistedIdentity(account);
+    if (!email.equals(EmailCanonicalization.normalize(account.getEmail()))) {
+      throw invalidCredentials();
+    }
+    var challenge =
+        allowsEmailLoginOtp(account)
+            ? accountEmailLoginChallengeRepository.findByAccountId(account.getId()).orElse(null)
+            : null;
+    boolean active = billingOtpActive(challenge, LocalDateTime.now());
+    boolean otpAccepted = active && matchesEmailLoginOtp(challenge, secret);
+    boolean passwordAccepted =
+        allowsPassword(account) && verifyPassword(secret, account.getPasswordHash());
+    return new BillingPrimaryVerification(
+        account, challenge, active, otpAccepted, passwordAccepted);
+  }
+
+  /** Applies an exact, still-current verification in the billing evidence owner's transaction. */
+  @Transactional(
+      propagation = org.springframework.transaction.annotation.Propagation.MANDATORY,
+      noRollbackFor = AuthenticationException.class)
+  public ControlUiPrimaryIdentity applyBillingPrimaryVerification(
+      Account lockedAccount, BillingPrimaryVerification verification) {
+    if (!TransactionSynchronizationManager.isActualTransactionActive()
+        || TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
+      throw new IllegalStateException("Writable Account billing transaction required");
+    }
+    requireAuthenticationPersistedIdentity(lockedAccount);
+    requireAuthenticationEligible(lockedAccount);
+    if (verification == null || !verification.matches(lockedAccount)) {
+      throw new IllegalStateException("Account billing credential changed before retention");
+    }
+    AccountEmailLoginChallenge challenge = null;
+    if (allowsEmailLoginOtp(lockedAccount)) {
+      if (!accountEmailLoginChallengeRepository.tryLockAccountChallenge(lockedAccount.getId())) {
+        throw new org.springframework.dao.CannotAcquireLockException(
+            "Account billing email challenge is busy");
+      }
+      challenge =
+          accountEmailLoginChallengeRepository.findByAccountId(lockedAccount.getId()).orElse(null);
+    }
+    LocalDateTime now = LocalDateTime.now();
+    boolean challengeUnchanged =
+        sameBillingOtpChallenge(verification.challenge, challenge)
+            && verification.activeChallenge == billingOtpActive(challenge, now);
+    if (!challengeUnchanged && !verification.passwordAccepted) {
+      throw new IllegalStateException("Account billing email challenge changed before retention");
+    }
+    if (verification.otpAccepted && challengeUnchanged) {
+      accountEmailLoginChallengeRepository.delete(challenge);
+    } else if (!verification.otpAccepted
+        && challengeUnchanged
+        && challenge != null
+        && (!verification.activeChallenge || !verification.accepted())) {
+      recordFailedEmailLoginAttempt(challenge, now);
+    }
+    if (!verification.accepted()) throw invalidCredentials();
+    return new ControlUiPrimaryIdentity(lockedAccount.getAccountUuid());
+  }
+
+  private static boolean sameBillingOtpChallenge(
+      AccountEmailLoginChallenge verified, AccountEmailLoginChallenge current) {
+    if (verified == null || current == null) return verified == current;
+    return Objects.equals(verified.getId(), current.getId())
+        && Objects.equals(verified.getAccountId(), current.getAccountId())
+        && Objects.equals(verified.getCodeHash(), current.getCodeHash())
+        && Objects.equals(verified.getExpiresAt(), current.getExpiresAt());
+  }
+
+  private static boolean billingOtpActive(AccountEmailLoginChallenge challenge, LocalDateTime now) {
+    return challenge != null
+        && !challenge.getExpiresAt().isBefore(now)
+        && challenge.getInvalidAttemptCount() < EMAIL_LOGIN_OTP_MAX_ATTEMPTS;
+  }
+
+  /** Private credential state tied to one observation. It grants no authority on its own. */
+  public static final class BillingPrimaryVerification {
+    private final Account account;
+    private final AccountEmailLoginChallenge challenge;
+    private final boolean activeChallenge;
+    private final boolean otpAccepted;
+    private final boolean passwordAccepted;
+
+    private BillingPrimaryVerification(
+        Account account,
+        AccountEmailLoginChallenge challenge,
+        boolean activeChallenge,
+        boolean otpAccepted,
+        boolean passwordAccepted) {
+      this.account = account;
+      this.challenge = challenge;
+      this.activeChallenge = activeChallenge;
+      this.otpAccepted = otpAccepted;
+      this.passwordAccepted = passwordAccepted;
+    }
+
+    private boolean accepted() {
+      return otpAccepted || passwordAccepted;
+    }
+
+    private boolean matches(Account current) {
+      return account.getId().equals(current.getId())
+          && account.getAccountUuid().equals(current.getAccountUuid())
+          && account.getAccountUuidProvenance() == current.getAccountUuidProvenance()
+          && Objects.equals(account.getEmail(), current.getEmail())
+          && Objects.equals(account.getLoginAuthModes(), current.getLoginAuthModes())
+          && Objects.equals(account.getPasswordHash(), current.getPasswordHash());
+    }
+  }
+
   private Account lockSelectedAccountForPrimaryAuthentication(String selector) {
     String normalizedSelector = EmailCanonicalization.normalize(selector);
     Account selectedAccount =

@@ -60,12 +60,13 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
  * real Stripe, World hold, protected admission transport, custody or runtime activation is proved.
  */
 class AccountPaidCanonicalFirstJoinPostgresIntegrationTest {
+  @TempDir Path invoiceCheckoutDirectory;
+
   private static final String PREFIX = "paid_first_join_";
   private static final String CALLER = "controlled-paid-join-caller";
   private static final AccountPostgresIntegrationFixture POSTGRES =
       new AccountPostgresIntegrationFixture();
   private final Set<String> schemas = ConcurrentHashMap.newKeySet();
-  @TempDir private Path custodyRoot;
 
   @BeforeAll
   static void start() {
@@ -197,7 +198,9 @@ class AccountPaidCanonicalFirstJoinPostgresIntegrationTest {
         .load()
         .migrate();
     return new Context(
-        CanonicalHostingSubscriptionTestFixture.create(source, custodyRoot), wrongPolicy);
+        CanonicalHostingSubscriptionTestFixture.create(source),
+        wrongPolicy,
+        invoiceCheckoutDirectory);
   }
 
   private static final class Context {
@@ -213,9 +216,13 @@ class AccountPaidCanonicalFirstJoinPostgresIntegrationTest {
     private final StripeHostingSubscriptionObserver.Result observed;
     private final List<Map<String, Object>> paidAuditRows;
 
-    private Context(CanonicalHostingSubscriptionTestFixture.Fixture hosting, boolean wrongPolicy) {
+    private Context(
+        CanonicalHostingSubscriptionTestFixture.Fixture hosting,
+        boolean wrongPolicy,
+        Path invoiceCheckoutDirectory) {
       this.hosting = hosting;
-      var committed = hosting.completeFirstInvoice();
+      var committed =
+          hosting.withCheckoutDirectory(invoiceCheckoutDirectory).completeFirstInvoice();
       assertThat(committed.outcome())
           .isEqualTo(
               net.firedevops.firemud.accountservice.repository
