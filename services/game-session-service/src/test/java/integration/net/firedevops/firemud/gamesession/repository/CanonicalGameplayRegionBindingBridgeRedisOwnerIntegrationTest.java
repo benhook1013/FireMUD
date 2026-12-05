@@ -255,8 +255,13 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
             .applySessionBinding(
                 grant, status, entity, SESSION_ID.toString(), generation, applyDeadline);
         assertThat(appliedCutoffs).hasSize(1);
+        // The bounds preserve the whole window across the local setup and spent budget.
+        // The owner conservatively subtracts the TIME round trip and rounds to milliseconds.
+        long redisTimeSamplingToleranceMillis = 50L;
         assertThat(appliedCutoffs.getFirst())
-            .isBetween(redisBeforeDeadline + 1, redisAfterDeadline + applyWindowMillis);
+            .isBetween(
+                redisBeforeDeadline + applyWindowMillis - redisTimeSamplingToleranceMillis,
+                redisAfterDeadline + applyWindowMillis);
       } finally {
         redis.ownerClient().removeListener(cutoffRecorder);
       }

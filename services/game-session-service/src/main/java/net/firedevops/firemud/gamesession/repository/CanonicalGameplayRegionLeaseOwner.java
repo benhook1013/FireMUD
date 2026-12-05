@@ -504,7 +504,7 @@ final class CanonicalGameplayRegionLeaseOwner {
                 incarnation,
                 preparation,
                 expectedRegionEpoch,
-                prior,
+                currentPredecessor,
                 grant,
                 pinnedTransferCandidate);
         try {
@@ -521,8 +521,9 @@ final class CanonicalGameplayRegionLeaseOwner {
                   handoffDeadline));
           requireSameIncarnation(
               incarnation, readInstallationIncarnation(transferOwner, handoffDeadline, source));
+          pending = refreshPendingPredecessor(pending, handoffDeadline);
           handoffRedisOwner.verifyInitializedTimeline(
-              grant, preparation, prior.lastCommittedTickId());
+              grant, preparation, pending.prior().lastCommittedTickId());
           handoffRedisOwner.requireCurrent(grant);
           pending = qualifyPendingAdvance(pending, handoffRedisOwner, handoffDeadline);
           transferId = ((QualifiedAdvance) pending.advance()).transferId();
@@ -592,8 +593,12 @@ final class CanonicalGameplayRegionLeaseOwner {
       handoffRedisOwner.requireCurrent(grant);
       requireSameIncarnation(
           incarnation, readInstallationIncarnation(transferOwner, handoffDeadline, source));
+      if (pending != null) pending = refreshPendingPredecessor(pending, handoffDeadline);
+      var installationPrior = pending == null ? prior : pending.prior();
       handoffRedisOwner.verifyInitializedTimeline(
-          grant, preparation, prior == null ? -1L : prior.lastCommittedTickId());
+          grant,
+          preparation,
+          installationPrior == null ? -1L : installationPrior.lastCommittedTickId());
 
       if (handoffDeadline != null && handoffDeadline.isExpired()) throw unavailable();
       var prepareCurrentSourceCheck =
@@ -617,7 +622,7 @@ final class CanonicalGameplayRegionLeaseOwner {
             transferOwner.install(
                 transferId,
                 source,
-                prior,
+                installationPrior,
                 grant.tokenCorrelation(),
                 grant.ownerService(),
                 grant.ownerInstanceId(),
@@ -643,7 +648,7 @@ final class CanonicalGameplayRegionLeaseOwner {
                         repository.installOwner(
                             source,
                             expectedRegionEpoch,
-                            prior,
+                            installationPrior,
                             grant.tokenCorrelation(),
                             grant.ownerService(),
                             grant.ownerInstanceId(),
@@ -679,6 +684,19 @@ final class CanonicalGameplayRegionLeaseOwner {
       if (pending == null) throw failure;
       throw new TransferCompletionUnconfirmed(pending, failure);
     }
+  }
+
+  private PendingTransfer refreshPendingPredecessor(
+      PendingTransfer pending, OperationDeadline deadline) {
+    var current =
+        withTransferStatusRepository(
+                statusRepository,
+                pending.transferOwner(),
+                deadline,
+                repository -> repository.find(pending.source()))
+            .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
+    requireCurrentSuccessorOwnerStatus(pending.source(), pending.prior(), current);
+    return pending.withPrior(current);
   }
 
   private PendingTransfer qualifyPendingAdvance(
@@ -742,7 +760,12 @@ final class CanonicalGameplayRegionLeaseOwner {
         current.leaseTokenCorrelation().equals(grant.tokenCorrelation())
             && current.ownerService().equals(grant.ownerService())
             && current.ownerInstanceId().equals(grant.ownerInstanceId());
-    if (!installedForGrant) pending = pinPendingFrozenOriginal(pending, deadline);
+    if (!installedForGrant) {
+      requireCurrentSuccessorOwnerStatus(pending.source(), pending.prior(), current);
+      handoffRedisOwner.verifyInitializedTimeline(
+          grant, pending.preparation(), current.lastCommittedTickId());
+      pending = pinPendingFrozenOriginal(pending.withPrior(current), deadline);
+    }
     var observed = readPendingTransferOriginal(pending, deadline);
     var transferSource = observed.committedSource();
     requireSameSource(
@@ -762,7 +785,7 @@ final class CanonicalGameplayRegionLeaseOwner {
             && advance.transferId() == null
             && !installedForGrant;
     if (pending.advance() instanceof UnqualifiedAdvance || requalifyEmptyAdvance) {
-      if (installedForGrant || !matchesPendingPredecessor(pending, current)) throw unavailable();
+      if (installedForGrant) throw unavailable();
       var qualification =
           pending.advance() instanceof UnqualifiedAdvance
               ? pending
@@ -825,14 +848,6 @@ final class CanonicalGameplayRegionLeaseOwner {
                 : inventory.readFrozenRegionTransferOriginal(frozen));
   }
 
-  private static boolean matchesPendingPredecessor(
-      PendingTransfer pending, CanonicalGameplayRegionRuntimeStatus current) {
-    return CanonicalGameplayRegionOwnerTransferRepository.sourceDigest(
-            pending.source(), pending.prior())
-        .equals(
-            CanonicalGameplayRegionOwnerTransferRepository.sourceDigest(pending.source(), current));
-  }
-
   private Installation finishResumedTransfer(
       PendingTransfer pending,
       CanonicalGameplayRegionRuntimeStatus current,
@@ -859,7 +874,6 @@ final class CanonicalGameplayRegionLeaseOwner {
         transferFreshness = recovered.freshness();
       }
     } else {
-      if (!matchesPendingPredecessor(pending, current)) throw unavailable();
       // Install rechecks the qualified transfer ID, phase and complete inventory before replacing
       // the predecessor. A qualified empty advance follows the ordinary guarded install.
       var installDeadline = renewedInstallationDeadline(deadline);
@@ -888,6 +902,9 @@ final class CanonicalGameplayRegionLeaseOwner {
       var provisionalSource =
           provisionalInstallationSource(
               pending.evidence(), transferSource, transferTopologyCandidate);
+      var installationPrior = refreshPendingPredecessor(pending, installDeadline).prior();
+      installRedisOwner.verifyInitializedTimeline(
+          grant, pending.preparation(), installationPrior.lastCommittedTickId());
       try {
         if (transferId == null) {
           requireSameIncarnation(
@@ -905,7 +922,7 @@ final class CanonicalGameplayRegionLeaseOwner {
                       repository.installOwner(
                           pending.source(),
                           pending.expectedRegionEpoch(),
-                          current,
+                          installationPrior,
                           grant.tokenCorrelation(),
                           grant.ownerService(),
                           grant.ownerInstanceId(),
@@ -918,7 +935,7 @@ final class CanonicalGameplayRegionLeaseOwner {
               transferOwner.install(
                   transferId,
                   pending.source(),
-                  current,
+                  installationPrior,
                   grant.tokenCorrelation(),
                   grant.ownerService(),
                   grant.ownerInstanceId(),
@@ -1398,7 +1415,7 @@ final class CanonicalGameplayRegionLeaseOwner {
     var grantDeadline = renewedInstallationDeadline(transferFreshness);
     renewalOwner.renew(installation.grant, leaseTtl, clock, grantDeadline);
     renewalOwner.requireCurrent(installation.grant);
-    CanonicalGameplayRegionOwnerTransferRepository.requireLive(grantDeadline);
+    requireLiveTransferFreshness(grantDeadline);
     return grantDeadline;
   }
 
@@ -2270,6 +2287,15 @@ final class CanonicalGameplayRegionLeaseOwner {
     }
 
     private PendingTransfer withAdvance(TransferAdvance replacement) {
+      return withAdvanceAndPrior(replacement, prior);
+    }
+
+    private PendingTransfer withPrior(CanonicalGameplayRegionRuntimeStatus predecessor) {
+      return withAdvanceAndPrior(advance, predecessor);
+    }
+
+    private PendingTransfer withAdvanceAndPrior(
+        TransferAdvance replacement, CanonicalGameplayRegionRuntimeStatus predecessor) {
       return new PendingTransfer(
           owner,
           replacement,
@@ -2281,7 +2307,7 @@ final class CanonicalGameplayRegionLeaseOwner {
           incarnation,
           preparation,
           expectedRegionEpoch,
-          prior,
+          predecessor,
           grant,
           transferCandidate);
     }

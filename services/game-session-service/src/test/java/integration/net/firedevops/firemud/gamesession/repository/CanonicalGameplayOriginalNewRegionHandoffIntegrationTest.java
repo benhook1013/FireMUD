@@ -445,7 +445,11 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     assertThat(regionFenceSequence()).isEqualTo(completedFenceSequence);
 
     assertThat(restarted.currentBridgeContext(liveGrantRecovery).status()).isEqualTo(durable);
-    try (var workers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+    var workers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+    try (AutoCloseable stopWorker = () -> {
+      workers.shutdownNow();
+      assertThat(workers.awaitTermination(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+    }) {
       blockPostRenewalRead.set(true);
       var bridge = workers.submit(() -> restarted.currentBridgeContext(liveGrantRecovery));
       try {
@@ -458,6 +462,7 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
       } finally {
         blockPostRenewalRead.set(false);
         releasePostRenewalRead.complete(null);
+        bridge.cancel(true);
       }
     }
     postRenewalReadExited.get(2, java.util.concurrent.TimeUnit.SECONDS);
@@ -796,11 +801,23 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
         .isZero();
     byte[] session = admin.get(ascii(installation.sessionKey()));
 
+    if (fault == EmptyHandoffFault.PREDECESSOR_COMMITS_TICK) {
+      // Redis tick data is already ahead while the predecessor's durable commit is pending.
+      var scope = original.source;
+      admin.hset(
+          ascii(
+              CanonicalGameplayRegionRedisKeys.meta(
+                  scope.tenantId(), scope.gameInstanceId(), scope.regionId())),
+          java.util.Map.of(
+              ascii("current_tick_id"), ascii("0"),
+              ascii("current_tick_state"), ascii("APPLIED"),
+              ascii("current_tick_terminal_at_ms"), ascii(Long.toString(CLOCK.millis()))));
+    }
     admin.pexpire(ascii(original.grant.key()), 0);
     var successor =
         fault == EmptyHandoffFault.NONE
             ? actualTransferHandoff()
-            : recoverEmptyTransfer(original, fault);
+            : exerciseEmptyTransfer(original, fault);
 
     if (fault == EmptyHandoffFault.NONE) {
       assertThat(fixture.dsl().fetchCount(DSL.table("game_session_region_owner_transfer")))
@@ -820,18 +837,35 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
 
   private enum EmptyHandoffFault {
     NONE,
+    PREDECESSOR_COMMITS_TICK,
     BEFORE_INSTALL_COMMIT,
     AFTER_INSTALL_COMMIT
   }
 
-  private CanonicalGameplayRegionLeaseOwner.Installation recoverEmptyTransfer(
+  private CanonicalGameplayRegionLeaseOwner.Installation exerciseEmptyTransfer(
       CanonicalGameplayRegionLeaseOwner.Installation original, EmptyHandoffFault fault)
       throws Exception {
     var statusRepository = new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl());
     var failedOnce = new java.util.concurrent.atomic.AtomicBoolean();
+    var advancedTick = new AtomicBoolean();
     CanonicalGameplayRegionIncarnationSource incarnation =
         scope -> {
           var current = statusRepository.find(original.source).orElseThrow();
+          if (fault == EmptyHandoffFault.PREDECESSOR_COMMITS_TICK
+              && current.executorFence().equals(original.status.executorFence())
+              && admin.get(ascii(original.grant.key())) != null
+              && advancedTick.compareAndSet(false, true)) {
+            var source = original.source;
+            assertThat(
+                    fixture.dsl().execute(
+                        "UPDATE game_session_region_runtime_status"
+                            + " SET last_committed_tick_id = 0, last_committed_tick_batch_id = 'batch-0'"
+                            + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
+                        source.tenantId(),
+                        source.gameInstanceId(),
+                        source.regionId()))
+                .isEqualTo(1);
+          }
           if (fault == EmptyHandoffFault.AFTER_INSTALL_COMMIT
               && current.executorFence().compareTo(original.status.executorFence()) > 0
               && failedOnce.compareAndSet(false, true)) {
@@ -898,6 +932,15 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
                 "controlled-test-image"),
             Duration.ofSeconds(30),
             CLOCK);
+    if (fault == EmptyHandoffFault.PREDECESSOR_COMMITS_TICK) {
+      var installed =
+          owner.installForTransition(
+              null, original.transitionId, original.worldRequest, transfer, deadline());
+      assertThat(advancedTick).isTrue();
+      assertThat(installed.status.lastCommittedTickId()).isZero();
+      assertThat(installed.status.lastCommittedTickBatchId()).isEqualTo("batch-0");
+      return installed;
+    }
     var interrupted =
         org.junit.jupiter.api.Assertions.assertThrows(
             CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed.class,
@@ -927,7 +970,20 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
       assertThat(regionFenceSequence()).isEqualTo(fenceSequence + 1);
       fenceSequence++;
     }
+    byte[] successorLeaseKey = ascii(original.grant.key());
+    byte[] retainedGrant = null;
+    long retainedExpiry = 0L;
+    if (fault == EmptyHandoffFault.AFTER_INSTALL_COMMIT) {
+      retainedGrant = admin.get(successorLeaseKey);
+      retainedExpiry = admin.pexpiretime(successorLeaseKey);
+      assertThat(retainedGrant).isNotEmpty();
+      assertThat(retainedExpiry).isGreaterThan(CLOCK.millis());
+    }
     var successor = owner.resumeCompletedTransfer(interrupted, deadline());
+    if (fault == EmptyHandoffFault.AFTER_INSTALL_COMMIT) {
+      assertThat(admin.get(successorLeaseKey)).containsExactly(retainedGrant);
+      assertThat(admin.pexpiretime(successorLeaseKey)).isEqualTo(retainedExpiry);
+    }
     if (fault == EmptyHandoffFault.BEFORE_INSTALL_COMMIT) {
       assertThat(successor.status.executorFence()).isGreaterThan(installed.executorFence());
       assertThat(regionFenceSequence()).isEqualTo(fenceSequence + 1);

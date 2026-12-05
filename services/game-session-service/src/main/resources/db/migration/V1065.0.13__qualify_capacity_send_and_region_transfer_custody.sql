@@ -281,14 +281,16 @@ BEGIN
         -- The transition lock and active-budget check may outlast the original send window.
         checked_at := clock_timestamp();
         IF OLD.account_send_evidence_expires_at <= checked_at THEN
+            NEW.account_send_state := 'RELEASED_UNSENT';
             IF OLD.account_send_state='UNCLAIMED' THEN
                 -- The send window closed while authorization held the row. Persist its
                 -- terminal release in the same statement so the owner cannot return a claim.
-                NEW.account_send_state := 'RELEASED_UNSENT';
                 NEW.account_unsent_released_at := checked_at;
-                RETURN NEW;
+            ELSE
+                -- Preserve the earlier release and make the later expiry observation terminal.
+                NEW.account_send_expiry_confirmed_at := checked_at;
             END IF;
-            RAISE EXCEPTION 'Capacity send requires still-current original evidence' USING ERRCODE='23514';
+            RETURN NEW;
         END IF;
         RETURN NEW;
     END IF;

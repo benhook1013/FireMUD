@@ -559,7 +559,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
     var issuerOpen = readIssuerOpen(source, currentOpen);
     var regionCurrent =
         regionBridge.revalidateOriginalNewFinalBinding(
-            privateRegionInstallation, source, currentOpen);
+            privateRegionInstallation, source, currentOpen, clock);
     return new Currentness(accountOpen, issuerOpen, regionCurrent);
   }
 

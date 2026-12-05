@@ -1571,7 +1571,13 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               sql ->
                   assertThat(sql)
                       .contains("UNIQUE", "(execution_digest)")
-                      .endsWith("WHERE (fence_dispatch_id IS NOT NULL)"));
+                      .endsWith("WHERE (fence_dispatch_id IS NOT NULL)"))
+          .hasEntrySatisfying(
+              "gs_region_fence_receipt_execution",
+              sql ->
+                  assertThat(sql)
+                      .contains("(execution_digest)")
+                      .endsWith("WHERE (fence_readback IS NOT NULL)"));
       assertThat(current.constraints())
           .containsEntry(
               "game_session_region_owner_transfer_item.gs_region_fence_receipt_dispatch_incarnation",
@@ -1990,8 +1996,10 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           .containsKeys(
               "game_session_canonical_binding_transition.gs_original_capacity_abort_guard",
               "game_session_region_owner_transfer_item.gs_region_dispatch_prepare_guard",
-              "game_session_region_owner_transfer_item.gs_region_dispatch_apply_guard",
-              "game_session_region_owner_transfer_item.gs_region_active_predecessor_guard");
+              "game_session_region_owner_transfer_item.gs_region_dispatch_apply_guard")
+          .hasEntrySatisfying(
+              "game_session_region_owner_transfer_item.gs_region_active_predecessor_guard",
+              guard -> assertThat(guard).endsWith(":O"));
       assertThat(f.count(EPOCHS)).isEqualTo(priorEpoch + 1);
       assertThat(f.evidence(original.request())).isEqualTo(evidence);
       assertThatThrownBy(() -> f.owner().readExact(original.request()))

@@ -310,6 +310,35 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
+  void finalRegionProofDoesNotReadEntityAfterTheRetainedWallExpiry(boolean expiresAfterFirstRead)
+      throws Exception {
+    var committed = commitOriginalForRegionProof();
+    var now = new AtomicReference<>(CLOCK.instant());
+    var wallClock = mock(Clock.class);
+    when(wallClock.instant()).thenAnswer(ignored -> now.get());
+    var wallExpiry = now.get().plusSeconds(4);
+    var deadline =
+        OperationDeadline.start(wallClock, Long.MAX_VALUE).withWallLimit(wallClock, wallExpiry);
+    var entityReads = new AtomicInteger();
+    sources.beforeEntityReply =
+        () -> {
+          entityReads.incrementAndGet();
+          if (expiresAfterFirstRead) now.set(wallExpiry);
+        };
+    if (!expiresAfterFirstRead) now.set(wallExpiry);
+
+    assertThatThrownBy(() ->
+            regionBinding
+                .owner()
+                .revalidateOriginalNewFinalBinding(
+                    regionBinding.installation(), committed, deadline, wallClock))
+        .isInstanceOf(RuntimeException.class);
+    assertThat(entityReads).hasValue(expiresAfterFirstRead ? 1 : 0);
+    assertThat(deadline.isExpired()).isFalse();
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
   void finalRegionProofRefusesLossOfAuthorityDuringSecondEntityReadAndKeepsReceipt(
       boolean pauseWithLiveGrant) throws Exception {
     var committed = commitOriginalForRegionProof();
@@ -343,7 +372,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
             regionBinding
                 .owner()
                 .revalidateOriginalNewFinalBinding(
-                    installation, committed, OperationDeadline.start(CLOCK, deadline())))
+                    installation, committed, OperationDeadline.start(CLOCK, deadline()), CLOCK))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage(
             pauseWithLiveGrant
@@ -491,7 +520,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                 .revalidateOriginalNewFinalBinding(
                     regionBinding.installation(),
                     source,
-                    OperationDeadline.start(CLOCK, deadline()));
+                    OperationDeadline.start(CLOCK, deadline()),
+                    CLOCK);
         assertThat(currentness.proof()).isNotNull();
         assertThat(currentness.grantDeadline().isExpired()).isFalse();
         assertThat(background.availablePermits()).isZero();
@@ -535,7 +565,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                       .revalidateOriginalNewFinalBinding(
                           regionBinding.installation(),
                           source,
-                          OperationDeadline.start(CLOCK, wallCutoff).withLimit(cutoff));
+                          OperationDeadline.start(CLOCK, wallCutoff).withLimit(cutoff),
+                          CLOCK);
                 } finally {
                   remainingAtReturn.set(cutoff.timeRemaining(TimeUnit.MILLISECONDS));
                   var worldDeadline = sources.dispatchedWorldReadDeadline;

@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledExecutorService;
@@ -38,6 +39,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import javax.sql.DataSource;
 import net.firedevops.firemud.accountservice.entity.Account;
 import net.firedevops.firemud.accountservice.repository.AccountCanonicalRuntimeMembershipSnapshotRepository;
@@ -65,6 +67,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionStatus;
@@ -247,6 +250,35 @@ class AccountTenantCapacityOwnerTest {
     }
     verify(connection).rollback();
     verifyNoInteractions(f.dsl, f.accounts, f.memberships, f.issuances, f.scopes);
+  }
+
+  @Test
+  void failedRetainedAdmissionReadReturnsItsPermitBeforePublishing() {
+    var slots =
+        (Semaphore) ReflectionTestUtils.getField(
+            AccountTenantCapacityOwner.class, "RETAINED_ADMISSION_READ_SLOTS");
+    assertThat(slots).isNotNull();
+    int availableBeforeRead = slots.availablePermits();
+    var availableAtPublication = new AtomicInteger();
+    var result =
+        new CompletableFuture<Object>() {
+          @Override
+          public boolean completeExceptionally(Throwable failure) {
+            availableAtPublication.set(slots.availablePermits());
+            return super.completeExceptionally(failure);
+          }
+        };
+    var failure = new IllegalStateException("Retained read transaction failed");
+    Supplier<Object> transaction = () -> {
+      throw failure;
+    };
+
+    ReflectionTestUtils.invokeMethod(
+        AccountTenantCapacityOwner.class, "startRetainedAdmissionRead", Context.ROOT, result,
+        transaction);
+
+    assertThatThrownBy(() -> result.get(5, TimeUnit.SECONDS)).hasCause(failure);
+    assertThat(availableAtPublication).hasValue(availableBeforeRead);
   }
 
   @Test

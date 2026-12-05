@@ -247,8 +247,9 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     return observeForInitialAccountBarrier(originalRequestId, null);
   }
 
-  boolean isObservationWallCutoffExpired(long expiresAtEpochMillis) {
-    return clock.millis() >= expiresAtEpochMillis;
+  boolean isObservationWallWindowInvalid(long issuedAtEpochMillis, long expiresAtEpochMillis) {
+    long now = clock.millis();
+    return now < issuedAtEpochMillis || now >= expiresAtEpochMillis;
   }
 
   VerifiedIncarnation observeForInitialAccountBarrier(

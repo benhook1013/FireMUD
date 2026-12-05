@@ -1148,7 +1148,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       byte[] retainedMeta = redis.admin().dump(metaKey);
       assertThat(redis.admin().pexpire(leaseKey, 0)).isTrue();
       arguments[2] = ascii("dddddddd-dddd-4ddd-8ddd-dddddddddddd");
-      arguments[7] = ascii("0");
+      arguments[8] = ascii("0");
       arguments[9] = ascii(Long.toString(redisTimeMillis(redis.admin()) + 10_000L));
       Long retainedWithoutLease =
           redis.admin().eval(script, ScriptOutputType.INTEGER, keys, arguments);

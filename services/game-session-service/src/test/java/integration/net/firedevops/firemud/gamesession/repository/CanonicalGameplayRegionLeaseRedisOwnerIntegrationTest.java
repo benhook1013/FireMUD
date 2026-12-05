@@ -371,8 +371,17 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
 
         // Freshness now outlives the operation. The Redis projection must use the other bound.
         long shortHandoffMillis = 1_000;
+        freshnessElapsedNanos.set(0L);
         var shortHandoff =
-            OperationDeadline.start(freshnessClock, freshnessClock.millis() + shortHandoffMillis);
+            java.util.Objects.requireNonNull(
+                    org.springframework.test.util.ReflectionTestUtils
+                        .<OperationDeadline>invokeMethod(
+                            OperationDeadline.class, "testing", freshnessTicker))
+                .withWallLimit(freshnessClock, freshnessClock.millis() + shortHandoffMillis);
+        freshnessElapsedNanos.set(TimeUnit.MILLISECONDS.toNanos(250));
+        long remainingHandoffMillis =
+            TimeUnit.NANOSECONDS.toMillis(shortHandoff.remainingNanos());
+        assertThat(remainingHandoffMillis).isEqualTo(750L);
         var longerFreshness =
             OperationDeadline.start(freshnessClock, freshnessClock.millis() + handoffMillis);
         assertThat(longerFreshness.remainingNanos())
@@ -384,7 +393,7 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         assertThat(ownerTimes).hasSize(precedingSamples + 1);
         sampledRedisTime = ownerTimes.getLast();
         assertThat(cutoffs.getLast())
-            .isBetween(sampledRedisTime + 1, sampledRedisTime + shortHandoffMillis);
+            .isBetween(sampledRedisTime + 1, sampledRedisTime + remainingHandoffMillis);
         assertThat(redis.admin().pttl(leaseKey)).isGreaterThan(75_000);
       } finally {
         redis.ownerClient().removeListener(cutoffRecorder);

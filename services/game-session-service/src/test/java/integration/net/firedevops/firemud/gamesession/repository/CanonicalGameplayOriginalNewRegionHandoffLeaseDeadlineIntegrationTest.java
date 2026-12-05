@@ -1535,11 +1535,15 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                 calls,
                 redisReply,
                 dispatchedAt));
+    var worker = Executors.newVirtualThreadPerTaskExecutor();
     try (var credential =
             new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
         var raw = credential.template();
         var template = raw.bindCapacityExecution(controlledCapacity);
-        var worker = Executors.newSingleThreadExecutor()) {
+        AutoCloseable stopWorker = () -> {
+          worker.shutdownNow();
+          assertThat(worker.awaitTermination(2, TimeUnit.SECONDS)).isTrue();
+        }) {
       var account = controlledAccountOpen();
       var issuer = issuerOpen();
       long frozenDeadline = CLOCK.millis() + 5000L;
@@ -1608,8 +1612,8 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
             .containsExactly(ascii("FENCED_INDETERMINATE"));
       } finally {
         cancelled.set(true);
-        old.cancel(true);
         release.countDown();
+        old.cancel(true);
       }
     }
   }

@@ -2510,6 +2510,39 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
   }
 
   @Test
+  void callerWaitUsesTheShorterRetainedWallTimeWhileTheWorkerIsBlocked() throws Exception {
+    var entered = new CountDownLatch(1);
+    var release = new CompletableFuture<Void>();
+    var cutoff = CLOCK.instant().plusSeconds(4);
+    var deadline = testDeadline(() -> 0L).withWallLimit(CLOCK, cutoff);
+    Clock steppedClock = mock(Clock.class);
+    when(steppedClock.instant())
+        .thenAnswer(ignored -> {
+          assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+          return cutoff.minusMillis(50);
+        });
+    var result =
+        CompletableFuture.runAsync(() ->
+            assertThatThrownBy(() ->
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+                        steppedClock, deadline, budget -> {
+                          entered.countDown();
+                          release.join();
+                          return "late";
+                        }))
+                .isInstanceOf(
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class));
+
+    try {
+      assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+      result.get(2, TimeUnit.SECONDS);
+      assertThat(deadline.isExpired()).isFalse();
+    } finally {
+      release.complete(null);
+    }
+  }
+
+  @Test
   void scopedStatementRefusesDriverEntryAfterRetainedWallExpiry() throws Exception {
     ConnectionProvider provider = mock();
     PreparedStatement statement = mock();

@@ -176,10 +176,9 @@ final class CanonicalGameplayRegionBindingBridgeOwner {
           CanonicalGameplayRegionLeaseOwner.Installation installation,
           CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
               finalAdmissionSource) {
+    Clock clock = Clock.systemUTC();
     return revalidateOriginalNewFinalBinding(
-        installation,
-        finalAdmissionSource,
-        OperationDeadline.start(Clock.systemUTC(), Long.MAX_VALUE));
+        installation, finalAdmissionSource, OperationDeadline.start(clock, Long.MAX_VALUE), clock);
   }
 
   CanonicalGameplayRegionLeaseOwner.OriginalNewFinalBindingCurrentness
@@ -187,18 +186,19 @@ final class CanonicalGameplayRegionBindingBridgeOwner {
           CanonicalGameplayRegionLeaseOwner.Installation installation,
           CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
               finalAdmissionSource,
-          OperationDeadline operation) {
+          OperationDeadline operation,
+          Clock clock) {
     Objects.requireNonNull(installation, "installation");
     Objects.requireNonNull(finalAdmissionSource, "finalAdmissionSource");
     CanonicalGameplayRuntimeActorReference before =
-        readReference(installation.worldRequest, operation.toGrpcDeadline());
+        readReference(installation.worldRequest, operation.toGrpcDeadline(clock));
     var currentness =
         regionLeaseOwner.revalidateOriginalNewFinalBinding(
             installation, finalAdmissionSource, before, operation);
     var freshness = currentness.grantDeadline();
     OperationDeadline readback = freshness == null ? operation : operation.withLimit(freshness);
     CanonicalGameplayRuntimeActorReference after =
-        readReference(installation.worldRequest, readback.toGrpcDeadline());
+        readReference(installation.worldRequest, readback.toGrpcDeadline(clock));
     if (!sameReference(before, after)
         || !currentness.proof().matchesCurrentEntityReference(after)) {
       throw unavailable();
