@@ -427,7 +427,11 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
   @ParameterizedTest
   @ValueSource(
       strings = {
-        "live", "redis wait", "final wall expiry", "final wall rewind", "second observation expiry",
+        "live",
+        "redis wait",
+        "final wall expiry",
+        "final wall rewind",
+        "second observation expiry",
         "read and close fail"
       })
   @SuppressWarnings({"unchecked", "rawtypes"})
@@ -547,9 +551,10 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     var readFailure = new AssertionError("Controlled Redis read failure");
     var closeFailure = new IllegalStateException("Controlled Redis close failure");
     if (readAndCloseFail) {
-      doAnswer(ignored -> {
-            throw closeFailure;
-          })
+      doAnswer(
+              ignored -> {
+                throw closeFailure;
+              })
           .when(connection)
           .close();
     }
@@ -582,10 +587,12 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     }
     if (readAndCloseFail) {
       assertThatThrownBy(() -> proofFuture.get(5, TimeUnit.SECONDS))
-          .isInstanceOfSatisfying(ExecutionException.class, failure -> {
-            assertThat(failure.getCause()).isSameAs(readFailure);
-            assertThat(readFailure.getSuppressed()).containsExactly(closeFailure);
-          });
+          .isInstanceOfSatisfying(
+              ExecutionException.class,
+              failure -> {
+                assertThat(failure.getCause()).isSameAs(readFailure);
+                assertThat(readFailure.getSuppressed()).containsExactly(closeFailure);
+              });
       return;
     }
     var proof = proofFuture.get(5, TimeUnit.SECONDS);

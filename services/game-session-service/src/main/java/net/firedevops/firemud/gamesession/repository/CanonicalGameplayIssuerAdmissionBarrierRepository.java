@@ -322,7 +322,8 @@ final class CanonicalGameplayIssuerAdmissionBarrierRepository
               initializer.operationId(),
               ISSUER);
       var retained =
-          readFrozenInitializer(transaction, saved, prepared.assignment(), anchor, control, current);
+          readFrozenInitializer(
+              transaction, saved, prepared.assignment(), anchor, control, current);
       if (confirmedOnly) {
         if (!"OPEN_CONFIRMED".equals(saved.get("initialization_state", String.class))) {
           throw conflict("The exact issuer OPEN readback is not retained");

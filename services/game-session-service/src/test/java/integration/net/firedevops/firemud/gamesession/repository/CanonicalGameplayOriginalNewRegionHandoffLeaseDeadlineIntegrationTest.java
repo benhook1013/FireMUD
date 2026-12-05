@@ -1540,10 +1540,11 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
             new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
         var raw = credential.template();
         var template = raw.bindCapacityExecution(controlledCapacity);
-        AutoCloseable stopWorker = () -> {
-          worker.shutdownNow();
-          assertThat(worker.awaitTermination(2, TimeUnit.SECONDS)).isTrue();
-        }) {
+        AutoCloseable stopWorker =
+            () -> {
+              worker.shutdownNow();
+              assertThat(worker.awaitTermination(2, TimeUnit.SECONDS)).isTrue();
+            }) {
       var account = controlledAccountOpen();
       var issuer = issuerOpen();
       long frozenDeadline = CLOCK.millis() + 5000L;

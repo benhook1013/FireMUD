@@ -446,10 +446,11 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
 
     assertThat(restarted.currentBridgeContext(liveGrantRecovery).status()).isEqualTo(durable);
     var workers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
-    try (AutoCloseable stopWorker = () -> {
-      workers.shutdownNow();
-      assertThat(workers.awaitTermination(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
-    }) {
+    try (AutoCloseable stopWorker =
+        () -> {
+          workers.shutdownNow();
+          assertThat(workers.awaitTermination(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        }) {
       blockPostRenewalRead.set(true);
       var bridge = workers.submit(() -> restarted.currentBridgeContext(liveGrantRecovery));
       try {
@@ -857,13 +858,15 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
               && advancedTick.compareAndSet(false, true)) {
             var source = original.source;
             assertThat(
-                    fixture.dsl().execute(
-                        "UPDATE game_session_region_runtime_status"
-                            + " SET last_committed_tick_id = 0, last_committed_tick_batch_id = 'batch-0'"
-                            + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
-                        source.tenantId(),
-                        source.gameInstanceId(),
-                        source.regionId()))
+                    fixture
+                        .dsl()
+                        .execute(
+                            "UPDATE game_session_region_runtime_status"
+                                + " SET last_committed_tick_id = 0, last_committed_tick_batch_id = 'batch-0'"
+                                + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
+                            source.tenantId(),
+                            source.gameInstanceId(),
+                            source.regionId()))
                 .isEqualTo(1);
           }
           if (fault == EmptyHandoffFault.AFTER_INSTALL_COMMIT
