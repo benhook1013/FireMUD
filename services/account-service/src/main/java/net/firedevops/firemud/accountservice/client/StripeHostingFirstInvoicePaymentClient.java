@@ -15,6 +15,7 @@ import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimBearerBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimTransportBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.CommandClaim;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch;
@@ -244,12 +245,11 @@ public final class StripeHostingFirstInvoicePaymentClient {
             && expected.paymentIntentId().equals(intent.getId())
             && expected.providerCustomerId().equals(intent.getCustomer())
             && (expected.providerPaymentMethodId().equals(intent.getPaymentMethod())
-                || (allowUnassignedIntent
-                    && intent.getPaymentMethod() == null
-                    && intent.getLatestCharge() == null))
+                || (allowUnassignedIntent && intent.getPaymentMethod() == null))
             && Boolean.valueOf(expected.livemode()).equals(intent.getLivemode())
             && "automatic".equals(intent.getConfirmationMethod())
             && "canceled".equals(intent.getStatus())
+            && intent.getLatestCharge() == null
             && Long.valueOf(expected.amount()).equals(intent.getAmount())
             && Long.valueOf(0).equals(intent.getAmountReceived())
             && expected.currency().equals(intent.getCurrency()));
@@ -315,6 +315,9 @@ public final class StripeHostingFirstInvoicePaymentClient {
       Instant bearerExpiresAt;
       try {
         bearerExpiresAt = Objects.requireNonNull(authorizeDispatch.apply(claim));
+      } catch (ClaimBearerBudgetRefused refused) {
+        refused.requireClaim(claim);
+        return Handoff.authorizedNotConfirmed();
       } catch (ClaimTransportBudgetRefused refused) {
         Instant observedAt = refused.observedAtFor(claim);
         if (!observedAt.isBefore(dispatch.validUntil())) {

@@ -1287,14 +1287,18 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
         c.dsl.fetchSingle(credentialRead, evidenceId).get("image", String.class);
     assertThat(replayCredential).isNotNull();
     c.migrateToLatest();
-    assertThat(
-            c.dsl
-                .fetchSingle(
-                    "SELECT convalidated FROM pg_constraint WHERE conrelid = "
-                        + "'account_recent_reauthentication_evidence'::regclass AND conname = ?",
-                    "account_recent_reauthentication_billing_context_non_nil_ids")
-                .get("convalidated", Boolean.class))
-        .isFalse();
+    Record billingContextGuard =
+        c.dsl.fetchSingle(
+            "SELECT convalidated, pg_get_constraintdef(oid) AS definition FROM pg_constraint "
+                + "WHERE conrelid = 'account_recent_reauthentication_evidence'::regclass "
+                + "AND conname = ?",
+            "account_recent_reauthentication_billing_context_non_nil_ids");
+    assertThat(billingContextGuard.get("convalidated", Boolean.class)).isFalse();
+    assertThat(billingContextGuard.get("definition", String.class))
+        .contains("billing_context_digest IS NULL")
+        .contains("billing_context_subscription_id")
+        .contains("billing_context_original_request_id")
+        .contains("billing_context_authorization_request_id");
     assertThat(c.dsl.fetchSingle(credentialRead, evidenceId).get("image", String.class))
         .isEqualTo(replayCredential);
     assertHistoricalEvidence(c, evidenceId, original);
@@ -1715,50 +1719,84 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
             binding,
             account.getEmail(),
             PASSWORD);
-    Supplier<AccountRecentReauthenticationEvidence> replayBilling =
-        () ->
-            c.service.reauthenticateAndBindBilling(
-                request, actors, "controlled-bearer", policy -> {}, evidence -> {});
-    var original = replayBilling.get();
+    java.util.function.Function<AccountControlUiActorService, AccountRecentReauthenticationEvidence>
+        replayBilling =
+            workerActors ->
+                c.service.reauthenticateAndBindBilling(
+                    request, workerActors, "controlled-bearer", policy -> {}, evidence -> {});
+    var original = replayBilling.apply(actors);
     Record retained = c.evidenceRow(original.evidenceId());
     var executor = Executors.newFixedThreadPool(2);
+    var firstPid = new AtomicInteger();
+    var secondPid = new AtomicInteger();
+    var firstActors = controlledBillingActors(c, account, () -> firstPid.set(c.pid()));
+    var secondActors = controlledBillingActors(c, account, () -> secondPid.set(c.pid()));
     try {
       var replays =
           c.tx(() -> {
+            int holderPid = c.pid();
             // The first replay takes the Account lock before waiting for the request lock.
             // The second must queue behind that first replay's Account lock.
             c.evidenceRepository.lockRequest(original.requestId());
-            var first = java.util.concurrent.CompletableFuture.supplyAsync(replayBilling, executor);
+            var first =
+                java.util.concurrent.CompletableFuture.supplyAsync(
+                    () -> replayBilling.apply(firstActors), executor);
             var second =
-                java.util.concurrent.CompletableFuture.supplyAsync(replayBilling, executor);
+                java.util.concurrent.CompletableFuture.supplyAsync(
+                    () -> replayBilling.apply(secondActors), executor);
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            long waiting = 0;
-            while (waiting < 2 && System.nanoTime() < deadline) {
+            boolean exactWaitsObserved = false;
+            while (!exactWaitsObserved && System.nanoTime() < deadline) {
               if (first.isDone() || second.isDone()) {
                 if (first.isDone()) first.join();
                 if (second.isDone()) second.join();
                 throw new AssertionError(
                     "Billing replay returned before the request lock released");
               }
-              waiting =
-                  c.dsl
-                      .fetchSingle(
-                          """
-                          WITH RECURSIVE blocked(pid) AS (
-                            SELECT pg_backend_pid()
-                            UNION
-                            SELECT waiting.pid
-                            FROM (SELECT DISTINCT pid FROM pg_locks WHERE NOT granted) waiting
-                            JOIN blocked holder ON holder.pid = ANY(pg_blocking_pids(waiting.pid))
-                          )
-                          SELECT count(*) - 1 FROM blocked
-                          """)
-                      .get(0, Long.class);
-              if (waiting < 2) {
+              if (firstPid.get() > 0 && secondPid.get() > 0) {
+                boolean firstBlockedByHolder =
+                    Boolean.TRUE.equals(
+                        c.dsl
+                            .fetchSingle(
+                                "SELECT ? = ANY(pg_blocking_pids(?)) AS blocked",
+                                holderPid,
+                                firstPid.get())
+                            .get("blocked", Boolean.class));
+                boolean secondBlockedByFirst =
+                    Boolean.TRUE.equals(
+                        c.dsl
+                            .fetchSingle(
+                                "SELECT ? = ANY(pg_blocking_pids(?)) AS blocked",
+                                firstPid.get(),
+                                secondPid.get())
+                            .get("blocked", Boolean.class));
+                boolean secondBlockedByHolder =
+                    Boolean.TRUE.equals(
+                        c.dsl
+                            .fetchSingle(
+                                "SELECT ? = ANY(pg_blocking_pids(?)) AS blocked",
+                                holderPid,
+                                secondPid.get())
+                            .get("blocked", Boolean.class));
+                boolean firstBlockedBySecond =
+                    Boolean.TRUE.equals(
+                        c.dsl
+                            .fetchSingle(
+                                "SELECT ? = ANY(pg_blocking_pids(?)) AS blocked",
+                                secondPid.get(),
+                                firstPid.get())
+                            .get("blocked", Boolean.class));
+                exactWaitsObserved =
+                    (firstBlockedByHolder && secondBlockedByFirst)
+                        || (secondBlockedByHolder && firstBlockedBySecond);
+              }
+              if (!exactWaitsObserved) {
                 java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
               }
             }
-            assertThat(waiting).as("replays queued behind the original request lock").isEqualTo(2L);
+            assertThat(exactWaitsObserved)
+                .as("the two replay backends wait behind this fixture's retained request lock")
+                .isTrue();
             return List.of(first, second);
           });
       for (var replay : replays) {
@@ -1773,6 +1811,110 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
         .isEqualTo(1L);
     assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_replay_failures"))
         .isZero();
+  }
+
+  @Test
+  void competingFreshOtpBillingRequestsRetainOnlyTheWinnerProof() throws Exception {
+    Context c = context();
+    Account account = c.account("EMAIL_OTP");
+    AccountEmailLoginChallenge challenge = c.challenge(account);
+    installBillingPolicy(c);
+    c.clock.set(BASE);
+    var primaryAuthentication =
+        (AccountServiceImpl)
+            org.springframework.test.util.ReflectionTestUtils.getField(
+                c.service, "primaryAuthentication");
+    var observedPrimaryAuthentication = org.mockito.Mockito.spy(primaryAuthentication);
+    org.springframework.test.util.ReflectionTestUtils.setField(
+        c.service, "primaryAuthentication", observedPrimaryAuthentication);
+    var successfulOtpPreverifications = new CountDownLatch(2);
+    org.mockito.Mockito.doAnswer(
+            call -> {
+              Object verification = call.callRealMethod();
+              assertThat(
+                      org.springframework.test.util.ReflectionTestUtils.getField(
+                          verification, "otpAccepted"))
+                  .isEqualTo(true);
+              successfulOtpPreverifications.countDown();
+              awaitLatch(successfulOtpPreverifications);
+              return verification;
+            })
+        .when(observedPrimaryAuthentication)
+        .preverifyBillingPrimaryCredential(account.getAccountUuid(), account.getEmail(), OTP);
+    var actors = controlledBillingActors(c, account);
+    UUID subscriptionId = UUID.randomUUID();
+    UUID firstRequestId = UUID.randomUUID();
+    UUID firstOperationId = UUID.randomUUID();
+    UUID secondRequestId = UUID.randomUUID();
+    UUID secondOperationId = UUID.randomUUID();
+    assertThat(firstRequestId).isNotEqualTo(secondRequestId);
+    assertThat(firstOperationId).isNotEqualTo(secondOperationId);
+    var firstBinding = billingContext(account, subscriptionId, firstOperationId, firstOperationId);
+    var secondBinding =
+        billingContext(account, subscriptionId, secondOperationId, secondOperationId);
+    var firstRequest = billingRequest(account, firstRequestId, firstOperationId, firstBinding);
+    var secondRequest = billingRequest(account, secondRequestId, secondOperationId, secondBinding);
+    var boundEvidence = new java.util.concurrent.ConcurrentHashMap<UUID, UUID>();
+    java.util.function.BiFunction<
+            AccountRecentReauthenticationService.Request, UUID, BillingAttempt>
+        submitBilling =
+            (request, requestId) -> {
+              try {
+                return new BillingAttempt(
+                    c.service.reauthenticateAndBindBilling(
+                        request,
+                        actors,
+                        "controlled-bearer",
+                        policy -> {},
+                        retained -> boundEvidence.put(requestId, retained.evidenceId())),
+                    null);
+              } catch (RuntimeException failure) {
+                return new BillingAttempt(null, failure);
+              }
+            };
+    var executor = Executors.newFixedThreadPool(2);
+    try {
+      var firstWorker = executor.submit(() -> submitBilling.apply(firstRequest, firstRequestId));
+      var secondWorker = executor.submit(() -> submitBilling.apply(secondRequest, secondRequestId));
+      BillingAttempt first = firstWorker.get(10, TimeUnit.SECONDS);
+      BillingAttempt second = secondWorker.get(10, TimeUnit.SECONDS);
+      List<BillingAttempt> winners =
+          List.of(first, second).stream().filter(attempt -> attempt.evidence() != null).toList();
+      List<BillingAttempt> losers =
+          List.of(first, second).stream().filter(attempt -> attempt.failure() != null).toList();
+      assertThat(winners).hasSize(1);
+      assertThat(losers).hasSize(1);
+      assertThat(losers.getFirst().failure())
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Account billing email challenge changed before retention");
+      assertThat(successfulOtpPreverifications.getCount()).isZero();
+
+      var winner = winners.getFirst().evidence();
+      assertThat(winner.accountId()).isEqualTo(account.getAccountUuid());
+      assertThat(winner.purpose()).isEqualTo(AccountRecentReauthenticationPolicy.BILLING_PURPOSE);
+      assertThat(winner.issuedAt()).isEqualTo(BASE);
+      assertThat(winner.billingContext()).isIn(firstBinding, secondBinding);
+      UUID winningRequestId = winner.requestId();
+      UUID losingRequestId =
+          winningRequestId.equals(firstRequestId) ? secondRequestId : firstRequestId;
+      UUID losingOperationId =
+          winningRequestId.equals(firstRequestId) ? secondOperationId : firstOperationId;
+      assertThat(boundEvidence).containsOnlyKeys(winningRequestId);
+      assertThat(boundEvidence.get(winningRequestId)).isEqualTo(winner.evidenceId());
+      var retainedWinner =
+          c.tx(() -> c.evidenceRepository.findByRequest(winningRequestId)).orElseThrow();
+      assertThat(retainedWinner).usingRecursiveComparison().isEqualTo(winner);
+      assertThat(c.tx(() -> c.evidenceRepository.findByRequest(losingRequestId))).isEmpty();
+      assertThat(c.tx(() -> c.evidenceRepository.findByCreationOperation(losingOperationId)))
+          .isEmpty();
+      assertThat(c.challenges.findByAccountId(account.getId())).isEmpty();
+      assertThat(challenge.getCodeHash()).isNotBlank();
+      assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_evidence"))
+          .isEqualTo(1L);
+    } finally {
+      executor.shutdownNow();
+      assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+    }
   }
 
   @Test
@@ -2172,6 +2314,11 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
   }
 
   private static AccountControlUiActorService controlledBillingActors(Context c, Account account) {
+    return controlledBillingActors(c, account, () -> {});
+  }
+
+  private static AccountControlUiActorService controlledBillingActors(
+      Context c, Account account, Runnable beforeActor) {
     var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
     when(actor.accountId()).thenReturn(account.getAccountUuid());
     var actors = mock(AccountControlUiActorService.class);
@@ -2179,9 +2326,41 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
         .thenAnswer(call -> {
           java.util.function.Function<AccountControlUiActorService.AccountAuthenticatedActor, ?>
               action = call.getArgument(1);
-          return c.tx(() -> action.apply(actor));
+          return c.tx(() -> {
+            beforeActor.run();
+            return action.apply(actor);
+          });
         });
     return actors;
+  }
+
+  private static AccountRecentReauthenticationEvidence.BillingContext billingContext(
+      Account account, UUID subscriptionId, UUID originalRequestId, UUID authorizationRequestId) {
+    return new AccountRecentReauthenticationEvidence.BillingContext(
+        account.getAccountUuid(),
+        subscriptionId,
+        originalRequestId,
+        "sha256:" + "d".repeat(64),
+        1L,
+        BASE.plusSeconds(60),
+        authorizationRequestId,
+        0L,
+        AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose.INITIAL_CONFIRMATION);
+  }
+
+  private static AccountRecentReauthenticationService.Request billingRequest(
+      Account account,
+      UUID requestId,
+      UUID operationId,
+      AccountRecentReauthenticationEvidence.BillingContext binding) {
+    return new AccountRecentReauthenticationService.Request(
+        requestId,
+        account.getAccountUuid(),
+        AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
+        operationId,
+        binding,
+        account.getEmail(),
+        OTP);
   }
 
   private static void installBillingPolicy(Context c) {
@@ -2427,4 +2606,7 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
       return instant;
     }
   }
+
+  private record BillingAttempt(
+      AccountRecentReauthenticationEvidence evidence, RuntimeException failure) {}
 }

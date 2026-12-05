@@ -632,6 +632,76 @@ public final class CanonicalHostingSubscriptionTestFixture {
           });
     }
 
+    /** Establishes the original checkout fence, then uses fresh pre-row consent evidence. */
+    public AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch authorizePreRowRenewal(
+        String password) {
+      UUID requestId = UUID.randomUUID();
+      long expectedRowVersion =
+          in(
+              transaction,
+              () -> payments.ownerRowVersion(invoice.subscriptionId(), invoice.ownerAccountId()));
+      UUID openingEvidenceId =
+          issueBillingEvidence(
+              password,
+              requestId,
+              requestId,
+              expectedRowVersion,
+              0L,
+              AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose
+                  .INITIAL_CONFIRMATION);
+      in(
+          transaction,
+          () -> {
+            var evidence =
+                reauthentication.requireCurrentBillingEvidenceLocked(
+                    openingEvidenceId, invoice.ownerAccountId(), requestId);
+            reauthentication.validateAndConsumeLocked(
+                evidence,
+                invoice.ownerAccountId(),
+                AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
+                requestId);
+            payments.bindReauthenticationContext(
+                invoice.ownerAccountId(),
+                invoice.subscriptionId(),
+                evidence.billingContext(),
+                evidence);
+            return true;
+          });
+
+      UUID authorizationRequestId = UUID.randomUUID();
+      UUID renewalEvidenceId =
+          issueBillingEvidence(
+              password,
+              requestId,
+              authorizationRequestId,
+              expectedRowVersion,
+              0L,
+              AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose.PRE_ROW_RENEWAL);
+      var prepared =
+          in(
+              transaction,
+              () -> {
+                var evidence =
+                    reauthentication.requireCurrentBillingEvidenceLocked(
+                        renewalEvidenceId, invoice.ownerAccountId(), authorizationRequestId);
+                reauthentication.validateAndConsumeLocked(
+                    evidence,
+                    invoice.ownerAccountId(),
+                    AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
+                    authorizationRequestId);
+                return payments.renewAuthorization(
+                    invoice.ownerAccountId(),
+                    requestId,
+                    authorizationRequestId,
+                    invoice.subscriptionId(),
+                    expectedRowVersion,
+                    0L,
+                    invoice.digest(),
+                    evidence);
+              });
+      return in(transaction, () -> payments.readDispatch(prepared, invoice.ownerAccountId()));
+    }
+
     public Instant authorizeProviderDispatch(
         AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch dispatch,
         AccountHostingFirstInvoicePaymentRepository.CommandClaim claim) {

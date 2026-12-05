@@ -404,13 +404,11 @@ BEGIN
             RAISE EXCEPTION 'Follow-up first-invoice authorization requires exact retained operation binding'
                 USING ERRCODE = '23514';
         END IF;
-        IF EXISTS (SELECT 1 FROM subscription_first_invoice_operation_fences f
-            WHERE f.subscription_id = NEW.subscription_id)
-            AND NOT EXISTS (SELECT 1 FROM subscription_first_invoice_operation_fences f
-                WHERE f.subscription_id = NEW.subscription_id AND f.request_id = NEW.request_id
-                    AND f.account_uuid = consent.account_uuid AND f.tuple_digest = consent.tuple_digest
-                    AND f.expected_row_version = consent.expected_row_version
-                    AND f.invoice_expires_at = invoice.expires_at) THEN
+        IF NOT EXISTS (SELECT 1 FROM subscription_first_invoice_operation_fences f
+            WHERE f.subscription_id = NEW.subscription_id AND f.request_id = NEW.request_id
+                AND f.account_uuid = consent.account_uuid AND f.tuple_digest = consent.tuple_digest
+                AND f.expected_row_version = consent.expected_row_version
+                AND f.invoice_expires_at = invoice.expires_at) THEN
             RAISE EXCEPTION 'Follow-up authorization differs from its retained operation fence'
                 USING ERRCODE = '23514';
         END IF;
@@ -1529,19 +1527,24 @@ DECLARE
     intake stripe_event_inbox%ROWTYPE;
     invoice subscription_first_invoices%ROWTYPE;
     consented_at TIMESTAMPTZ;
+    signed_payload JSON;
     envelope JSONB;
     payload JSONB;
 BEGIN
     SELECT * INTO STRICT intake FROM stripe_event_inbox WHERE provider_event_id = NEW.provider_event_id;
     SELECT * INTO STRICT invoice FROM subscription_first_invoices WHERE subscription_id = NEW.subscription_id;
-    envelope := account_stripe_event_evidence(intake)::jsonb;
-    payload := envelope #> '{data,object}';
+    signed_payload := account_stripe_event_evidence(intake);
+    envelope := signed_payload::jsonb;
+    signed_payload := signed_payload #> '{data,object}';
+    payload := signed_payload::jsonb;
     IF intake.event_type <> 'payment_intent.succeeded' OR intake.payload_sha256 <> NEW.event_payload_digest
         OR intake.livemode <> invoice.livemode OR NEW.tuple_digest <> invoice.tuple_digest
         OR payload->>'object' IS DISTINCT FROM 'payment_intent' OR payload->>'status' IS DISTINCT FROM 'succeeded'
         OR payload->>'id' IS DISTINCT FROM invoice.payment_intent_id OR payload->>'customer' IS DISTINCT FROM invoice.provider_customer_id
         OR payload->>'payment_method' IS DISTINCT FROM invoice.provider_payment_method_id OR payload->>'currency' IS DISTINCT FROM invoice.currency
         OR payload->'amount' IS DISTINCT FROM to_jsonb(invoice.amount) OR payload->'amount_received' IS DISTINCT FROM to_jsonb(invoice.amount)
+        OR (btrim((signed_payload->'amount')::TEXT, E' \t\r\n') ~ '^-?(0|[1-9][0-9]*)$') IS NOT TRUE
+        OR (btrim((signed_payload->'amount_received')::TEXT, E' \t\r\n') ~ '^-?(0|[1-9][0-9]*)$') IS NOT TRUE
         OR payload->'livemode' IS DISTINCT FROM to_jsonb(invoice.livemode) THEN
         RAISE EXCEPTION 'First invoice requires exact signed successful payment tuple, not invoice.paid' USING ERRCODE = '23514';
     END IF;
@@ -1773,6 +1776,15 @@ CREATE CONSTRAINT TRIGGER first_invoice_initial_checkout_complete
     AFTER INSERT ON subscription_first_invoice_confirmations
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
     EXECUTE FUNCTION account_first_invoice_initial_checkout_complete();
+
+-- V1041's deferred custody check equated the authorization request ID with the
+-- immutable consent request ID. A typed pre-row renewal may legitimately use a
+-- distinct authorization ID for version one. The replacement check above keeps
+-- the original consent/dispatch transaction binding, version-one requirement,
+-- and exact evidence binding without that obsolete equality assumption.
+DROP TRIGGER first_invoice_initial_consent_custody
+    ON subscription_first_invoice_confirmations;
+DROP FUNCTION account_first_invoice_initial_consent_custody();
 -- [jooq ignore stop]
 
 -- Linked checkout work can settle through exact payment completion or exact unpaid cancellation.
@@ -1842,6 +1854,9 @@ CREATE FUNCTION account_first_invoice_require_unclaimed_unpaid_evidence()
 RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE checked_at TIMESTAMPTZ := clock_timestamp();
 BEGIN
+    IF account_first_invoice_has_audited_paid_cancellation(NEW.subscription_id, NEW.request_id) THEN
+        RETURN NULL;
+    END IF;
     IF EXISTS (
         SELECT 1 FROM subscription_first_invoice_command_claims claim
         WHERE claim.subscription_id = NEW.subscription_id

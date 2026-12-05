@@ -18,6 +18,7 @@ import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePay
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimBearerBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimTransportBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
 import net.firedevops.firemud.accountservice.repository.StripeEventInboxRepository;
@@ -381,7 +382,7 @@ public final class AccountHostingFirstInvoicePaymentService {
             actors.requireCurrentOriginalToken(actor);
             return actor.expiresAt();
           });
-    } catch (ClaimTransportBudgetRefused exactRefusal) {
+    } catch (ClaimTransportBudgetRefused | ClaimBearerBudgetRefused exactRefusal) {
       throw exactRefusal;
     } catch (IllegalStateException | VerificationException authorizationRefusal) {
       // The pre-send callback owns the consumed claim even if authentication refused before

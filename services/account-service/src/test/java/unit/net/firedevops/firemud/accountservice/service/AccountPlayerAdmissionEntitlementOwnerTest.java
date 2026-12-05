@@ -246,6 +246,9 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
         .containsEntry("subscriptionStatus", status.storageValue())
         .containsEntry("tenantBillingSequence", "1")
         .containsEntry("tenantAuthorityGeneration", "2");
+    var retained = f.retainedCapacity.get(value.fields().get("evaluationIdentity"));
+    assertThat(retained.get("original_paid_cutoff", java.time.OffsetDateTime.class).toInstant())
+        .isEqualTo(NOW.plusSeconds(60));
     boolean available = status != Status.SUSPENDED && status != Status.CANCELED;
     assertThat(value.fields())
         .containsEntry("gameplayAvailable", available)
@@ -1068,6 +1071,8 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
                 .thenReturn((java.time.OffsetDateTime) values[6]);
             when(row.get("expires_at", java.time.OffsetDateTime.class))
                 .thenReturn((java.time.OffsetDateTime) values[7]);
+            when(row.get("original_paid_cutoff", java.time.OffsetDateTime.class))
+                .thenReturn((java.time.OffsetDateTime) values[8]);
             retainedCapacity.put(id, row);
             return 1;
           });

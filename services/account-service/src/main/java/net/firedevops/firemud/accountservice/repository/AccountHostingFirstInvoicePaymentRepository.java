@@ -1008,7 +1008,9 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     intents.lockForFirstInvoiceCommand(
         dispatch.invoice().creationRequestId(), dispatch.expectedRowVersion());
     Instant authorizedAt = requireClaimTransportAvailable(dispatch, claim, actor, transportBudget);
-    if (!authorizedAt.plus(transportBudget).isBefore(bearerExpiresAt)) throw refused();
+    if (!authorizedAt.plus(transportBudget).isBefore(bearerExpiresAt)) {
+      throw new ClaimBearerBudgetRefused(claim);
+    }
   }
 
   private static void requireExactCommandInvocation(
@@ -1065,6 +1067,21 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     public Instant observedAtFor(CommandClaim expected) {
       if (claim != expected) throw refused();
       return observedAt;
+    }
+  }
+
+  /** The exact invocation lacked bearer headroom. The retained billing claim stays held. */
+  public static final class ClaimBearerBudgetRefused extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+    private final transient CommandClaim claim;
+
+    private ClaimBearerBudgetRefused(CommandClaim claim) {
+      super("The original bearer lacks the required confirmation transport window");
+      this.claim = claim;
+    }
+
+    public void requireClaim(CommandClaim expected) {
+      if (claim != expected) throw refused();
     }
   }
 
@@ -1258,8 +1275,9 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       return new SignedOutcome(dispatch, true);
     }
     var intake = new StripeEventInboxRepository(dsl).retainOrReplay(verified);
-    if (intake.receivedAt().isBefore(consentedAt) || !isFreshObservation(observed, clock.instant()))
-      throw refused();
+    if (intake.receivedAt().isBefore(consentedAt)
+        || !payment.equals(intake.successfulPaymentIntent())
+        || !isFreshObservation(observed, clock.instant())) throw refused();
     dsl.execute(
         "INSERT INTO subscription_first_invoice_success_evidence (request_id, subscription_id,"
             + " provider_event_id, event_payload_digest, tuple_digest, observed_at) VALUES (?, ?,"

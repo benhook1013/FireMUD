@@ -11,6 +11,8 @@ ALTER TABLE account_tenant_capacity_evaluations
 CREATE FUNCTION account_tenant_capacity_attempt_freshness_guard() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE
     evaluation account_tenant_capacity_evaluations%ROWTYPE;
+    canonical_text TEXT;
+    source_kind TEXT;
     observed_at TIMESTAMPTZ;
 BEGIN
     IF TG_OP = 'UPDATE' AND NEW.admission_attempt_id IS NOT DISTINCT FROM OLD.admission_attempt_id THEN
@@ -25,6 +27,14 @@ BEGIN
         OR NEW.expires_at > evaluation.expires_at THEN
         RAISE EXCEPTION 'Capacity admission attempt is stale at the reservation write boundary'
             USING ERRCODE = '23514', CONSTRAINT = 'account_tenant_capacity_attempt_freshness';
+    END IF;
+    IF evaluation.owner_service = 'game-session-service' THEN
+        canonical_text := convert_from(evaluation.canonical_evidence, 'UTF8');
+        source_kind := CASE WHEN canonical_text IS JSON OBJECT THEN canonical_text::jsonb->>'sourceKind' END;
+        IF source_kind = 'PAID_HOSTING' AND evaluation.original_paid_cutoff IS NULL THEN
+            RAISE EXCEPTION 'Fresh paid capacity needs its original provider cutoff'
+                USING ERRCODE = '23514', CONSTRAINT = 'account_tenant_capacity_attempt_freshness';
+        END IF;
     END IF;
     RETURN NEW;
 END;

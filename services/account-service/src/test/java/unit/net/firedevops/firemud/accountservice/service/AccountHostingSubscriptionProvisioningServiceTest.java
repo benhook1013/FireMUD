@@ -522,6 +522,21 @@ class AccountHostingSubscriptionProvisioningServiceTest {
                   new StripeHostingSubscriptionProvisioner.Pending(
                       "FIRST_INVOICE_READBACK_UNCONFIRMED", null)));
     }
+    if (!retentionWriteSucceeded
+        && hasReadback
+        && readbackAmount == expectedAmount
+        && observedAmount == readbackAmount
+        && readbackCurrency.equals(expectedCurrency)
+        && observedCurrency.equals(expectedCurrency)) {
+      var retentionOrder = org.mockito.Mockito.inOrder(firstInvoices);
+      retentionOrder.verify(firstInvoices).findPayableAwaitingPayment(claim);
+      retentionOrder.verify(firstInvoices).retainAwaitingPayment(dispatch, "sub_exact", observed);
+      retentionOrder.verify(firstInvoices).findPayableAwaitingPayment(claim);
+      assertThat(result)
+          .isInstanceOfSatisfying(
+              AccountHostingSubscriptionProvisioningService.AwaitingPayment.class,
+              awaitingPayment -> assertThat(awaitingPayment.invoice()).isSameAs(readback));
+    }
     verify(firstInvoices, times(2)).findPayableAwaitingPayment(claim);
     verify(repository, times(shouldDefer ? 1 : 0)).deferUnresolved(claim);
     verify(provider).provision(dispatch);

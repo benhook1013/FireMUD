@@ -18,6 +18,8 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -866,10 +868,21 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(provider.confirm(eq(dispatch), any(), any())).thenThrow(observation);
     when(payments.noSendObservationClockDelay(observation)).thenReturn(Duration.ZERO);
     boolean transientFailure = "transient".equals(retentionOutcome);
+    int boundaryStart = transactions.boundaries.size();
+    var firstRetentionTransaction = new AtomicReference<Object>();
+    var retryRetentionTransaction = new AtomicReference<Object>();
     if (transientFailure) {
-      org.mockito.Mockito.doThrow(
-              new TransientDataAccessResourceException("observation store busy"))
-          .doNothing()
+      org.mockito.Mockito.doAnswer(
+              call -> {
+                assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+                firstRetentionTransaction.set(transactions.currentTransaction);
+                throw new TransientDataAccessResourceException("observation store busy");
+              })
+          .doAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+            retryRetentionTransaction.set(transactions.currentTransaction);
+            return null;
+          })
           .when(payments)
           .retainNoSendBeforePost(observation);
     }
@@ -888,6 +901,17 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     var retention = inOrder(provider, payments);
     retention.verify(provider).confirm(eq(dispatch), any(), any());
     retention.verify(payments, times(transientFailure ? 2 : 1)).retainNoSendBeforePost(observation);
+    if (transientFailure) {
+      assertThat(retryRetentionTransaction.get())
+          .as("retention retry runs in a distinct transaction")
+          .isNotSameAs(firstRetentionTransaction.get());
+      assertThat(transactions.boundaries.subList(boundaryStart, transactions.boundaries.size()))
+          .containsSubsequence(
+              new TransactionBoundary(firstRetentionTransaction.get(), "begin"),
+              new TransactionBoundary(firstRetentionTransaction.get(), "rollback"),
+              new TransactionBoundary(retryRetentionTransaction.get(), "begin"),
+              new TransactionBoundary(retryRetentionTransaction.get(), "commit"));
+    }
     verify(provider, times(1)).confirm(any(), any(), any());
     verifyNoInteractions(inbox, lifecycle, verifier);
   }
@@ -1230,6 +1254,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     private static final long serialVersionUID = 1L;
 
     private transient Object currentTransaction;
+    private final List<TransactionBoundary> boundaries = new ArrayList<>();
     private boolean signedSuccessPending;
     private boolean signedSuccessCommitted;
 
@@ -1241,6 +1266,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     @Override
     protected void doBegin(Object transaction, TransactionDefinition definition) {
       currentTransaction = transaction;
+      boundaries.add(new TransactionBoundary(transaction, "begin"));
     }
 
     @Override
@@ -1250,6 +1276,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
 
     @Override
     protected void doCommit(DefaultTransactionStatus status) {
+      boundaries.add(new TransactionBoundary(currentTransaction, "commit"));
       if (signedSuccessPending) {
         signedSuccessCommitted = true;
         signedSuccessPending = false;
@@ -1258,7 +1285,10 @@ class AccountHostingFirstInvoicePaymentServiceTest {
 
     @Override
     protected void doRollback(DefaultTransactionStatus status) {
+      boundaries.add(new TransactionBoundary(currentTransaction, "rollback"));
       signedSuccessPending = false;
     }
   }
+
+  private record TransactionBoundary(Object transaction, String outcome) {}
 }

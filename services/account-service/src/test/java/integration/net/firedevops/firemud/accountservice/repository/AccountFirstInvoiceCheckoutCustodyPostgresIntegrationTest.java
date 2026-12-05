@@ -134,6 +134,44 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
   }
 
   @Test
+  void preRowRenewalCanUseDistinctAuthorizationIdForVersionOne(@TempDir Path custodyRoot) {
+    var fixture = fixture(custodyRoot);
+    requireCurrentCheckoutTransaction(fixture);
+    var dispatch =
+        fixture
+            .awaitFirstInvoice()
+            .authorizePreRowRenewal(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+
+    assertThat(dispatch.authorizationVersion()).isEqualTo(1L);
+    assertThat(dispatch.authorizationRequestId()).isNotEqualTo(dispatch.requestId());
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject(
+                    """
+                    SELECT consent.request_id = ?
+                        AND consent.created_transaction_id = dispatch.created_transaction_id
+                        AND auth.request_id = consent.request_id
+                        AND auth.authorization_request_id = ?
+                        AND auth.authorization_version = 1
+                        AND auth.reauthentication_evidence_id = consent.reauthentication_evidence_id
+                        AND auth.created_transaction_id = consent.created_transaction_id
+                        AND dispatch.created_transaction_id = consent.created_transaction_id
+                    FROM subscription_first_invoice_confirmations consent
+                    JOIN subscription_first_invoice_dispatches dispatch
+                        USING (request_id, subscription_id)
+                    JOIN subscription_first_invoice_authorizations auth
+                        USING (request_id, subscription_id)
+                    WHERE consent.subscription_id = ?
+                    """,
+                    Boolean.class,
+                    dispatch.requestId(),
+                    dispatch.authorizationRequestId(),
+                    fixture.creation().subscriptionId()))
+        .isTrue();
+  }
+
+  @Test
   void checkoutRefusesClaimThatExpiresBeforeCommit(@TempDir Path custodyRoot) {
     var fixture = fixture(custodyRoot);
     fixture

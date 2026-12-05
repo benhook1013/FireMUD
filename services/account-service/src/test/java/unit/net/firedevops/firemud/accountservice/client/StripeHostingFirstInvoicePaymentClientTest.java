@@ -30,6 +30,7 @@ import java.util.stream.Stream;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver.ExpectedBinding;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver.OperationType;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimBearerBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimTransportBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.CommandClaim;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch;
@@ -968,6 +969,29 @@ class StripeHostingFirstInvoicePaymentClientTest {
   }
 
   @Test
+  void exactSqlBearerBudgetRefusalLeavesConfirmationHeldWithoutPost() throws Exception {
+    var transport =
+        new Transport(invoice("requires_confirmation"), intent("requires_confirmation"));
+    var dispatch = dispatch();
+    var claimedCommand = claim();
+    var refusal = mock(ClaimBearerBudgetRefused.class);
+
+    var handoff =
+        client(transport)
+            .confirm(
+                dispatch,
+                () -> claimedCommand,
+                ignored -> {
+                  throw refusal;
+                });
+
+    verify(refusal).requireClaim(claimedCommand);
+    assertThat(handoff.status()).isEqualTo("AUTHORIZED_NOT_CONFIRMED");
+    assertThat(handoff.clientSecret()).isNull();
+    assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
+  }
+
+  @Test
   void creditBalancePartialPaymentAndAmountChangesRefuseRatherThanFallback() {
     String amountMismatch =
         invoice("requires_confirmation")
@@ -1110,6 +1134,25 @@ class StripeHostingFirstInvoicePaymentClientTest {
         .isInstanceOf(IllegalStateException.class);
     assertThat(chargedInvoice.paths).containsExactly("/v1/invoices/in_exact");
     assertThat(chargedInvoice.methods).containsExactly(RequestMethod.GET);
+  }
+
+  @Test
+  void terminalUnpaidObservationRefusesChargeOnEitherAssignedIntentView() {
+    String canceled = intent("canceled");
+    String charged =
+        canceled.replace(
+            "\"payment_method\":\"pm_exact\"",
+            "\"payment_method\":\"pm_exact\",\"latest_charge\":\"ch_prior\"");
+    var expandedCharge = new Transport(terminalInvoice().replace(canceled, charged));
+    assertThatThrownBy(() -> client(expandedCharge).observeTerminalUnpaid(INVOICE, false))
+        .isInstanceOf(StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused.class);
+    assertThat(expandedCharge.paths).containsExactly("/v1/invoices/in_exact");
+
+    var retrievedCharge = new Transport(terminalInvoice(), charged);
+    assertThatThrownBy(() -> client(retrievedCharge).observeTerminalUnpaid(INVOICE, false))
+        .isInstanceOf(StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused.class);
+    assertThat(retrievedCharge.paths)
+        .containsExactly("/v1/invoices/in_exact", "/v1/payment_intents/pi_exact");
   }
 
   @Test

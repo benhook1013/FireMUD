@@ -320,11 +320,34 @@ class AccountRecentReauthenticationReplayTest {
   @Test
   void alreadyAcceptedReplayReadsBackTheMacEvenIfTheBudgetWouldNowBeExhausted() {
     var f = new Fixture();
-    when(f.repository.countReplayFailures(f.evidence)).thenReturn(4, 5);
+    var failureCount = new java.util.concurrent.atomic.AtomicInteger(4);
+    var countQueries = new java.util.concurrent.atomic.AtomicInteger();
+    var commits = new java.util.concurrent.atomic.AtomicInteger();
+    when(f.repository.countReplayFailures(f.evidence))
+        .thenAnswer(ignored -> {
+          countQueries.incrementAndGet();
+          return failureCount.get();
+        });
+    doAnswer(
+            call -> {
+              if (commits.incrementAndGet() == 1) failureCount.set(5);
+              return null;
+            })
+        .when(f.transactions)
+        .commit(any());
     when(f.crypto.recentReauthenticationRequestMac(eq("prior-key"), any()))
         .thenReturn("a".repeat(64));
+    when(f.repository.readExactOriginal(f.evidence))
+        .thenAnswer(ignored -> {
+          assertThat(failureCount.get())
+              .as("the second transaction reads the original after the budget advances")
+              .isEqualTo(5);
+          return f.evidence;
+        });
     assertThat(f.service.reauthenticate(f.request(f.operation))).isSameAs(f.evidence);
     verify(f.repository).countReplayFailures(f.evidence);
+    assertThat(countQueries).hasValue(1);
+    assertThat(commits).hasValue(2);
     verify(f.crypto, times(2)).recentReauthenticationRequestMac(eq("prior-key"), any());
     verify(f.repository, never()).recordReplayFailure(any());
     verify(f.transactions, times(2)).commit(any());
@@ -455,7 +478,9 @@ class AccountRecentReauthenticationReplayTest {
             bound.service.reauthenticateAndBindBilling(
                 exactRequest, actors, "controlled-bearer", effective -> {}, bind))
         .isSameAs(bound.evidence);
-    verify(bind).accept(bound.evidence);
+    var bindingOrder = inOrder(bind, actors);
+    bindingOrder.verify(bind).accept(bound.evidence);
+    bindingOrder.verify(actors).requireCurrentOriginalToken(actor);
     verify(bound.repository).findByEvidenceId(evidenceId);
     verify(bound.crypto, times(2)).recentReauthenticationRequestMac(eq("prior-key"), any());
     verify(bound.crypto, never()).currentKeyId();

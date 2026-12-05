@@ -1002,6 +1002,40 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
       assertThat(reservationRows(dsl, tenantId)).isEqualTo(oldReservations);
       assertThat(dsl.fetchCount(DSL.table("account_tenant_capacity_evaluations"))).isOne();
 
+      // A reservation can expire before the evaluation that authorized it. Check its cutoff
+      // while the evaluation is demonstrably still fresh on PostgreSQL's clock.
+      Instant reservationExpiry = databaseNow(dsl).plusSeconds(3);
+      var reservationExpiresFirst =
+          acceptedAttempt(databaseNow(dsl), reservationExpiry.plusSeconds(30), reservationExpiry);
+      assertThatThrownBy(() ->
+              transaction.executeWithoutResult(status -> {
+                insertAcceptedCapacityAttempt(dsl, tenantId, reservationExpiresFirst, 1, 2);
+                dsl.execute("SET LOCAL statement_timeout = '10s'");
+                dsl.execute(
+                    "SELECT pg_sleep_until(?::timestamptz)",
+                    AccountTenantCapacityRepository.at(reservationExpiry));
+                assertThat(
+                        dsl.fetchSingle(
+                                "SELECT clock_timestamp() < ?::timestamptz AS fresh",
+                                AccountTenantCapacityRepository.at(
+                                    reservationExpiresFirst.evaluationExpiresAt()))
+                            .get("fresh", Boolean.class))
+                    .isTrue();
+              }))
+          .rootCause()
+          .isInstanceOfSatisfying(
+              org.postgresql.util.PSQLException.class,
+              failure -> {
+                assertThat(failure.getSQLState()).isEqualTo("23514");
+                assertThat(Objects.requireNonNull(failure.getServerErrorMessage()).getConstraint())
+                    .isEqualTo("account_tenant_capacity_attempt_freshness");
+              })
+          .hasMessageContaining(
+              "Capacity admission attempt is stale at the reservation write boundary");
+      assertThat(originRows(dsl, tenantId)).isEqualTo(oldOrigins);
+      assertThat(reservationRows(dsl, tenantId)).isEqualTo(oldReservations);
+      assertThat(usageRows(dsl, tenantId)).isEqualTo(oldUsage);
+
       // A reservation may not be stored to outlive its retained evaluation.
       Instant evaluatedNow = databaseNow(dsl);
       var outlivesEvaluation =

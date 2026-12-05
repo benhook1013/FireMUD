@@ -669,13 +669,16 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
   }
 
   @Test
-  void followupRenewalWithoutOriginalConfirmationReturnsOwnerEvidenceRefusal() {
+  void ownerHeldInvoiceWithoutOriginalConfirmationRefusesFollowupRenewal() {
     var f = new RenewalFixture();
     f.originalConfirmationPresent = false;
 
+    assertThat(f.invoice.invoiceId()).isEqualTo("in_exact");
+    assertThat(f.invoice.paymentIntentId()).isEqualTo("pi_exact");
     assertThatThrownBy(f::renew)
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Exact current first-invoice owner/payment evidence refused");
+    assertThat(f.commandClaimed).isFalse();
     assertThat(f.authorizations).isEmpty();
   }
 
