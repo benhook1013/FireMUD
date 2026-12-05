@@ -92,6 +92,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   @ValueSource(booleans = {false, true})
   void firstRetainedExactSignedSuccessBlocksBothUnpaidCancellationPaths(boolean claimed)
       throws Exception {
+    verifyTerminalUnpaidCancellationWithoutSignedSuccess(claimed);
     var source = unpaidCancellationDataSource(null);
     var f = CanonicalHostingSubscriptionTestFixture.create(source);
     var checkout = f.withCheckoutDirectory(invoiceCheckoutDirectory).awaitFirstInvoice();
@@ -132,6 +133,28 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
                 .fetchSingle("SELECT payload_sha256 FROM stripe_event_inbox")
                 .get(0, String.class))
         .isEqualTo(retained.payloadSha256());
+  }
+
+  private void verifyTerminalUnpaidCancellationWithoutSignedSuccess(boolean claimed) {
+    var source = unpaidCancellationDataSource(null);
+    var fixture = CanonicalHostingSubscriptionTestFixture.create(source);
+    var checkout = fixture.withCheckoutDirectory(invoiceCheckoutDirectory).awaitFirstInvoice();
+    if (claimed) {
+      checkout.claimExpiredBeforePost(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    }
+    fixture.providerStatus("canceled");
+    var committed =
+        fixture
+            .service()
+            .reconcileUnpaidFirstInvoiceCancellation(
+                UUID.randomUUID(),
+                fixture.creation().requestId(),
+                unpaidRowVersion(fixture, checkout),
+                fixture.providerId());
+    assertThat(committed.outcome())
+        .as("identical terminal provider proof without the signed-success veto")
+        .isEqualTo(Outcome.COMMITTED);
+    assertThat(fixture.dsl().fetchCount(DSL.table("stripe_event_inbox"))).isZero();
   }
 
   @Test
