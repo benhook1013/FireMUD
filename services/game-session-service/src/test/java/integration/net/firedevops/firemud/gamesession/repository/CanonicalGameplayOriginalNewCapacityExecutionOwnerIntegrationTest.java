@@ -827,8 +827,13 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                             }
                             // The exact mapping already exists. Unrelated inventory work cannot
                             // strand the local no-send witness behind its global revision lock.
-                            CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(
-                                DSL.using(inventoryLock, SQLDialect.POSTGRES));
+                            try {
+                              CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(
+                                  DSL.using(inventoryLock, SQLDialect.POSTGRES));
+                            } catch (RuntimeException | Error setupFailure) {
+                              claim.finish().accept(false);
+                              throw setupFailure;
+                            }
                             context.cancel(new TimeoutException("Controlled expiry after commit"));
                             return claim;
                           })))

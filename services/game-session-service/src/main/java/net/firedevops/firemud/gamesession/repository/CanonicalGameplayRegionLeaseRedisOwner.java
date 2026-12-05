@@ -1079,8 +1079,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     try {
       if (hasDeadlineArgument) requireStableConnection(connection);
       RedisAsyncCommands<byte[], byte[]> commands = connection.async();
-      requirePrincipal(await(commands::aclWhoami, budget));
-      String loadedSha = await(() -> commands.scriptLoad(script), budget);
+      requirePrincipal(awaitWithinHandoff(commands::aclWhoami, budget));
+      String loadedSha = awaitWithinHandoff(() -> commands.scriptLoad(script), budget);
       if (!digest("SHA-1", script).equals(loadedSha)) throw unavailable();
       OperationDeadline dispatchCutoff;
       if (hasDeadlineArgument) {
@@ -1095,12 +1095,13 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
             ascii(
                 Long.toString(
                     dispatchCutoff.toRedisCutoff(
-                        handoffClock, () -> redisTimeMillis(await(commands::time, budget)))));
+                        handoffClock,
+                        () -> redisTimeMillis(awaitWithinHandoff(commands::time, budget)))));
       } else {
         dispatchCutoff = null;
       }
       Long result =
-          await(
+          awaitWithinHandoff(
               () -> {
                 if (dispatchCutoff != null
                     && dispatchCutoff.isExpiredIncludingWallCutoff(handoffClock)) {
@@ -1115,7 +1116,15 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       primary = unavailable(failure);
       throw primary;
     } finally {
-      closeAfter(connection, budget, primary);
+      if (primary != null
+          && budget != null
+          && handoffDeadline != null
+          && handoffDeadline.isExpiredIncludingWallCutoff(handoffClock)) {
+        budget.retainUntilAsyncClose(
+            CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(connection));
+      } else {
+        closeAfter(connection, budget, primary);
+      }
     }
   }
 
@@ -1147,7 +1156,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           : redisClient.connect(ByteArrayCodec.INSTANCE, coordinationUri);
     }
     RedisURI uri = Objects.requireNonNull(coordinationUri);
-    long timeout = Math.min(uri.getTimeout().toMillis(), budget.remainingMillis());
+    long timeout = Math.min(uri.getTimeout().toMillis(), remainingHandoffMillis(budget));
     if (timeout < 1) throw unavailable();
     RedisURI bounded = RedisURI.builder(uri).withTimeout(Duration.ofMillis(timeout)).build();
     var pending = redisClient.connectAsync(ByteArrayCodec.INSTANCE, bounded);
@@ -1155,29 +1164,56 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       return pending.get(timeout, TimeUnit.MILLISECONDS);
     } catch (InterruptedException interrupted) {
       try {
-        awaitLateConnectionCleanup(pending, budget);
+        retainLateConnectionCleanup(pending, budget);
       } finally {
         Thread.currentThread().interrupt();
       }
       throw unavailable(interrupted);
     } catch (TimeoutException expired) {
-      awaitLateConnectionCleanup(pending, budget);
+      retainLateConnectionCleanup(pending, budget);
       throw unavailable(expired);
     } catch (ExecutionException failure) {
       throw unavailable(failure);
     }
   }
 
-  private static void awaitLateConnectionCleanup(
+  private static void retainLateConnectionCleanup(
       io.lettuce.core.ConnectionFuture<StatefulRedisConnection<byte[], byte[]>> pending,
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    // The caller returns at the operation deadline. This worker keeps its admission permit
-    // until the pending handshake and any late connection close have finished.
-    var connection = pending.handle((opened, failure) -> opened).join();
-    if (connection == null) return;
-    var close = CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(connection);
-    budget.retainUntilAsyncClose(close);
-    close.handle((ignored, failure) -> null).join();
+    var cleanup = new CompletableFuture<Void>();
+    budget.retainUntilCompletion(cleanup);
+    pending.whenComplete((opened, failure) -> {
+      try {
+        if (opened != null) {
+          budget.retainUntilAsyncClose(
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(opened));
+        }
+      } finally {
+        cleanup.complete(null);
+      }
+    });
+  }
+
+  private long remainingHandoffMillis(CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    long remaining = budget.remainingMillis();
+    if (handoffDeadline != null) {
+      remaining =
+          Math.min(
+              remaining,
+              handoffDeadline.toGrpcDeadline(handoffClock).timeRemaining(TimeUnit.MILLISECONDS));
+      if (remaining <= 0L) throw unavailable();
+    }
+    return remaining;
+  }
+
+  private <T> T awaitWithinHandoff(
+      Supplier<RedisFuture<T>> operation,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    if (budget == null || handoffDeadline == null) return await(operation, budget);
+    long before = Math.min(COMMAND_TIMEOUT_MILLIS, remainingHandoffMillis(budget));
+    T result = await(operation.get(), before);
+    remainingHandoffMillis(budget);
+    return result;
   }
 
   private RedisScriptDescriptor requireBridgeDescriptor() {

@@ -219,7 +219,10 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
       if (!before.incarnationDigest().equals(after.incarnationDigest())
           || !before.acceptedAttestationDigest().equals(after.acceptedAttestationDigest())
           || after.issuedAtEpochMillis() < before.issuedAtEpochMillis()
-          || after.observedAtEpochMillis() < before.observedAtEpochMillis()) {
+          || after.observedAtEpochMillis() < before.observedAtEpochMillis()
+          || after.observedAtEpochMillis() >= before.expiresAtEpochMillis()
+          || before.observationDeadline().isExpired()
+          || after.observationDeadline().isExpired()) {
         return refused(
             CanonicalGameplayAccountInitialOpenProof.Reason.PROTECTED_OBSERVATION_UNAVAILABLE);
       }
@@ -234,14 +237,14 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
             != CanonicalGameplayAccountInitialBarrierInitializerRepository.State.OPEN_INSTALLED) {
           return refused(CanonicalGameplayAccountInitialOpenProof.Reason.CURRENT_CONTROL_CHANGED);
         }
-        return currentProof(current, key, value.fields(), after);
+        return currentProof(current, key, value.fields(), before, after);
       }
       var accepted = initializer(budget).acceptOpenReadback(originalRequestId, readback);
       if (accepted.state()
           != CanonicalGameplayAccountInitialBarrierInitializerRepository.State.OPEN_INSTALLED) {
         return refused(CanonicalGameplayAccountInitialOpenProof.Reason.REMOTE_OUTCOME_UNCERTAIN);
       }
-      return currentProof(accepted, key, value.fields(), after);
+      return currentProof(accepted, key, value.fields(), before, after);
     } catch (RuntimeException unavailable) {
       return refused(classifyRefusal(snapshot));
     }
@@ -505,7 +508,13 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
       CanonicalGameplayAccountInitialBarrierInitializerRepository.InitializerSnapshot snapshot,
       String key,
       Map<String, String> fields,
-      CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation currentObservation) {
+      CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation before,
+      CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation after) {
+    var observationDeadline = before.observationDeadline().minimum(after.observationDeadline());
+    if (observationDeadline.isExpired()) {
+      return refused(
+          CanonicalGameplayAccountInitialOpenProof.Reason.PROTECTED_OBSERVATION_UNAVAILABLE);
+    }
     return new CanonicalGameplayAccountInitialOpenProof.CurrentOpen(
         snapshot.initializerId(),
         snapshot.originalRequestId(),
@@ -520,9 +529,9 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
         snapshot.accountLoginEvidenceDigest(),
         snapshot.sourceControlDigest(),
         snapshot.beforeIncarnationDigest(),
-        currentObservation.issuedAtEpochMillis(),
-        currentObservation.expiresAtEpochMillis(),
-        currentObservation.observationDeadline(),
+        after.issuedAtEpochMillis(),
+        Math.min(before.expiresAtEpochMillis(), after.expiresAtEpochMillis()),
+        observationDeadline,
         fields);
   }
 

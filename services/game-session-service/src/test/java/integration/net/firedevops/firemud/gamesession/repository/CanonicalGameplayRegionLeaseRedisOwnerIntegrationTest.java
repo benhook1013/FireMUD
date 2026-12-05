@@ -304,9 +304,10 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
 
         // A separate renewal gets a fresh enclosing budget. The captured command cutoff then
         // distinguishes its much shorter freshness limit independently of the previous reads.
+        var freshnessClock = Clock.fixed(applicationClock.instant(), applicationClock.getZone());
         var renewalBudget =
-            OperationDeadline.start(applicationClock, applicationClock.millis() + handoffMillis);
-        var freshnessOwner = owner.forHandoffDeadline(applicationClock, renewalBudget);
+            OperationDeadline.start(freshnessClock, freshnessClock.millis() + handoffMillis);
+        var freshnessOwner = owner.forHandoffDeadline(freshnessClock, renewalBudget);
         long freshnessMillis = 500;
         var freshnessElapsedNanos = new java.util.concurrent.atomic.AtomicLong();
         io.grpc.Deadline.Ticker freshnessTicker =
@@ -323,15 +324,15 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
                             OperationDeadline.class, "testing", freshnessTicker))
                 .withElapsedLimit(Duration.ofMillis(freshnessMillis))
                 .withWallLimit(
-                    applicationClock, applicationClock.instant().plusMillis(freshnessMillis));
+                    freshnessClock, freshnessClock.instant().plusMillis(freshnessMillis));
         // Materially spend half of the original 500 ms freshness window without sleeping.
         freshnessElapsedNanos.set(TimeUnit.MILLISECONDS.toNanos(250));
         long remainingAtSample = TimeUnit.NANOSECONDS.toMillis(transferFreshness.remainingNanos());
-        assertThat(remainingAtSample).isBetween(240L, 250L);
+        assertThat(remainingAtSample).isEqualTo(250L);
         assertThat(TimeUnit.NANOSECONDS.toMillis(renewalBudget.remainingNanos()))
             .isGreaterThan(remainingAtSample + 1_000);
         int precedingSamples = ownerTimes.size();
-        freshnessOwner.renew(grant, Duration.ofSeconds(75), applicationClock, transferFreshness);
+        freshnessOwner.renew(grant, Duration.ofSeconds(75), freshnessClock, transferFreshness);
         assertThat(ownerTimes).hasSize(precedingSamples + 1);
         long sampledRedisTime = ownerTimes.getLast();
         assertThat(cutoffs.getLast())

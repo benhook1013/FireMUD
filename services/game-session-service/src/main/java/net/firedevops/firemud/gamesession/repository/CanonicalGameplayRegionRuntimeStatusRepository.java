@@ -301,7 +301,7 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
         && current.redisMetaDigest.equals(expectedMetaDigest)
         && matchesSource(status, current.source)
         && status.regionEpoch() == current.regionEpoch
-        && status.lastCommittedTickId() == current.lastCommittedTickId;
+        && status.lastCommittedTickId() >= current.lastCommittedTickId;
   }
 
   boolean matchesTimelinePreparation(
@@ -900,6 +900,11 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
         CanonicalGameplayRegionRedisKeys.tenantRegionTag(
             source.tenantId(), source.gameInstanceId(), source.regionId());
     if (prior != null && !expectedTag.equals(prior.tenantRegionTag())) throw unavailable();
+    if (prior != null
+        && !prior.leaseTokenCorrelation().equals(leaseTokenCorrelation)
+        && handoffPreparation == null) {
+      throw unavailable();
+    }
 
     try {
       return dsl.transactionResult(configuration -> {
@@ -944,6 +949,7 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
           if (prior == null || current.paused() || !current.equals(prior)) {
             throw new ExistingOwnerReplacementRefused();
           }
+          requireCurrentInstalledTimeline(transaction, handoffPreparation, current);
           // The caller must hold the fresh Redis grant for this exact region generation.
           // An ordinary replacement cannot take unresolved predecessor execution custody.
           // Where a frozen transfer exists, the completion checks below still govern.
@@ -1088,6 +1094,32 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
       });
     } catch (RuntimeException failure) {
       throw unavailable(failure);
+    }
+  }
+
+  private void requireCurrentInstalledTimeline(
+      DSLContext transaction,
+      TimelinePreparation preparation,
+      CanonicalGameplayRegionRuntimeStatus current) {
+    if (preparation == null) throw unavailable();
+    Record row =
+        transaction.fetchOne(
+            "SELECT * FROM "
+                + PREPARATION_TABLE
+                + " WHERE initialization_operation_id = ? FOR UPDATE",
+            preparation.operationId);
+    if (row == null) throw unavailable();
+    TimelinePreparation retained = toTimelinePreparation(row);
+    String expectedMetaDigest =
+        CanonicalGameplayRegionBindingBridgeProofs.initialMetaDigest(
+            retained.tenantRegionTag, retained.operationId, retained.sourceDigest());
+    if (!samePreparation(preparation, retained)
+        || retained.phase != TimelinePreparationPhase.INSTALLED
+        || retained.lastCommittedTickId != -1L
+        || !Objects.equals(retained.leaseTokenCorrelation, current.leaseTokenCorrelation())
+        || !Objects.equals(retained.executorFence, current.executorFence())
+        || !expectedMetaDigest.equals(retained.redisMetaDigest)) {
+      throw unavailable();
     }
   }
 

@@ -164,7 +164,10 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
                   "e".repeat(64),
                   "game-session-service",
                   "repeatable-read-successor",
-                  Instant.parse("2026-10-26T00:00:03Z")));
+                  Instant.parse("2026-10-26T00:00:03Z"),
+                  null,
+                  repeatableReadRepository.findTimelinePreparation(proof.scope).orElseThrow(),
+                  null));
 
       try {
         assertDatabaseWaitsFor(proof.sql, blockerPid);
@@ -2046,7 +2049,10 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
                   "e".repeat(64),
                   "game-session-service",
                   "charge-successor",
-                  proof.clock.instant()))
+                  proof.clock.instant(),
+                  null,
+                  runtime.findTimelinePreparation(proof.scope).orElseThrow(),
+                  null))
           .hasStackTraceContaining("Unsettled Account send prevents region owner replacement");
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
       assertThat(

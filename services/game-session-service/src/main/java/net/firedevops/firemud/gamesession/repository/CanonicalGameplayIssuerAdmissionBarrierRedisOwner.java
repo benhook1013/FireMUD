@@ -127,6 +127,7 @@ final class CanonicalGameplayIssuerAdmissionBarrierRedisOwner {
       long result;
       requireNoAmbientTransaction();
       var connection = connect(budget);
+      Throwable commandFailure = null;
       try {
         RedisAsyncCommands<byte[], byte[]> commands = requireCommands(connection);
         requirePrincipal(await(budget, commands::aclWhoami));
@@ -146,8 +147,16 @@ final class CanonicalGameplayIssuerAdmissionBarrierRedisOwner {
                 budget);
         if (reply == null) throw unavailable();
         result = reply;
+      } catch (RuntimeException | Error failure) {
+        commandFailure = failure;
+        throw failure;
       } finally {
-        close(connection, budget);
+        try {
+          close(connection, budget);
+        } catch (RuntimeException | Error closeFailure) {
+          if (commandFailure == null) throw closeFailure;
+          if (commandFailure != closeFailure) commandFailure.addSuppressed(closeFailure);
+        }
       }
       if (result < 1 || result > 2) throw unavailable();
       byte[] observed = readExactPhysicalState(prepared.key(), value, budget);
