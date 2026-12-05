@@ -801,9 +801,14 @@ public final class CanonicalHostingSubscriptionTestFixture {
       }
       beforeRetention.accept(observation);
       // PostgreSQL must independently see expiry before it can retain the no-send witness.
-      dsl.execute(
-          "SELECT pg_sleep_until(?::timestamptz)",
-          OffsetDateTime.ofInstant(observation.observedAt(), ZoneOffset.UTC));
+      in(
+          transaction,
+          () -> {
+            dsl.execute("SET LOCAL statement_timeout = '30s'");
+            return dsl.execute(
+                "SELECT pg_sleep_until(?::timestamptz)",
+                OffsetDateTime.ofInstant(observation.observedAt(), ZoneOffset.UTC));
+          });
       mutableClock.advanceToAtLeast(originalClock);
       in(
           transaction,
