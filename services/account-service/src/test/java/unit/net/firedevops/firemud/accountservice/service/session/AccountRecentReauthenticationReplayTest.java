@@ -16,6 +16,8 @@ import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Optional;
 import java.util.UUID;
+import net.firedevops.firemud.accountservice.entity.Account;
+import net.firedevops.firemud.accountservice.entity.AccountIdentityProvenance;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
@@ -57,9 +59,15 @@ class AccountRecentReauthenticationReplayTest {
   }
 
   @Test
-  void billingPolicyValidatorRefusesFreshEvidenceBeforePrimaryAuthentication() {
+  void freshBillingProofLocksAccountBeforeCheckoutAndPrimaryAuthentication() {
     var f = new Fixture(AccountRecentReauthenticationPolicy.BILLING_PURPOSE);
     when(f.repository.findByRequest(f.requestId)).thenReturn(Optional.empty());
+    var account = new Account();
+    account.setId(7L);
+    account.setAccountUuid(f.account);
+    account.setAccountUuidSourceNumericId(7L);
+    account.setAccountUuidProvenance(AccountIdentityProvenance.ACCOUNT_REPOSITORY_INSERT);
+    when(f.accounts.findByAccountUuidForUpdate(f.account)).thenReturn(Optional.of(account));
     var policy = mock(AccountRecentReauthenticationPolicy.Effective.class);
     when(f.policies.resolveCurrentForPurpose(f.purpose)).thenReturn(policy);
 
@@ -68,10 +76,12 @@ class AccountRecentReauthenticationReplayTest {
                 f.request(f.operation),
                 effective -> {
                   assertThat(effective).isSameAs(policy);
+                  verify(f.accounts).findByAccountUuidForUpdate(f.account);
                   throw new IllegalStateException("Insufficient effective billing window");
                 }))
         .hasMessage("Insufficient effective billing window");
     verifyNoInteractions(f.primary);
+    verify(f.repository, never()).insert(any(), any(), any());
   }
 
   @Test

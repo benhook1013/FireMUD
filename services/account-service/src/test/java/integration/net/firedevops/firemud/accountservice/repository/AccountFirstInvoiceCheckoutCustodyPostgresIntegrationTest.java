@@ -3,14 +3,21 @@ package integration.net.firedevops.firemud.accountservice.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.nio.file.Path;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.Map;
 import java.util.UUID;
 import javax.sql.DataSource;
+import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.Observation;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Disposition;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProvisioningClaim;
 import net.firedevops.firemud.accountservice.repository.AccountSubscriptionIntentRepository.FenceRejectedException;
@@ -182,6 +189,129 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
                 .queryForObject(
                     "SELECT count(*) FROM subscription_provider_history", Integer.class))
         .isZero();
+  }
+
+  @Test
+  void checkoutRefusesDigestOutsideTheExactCommercialPolicy(@TempDir Path custodyRoot) {
+    var fixture = fixture(custodyRoot);
+    fixture
+        .jdbc()
+        .execute(
+            """
+            CREATE FUNCTION supply_wrong_commercial_digest() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+            BEGIN
+                NEW.billing_policy_digest := 'sha256:' || repeat('0', 64);
+                RETURN NEW;
+            END;
+            $$;
+            CREATE TRIGGER aa_supply_wrong_commercial_digest
+                BEFORE INSERT ON subscription_first_invoices
+                FOR EACH ROW EXECUTE FUNCTION supply_wrong_commercial_digest();
+            """);
+
+    assertThatThrownBy(fixture::awaitFirstInvoice)
+        .rootCause()
+        .isInstanceOfSatisfying(
+            PSQLException.class,
+            failure -> {
+              assertThat(failure.getSQLState()).isEqualTo("23514");
+              assertThat(failure.getServerErrorMessage().getConstraint())
+                  .isEqualTo("first_invoice_commercial_policy_digest");
+            });
+    assertClaimedWithoutInvoice(fixture);
+    assertNoProviderLink(fixture);
+  }
+
+  @Test
+  void checkoutRefusesInvoiceThatExpiresBeforeCommitWhileClaimIsLive() {
+    var fixture = fixture();
+    var creation = fixture.creation();
+    fixture
+        .jdbc()
+        .update(
+            """
+            INSERT INTO account_hosting_billing_policy_values
+                (provider_price_id, policy_version, quantity, amount, currency)
+            VALUES (?, 1, ?, 2400, 'usd')
+            """,
+            creation.planQuote().providerPriceId(),
+            creation.planQuote().providerQuantity());
+    fixture
+        .jdbc()
+        .update(
+            """
+            INSERT INTO account_hosting_billing_policy_current (provider_price_id, policy_version)
+            VALUES (?, 1)
+            """,
+            creation.planQuote().providerPriceId());
+    fixture
+        .jdbc()
+        .execute(
+            """
+            CREATE FUNCTION wait_for_first_invoice_expiry() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+            DECLARE invoice_expiry TIMESTAMPTZ;
+            BEGIN
+                SELECT expires_at INTO STRICT invoice_expiry
+                    FROM subscription_first_invoices WHERE subscription_id = NEW.subscription_id;
+                IF invoice_expiry <= clock_timestamp() OR invoice_expiry >= OLD.lease_expires_at THEN
+                    RAISE EXCEPTION 'Fixture requires a live invoice expiring before its live claim';
+                END IF;
+                PERFORM pg_sleep_until(invoice_expiry);
+                IF OLD.lease_expires_at <= clock_timestamp() THEN
+                    RAISE EXCEPTION 'Fixture let the provisioning claim expire';
+                END IF;
+                RETURN NULL;
+            END;
+            $$;
+            CREATE TRIGGER wait_for_first_invoice_expiry
+                AFTER UPDATE ON subscription_provisioning_work
+                FOR EACH ROW WHEN (OLD.phase = 'CLAIMED' AND NEW.phase = 'AWAITING_PAYMENT')
+                EXECUTE FUNCTION wait_for_first_invoice_expiry();
+            """);
+
+    var claim =
+        fixture.transaction().execute(status ->
+            fixture.lifecycleRepository().claim(creation.requestId(), 1, UUID.randomUUID()).claim());
+    assertThat(claim).isNotNull();
+    var prepared =
+        fixture.transaction().execute(status ->
+            fixture.lifecycleRepository().prepareProviderDispatch(claim, UUID.randomUUID()));
+    var dispatch =
+        fixture.transaction().execute(status ->
+            fixture.lifecycleRepository().readProviderDispatch(prepared));
+    assertThat(dispatch).isNotNull();
+    var observedAt =
+        fixture.jdbc().queryForObject("SELECT clock_timestamp()", OffsetDateTime.class).toInstant();
+    String suffix = creation.subscriptionId().toString().replace("-", "");
+    var observation = mock(Observation.class);
+    when(observation.providerSubscriptionId()).thenReturn(fixture.providerId());
+    when(observation.providerCustomerId()).thenReturn(creation.providerCustomerId());
+    when(observation.providerPaymentMethodId()).thenReturn(fixture.instrument().providerPaymentMethodId());
+    when(observation.providerPriceId()).thenReturn(creation.planQuote().providerPriceId());
+    when(observation.providerQuantity()).thenReturn(creation.planQuote().providerQuantity());
+    when(observation.invoiceId()).thenReturn("in_" + suffix);
+    when(observation.paymentIntentId()).thenReturn("pi_" + suffix);
+    when(observation.amount()).thenReturn(2400L);
+    when(observation.currency()).thenReturn("usd");
+    when(observation.readStartedAt()).thenReturn(observedAt);
+    when(observation.observedAt()).thenReturn(observedAt);
+    when(observation.expiresAt()).thenReturn(observedAt.plusSeconds(3));
+    var payments = new AccountHostingFirstInvoicePaymentRepository(
+        fixture.dsl(), fixture.intents(), Clock.fixed(observedAt, ZoneOffset.UTC));
+
+    assertThatThrownBy(() ->
+            fixture.transaction().execute(status ->
+                payments.retainAwaitingPayment(dispatch, fixture.providerId(), observation)))
+        .rootCause()
+        .isInstanceOfSatisfying(
+            PSQLException.class,
+            failure -> {
+              assertThat(failure.getSQLState()).isEqualTo("23514");
+              assertThat(failure.getServerErrorMessage().getConstraint())
+                  .isEqualTo("first_invoice_checkout_invoice_live");
+            });
+    assertClaimedWithoutInvoice(fixture);
+    assertNoProviderLink(fixture);
   }
 
   @Test
@@ -814,6 +944,24 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
             fixture
                 .jdbc()
                 .queryForObject("SELECT count(*) FROM subscription_first_invoices", Integer.class))
+        .isZero();
+  }
+
+  private static void assertNoProviderLink(
+      CanonicalHostingSubscriptionTestFixture.Fixture fixture) {
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject(
+                    "SELECT provider_subscription_id FROM subscription WHERE subscription_id = ?",
+                    String.class,
+                    fixture.creation().subscriptionId()))
+        .isNull();
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject(
+                    "SELECT count(*) FROM subscription_provider_history", Integer.class))
         .isZero();
   }
 

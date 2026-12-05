@@ -124,12 +124,13 @@ public final class AccountRecentReauthenticationService {
               throw conflict();
             }
 
+            // Match confirmation's Account-before-wallet order for a fresh billing proof.
+            Account account = requireCurrentAccount(request.accountId);
             // Resolve and lock the current policy before primary authentication. Missing policy
             // therefore cannot consume an OTP or commit a new authentication grant.
             AccountRecentReauthenticationPolicy.Effective policy =
                 policyRepository.resolveCurrentForPurpose(request.purpose);
             validatePolicy.accept(policy);
-            Account account = requireCurrentAccount(request.accountId);
             String email = EmailCanonicalization.normalize(request.email);
             if (!email.equals(EmailCanonicalization.normalize(account.getEmail()))) {
               throw conflict();
