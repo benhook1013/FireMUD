@@ -103,7 +103,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
 
   private void beginReadOnlySnapshot(DSLContext transaction) {
     transaction.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
-    if (budget != null) budget.boundReadOnlyTransaction(transaction);
+    if (budget != null) budget.boundPostgresReadTransaction(transaction);
   }
 
   private <T> T readWithinBudget(
@@ -1065,6 +1065,8 @@ public final class CanonicalGameplayBindingInventoryRepository {
       boolean topologyOnly = purpose == OriginalNewSourcePurpose.REGION_TOPOLOGY;
       if (topologyOnly) {
         beginReadOnlySnapshot(transaction);
+      } else if (budget != null) {
+        budget.boundPostgresReadTransaction(transaction);
       }
       String lock = topologyOnly ? "" : " FOR UPDATE";
       BigInteger revision =
