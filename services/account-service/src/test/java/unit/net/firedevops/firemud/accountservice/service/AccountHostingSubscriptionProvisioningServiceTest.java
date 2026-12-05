@@ -334,7 +334,8 @@ class AccountHostingSubscriptionProvisioningServiceTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"provisioning_checkout_claim_live", "first_invoice_checkout_invoice_live"})
+  @ValueSource(
+      strings = {"provisioning_checkout_claim_live", "first_invoice_checkout_invoice_live"})
   void expiredCheckoutCustodyRollsBackThenReadsBackAndDefersWithoutRetryingProvider(
       String constraint) throws com.stripe.exception.StripeException {
     ProviderDispatch dispatch = mock(ProviderDispatch.class);

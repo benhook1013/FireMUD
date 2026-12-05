@@ -314,15 +314,23 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
             """);
 
     var claim =
-        fixture.transaction().execute(status ->
-            fixture.lifecycleRepository().claim(creation.requestId(), 1, UUID.randomUUID()).claim());
+        fixture
+            .transaction()
+            .execute(status ->
+                fixture
+                    .lifecycleRepository()
+                    .claim(creation.requestId(), 1, UUID.randomUUID())
+                    .claim());
     assertThat(claim).isNotNull();
     var prepared =
-        fixture.transaction().execute(status ->
-            fixture.lifecycleRepository().prepareProviderDispatch(claim, UUID.randomUUID()));
+        fixture
+            .transaction()
+            .execute(status ->
+                fixture.lifecycleRepository().prepareProviderDispatch(claim, UUID.randomUUID()));
     var dispatch =
-        fixture.transaction().execute(status ->
-            fixture.lifecycleRepository().readProviderDispatch(prepared));
+        fixture
+            .transaction()
+            .execute(status -> fixture.lifecycleRepository().readProviderDispatch(prepared));
     assertThat(dispatch).isNotNull();
     var observedAt =
         fixture.jdbc().queryForObject("SELECT clock_timestamp()", OffsetDateTime.class).toInstant();
@@ -330,7 +338,8 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
     var observation = mock(Observation.class);
     when(observation.providerSubscriptionId()).thenReturn(fixture.providerId());
     when(observation.providerCustomerId()).thenReturn(creation.providerCustomerId());
-    when(observation.providerPaymentMethodId()).thenReturn(fixture.instrument().providerPaymentMethodId());
+    when(observation.providerPaymentMethodId())
+        .thenReturn(fixture.instrument().providerPaymentMethodId());
     when(observation.providerPriceId()).thenReturn(creation.planQuote().providerPriceId());
     when(observation.providerQuantity()).thenReturn(creation.planQuote().providerQuantity());
     when(observation.invoiceId()).thenReturn("in_" + suffix);
@@ -340,12 +349,15 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
     when(observation.readStartedAt()).thenReturn(observedAt);
     when(observation.observedAt()).thenReturn(observedAt);
     when(observation.expiresAt()).thenReturn(observedAt.plusSeconds(3));
-    var payments = new AccountHostingFirstInvoicePaymentRepository(
-        fixture.dsl(), fixture.intents(), Clock.fixed(observedAt, ZoneOffset.UTC));
+    var payments =
+        new AccountHostingFirstInvoicePaymentRepository(
+            fixture.dsl(), fixture.intents(), Clock.fixed(observedAt, ZoneOffset.UTC));
 
     assertThatThrownBy(() ->
-            fixture.transaction().execute(status ->
-                payments.retainAwaitingPayment(dispatch, fixture.providerId(), observation)))
+            fixture
+                .transaction()
+                .execute(status ->
+                    payments.retainAwaitingPayment(dispatch, fixture.providerId(), observation)))
         .rootCause()
         .isInstanceOfSatisfying(
             PSQLException.class,
