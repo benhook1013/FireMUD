@@ -971,10 +971,14 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
               }))
           .rootCause()
           .isInstanceOfSatisfying(
-              java.sql.SQLException.class,
-              failure -> assertThat(failure.getSQLState()).isEqualTo("P1040"))
+              org.postgresql.util.PSQLException.class,
+              failure -> {
+                assertThat(failure.getSQLState()).isEqualTo("23514");
+                assertThat(Objects.requireNonNull(failure.getServerErrorMessage()).getConstraint())
+                    .isEqualTo("account_tenant_capacity_attempt_freshness");
+              })
           .hasMessageContaining(
-              "Retained capacity evaluation is outside its lifetime at deferred reservation validation");
+              "Capacity admission attempt is stale at the reservation write boundary");
       assertThat(provisional).isTrue();
       assertThat(originRows(dsl, tenantId)).isEqualTo(oldOrigins);
       assertThat(reservationRows(dsl, tenantId)).isEqualTo(oldReservations);
@@ -989,10 +993,65 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
                   status -> insertAcceptedCapacityAttempt(dsl, tenantId, notStarted, 1, 2)))
           .rootCause()
           .isInstanceOfSatisfying(
-              java.sql.SQLException.class,
-              failure -> assertThat(failure.getSQLState()).isEqualTo("P1040"));
+              org.postgresql.util.PSQLException.class,
+              failure -> {
+                assertThat(failure.getSQLState()).isEqualTo("23514");
+                assertThat(Objects.requireNonNull(failure.getServerErrorMessage()).getConstraint())
+                    .isEqualTo("account_tenant_capacity_attempt_freshness");
+              });
       assertThat(reservationRows(dsl, tenantId)).isEqualTo(oldReservations);
       assertThat(dsl.fetchCount(DSL.table("account_tenant_capacity_evaluations"))).isOne();
+
+      // A reservation can expire before the evaluation that authorized it. Check its cutoff
+      // while the evaluation is demonstrably still fresh on PostgreSQL's clock.
+      var evaluationExpiry = new java.util.concurrent.atomic.AtomicReference<Instant>();
+      assertThatThrownBy(() ->
+              transaction.executeWithoutResult(status -> {
+                Instant sampledAt = databaseNow(dsl);
+                Instant reservationExpiry = sampledAt.plusSeconds(10);
+                var reservationExpiresFirst =
+                    acceptedAttempt(
+                        sampledAt, reservationExpiry.plusSeconds(30), reservationExpiry);
+                evaluationExpiry.set(reservationExpiresFirst.evaluationExpiresAt());
+                insertAcceptedCapacityAttempt(dsl, tenantId, reservationExpiresFirst, 1, 2);
+                assertThat(
+                        dsl.fetchSingle(
+                                "SELECT clock_timestamp() < ?::timestamptz AS fresh",
+                                AccountTenantCapacityRepository.at(reservationExpiry))
+                            .get("fresh", Boolean.class))
+                    .as("the reservation is live immediately after staging")
+                    .isTrue();
+                dsl.execute("SET LOCAL statement_timeout = '15s'");
+                dsl.execute(
+                    "SELECT pg_sleep_until(?::timestamptz)",
+                    AccountTenantCapacityRepository.at(reservationExpiry));
+                assertThat(
+                        dsl.fetchSingle(
+                                "SELECT clock_timestamp() >= ?::timestamptz "
+                                    + "AND clock_timestamp() < ?::timestamptz AS only_reservation_expired",
+                                AccountTenantCapacityRepository.at(reservationExpiry),
+                                AccountTenantCapacityRepository.at(
+                                    reservationExpiresFirst.evaluationExpiresAt()))
+                            .get("only_reservation_expired", Boolean.class))
+                    .isTrue();
+              }))
+          .rootCause()
+          .isInstanceOfSatisfying(
+              org.postgresql.util.PSQLException.class,
+              failure -> {
+                assertThat(failure.getSQLState()).isEqualTo("23514");
+                assertThat(Objects.requireNonNull(failure.getServerErrorMessage()).getConstraint())
+                    .isEqualTo("account_tenant_capacity_attempt_freshness");
+              })
+          .hasMessageContaining(
+              "Capacity admission attempt is stale at the reservation write boundary");
+      assertThat(originRows(dsl, tenantId)).isEqualTo(oldOrigins);
+      assertThat(reservationRows(dsl, tenantId)).isEqualTo(oldReservations);
+      assertThat(usageRows(dsl, tenantId)).isEqualTo(oldUsage);
+
+      assertThat(databaseNow(dsl))
+          .as("the evaluation remains live after refusal of the expired reservation")
+          .isBefore(evaluationExpiry.get());
 
       // A reservation may not be stored to outlive its retained evaluation.
       Instant evaluatedNow = databaseNow(dsl);
@@ -1003,8 +1062,12 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
                   status -> insertAcceptedCapacityAttempt(dsl, tenantId, outlivesEvaluation, 1, 2)))
           .rootCause()
           .isInstanceOfSatisfying(
-              java.sql.SQLException.class,
-              failure -> assertThat(failure.getSQLState()).isEqualTo("P1040"));
+              org.postgresql.util.PSQLException.class,
+              failure -> {
+                assertThat(failure.getSQLState()).isEqualTo("23514");
+                assertThat(Objects.requireNonNull(failure.getServerErrorMessage()).getConstraint())
+                    .isEqualTo("account_tenant_capacity_attempt_freshness");
+              });
       assertThat(reservationRows(dsl, tenantId)).isEqualTo(oldReservations);
 
       var fresh = freshAcceptedAttempt(dsl);

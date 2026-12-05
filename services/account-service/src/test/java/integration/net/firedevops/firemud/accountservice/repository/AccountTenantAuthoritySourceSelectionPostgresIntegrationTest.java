@@ -36,7 +36,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
  */
 @Testcontainers(disabledWithoutDocker = true)
 class AccountTenantAuthoritySourceSelectionPostgresIntegrationTest {
-  @TempDir private Path custodyRoot;
+  @TempDir Path invoiceCheckoutDirectory;
 
   @Container
   private static final PostgreSQLContainer<?> POSTGRES =
@@ -96,7 +96,7 @@ class AccountTenantAuthoritySourceSelectionPostgresIntegrationTest {
 
   @Test
   void paidCommitReplacesHeadWithoutDeletingOrSelectingTheRetainedDemoFamily() {
-    Context c = context(custodyRoot);
+    Context c = context();
     var f = c.fixture();
     DemoTenantEntitlementSnapshot demo = c.provisionDemo(null, true);
     SourceSelection oldSelection = c.select();
@@ -167,7 +167,7 @@ class AccountTenantAuthoritySourceSelectionPostgresIntegrationTest {
 
   @Test
   void immutableBillingReceiptAndHeadGuardsRejectMalformedOrMismatchingReplacement() {
-    Context c = context(custodyRoot);
+    Context c = context();
     var f = c.fixture();
     c.activatePaid();
     SourceSelection original = c.select();
@@ -260,10 +260,6 @@ class AccountTenantAuthoritySourceSelectionPostgresIntegrationTest {
   }
 
   private Context context() {
-    return context(null);
-  }
-
-  private Context context(Path checkoutCustodyRoot) {
     String schema = "source_selection_" + UUID.randomUUID().toString().replace("-", "");
     var source =
         new DriverManagerDataSource(
@@ -278,9 +274,8 @@ class AccountTenantAuthoritySourceSelectionPostgresIntegrationTest {
         .load()
         .migrate();
     var f =
-        checkoutCustodyRoot == null
-            ? CanonicalHostingSubscriptionTestFixture.create(source)
-            : CanonicalHostingSubscriptionTestFixture.create(source, checkoutCustodyRoot);
+        CanonicalHostingSubscriptionTestFixture.create(source)
+            .withCheckoutDirectory(invoiceCheckoutDirectory);
     var identities = new FreshTenantIdentityAssociationRepository(f.dsl(), "prod");
     var generations = new AccountAuthorityGenerationRepository(f.dsl());
     var billing = new AccountTenantEntitlementOutboxRepository(f.dsl());

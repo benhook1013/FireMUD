@@ -45,9 +45,11 @@ import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrp
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import org.jooq.DSLContext;
 import org.jooq.Record;
+import org.postgresql.util.PSQLException;
 import org.springframework.dao.CannotSerializeTransactionException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -63,6 +65,8 @@ import org.springframework.transaction.support.TransactionTemplate;
     justification = "Private Account owner collaborators.")
 public final class AccountTenantCapacityOwner {
   private static final int TRANSACTION_TIMEOUT_SECONDS = 5;
+  private static final String CAPACITY_ATTEMPT_FRESHNESS_CONSTRAINT =
+      "account_tenant_capacity_attempt_freshness";
   // Bound uncancellable connection borrows across owner instances, with no waiting task queue.
   private static final Semaphore RETAINED_ADMISSION_READ_SLOTS = new Semaphore(4);
   private static final int MAX_SERIALIZATION_ATTEMPTS = 4;
@@ -288,7 +292,7 @@ public final class AccountTenantCapacityOwner {
           originDecisions.requireFreshAttemptBinding(request);
           lockPlayerAccount(request);
           var evidence = request.evidence();
-          capacity.requireRetained(evidence);
+          Instant paidCutoff = capacity.requireRetained(evidence);
           var parsed = currentMembership(request);
           requireSupportedShape(request);
           // PostgreSQL time alone decides the evaluation lifetime, in two checks: once before
@@ -325,6 +329,7 @@ public final class AccountTenantCapacityOwner {
           boolean expired = lifetime.evaluationExpired();
           if ((delegationElapsed || lifetime.scopeElapsed()) && !expired) throw unavailable();
           if (expired) return refuseExpired(request);
+          requirePaidFreshnessAtCommit(evidence, paidCutoff);
           var reservation =
               capacity.createWithLockedUsageIfQuotaAvailable(request, usage, evidence.expiresAt());
           if (reservation.isPresent()) return new CommitDecision(reservation.orElseThrow(), null);
@@ -372,7 +377,7 @@ public final class AccountTenantCapacityOwner {
       if (!"RESERVED".equals(row.get("state", String.class))
           || !"NOT_EXECUTED_AFTER_AUTHORIZATION".equals(row.get("execution_status", String.class))
           || row.get("owner_readback", byte[].class) == null) throw conflict();
-      capacity.requireRetained(next.evidence());
+      Instant paidCutoff = capacity.requireRetained(next.evidence());
       // Expired evidence is stale before live sources are read; the deferred guard rechecks
       // PostgreSQL time at commit.
       if (capacity.retainedEvaluationExpired(next.evidence()))
@@ -394,6 +399,7 @@ public final class AccountTenantCapacityOwner {
       if (lifetime.evaluationExpired())
         throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
       if (delegationElapsed || lifetime.scopeElapsed()) throw unavailable();
+      requirePaidFreshnessAtCommit(next.evidence(), paidCutoff);
       originDecisions.accept(next);
       requireClaim(row, recoveryOwner, claimFence, clock.instant());
       int history =
@@ -434,6 +440,23 @@ public final class AccountTenantCapacityOwner {
       // Reservation identity and both usage columns are deliberately untouched.
       return capacity.exact(next, Objects.requireNonNull(capacity.find(next.identity())));
     });
+  }
+
+  private void requirePaidFreshnessAtCommit(Evidence evidence, Instant paidCutoff) {
+    if (paidCutoff == null) return;
+    if (!clock.instant().isBefore(paidCutoff)) {
+      throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
+    }
+    TransactionSynchronizationManager.registerSynchronization(
+        new TransactionSynchronization() {
+          @Override
+          public void beforeCommit(boolean readOnly) {
+            if (capacity.retainedEvaluationExpired(evidence)
+                || !clock.instant().isBefore(paidCutoff)) {
+              throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
+            }
+          }
+        });
   }
 
   private RuntimePlayerAdmissionEntitlementEvidence currentMembership(Request request) {
@@ -613,6 +636,20 @@ public final class AccountTenantCapacityOwner {
     return !caller.isCancelled() && !deadline.isExpired();
   }
 
+  private static boolean capacityAttemptFreshnessFailure(Throwable failure) {
+    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      if (cause instanceof PSQLException postgresFailure
+          && "23514".equals(postgresFailure.getSQLState())) {
+        var serverError = postgresFailure.getServerErrorMessage();
+        if (serverError != null
+            && CAPACITY_ATTEMPT_FRESHNESS_CONSTRAINT.equals(serverError.getConstraint())) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   private static boolean serializationFailure(RuntimeException failure) {
     for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
       if (cause instanceof CannotSerializeTransactionException) return true;
@@ -638,18 +675,24 @@ public final class AccountTenantCapacityOwner {
         || TransactionSynchronizationManager.isSynchronizationActive()) throw unavailable();
     long remainingMillis = remainingMillis(budget);
     var attempt = withTimeout(transaction, remainingMillis);
-    return Objects.requireNonNull(
-        attempt.execute(status -> {
-          AccountTenantCapacityRepository.transaction();
-          dsl.connection(connection -> {
-            if (connection.getAutoCommit()
-                || connection.isReadOnly()
-                || connection.getTransactionIsolation() != Connection.TRANSACTION_SERIALIZABLE)
-              throw unavailable();
-            setStatementTimeout(connection, remainingMillis);
-          });
-          return action.get();
-        }));
+    try {
+      return Objects.requireNonNull(
+          attempt.execute(status -> {
+            AccountTenantCapacityRepository.transaction();
+            dsl.connection(connection -> {
+              if (connection.getAutoCommit()
+                  || connection.isReadOnly()
+                  || connection.getTransactionIsolation() != Connection.TRANSACTION_SERIALIZABLE)
+                throw unavailable();
+              setStatementTimeout(connection, remainingMillis);
+            });
+            return action.get();
+          }));
+    } catch (RuntimeException failure) {
+      if (capacityAttemptFreshnessFailure(failure))
+        throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
+      throw failure;
+    }
   }
 
   private static Deadline transactionDeadline(Context caller) {
