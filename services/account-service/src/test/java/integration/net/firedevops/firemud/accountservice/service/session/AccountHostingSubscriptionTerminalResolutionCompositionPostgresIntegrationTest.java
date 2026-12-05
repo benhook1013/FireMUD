@@ -334,12 +334,23 @@ class AccountHostingSubscriptionTerminalResolutionCompositionPostgresIntegration
     var hosting =
         CanonicalHostingSubscriptionTestFixture.create(
             Objects.requireNonNull(issued.sources().manager.getDataSource()), issued.account());
-    var claim =
+    var workerClaim =
         Objects.requireNonNull(
             hosting
                 .service()
                 .claimProvisioning(hosting.creation().requestId(), 1, UUID.randomUUID())
                 .claim());
+    // Retain the original dispatch before observing the controlled provider subscription.
+    var lifecycle = hosting.lifecycleRepository();
+    var prepared =
+        hosting
+            .transaction()
+            .execute(status -> lifecycle.prepareProviderDispatch(workerClaim, UUID.randomUUID()));
+    var dispatch =
+        Objects.requireNonNull(
+            hosting.transaction().execute(status -> lifecycle.readProviderDispatch(prepared)));
+    assertThat(dispatch.initialCallAllowed()).isTrue();
+    var claim = dispatch.claim();
     UUID failedRequest = UUID.randomUUID();
     hosting.providerStatus("incomplete");
     Outcome outcome = null;
@@ -531,6 +542,7 @@ class AccountHostingSubscriptionTerminalResolutionCompositionPostgresIntegration
             "subscription",
             "subscription_current_observations",
             "subscription_provisioning_work",
+            "subscription_provider_dispatch_claim",
             "subscription_lifecycle_operations",
             "subscription_lifecycle_attempts",
             "subscription_lifecycle_observations",

@@ -3,6 +3,7 @@ package integration.net.firedevops.firemud.accountservice.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -29,6 +30,7 @@ import org.jooq.impl.DSL;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
@@ -36,6 +38,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /** Canonical hosting lifecycle/source currentness and separate realm-grant tombstone/CAS proof. */
 class AccountAuthorityCurrentnessIntegrationTest {
+  @TempDir private Path custodyRoot;
+
   private static final AccountPostgresIntegrationFixture postgres =
       new AccountPostgresIntegrationFixture();
 
@@ -64,22 +68,21 @@ class AccountAuthorityCurrentnessIntegrationTest {
     JdbcTemplate jdbc = new JdbcTemplate(dataSource);
     DSLContext dsl =
         DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
-    var fixture = CanonicalHostingSubscriptionTestFixture.create(dataSource);
-    var claim =
+    var fixture = CanonicalHostingSubscriptionTestFixture.create(dataSource, custodyRoot);
+    var originalConfirmation =
         fixture
-            .service()
-            .claimProvisioning(fixture.creation().requestId(), 1, UUID.randomUUID())
-            .claim();
-    UUID initialRequest = UUID.randomUUID();
+            .awaitFirstInvoice()
+            .authorizeAndRetainSuccess(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    fixture.providerStatus("active");
     var initialCommit =
         fixture
             .service()
             .reconcile(
-                initialRequest,
+                originalConfirmation.lifecycleRequestId(),
                 fixture.creation().requestId(),
-                claim.subscriptionRowVersion(),
+                originalConfirmation.expectedRowVersion(),
                 fixture.providerId(),
-                claim.attemptId());
+                null);
     assertThat(initialCommit.outcome()).isEqualTo(Outcome.COMMITTED);
     var initial = fixture.service().readCurrent(fixture.tenantId());
     assertThat(initial.entitlementVersion()).isOne();
@@ -89,11 +92,11 @@ class AccountAuthorityCurrentnessIntegrationTest {
             fixture
                 .service()
                 .reconcile(
-                    initialRequest,
+                    originalConfirmation.lifecycleRequestId(),
                     fixture.creation().requestId(),
-                    claim.subscriptionRowVersion(),
+                    originalConfirmation.expectedRowVersion(),
                     fixture.providerId(),
-                    claim.attemptId()))
+                    null))
         .isEqualTo(initialCommit);
     assertThat(fixture.transport().reads()).isEqualTo(initialReads);
     var initialRetry = fixture.service().readCurrent(fixture.tenantId());

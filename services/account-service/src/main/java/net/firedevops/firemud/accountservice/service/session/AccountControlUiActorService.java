@@ -3,6 +3,7 @@ package net.firedevops.firemud.accountservice.service.session;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -99,7 +100,10 @@ public final class AccountControlUiActorService {
         null,
         current ->
             new AccountAuthenticatedActor(
-                current.stored.accountId, current.stored.operationId, current.stored.tokenHash));
+                current.stored.accountId,
+                current.stored.operationId,
+                current.stored.tokenHash,
+                current.stored.expiresAt));
   }
 
   /** Consumes current Account evidence and producer fences in the mutation's owner transaction. */
@@ -113,7 +117,8 @@ public final class AccountControlUiActorService {
                 new AccountAuthenticatedActor(
                     current.stored.accountId,
                     current.stored.operationId,
-                    current.stored.tokenHash)));
+                    current.stored.tokenHash,
+                    current.stored.expiresAt)));
   }
 
   /**
@@ -577,11 +582,14 @@ public final class AccountControlUiActorService {
     private final UUID accountId;
     private final UUID issuanceOperationId;
     private final String tokenHash;
+    private final Instant expiresAt;
 
-    private AccountAuthenticatedActor(UUID accountId, UUID issuanceOperationId, String tokenHash) {
+    private AccountAuthenticatedActor(
+        UUID accountId, UUID issuanceOperationId, String tokenHash, Instant expiresAt) {
       this.accountId = accountId;
       this.issuanceOperationId = issuanceOperationId;
       this.tokenHash = tokenHash;
+      this.expiresAt = expiresAt;
     }
 
     public UUID accountId() {
@@ -594,6 +602,10 @@ public final class AccountControlUiActorService {
 
     public String tokenHash() {
       return tokenHash;
+    }
+
+    Instant expiresAt() {
+      return expiresAt;
     }
 
     @Override
