@@ -302,6 +302,24 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     return invoice;
   }
 
+  /** Rechecks a fresh billing reauthentication against the exact payable original checkout. */
+  public void requireReauthenticationEligible(
+      AccountHostingFirstInvoicePayment invoice, UUID actor) {
+    transaction();
+    Objects.requireNonNull(invoice);
+    var retained = requireOwner(invoice.subscriptionId(), actor);
+    if (!retained.equals(invoice)) throw refused();
+    requireCheckoutCurrent(retained);
+    Record row =
+        dsl.fetchOne(AWAITING_PAYMENT_SQL, retained.subscriptionId(), retained.creationRequestId());
+    if (row == null
+        || !"provisioning".equals(row.get("status", String.class))
+        || !"AWAITING_PAYMENT".equals(row.get("phase", String.class))
+        || !retained
+            .providerSubscriptionId()
+            .equals(row.get("provider_subscription_id", String.class))) throw refused();
+  }
+
   public long ownerRowVersion(UUID subscriptionId, UUID actor) {
     requireOwner(subscriptionId, actor);
     return Objects.requireNonNull(

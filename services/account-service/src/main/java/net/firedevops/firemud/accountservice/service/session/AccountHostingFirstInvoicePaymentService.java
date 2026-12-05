@@ -199,9 +199,13 @@ public final class AccountHostingFirstInvoicePaymentService {
                 secret),
             actors,
             bearer,
-            policy ->
-                requireCompatibleBillingWindow(
-                    policy.recentAgeSeconds(), policy.maxClockSkewSeconds()),
+            policy -> {
+              // The owner invokes this callback only for a new proof; exact request replay
+              // returns its retained evidence before the fresh-state check.
+              requireCompatibleBillingWindow(
+                  policy.recentAgeSeconds(), policy.maxClockSkewSeconds());
+              payments.requireReauthenticationEligible(snapshot.invoice(), snapshot.accountId());
+            },
             current ->
                 payments.bindReauthenticationContext(
                     snapshot.accountId(), subscriptionId, context, current));

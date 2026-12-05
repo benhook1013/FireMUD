@@ -112,6 +112,9 @@ public final class AccountHostingSubscriptionProvisioningService {
     } catch (CurrentPolicyRefused refused) {
       // Retention rolled back. Check for an exact winner before deferring on this claim.
       pendingReason = "FIRST_INVOICE_BILLING_POLICY_UNAVAILABLE";
+    } catch (RuntimeException refused) {
+      if (!isExpiredCheckoutClaimConstraint(refused)) throw refused;
+      // The deferred guard rejected this checkout at commit. Read back before any deferral.
     }
     return qualifyFirstInvoice(dispatch.claim(), providerId, observed, retained, pendingReason);
   }
@@ -283,6 +286,20 @@ public final class AccountHostingSubscriptionProvisioningService {
         && observed.paymentIntentId().equals(invoice.paymentIntentId())
         && observed.amount() == invoice.amount()
         && observed.currency().equals(invoice.currency());
+  }
+
+  private static boolean isExpiredCheckoutClaimConstraint(RuntimeException failure) {
+    Throwable cause = failure;
+    while (cause != null) {
+      if (cause instanceof org.postgresql.util.PSQLException postgresFailure) {
+        var serverError = postgresFailure.getServerErrorMessage();
+        return "23514".equals(postgresFailure.getSQLState())
+            && serverError != null
+            && "provisioning_checkout_claim_live".equals(serverError.getConstraint());
+      }
+      cause = cause.getCause();
+    }
+    return false;
   }
 
   private static void requireUuid(UUID value) {

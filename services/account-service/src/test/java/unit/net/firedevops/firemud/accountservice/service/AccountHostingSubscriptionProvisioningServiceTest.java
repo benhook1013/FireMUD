@@ -42,6 +42,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.postgresql.util.PSQLException;
+import org.postgresql.util.ServerErrorMessage;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.AbstractPlatformTransactionManager;
 import org.springframework.transaction.support.DefaultTransactionStatus;
@@ -321,6 +323,52 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     verify(provider).provision(dispatch);
     verify(repository).deferUnresolved(claim);
     verify(firstInvoices, times(2)).findPayableAwaitingPayment(claim);
+  }
+
+  @Test
+  void expiredCheckoutClaimGuardRollsBackThenReadsBackAndDefersWithoutRetryingProvider()
+      throws com.stripe.exception.StripeException {
+    ProviderDispatch dispatch = mock(ProviderDispatch.class);
+    when(dispatch.claim()).thenReturn(claim);
+    when(repository.prepareProviderDispatch(any(), any())).thenReturn(dispatch);
+    when(repository.readProviderDispatch(dispatch)).thenReturn(dispatch);
+    var located = mock(StripeHostingSubscriptionProvisioner.Located.class);
+    when(located.providerSubscriptionId()).thenReturn("sub_exact");
+    when(located.observation()).thenReturn(mock(ObservedSubscription.class));
+    when(provider.provision(dispatch)).thenReturn(located);
+    var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
+    when(firstInvoiceProvider.capture(dispatch, "sub_exact")).thenReturn(observed);
+    var postgresFailure = mock(PSQLException.class);
+    var serverError = mock(ServerErrorMessage.class);
+    when(postgresFailure.getSQLState()).thenReturn("23514");
+    when(postgresFailure.getServerErrorMessage()).thenReturn(serverError);
+    when(serverError.getConstraint()).thenReturn("provisioning_checkout_claim_live");
+    var claimExpiredAtCommit =
+        new org.springframework.transaction.TransactionSystemException(
+            "deferred checkout claim guard", postgresFailure);
+    when(firstInvoices.retainAwaitingPayment(dispatch, "sub_exact", observed))
+        .thenThrow(claimExpiredAtCommit);
+    when(repository.deferUnresolved(claim))
+        .thenAnswer(call -> {
+          assertThat(transactions.rollbacks).isOne();
+          assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+          return Disposition.ATTEMPT_EXPIRED;
+        });
+
+    assertThat(service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
+        .isEqualTo(
+            new AccountHostingSubscriptionProvisioningService.Pending(
+                Disposition.ATTEMPT_EXPIRED,
+                new StripeHostingSubscriptionProvisioner.Pending(
+                    "FIRST_INVOICE_READBACK_UNCONFIRMED", null)));
+    verify(provider).provision(dispatch);
+    verify(firstInvoiceProvider).capture(dispatch, "sub_exact");
+    var qualification = org.mockito.Mockito.inOrder(firstInvoices, repository);
+    qualification.verify(firstInvoices).retainAwaitingPayment(dispatch, "sub_exact", observed);
+    qualification.verify(firstInvoices).findPayableAwaitingPayment(claim);
+    qualification.verify(repository).deferUnresolved(claim);
+    verify(firstInvoices, times(2)).findPayableAwaitingPayment(claim);
+    assertThat(transactions.rollbacks).isOne();
   }
 
   @Test

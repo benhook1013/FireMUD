@@ -692,6 +692,74 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         .hasMessageContaining("billing reauthentication window must exceed");
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"payable", "settled", "exact replay"})
+  void typedBillingReauthenticationChecksCheckoutOnlyForFreshProof(String checkout)
+      throws com.stripe.exception.StripeException {
+    var invoice = signedCandidate().invoice();
+    var liveService = serviceAt(invoice.expiresAt().minusSeconds(60));
+    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+    when(actor.accountId()).thenReturn(invoice.ownerAccountId());
+    when(actors.withCurrentAccount(eq("bearer"), any()))
+        .thenAnswer(call -> {
+          Function<AccountControlUiActorService.AccountAuthenticatedActor, Object> action =
+              call.getArgument(1);
+          return action.apply(actor);
+        });
+    when(payments.requireOwner(invoice.subscriptionId(), invoice.ownerAccountId()))
+        .thenReturn(invoice);
+    long rowVersion = 2L;
+    when(payments.ownerRowVersion(invoice.subscriptionId(), invoice.ownerAccountId()))
+        .thenReturn(rowVersion);
+    when(provider.confirmationTransportBudget()).thenReturn(Duration.ofSeconds(7));
+    var effective = mock(AccountRecentReauthenticationPolicy.Effective.class);
+    when(effective.recentAgeSeconds()).thenReturn(60L);
+    var evidence = mock(AccountRecentReauthenticationEvidence.class);
+    var evidenceId = UUID.randomUUID();
+    when(evidence.evidenceId()).thenReturn(evidenceId);
+    boolean exactReplay = "exact replay".equals(checkout);
+    when(reauthentication.reauthenticateAndBindBilling(
+            any(), eq(actors), eq("bearer"), any(), any()))
+        .thenAnswer(call -> {
+          if (!exactReplay) {
+            Consumer<AccountRecentReauthenticationPolicy.Effective> check = call.getArgument(3);
+            check.accept(effective);
+          }
+          return evidence;
+        });
+    var refusal = new IllegalStateException("First invoice is no longer payable");
+    if ("settled".equals(checkout)) {
+      org.mockito.Mockito.doThrow(refusal)
+          .when(payments)
+          .requireReauthenticationEligible(invoice, invoice.ownerAccountId());
+    }
+    UUID original = UUID.randomUUID();
+    java.util.function.Supplier<UUID> request =
+        () ->
+            liveService.reauthenticate(
+                "bearer",
+                invoice.subscriptionId(),
+                UUID.randomUUID(),
+                original,
+                original,
+                rowVersion,
+                0L,
+                invoice.digest(),
+                invoice.expiresAt(),
+                AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose
+                    .INITIAL_CONFIRMATION,
+                "person@example.test",
+                "test-only-secret");
+    if ("settled".equals(checkout)) {
+      assertThatThrownBy(request::get).isSameAs(refusal);
+    } else {
+      assertThat(request.get()).isEqualTo(evidenceId);
+    }
+    verify(payments, org.mockito.Mockito.times(exactReplay ? 0 : 1))
+        .requireReauthenticationEligible(invoice, invoice.ownerAccountId());
+    verify(provider, never()).confirm(any(), any(), any());
+  }
+
   private AccountHostingFirstInvoicePaymentService serviceAt(Instant now) {
     return new AccountHostingFirstInvoicePaymentService(
         actors,
