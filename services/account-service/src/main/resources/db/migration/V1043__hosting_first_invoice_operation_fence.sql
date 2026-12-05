@@ -1561,7 +1561,7 @@ BEGIN
         OR intake.provider_created_at_epoch_seconds < floor(EXTRACT(EPOCH FROM consented_at))
         OR intake.received_at < consented_at THEN
         RAISE EXCEPTION 'First-invoice signed success requires a verified event at or after original consent'
-            USING ERRCODE = '23514';
+            USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_success_chronology';
     END IF;
     RETURN NEW;
 END;
