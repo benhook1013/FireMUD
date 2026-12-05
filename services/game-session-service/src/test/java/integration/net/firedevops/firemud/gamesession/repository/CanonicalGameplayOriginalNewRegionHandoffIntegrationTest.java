@@ -1139,11 +1139,10 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
                     new DefaultExecuteListener() {
                       @Override
                       public void executeStart(ExecuteContext context) {
-                        if (context.sql() != null
-                            && context
-                                .sql()
-                                .startsWith(
-                                    "UPDATE game_session_region_runtime_status SET executor_fence")
+                        String statement = context.sql();
+                        if (statement != null
+                            && statement.startsWith(
+                                "UPDATE game_session_region_runtime_status SET executor_fence")
                             && refuseFirstInstall.compareAndSet(true, false)) {
                           throw new IllegalStateException("Controlled first installation refusal");
                         }
