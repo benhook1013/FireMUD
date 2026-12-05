@@ -812,6 +812,43 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
   }
 
   @Test
+  void connectionReturnedFromResolverAfterWallCutoffIsDisposedBeforeExposure() {
+    RedisClient redis = mock();
+    RedisURI uri = RedisURI.create("redis://localhost:6379");
+    var owner =
+        new CanonicalGameplayRegionLeaseRedisOwner(
+            redis, uri, RedisScriptCatalog.fromContributions(List.of()));
+    StatefulRedisConnection<byte[], byte[]> connection = mock();
+    when(connection.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+
+    var now = new AtomicLong(CLOCK.millis());
+    long wallCutoff = now.get() + 4_000;
+    Clock wall = mock();
+    when(wall.instant()).thenAnswer(ignored -> Instant.ofEpochMilli(now.get()));
+    when(redis.connectAsync(eq(ByteArrayCodec.INSTANCE), any(RedisURI.class)))
+        .thenAnswer(ignored -> {
+          // connectAsync includes address setup before publishing its public future.
+          now.set(wallCutoff);
+          return ConnectionFuture.from(
+              new InetSocketAddress("localhost", 6379),
+              CompletableFuture.completedFuture(connection));
+        });
+
+    assertThatThrownBy(() ->
+            CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
+                wall,
+                wallCutoff,
+                budget -> {
+                  StatefulRedisConnection<byte[], byte[]> opened =
+                      ReflectionTestUtils.invokeMethod(owner, "openConnection", budget);
+                  return opened.async();
+                }))
+        .isInstanceOf(IllegalStateException.class);
+    verify(connection, timeout(1000)).closeAsync();
+    verify(connection, never()).async();
+  }
+
+  @Test
   void timelinePreparationRefusesReconnectBeforeQualifyingOrSubmittingRedisCommands() {
     RedisClient redis = mock();
     RedisURI uri = RedisURI.create("redis://localhost:6379");

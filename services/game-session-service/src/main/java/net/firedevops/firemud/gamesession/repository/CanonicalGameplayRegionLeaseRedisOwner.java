@@ -1170,10 +1170,16 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     RedisURI uri = Objects.requireNonNull(coordinationUri);
     long timeout = Math.min(uri.getTimeout().toMillis(), remainingHandoffMillis(budget));
     if (timeout < 1) throw unavailable();
+    var connectCutoff = Deadline.after(timeout, TimeUnit.MILLISECONDS);
     RedisURI bounded = RedisURI.builder(uri).withTimeout(Duration.ofMillis(timeout)).build();
+    // Lettuce can resolve the address on this resource worker before connectAsync returns.
+    // Do not start a fresh relative wait after that part of the same attempt.
     var pending = redisClient.connectAsync(ByteArrayCodec.INSTANCE, bounded);
     try {
-      return pending.get(timeout, TimeUnit.MILLISECONDS);
+      var opened =
+          pending.get(remainingHandshakeNanos(budget, connectCutoff), TimeUnit.NANOSECONDS);
+      remainingHandshakeNanos(budget, connectCutoff);
+      return opened;
     } catch (InterruptedException interrupted) {
       try {
         retainLateConnectionCleanup(pending, budget);
@@ -1181,12 +1187,28 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
         Thread.currentThread().interrupt();
       }
       throw unavailable(interrupted);
-    } catch (TimeoutException expired) {
+    } catch (TimeoutException
+        | CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable expired) {
       retainLateConnectionCleanup(pending, budget);
       throw unavailable(expired);
     } catch (ExecutionException failure) {
       throw unavailable(failure);
     }
+  }
+
+  private long remainingHandshakeNanos(
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget, Deadline connectCutoff)
+      throws TimeoutException {
+    long remaining =
+        Math.min(budget.remainingNanos(), connectCutoff.timeRemaining(TimeUnit.NANOSECONDS));
+    if (handoffDeadline != null) {
+      remaining =
+          Math.min(
+              remaining,
+              handoffDeadline.toGrpcDeadline(handoffClock).timeRemaining(TimeUnit.NANOSECONDS));
+    }
+    if (remaining <= 0) throw new TimeoutException("Coordination Redis handshake deadline elapsed");
+    return remaining;
   }
 
   private static void retainLateConnectionCleanup(
