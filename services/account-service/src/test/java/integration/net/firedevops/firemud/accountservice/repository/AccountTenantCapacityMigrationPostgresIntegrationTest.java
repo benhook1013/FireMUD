@@ -1004,6 +1004,7 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
 
       // A reservation can expire before the evaluation that authorized it. Check its cutoff
       // while the evaluation is demonstrably still fresh on PostgreSQL's clock.
+      var evaluationExpiry = new java.util.concurrent.atomic.AtomicReference<Instant>();
       assertThatThrownBy(() ->
               transaction.executeWithoutResult(status -> {
                 Instant sampledAt = databaseNow(dsl);
@@ -1011,6 +1012,7 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
                 var reservationExpiresFirst =
                     acceptedAttempt(
                         sampledAt, reservationExpiry.plusSeconds(30), reservationExpiry);
+                evaluationExpiry.set(reservationExpiresFirst.evaluationExpiresAt());
                 insertAcceptedCapacityAttempt(dsl, tenantId, reservationExpiresFirst, 1, 2);
                 assertThat(
                         dsl.fetchSingle(
@@ -1046,6 +1048,10 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
       assertThat(originRows(dsl, tenantId)).isEqualTo(oldOrigins);
       assertThat(reservationRows(dsl, tenantId)).isEqualTo(oldReservations);
       assertThat(usageRows(dsl, tenantId)).isEqualTo(oldUsage);
+
+      assertThat(databaseNow(dsl))
+          .as("the evaluation remains live after refusal of the expired reservation")
+          .isBefore(evaluationExpiry.get());
 
       // A reservation may not be stored to outlive its retained evaluation.
       Instant evaluatedNow = databaseNow(dsl);

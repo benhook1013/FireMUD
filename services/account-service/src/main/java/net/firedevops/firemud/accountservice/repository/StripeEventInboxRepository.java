@@ -68,7 +68,9 @@ public final class StripeEventInboxRepository {
       if (!original.receivedAt().equals(event.receivedAt())) {
         throw new IllegalStateException("Stripe event inbox receipt timestamp changed on readback");
       }
-    } else if (!samePayment) {
+    } else if (payment == null
+        ? original.successfulPaymentIntent() != null
+        : !payment.matchesReplayEvidence(original.successfulPaymentIntent())) {
       throw new StripeEventInboxConflictException(event.providerEventId());
     } else if (!original.payloadSha256().equals(event.payloadSha256())) {
       logger.debug(

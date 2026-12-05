@@ -1,6 +1,7 @@
 package net.firedevops.firemud.accountservice.client;
 
 import java.math.BigDecimal;
+import java.util.Objects;
 import tools.jackson.core.JacksonException;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
@@ -66,6 +67,27 @@ public record StripeVerifiedPaymentIntent(
     node.set("amount_received", JSON.valueToTree(amountReceived));
     node.put("currency", currency);
     return JSON.writeValueAsString(node);
+  }
+
+  /** Compare verified redeliveries without changing the retained first receipt or token class. */
+  public boolean matchesReplayEvidence(StripeVerifiedPaymentIntent other) {
+    return other != null
+        && Objects.equals(id, other.id)
+        && Objects.equals(object, other.object)
+        && Objects.equals(status, other.status)
+        && Objects.equals(livemode, other.livemode)
+        && Objects.equals(customer, other.customer)
+        && Objects.equals(paymentMethod, other.paymentMethod)
+        && sameAmountToken(amount, other.amount)
+        && sameAmountToken(amountReceived, other.amountReceived)
+        && Objects.equals(currency, other.currency);
+  }
+
+  private static boolean sameAmountToken(Number left, Number right) {
+    if (left instanceof BigDecimal decimalLeft && right instanceof BigDecimal decimalRight) {
+      return decimalLeft.compareTo(decimalRight) == 0;
+    }
+    return Objects.equals(left, right);
   }
 
   private static JsonNode readJson(String json) {
