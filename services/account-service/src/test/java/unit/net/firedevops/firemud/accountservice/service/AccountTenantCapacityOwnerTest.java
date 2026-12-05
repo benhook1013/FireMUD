@@ -255,9 +255,10 @@ class AccountTenantCapacityOwnerTest {
   @Test
   void failedRetainedAdmissionReadReturnsItsPermitBeforePublishing() {
     var slots =
-        (Semaphore) ReflectionTestUtils.getField(
-            AccountTenantCapacityOwner.class, "RETAINED_ADMISSION_READ_SLOTS");
-    assertThat(slots).isNotNull();
+        (Semaphore)
+            java.util.Objects.requireNonNull(
+                ReflectionTestUtils.getField(
+                    AccountTenantCapacityOwner.class, "RETAINED_ADMISSION_READ_SLOTS"));
     int availableBeforeRead = slots.availablePermits();
     var availableAtPublication = new AtomicInteger();
     var result =
