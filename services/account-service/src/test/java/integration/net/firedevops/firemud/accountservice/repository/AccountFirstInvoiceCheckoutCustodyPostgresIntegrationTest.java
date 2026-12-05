@@ -674,7 +674,10 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
             failure -> {
               assertThat(failure.getSQLState()).isEqualTo("23514");
               assertThat(failure.getServerErrorMessage().getConstraint())
-                  .isEqualTo("first_invoice_provider_link_custody");
+                  .isEqualTo(
+                      dispatchRetained
+                          ? "first_invoice_provider_link_custody"
+                          : "canonical_provisioning_dispatch_claim_custody");
               assertThat(failure.getServerErrorMessage().getMessage())
                   .isEqualTo(
                       dispatchRetained
@@ -930,9 +933,8 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
             PSQLException.class,
             failure -> {
               assertThat(failure.getSQLState()).isEqualTo("23514");
-              assertThat(failure.getMessage())
-                  .contains(
-                      "First invoice success requires signed payment at or after exact checkout consent");
+              assertThat(failure.getServerErrorMessage().getConstraint())
+                  .isEqualTo("first_invoice_success_chronology");
             });
     checkout.retainSignedSuccess();
     assertThat(
