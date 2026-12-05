@@ -161,7 +161,8 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
     dsl.transaction(configuration -> {
       var transaction = DSL.using(configuration);
       transaction.execute("ALTER TABLE " + table + " DISABLE TRIGGER " + guard);
-      assertThat(transaction.execute("DELETE FROM " + table + " WHERE operation_id = ?", operationId))
+      assertThat(
+              transaction.execute("DELETE FROM " + table + " WHERE operation_id = ?", operationId))
           .isOne();
       transaction.execute("ALTER TABLE " + table + " ENABLE TRIGGER " + guard);
     });

@@ -377,10 +377,10 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
                     org.springframework.test.util.ReflectionTestUtils
                         .<OperationDeadline>invokeMethod(
                             OperationDeadline.class, "testing", freshnessTicker))
-                .withWallLimit(freshnessClock, freshnessClock.millis() + shortHandoffMillis);
+                .withWallLimit(
+                    freshnessClock, freshnessClock.instant().plusMillis(shortHandoffMillis));
         freshnessElapsedNanos.set(TimeUnit.MILLISECONDS.toNanos(250));
-        long remainingHandoffMillis =
-            TimeUnit.NANOSECONDS.toMillis(shortHandoff.remainingNanos());
+        long remainingHandoffMillis = TimeUnit.NANOSECONDS.toMillis(shortHandoff.remainingNanos());
         assertThat(remainingHandoffMillis).isEqualTo(750L);
         var longerFreshness =
             OperationDeadline.start(freshnessClock, freshnessClock.millis() + handoffMillis);

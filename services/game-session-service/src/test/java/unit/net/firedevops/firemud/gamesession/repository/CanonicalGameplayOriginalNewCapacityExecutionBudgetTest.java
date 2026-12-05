@@ -2525,7 +2525,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
         CompletableFuture.runAsync(() ->
             assertThatThrownBy(() ->
                     CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
-                        steppedClock, deadline, budget -> {
+                        steppedClock,
+                        deadline,
+                        budget -> {
                           entered.countDown();
                           release.join();
                           return "late";

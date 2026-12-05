@@ -912,7 +912,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
       org.awaitility.Awaitility.await()
           .atMost(5, TimeUnit.SECONDS)
           .untilAsserted(() ->
-              assertThat(dsl.fetchSingle(stateSql, request.admissionAttemptId()).get(0, String.class))
+              assertThat(
+                      dsl.fetchSingle(stateSql, request.admissionAttemptId()).get(0, String.class))
                   .isEqualTo("RELEASED_UNSENT"));
     }
 
@@ -1009,10 +1010,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     var confirmedAt =
         decision.get("account_send_expiry_confirmed_at", java.time.OffsetDateTime.class);
     assertThat(confirmedAt).isAfterOrEqualTo(expiresAt);
-    assertThatThrownBy(() -> sql.execute(
-            "UPDATE game_session_capacity_evidence_charge SET account_send_state = 'MAY_HAVE_SENT'"
-                + " WHERE admission_attempt_id = ?",
-            attempt))
+    assertThatThrownBy(() ->
+            sql.execute(
+                "UPDATE game_session_capacity_evidence_charge SET account_send_state = 'MAY_HAVE_SENT'"
+                    + " WHERE admission_attempt_id = ?",
+                attempt))
         .isInstanceOfSatisfying(
             org.jooq.exception.DataAccessException.class,
             failure -> assertThat(failure.sqlState()).isEqualTo("23514"));

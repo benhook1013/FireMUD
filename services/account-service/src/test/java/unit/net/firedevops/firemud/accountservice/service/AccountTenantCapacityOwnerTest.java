@@ -270,12 +270,16 @@ class AccountTenantCapacityOwnerTest {
           }
         };
     var failure = new IllegalStateException("Retained read transaction failed");
-    Supplier<Object> transaction = () -> {
-      throw failure;
-    };
+    Supplier<Object> transaction =
+        () -> {
+          throw failure;
+        };
 
     ReflectionTestUtils.invokeMethod(
-        AccountTenantCapacityOwner.class, "startRetainedAdmissionRead", Context.ROOT, result,
+        AccountTenantCapacityOwner.class,
+        "startRetainedAdmissionRead",
+        Context.ROOT,
+        result,
         transaction);
 
     assertThatThrownBy(() -> result.get(5, TimeUnit.SECONDS)).hasCause(failure);
