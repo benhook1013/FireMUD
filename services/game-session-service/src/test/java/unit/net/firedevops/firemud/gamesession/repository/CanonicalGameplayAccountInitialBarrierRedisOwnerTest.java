@@ -5,7 +5,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.after;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.inOrder;
@@ -35,8 +34,10 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
@@ -424,12 +425,18 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"live", "redis wait", "final wall expiry", "second observation expiry"})
+  @ValueSource(
+      strings = {
+        "live", "redis wait", "final wall expiry", "final wall rewind", "second observation expiry",
+        "read and close fail"
+      })
   @SuppressWarnings({"unchecked", "rawtypes"})
   void exactSameOriginalOpenReplayRequiresBothObservationWindows(String phase) throws Exception {
     boolean expiresDuringReadback = "redis wait".equals(phase);
     boolean expiresOnWall = "final wall expiry".equals(phase);
+    boolean wallRewinds = "final wall rewind".equals(phase);
     boolean secondObservationExpires = "second observation expiry".equals(phase);
+    boolean readAndCloseFail = "read and close fail".equals(phase);
     UUID requestId = UUID.randomUUID();
     UUID callerContextId = UUID.randomUUID();
     UUID initializerId = UUID.randomUUID();
@@ -491,15 +498,25 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
         .thenReturn(Deadline.after(30, TimeUnit.SECONDS, ticker));
     when(afterReadback.issuedAtEpochMillis()).thenReturn(2_000L);
     when(afterReadback.observedAtEpochMillis()).thenReturn(2_100L);
-    var receiver = mock(CanonicalGameplayProtectedIncarnationReceiver.class);
-    when(receiver.isObservationWallCutoffExpired(anyLong()))
-        .thenAnswer(invocation -> wallTime.get() >= invocation.<Long>getArgument(0));
-    when(receiver.observeForInitialAccountBarrier(requestId))
-        .thenReturn(beforeReadback, afterReadback);
+    var observationClock = mock(Clock.class);
+    when(observationClock.millis()).thenAnswer(ignored -> wallTime.get());
+    var receiver =
+        spy(
+            new CanonicalGameplayProtectedIncarnationReceiver(
+                repository, tenantTags, null, null, observationClock));
+    var readbackCompleted = new AtomicBoolean();
+    doReturn(beforeReadback)
+        .doAnswer(ignored -> {
+          assertThat(readbackCompleted.get()).as("Redis readback completed").isTrue();
+          return afterReadback;
+        })
+        .when(receiver)
+        .observeForInitialAccountBarrier(requestId);
     when(repository.readCurrent(requestId))
         .thenReturn(snapshot)
         .thenAnswer(ignored -> {
           if (expiresOnWall) wallTime.set(21_000L);
+          if (wallRewinds) wallTime.set(1_999L);
           if (secondObservationExpires) elapsed.set(TimeUnit.SECONDS.toNanos(30));
           return snapshot;
         });
@@ -527,12 +544,23 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     var redisReadback = mock(RedisFuture.class);
     var readbackEntered = new CountDownLatch(1);
     var releaseReadback = new CountDownLatch(1);
+    var readFailure = new AssertionError("Controlled Redis read failure");
+    var closeFailure = new IllegalStateException("Controlled Redis close failure");
+    if (readAndCloseFail) {
+      doAnswer(ignored -> {
+            throw closeFailure;
+          })
+          .when(connection)
+          .close();
+    }
     when(redisReadback.get(anyLong(), eq(TimeUnit.MILLISECONDS)))
         .thenAnswer(ignored -> {
           readbackEntered.countDown();
           if (!releaseReadback.await(5, TimeUnit.SECONDS)) {
             throw new IllegalStateException("Controlled Redis readback was not released");
           }
+          if (readAndCloseFail) throw readFailure;
+          readbackCompleted.set(true);
           return raw;
         });
     doReturn(redisReadback).when(commands).hgetall(any(byte[].class));
@@ -547,15 +575,22 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
                 original, mock(CanonicalGameplayLoginResult.class), tenantId, namespaceId));
     try {
       assertThat(readbackEntered.await(2, TimeUnit.SECONDS)).isTrue();
-      verify(receiver, after(100).times(1)).observeForInitialAccountBarrier(requestId);
       assertThat(proofFuture).isNotDone();
       if (expiresDuringReadback) elapsed.set(TimeUnit.SECONDS.toNanos(20));
     } finally {
       releaseReadback.countDown();
     }
+    if (readAndCloseFail) {
+      assertThatThrownBy(() -> proofFuture.get(5, TimeUnit.SECONDS))
+          .isInstanceOfSatisfying(ExecutionException.class, failure -> {
+            assertThat(failure.getCause()).isSameAs(readFailure);
+            assertThat(readFailure.getSuppressed()).containsExactly(closeFailure);
+          });
+      return;
+    }
     var proof = proofFuture.get(5, TimeUnit.SECONDS);
 
-    if (expiresDuringReadback || expiresOnWall || secondObservationExpires) {
+    if (expiresDuringReadback || expiresOnWall || wallRewinds || secondObservationExpires) {
       assertThat(proof)
           .isEqualTo(
               new CanonicalGameplayAccountInitialOpenProof.Refused(

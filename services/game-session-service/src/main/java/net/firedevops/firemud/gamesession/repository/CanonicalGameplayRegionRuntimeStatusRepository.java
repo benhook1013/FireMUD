@@ -868,7 +868,41 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
 
   record ProvisionalInstallationSource(
       CanonicalGameplayBindingInventoryRepository inventory,
-      CanonicalGameplayBindingProvisionalCasEvidence evidence) {}
+      CanonicalGameplayBindingProvisionalCasEvidence evidence,
+      CanonicalGameplayRegionOwnerTransferRepository.FrozenOriginal frozenProvisional) {
+    ProvisionalInstallationSource(
+        CanonicalGameplayBindingInventoryRepository inventory,
+        CanonicalGameplayBindingProvisionalCasEvidence evidence) {
+      this(inventory, Objects.requireNonNull(evidence), null);
+    }
+
+    ProvisionalInstallationSource(
+        CanonicalGameplayBindingInventoryRepository inventory,
+        CanonicalGameplayRegionOwnerTransferRepository.FrozenOriginal frozenProvisional) {
+      this(inventory, null, Objects.requireNonNull(frozenProvisional));
+    }
+
+    void lock(DSLContext transaction) {
+      if (frozenProvisional == null) {
+        inventory.lockInitialTimelineBindingScope(transaction, evidence);
+      } else {
+        var candidate = frozenProvisional.candidate();
+        inventory.lockInitialTimelineBindingScope(
+            transaction, candidate.bindingDecisionId(), candidate.bindingIdentity().bindingRef());
+      }
+    }
+
+    void requireCurrent(
+        DSLContext transaction, CanonicalGameplayRegionOwnerTransferRepository.Completion proof) {
+      if (frozenProvisional == null) {
+        inventory.requireCurrentInitialTimelineBinding(transaction, evidence);
+      } else {
+        if (proof == null) throw unavailable();
+        proof.requireCapturedOriginal(transaction, frozenProvisional);
+        inventory.requireFrozenProvisionalRegionTransferCandidate(transaction, frozenProvisional);
+      }
+    }
+  }
 
   CanonicalGameplayRegionRuntimeStatus installOwner(
       Source source,
@@ -910,11 +944,7 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
       return dsl.transactionResult(configuration -> {
         DSLContext transaction = DSL.using(configuration);
         transaction.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
-        if (provisionalSource != null) {
-          provisionalSource
-              .inventory()
-              .lockInitialTimelineBindingScope(transaction, provisionalSource.evidence());
-        }
+        if (provisionalSource != null) provisionalSource.lock(transaction);
         lockRegionScope(transaction, expectedTag);
         Record currentRow =
             transaction.fetchOne(
@@ -924,11 +954,7 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
                 source.tenantId(),
                 source.gameInstanceId(),
                 source.regionId());
-        if (provisionalSource != null) {
-          provisionalSource
-              .inventory()
-              .requireCurrentInitialTimelineBinding(transaction, provisionalSource.evidence());
-        }
+        if (provisionalSource != null) provisionalSource.requireCurrent(transaction, transferProof);
         CanonicalGameplayRegionRuntimeStatus current =
             currentRow == null ? null : toStatus(currentRow);
         if (current != null) {

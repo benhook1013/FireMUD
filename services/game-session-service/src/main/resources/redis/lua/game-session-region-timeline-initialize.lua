@@ -2,15 +2,16 @@
 -- Redis TIME refuses PROBE/INITIALIZE after the caller's frozen operation deadline.
 local leaseKey = KEYS[1]
 local metaKey = KEYS[2]
-if #KEYS ~= 2 or #ARGV ~= 9 or ARGV[1] ~= 'gs_region_timeline_init/v2' then return -1 end
+if #KEYS ~= 2 or #ARGV ~= 10 or ARGV[1] ~= 'gs_region_timeline_init/v3' then return -1 end
 local action = ARGV[2]
 local token = ARGV[3]
 local expectedEpoch = ARGV[4]
 local operationId = ARGV[5]
 local sourceDigest = ARGV[6]
 local ttl = ARGV[7]
-local mayCreate = ARGV[8]
-local absoluteDeadlineMillis = ARGV[9]
+local minimumCommittedTickId = ARGV[8]
+local mayCreate = ARGV[9]
+local absoluteDeadlineMillis = ARGV[10]
 
 local function validUuid(value)
   return string.len(value) == 36
@@ -44,8 +45,15 @@ local function validTimelineMeta()
   local state = redis.call('HGET', metaKey, 'current_tick_state')
   local terminalAt = redis.call('HGET', metaKey, 'current_tick_terminal_at_ms')
   if not tickId then return false end
-  if tickId == '-1' then return state == 'APPLIED' and not terminalAt end
+  if tickId == '-1' then
+    return minimumCommittedTickId == '-1' and state == 'APPLIED' and not terminalAt
+  end
   if not nonnegativeInt64(tickId) then return false end
+  -- Tick IDs are int64. Compare canonical decimal strings without losing Lua number precision.
+  if minimumCommittedTickId ~= '-1'
+    and (string.len(tickId) < string.len(minimumCommittedTickId)
+      or (string.len(tickId) == string.len(minimumCommittedTickId)
+        and tickId < minimumCommittedTickId)) then return false end
   if state == 'STAGED' or state == 'RESOLVING' then return not terminalAt end
   if state == 'APPLIED' or state == 'ABANDONED' then return positiveInt64(terminalAt or '') end
   return false
@@ -65,6 +73,8 @@ if not tag1 or tag1 ~= tag2
   or not validUuid(operationId)
   or not string.match(sourceDigest, '^[0-9a-f]+$') or string.len(sourceDigest) ~= 64
   or not positiveInt64(ttl)
+  or (minimumCommittedTickId ~= '-1'
+    and (action ~= 'VERIFY' or not nonnegativeInt64(minimumCommittedTickId)))
   or (mayCreate ~= '0' and mayCreate ~= '1')
   or not positiveInt64(absoluteDeadlineMillis)
   or string.len(absoluteDeadlineMillis) > 16

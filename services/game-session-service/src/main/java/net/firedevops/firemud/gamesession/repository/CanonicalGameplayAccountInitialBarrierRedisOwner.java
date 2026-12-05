@@ -426,6 +426,7 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
     else repository.requireNoAmbientSpringTransaction();
     byte[] keyBytes = ascii(key);
     var connection = connect(budget);
+    Throwable readFailure = null;
     try {
       RedisAsyncCommands<byte[], byte[]> commands = requireCommands(connection);
       requirePrincipal(await(budget, commands::aclWhoami));
@@ -447,9 +448,19 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
       if (!expected.fields().equals(actual)) throw unavailable();
       return Map.copyOf(actual);
     } catch (RuntimeException failure) {
-      throw unavailable(failure);
+      var wrapped = unavailable(failure);
+      readFailure = wrapped;
+      throw wrapped;
+    } catch (Error failure) {
+      readFailure = failure;
+      throw failure;
     } finally {
-      close(connection, budget);
+      try {
+        close(connection, budget);
+      } catch (RuntimeException | Error closeFailure) {
+        if (readFailure == null) throw closeFailure;
+        if (readFailure != closeFailure) readFailure.addSuppressed(closeFailure);
+      }
     }
   }
 
@@ -513,7 +524,8 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
     var observationDeadline = before.observationDeadline().minimum(after.observationDeadline());
     long observationExpiry = Math.min(before.expiresAtEpochMillis(), after.expiresAtEpochMillis());
     if (observationDeadline.isExpired()
-        || incarnationReceiver.isObservationWallCutoffExpired(observationExpiry)) {
+        || incarnationReceiver.isObservationWallWindowInvalid(
+            after.issuedAtEpochMillis(), observationExpiry)) {
       return refused(
           CanonicalGameplayAccountInitialOpenProof.Reason.PROTECTED_OBSERVATION_UNAVAILABLE);
     }

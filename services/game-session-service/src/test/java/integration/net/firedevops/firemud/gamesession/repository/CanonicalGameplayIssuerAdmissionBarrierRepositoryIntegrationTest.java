@@ -147,6 +147,33 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
   }
 
   @Test
+  void confirmedInitializerRequiresItsExactRetainedOpenReceipt() {
+    FixtureState state = fixtureState();
+    UUID operationId = state.fixture().originalOperationId();
+    state.owner().initializeAndRead(operationId);
+    var prepared = state.repository().readPreparedInitializer(operationId);
+    state.repository().requireStillCurrent(prepared, true);
+
+    // This test's isolated schema represents a restored initializer with its receipt missing.
+    var dsl = state.fixture().dsl();
+    String table = EVIDENCE_PREFIX + "initializer_receipt";
+    String guard = "gs_issuer_admission_receipt_guard";
+    dsl.transaction(configuration -> {
+      var transaction = DSL.using(configuration);
+      transaction.execute("ALTER TABLE " + table + " DISABLE TRIGGER " + guard);
+      assertThat(transaction.execute("DELETE FROM " + table + " WHERE operation_id = ?", operationId))
+          .isOne();
+      transaction.execute("ALTER TABLE " + table + " ENABLE TRIGGER " + guard);
+    });
+    assertThat(initializationState(state, operationId)).isEqualTo("OPEN_CONFIRMED");
+
+    assertThatThrownBy(() -> state.repository().requireStillCurrent(prepared, true))
+        .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
+        .hasMessageContaining("Original OPEN readback receipt conflicts");
+    assertThat(countReceipt(state, operationId)).isZero();
+  }
+
+  @Test
   void boundedOpenPassesTheExactNativeDeadlineToEveryIssuerCurrentnessSource() {
     FixtureState state = fixtureState();
     UUID operationId = state.fixture().originalOperationId();
