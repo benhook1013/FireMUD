@@ -17,6 +17,11 @@ local sessionNames = {'schemaVersion', 'admissionState', 'originalCandidate', 'b
   'authTokenIssuedAt', 'authTokenExpiresAt', 'tokenGeneration', 'issuanceFence', 'rebindHandle',
   'continuityBindingExpiresAt', 'membershipBaseline', 'authorityTuple', 'outboxCheckpoints',
   'canonicalSessionDurationMillis', 'capacityExecutionDigest'}
+-- Same shape as the SQL selected_owner_id and the region owner id.
+local function ownerIdentity(value)
+  return type(value) == 'string' and #value >= 1 and #value <= 120
+    and string.match(value, '^[%w%.:_%-]+$') ~= nil
+end
 local function uuid(value)
   return type(value) == 'string' and #value == 36 and value == string.lower(value)
     and value ~= '00000000-0000-0000-0000-000000000000'
@@ -80,7 +85,7 @@ if not capacity or capacity.schema ~= 'gs-original-new-capacity-execution/v1'
     or not string.match(capacityDigest, '^sha256:[0-9a-f]+$')
     or not uuid(capacity.requestId) or not uuid(capacity.admissionId)
     or not uuid(capacity.admissionAttemptId) or not uuid(capacity.reservationId)
-    or type(capacity.selectedOwnerId) ~= 'string' or #capacity.selectedOwnerId < 1 or #capacity.selectedOwnerId > 120
+    or not ownerIdentity(capacity.selectedOwnerId)
     or not uuid(capacity.transitionId)
     or not positive(capacity.capacityRearmFence) or not positive(capacity.reservationFence)
     or not positive(capacity.selectedOwnerFence) then return -2 end

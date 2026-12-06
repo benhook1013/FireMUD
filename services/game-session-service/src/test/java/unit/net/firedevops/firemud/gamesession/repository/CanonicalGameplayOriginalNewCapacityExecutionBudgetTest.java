@@ -2,9 +2,11 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
@@ -13,6 +15,7 @@ import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -43,6 +46,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -50,6 +54,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -58,11 +63,14 @@ import net.firedevops.firemud.common.account.capacity.CapacityAdmissionTestFixtu
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
+import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayOriginalNewFinalAdmissionRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import org.awaitility.Awaitility;
 import org.jooq.ConnectionProvider;
 import org.jooq.DSLContext;
+import org.jooq.Record;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.jooq.impl.DataSourceConnectionProvider;
@@ -71,6 +79,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.postgresql.jdbc.PgConnection;
 import org.springframework.test.util.ReflectionTestUtils;
 
@@ -139,6 +148,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
         .when(pooled)
         .rollback();
     when(driver.isClosed()).thenReturn(false, true);
+    when(pooled.isClosed()).thenReturn(false, true);
+    when(pooled.getTypeMap()).thenThrow(new SQLException("closed PostgreSQL loan", "08003"));
     DSLContext source =
         DSL.using(new DataSourceConnectionProvider(dataSource), SQLDialect.POSTGRES);
 
@@ -163,8 +174,268 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     retirement.verify(pooled).rollback();
     retirement.verify(driver).abort(any());
     retirement.verify(driver).isClosed();
-    retirement.verify(dataSource).evictConnection(pooled);
+    retirement.verify(pooled).getTypeMap();
+    retirement.verify(pooled).isClosed();
     retirement.verify(pooled).close();
+  }
+
+  @Test
+  void scopedCommitGuardRefusalStillAllowsRollbackAndPoolRelease() throws SQLException {
+    ConnectionProvider provider = mock();
+    Connection refusedRaw = mock();
+    PreparedStatement freshStatement = mock();
+    Connection freshRaw =
+        mock(
+            Connection.class,
+            invocation ->
+                invocation.getMethod().getName().equals("prepareStatement")
+                        && invocation.getArguments().length == 1
+                        && "SELECT 1".equals(invocation.getArgument(0))
+                    ? freshStatement
+                    : org.mockito.Mockito.RETURNS_DEFAULTS.answer(invocation));
+    when(provider.acquire()).thenReturn(refusedRaw, freshRaw);
+    when(refusedRaw.getAutoCommit()).thenReturn(false);
+    when(freshRaw.getAutoCommit()).thenReturn(false);
+    var guardCalls = new AtomicInteger();
+    Runnable commitGuard =
+        () -> {
+          if (guardCalls.incrementAndGet() == 1) {
+            throw new IllegalStateException("controlled commit guard refusal");
+          }
+        };
+    DSLContext source = source(provider);
+
+    CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+        CLOCK,
+        Long.MAX_VALUE,
+        budget -> {
+          ConnectionProvider scoped =
+              budget.sqlWithCommitGuard(source, commitGuard).configuration().connectionProvider();
+          Connection refused = java.util.Objects.requireNonNull(scoped.acquire());
+          assertThatThrownBy(refused::commit)
+              .isInstanceOf(IllegalStateException.class)
+              .hasMessage("controlled commit guard refusal");
+          org.assertj.core.api.Assertions.assertThatCode(refused::rollback)
+              .doesNotThrowAnyException();
+          scoped.release(refused);
+
+          Connection fresh = java.util.Objects.requireNonNull(scoped.acquire());
+          org.assertj.core.api.Assertions.assertThatCode(
+                  () -> {
+                    try (var statement = fresh.prepareStatement("SELECT 1")) {
+                      statement.execute();
+                    }
+                    fresh.commit();
+                  })
+              .doesNotThrowAnyException();
+          // jOOQ's pool cleanup reset follows the successful commit without rechecking the guard.
+          org.assertj.core.api.Assertions.assertThatCode(() -> fresh.setAutoCommit(true))
+              .doesNotThrowAnyException();
+          scoped.release(fresh);
+          return null;
+        });
+
+    assertThat(guardCalls).hasValue(2);
+    verify(refusedRaw, never()).commit();
+    verify(refusedRaw).rollback();
+    var freshCommit = inOrder(freshStatement, freshRaw);
+    freshCommit.verify(freshStatement).execute();
+    freshCommit.verify(freshRaw).commit();
+    freshCommit.verify(freshRaw).setAutoCommit(true);
+    verify(provider).release(refusedRaw);
+    verify(provider).release(freshRaw);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void onlyPhysicallyAcknowledgedClaimSurvivesTransactionCleanupFailure(boolean committed)
+      throws Exception {
+    ConnectionProvider provider = mock();
+    Connection raw = mock();
+    when(provider.acquire()).thenReturn(raw);
+    if (committed) {
+      doThrow(new SQLException("Controlled return-to-auto-commit failure"))
+          .when(raw)
+          .setAutoCommit(true);
+    } else {
+      doThrow(new SQLException("Controlled commit acknowledgment loss")).when(raw).commit();
+    }
+    DSLContext source = source(provider);
+    var acknowledged = new AtomicReference<Boolean>();
+    var settlementCount = new AtomicInteger();
+
+    assertThatThrownBy(() ->
+            CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithAbandonedSettlement(
+                CLOCK,
+                OperationDeadline.start(CLOCK, Long.MAX_VALUE),
+                budget -> {
+                  var sql =
+                      budget.sqlWithCommitAcknowledgement(
+                          source, () -> acknowledged.set(Boolean.TRUE));
+                  var scoped = sql.configuration().connectionProvider();
+                  Connection borrowed = java.util.Objects.requireNonNull(scoped.acquire());
+                  try {
+                    borrowed.commit();
+                    borrowed.setAutoCommit(true);
+                    return Boolean.TRUE;
+                  } catch (SQLException failure) {
+                    throw new org.jooq.exception.DataAccessException(
+                        "Controlled SQL failure", failure);
+                  } finally {
+                    scoped.release(borrowed);
+                  }
+                },
+                Boolean.TRUE::equals,
+                acknowledged::get,
+                (settlement, exactClaim) -> {
+                  assertThat(exactClaim).isTrue();
+                  settlementCount.incrementAndGet();
+                },
+                ignored -> {
+                  throw new AssertionError("An unsuccessful transaction result cannot be exposed");
+                }))
+        .isInstanceOf(org.jooq.exception.DataAccessException.class)
+        .hasMessage("Controlled SQL failure");
+
+    awaitResourceAndCancellationWorkerCleanup();
+    verify(raw).commit();
+    verify(provider).release(raw);
+    assertThat(settlementCount).hasValue(committed ? 1 : 0);
+  }
+
+  @Test
+  void scopedCommitGuardRechecksDeadlineAfterCallback() throws Exception {
+    ConnectionProvider provider = mock();
+    Connection raw = mock();
+    when(provider.acquire()).thenReturn(raw);
+    var expiredWorker = new AtomicReference<Thread>();
+    // Expire at the guard's return on the resource worker while the caller awaits its refusal.
+    var deadline =
+        testDeadline(() ->
+            Thread.currentThread() == expiredWorker.get() ? OperationDeadline.MAX_MILLIS : 0L);
+    DSLContext source = source(provider);
+    var guardEntered = new CompletableFuture<Thread>();
+    var expireGuard = new CountDownLatch(1);
+    var commitFailure = new CompletableFuture<Throwable>();
+    var rollbackFailure = new CompletableFuture<Throwable>();
+    var callerFailure = new CompletableFuture<Throwable>();
+
+    var caller =
+        Thread.ofVirtual()
+            .start(() ->
+                callerFailure.complete(
+                    catchThrowable(() ->
+                        CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+                            CLOCK,
+                            deadline,
+                            budget -> {
+                              ConnectionProvider scoped =
+                                  budget
+                                      .sqlWithCommitGuard(
+                                          source,
+                                          () -> {
+                                            guardEntered.complete(Thread.currentThread());
+                                            awaitUninterruptibly(expireGuard);
+                                            expiredWorker.set(Thread.currentThread());
+                                          })
+                                      .configuration()
+                                      .connectionProvider();
+                              Connection connection =
+                                  java.util.Objects.requireNonNull(scoped.acquire());
+                              try {
+                                commitFailure.complete(catchThrowable(connection::commit));
+                                rollbackFailure.complete(catchThrowable(connection::rollback));
+                              } finally {
+                                scoped.release(connection);
+                              }
+                              return null;
+                            }))));
+    Thread worker;
+    try {
+      worker = guardEntered.get(2, TimeUnit.SECONDS);
+    } finally {
+      expireGuard.countDown();
+    }
+    assertThat(callerFailure.get(2, TimeUnit.SECONDS))
+        .isInstanceOf(CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+    assertThat(caller.join(Duration.ofSeconds(2))).isTrue();
+    assertThat(worker.join(Duration.ofSeconds(2))).as("physical SQL cleanup finished").isTrue();
+    assertThat(commitFailure.get(2, TimeUnit.SECONDS))
+        .isInstanceOf(CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+    assertThat(rollbackFailure.get(2, TimeUnit.SECONDS)).isNull();
+
+    verify(raw, never()).commit();
+    verify(raw).rollback();
+    verify(provider).release(raw);
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void retainedCompanionCleanupReleasesOnlyItsOwnConnections(boolean companionFinishesFirst)
+      throws Exception {
+    ConnectionProvider provider = mock();
+    Connection ownerRaw = mock();
+    Connection companionRaw = mock();
+    when(provider.acquire()).thenReturn(ownerRaw, companionRaw);
+    var companionAcquired = new CountDownLatch(1);
+    var finishCompanion = new CountDownLatch(1);
+    var companionExited = new CompletableFuture<Void>();
+    var companionFailure = new AtomicReference<Throwable>();
+    var companionThread = new AtomicReference<Thread>();
+    DSLContext source = source(provider);
+
+    try {
+      CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+          CLOCK,
+          Long.MAX_VALUE,
+          budget -> {
+            var scoped = budget.sql(source).configuration().connectionProvider();
+            scoped.acquire();
+            var companionLifetime = new CompletableFuture<Void>();
+            budget.retainUntilCompletion(companionLifetime);
+            Thread worker =
+                Thread.ofVirtual()
+                    .start(() -> {
+                      try {
+                        scoped.acquire();
+                        companionAcquired.countDown();
+                        awaitUninterruptibly(finishCompanion);
+                        budget.releaseRetainedWorkConnections();
+                      } catch (RuntimeException | Error failure) {
+                        companionFailure.set(failure);
+                      } finally {
+                        companionLifetime.complete(null);
+                        companionExited.complete(null);
+                      }
+                    });
+            companionThread.set(worker);
+            try {
+              assertThat(companionAcquired.await(2, TimeUnit.SECONDS)).isTrue();
+              if (companionFinishesFirst) {
+                finishCompanion.countDown();
+                assertThat(companionExited.get(2, TimeUnit.SECONDS)).isNull();
+                verify(provider).release(companionRaw);
+                verify(provider, never()).release(ownerRaw);
+              }
+            } catch (InterruptedException interrupted) {
+              Thread.currentThread().interrupt();
+              throw new AssertionError("Companion acquisition was interrupted", interrupted);
+            } catch (java.util.concurrent.TimeoutException
+                | java.util.concurrent.ExecutionException failure) {
+              throw new AssertionError("Companion cleanup did not finish", failure);
+            }
+            return null;
+          });
+      verify(provider).release(ownerRaw);
+      if (!companionFinishesFirst) verify(provider, never()).release(companionRaw);
+    } finally {
+      finishCompanion.countDown();
+      Thread worker = companionThread.get();
+      if (worker != null) worker.join(2000);
+    }
+    assertThat(companionExited.get(2, TimeUnit.SECONDS)).isNull();
+    assertThat(companionFailure.get()).isNull();
+    verify(provider).release(companionRaw);
   }
 
   @Test
@@ -331,11 +602,14 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
         .thenAnswer(ignored -> token.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
     when(commands.pttl(any(byte[].class))).thenReturn(ttlRead);
     when(ttlRead.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(1000L);
-    assertThat(owner.readRetainedInitialGrant(preparation, status, identity).tokenCorrelation())
+    assertThat(
+            owner
+                .readRetainedInitialGrant(preparation, status, identity)
+                .orElseThrow()
+                .tokenCorrelation())
         .isEqualTo(correlation);
     when(ttlRead.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(-2L);
-    assertThatThrownBy(() -> owner.readRetainedInitialGrant(preparation, status, identity))
-        .isInstanceOf(IllegalStateException.class);
+    assertThat(owner.readRetainedInitialGrant(preparation, status, identity)).isEmpty();
     when(ttlRead.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(1000L);
     when(tokenRead.get(anyLong(), eq(TimeUnit.MILLISECONDS)))
         .thenAnswer(ignored ->
@@ -429,14 +703,22 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
         new CanonicalGameplayRegionLeaseRedisOwner(
             client, RedisURI.create("redis://localhost:6379"), mock(RedisScriptCatalog.class));
     var bounded = owner.forInstallation(frozenClock);
-    assertThat(ReflectionTestUtils.getField(bounded, "handoffDeadlineMillis"))
-        .isEqualTo(frozenClock.millis() + 5000L);
-    var shorter =
-        owner
-            .forHandoffDeadline(frozenClock, frozenClock.millis() + 1000L)
-            .forInstallation(frozenClock);
-    assertThat(ReflectionTestUtils.getField(shorter, "handoffDeadlineMillis"))
-        .isEqualTo(frozenClock.millis() + 1000L);
+    var installationDeadline =
+        (OperationDeadline) ReflectionTestUtils.getField(bounded, "handoffDeadline");
+    assertThat(installationDeadline).isNotNull();
+    assertThat(installationDeadline.toEpochCutoff(frozenClock))
+        .isBetween(frozenClock.millis() + 1L, frozenClock.millis() + 5000L);
+    var originalHandoffDeadline =
+        OperationDeadline.start(frozenClock, frozenClock.millis() + 4000L);
+    var shorter = owner.forHandoffDeadline(frozenClock, originalHandoffDeadline);
+    shorter = shorter.forInstallation(frozenClock);
+    var shorterDeadline =
+        (OperationDeadline) ReflectionTestUtils.getField(shorter, "handoffDeadline");
+    assertThat(shorterDeadline).isNotNull();
+    assertThat(originalHandoffDeadline.toGrpcDeadline().isBefore(shorterDeadline.toGrpcDeadline()))
+        .isFalse();
+    assertThat(shorterDeadline.toEpochCutoff(frozenClock))
+        .isBetween(frozenClock.millis() + 1L, frozenClock.millis() + 4000L);
     try (var context = Context.current().withCancellation()) {
       context.cancel(new IllegalStateException("cancelled before installation"));
       context.run(() ->
@@ -458,12 +740,12 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     CompletableFuture<StatefulRedisConnection<byte[], byte[]>> handshake =
         new CompletableFuture<>() {
           @Override
-          public <U> CompletableFuture<U> handle(
-              java.util.function.BiFunction<
-                      ? super StatefulRedisConnection<byte[], byte[]>, Throwable, ? extends U>
+          public CompletableFuture<StatefulRedisConnection<byte[], byte[]>> whenComplete(
+              java.util.function.BiConsumer<
+                      ? super StatefulRedisConnection<byte[], byte[]>, ? super Throwable>
                   fn) {
             lateCleanupEntered.countDown();
-            return super.handle(fn);
+            return super.whenComplete(fn);
           }
         };
     StatefulRedisConnection<byte[], byte[]> connection = mock();
@@ -483,31 +765,34 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
                     "BACKGROUND_OPERATIONS"));
     int maximum = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
 
-    var earliestDeadlineReturn = new AtomicLong();
+    var wallClock = Clock.fixed(CLOCK.instant(), java.time.ZoneOffset.UTC);
+    var admittedCutoffNanos = new AtomicLong();
     var callerReturned = new AtomicLong();
     try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
       // Leave the resource worker ample time to reach the blocked connect before the deadline.
       var caller =
           executor.submit(() -> {
-            earliestDeadlineReturn.set(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1_900));
             assertThatThrownBy(() ->
                     CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
-                        CLOCK,
-                        CLOCK.millis() + 2_000,
-                        budget ->
-                            ReflectionTestUtils.invokeMethod(owner, "openConnection", budget)))
+                        wallClock,
+                        wallClock.millis() + 2_000,
+                        budget -> {
+                          long sampledAtNanos = System.nanoTime();
+                          long remainingNanos =
+                              budget.operationDeadline().timeRemaining(TimeUnit.NANOSECONDS);
+                          admittedCutoffNanos.set(sampledAtNanos + remainingNanos);
+                          return ReflectionTestUtils.invokeMethod(owner, "openConnection", budget);
+                        }))
                 .isInstanceOf(IllegalStateException.class);
             callerReturned.set(System.nanoTime());
           });
       try {
         assertThat(connected.await(4, TimeUnit.SECONDS)).isTrue();
         caller.get(4, TimeUnit.SECONDS);
-        // Both bounds from the caller's own start: the two-second deadline, plus a scheduling
-        // margin well below the four-second waits this test uses elsewhere.
+        // The handshake waits in whole milliseconds. Allow that truncation and scheduler slack.
         assertThat(callerReturned.get())
-            .isGreaterThanOrEqualTo(earliestDeadlineReturn.get())
-            .isLessThanOrEqualTo(
-                earliestDeadlineReturn.get() + TimeUnit.MILLISECONDS.toNanos(1_100));
+            .isGreaterThanOrEqualTo(admittedCutoffNanos.get() - TimeUnit.MILLISECONDS.toNanos(1))
+            .isLessThanOrEqualTo(admittedCutoffNanos.get() + TimeUnit.MILLISECONDS.toNanos(1_100));
         assertThat(handshake.isDone()).isFalse();
         assertPermitRemainsHeld(permits, maximum);
         assertThat(lateCleanupEntered.await(2, TimeUnit.SECONDS)).isTrue();
@@ -523,6 +808,195 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
       permits.release(maximum);
       // Checked after disposal and permit return, covering the late connection's whole lifetime.
       verify(connection, never()).async();
+    }
+  }
+
+  @Test
+  void refusedHeldDnsExecutorReturnsOnlyProvenUnstartedSlot() throws Exception {
+    var resolverSlots =
+        (Semaphore)
+            java.util.Objects.requireNonNull(
+                ReflectionTestUtils.getField(HandoffRedisDialer.class, "DNS_SLOTS"));
+    var channelSlots =
+        (Semaphore)
+            java.util.Objects.requireNonNull(
+                ReflectionTestUtils.getField(HandoffRedisDialer.class, "REDIS_CHANNEL_SLOTS"));
+    int resolverMaximum = resolverSlots.availablePermits();
+    int channelMaximum = channelSlots.availablePermits();
+    var queued = new java.util.concurrent.atomic.AtomicReference<Runnable>();
+    var entered = new java.util.concurrent.atomic.AtomicInteger();
+    var dialer =
+        new HandoffRedisDialer(
+            io.lettuce.core.ClientOptions.builder().autoReconnect(false).build(),
+            task -> {
+              queued.set(task);
+              throw new java.util.concurrent.RejectedExecutionException(
+                  "fixture admission refusal");
+            },
+            name -> {
+              entered.incrementAndGet();
+              return CompletableFuture.failedFuture(new IllegalStateException("not expected"));
+            });
+    try {
+      var uri = RedisURI.create("rediss://coordination.fixture.test:6379");
+      assertThatThrownBy(() -> dialer.prepare(uri, io.grpc.Deadline.after(1, TimeUnit.SECONDS)))
+          .isInstanceOf(IllegalStateException.class)
+          .hasCauseInstanceOf(java.util.concurrent.ExecutionException.class);
+      assertThat(resolverSlots.availablePermits()).isEqualTo(resolverMaximum);
+      queued.get().run();
+      assertThat(entered).hasValue(0);
+      assertThat(resolverSlots.availablePermits()).isEqualTo(resolverMaximum);
+      assertThat(channelSlots.availablePermits()).isEqualTo(channelMaximum);
+    } finally {
+      dialer.shutdown().get(3, TimeUnit.SECONDS);
+    }
+  }
+
+  @Test
+  void timedOutHeldDnsRetainsOnlyResolverSlotsUntilTerminal() throws Exception {
+    var entered = new CountDownLatch(2);
+    var original = new CompletableFuture<java.net.InetAddress>();
+    var resolverSlots =
+        (Semaphore)
+            java.util.Objects.requireNonNull(
+                ReflectionTestUtils.getField(HandoffRedisDialer.class, "DNS_SLOTS"));
+    var channelSlots =
+        (Semaphore)
+            java.util.Objects.requireNonNull(
+                ReflectionTestUtils.getField(HandoffRedisDialer.class, "REDIS_CHANNEL_SLOTS"));
+    int resolverMaximum = resolverSlots.availablePermits();
+    int channelMaximum = channelSlots.availablePermits();
+    var originalCalls = new java.util.concurrent.atomic.AtomicInteger();
+    var dialer =
+        new HandoffRedisDialer(
+            io.lettuce.core.ClientOptions.builder().autoReconnect(false).build(),
+            ignored -> {
+              originalCalls.incrementAndGet();
+              entered.countDown();
+              return original;
+            });
+    var uri = RedisURI.create("rediss://coordination.fixture.test:6379");
+    try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+      var refusal =
+          (java.util.concurrent.Callable<Throwable>)
+              () -> {
+                try {
+                  dialer.prepare(uri, io.grpc.Deadline.after(400, TimeUnit.MILLISECONDS));
+                  return null;
+                } catch (IllegalStateException timeout) {
+                  return timeout;
+                }
+              };
+      var first = executor.submit(refusal);
+      var second = executor.submit(refusal);
+      assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+      assertThat(first.get(2, TimeUnit.SECONDS)).isInstanceOf(IllegalStateException.class);
+      assertThat(second.get(2, TimeUnit.SECONDS)).isInstanceOf(IllegalStateException.class);
+      assertThat(original.isCancelled()).isFalse();
+      assertThat(resolverSlots.availablePermits()).isEqualTo(resolverMaximum - 2);
+      assertThat(channelSlots.availablePermits()).isEqualTo(channelMaximum);
+      assertThat(refusal.call()).isInstanceOf(IllegalStateException.class);
+      assertThat(originalCalls).hasValue(2);
+      original.completeExceptionally(new IllegalStateException("fixture terminal"));
+      assertThat(resolverSlots.availablePermits()).isEqualTo(resolverMaximum);
+      assertThat(channelSlots.availablePermits()).isEqualTo(channelMaximum);
+      assertThat(refusal.call()).isInstanceOf(IllegalStateException.class);
+      assertThat(originalCalls).hasValue(3);
+    } finally {
+      original.completeExceptionally(new IllegalStateException("fixture shutdown"));
+      dialer.shutdown().get(3, TimeUnit.SECONDS);
+    }
+  }
+
+  @Test
+  void queuedHeldDialWorkerCannotEnterDriverAfterAttemptCloses() throws Exception {
+    var channelSlots =
+        (Semaphore)
+            java.util.Objects.requireNonNull(
+                ReflectionTestUtils.getField(HandoffRedisDialer.class, "REDIS_CHANNEL_SLOTS"));
+    int initialSlots = channelSlots.availablePermits();
+    var dialer =
+        new HandoffRedisDialer(
+            io.lettuce.core.ClientOptions.builder().autoReconnect(false).build(),
+            ignored ->
+                CompletableFuture.completedFuture(java.net.InetAddress.getLoopbackAddress()));
+    try {
+      var attempt =
+          dialer.prepare(
+              RedisURI.create("rediss://coordination.fixture.test:6379"),
+              io.grpc.Deadline.after(5, TimeUnit.SECONDS));
+      synchronized (attempt) {
+        // The real virtual worker cannot claim entry until this monitor is released.
+        attempt.start();
+        assertThat(channelSlots.availablePermits()).isEqualTo(initialSlots - 1);
+        assertThat(attempt.close().isDone()).isTrue();
+        assertThat(attempt.ready().isCompletedExceptionally()).isTrue();
+        assertThat(channelSlots.availablePermits()).isEqualTo(initialSlots);
+      }
+      attempt.disposal().get(1, TimeUnit.SECONDS);
+      assertThat(channelSlots.availablePermits()).isEqualTo(initialSlots);
+    } finally {
+      dialer.shutdown().get(3, TimeUnit.SECONDS);
+    }
+  }
+
+  @Test
+  void heldHandoffRetainsPermitUntilTransportConfirmsDisposal() throws Exception {
+    RedisClient redis = mock();
+    var uri = RedisURI.create("rediss://localhost:6379");
+    uri.setTimeout(Duration.ofMillis(300));
+    HandoffRedisDialer dialer = mock();
+    HandoffRedisDialer.Attempt attempt = mock();
+    CompletableFuture<StatefulRedisConnection<byte[], byte[]>> ready = new CompletableFuture<>();
+    CompletableFuture<Void> disposed = new CompletableFuture<>();
+    var started = new CountDownLatch(1);
+    var closing = new CountDownLatch(1);
+    when(dialer.prepare(eq(uri), any(io.grpc.Deadline.class))).thenReturn(attempt);
+    when(attempt.ready()).thenReturn(ready);
+    when(attempt.disposal()).thenReturn(disposed);
+    doAnswer(
+            ignored -> {
+              started.countDown();
+              return null;
+            })
+        .when(attempt)
+        .start();
+    when(attempt.close())
+        .thenAnswer(ignored -> {
+          closing.countDown();
+          return disposed;
+        });
+    var owner =
+        new CanonicalGameplayRegionLeaseRedisOwner(
+            redis, uri, RedisScriptCatalog.fromContributions(List.of()), dialer);
+    Semaphore permits =
+        (Semaphore)
+            java.util.Objects.requireNonNull(
+                ReflectionTestUtils.getField(
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.class,
+                    "BACKGROUND_OPERATIONS"));
+    int maximum = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
+    try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+      var caller =
+          executor.submit(() ->
+              assertThatThrownBy(() ->
+                      CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
+                          CLOCK,
+                          CLOCK.millis() + 2_000,
+                          budget ->
+                              ReflectionTestUtils.invokeMethod(owner, "openConnection", budget)))
+                  .isInstanceOf(IllegalStateException.class));
+      try {
+        assertThat(started.await(3, TimeUnit.SECONDS)).isTrue();
+        assertThat(closing.await(3, TimeUnit.SECONDS)).isTrue();
+        caller.get(4, TimeUnit.SECONDS);
+        assertPermitRemainsHeld(permits, maximum);
+        verifyNoInteractions(redis);
+      } finally {
+        disposed.complete(null);
+      }
+      assertThat(permits.tryAcquire(maximum, 2, TimeUnit.SECONDS)).isTrue();
+      permits.release(maximum);
     }
   }
 
@@ -663,17 +1137,17 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
       assertPermitRemainsHeld(operations, operationMaximum);
       assertPermitRemainsHeld(background, backgroundMaximum);
 
+      ArgumentCaptor<byte[][]> arguments = ArgumentCaptor.forClass(byte[][].class);
+      verify(commands, times(1)).evalsha(any(), any(), any(byte[][].class), arguments.capture());
+      assertThat(arguments.getValue()[1])
+          .isEqualTo("PROBE".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+
       var preparedInitialization = prepared;
       closer.submit(preparedInitialization::close).get(1, TimeUnit.SECONDS);
       verify(connection, timeout(1000)).closeAsync();
       assertPermitRemainsHeld(operations, operationMaximum);
       assertPermitRemainsHeld(background, backgroundMaximum);
-      var probeArguments = org.mockito.ArgumentCaptor.forClass(byte[][].class);
-      verify(commands, org.mockito.Mockito.times(1))
-          .evalsha(any(), any(), any(), probeArguments.capture());
       verify(commands).time();
-      assertThat(probeArguments.getValue()[1])
-          .containsExactly("PROBE".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
 
       close.complete(null);
       assertThat(operations.tryAcquire(operationMaximum, 2, TimeUnit.SECONDS)).isTrue();
@@ -681,9 +1155,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
       assertThat(background.tryAcquire(backgroundMaximum, 2, TimeUnit.SECONDS)).isTrue();
       background.release(backgroundMaximum);
       verify(connection, org.mockito.Mockito.times(1)).closeAsync();
-      // Closing must not dispatch INITIALIZE or repeat the preparation probe.
-      verify(commands, org.mockito.Mockito.times(1))
-          .evalsha(any(), any(), any(), any(byte[][].class));
+      verify(commands, times(1)).evalsha(any(), any(), any(byte[][].class), any(byte[][].class));
     } finally {
       close.complete(null);
       closer.shutdown();
@@ -749,6 +1221,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     String loadedSha = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-1").digest(script));
     when(scriptLoad.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(loadedSha);
     var localMillis = new AtomicLong(CLOCK.millis());
+    var elapsedMillis = new AtomicLong();
     var sampledTime = new java.util.concurrent.atomic.AtomicBoolean();
     Clock delayedSampleClock = mock();
     when(delayedSampleClock.millis()).thenAnswer(ignored -> localMillis.get());
@@ -760,6 +1233,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     when(redisTime.get(anyLong(), eq(TimeUnit.MILLISECONDS)))
         .thenAnswer(ignored -> {
           localMillis.addAndGet(samplingDelayMillis);
+          elapsedMillis.addAndGet(samplingDelayMillis);
           sampledTime.set(true);
           return List.of(
               "1700000000".getBytes(java.nio.charset.StandardCharsets.US_ASCII),
@@ -806,6 +1280,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     CompletableFuture<?> initialization = null;
     long handoffBudgetMillis = 4_000L;
     long handoffDeadline = delayedSampleClock.millis() + handoffBudgetMillis;
+    var operationDeadline =
+        testDeadline(elapsedMillis::get).withWallLimit(delayedSampleClock, handoffDeadline);
     try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
       try {
         otherBackground =
@@ -825,9 +1301,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
           initialization =
               CompletableFuture.supplyAsync(
                   () ->
-                      CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
+                      CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
                           delayedSampleClock,
-                          handoffDeadline,
+                          operationDeadline,
                           budget -> {
                             try (var session =
                                 owner
@@ -836,12 +1312,13 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
                                         preparation, Duration.ofSeconds(30), identity)) {
                               return session.initialize(permit);
                             }
-                          }),
+                          },
+                          null),
                   executor);
         } else {
           prepared =
               owner
-                  .forHandoffDeadline(delayedSampleClock, handoffDeadline)
+                  .forHandoffDeadline(delayedSampleClock, operationDeadline)
                   .prepareTimelineInitialization(preparation, Duration.ofSeconds(30), identity);
           var session = prepared;
           initialization =
@@ -850,7 +1327,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
         verify(connection, timeout(1000)).closeAsync();
         verify(commands).time();
         var scriptArguments = org.mockito.ArgumentCaptor.forClass(byte[][].class);
-        verify(commands, org.mockito.Mockito.times(2))
+        verify(commands, timeout(1000).times(2))
             .evalsha(
                 any(),
                 eq(ScriptOutputType.INTEGER),
@@ -862,11 +1339,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
             .isEqualTo("PROBE");
         assertThat(new String(arguments[1], java.nio.charset.StandardCharsets.US_ASCII))
             .isEqualTo("INITIALIZE");
-        assertThat(new String(arguments[7], java.nio.charset.StandardCharsets.US_ASCII))
+        assertThat(new String(arguments[8], java.nio.charset.StandardCharsets.US_ASCII))
             .isEqualTo("1");
-        assertThat(arguments[8]).containsExactly(probe[8]);
+        assertThat(arguments[9]).containsExactly(probe[9]);
         long redisDeadline =
-            Long.parseLong(new String(arguments[8], java.nio.charset.StandardCharsets.US_ASCII));
+            Long.parseLong(new String(arguments[9], java.nio.charset.StandardCharsets.US_ASCII));
         assertThat(sampledTime).isTrue();
         assertThat(redisDeadline)
             .isBetween(
@@ -878,6 +1355,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
 
         close.complete(null);
         assertThat(initialization.get(2, TimeUnit.SECONDS)).isNotNull();
+        // Exactly PROBE and INITIALIZE, counted once initialization has finished.
+        verify(commands, org.mockito.Mockito.times(2))
+            .evalsha(any(), any(), any(byte[][].class), any(byte[][].class));
         releaseOtherBackground.countDown();
         assertThat(otherBackground.get(2, TimeUnit.SECONDS)).isTrue();
         assertThat(operations.tryAcquire(operationMaximum, 2, TimeUnit.SECONDS)).isTrue();
@@ -901,6 +1381,85 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
             List.of(
                 "1700000000".getBytes(java.nio.charset.StandardCharsets.US_ASCII),
                 "123456".getBytes(java.nio.charset.StandardCharsets.US_ASCII)));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void retainedReadbackReportsCloseFailureWithoutMaskingPrimary(boolean readFails)
+      throws Exception {
+    RedisClient redis = mock();
+    StatefulRedisConnection<byte[], byte[]> connection = mock();
+    RedisAsyncCommands<byte[], byte[]> commands = mock();
+    RedisFuture<String> principal = mock();
+    when(redis.connect(ByteArrayCodec.INSTANCE)).thenReturn(connection);
+    when(connection.isOpen()).thenReturn(true);
+    when(connection.getOptions()).thenReturn(ClientOptions.builder().autoReconnect(false).build());
+    when(connection.async()).thenReturn(commands);
+    when(commands.aclWhoami()).thenReturn(principal);
+    when(principal.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn("gamesession_coord_app");
+    // A pending close can time out while physical disposal continues.
+    CompletableFuture<Void> close =
+        new CompletableFuture<>() {
+          @Override
+          public Void get(long timeout, TimeUnit unit)
+              throws java.util.concurrent.TimeoutException {
+            throw new java.util.concurrent.TimeoutException("close still pending");
+          }
+        };
+    var readCallbackSucceeded = new AtomicBoolean();
+    var closeObservedSuccessfulReadback = new AtomicBoolean();
+    when(connection.closeAsync())
+        .thenAnswer(ignored -> {
+          closeObservedSuccessfulReadback.set(readCallbackSucceeded.get());
+          return close;
+        });
+    DSLContext dsl = source(mock());
+    var owner =
+        new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+            dsl,
+            redis,
+            RedisScriptCatalog.fromContributions(
+                List.of(new CanonicalGameplayOriginalNewFinalAdmissionRedisScriptContribution())),
+            CLOCK,
+            new CanonicalGameplayTenantGameplayTagRepository(dsl, "prod", 1));
+    var primary = new IllegalArgumentException("read failed");
+    var permits = operationPermits();
+    int availableBefore = permits.availablePermits();
+
+    try {
+      assertThatThrownBy(() ->
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+                  CLOCK,
+                  CLOCK.millis() + 4000,
+                  budget ->
+                      owner
+                          .forTransferBudget(budget)
+                          .withTransferReadback(ignored -> {
+                            if (readFails) throw primary;
+                            readCallbackSucceeded.set(true);
+                            return true;
+                          })))
+          .satisfies(failure -> {
+            if (readFails) {
+              assertThat(failure).isSameAs(primary);
+              assertThat(failure.getSuppressed())
+                  .singleElement()
+                  .isInstanceOf(
+                      CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+            } else {
+              assertThat(failure)
+                  .isInstanceOf(
+                      CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+            }
+          });
+      assertThat(readCallbackSucceeded.get()).isEqualTo(!readFails);
+      assertThat(closeObservedSuccessfulReadback.get()).isEqualTo(!readFails);
+      verify(connection).closeAsync();
+      assertThat(close).isNotDone();
+      assertThat(permits.availablePermits()).isEqualTo(availableBefore - 1);
+    } finally {
+      close.complete(null);
+    }
   }
 
   @ParameterizedTest
@@ -974,7 +1533,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
                       budget -> {
                         owner
                             .forTransferBudget(budget)
-                            .withTransferReadback(ignored -> readbackReturned.countDown());
+                            .withTransferReadback(ignored -> {
+                              readbackReturned.countDown();
+                              return null;
+                            });
                         return true;
                       },
                       physicallyReleased::countDown)));
@@ -1088,20 +1650,254 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
   }
 
   @Test
-  void activeStatementCancellationFinishesBeforePoolReturn() throws Exception {
+  void actualTransferCommittedReadBoundsAcquisitionAndCannotExecuteAfterItsDeadline()
+      throws Exception {
     ConnectionProvider provider = mock();
+    Connection connection = mock();
+    CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
+    when(provider.acquire())
+        .thenAnswer(invocation -> {
+          entered.countDown();
+          awaitUninterruptibly(release);
+          return connection;
+        });
+    var inventory = new CanonicalGameplayBindingInventoryRepository(source(provider));
+    var candidate = mock(CanonicalGameplayOriginalNewCandidate.class);
+    UUID transitionId = UUID.randomUUID();
+    when(candidate.bindingDecisionId()).thenReturn(transitionId);
+    var caller = Executors.newVirtualThreadPerTaskExecutor();
+    var pending = new AtomicReference<java.util.concurrent.Future<?>>();
+    try (AutoCloseable cleanup =
+        () -> {
+          release.countDown();
+          var submitted = pending.get();
+          if (submitted != null) submitted.cancel(true);
+          caller.shutdownNow();
+          assertThat(caller.awaitTermination(5, TimeUnit.SECONDS))
+              .as("bounded acquisition caller termination")
+              .isTrue();
+          verify(provider, timeout(2000)).release(connection);
+          // The budget worker is separate from the caller; drain it before the final check.
+          awaitResourceAndCancellationWorkerCleanup();
+          verifyNoInteractions(connection);
+        }) {
+      var elapsed = new AtomicLong();
+      var read =
+          caller.submit(() -> {
+            long started = System.nanoTime();
+            var operation =
+                OperationDeadline.start(CLOCK, CLOCK.millis() + 3000)
+                    .withElapsedLimit(Duration.ofMillis(750));
+            try {
+              return inventory.withinTransferRead(
+                  CLOCK,
+                  operation,
+                  scoped -> {
+                    var budget =
+                        (CanonicalGameplayOriginalNewCapacityExecutionBudget)
+                            ReflectionTestUtils.getField(scoped, "budget");
+                    assertThat(budget.operationDeadline())
+                        .isLessThanOrEqualTo(operation.toGrpcDeadline());
+                    return scoped.readRegionTransferCommittedSource(transitionId, candidate);
+                  });
+            } finally {
+              elapsed.set(System.nanoTime() - started);
+            }
+          });
+      pending.set(read);
+      assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+      assertThatThrownBy(() -> read.get(2500, TimeUnit.MILLISECONDS))
+          .isInstanceOf(java.util.concurrent.ExecutionException.class)
+          .hasCauseInstanceOf(
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+      // Timestamp the caller's own return, independent of when the asserting thread resumes.
+      assertThat(elapsed.get())
+          .as("transfer read returns at the original acquisition cutoff, with scheduling slack")
+          .isBetween(Duration.ofMillis(700).toNanos(), Duration.ofMillis(1700).toNanos());
+      verifyNoInteractions(connection);
+    }
+  }
+
+  @Test
+  void handoffStatusReadBoundsAcquisitionAndCannotExecuteAfterItsDeadline() throws Exception {
+    ConnectionProvider provider = mock();
+    Connection connection = mock();
+    CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
+    when(provider.acquire())
+        .thenAnswer(invocation -> {
+          entered.countDown();
+          awaitUninterruptibly(release);
+          return connection;
+        });
+    var dsl = source(provider);
+    var transferRepository =
+        new CanonicalGameplayRegionOwnerTransferRepository(
+            dsl, CLOCK, mock(CanonicalGameplayTenantGameplayTagRepository.class));
+    var transfer =
+        new CanonicalGameplayRegionOwnerTransferCoordinator(
+            dsl,
+            CLOCK,
+            transferRepository,
+            mock(CanonicalGameplayOriginalNewCapacityExecutionOwner.class),
+            mock(CanonicalGameplayProtectedIncarnationReceiver.class));
+    UUID tenantId = UUID.randomUUID();
+    UUID gameInstanceId = UUID.randomUUID();
+    var lifecycleRequest =
+        new WorldCanonicalInstanceLifecycleEvidence.Request(
+            WorldCanonicalInstanceLifecycleEvidence.Request.SCHEMA_VERSION,
+            UUID.randomUUID(),
+            "prod",
+            tenantId,
+            "world",
+            gameInstanceId,
+            UUID.randomUUID(),
+            "SHARED",
+            true,
+            "budget-test",
+            UUID.randomUUID(),
+            "sha256:" + "a".repeat(64),
+            "sha256:" + "b".repeat(64),
+            "sha256:" + "c".repeat(64));
+    var regionSource =
+        new CanonicalGameplayRegionRuntimeStatusRepository.Source(
+            tenantId,
+            gameInstanceId,
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            1L,
+            0L,
+            lifecycleRequest,
+            UUID.randomUUID(),
+            "d".repeat(64),
+            "sha256:" + "e".repeat(64));
+
+    var caller = Executors.newVirtualThreadPerTaskExecutor();
+    var pending = new AtomicReference<java.util.concurrent.Future<?>>();
+    try (AutoCloseable cleanup =
+        () -> {
+          release.countDown();
+          var submitted = pending.get();
+          if (submitted != null) submitted.cancel(true);
+          caller.shutdownNow();
+          assertThat(caller.awaitTermination(5, TimeUnit.SECONDS))
+              .as("bounded acquisition caller termination")
+              .isTrue();
+          verify(provider, timeout(2000)).release(connection);
+          // The budget worker is separate from the caller; drain it before the final check.
+          awaitResourceAndCancellationWorkerCleanup();
+          verifyNoInteractions(connection);
+        }) {
+      var elapsed = new AtomicLong();
+      var read =
+          caller.submit(() -> {
+            long started = System.nanoTime();
+            var operation =
+                OperationDeadline.start(CLOCK, CLOCK.millis() + 3000)
+                    .withElapsedLimit(Duration.ofMillis(750));
+            try {
+              return transfer.withStatusRepository(
+                  operation,
+                  statusRepository -> {
+                    var budget =
+                        (CanonicalGameplayOriginalNewCapacityExecutionBudget)
+                            ReflectionTestUtils.getField(statusRepository, "installationBudget");
+                    assertThat(budget.operationDeadline())
+                        .isLessThanOrEqualTo(operation.toGrpcDeadline());
+                    return statusRepository.findTimelinePreparation(regionSource);
+                  });
+            } finally {
+              elapsed.set(System.nanoTime() - started);
+            }
+          });
+      pending.set(read);
+      assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+      assertThatThrownBy(() -> read.get(2500, TimeUnit.MILLISECONDS))
+          .isInstanceOf(java.util.concurrent.ExecutionException.class)
+          .hasCauseInstanceOf(
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+      // Timestamp the caller's own return, independent of when the asserting thread resumes.
+      assertThat(elapsed.get())
+          .as("status read returns at the original acquisition cutoff, with scheduling slack")
+          .isBetween(Duration.ofMillis(700).toNanos(), Duration.ofMillis(1700).toNanos());
+      verifyNoInteractions(connection);
+    }
+  }
+
+  @Test
+  void transferReadDerivesItsOwnTransactionProviderAndKeepsTheOriginalAbsoluteDeadline() {
+    ConnectionProvider provider = mock();
+    Connection connection = mock();
+    when(provider.acquire()).thenReturn(connection);
+    try {
+      when(connection.getAutoCommit()).thenReturn(true);
+    } catch (java.sql.SQLException failure) {
+      throw new AssertionError(failure);
+    }
+    var original = source(provider);
+    var installedProvider = original.configuration().connectionProvider();
+    var sharedTransactions = mock(org.jooq.TransactionProvider.class);
+    original.configuration().set(sharedTransactions);
+    var inventory = new CanonicalGameplayBindingInventoryRepository(original);
+    var expiredWorker = new AtomicReference<Thread>();
+    var elapsedMillis = new AtomicLong();
+    var deadline =
+        testDeadline(() ->
+            Thread.currentThread() == expiredWorker.get()
+                ? OperationDeadline.MAX_MILLIS
+                : elapsedMillis.get());
+    var secondTransactionFailure = new AtomicReference<Throwable>();
+    assertThatThrownBy(() ->
+            inventory.withinTransferRead(
+                CLOCK,
+                deadline,
+                scoped -> {
+                  var sql = (DSLContext) ReflectionTestUtils.getField(scoped, "dsl");
+                  assertThat(sql).isNotNull();
+                  assertThat(sql.configuration().connectionProvider())
+                      .isNotSameAs(provider)
+                      .isNotSameAs(installedProvider);
+                  assertThat(sql.configuration().transactionProvider())
+                      .isNotSameAs(sharedTransactions);
+                  boolean read =
+                      sql.transactionResult(transaction ->
+                          DSL.using(transaction).connectionResult(owned -> Boolean.TRUE));
+                  assertThat(read).isTrue();
+
+                  // Only the worker's deadline expires here. The caller can observe the exact
+                  // refusal instead of cancelling the scope before it tries the second transaction.
+                  expiredWorker.set(Thread.currentThread());
+                  secondTransactionFailure.set(
+                      catchThrowable(() ->
+                          sql.transactionResult(transaction ->
+                              DSL.using(transaction).connectionResult(owned -> Boolean.TRUE))));
+                  return read;
+                }))
+        .isInstanceOf(CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+    assertThat(secondTransactionFailure.get())
+        .isInstanceOf(CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+    elapsedMillis.set(OperationDeadline.MAX_MILLIS);
+    assertThatThrownBy(() -> inventory.withinTransferRead(CLOCK, deadline, scoped -> Boolean.TRUE))
+        .isInstanceOf(IllegalStateException.class);
+    verify(provider).acquire();
+    verify(provider).release(connection);
+    verifyNoInteractions(sharedTransactions);
+  }
+
+  @Test
+  void stalledStatementCancellationAllowsRetirementButPreventsPoolReturn() throws Exception {
+    ConnectionProvider delegate = mock();
+    var provider = new ControlledConnectionProvider(delegate);
     PreparedStatement statement = mock();
     Connection connection = preparedConnection(statement);
-    when(provider.acquire()).thenReturn(connection);
+    when(delegate.acquire()).thenReturn(connection);
     CountDownLatch executing = new CountDownLatch(1), finishExecution = new CountDownLatch(1);
     CountDownLatch cancelling = new CountDownLatch(1), finishCancellation = new CountDownLatch(1);
     CountDownLatch cancelled = new CountDownLatch(1), released = new CountDownLatch(1);
+    var releasingWorker = new CompletableFuture<Thread>();
     AtomicBoolean returned = new AtomicBoolean();
     AtomicBoolean orderingViolation = new AtomicBoolean();
-    AtomicReference<Thread> executionThread = new AtomicReference<>();
     when(statement.execute())
         .thenAnswer(invocation -> {
-          executionThread.set(Thread.currentThread());
           executing.countDown();
           awaitUninterruptibly(finishExecution);
           return true;
@@ -1124,17 +1920,38 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
               released.countDown();
               return null;
             })
-        .when(provider)
+        .when(delegate)
         .release(connection);
     // Initialize the fixture DSL before starting the execution/cancellation budget.
     DSLContext dsl = source(provider);
+    int availableBefore = operationPermits().availablePermits();
     long started = System.nanoTime();
     try (var caller =
         new WatchdogCaller(
             CompletableFuture.runAsync(() ->
                 assertThatThrownBy(() ->
                         CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
-                            CLOCK, CLOCK.millis() + 2000, budget -> execute(budget.sql(dsl))))
+                            CLOCK,
+                            CLOCK.millis() + 2000,
+                            budget -> {
+                              DSLContext scopedSql = budget.sql(dsl);
+                              ConnectionProvider scoped =
+                                  scopedSql.configuration().connectionProvider();
+                              var observed =
+                                  new ConnectionProvider() {
+                                    @Override
+                                    public Connection acquire() {
+                                      return scoped.acquire();
+                                    }
+
+                                    @Override
+                                    public void release(Connection owned) {
+                                      releasingWorker.complete(Thread.currentThread());
+                                      scoped.release(owned);
+                                    }
+                                  };
+                              return execute(DSL.using(scopedSql.configuration().derive(observed)));
+                            }))
                     .isInstanceOf(IllegalStateException.class)),
             () -> {
               finishExecution.countDown();
@@ -1144,30 +1961,28 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
       assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)).isLessThan(3500);
       assertThat(executing.await(1, TimeUnit.SECONDS)).isTrue();
       assertThat(cancelling.await(1, TimeUnit.SECONDS)).isTrue();
+      assertThat(provider.retirementAttempted.await(2, TimeUnit.SECONDS)).isTrue();
+      assertThat(provider.retired(connection)).isTrue();
       finishExecution.countDown();
-      org.awaitility.Awaitility.await()
-          .atMost(2, TimeUnit.SECONDS)
-          .untilAsserted(() -> {
-            Thread worker = executionThread.get();
-            assertThat(worker).isNotNull();
-            assertThat(worker.getState()).isEqualTo(Thread.State.BLOCKED);
-            assertThat(
-                    java.util.Arrays.stream(worker.getStackTrace())
-                        .anyMatch(frame ->
-                            frame.getClassName().contains("$OwnedConnection")
-                                && (frame.getMethodName().startsWith("lambda$statement$")
-                                    || frame.getMethodName().equals("release"))))
-                .isTrue();
-          });
-      verify(provider, never()).release(connection);
-      assertThat(finishCancellation.getCount())
-          .as("cancellation still owns the connection custody monitor")
+      var resourceWorker = releasingWorker.get(2, TimeUnit.SECONDS);
+      Awaitility.await("resource worker waits inside the scoped release")
+          .atMost(Duration.ofSeconds(2))
+          .until(() ->
+              resourceWorker.getState() == Thread.State.WAITING
+                  && java.util.Arrays.stream(resourceWorker.getStackTrace())
+                      .anyMatch(frame ->
+                          frame.getClassName().endsWith("$OwnedConnection")
+                              && frame.getMethodName().equals("release")));
+      assertThat(released.getCount())
+          .as("the underlying provider cannot return the loan while cancellation owns it")
           .isEqualTo(1);
+      verify(delegate, never()).release(connection);
+      assertThat(operationPermits().availablePermits()).isEqualTo(availableBefore - 1);
       finishCancellation.countDown();
       assertThat(cancelled.await(2, TimeUnit.SECONDS)).isTrue();
       assertThat(released.await(2, TimeUnit.SECONDS)).isTrue();
       assertThat(orderingViolation).isFalse();
-      verify(provider, timeout(2000)).release(connection);
+      verify(delegate, timeout(2000)).release(connection);
       verify(statement).cancel();
       verify(statement).setQueryTimeout(anyInt());
     }
@@ -1623,6 +2438,89 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
   }
 
   @Test
+  void redisCloseUsesShorterHandoffDeadlineAndRetainsPermitUntilCloseCompletes() throws Exception {
+    var elapsedMillis = new AtomicLong();
+    var operation = testDeadline(elapsedMillis::get);
+    var handoff = operation.withElapsedLimit(Duration.ofMillis(25)).toGrpcDeadline();
+    var close =
+        new CompletableFuture<Void>() {
+          @Override
+          public Void get(long timeout, TimeUnit unit) throws TimeoutException {
+            assertThat(unit.toNanos(timeout)).isEqualTo(TimeUnit.MILLISECONDS.toNanos(25));
+            elapsedMillis.set(25);
+            throw new TimeoutException("Controlled Redis close is still pending");
+          }
+        };
+    var permits = operationPermits();
+    int previousPermits = permits.availablePermits();
+    var released = new CompletableFuture<Void>();
+    try {
+      CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
+          CLOCK,
+          operation,
+          budget -> {
+            assertThatThrownBy(() -> budget.awaitAsyncClose(close, handoff))
+                .isExactlyInstanceOf(
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+            assertThat(handoff.isExpired()).isTrue();
+            assertThat(budget.remainingNanos()).isPositive();
+            return null;
+          },
+          () -> released.complete(null));
+
+      assertThat(close).isNotDone();
+      assertThat(released).isNotDone();
+      assertThat(permits.availablePermits()).isEqualTo(previousPermits - 1);
+      assertThat(close.complete(null)).isTrue();
+      released.get(2, TimeUnit.SECONDS);
+      assertThat(permits.availablePermits()).isEqualTo(previousPermits);
+    } finally {
+      close.complete(null);
+    }
+  }
+
+  @Test
+  void startedRedisCloseIsReportedWhenRetainedWallCutoffAlreadyPassed() {
+    var retained =
+        (AtomicInteger)
+            java.util.Objects.requireNonNull(
+                ReflectionTestUtils.getField(
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.class,
+                    "REDIS_CLOSE_FAILURE_RETAINED_OPERATIONS"));
+    int priorRetained = retained.get();
+    Clock clock = mock();
+    var now = new AtomicLong(1_800_000_000_000L);
+    when(clock.millis()).thenAnswer(ignored -> now.get());
+    when(clock.instant()).thenAnswer(ignored -> Instant.ofEpochMilli(now.get()));
+    long cutoff = now.get() + 4_000L;
+    var deadline = testDeadline(() -> 0L).withWallLimit(clock, cutoff);
+    var close = new CompletableFuture<Void>();
+    try {
+      assertThatThrownBy(() ->
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+                  clock,
+                  deadline,
+                  budget -> {
+                    now.set(cutoff);
+                    assertThat(deadline.isExpired()).isFalse();
+                    budget.retainUntilAsyncClose(close);
+                    return null;
+                  }))
+          .isInstanceOf(
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+      Awaitility.await()
+          .atMost(1, TimeUnit.SECONDS)
+          .untilAsserted(() -> {
+            assertThat(retained).hasValue(priorRetained + 1);
+            assertThat(close).isNotDone();
+          });
+    } finally {
+      close.complete(null);
+    }
+    assertThat(retained).hasValue(priorRetained);
+  }
+
+  @Test
   void cancellationAfterPoolReturnCannotCancelAReusedConnectionStatement() throws Exception {
     ConnectionProvider delegate = mock();
     var provider = new ControlledConnectionProvider(delegate);
@@ -1823,6 +2721,132 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
   }
 
   @Test
+  void callerWaitUsesTheShorterRetainedWallTimeWhileTheWorkerIsBlocked() throws Exception {
+    var entered = new CountDownLatch(1);
+    var release = new CompletableFuture<Void>();
+    var cutoff = CLOCK.instant().plusSeconds(4);
+    var deadline = testDeadline(() -> 0L).withWallLimit(CLOCK, cutoff);
+    Clock steppedClock = mock(Clock.class);
+    var waitingThread = new AtomicReference<Thread>();
+    var callerSamples = new AtomicInteger();
+    when(steppedClock.instant())
+        .thenAnswer(ignored -> {
+          if (Thread.currentThread() == waitingThread.get()) {
+            if (callerSamples.incrementAndGet() == 1) return cutoff.minusSeconds(4);
+            assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+          }
+          return cutoff.minusMillis(50);
+        });
+    var result =
+        CompletableFuture.runAsync(() -> {
+          waitingThread.set(Thread.currentThread());
+          assertThatThrownBy(() ->
+                  CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+                      steppedClock,
+                      deadline,
+                      budget -> {
+                        assertThat(budget.remainingNanos())
+                            .isEqualTo(TimeUnit.MILLISECONDS.toNanos(50));
+                        entered.countDown();
+                        release.join();
+                        return "late";
+                      }))
+              .isInstanceOf(
+                  CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+        });
+
+    try {
+      assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+      result.get(2, TimeUnit.SECONDS);
+      assertThat(deadline.isExpired()).isFalse();
+      assertThat(release).isNotDone();
+      var permits =
+          (Semaphore)
+              java.util.Objects.requireNonNull(
+                  ReflectionTestUtils.getField(
+                      CanonicalGameplayOriginalNewCapacityExecutionBudget.class, "OPERATIONS"));
+      assertThat(permits.availablePermits())
+          .isEqualTo(
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_IN_FLIGHT_OPERATIONS - 1);
+    } finally {
+      release.complete(null);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void postgresTimeoutsResampleTheRetainedWallCutoffAndNeverBindZero(boolean expiresBetweenBinds) {
+    var now = new AtomicReference<>(CLOCK.instant());
+    Clock steppedClock = mock(Clock.class);
+    when(steppedClock.instant()).thenAnswer(ignored -> now.get());
+    var cutoff = now.get().plusSeconds(4);
+    var deadline = testDeadline(() -> 0L).withWallLimit(steppedClock, cutoff);
+    DSLContext transaction = mock();
+    when(transaction.fetchSingle(contains("statement_timeout"), anyLong(), anyLong()))
+        .thenAnswer(ignored -> {
+          now.set(expiresBetweenBinds ? cutoff.minusNanos(500_000L) : cutoff.minusMillis(500));
+          return mock(Record.class);
+        });
+    when(transaction.fetchOptional(
+            contains("transaction_timeout"), anyLong(), anyLong(), anyLong()))
+        .thenReturn(Optional.of(mock(Record.class)));
+    now.set(cutoff.minusMillis(1_000));
+
+    Runnable armPostgresTimeouts =
+        () ->
+            CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+                steppedClock,
+                deadline,
+                budget -> {
+                  budget.boundPostgresReadTransaction(transaction);
+                  return null;
+                });
+
+    if (expiresBetweenBinds) {
+      assertThatThrownBy(armPostgresTimeouts::run)
+          .isInstanceOf(
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+      verify(transaction, never())
+          .fetchOptional(contains("transaction_timeout"), anyLong(), anyLong(), anyLong());
+    } else {
+      armPostgresTimeouts.run();
+      verify(transaction)
+          .fetchOptional(contains("transaction_timeout"), eq(500L), eq(500L), eq(500L));
+    }
+    verify(transaction).fetchSingle(contains("statement_timeout"), eq(1_000L), eq(1_000L));
+  }
+
+  @Test
+  void scopedStatementRefusesDriverEntryAfterRetainedWallExpiry() throws Exception {
+    ConnectionProvider provider = mock();
+    PreparedStatement statement = mock();
+    when(provider.acquire()).thenReturn(preparedConnection(statement));
+    var now = new AtomicReference<>(CLOCK.instant());
+    var clock = mock(Clock.class);
+    when(clock.instant()).thenAnswer(ignored -> now.get());
+    var cutoff = now.get().plusSeconds(3);
+    var deadline = testDeadline(() -> 0L).withWallLimit(clock, cutoff);
+    doAnswer(
+            ignored -> {
+              now.set(cutoff);
+              return null;
+            })
+        .when(statement)
+        .setQueryTimeout(anyInt());
+    DSLContext dsl = source(provider);
+
+    assertThatThrownBy(() ->
+            CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+                clock, deadline, budget -> execute(budget.sql(dsl))))
+        .isInstanceOf(IllegalStateException.class);
+
+    assertThat(deadline.isExpired()).isFalse();
+    awaitResourceAndCancellationWorkerCleanup();
+    verify(statement).setQueryTimeout(3);
+    verify(statement, never()).execute();
+  }
+
+  @Test
   void explicitDeadlineIsOneBudgetAcrossQueriesWithoutGrpcContext() throws Exception {
     ConnectionProvider provider = mock();
     PreparedStatement statement = mock();
@@ -1830,10 +2854,12 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     when(provider.acquire()).thenReturn(connection);
     AtomicInteger executions = new AtomicInteger(), queryTimeout = new AtomicInteger();
     AtomicInteger secondTimeout = new AtomicInteger();
-    AtomicLong wallMillis = new AtomicLong(CLOCK.millis());
-    Clock clock = mock();
-    when(clock.millis()).thenAnswer(ignored -> wallMillis.get());
-    CountDownLatch second = new CountDownLatch(1), release = new CountDownLatch(1);
+    var admittedBudget = new AtomicReference<CanonicalGameplayOriginalNewCapacityExecutionBudget>();
+    var remainingAtSecond = new AtomicLong();
+    var elapsedMillis = new AtomicLong();
+    var wallClock = Clock.fixed(Instant.ofEpochMilli(CLOCK.millis()), CLOCK.getZone());
+    long cutoff = wallClock.millis() + 2_000L;
+    var deadline = testDeadline(elapsedMillis::get).withWallLimit(wallClock, cutoff);
     doAnswer(
             invocation -> {
               queryTimeout.set(invocation.getArgument(0));
@@ -1844,36 +2870,29 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     when(statement.execute())
         .thenAnswer(invocation -> {
           if (executions.incrementAndGet() == 1) {
-            wallMillis.addAndGet(1500L);
+            elapsedMillis.addAndGet(1500L);
           } else {
             secondTimeout.set(queryTimeout.get());
-            second.countDown();
-            awaitUninterruptibly(release);
+            remainingAtSecond.set(admittedBudget.get().remainingNanos());
           }
           return true;
         });
     DSLContext dsl = source(provider);
-    try (var caller =
-        new WatchdogCaller(
-            CompletableFuture.runAsync(() ->
-                assertThatThrownBy(() ->
-                        CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
-                            clock,
-                            clock.millis() + 2000,
-                            budget -> {
-                              var sql = budget.sql(dsl);
-                              execute(sql);
-                              return execute(sql);
-                            }))
-                    .isInstanceOf(IllegalStateException.class)),
-            release::countDown)) {
-      caller.result().get(3500, TimeUnit.MILLISECONDS);
-      assertThat(second.await(1, TimeUnit.SECONDS)).isTrue();
-      assertThat(secondTimeout)
-          .as("second query receives at most the remaining 500 ms")
-          .hasValue(1);
-      verify(statement, timeout(1000)).cancel();
-    }
+    CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+        wallClock,
+        deadline,
+        budget -> {
+          admittedBudget.set(budget);
+          var sql = budget.sql(dsl);
+          execute(sql);
+          return execute(sql);
+        });
+    assertThat(remainingAtSecond)
+        .as("the second query uses the remaining original budget")
+        .hasValue(TimeUnit.MILLISECONDS.toNanos(500));
+    assertThat(secondTimeout)
+        .as("JDBC rounds the remaining 500 ms up to a one-second query timeout")
+        .hasValue(1);
   }
 
   @org.junit.jupiter.params.ParameterizedTest
@@ -1884,23 +2903,21 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     PreparedStatement statement = mock();
     when(provider.acquire()).thenReturn(preparedConnection(statement));
     AtomicInteger executions = new AtomicInteger();
-    AtomicLong wallMillis = new AtomicLong(CLOCK.millis());
-    Clock clock = mock();
-    when(clock.millis()).thenAnswer(ignored -> wallMillis.get());
-    long absoluteDeadline = clock.millis() + 5_000L;
+    var elapsedMillis = new AtomicLong();
+    var deadline = testDeadline(elapsedMillis::get);
     when(statement.execute())
         .thenAnswer(invocation -> {
           if (executions.incrementAndGet() == 1 && exhaustFirstQuery) {
-            wallMillis.set(absoluteDeadline + 1L);
+            elapsedMillis.set(OperationDeadline.MAX_MILLIS + 1L);
           }
           return true;
         });
     DSLContext dsl = source(provider);
     Runnable bothQueries =
         () ->
-            CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
-                clock,
-                absoluteDeadline,
+            CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+                CLOCK,
+                deadline,
                 budget -> {
                   var sql = budget.sql(dsl);
                   execute(sql);
@@ -2075,7 +3092,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
   void absoluteDeadlineStaysFrozenAcrossSqlWorkAndWallClockPassage() throws Exception {
     Clock clock = mock();
     AtomicLong now = new AtomicLong(1_800_000_000_000L);
+    var elapsedMillis = new AtomicLong();
     when(clock.millis()).thenAnswer(ignored -> now.get());
+    when(clock.instant()).thenAnswer(ignored -> Instant.ofEpochMilli(now.get()));
     long originalDeadline = now.get() + 4000;
     ConnectionProvider provider = mock();
     PreparedStatement statement = mock();
@@ -2083,14 +3102,15 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     when(statement.execute())
         .thenAnswer(ignored -> {
           now.addAndGet(1000);
+          elapsedMillis.addAndGet(1000L);
           return true;
         });
     DSLContext dsl = source(provider);
 
     long retainedDeadline =
-        CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+        CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
             clock,
-            originalDeadline,
+            testDeadline(elapsedMillis::get).withWallLimit(clock, originalDeadline),
             budget -> {
               assertThat(budget.absoluteDeadlineMillis()).isEqualTo(originalDeadline);
               execute(budget.sql(dsl));
@@ -2107,17 +3127,24 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
   void defaultFiveSecondAbsoluteDeadlineDoesNotRenewAfterClockPassage() {
     Clock clock = mock();
     AtomicLong now = new AtomicLong(1_800_000_000_000L);
+    var elapsedMillis = new AtomicLong();
     when(clock.millis()).thenAnswer(ignored -> now.get());
     long initial = now.get();
 
     long retainedDeadline =
-        CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+        CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
             clock,
-            Long.MAX_VALUE,
+            testDeadline(elapsedMillis::get),
             budget -> {
               long deadline = budget.absoluteDeadlineMillis();
-              now.addAndGet(1000);
-              assertThat(budget.absoluteDeadlineMillis()).isEqualTo(deadline);
+              assertThat(budget.operationDeadline().timeRemaining(TimeUnit.MILLISECONDS))
+                  .isEqualTo(5_000L);
+              now.addAndGet(7_000L);
+              assertThat(budget.operationDeadline().timeRemaining(TimeUnit.MILLISECONDS))
+                  .isEqualTo(5_000L);
+              elapsedMillis.addAndGet(1_000L);
+              assertThat(budget.operationDeadline().timeRemaining(TimeUnit.MILLISECONDS))
+                  .isEqualTo(4_000L);
               return deadline;
             });
 
@@ -2126,31 +3153,22 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
   }
 
   @Test
-  void fiveSecondMonotonicDeadlineAlreadyRunsWhileTheInitialWallClockReadWaits() {
+  void redisCutoffUsesMonotonicElapsedTimeWhenWallClockStaysFixed() {
     Clock clock = mock();
     long fixedWallMillis = 1_800_000_000_000L;
     long capMillis = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_OPERATION_MILLIS;
-    var wallReadCutoff = new AtomicReference<Deadline>();
-    when(clock.millis())
-        .thenAnswer(ignored -> {
-          wallReadCutoff.set(Deadline.after(capMillis, TimeUnit.MILLISECONDS));
-          Thread.sleep(200);
-          return fixedWallMillis;
-        })
-        .thenReturn(fixedWallMillis);
+    long redisNowMillis = 9_000L;
+    var elapsedMillis = new AtomicLong();
+    when(clock.millis()).thenReturn(fixedWallMillis);
+    when(clock.instant()).thenReturn(Instant.ofEpochMilli(fixedWallMillis));
+    var deadline =
+        testDeadline(elapsedMillis::get).withWallLimit(clock, fixedWallMillis + capMillis);
+    elapsedMillis.set(200L);
 
-    Deadline actual =
-        CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
-            clock,
-            Long.MAX_VALUE,
-            budget -> {
-              // The 200 ms stall before the wall sample shortens the exported Redis cutoff.
-              assertThat(budget.absoluteDeadlineMillis())
-                  .isBetween(fixedWallMillis + 1, fixedWallMillis + capMillis - 200);
-              return budget.operationDeadline();
-            });
+    long redisCutoff = deadline.toRedisCutoff(clock, () -> redisNowMillis);
 
-    assertThat(actual.isBefore(java.util.Objects.requireNonNull(wallReadCutoff.get()))).isTrue();
+    assertThat(clock.instant()).isEqualTo(Instant.ofEpochMilli(fixedWallMillis));
+    assertThat(redisCutoff).isEqualTo(redisNowMillis + capMillis - 200L);
   }
 
   @Test
@@ -2169,6 +3187,17 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     } finally {
       scheduler.shutdownNow();
     }
+  }
+
+  private static OperationDeadline testDeadline(java.util.function.LongSupplier elapsedMillis) {
+    var ticker =
+        new Deadline.Ticker() {
+          @Override
+          public long nanoTime() {
+            return TimeUnit.MILLISECONDS.toNanos(elapsedMillis.getAsLong());
+          }
+        };
+    return ReflectionTestUtils.invokeMethod(OperationDeadline.class, "testing", ticker);
   }
 
   private static void assertNoOwnedConnections(

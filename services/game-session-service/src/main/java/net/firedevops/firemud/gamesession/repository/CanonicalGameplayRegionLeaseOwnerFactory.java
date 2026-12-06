@@ -24,6 +24,56 @@ final class CanonicalGameplayRegionLeaseOwnerFactory {
       RuntimeIdentity runtimeIdentity,
       Duration leaseTtl,
       Clock clock) {
+    return composeInternal(
+        dsl,
+        coordinationRedis,
+        coordinationUri,
+        scriptCatalog,
+        incarnationSource,
+        worldRegionResolver,
+        runtimeIdentity,
+        leaseTtl,
+        clock,
+        null);
+  }
+
+  /** Activation remains absent; the caller owns the explicitly supplied dialer lifecycle. */
+  static CanonicalGameplayRegionLeaseOwner composeHeld(
+      DSLContext dsl,
+      RedisClient coordinationRedis,
+      RedisURI coordinationUri,
+      RedisScriptCatalog scriptCatalog,
+      CanonicalGameplayRegionIncarnationSource incarnationSource,
+      CanonicalInitialPlayerLocationRegionResolver worldRegionResolver,
+      RuntimeIdentity runtimeIdentity,
+      Duration leaseTtl,
+      Clock clock,
+      HandoffRedisDialer handoffDialer) {
+    Objects.requireNonNull(handoffDialer, "handoffDialer").requireVerifiedTls(coordinationUri);
+    return composeInternal(
+        dsl,
+        coordinationRedis,
+        coordinationUri,
+        scriptCatalog,
+        incarnationSource,
+        worldRegionResolver,
+        runtimeIdentity,
+        leaseTtl,
+        clock,
+        handoffDialer);
+  }
+
+  private static CanonicalGameplayRegionLeaseOwner composeInternal(
+      DSLContext dsl,
+      RedisClient coordinationRedis,
+      RedisURI coordinationUri,
+      RedisScriptCatalog scriptCatalog,
+      CanonicalGameplayRegionIncarnationSource incarnationSource,
+      CanonicalInitialPlayerLocationRegionResolver worldRegionResolver,
+      RuntimeIdentity runtimeIdentity,
+      Duration leaseTtl,
+      Clock clock,
+      HandoffRedisDialer handoffDialer) {
     Objects.requireNonNull(dsl, "dsl");
     Objects.requireNonNull(coordinationRedis, "coordinationRedis");
     var redisOptions = coordinationRedis.getOptions();
@@ -43,7 +93,7 @@ final class CanonicalGameplayRegionLeaseOwnerFactory {
         new CanonicalGameplayBindingInventoryRepository(dsl),
         new CanonicalGameplayRegionRuntimeStatusRepository(dsl),
         new CanonicalGameplayRegionLeaseRedisOwner(
-            coordinationRedis, coordinationUri, scriptCatalog),
+            coordinationRedis, coordinationUri, scriptCatalog, handoffDialer),
         incarnationSource,
         Objects.requireNonNull(worldRegionResolver, "worldRegionResolver"),
         Objects.requireNonNull(runtimeIdentity, "runtimeIdentity"),

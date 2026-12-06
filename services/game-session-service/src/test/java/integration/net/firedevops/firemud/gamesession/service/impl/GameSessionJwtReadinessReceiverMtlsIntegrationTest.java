@@ -642,8 +642,7 @@ class GameSessionJwtReadinessReceiverMtlsIntegrationTest {
       return GameSessionJwtReadinessReceiverServiceGrpc.newBlockingStub(authenticatedServer)
           .receiveReadinessProbe(request);
     } finally {
-      transport.shutdownNow();
-      assertThat(transport.awaitTermination(2, TimeUnit.SECONDS)).isTrue();
+      assertThat(transport.shutdownNow().awaitTermination(2, TimeUnit.SECONDS)).isTrue();
     }
   }
 
