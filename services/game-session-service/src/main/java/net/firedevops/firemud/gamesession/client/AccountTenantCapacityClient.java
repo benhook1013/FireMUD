@@ -1,8 +1,16 @@
 package net.firedevops.firemud.gamesession.client;
 
+import io.grpc.CallOptions;
+import io.grpc.Channel;
+import io.grpc.ClientCall;
+import io.grpc.ClientInterceptor;
 import io.grpc.Context;
+import io.grpc.Contexts;
 import io.grpc.Deadline;
+import io.grpc.ForwardingClientCall.SimpleForwardingClientCall;
 import io.grpc.ManagedChannel;
+import io.grpc.Metadata;
+import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.io.IOException;
@@ -11,10 +19,15 @@ import java.net.URISyntaxException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import net.firedevops.firemud.account.v1.AccountServiceGrpc;
 import net.firedevops.firemud.account.v1.AccountServiceGrpc.AccountServiceBlockingStub;
 import net.firedevops.firemud.account.v1.CommitTenantCapacityAdmissionRequest;
@@ -31,6 +44,7 @@ import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 
 /**
  * Unregistered exact Account capacity adapter. It performs no admission or owner activation CAS.
@@ -75,11 +89,306 @@ public final class AccountTenantCapacityClient
    * only replay this mutation with the exact original request when reconciliation permits it.
    */
   public Result commit(Request request, long absoluteDeadlineMillis) {
+    return commit(request, legacyDeadline(absoluteDeadlineMillis, null));
+  }
+
+  public Result commit(Request request, OperationDeadline deadline) {
     var response =
         invoke(
             request,
-            absoluteDeadlineMillis,
+            deadline.withLimit(Context.current().getDeadline()),
             AccountServiceBlockingStub::commitTenantCapacityAdmission);
+    return readCommitResult(request, response);
+  }
+
+  public enum SendDisposition {
+    AUTHORIZE_NEW,
+    READ_RETAINED,
+    EXPIRED_UNSENT
+  }
+
+  /** A creating claim carries the admitted slot until the client decides whether to invoke. */
+  public record SendClaim(
+      SendDisposition disposition, Consumer<Boolean> finish, Refusal retainedDenial) {
+    public SendClaim(SendDisposition disposition, Consumer<Boolean> finish) {
+      this(disposition, finish, null);
+    }
+
+    public SendClaim {
+      Objects.requireNonNull(disposition);
+      Objects.requireNonNull(finish);
+      if (retainedDenial != null
+          && (disposition != SendDisposition.READ_RETAINED
+              || retainedDenial.durableDenialId() == null)) {
+        throw new IllegalArgumentException("A claim denial requires exact retained evidence");
+      }
+    }
+  }
+
+  public Result commitWithOwnedSendBoundary(
+      Request request,
+      long absoluteDeadlineMillis,
+      BiFunction<Long, Deadline, SendClaim> authorize) {
+    return commitWithOwnedSendBoundary(request, absoluteDeadlineMillis, null, authorize);
+  }
+
+  public Result commitWithOwnedSendBoundary(
+      Request request,
+      long absoluteDeadlineMillis,
+      Deadline enclosingDeadline,
+      BiFunction<Long, Deadline, SendClaim> authorize) {
+    return invokeWithOwnedSendBoundary(
+        request,
+        legacyDeadline(absoluteDeadlineMillis, enclosingDeadline),
+        deadline -> {
+          long beforeWallSample = deadline.remainingNanos();
+          var wallSample = sampleWallClock();
+          var projected = deadline.toGrpcDeadline(wallSample);
+          // Backdate the projection by the bracket so sampling cannot add time.
+          long elapsed = Math.max(0L, beforeWallSample - deadline.remainingNanos());
+          var narrowed = deadline.withLimit(projected.offset(-elapsed, TimeUnit.NANOSECONDS));
+          final long cutoff;
+          try {
+            cutoff = narrowed.toEpochCutoff(wallSample);
+          } catch (IllegalStateException expired) {
+            throw Status.DEADLINE_EXCEEDED.withCause(expired).asRuntimeException();
+          }
+          return new AuthorizedSend(narrowed, authorize.apply(cutoff, narrowed.toGrpcDeadline()));
+        });
+  }
+
+  public Result commitWithOwnedSendBoundary(
+      Request request,
+      OperationDeadline deadline,
+      Function<OperationDeadline, SendClaim> authorize) {
+    return invokeWithOwnedSendBoundary(
+        request, deadline, effective -> new AuthorizedSend(effective, authorize.apply(effective)));
+  }
+
+  private record AuthorizedSend(OperationDeadline deadline, SendClaim claim) {}
+
+  private Result invokeWithOwnedSendBoundary(
+      Request request,
+      OperationDeadline deadline,
+      Function<OperationDeadline, AuthorizedSend> authorize) {
+    var operation = deadline.withLimit(Context.current().getDeadline());
+    return invoke(
+        request,
+        operation,
+        (stub, wire) -> {
+          var bounded = operation.withLimit(stub.getCallOptions().getDeadline());
+          // The wall clock may have moved since invoke projected the stub deadline.
+          var effective = bounded.withLimit(bounded.toGrpcDeadline(clock));
+          if (effective.remainingNanos() < TimeUnit.MILLISECONDS.toNanos(1)) {
+            throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+          }
+          Context caller = Context.current();
+          if (caller.isCancelled()) throw Status.CANCELLED.asRuntimeException();
+          var authorized = authorize.apply(effective);
+          var ownedBudget = authorized.deadline();
+          var claim = authorized.claim();
+          if (claim.retainedDenial() != null) {
+            requireRetainedReadOpen(ownedBudget, caller);
+            throw CapacityRefusedException.retainedAdmissionDenial(claim.retainedDenial());
+          }
+          return switch (claim.disposition()) {
+            case AUTHORIZE_NEW -> {
+              CreatingSendBoundary send;
+              try {
+                send = new CreatingSendBoundary(request, claim, ownedBudget, caller);
+              } catch (RuntimeException stopped) {
+                claim.finish().accept(false);
+                throw stopped;
+              }
+              try {
+                send.requireOpen();
+                var result =
+                    readCommitResult(
+                        request, stub.withInterceptors(send).commitTenantCapacityAdmission(wire));
+                // A valid reply can be late without proving the creating request went unsent.
+                var stopped = localStop(ownedBudget, caller);
+                if (stopped != null) throw stopped.asRuntimeException();
+                yield result;
+              } finally {
+                send.finish(send.bodyDelegateEntered);
+              }
+            }
+            case READ_RETAINED -> readRetainedReservationOrDenial(stub, wire, request, ownedBudget);
+            case EXPIRED_UNSENT -> throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+          };
+        });
+  }
+
+  private Clock sampleWallClock() {
+    return Clock.fixed(clock.instant(), ZoneOffset.UTC);
+  }
+
+  private Status localStop(OperationDeadline deadline, Context caller) {
+    return deadline.isExpiredIncludingWallCutoff(clock)
+        ? Status.DEADLINE_EXCEEDED
+        : Contexts.statusFromCancelled(caller);
+  }
+
+  /** Per-call interceptor on the synchronous creating unary RPC. */
+  private final class CreatingSendBoundary implements ClientInterceptor {
+    private final Request request;
+    private final SendClaim claim;
+    private final OperationDeadline sendDeadline;
+    private final Context caller;
+    private boolean bodyDelegateEntered;
+    private boolean finished;
+
+    private CreatingSendBoundary(
+        Request request, SendClaim claim, OperationDeadline deadline, Context caller) {
+      this.request = request;
+      this.claim = claim;
+      this.caller = caller;
+      // The evidence has its own physical expiry at the precision of the retained SQL charge.
+      sendDeadline =
+          deadline.withWallLimit(
+              clock, request.evidence().expiresAt().truncatedTo(ChronoUnit.MICROS));
+    }
+
+    @Override
+    public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
+        MethodDescriptor<ReqT, RespT> method, CallOptions options, Channel next) {
+      ClientCall<ReqT, RespT> call;
+      Deadline cutoff;
+      try {
+        cutoff = sendDeadline.withLimit(options.getDeadline()).toGrpcDeadline(clock);
+        call = next.newCall(method, options.withDeadline(cutoff));
+      } catch (RuntimeException failure) {
+        // Channel call construction has not received the creating request body and cannot
+        // have entered this call's send delegate.
+        finish(false);
+        throw new SendClaimNotInvoked(request, Status.UNAVAILABLE.withCause(failure));
+      }
+      return new SimpleForwardingClientCall<>(call) {
+        @Override
+        public void start(Listener<RespT> listener, Metadata headers) {
+          try {
+            super.start(listener, headers);
+          } catch (RuntimeException failure) {
+            finish(false);
+            throw new SendClaimNotInvoked(request, Status.UNAVAILABLE.withCause(failure));
+          }
+        }
+
+        @Override
+        public void sendMessage(ReqT message) {
+          // Call setup can consume the remaining budget. Only this call can hand the creating
+          // request to gRPC, so a stop here proves that the Account handler cannot receive it.
+          requireOpen(cutoff);
+          bodyDelegateEntered = true;
+          try {
+            super.sendMessage(message);
+          } finally {
+            // Entry to the delegate makes delivery ambiguous, including on a throw.
+            finish(true);
+          }
+        }
+      };
+    }
+
+    private void requireOpen() {
+      requireOpen(null);
+    }
+
+    private void requireOpen(Deadline cutoff) {
+      // Anchor after sampling: refuse a configured deadline only when it is known
+      // to outlive the wall budget, not merely because time passed while sampling the clock.
+      var live = sendDeadline.toGrpcDeadline(sampleWallClock());
+      Status stopped =
+          live.isExpired() || (cutoff != null && (cutoff.isExpired() || live.isBefore(cutoff)))
+              ? Status.DEADLINE_EXCEEDED
+              : Contexts.statusFromCancelled(caller);
+      if (stopped != null) {
+        finish(false);
+        throw new SendClaimNotInvoked(request, stopped);
+      }
+    }
+
+    private void finish(boolean mayHaveSent) {
+      if (!finished) {
+        finished = true;
+        claim.finish().accept(mayHaveSent);
+      }
+    }
+  }
+
+  /** Local evidence that the Account creating request body was never handed to gRPC. */
+  public static final class SendClaimNotInvoked extends StatusRuntimeException {
+    private final UUID attemptId;
+    private final String mutationDigest;
+
+    private SendClaimNotInvoked(Request request, Status stopped) {
+      super(stopped);
+      attemptId = request.admissionAttemptId();
+      mutationDigest = request.mutationDigest();
+    }
+
+    public boolean matches(Request request) {
+      return attemptId.equals(request.admissionAttemptId())
+          && mutationDigest.equals(request.mutationDigest());
+    }
+  }
+
+  /** Reads eligible retained custody with the original bounded Account call. */
+  public Result readRetainedReservationOrDenial(Request request, long absoluteDeadlineMillis) {
+    return readRetainedReservationOrDenial(request, legacyDeadline(absoluteDeadlineMillis, null));
+  }
+
+  public Result readRetainedReservationOrDenial(Request request, OperationDeadline deadline) {
+    var operation = deadline.withLimit(Context.current().getDeadline());
+    return invoke(
+        request,
+        operation,
+        (stub, wire) -> readRetainedReservationOrDenial(stub, wire, request, operation));
+  }
+
+  private Result readRetainedReservationOrDenial(
+      AccountServiceBlockingStub stub,
+      CommitTenantCapacityAdmissionRequest wire,
+      Request request,
+      OperationDeadline deadline) {
+    Context caller = Context.current();
+    requireRetainedReadOpen(deadline, caller);
+    var reservationDeadline =
+        deadline.withLimit(stub.getCallOptions().getDeadline()).toGrpcDeadline(clock);
+    var retainedBudget = deadline.withLimit(reservationDeadline);
+    if (reservationDeadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+    final CommitTenantCapacityAdmissionResponse reservation;
+    try {
+      reservation =
+          stub.withDeadline(reservationDeadline).readTenantCapacityAdmissionReservation(wire);
+    } catch (StatusRuntimeException unavailable) {
+      if (unavailable.getStatus().getCode() != Status.Code.UNAVAILABLE) throw unavailable;
+      requireRetainedReadOpen(retainedBudget, caller);
+      // Account may have committed after the reservation read. The outcome read
+      // corroborates the exact reservation or proves a denial under the same deadline.
+      var fallbackDeadline = retainedBudget.toGrpcDeadline(clock);
+      if (fallbackDeadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+      var response = stub.withDeadline(fallbackDeadline).readTenantCapacityAdmissionOutcome(wire);
+      requireRetainedReadOpen(retainedBudget.withLimit(fallbackDeadline), caller);
+      return readRetainedOutcome(request, response);
+    }
+    requireRetainedReadOpen(retainedBudget, caller);
+    try {
+      return TenantCapacityAdmissionGrpcCodec.requireResponse(request, reservation);
+    } catch (IllegalArgumentException inexactResponse) {
+      throw Status.UNKNOWN
+          .withDescription("Account retained reservation was not proven")
+          .asRuntimeException();
+    }
+  }
+
+  private void requireRetainedReadOpen(OperationDeadline deadline, Context caller) {
+    Status stopped = localStop(deadline, caller);
+    if (stopped != null) throw stopped.asRuntimeException();
+  }
+
+  private static Result readCommitResult(
+      Request request, CommitTenantCapacityAdmissionResponse response) {
     try {
       var refusal = TenantCapacityAdmissionGrpcCodec.readRefusalDetails(request, response);
       if (refusal.isPresent()) throw new CapacityRefusedException(refusal.orElseThrow());
@@ -93,29 +402,66 @@ public final class AccountTenantCapacityClient
   }
 
   /**
-   * Reads the exact original outcome without granting a second commit. Recovery usually follows an
-   * expired or cancelled admission call, so the read runs in a forked Context bounded only by its
-   * own absolute deadline and the five-second cap.
+   * Reads the exact original outcome without granting a second commit. Recovery can outlive the
+   * cancelled admission Context and has its own deadline.
    */
   public Result readRetainedAdmissionOutcome(Request request, long absoluteDeadlineMillis) {
+    return readRetainedAdmissionOutcome(
+        request, () -> legacyDeadline(absoluteDeadlineMillis, null));
+  }
+
+  public Result readRetainedAdmissionOutcome(Request request, OperationDeadline deadline) {
+    return readRetainedAdmissionOutcome(request, () -> deadline);
+  }
+
+  private Result readRetainedAdmissionOutcome(
+      Request request, Supplier<OperationDeadline> deadline) {
     Context recovery = Context.current().fork();
     Context previous = recovery.attach();
-    final CommitTenantCapacityAdmissionResponse response;
     try {
-      response =
-          invoke(
-              request,
-              absoluteDeadlineMillis,
-              AccountServiceBlockingStub::readTenantCapacityAdmissionOutcome);
+      return readRetainedAdmissionOutcome(request, deadline.get(), recovery);
     } finally {
       recovery.detach(previous);
     }
+  }
+
+  /** Live admission must respect the incoming cancellation and deadline. */
+  public Result readRetainedAdmissionOutcomeWithinCaller(
+      Request request, long absoluteDeadlineMillis, Deadline admissionDeadline) {
+    return readRetainedAdmissionOutcomeWithinCaller(
+        request, legacyDeadline(absoluteDeadlineMillis, Objects.requireNonNull(admissionDeadline)));
+  }
+
+  public Result readRetainedAdmissionOutcomeWithinCaller(
+      Request request, OperationDeadline deadline) {
+    var caller = Context.current();
+    return readRetainedAdmissionOutcome(request, deadline.withLimit(caller.getDeadline()), caller);
+  }
+
+  private Result readRetainedAdmissionOutcome(
+      Request request, OperationDeadline operation, Context caller) {
+    return readRetainedOutcome(
+        request,
+        invoke(
+            request,
+            operation,
+            (stub, wire) -> {
+              var effective = operation.withLimit(stub.getCallOptions().getDeadline());
+              requireRetainedReadOpen(effective, caller);
+              var response = stub.readTenantCapacityAdmissionOutcome(wire);
+              requireRetainedReadOpen(effective, caller);
+              return response;
+            }));
+  }
+
+  private static Result readRetainedOutcome(
+      Request request, CommitTenantCapacityAdmissionResponse response) {
     try {
       var refusal = TenantCapacityAdmissionGrpcCodec.readRefusalDetails(request, response);
       if (refusal.isPresent()) {
         var denial = refusal.orElseThrow();
         if (denial.durableDenialId() == null) throw new IllegalArgumentException();
-        throw new CapacityRefusedException(denial);
+        throw CapacityRefusedException.retainedAdmissionDenial(denial);
       }
       return TenantCapacityAdmissionGrpcCodec.requireResponse(request, response);
     } catch (IllegalArgumentException inexactResponse) {
@@ -127,8 +473,24 @@ public final class AccountTenantCapacityClient
 
   /** Grants settlement evidence only for a durable denial. */
   public Refusal readRetainedAdmissionDenial(Request request, long absoluteDeadlineMillis) {
+    return readRetainedAdmissionDenial(request, absoluteDeadlineMillis, null);
+  }
+
+  /** Reads under the recovery deadline independently of the original admission Context. */
+  public Refusal readRetainedAdmissionDenial(
+      Request request, long absoluteDeadlineMillis, Deadline recoveryDeadline) {
+    return readRetainedAdmissionDenial(
+        request, () -> legacyDeadline(absoluteDeadlineMillis, recoveryDeadline));
+  }
+
+  public Refusal readRetainedAdmissionDenial(Request request, OperationDeadline deadline) {
+    return readRetainedAdmissionDenial(request, () -> deadline);
+  }
+
+  private Refusal readRetainedAdmissionDenial(
+      Request request, Supplier<OperationDeadline> deadline) {
     try {
-      readRetainedAdmissionOutcome(request, absoluteDeadlineMillis);
+      readRetainedAdmissionOutcome(request, deadline);
     } catch (CapacityRefusedException denial) {
       return new Refusal(denial.code(), denial.durableDenialId());
     }
@@ -137,18 +499,13 @@ public final class AccountTenantCapacityClient
         .asRuntimeException();
   }
 
-  private CommitTenantCapacityAdmissionResponse invoke(
-      Request request,
-      long absoluteDeadlineMillis,
-      BiFunction<
-              AccountServiceBlockingStub,
-              CommitTenantCapacityAdmissionRequest,
-              CommitTenantCapacityAdmissionResponse>
-          call) {
+  private OperationDeadline legacyDeadline(
+      long absoluteDeadlineMillis, Deadline enclosingDeadline) {
+    requireNoAmbientSql("Capacity request requires no ambient SQL");
     long maximumMillis =
         TimeUnit.SECONDS.toMillis(TenantCapacityAdmissionGrpcCodec.CALL_DEADLINE_SECONDS);
     Deadline maximum = Deadline.after(maximumMillis, TimeUnit.MILLISECONDS);
-    requireNoAmbientSql("Capacity request requires no ambient SQL");
+    if (enclosingDeadline != null) maximum = maximum.minimum(enclosingDeadline);
     // Bracket the wall-clock read with monotonic samples and anchor on the earlier edge, so the
     // conversion can only shorten the caller budget. A bracket widened by a pause would waste
     // that pause, so it is sampled again while the invocation cap still allows.
@@ -161,22 +518,34 @@ public final class AccountTenantCapacityClient
     } while (bracketWastesBudget(sampledAt, sampledInstant, absoluteDeadlineMillis)
         && ++brackets < MAX_CLOCK_BRACKETS
         && !maximum.isExpired());
+    return OperationDeadline.start(clock, Long.MAX_VALUE)
+        .withLimit(
+            selectDeadline(
+                maximum,
+                sampledAt,
+                Context.current().getDeadline(),
+                absoluteDeadlineMillis,
+                sampledInstant))
+        .withWallLimit(clock, absoluteDeadlineMillis);
+  }
+
+  private <T> T invoke(
+      Request request,
+      OperationDeadline operation,
+      BiFunction<AccountServiceBlockingStub, CommitTenantCapacityAdmissionRequest, T> call) {
+    requireNoAmbientSql("Capacity request requires no ambient SQL");
     var wire = TenantCapacityAdmissionGrpcCodec.toRequest(request);
     if (request.context().owner() != TenantCapacityAdmission.Owner.GAME_SESSION
         || !namespace.equals(request.targetNamespace()))
       throw new IllegalArgumentException("Exact Game Session context required");
-    Deadline deadline =
-        selectDeadline(
-            maximum,
-            sampledAt,
-            Context.current().getDeadline(),
-            absoluteDeadlineMillis,
-            sampledInstant);
     try {
       return withPublishedInitializedStub(
           "Account capacity unavailable",
           stub -> {
-            if (deadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+            Deadline deadline = operation.toGrpcDeadline(clock);
+            if (deadline.isExpired()) {
+              throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+            }
             var bounded =
                 stub.withDeadline(deadline)
                     .withMaxOutboundMessageSize(

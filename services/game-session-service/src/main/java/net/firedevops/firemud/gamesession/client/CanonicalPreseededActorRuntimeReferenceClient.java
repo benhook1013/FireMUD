@@ -1,6 +1,8 @@
 package net.firedevops.firemud.gamesession.client;
 
+import io.grpc.Deadline;
 import io.grpc.ManagedChannel;
+import io.grpc.Status;
 import java.io.IOException;
 import java.util.Objects;
 import java.util.UUID;
@@ -20,6 +22,7 @@ import net.firedevops.firemud.entitymanagement.v1.CanonicalPreseededActorAssignm
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorRuntimeReferenceRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorRuntimeReferenceResponse;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 
 /** Passive exact-original-assignment reader. A reference grants neither placement nor admission. */
 public final class CanonicalPreseededActorRuntimeReferenceClient
@@ -85,15 +88,39 @@ public final class CanonicalPreseededActorRuntimeReferenceClient
 
   /** Reads the actual retained projection; this call never allocates or renews authority. */
   public RuntimeActorReference read(ReadPreseededActorRuntimeReferenceRequest request) {
+    return read(request, null);
+  }
+
+  /** Reads exact Entity evidence within the receiving operation's remaining deadline. */
+  public RuntimeActorReference read(
+      ReadPreseededActorRuntimeReferenceRequest request, Deadline operationDeadline) {
     requireNoAmbientSql("Runtime reference RPC requires no ambient SQL");
     requireRequest(request);
+    if (operationDeadline != null && operationDeadline.isExpired()) {
+      throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+    }
     var response =
-        requireInitializedStub("Entity runtime reference client is unavailable")
-            .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
-            .withMaxInboundMessageSize(MAX_RESPONSE_BYTES)
-            .withMaxOutboundMessageSize(MAX_REQUEST_BYTES)
-            .readPreseededActorRuntimeReference(request);
+        withPublishedInitializedStub(
+            "Entity runtime reference client is unavailable",
+            stub -> {
+              if (operationDeadline != null && operationDeadline.isExpired()) {
+                throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+              }
+              var bounded =
+                  operationDeadline == null
+                      ? stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                      : stub.withDeadline(
+                          OperationDeadline.capGrpcDeadline(
+                              operationDeadline, CALL_DEADLINE_SECONDS, TimeUnit.SECONDS));
+              return bounded
+                  .withMaxInboundMessageSize(MAX_RESPONSE_BYTES)
+                  .withMaxOutboundMessageSize(MAX_REQUEST_BYTES)
+                  .readPreseededActorRuntimeReference(request);
+            });
     requireResponse(request, response);
+    if (operationDeadline != null && operationDeadline.isExpired()) {
+      throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+    }
     return new RuntimeActorReference(namespace, response);
   }
 
