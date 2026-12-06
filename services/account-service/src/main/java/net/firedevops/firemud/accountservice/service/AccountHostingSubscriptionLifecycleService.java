@@ -1,9 +1,14 @@
 package net.firedevops.firemud.accountservice.service;
 
+import com.stripe.exception.StripeException;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Function;
+import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
+import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.TerminalUnpaidObservation;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver;
+import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver.ObservedSubscription;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionCurrentReceipt;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ClaimResult;
@@ -21,18 +26,35 @@ import org.springframework.transaction.support.TransactionTemplate;
  * supplied here.
  */
 public final class AccountHostingSubscriptionLifecycleService {
+  private static final Duration MAX_OBSERVATION_CLOCK_WAIT = Duration.ofSeconds(1);
+
   private final AccountHostingSubscriptionLifecycleRepository repository;
   private final StripeHostingSubscriptionObserver observer;
+  private final StripeHostingFirstInvoicePaymentClient firstInvoice;
   private final TransactionTemplate transaction;
+  private final TransactionTemplate unpaidCancellationTransaction;
 
   public AccountHostingSubscriptionLifecycleService(
       AccountHostingSubscriptionLifecycleRepository repository,
       StripeHostingSubscriptionObserver observer,
       PlatformTransactionManager transactions) {
+    this(repository, observer, transactions, null);
+  }
+
+  public AccountHostingSubscriptionLifecycleService(
+      AccountHostingSubscriptionLifecycleRepository repository,
+      StripeHostingSubscriptionObserver observer,
+      PlatformTransactionManager transactions,
+      StripeHostingFirstInvoicePaymentClient firstInvoice) {
     this.repository = Objects.requireNonNull(repository);
     this.observer = Objects.requireNonNull(observer);
+    this.firstInvoice = firstInvoice;
     transaction = new TransactionTemplate(Objects.requireNonNull(transactions));
     transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+    unpaidCancellationTransaction = new TransactionTemplate(transactions);
+    unpaidCancellationTransaction.setPropagationBehavior(
+        TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+    unpaidCancellationTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
   }
 
   public ClaimResult claimProvisioning(
@@ -70,6 +92,61 @@ public final class AccountHostingSubscriptionLifecycleService {
     var actualSdkResult = observer.observe(prepared.binding());
     return Objects.requireNonNull(
         transaction.execute(s -> repository.apply(prepared, actualSdkResult)));
+  }
+
+  /** Read-only Stripe reconciliation of an externally canceled or naturally expired checkout. */
+  public TransitionResult reconcileUnpaidFirstInvoiceCancellation(
+      UUID requestId,
+      UUID creationRequestId,
+      long expectedRowVersion,
+      String providerSubscriptionId) {
+    requireNoAmbientTransaction();
+    var captured =
+        Objects.requireNonNull(
+            transaction.execute(s ->
+                repository.captureUnpaidFirstInvoiceCancellation(
+                    requestId, creationRequestId, expectedRowVersion, providerSubscriptionId)));
+    if (captured.replayResult() != null) return captured.replayResult();
+    var observed = observer.observe(captured.binding());
+    var invoice = captured.invoiceRequiringTerminalRead();
+    TerminalUnpaidObservation unpaid = null;
+    if (invoice != null
+        && firstInvoice != null
+        && observed instanceof ObservedSubscription subscription
+        && captured.canReadTerminalUnpaid(subscription)) {
+      try {
+        unpaid =
+            firstInvoice.observeTerminalUnpaid(
+                invoice, captured.allowsUnassignedIntent(subscription));
+      } catch (StripeException | IllegalStateException unproven) {
+        // The owner can still replay an exact cancellation committed by another invocation.
+        unpaid = null;
+      }
+    }
+    TerminalUnpaidObservation retainedObservation =
+        unpaid != null && awaitTerminalUnpaidObservationTime(unpaid) ? unpaid : null;
+    return Objects.requireNonNull(
+        unpaidCancellationTransaction.execute(s ->
+            repository.applyUnpaidFirstInvoiceCancellation(
+                captured, observed, retainedObservation)));
+  }
+
+  private boolean awaitTerminalUnpaidObservationTime(TerminalUnpaidObservation unpaid) {
+    long startedAt = System.nanoTime();
+    Duration delay =
+        Objects.requireNonNull(
+            transaction.execute(status -> repository.terminalUnpaidObservationClockDelay(unpaid)));
+    if (delay.isZero()) return true;
+    Duration remaining = MAX_OBSERVATION_CLOCK_WAIT.minusNanos(System.nanoTime() - startedAt);
+    if (delay.compareTo(remaining) > 0) return false;
+    try {
+      // Preserve the original terminal observations and their cutoffs through the lock-free wait.
+      Thread.sleep(delay);
+      return System.nanoTime() - startedAt < MAX_OBSERVATION_CLOCK_WAIT.toNanos();
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      return false;
+    }
   }
 
   /**

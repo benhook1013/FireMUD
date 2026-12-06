@@ -1,22 +1,29 @@
 package net.firedevops.firemud.accountservice.service.session;
 
-import static net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.PAID_FIRST_INVOICE_PROVIDER_CANCELED;
-
 import com.stripe.exception.SignatureVerificationException;
 import com.stripe.exception.StripeException;
+import java.sql.SQLException;
+import java.sql.SQLRecoverableException;
+import java.sql.SQLTransientException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.LongSupplier;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.Handoff;
+import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.NoSendBeforePost;
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimBearerBudgetRefused;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimTransportBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
 import net.firedevops.firemud.accountservice.repository.StripeEventInboxRepository;
 import net.firedevops.firemud.accountservice.service.AccountHostingSubscriptionLifecycleService;
+import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationException;
+import org.springframework.dao.TransientDataAccessException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -24,6 +31,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /** Held owner composition. Provider IO follows durable consent and independent current readback. */
 public final class AccountHostingFirstInvoicePaymentService {
+  private static final Duration MAX_OBSERVATION_CLOCK_WAIT = Duration.ofSeconds(1);
   private final AccountControlUiActorService actors;
   private final AccountRecentReauthenticationService reauthentication;
   private final AccountHostingFirstInvoicePaymentRepository payments;
@@ -33,6 +41,7 @@ public final class AccountHostingFirstInvoicePaymentService {
   private final AccountHostingSubscriptionLifecycleService lifecycle;
   private final TransactionTemplate transaction;
   private final Clock clock;
+  private final LongSupplier monotonicTime;
 
   public AccountHostingFirstInvoicePaymentService(
       AccountControlUiActorService actors,
@@ -65,6 +74,30 @@ public final class AccountHostingFirstInvoicePaymentService {
       AccountHostingSubscriptionLifecycleService lifecycle,
       PlatformTransactionManager transactions,
       Clock clock) {
+    this(
+        actors,
+        reauthentication,
+        payments,
+        inbox,
+        provider,
+        verifier,
+        lifecycle,
+        transactions,
+        clock,
+        System::nanoTime);
+  }
+
+  AccountHostingFirstInvoicePaymentService(
+      AccountControlUiActorService actors,
+      AccountRecentReauthenticationService reauthentication,
+      AccountHostingFirstInvoicePaymentRepository payments,
+      StripeEventInboxRepository inbox,
+      StripeHostingFirstInvoicePaymentClient provider,
+      StripeHostingWebhookVerifier verifier,
+      AccountHostingSubscriptionLifecycleService lifecycle,
+      PlatformTransactionManager transactions,
+      Clock clock,
+      LongSupplier monotonicTime) {
     this.actors = Objects.requireNonNull(actors);
     this.reauthentication = Objects.requireNonNull(reauthentication);
     this.payments = Objects.requireNonNull(payments);
@@ -73,15 +106,9 @@ public final class AccountHostingFirstInvoicePaymentService {
     this.verifier = Objects.requireNonNull(verifier);
     this.lifecycle = Objects.requireNonNull(lifecycle);
     this.clock = Objects.requireNonNull(clock);
+    this.monotonicTime = Objects.requireNonNull(monotonicTime);
     transaction = new TransactionTemplate(Objects.requireNonNull(transactions));
     transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-  }
-
-  /** The authenticated subject, not a body account field, selects billing ownership. */
-  public AccountHostingFirstInvoicePayment readOwner(String bearer, UUID subscriptionId) {
-    outsideSql();
-    return actors.withCurrentAccount(
-        bearer, actor -> payments.requireOwner(subscriptionId, actor.accountId()));
   }
 
   public OwnerView describeOwner(String bearer, UUID subscriptionId) {
@@ -90,6 +117,19 @@ public final class AccountHostingFirstInvoicePaymentService {
         bearer,
         actor -> {
           var invoice = payments.requireOwner(subscriptionId, actor.accountId());
+          long rowVersion = payments.ownerRowVersion(subscriptionId, actor.accountId());
+          UUID confirmationRequestId = payments.confirmationRequestId(subscriptionId);
+          boolean completed = payments.hasCompleted(subscriptionId);
+          boolean canceled = !completed && payments.hasCanceledCheckout(invoice);
+          String state;
+          if (completed) {
+            state = "COMMITTED";
+          } else if (canceled
+              && payments.hasRetainedLatePaidConflict(invoice, confirmationRequestId)) {
+            state = "OPERATOR_RECONCILIATION_REQUIRED";
+          } else {
+            state = uncompletedOwnerState(invoice, canceled);
+          }
           return new OwnerView(
               invoice.subscriptionId(),
               invoice.invoiceId(),
@@ -98,58 +138,100 @@ public final class AccountHostingFirstInvoicePaymentService {
               Long.toString(invoice.amount()),
               invoice.currency(),
               invoice.digest(),
-              payments.ownerRowVersion(subscriptionId, actor.accountId()),
-              ownerState(invoice),
+              rowVersion,
+              state,
               invoice.expiresAt(),
-              payments.confirmationRequestId(subscriptionId),
+              confirmationRequestId,
+              confirmationRequestId == null && !canceled
+                  ? payments.openingRequestId(invoice, rowVersion)
+                  : null,
               payments.authorizationVersion(subscriptionId));
         });
   }
 
-  private String ownerState(AccountHostingFirstInvoicePayment invoice) {
-    UUID subscriptionId = invoice.subscriptionId();
-    if (payments.hasCompleted(subscriptionId)) return "COMMITTED";
+  private String uncompletedOwnerState(
+      AccountHostingFirstInvoicePayment invoice, boolean canceled) {
     return payments
-        .retainedSuccess(subscriptionId)
+        .retainedSuccess(invoice.subscriptionId())
         .map(success -> {
           if (!success.terminalFailure()) return "RECONCILING";
-          if (payments.hasCommittedCancellationForPaidFailure(
-              invoice, success.lifecycleRequestId())) {
+          if (canceled
+              && payments.hasCommittedCancellationForPaidFailure(
+                  invoice, success.lifecycleRequestId())) {
             return "CANCELED";
           }
-          return terminalState(success.failureReason());
+          return "OPERATOR_RECONCILIATION_REQUIRED";
         })
-        .orElse("AWAITING_PAYMENT");
+        .orElse(canceled ? "CANCELED" : "AWAITING_PAYMENT");
   }
 
+  /** Genuine reauthentication bound to one exact invoice and its intended authorization attempt. */
   public UUID reauthenticate(
       String bearer,
       UUID subscriptionId,
       UUID reauthenticationRequestId,
-      UUID confirmationRequestId,
+      UUID authorizationRequestId,
+      UUID originalRequestId,
+      long expectedRowVersion,
+      long expectedAuthorizationVersion,
+      String acceptedTupleDigest,
+      java.time.Instant invoiceExpiresAt,
+      AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose authorizationPurpose,
       String email,
       String secret) {
     outsideSql();
-    var invoice = readOwner(bearer, subscriptionId);
-    if (!clock.instant().isBefore(invoice.expiresAt())) {
+    var snapshot =
+        actors.withCurrentAccount(
+            bearer,
+            actor -> {
+              var invoice = payments.requireOwner(subscriptionId, actor.accountId());
+              return new OwnerReauthenticationSnapshot(
+                  actor.accountId(),
+                  invoice,
+                  payments.ownerRowVersion(subscriptionId, actor.accountId()));
+            });
+    if (expectedRowVersion != snapshot.rowVersion()
+        || !Objects.equals(acceptedTupleDigest, snapshot.invoice().digest())
+        || !Objects.equals(invoiceExpiresAt, snapshot.invoice().expiresAt())) {
+      throw new IllegalStateException(
+          "Exact current first-invoice reauthentication binding refused");
+    }
+    if (!clock.instant().isBefore(snapshot.invoice().expiresAt())) {
       throw new IllegalStateException("First invoice expired before billing reauthentication");
     }
+    var context =
+        new AccountRecentReauthenticationEvidence.BillingContext(
+            snapshot.accountId(),
+            subscriptionId,
+            originalRequestId,
+            acceptedTupleDigest,
+            expectedRowVersion,
+            invoiceExpiresAt,
+            authorizationRequestId,
+            expectedAuthorizationVersion,
+            authorizationPurpose);
     var evidence =
-        reauthentication.reauthenticate(
+        reauthentication.reauthenticateAndBindBilling(
             new AccountRecentReauthenticationService.Request(
                 reauthenticationRequestId,
-                invoice.ownerAccountId(),
+                snapshot.accountId(),
                 AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
-                confirmationRequestId,
+                authorizationRequestId,
+                context,
                 email,
                 secret),
+            actors,
+            bearer,
             policy -> {
               // The owner invokes this callback only for a new proof; exact request replay
               // returns its retained evidence before the fresh-state check.
               requireCompatibleBillingWindow(
                   policy.recentAgeSeconds(), policy.maxClockSkewSeconds());
-              payments.requireReauthenticationEligible(invoice, invoice.ownerAccountId());
-            });
+              payments.requireReauthenticationEligible(snapshot.invoice(), snapshot.accountId());
+            },
+            current ->
+                payments.bindReauthenticationContext(
+                    snapshot.accountId(), subscriptionId, context, current));
     return evidence.evidenceId();
   }
 
@@ -254,61 +336,153 @@ public final class AccountHostingFirstInvoicePaymentService {
               return payments.readDispatch(prepared, actor.accountId());
             });
     outsideSql();
-    Handoff handoff =
-        provider.confirm(
-            dispatch,
-            () ->
-                actors.withCurrentAccount(
-                    bearer,
-                    actor -> {
+    try {
+      Handoff handoff =
+          provider.confirm(
+              dispatch,
+              () ->
+                  actors.withCurrentAccount(
+                      bearer,
+                      actor -> {
+                        var evidence =
+                            reauthentication.requireCurrentBillingEvidenceLocked(
+                                dispatch.reauthenticationEvidenceId(),
+                                actor.accountId(),
+                                dispatch.authorizationRequestId());
+                        if (evidence.billingContext() == null) {
+                          throw new IllegalStateException(
+                              "Exact first-invoice billing binding required");
+                        }
+                        return payments.claimCommand(
+                            dispatch,
+                            actor.accountId(),
+                            provider.confirmationTransportBudget(),
+                            actor.expiresAt());
+                      }),
+              claim -> authorizeDispatch(bearer, dispatch, claim));
+      if (handoff.clientSecret() != null) {
+        Instant bearerExpiry =
+            actors.withCurrentAccount(
+                bearer,
+                actor -> {
+                  var evidence =
                       reauthentication.requireCurrentBillingEvidenceLocked(
                           dispatch.reauthenticationEvidenceId(),
                           actor.accountId(),
                           dispatch.authorizationRequestId());
-                      return payments.claimCommand(
-                          dispatch,
-                          actor.accountId(),
-                          provider.confirmationTransportBudget(),
-                          actor.expiresAt());
-                    }),
-            claim ->
-                actors.withCurrentAccount(
-                    bearer,
-                    actor -> {
-                      var evidence =
-                          reauthentication.requireCurrentBillingEvidenceLocked(
-                              dispatch.reauthenticationEvidenceId(),
-                              actor.accountId(),
-                              dispatch.authorizationRequestId());
-                      payments.authorizeClaimedDispatch(
-                          dispatch,
-                          claim,
-                          actor.accountId(),
-                          evidence,
-                          provider.confirmationTransportBudget(),
-                          actor.expiresAt());
-                      return actor.expiresAt();
-                    }));
-    if (handoff.clientSecret() != null) {
-      Instant bearerExpiry =
-          actors.withCurrentAccount(
-              bearer,
-              actor -> {
-                var evidence =
-                    reauthentication.requireCurrentBillingEvidenceLocked(
-                        dispatch.reauthenticationEvidenceId(),
-                        actor.accountId(),
-                        dispatch.authorizationRequestId());
-                payments.validateHandoffAuthorization(dispatch, actor.accountId(), evidence);
-                return actor.expiresAt();
-              });
-      Instant now = clock.instant();
-      if (!now.isBefore(dispatch.validUntil()) || !now.isBefore(bearerExpiry)) {
-        throw new IllegalStateException(
-            "Exact current first-invoice owner/payment evidence refused");
+                  payments.validateHandoffAuthorization(dispatch, actor.accountId(), evidence);
+                  actors.requireCurrentOriginalToken(actor);
+                  return actor.expiresAt();
+                });
+        Instant now = clock.instant();
+        if (!now.isBefore(dispatch.validUntil()) || !now.isBefore(bearerExpiry)) {
+          throw new IllegalStateException(
+              "Exact current first-invoice owner/payment evidence refused");
+        }
+      }
+      return handoff;
+    } catch (NoSendBeforePost observation) {
+      boolean retained = retainOriginalNoSendObservation(observation);
+      if (retained) {
+        return Handoff.authorizedNotConfirmed();
+      }
+      throw observation;
+    }
+  }
+
+  private Instant authorizeDispatch(
+      String bearer,
+      AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch dispatch,
+      AccountHostingFirstInvoicePaymentRepository.CommandClaim claim) {
+    var transportBudget = provider.confirmationTransportBudget();
+    try {
+      return actors.withCurrentAccount(
+          bearer,
+          actor -> {
+            var evidence =
+                reauthentication.requireCurrentBillingEvidenceLocked(
+                    dispatch.reauthenticationEvidenceId(),
+                    actor.accountId(),
+                    dispatch.authorizationRequestId());
+            payments.authorizeClaimedDispatch(
+                dispatch, claim, actor.accountId(), evidence, transportBudget, actor.expiresAt());
+            actors.requireCurrentOriginalToken(actor);
+            return actor.expiresAt();
+          });
+    } catch (ClaimTransportBudgetRefused | ClaimBearerBudgetRefused exactRefusal) {
+      throw exactRefusal;
+    } catch (IllegalStateException | VerificationException authorizationRefusal) {
+      // The pre-send callback owns the consumed claim even if authentication refused before
+      // entering the owner transaction. Only a matching retained claim and database cutoff can
+      // produce a no-send observation. This read cannot authorize dispatch.
+      try {
+        outsideSql();
+        transaction.executeWithoutResult(status ->
+            payments.requireClaimTransportAvailable(
+                dispatch, claim, dispatch.invoice().ownerAccountId(), transportBudget));
+      } catch (ClaimTransportBudgetRefused exactRefusal) {
+        throw exactRefusal;
+      } catch (RuntimeException unprovenExpiry) {
+        authorizationRefusal.addSuppressed(unprovenExpiry);
+      }
+      throw authorizationRefusal;
+    }
+  }
+
+  private boolean retainOriginalNoSendObservation(NoSendBeforePost observation) {
+    long startedAt = monotonicTime.getAsLong();
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      try {
+        Duration delay =
+            Objects.requireNonNull(
+                transaction.execute(status -> {
+                  Duration pending = payments.noSendObservationClockDelay(observation);
+                  if (pending.isZero()) payments.retainNoSendBeforePost(observation);
+                  return pending;
+                }));
+        if (delay.isZero()) return true;
+        Duration remaining =
+            MAX_OBSERVATION_CLOCK_WAIT.minusNanos(monotonicTime.getAsLong() - startedAt);
+        if (delay.compareTo(remaining) > 0) {
+          throw new IllegalStateException(
+              "The original no-send observation is ahead of PostgreSQL");
+        }
+        // The claim is already committed. Preserve that observation through the clock wait.
+        Thread.sleep(delay);
+        transaction.executeWithoutResult(status -> payments.retainNoSendBeforePost(observation));
+        return true;
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        observation.addSuppressed(interrupted);
+        return false;
+      } catch (RuntimeException retentionFailure) {
+        observation.addSuppressed(retentionFailure);
+        if (!isTransientNoSendRetentionFailure(retentionFailure)
+            || Thread.currentThread().isInterrupted()
+            || monotonicTime.getAsLong() - startedAt >= MAX_OBSERVATION_CLOCK_WAIT.toNanos())
+          return false;
       }
     }
-    return handoff;
+    return false;
+  }
+
+  private static boolean isTransientNoSendRetentionFailure(Throwable failure) {
+    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      if (cause instanceof TransientDataAccessException
+          || cause instanceof SQLTransientException
+          || cause instanceof SQLRecoverableException) return true;
+      String sqlState =
+          cause instanceof SQLException jdbc
+              ? jdbc.getSQLState()
+              : cause instanceof org.jooq.exception.DataAccessException jooq
+                  ? jooq.sqlState()
+                  : null;
+      if (sqlState != null
+          && (sqlState.startsWith("08") || "40001".equals(sqlState) || "40P01".equals(sqlState))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -320,11 +494,17 @@ public final class AccountHostingFirstInvoicePaymentService {
     outsideSql();
     var event = verifier.verify(payload, signature);
     transaction.executeWithoutResult(status -> inbox.retainOrReplay(event));
-    var matching =
-        Objects.requireNonNull(
-            transaction.execute(status -> payments.candidateForSignedEvent(event)));
-    if (matching.isEmpty()) return new Completion("IGNORED", null, null);
-    var candidate = matching.orElseThrow();
+    UUID retainedConflict =
+        transaction.execute(status -> payments.retainedSignedConflictRequestId(event));
+    if (retainedConflict != null) {
+      return new Completion("OPERATOR_RECONCILIATION_REQUIRED", retainedConflict);
+    }
+    var classification =
+        Objects.requireNonNull(transaction.execute(status -> payments.classifySignedEvent(event)));
+    var candidate = classification.candidate();
+    if (candidate == null) {
+      return new Completion(classification.reconciliationOnly() ? "RECONCILING" : "IGNORED", null);
+    }
     UUID subscriptionId = candidate.invoice().subscriptionId();
     UUID lifecycleRequestId = candidate.lifecycleRequestId();
     boolean alreadyCompleted =
@@ -340,8 +520,15 @@ public final class AccountHostingFirstInvoicePaymentService {
                       .filter(success -> success.lifecycleRequestId().equals(lifecycleRequestId))
                       .isPresent()));
       if (!retained) {
-        var observed = provider.observe(candidate.invoice());
-        transaction.executeWithoutResult(status -> payments.retainSignedSuccess(event, observed));
+        var read = provider.observeSignedPayment(candidate.invoice());
+        if (read == StripeHostingFirstInvoicePaymentClient.SignedPaymentRead.Pending.OPEN_INVOICE) {
+          return new Completion("RECONCILING", candidate.requestId(), "FIRST_INVOICE_STILL_OPEN");
+        }
+        var paid = (StripeHostingFirstInvoicePaymentClient.SignedPaymentRead.Paid) read;
+        var signed = retainOriginalSignedObservation(event, paid.observation());
+        if (signed.latePaidConflict()) {
+          return new Completion("OPERATOR_RECONCILIATION_REQUIRED", candidate.requestId());
+        }
       }
       var transition =
           lifecycle.reconcile(
@@ -351,32 +538,52 @@ public final class AccountHostingFirstInvoicePaymentService {
               candidate.invoice().providerSubscriptionId(),
               null);
       if (transition.outcome() == Outcome.TERMINAL_FAILURE) {
-        String state = terminalState(transition.reason());
-        if (PAID_FIRST_INVOICE_PROVIDER_CANCELED.equals(transition.reason())
-            && Boolean.TRUE.equals(
+        boolean canceled =
+            Boolean.TRUE.equals(
                 transaction.execute(status ->
                     payments.hasRetainedCancellationForPaidFailure(
-                        candidate.invoice(), lifecycleRequestId)))) {
-          state = "CANCELED";
-        }
-        return new Completion(state, candidate.requestId(), transition.reason());
+                        candidate.invoice(), lifecycleRequestId)));
+        return new Completion(
+            canceled ? "CANCELED" : "OPERATOR_RECONCILIATION_REQUIRED",
+            candidate.requestId(),
+            transition.reason());
       }
-      if (transition.outcome() != Outcome.COMMITTED) {
+      if (transition.outcome() != Outcome.COMMITTED)
         return new Completion("RECONCILING", candidate.requestId(), transition.reason());
-      }
     }
     // Read the exact immutable receipt and completion even if current authority has advanced.
     if (!Boolean.TRUE.equals(
         transaction.execute(status -> payments.completed(subscriptionId, lifecycleRequestId)))) {
       throw new IllegalStateException("Independent first-invoice fulfillment readback refused");
     }
-    return new Completion("COMMITTED", candidate.requestId(), null);
+    return new Completion("COMMITTED", candidate.requestId());
   }
 
-  private static String terminalState(String reason) {
-    return PAID_FIRST_INVOICE_PROVIDER_CANCELED.equals(reason)
-        ? "OPERATOR_RECONCILIATION_REQUIRED"
-        : "TERMINAL_FAILURE";
+  private AccountHostingFirstInvoicePaymentRepository.SignedOutcome retainOriginalSignedObservation(
+      StripeHostingWebhookVerifier.VerifiedEvent event,
+      StripeHostingFirstInvoicePaymentClient.Observation observed) {
+    long startedAt = monotonicTime.getAsLong();
+    var delay =
+        Objects.requireNonNull(
+            transaction.execute(status -> payments.signedSuccessObservationClockDelay(observed)));
+    if (!delay.isZero()) {
+      Duration remaining =
+          MAX_OBSERVATION_CLOCK_WAIT.minusNanos(monotonicTime.getAsLong() - startedAt);
+      if (delay.compareTo(remaining) > 0) {
+        throw new IllegalStateException("The original signed observation is ahead of PostgreSQL");
+      }
+      try {
+        Thread.sleep(delay);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        throw new IllegalStateException("Signed observation clock wait interrupted", interrupted);
+      }
+      if (monotonicTime.getAsLong() - startedAt >= MAX_OBSERVATION_CLOCK_WAIT.toNanos()) {
+        throw new IllegalStateException("Signed observation clock wait expired");
+      }
+    }
+    return Objects.requireNonNull(
+        transaction.execute(status -> payments.retainSignedOutcome(event, observed)));
   }
 
   private static void outsideSql() {
@@ -398,7 +605,15 @@ public final class AccountHostingFirstInvoicePaymentService {
       String state,
       java.time.Instant expiresAt,
       UUID confirmationRequestId,
+      UUID openingRequestId,
       long authorizationVersion) {}
 
-  public record Completion(String state, UUID requestId, String reason) {}
+  public record Completion(String state, UUID requestId, String reason) {
+    public Completion(String state, UUID requestId) {
+      this(state, requestId, null);
+    }
+  }
+
+  private record OwnerReauthenticationSnapshot(
+      UUID accountId, AccountHostingFirstInvoicePayment invoice, long rowVersion) {}
 }
