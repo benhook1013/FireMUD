@@ -10,10 +10,13 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
+import com.stripe.exception.StripeException;
 import java.time.Instant;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver.ExpectedBinding;
@@ -70,6 +73,42 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void onlyExpectedProviderCaptureRefusalDefersTheOriginalClaim(boolean evidenceRefused)
+      throws Exception {
+    var dispatch = mock(ProviderDispatch.class);
+    when(dispatch.claim()).thenReturn(claim);
+    when(repository.prepareProviderDispatch(any(), any())).thenReturn(dispatch);
+    when(repository.readProviderDispatch(dispatch)).thenReturn(dispatch);
+    var located = mock(StripeHostingSubscriptionProvisioner.Located.class);
+    when(located.observation()).thenReturn(mock(ObservedSubscription.class));
+    when(located.providerSubscriptionId()).thenReturn("sub_original");
+    when(provider.provision(dispatch)).thenReturn(located);
+    var refusal =
+        evidenceRefused
+            ? new StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused()
+            : new IllegalStateException("unexpected programming error");
+    when(firstInvoiceProvider.capture(dispatch, "sub_original")).thenThrow(refusal);
+    if (evidenceRefused) {
+      when(repository.deferUnresolved(claim)).thenReturn(Disposition.WAITING);
+      assertThat(service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
+          .isEqualTo(
+              new AccountHostingSubscriptionProvisioningService.Pending(
+                  Disposition.WAITING,
+                  new StripeHostingSubscriptionProvisioner.Pending(
+                      "FIRST_INVOICE_UNRESOLVED", null)));
+      verify(repository).deferUnresolved(claim);
+    } else {
+      assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
+          .isSameAs(refusal);
+      verify(repository, never()).deferUnresolved(any());
+    }
+    verify(provider).provision(dispatch);
+    verify(firstInvoiceProvider).capture(dispatch, "sub_original");
+    verify(firstInvoices, never()).retainAwaitingPayment(any(), any(), any());
+  }
+
   @Test
   void claimCommitAndIndependentReadbackPrecedeProviderAndUnknownOutcomeDefersWithoutLifecycle() {
     ProviderDispatch prepared = mock(ProviderDispatch.class);
@@ -103,8 +142,9 @@ class AccountHostingSubscriptionProvisioningServiceTest {
             service.provision(claim, UUID.randomUUID(), UUID.randomUUID());
     assertThat(result.disposition()).isEqualTo(Disposition.WAITING);
     assertThat(transactions.commits).isEqualTo(4);
+    verify(firstInvoices).findPayableAwaitingPayment(claim);
+    verifyNoMoreInteractions(firstInvoices);
     verifyNoInteractions(firstInvoiceProvider);
-    verify(firstInvoices, never()).retainAwaitingPayment(any(), any(), any());
   }
 
   @ParameterizedTest
@@ -128,8 +168,9 @@ class AccountHostingSubscriptionProvisioningServiceTest {
             new AccountHostingSubscriptionProvisioningService.Pending(
                 Disposition.ATTEMPT_EXPIRED, providerResult));
     assertThat(transactions.commits).isEqualTo(4);
+    verify(firstInvoices).findPayableAwaitingPayment(claim);
+    verifyNoMoreInteractions(firstInvoices);
     verifyNoInteractions(firstInvoiceProvider);
-    verify(firstInvoices, never()).retainAwaitingPayment(any(), any(), any());
   }
 
   @ParameterizedTest
@@ -157,26 +198,80 @@ class AccountHostingSubscriptionProvisioningServiceTest {
                 new StripeHostingSubscriptionProvisioner.Pending("DISPATCH_FENCE_REJECTED", null)));
     assertThat(transactions.commits).isEqualTo(readbackRefused ? 4 : 3);
     verify(repository).deferUnresolved(claim);
+    verify(firstInvoices, times(2)).findPayableAwaitingPayment(claim);
+    verifyNoMoreInteractions(firstInvoices);
     verifyNoInteractions(provider, firstInvoiceProvider);
-    verify(firstInvoices, never()).retainAwaitingPayment(any(), any(), any());
   }
 
-  @Test
-  void refusedDispatchWithNoPendingCancellationRemainsTypedWaiting() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void fencedDeferralReturnsInvoiceRetainedByTheSameClaim(boolean captureFailure) throws Exception {
+    var winner = mock(AccountHostingFirstInvoicePayment.class);
+    var refusal = new FenceRejectedException("sibling retained invoice before deferral");
+    var winnerVisible = new AtomicBoolean();
+    when(firstInvoices.findPayableAwaitingPayment(claim))
+        .thenAnswer(ignored -> winnerVisible.get() ? winner : null);
+    when(repository.deferUnresolved(claim))
+        .thenAnswer(ignored -> {
+          winnerVisible.set(true);
+          throw refusal;
+        });
+    if (captureFailure) {
+      var dispatch = mock(ProviderDispatch.class);
+      var located = mock(StripeHostingSubscriptionProvisioner.Located.class);
+      when(dispatch.claim()).thenReturn(claim);
+      when(located.observation()).thenReturn(mock(ObservedSubscription.class));
+      when(located.providerSubscriptionId()).thenReturn("sub_original");
+      when(repository.prepareProviderDispatch(any(), any())).thenReturn(dispatch);
+      when(repository.readProviderDispatch(dispatch)).thenReturn(dispatch);
+      when(provider.provision(dispatch)).thenReturn(located);
+      when(firstInvoiceProvider.capture(dispatch, "sub_original"))
+          .thenThrow(mock(StripeException.class));
+    } else {
+      when(repository.prepareProviderDispatch(any(), any()))
+          .thenThrow(new FenceRejectedException("dispatch refused"));
+    }
+
+    assertThat(service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
+        .isEqualTo(new AccountHostingSubscriptionProvisioningService.AwaitingPayment(winner));
+    var order = org.mockito.Mockito.inOrder(firstInvoices, repository);
+    order.verify(repository).deferUnresolved(claim);
+    order.verify(firstInvoices).findPayableAwaitingPayment(claim);
+    verify(firstInvoices, times(3)).findPayableAwaitingPayment(claim);
+    verify(firstInvoices, never()).retainAwaitingPayment(any(), any(), any());
+    if (captureFailure) {
+      verify(provider).provision(any());
+      verify(firstInvoiceProvider).capture(any(), any());
+    } else {
+      verifyNoInteractions(provider, firstInvoiceProvider);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void refusedDispatchRemainsWaitingAfterLostDeferralFence(boolean replacementRetained) {
+    var stale = new FenceRejectedException("stale retained attempt");
     when(repository.prepareProviderDispatch(any(), any()))
         .thenThrow(new FenceRejectedException("dispatch refused"));
-    when(repository.deferUnresolved(claim))
-        .thenThrow(new FenceRejectedException("stale retained attempt"));
+    when(repository.deferUnresolved(claim)).thenThrow(stale);
+    if (replacementRetained) {
+      when(firstInvoices.findPayableAwaitingPayment(claim))
+          .thenReturn(null)
+          .thenReturn(null)
+          .thenThrow(new FenceRejectedException("invoice belongs to a replacement claim"));
+    }
 
     assertThat(service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
         .isEqualTo(
             new AccountHostingSubscriptionProvisioningService.Pending(
                 Disposition.WAITING,
                 new StripeHostingSubscriptionProvisioner.Pending("DISPATCH_FENCE_REJECTED", null)));
-    assertThat(transactions.commits).isEqualTo(4);
-    verify(repository).resumePendingProvisioningCancellation(claim);
+    assertThat(transactions.commits).isEqualTo(replacementRetained ? 2 : 4);
+    verify(firstInvoices, times(3)).findPayableAwaitingPayment(claim);
+    verifyNoMoreInteractions(firstInvoices);
+    verify(repository, times(replacementRetained ? 0 : 1))
+        .resumePendingProvisioningCancellation(claim);
     verifyNoInteractions(provider, firstInvoiceProvider);
-    verify(firstInvoices, never()).retainAwaitingPayment(any(), any(), any());
   }
 
   @Test
@@ -317,8 +412,9 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
         .hasMessageContaining("readback rejected");
     assertThat(transactions.commits).isEqualTo(2);
+    verify(firstInvoices).findPayableAwaitingPayment(claim);
+    verifyNoMoreInteractions(firstInvoices);
     verifyNoInteractions(provider, firstInvoiceProvider);
-    verify(firstInvoices, never()).retainAwaitingPayment(any(), any(), any());
   }
 
   @ParameterizedTest
@@ -487,6 +583,21 @@ class AccountHostingSubscriptionProvisioningServiceTest {
                   Disposition.WAITING,
                   new StripeHostingSubscriptionProvisioner.Pending(
                       "FIRST_INVOICE_READBACK_UNCONFIRMED", null)));
+    }
+    if (!retentionWriteSucceeded
+        && hasReadback
+        && readbackAmount == expectedAmount
+        && observedAmount == readbackAmount
+        && readbackCurrency.equals(expectedCurrency)
+        && observedCurrency.equals(expectedCurrency)) {
+      var retentionOrder = org.mockito.Mockito.inOrder(firstInvoices);
+      retentionOrder.verify(firstInvoices).findPayableAwaitingPayment(claim);
+      retentionOrder.verify(firstInvoices).retainAwaitingPayment(dispatch, "sub_exact", observed);
+      retentionOrder.verify(firstInvoices).findPayableAwaitingPayment(claim);
+      assertThat(result)
+          .isInstanceOfSatisfying(
+              AccountHostingSubscriptionProvisioningService.AwaitingPayment.class,
+              awaitingPayment -> assertThat(awaitingPayment.invoice()).isSameAs(readback));
     }
     verify(firstInvoices, times(2)).findPayableAwaitingPayment(claim);
     verify(repository, times(shouldDefer ? 1 : 0)).deferUnresolved(claim);

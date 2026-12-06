@@ -38,7 +38,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /** Canonical hosting lifecycle/source currentness and separate realm-grant tombstone/CAS proof. */
 class AccountAuthorityCurrentnessIntegrationTest {
-  @TempDir private Path custodyRoot;
+  @TempDir Path invoiceCheckoutDirectory;
 
   private static final AccountPostgresIntegrationFixture postgres =
       new AccountPostgresIntegrationFixture();
@@ -68,7 +68,9 @@ class AccountAuthorityCurrentnessIntegrationTest {
     JdbcTemplate jdbc = new JdbcTemplate(dataSource);
     DSLContext dsl =
         DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
-    var fixture = CanonicalHostingSubscriptionTestFixture.create(dataSource, custodyRoot);
+    var fixture =
+        CanonicalHostingSubscriptionTestFixture.create(dataSource)
+            .withCheckoutDirectory(invoiceCheckoutDirectory);
     var originalConfirmation =
         fixture
             .awaitFirstInvoice()

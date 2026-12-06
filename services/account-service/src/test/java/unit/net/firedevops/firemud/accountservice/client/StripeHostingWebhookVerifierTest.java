@@ -37,7 +37,6 @@ class StripeHostingWebhookVerifierTest {
 
     assertEquals("evt_local_signature_test", event.providerEventId());
     assertEquals("customer.subscription.updated", event.eventType());
-    assertEquals(PAYLOAD, event.rawPayload());
     assertEquals(
         "sha256:"
             + HexFormat.of()

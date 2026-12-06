@@ -39,9 +39,9 @@ import org.testcontainers.junit.jupiter.Testcontainers;
  */
 @Testcontainers(disabledWithoutDocker = true)
 class AccountTenantOperationEntitlementOwnerPostgresIntegrationTest {
-  private static final String WORLD = "spiffe://firemud/ns/prod/sa/world-management-service";
+  @TempDir Path invoiceCheckoutDirectory;
 
-  @TempDir private Path custodyRoot;
+  private static final String WORLD = "spiffe://firemud/ns/prod/sa/world-management-service";
 
   @Container
   private static final PostgreSQLContainer<?> POSTGRES =
@@ -96,9 +96,9 @@ class AccountTenantOperationEntitlementOwnerPostgresIntegrationTest {
 
   @Test
   void paidUsesActualReceiptSdkAndAuthorityCheckpointWithFreshEvaluationOfSameSnapshot() {
-    Context c = context(custodyRoot);
+    Context c = context();
     var f = c.fixture();
-    var committed = f.completeFirstInvoice();
+    var committed = f.withCheckoutDirectory(invoiceCheckoutDirectory).completeFirstInvoice();
     assertThat(committed.outcome()).isEqualTo(Outcome.COMMITTED);
     int beforeReads = f.transport().reads();
     UUID requestId = UUID.randomUUID();
@@ -147,9 +147,9 @@ class AccountTenantOperationEntitlementOwnerPostgresIntegrationTest {
 
   @Test
   void captureRunsInsideFinalWritableTransactionAndFailureRollsBackCapturedSql() {
-    Context c = context(custodyRoot);
+    Context c = context();
     var f = c.fixture();
-    var committed = f.completeFirstInvoice();
+    var committed = f.withCheckoutDirectory(invoiceCheckoutDirectory).completeFirstInvoice();
     assertThat(committed.outcome()).isEqualTo(Outcome.COMMITTED);
     String marker = "capture_marker_" + UUID.randomUUID().toString().replace("-", "");
     AtomicInteger captures = new AtomicInteger();
@@ -273,10 +273,6 @@ class AccountTenantOperationEntitlementOwnerPostgresIntegrationTest {
   }
 
   private static Context context() {
-    return context(null);
-  }
-
-  private static Context context(Path checkoutCustodyRoot) {
     String schema = "tenant_operation_" + UUID.randomUUID().toString().replace("-", "");
     var source =
         new DriverManagerDataSource(
@@ -290,10 +286,7 @@ class AccountTenantOperationEntitlementOwnerPostgresIntegrationTest {
         .locations("classpath:db/migration", "classpath:db/migration/saga")
         .load()
         .migrate();
-    var f =
-        checkoutCustodyRoot == null
-            ? CanonicalHostingSubscriptionTestFixture.create(source)
-            : CanonicalHostingSubscriptionTestFixture.create(source, checkoutCustodyRoot);
+    var f = CanonicalHostingSubscriptionTestFixture.create(source);
     var identities = new FreshTenantIdentityAssociationRepository(f.dsl(), "prod");
     var generations = new AccountAuthorityGenerationRepository(f.dsl());
     var billing = new AccountTenantEntitlementOutboxRepository(f.dsl());
