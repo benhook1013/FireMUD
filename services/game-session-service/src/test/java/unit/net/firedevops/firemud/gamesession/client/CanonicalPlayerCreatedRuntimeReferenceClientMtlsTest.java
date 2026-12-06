@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.client;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.grpc.Deadline;
 import io.grpc.Server;
 import io.grpc.ServerInterceptors;
 import io.grpc.Status;
@@ -58,6 +59,19 @@ class CanonicalPlayerCreatedRuntimeReferenceClientMtlsTest {
                 "wrong-role",
                 "spiffe://firemud/ns/" + NAMESPACE + "/sa/world-management-service",
                 true));
+  }
+
+  @Test
+  void expiredValidRequestIsRefusedBeforeSelectingAnUninitializedStub() throws Exception {
+    try (var client = client(new ServiceEndpointsProperties())) {
+      var expired = Deadline.after(-1, TimeUnit.MILLISECONDS);
+      assertThatThrownBy(() -> client.read(request(), expired))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode())
+                      .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+    }
   }
 
   @Test

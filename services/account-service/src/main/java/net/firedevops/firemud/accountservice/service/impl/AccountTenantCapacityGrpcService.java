@@ -177,4 +177,64 @@ public final class AccountTenantCapacityGrpcService
     }
     observer.onCompleted();
   }
+
+  @Override
+  public void readTenantCapacityAdmissionReservation(
+      CommitTenantCapacityAdmissionRequest wire,
+      StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
+    Objects.requireNonNull(observer);
+    final String peer;
+    try {
+      peer = guard.requireAdmissionReservationReader();
+    } catch (StatusRuntimeException denied) {
+      observer.onError(Failure.AUTH_UNAVAILABLE.toStatusException());
+      return;
+    }
+    if (TransactionSynchronizationManager.isActualTransactionActive()
+        || TransactionSynchronizationManager.isSynchronizationActive()) {
+      observer.onError(
+          Failure.ENTITLEMENT_UNAVAILABLE.toStatusException(Status.Code.FAILED_PRECONDITION));
+      return;
+    }
+    final Request request;
+    try {
+      request = TenantCapacityAdmissionGrpcCodec.parseRequest(wire);
+    } catch (IllegalArgumentException | ArithmeticException invalid) {
+      observer.onError(Failure.INVALID_ARGUMENT.toStatusException());
+      return;
+    }
+    if (!request.evidence().callerWorkload().equals(peer)) {
+      observer.onError(Failure.PERMISSION_DENIED.toStatusException());
+      return;
+    }
+    final CommitTenantCapacityAdmissionResponse result;
+    try {
+      result =
+          TenantCapacityAdmissionGrpcCodec.toResponse(
+              request, owner.readRetainedAdmissionReservation(request, peer));
+    } catch (CapacityException denied) {
+      Failure code =
+          switch (denied.code()) {
+            case INVALID_ARGUMENT, PERMISSION_DENIED -> denied.code();
+            default -> Failure.ENTITLEMENT_UNAVAILABLE;
+          };
+      observer.onError(code.toStatusException());
+      return;
+    } catch (org.jooq.exception.DataAccessException
+        | org.springframework.dao.DataAccessException
+        | org.springframework.transaction.TransactionException unavailable) {
+      observer.onError(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
+      return;
+    } catch (RuntimeException internal) {
+      observer.onError(Failure.INTERNAL.toStatusException());
+      return;
+    }
+    try {
+      observer.onNext(result);
+    } catch (RuntimeException callback) {
+      observer.onError(Failure.INTERNAL.toStatusException());
+      return;
+    }
+    observer.onCompleted();
+  }
 }
