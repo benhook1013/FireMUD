@@ -8,6 +8,7 @@ import java.time.Instant;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
+import java.util.function.ToLongFunction;
 
 /** Immutable monotonic cutoff for one Game Session admission or handoff operation. */
 public final class OperationDeadline {
@@ -20,6 +21,20 @@ public final class OperationDeadline {
   private OperationDeadline(Deadline cutoff, Instant wallCutoff) {
     this.cutoff = cutoff;
     this.wallCutoff = wallCutoff;
+  }
+
+  /** Caps a borrowed deadline on the system ticker used by gRPC transport. */
+  public static Deadline capGrpcDeadline(Deadline requested, long cap, TimeUnit unit) {
+    long capNanos = unit.toNanos(cap);
+    Deadline capDeadline = Deadline.after(capNanos, TimeUnit.NANOSECONDS);
+    try {
+      return capDeadline.minimum(requested);
+    } catch (AssertionError differentTickers) {
+      // The cap was anchored before sampling the foreign ticker. Sampling time can only
+      // shorten the translated deadline; never compare absolute times across tickers.
+      long remaining = Math.max(0, requested.timeRemaining(TimeUnit.NANOSECONDS));
+      return capDeadline.offset(Math.min(capNanos, remaining) - capNanos, TimeUnit.NANOSECONDS);
+    }
   }
 
   public static OperationDeadline start(Clock wallClock, long expiresAtMillis) {
@@ -109,10 +124,18 @@ public final class OperationDeadline {
 
   /** Sample Redis TIME, then project the remaining operation and evidence lifetime. */
   public long toRedisCutoff(Clock wallClock, LongSupplier redisTimeMillis) {
+    return toRedisCutoffWithBudget(
+        wallClock, ignored -> Objects.requireNonNull(redisTimeMillis).getAsLong());
+  }
+
+  /** Pass the same sampled cutoff to the waiter and the eventual Redis projection. */
+  public long toRedisCutoffWithBudget(
+      Clock wallClock, ToLongFunction<OperationDeadline> redisTimeMillis) {
     // Do not start a time sample if there is no longer enough budget to use it.
-    remainingAt(wallClock).wholeRemainingMillis();
-    long redisNow = Objects.requireNonNull(redisTimeMillis).getAsLong();
-    return Math.addExact(redisNow, remainingAt(wallClock).wholeRemainingMillis());
+    OperationDeadline sampledBudget = remainingAt(wallClock);
+    sampledBudget.wholeRemainingMillis();
+    long redisNow = Objects.requireNonNull(redisTimeMillis).applyAsLong(sampledBudget);
+    return Math.addExact(redisNow, sampledBudget.remainingAt(wallClock).wholeRemainingMillis());
   }
 
   private OperationDeadline remainingAt(Clock wallClock) {

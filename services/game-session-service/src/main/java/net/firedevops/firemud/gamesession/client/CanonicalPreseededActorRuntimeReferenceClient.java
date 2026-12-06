@@ -22,6 +22,7 @@ import net.firedevops.firemud.entitymanagement.v1.CanonicalPreseededActorAssignm
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorRuntimeReferenceRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorRuntimeReferenceResponse;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 
 /** Passive exact-original-assignment reader. A reference grants neither placement nor admission. */
 public final class CanonicalPreseededActorRuntimeReferenceClient
@@ -109,8 +110,8 @@ public final class CanonicalPreseededActorRuntimeReferenceClient
                   operationDeadline == null
                       ? stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
                       : stub.withDeadline(
-                          operationDeadline.minimum(
-                              Deadline.after(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)));
+                          OperationDeadline.capGrpcDeadline(
+                              operationDeadline, CALL_DEADLINE_SECONDS, TimeUnit.SECONDS));
               return bounded
                   .withMaxInboundMessageSize(MAX_RESPONSE_BYTES)
                   .withMaxOutboundMessageSize(MAX_REQUEST_BYTES)

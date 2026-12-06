@@ -23,6 +23,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
@@ -35,6 +36,8 @@ import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorRuntimeRefer
 import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorRuntimeReferenceResponse;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -113,10 +116,62 @@ class CanonicalPreseededActorRuntimeReferenceClientTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void customCallerTickerBoundsTransportAndIsCheckedAfterAnExactReply(boolean expireAfterReply)
+      throws Exception {
+    var channel = mock(ManagedChannel.class);
+    var wireRequest = request();
+    var elapsed = new AtomicLong();
+    var ticker =
+        new Deadline.Ticker() {
+          @Override
+          public long nanoTime() {
+            return elapsed.get();
+          }
+        };
+    var budgetMillis = 500L;
+    var method =
+        stubSuccessfulUnaryCall(
+            channel,
+            wireRequest,
+            () -> {
+              if (expireAfterReply) elapsed.set(TimeUnit.MILLISECONDS.toNanos(budgetMillis + 1));
+            });
+    try (var client =
+        client(CanonicalPreseededActorAssignmentServiceGrpc.newBlockingStub(channel))) {
+      var callerDeadline = Deadline.after(budgetMillis, TimeUnit.MILLISECONDS, ticker);
+      if (expireAfterReply) {
+        assertThatThrownBy(() -> client.read(wireRequest, callerDeadline))
+            .isInstanceOfSatisfying(
+                io.grpc.StatusRuntimeException.class,
+                failure ->
+                    assertThat(failure.getStatus().getCode())
+                        .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+      } else {
+        assertThat(client.read(wireRequest, callerDeadline).runtimeEntityId().value())
+            .isEqualTo(7301);
+      }
+      var options = org.mockito.ArgumentCaptor.forClass(CallOptions.class);
+      verify(channel).newCall(org.mockito.ArgumentMatchers.eq(method), options.capture());
+      var selected = options.getValue().getDeadline();
+      assertThat(Deadline.after(budgetMillis, TimeUnit.MILLISECONDS).isBefore(selected)).isFalse();
+    }
+  }
+
   private static io.grpc.MethodDescriptor<
           ReadPreseededActorRuntimeReferenceRequest, ReadPreseededActorRuntimeReferenceResponse>
       stubSuccessfulUnaryCall(
           ManagedChannel channel, ReadPreseededActorRuntimeReferenceRequest wireRequest) {
+    return stubSuccessfulUnaryCall(channel, wireRequest, () -> {});
+  }
+
+  private static io.grpc.MethodDescriptor<
+          ReadPreseededActorRuntimeReferenceRequest, ReadPreseededActorRuntimeReferenceResponse>
+      stubSuccessfulUnaryCall(
+          ManagedChannel channel,
+          ReadPreseededActorRuntimeReferenceRequest wireRequest,
+          Runnable afterSuccessfulClose) {
     var response = assignedResponse(wireRequest);
     var method =
         CanonicalPreseededActorAssignmentServiceGrpc.getReadPreseededActorRuntimeReferenceMethod();
@@ -143,6 +198,7 @@ class CanonicalPreseededActorRuntimeReferenceClientTest {
               public void halfClose() {
                 listener.onMessage(response);
                 listener.onClose(Status.OK, new Metadata());
+                afterSuccessfulClose.run();
               }
 
               @Override

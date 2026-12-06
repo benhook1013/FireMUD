@@ -19,6 +19,7 @@ import net.firedevops.firemud.entitymanagement.v1.CanonicalPlayerCreatedRuntimeR
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.entitymanagement.v1.PlayerCreatedActorRuntimeReferenceRequest;
 import net.firedevops.firemud.entitymanagement.v1.PlayerCreatedActorRuntimeReferenceResponse;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 
 /** Passive historical PLAYER_CREATED projection reader; this reference grants no admission. */
@@ -99,8 +100,8 @@ public final class CanonicalPlayerCreatedRuntimeReferenceClient
                   operationDeadline == null
                       ? stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
                       : stub.withDeadline(
-                          operationDeadline.minimum(
-                              Deadline.after(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)));
+                          OperationDeadline.capGrpcDeadline(
+                              operationDeadline, CALL_DEADLINE_SECONDS, TimeUnit.SECONDS));
               return bounded
                   .withMaxInboundMessageSize(
                       CanonicalPlayerCreatedRuntimeReferenceEvidence.MAX_RESPONSE_BYTES)

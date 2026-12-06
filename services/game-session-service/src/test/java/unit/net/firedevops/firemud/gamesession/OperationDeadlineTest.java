@@ -123,6 +123,26 @@ class OperationDeadlineTest {
   }
 
   @Test
+  void redisProjectionKeepsTheEarlierWallLimitObservedBeforeSampling() {
+    var time = new ManualTicker();
+    Clock clock = mock(Clock.class);
+    when(clock.instant()).thenReturn(WALL_CLOCK.instant());
+    var operation = OperationDeadline.testing(time).withWallLimit(clock, WALL_MILLIS + 4_000);
+    when(clock.instant()).thenReturn(WALL_CLOCK.instant().plusMillis(3_500));
+
+    long cutoff =
+        operation.toRedisCutoff(
+            clock,
+            () -> {
+              time.advance(100);
+              when(clock.instant()).thenReturn(WALL_CLOCK.instant());
+              return 75_000L;
+            });
+
+    assertThat(cutoff).isEqualTo(75_400L);
+  }
+
+  @Test
   void redisProjectionRefusesExpiredEvidenceWithMonotonicTimeRemaining() {
     var time = new ManualTicker();
     Clock clock = mock(Clock.class);

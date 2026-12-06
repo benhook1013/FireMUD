@@ -19,6 +19,7 @@ import java.net.URISyntaxException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.Objects;
 import java.util.UUID;
@@ -136,17 +137,23 @@ public final class AccountTenantCapacityClient
       long absoluteDeadlineMillis,
       Deadline enclosingDeadline,
       BiFunction<Long, Deadline, SendClaim> authorize) {
-    return commitWithOwnedSendBoundary(
+    return invokeWithOwnedSendBoundary(
         request,
         legacyDeadline(absoluteDeadlineMillis, enclosingDeadline),
         deadline -> {
+          long beforeWallSample = deadline.remainingNanos();
+          var wallSample = sampleWallClock();
+          var projected = deadline.toGrpcDeadline(wallSample);
+          // Backdate the projection by the bracket so sampling cannot add time.
+          long elapsed = Math.max(0L, beforeWallSample - deadline.remainingNanos());
+          var narrowed = deadline.withLimit(projected.offset(-elapsed, TimeUnit.NANOSECONDS));
           final long cutoff;
           try {
-            cutoff = deadline.toEpochCutoff(clock);
+            cutoff = narrowed.toEpochCutoff(wallSample);
           } catch (IllegalStateException expired) {
             throw Status.DEADLINE_EXCEEDED.withCause(expired).asRuntimeException();
           }
-          return authorize.apply(cutoff, deadline.toGrpcDeadline());
+          return new AuthorizedSend(narrowed, authorize.apply(cutoff, narrowed.toGrpcDeadline()));
         });
   }
 
@@ -154,6 +161,16 @@ public final class AccountTenantCapacityClient
       Request request,
       OperationDeadline deadline,
       Function<OperationDeadline, SendClaim> authorize) {
+    return invokeWithOwnedSendBoundary(
+        request, deadline, effective -> new AuthorizedSend(effective, authorize.apply(effective)));
+  }
+
+  private record AuthorizedSend(OperationDeadline deadline, SendClaim claim) {}
+
+  private Result invokeWithOwnedSendBoundary(
+      Request request,
+      OperationDeadline deadline,
+      Function<OperationDeadline, AuthorizedSend> authorize) {
     var operation = deadline.withLimit(Context.current().getDeadline());
     return invoke(
         request,
@@ -167,32 +184,43 @@ public final class AccountTenantCapacityClient
           }
           Context caller = Context.current();
           if (caller.isCancelled()) throw Status.CANCELLED.asRuntimeException();
-          SendClaim claim = authorize.apply(effective);
+          var authorized = authorize.apply(effective);
+          var ownedBudget = authorized.deadline();
+          var claim = authorized.claim();
           if (claim.retainedDenial() != null) {
-            requireRetainedReadOpen(effective, caller);
+            requireRetainedReadOpen(ownedBudget, caller);
             throw CapacityRefusedException.retainedAdmissionDenial(claim.retainedDenial());
           }
           return switch (claim.disposition()) {
             case AUTHORIZE_NEW -> {
               CreatingSendBoundary send;
               try {
-                send = new CreatingSendBoundary(request, claim, effective, caller);
+                send = new CreatingSendBoundary(request, claim, ownedBudget, caller);
               } catch (RuntimeException stopped) {
                 claim.finish().accept(false);
                 throw stopped;
               }
               try {
                 send.requireOpen();
-                yield readCommitResult(
-                    request, stub.withInterceptors(send).commitTenantCapacityAdmission(wire));
+                var result =
+                    readCommitResult(
+                        request, stub.withInterceptors(send).commitTenantCapacityAdmission(wire));
+                // A valid reply can be late without proving the creating request went unsent.
+                var stopped = localStop(ownedBudget, caller);
+                if (stopped != null) throw stopped.asRuntimeException();
+                yield result;
               } finally {
                 send.finish(send.bodyDelegateEntered);
               }
             }
-            case READ_RETAINED -> readRetainedReservationOrDenial(stub, wire, request, effective);
+            case READ_RETAINED -> readRetainedReservationOrDenial(stub, wire, request, ownedBudget);
             case EXPIRED_UNSENT -> throw Status.DEADLINE_EXCEEDED.asRuntimeException();
           };
         });
+  }
+
+  private Clock sampleWallClock() {
+    return Clock.fixed(clock.instant(), ZoneOffset.UTC);
   }
 
   private Status localStop(OperationDeadline deadline, Context caller) {
@@ -267,10 +295,13 @@ public final class AccountTenantCapacityClient
     }
 
     private void requireOpen(Deadline cutoff) {
-      Status stopped = localStop(sendDeadline, caller);
-      if (stopped == null && cutoff != null && cutoff.isExpired()) {
-        stopped = Status.DEADLINE_EXCEEDED;
-      }
+      // Anchor after sampling: refuse a configured deadline only when it is known
+      // to outlive the wall budget, not merely because time passed while sampling the clock.
+      var live = sendDeadline.toGrpcDeadline(sampleWallClock());
+      Status stopped =
+          live.isExpired() || (cutoff != null && (cutoff.isExpired() || live.isBefore(cutoff)))
+              ? Status.DEADLINE_EXCEEDED
+              : Contexts.statusFromCancelled(caller);
       if (stopped != null) {
         finish(false);
         throw new SendClaimNotInvoked(request, stopped);
@@ -512,7 +543,7 @@ public final class AccountTenantCapacityClient
           "Account capacity unavailable",
           stub -> {
             Deadline deadline = operation.toGrpcDeadline(clock);
-            if (operation.isExpiredIncludingWallCutoff(clock) || deadline.isExpired()) {
+            if (deadline.isExpired()) {
               throw Status.DEADLINE_EXCEEDED.asRuntimeException();
             }
             var bounded =

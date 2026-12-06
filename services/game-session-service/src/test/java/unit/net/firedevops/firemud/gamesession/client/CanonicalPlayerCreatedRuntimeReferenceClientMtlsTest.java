@@ -81,8 +81,55 @@ class CanonicalPlayerCreatedRuntimeReferenceClientMtlsTest {
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
+  void customCallerTickerBoundsTransportAndIsCheckedAfterAnExactReply(boolean expireAfterReply)
+      throws Exception {
+    var request = request();
+    var response = response(request);
+    var elapsed = new AtomicLong();
+    var ticker =
+        new Deadline.Ticker() {
+          @Override
+          public long nanoTime() {
+            return elapsed.get();
+          }
+        };
+    var budgetMillis = 5_000L;
+    var invocations = new AtomicInteger();
+    var receivedBudgetMillis = new AtomicLong();
+    var service =
+        service(
+            invocations,
+            response,
+            receivedBudgetMillis::set,
+            () -> {
+              if (expireAfterReply) elapsed.set(TimeUnit.MILLISECONDS.toNanos(budgetMillis + 1));
+            });
+    Server server = server("entity-server", service);
+    try (var client = client(endpoints(server))) {
+      client.init();
+      var deadline = Deadline.after(budgetMillis, TimeUnit.MILLISECONDS, ticker);
+      if (expireAfterReply) {
+        assertThatThrownBy(() -> client.read(request, deadline))
+            .isInstanceOfSatisfying(
+                StatusRuntimeException.class,
+                failure ->
+                    assertThat(failure.getStatus().getCode())
+                        .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+      } else {
+        assertThat(client.read(request, deadline).canonicalEvidenceBytes())
+            .containsExactly(response.toByteArray());
+      }
+      assertThat(receivedBudgetMillis.get()).isPositive().isLessThanOrEqualTo(budgetMillis);
+      assertThat(invocations).hasValue(1);
+    } finally {
+      stop(server);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = {0, 5_000, 60_000})
   void authenticatedExactResponseProducesReferenceAndMatchesStableSharedWorldSelectors(
-      boolean boundedByCaller) throws Exception {
+      long callerBudgetMillis) throws Exception {
     var request = request();
     var response = response(request);
     var invocations = new AtomicInteger();
@@ -92,14 +139,12 @@ class CanonicalPlayerCreatedRuntimeReferenceClientMtlsTest {
     var endpoints = endpoints(server);
     try (var client = client(endpoints)) {
       client.init();
-      long callerBudgetMillis = 5_000;
       var reference =
-          boundedByCaller
-              ? client.read(request, Deadline.after(callerBudgetMillis, TimeUnit.MILLISECONDS))
-              : client.read(request);
-      if (boundedByCaller) {
-        assertThat(receivedBudgetMillis.get()).isPositive().isLessThanOrEqualTo(callerBudgetMillis);
-      }
+          callerBudgetMillis == 0
+              ? client.read(request)
+              : client.read(request, Deadline.after(callerBudgetMillis, TimeUnit.MILLISECONDS));
+      long expectedLimit = callerBudgetMillis == 0 ? 20_000 : Math.min(20_000, callerBudgetMillis);
+      assertThat(receivedBudgetMillis.get()).isPositive().isLessThanOrEqualTo(expectedLimit);
       assertThat(reference.workloadNamespace()).isEqualTo(NAMESPACE);
       assertThat(reference.runtimeEntityId().tenantId().toString())
           .isEqualTo(request.getTenantUuid());
@@ -209,6 +254,16 @@ class CanonicalPlayerCreatedRuntimeReferenceClientMtlsTest {
           AtomicInteger invocations,
           PlayerCreatedActorRuntimeReferenceResponse response,
           LongConsumer observeBudgetMillis) {
+    return service(invocations, response, observeBudgetMillis, () -> {});
+  }
+
+  private static CanonicalPlayerCreatedRuntimeReferenceServiceGrpc
+          .CanonicalPlayerCreatedRuntimeReferenceServiceImplBase
+      service(
+          AtomicInteger invocations,
+          PlayerCreatedActorRuntimeReferenceResponse response,
+          LongConsumer observeBudgetMillis,
+          Runnable afterReplyMessage) {
     return new CanonicalPlayerCreatedRuntimeReferenceServiceGrpc
         .CanonicalPlayerCreatedRuntimeReferenceServiceImplBase() {
       @Override
@@ -224,6 +279,7 @@ class CanonicalPlayerCreatedRuntimeReferenceClientMtlsTest {
         observeBudgetMillis.accept(
             Context.current().getDeadline().timeRemaining(TimeUnit.MILLISECONDS));
         observer.onNext(response);
+        afterReplyMessage.run();
         observer.onCompleted();
       }
     };
