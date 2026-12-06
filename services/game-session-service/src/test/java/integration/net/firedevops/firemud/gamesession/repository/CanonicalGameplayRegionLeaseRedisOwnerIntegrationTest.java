@@ -22,6 +22,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
@@ -29,9 +30,11 @@ import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEviden
 import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import net.firedevops.firemud.test.TestContainerImages;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -142,15 +145,39 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
 
   @Test
   void handoffBudgetClosesAConnectionWhoseRedisHandshakeNeverReplies() throws Exception {
-    try (var listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+    try (RedisFixture redis = RedisFixture.open();
+        var listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+      var permits =
+          (Semaphore)
+              ReflectionTestUtils.getField(
+                  CanonicalGameplayOriginalNewCapacityExecutionBudget.class, "OPERATIONS");
+      assertThat(permits).isNotNull();
+      int baseline = permits.availablePermits();
+      assertThat(baseline).isPositive();
+      Clock clock = Clock.systemUTC();
+      var normalOwner =
+          new CanonicalGameplayRegionLeaseRedisOwner(
+              redis.ownerClient(), RedisFixture.redisUri(PRINCIPAL, PASSWORD), redis.catalog());
+      var before = source(GAME_INSTANCE_ID_B);
+      seedMeta(redis.admin(), before);
+      assertThat(
+              normalOwner
+                  .forHandoffDeadline(clock, clock.millis() + 3_000L)
+                  .acquire(before, 7L, Duration.ofSeconds(30), identity("before-stall")))
+          .isNotNull();
+      Awaitility.await()
+          .atMost(Duration.ofSeconds(2))
+          .until(() -> permits.availablePermits() == baseline);
       listener.setSoTimeout(2_000);
       var disconnected = new CompletableFuture<Boolean>();
+      var permitsDuringHandshake = new CompletableFuture<Integer>();
       Thread.ofVirtual()
           .start(() -> {
             try (var socket = listener.accept()) {
               socket.setSoTimeout(2_000);
               var input = socket.getInputStream();
               boolean handshakeReceived = input.read() != -1;
+              permitsDuringHandshake.complete(permits.availablePermits());
               while (input.read() != -1) {
                 // Read the handshake without answering it.
               }
@@ -167,7 +194,6 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         var catalog =
             RedisScriptCatalog.fromContributions(
                 java.util.List.of(new CanonicalGameplayRegionLeaseRedisScriptContribution()));
-        Clock clock = Clock.systemUTC();
         var acquisitionStarted = new CompletableFuture<Void>();
         var elapsedNanos = new java.util.concurrent.atomic.AtomicLong();
         var refusal =
@@ -191,6 +217,17 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         refusal.get(5, TimeUnit.SECONDS);
         assertThat(elapsedNanos.get()).isLessThan(TimeUnit.MILLISECONDS.toNanos(1_500));
         assertThat(disconnected.get(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(permitsDuringHandshake.get(2, TimeUnit.SECONDS)).isEqualTo(baseline - 1);
+        Awaitility.await()
+            .atMost(Duration.ofSeconds(2))
+            .until(() -> permits.availablePermits() == baseline);
+        var after = source(GAME_INSTANCE_ID_A);
+        seedMeta(redis.admin(), after);
+        assertThat(
+                normalOwner
+                    .forHandoffDeadline(clock, clock.millis() + 3_000L)
+                    .acquire(after, 7L, Duration.ofSeconds(30), identity("after-stall")))
+            .isNotNull();
       }
     }
   }

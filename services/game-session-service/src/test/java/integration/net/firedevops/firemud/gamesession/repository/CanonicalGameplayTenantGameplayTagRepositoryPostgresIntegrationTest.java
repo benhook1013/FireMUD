@@ -134,7 +134,8 @@ class CanonicalGameplayTenantGameplayTagRepositoryPostgresIntegrationTest {
               new CanonicalGameplayTenantGameplayTagRepository(dsl, targetB.targetNamespace(), 2)
                   .assignmentForTransition(candidateA.transitionId()))
           .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
-          .hasMessageContaining("configured Game Session workload");
+          .hasMessage(
+              "The durable tenant claim is not associated with the configured Game Session workload namespace");
 
       // Simulate a future-version candidate colliding with the immutable version-one owner.
       assertThatThrownBy(() ->
