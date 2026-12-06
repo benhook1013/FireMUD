@@ -516,14 +516,18 @@ class AccountTenantCapacityClientMtlsTest {
 
   @ParameterizedTest
   @CsvSource({
-    "false, 0, false",
-    "true, 0, false",
-    "false, 3500, false",
-    "false, -3500, false",
-    "false, -3500, true"
+    "false, 0, false, false",
+    "true, 0, false, false",
+    "false, 3500, false, false",
+    "false, -3500, false, false",
+    "false, -3500, true, false",
+    "false, -3500, true, true"
   })
   void lostCommitReplyFallsBackOnlyAfterReservationUnavailable(
-      boolean reservationForbidden, long wallCorrectionMillis, boolean ownedRetainedRead)
+      boolean reservationForbidden,
+      long wallCorrectionMillis,
+      boolean ownedRetainedRead,
+      boolean fallbackExpires)
       throws Exception {
     var request = CapacityAdmissionTestFixture.playerRequest();
     var commits = new AtomicInteger();
@@ -613,9 +617,13 @@ class AccountTenantCapacityClientMtlsTest {
                     assertThat(failure.getStatus().getCode())
                         .isEqualTo(Status.Code.PERMISSION_DENIED));
       } else if (ownedRetainedRead) {
-        var operation =
-            testDeadline(new AtomicLong()).withWallLimit(clock, now.get().plusSeconds(5));
-        assertThat(
+        var elapsedMillis = new AtomicLong();
+        var operation = testDeadline(elapsedMillis).withWallLimit(clock, now.get().plusSeconds(5));
+        if (fallbackExpires) {
+          channelFactory.afterSuccessfulCallClose = () -> elapsedMillis.set(1_501);
+        }
+        java.util.function.Supplier<TenantCapacityAdmission.Result> read =
+            () ->
                 client.commitWithOwnedSendBoundary(
                     request,
                     operation,
@@ -623,8 +631,17 @@ class AccountTenantCapacityClientMtlsTest {
                       now.updateAndGet(value -> value.plusMillis(3_500));
                       return new AccountTenantCapacityClient.SendClaim(
                           AccountTenantCapacityClient.SendDisposition.READ_RETAINED, finish -> {});
-                    }))
-            .isEqualTo(retainedResult);
+                    });
+        if (fallbackExpires) {
+          assertThatThrownBy(read::get)
+              .isInstanceOfSatisfying(
+                  StatusRuntimeException.class,
+                  failure ->
+                      assertThat(failure.getStatus().getCode())
+                          .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+        } else {
+          assertThat(read.get()).isEqualTo(retainedResult);
+        }
       } else {
         assertThat(client.readRetainedReservationOrDenial(request, deadline()))
             .isEqualTo(retainedResult);
@@ -844,9 +861,9 @@ class AccountTenantCapacityClientMtlsTest {
   }
 
   @ParameterizedTest
-  @ValueSource(longs = {500_000, 1_000_000})
-  void ownedSendAuthorizationRequiresAWholeMillisecondOnTheEffectiveDeadline(long remainingNanos)
-      throws Exception {
+  @CsvSource({"500000,false", "1000000,false", "500000,true", "1000000,true"})
+  void ownedSendAuthorizationRequiresAWholeMillisecondOnTheEffectiveDeadline(
+      long remainingNanos, boolean wallMovesAfterStubProjection) throws Exception {
     var sends = new AtomicInteger();
     var server = server("account", sends, false);
     var factory = new CallOptionsCapturingChannelFactory();
@@ -855,11 +872,18 @@ class AccountTenantCapacityClientMtlsTest {
     when(clock.instant()).thenAnswer(ignored -> now.get());
     var cutoff = now.get().plusSeconds(3);
     var operation = testDeadline(new AtomicLong()).withWallLimit(clock, cutoff);
-    now.set(cutoff.minusNanos(remainingNanos));
+    var closerWallTime = cutoff.minusNanos(remainingNanos);
     var authorizedBudget = new AtomicLong();
     try (var client =
         client(server, pki.clientProperties(directory, pki.identity("client")), factory, clock)) {
       client.init();
+      if (wallMovesAfterStubProjection) {
+        var samples = new AtomicInteger();
+        when(clock.instant())
+            .thenAnswer(ignored -> samples.incrementAndGet() <= 2 ? now.get() : closerWallTime);
+      } else {
+        now.set(closerWallTime);
+      }
       assertThatThrownBy(() ->
               client.commitWithOwnedSendBoundary(
                   CapacityAdmissionTestFixture.playerRequest(),

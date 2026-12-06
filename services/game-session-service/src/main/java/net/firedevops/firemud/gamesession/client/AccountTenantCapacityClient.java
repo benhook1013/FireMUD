@@ -159,9 +159,10 @@ public final class AccountTenantCapacityClient
         request,
         operation,
         (stub, wire) -> {
-          var effective = operation.withLimit(stub.getCallOptions().getDeadline());
-          if (effective.isExpiredIncludingWallCutoff(clock)
-              || effective.remainingNanos() < TimeUnit.MILLISECONDS.toNanos(1)) {
+          var bounded = operation.withLimit(stub.getCallOptions().getDeadline());
+          // The wall clock may have moved since invoke projected the stub deadline.
+          var effective = bounded.withLimit(bounded.toGrpcDeadline(clock));
+          if (effective.remainingNanos() < TimeUnit.MILLISECONDS.toNanos(1)) {
             throw Status.DEADLINE_EXCEEDED.asRuntimeException();
           }
           Context caller = Context.current();
