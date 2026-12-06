@@ -40,7 +40,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Clock;
-import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.Collection;
@@ -82,6 +81,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -398,7 +398,9 @@ class AccountTenantCapacityClientMtlsTest {
                   request,
                   operation,
                   claimDeadline -> {
-                    assertThat(claimDeadline).isSameAs(operation);
+                    assertThat(claimDeadline.remainingNanos())
+                        .isPositive()
+                        .isLessThanOrEqualTo(operation.remainingNanos());
                     assertThat(claimDeadline.isExpired()).isFalse();
                     if (!expiresAfterReservation) elapsedMillis.set(OperationDeadline.MAX_MILLIS);
                     return new AccountTenantCapacityClient.SendClaim(
@@ -720,12 +722,25 @@ class AccountTenantCapacityClientMtlsTest {
     }
   }
 
-  @Test
-  void retainedReservationReplyIsDiscardedWhenTheCallerBudgetElapses() throws Exception {
+  private enum RetainedReply {
+    EXACT,
+    WRONG_FENCE,
+    MONOTONIC_EXPIRY,
+    WALL_EXPIRY
+  }
+
+  @ParameterizedTest
+  @EnumSource(RetainedReply.class)
+  void acceptsOnlyAnExactRetainedReservationWithinBothDeadlines(RetainedReply scenario)
+      throws Exception {
     var request = CapacityAdmissionTestFixture.playerRequest();
-    var calls = new AtomicInteger();
+    var reads = new AtomicInteger();
     var elapsedMillis = new AtomicLong();
-    var operation = testDeadline(elapsedMillis).withElapsedLimit(Duration.ofSeconds(2));
+    var now = new AtomicReference<>(CapacityAdmissionTestFixture.NOW);
+    var clock = mock(Clock.class);
+    when(clock.instant()).thenAnswer(ignored -> now.get());
+    var cutoff = now.get().plusSeconds(2);
+    var operation = testDeadline(elapsedMillis).withWallLimit(clock, cutoff);
     var retainedResult =
         new TenantCapacityAdmission.Result(
             request.identity(),
@@ -746,30 +761,54 @@ class AccountTenantCapacityClientMtlsTest {
               public void readTenantCapacityAdmissionReservation(
                   CommitTenantCapacityAdmissionRequest wire,
                   StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
-                calls.incrementAndGet();
+                reads.incrementAndGet();
                 var reply = TenantCapacityAdmissionGrpcCodec.toResponse(request, retainedResult);
+                if (scenario == RetainedReply.WRONG_FENCE) {
+                  reply =
+                      reply.toBuilder()
+                          .setCommitment(
+                              0,
+                              reply.getCommitment(0).toBuilder()
+                                  .setCapacityRearmFence(0, request.capacityRearmFence() + 1))
+                          .build();
+                }
                 observer.onNext(reply);
                 observer.onCompleted();
               }
             });
     var channelFactory = new CallOptionsCapturingChannelFactory();
-    channelFactory.afterSuccessfulCallClose = () -> elapsedMillis.set(2_000);
+    channelFactory.afterSuccessfulCallClose =
+        () -> {
+          if (scenario == RetainedReply.MONOTONIC_EXPIRY) elapsedMillis.set(2_000);
+          if (scenario == RetainedReply.WALL_EXPIRY) now.set(cutoff.plusNanos(1));
+        };
     try (var client =
         client(
             server,
             pki.clientProperties(directory, pki.identity("client")),
             channelFactory,
-            Clock.fixed(CapacityAdmissionTestFixture.NOW, ZoneOffset.UTC))) {
+            clock)) {
       client.init();
-      assertThatThrownBy(() -> client.readRetainedReservationOrDenial(request, operation))
-          .isInstanceOfSatisfying(
-              StatusRuntimeException.class,
-              failure ->
-                  assertThat(failure.getStatus().getCode())
-                      .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
-      assertThat(calls).hasValue(1);
+      if (scenario == RetainedReply.EXACT) {
+        assertThat(client.readRetainedReservationOrDenial(request, operation))
+            .isEqualTo(retainedResult);
+      } else {
+        assertThatThrownBy(() -> client.readRetainedReservationOrDenial(request, operation))
+            .isInstanceOfSatisfying(
+                StatusRuntimeException.class,
+                failure ->
+                    assertThat(failure.getStatus().getCode())
+                        .isEqualTo(
+                            scenario == RetainedReply.WRONG_FENCE
+                                ? Status.Code.UNKNOWN
+                                : Status.Code.DEADLINE_EXCEEDED));
+      }
+      assertThat(reads).hasValue(1);
+      // The only created call is the reservation read: no commit or outcome fallback.
+      assertThat(channelFactory.callsCreated).hasValue(1);
       assertThat(channelFactory.capturedDeadline.get()).isNotNull();
-      assertThat(elapsedMillis).hasValue(2_000);
+      assertThat(operation.isExpired()).isEqualTo(scenario == RetainedReply.MONOTONIC_EXPIRY);
+      assertThat(now.get().isAfter(cutoff)).isEqualTo(scenario == RetainedReply.WALL_EXPIRY);
     } finally {
       stop(server);
     }
@@ -799,6 +838,45 @@ class AccountTenantCapacityClientMtlsTest {
                       .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
       assertThat(channelFactory.callsCreated).hasValue(0);
       assertThat(calls).hasValue(0);
+    } finally {
+      stop(server);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = {500_000, 1_000_000})
+  void ownedSendAuthorizationRequiresAWholeMillisecondOnTheEffectiveDeadline(long remainingNanos)
+      throws Exception {
+    var sends = new AtomicInteger();
+    var server = server("account", sends, false);
+    var factory = new CallOptionsCapturingChannelFactory();
+    var now = new AtomicReference<>(CapacityAdmissionTestFixture.NOW);
+    var clock = mock(Clock.class);
+    when(clock.instant()).thenAnswer(ignored -> now.get());
+    var cutoff = now.get().plusSeconds(3);
+    var operation = testDeadline(new AtomicLong()).withWallLimit(clock, cutoff);
+    now.set(cutoff.minusNanos(remainingNanos));
+    var authorizedBudget = new AtomicLong();
+    try (var client =
+        client(server, pki.clientProperties(directory, pki.identity("client")), factory, clock)) {
+      client.init();
+      assertThatThrownBy(() ->
+              client.commitWithOwnedSendBoundary(
+                  CapacityAdmissionTestFixture.playerRequest(),
+                  operation,
+                  effective -> {
+                    authorizedBudget.set(effective.remainingNanos());
+                    return new AccountTenantCapacityClient.SendClaim(
+                        AccountTenantCapacityClient.SendDisposition.EXPIRED_UNSENT, ignored -> {});
+                  }))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode())
+                      .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+      assertThat(authorizedBudget).hasValue(remainingNanos < 1_000_000 ? 0 : remainingNanos);
+      assertThat(factory.callsCreated).hasValue(0);
+      assertThat(sends).hasValue(0);
     } finally {
       stop(server);
     }
@@ -938,6 +1016,7 @@ class AccountTenantCapacityClientMtlsTest {
     var request = CapacityAdmissionTestFixture.playerRequest();
     Instant base = request.evidence().expiresAt().minusSeconds(10);
     var now = new AtomicReference<>(base);
+    var elapsedMillis = new AtomicLong();
     var clock = mock(Clock.class);
     when(clock.instant()).thenAnswer(ignored -> now.get());
     when(clock.millis()).thenAnswer(ignored -> now.get().toEpochMilli());
@@ -950,14 +1029,17 @@ class AccountTenantCapacityClientMtlsTest {
             channelFactory,
             clock)) {
       client.init();
-      var operation = OperationDeadline.start(clock, base.plusSeconds(4).toEpochMilli());
+      var operation = testDeadline(elapsedMillis).withWallLimit(clock, base.plusSeconds(4));
       now.set(base.plusMillis(3400));
       var callSetupObservedExpiry = new AtomicBoolean();
       channelFactory.afterCallStart =
           () -> {
-            org.awaitility.Awaitility.await()
-                .atMost(2, TimeUnit.SECONDS)
-                .until(() -> channelFactory.capturedDeadline.get().isExpired());
+            var effective = channelFactory.capturedDeadline.get();
+            assertThat(effective.isExpired()).isFalse();
+            elapsedMillis.set(601);
+            assertThat(effective.isExpired()).isTrue();
+            assertThat(operation.isExpiredIncludingWallCutoff(clock)).isFalse();
+            assertThat(now.get()).isBefore(request.evidence().expiresAt());
             callSetupObservedExpiry.set(true);
           };
       assertThatThrownBy(() ->
@@ -1088,7 +1170,9 @@ class AccountTenantCapacityClientMtlsTest {
                   request,
                   operation,
                   claimDeadline -> {
-                    assertThat(claimDeadline).isSameAs(operation);
+                    assertThat(claimDeadline.remainingNanos())
+                        .isPositive()
+                        .isLessThanOrEqualTo(operation.remainingNanos());
                     assertThat(claimDeadline.isExpired()).isFalse();
                     return new AccountTenantCapacityClient.SendClaim(
                         AccountTenantCapacityClient.SendDisposition.AUTHORIZE_NEW, finishes::add);
@@ -1267,6 +1351,77 @@ class AccountTenantCapacityClientMtlsTest {
           .isInstanceOf(AccountTenantCapacityClient.CapacityRefusedException.class);
       assertThat(channelFactory.callsCreated).hasValue(1);
       assertThat(reads).hasValue(1);
+    } finally {
+      stop(server);
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+  void retainedOutcomeUsesTheEffectiveRpcDeadlineAfterAWallCorrection(
+      boolean withinCaller, boolean lateReply) throws Exception {
+    var request = CapacityAdmissionTestFixture.playerRequest();
+    var denialId = UUID.randomUUID();
+    var denial = denialResponse(request, Failure.CAPACITY_QUOTA_EXCEEDED, denialId, true);
+    var reads = new AtomicInteger();
+    var successfulCloses = new AtomicInteger();
+    var channelFactory = new CallOptionsCapturingChannelFactory();
+    var base = CapacityAdmissionTestFixture.NOW;
+    var now = new AtomicReference<>(base);
+    var clock = mock(Clock.class);
+    when(clock.instant()).thenAnswer(ignored -> now.get());
+    var elapsedMillis = new AtomicLong();
+    var operation = testDeadline(elapsedMillis).withWallLimit(clock, base.plusSeconds(4));
+    now.set(base.plusSeconds(3));
+    channelFactory.afterSuccessfulCallClose =
+        () -> {
+          successfulCloses.incrementAndGet();
+          now.set(base);
+          elapsedMillis.set(lateReply ? 1_001 : 500);
+        };
+    var server =
+        startServer(
+            "account",
+            new AccountServiceGrpc.AccountServiceImplBase() {
+              @Override
+              public void readTenantCapacityAdmissionOutcome(
+                  CommitTenantCapacityAdmissionRequest wire,
+                  StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
+                reads.incrementAndGet();
+                observer.onNext(denial);
+                observer.onCompleted();
+              }
+            });
+    try (var client =
+        client(
+            server,
+            pki.clientProperties(directory, pki.identity("client")),
+            channelFactory,
+            clock)) {
+      client.init();
+      var result =
+          assertThatThrownBy(() -> {
+            if (withinCaller) client.readRetainedAdmissionOutcomeWithinCaller(request, operation);
+            else client.readRetainedAdmissionOutcome(request, operation);
+          });
+      if (lateReply) {
+        result.isInstanceOfSatisfying(
+            StatusRuntimeException.class,
+            failure ->
+                assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+      } else {
+        result.isInstanceOfSatisfying(
+            AccountTenantCapacityClient.CapacityRefusedException.class,
+            refusal -> {
+              assertThat(refusal.code()).isEqualTo(Failure.CAPACITY_QUOTA_EXCEEDED);
+              assertThat(refusal.durableDenialId()).isEqualTo(denialId);
+            });
+      }
+      assertThat(successfulCloses).hasValue(1);
+      assertThat(channelFactory.callsCreated).hasValue(1);
+      assertThat(reads).hasValue(1);
+      assertThat(operation.isExpiredIncludingWallCutoff(clock)).isFalse();
+      assertThat(channelFactory.capturedDeadline.get().isExpired()).isEqualTo(lateReply);
     } finally {
       stop(server);
     }

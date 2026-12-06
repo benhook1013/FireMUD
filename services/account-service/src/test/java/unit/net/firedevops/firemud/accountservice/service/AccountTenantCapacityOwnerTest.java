@@ -158,6 +158,14 @@ class AccountTenantCapacityOwnerTest {
     assertThat(f.timeouts).containsExactly(2);
     assertThat(f.statementTimeouts)
         .containsExactly("SET LOCAL statement_timeout = 900", "SET LOCAL statement_timeout = 900");
+    assertThat(f.setupResponseEvidence)
+        .containsExactly(
+            "network:900",
+            "statement:900",
+            "network:0",
+            "network:900",
+            "statement:900",
+            "network:0");
     verify(f.dsl, never()).execute(anyString(), any(Object[].class));
     verifyNoInteractions(f.accounts, f.memberships, f.issuances, f.scopes);
   }
@@ -1003,6 +1011,8 @@ class AccountTenantCapacityOwnerTest {
     when(statement.unwrap(org.postgresql.jdbc.PgStatement.class)).thenReturn(pg);
     when(pg.getQueryTimeoutMs()).thenReturn(0L, 250L);
     try (var caller = controlledDeadline(elapsed, 4_000)) {
+      assertThatThrownBy(() -> applyRetainedQueryTimeout(null, caller))
+          .hasMessage("ENTITLEMENT_UNAVAILABLE");
       // The server-side statement timeout was set while four seconds remained, but its
       // acknowledgement spent three seconds. Set the driver timer on the actual SELECT.
       elapsed.addAndGet(TimeUnit.SECONDS.toNanos(3));
@@ -1563,6 +1573,8 @@ class AccountTenantCapacityOwnerTest {
     private final List<String> transactionEvents = new ArrayList<>();
     private final List<Integer> timeouts = new ArrayList<>();
     private final List<String> statementTimeouts = new ArrayList<>();
+    private final List<String> setupResponseEvidence = new ArrayList<>();
+    private int connectionNetworkTimeout;
     private final DSLContext dsl = mock(DSLContext.class);
     private final AccountRepository accounts = mock(AccountRepository.class);
     private final AccountCanonicalRuntimeMembershipSnapshotRepository memberships =
@@ -1608,8 +1620,12 @@ class AccountTenantCapacityOwnerTest {
           mock(
               java.sql.Statement.class,
               invocation -> {
-                if (invocation.getMethod().getName().equals("execute"))
+                if (invocation.getMethod().getName().equals("execute")) {
                   statementTimeouts.add(invocation.getArgument(0));
+                  if (readOnlyConnection) {
+                    setupResponseEvidence.add("statement:" + connectionNetworkTimeout);
+                  }
+                }
                 return org.mockito.Mockito.RETURNS_DEFAULTS.answer(invocation);
               });
       Connection connection =
@@ -1619,6 +1635,12 @@ class AccountTenantCapacityOwnerTest {
                   switch (invocation.getMethod().getName()) {
                     case "createStatement" -> statement;
                     case "isReadOnly" -> readOnlyConnection;
+                    case "getNetworkTimeout" -> connectionNetworkTimeout;
+                    case "setNetworkTimeout" -> {
+                      connectionNetworkTimeout = invocation.getArgument(1);
+                      setupResponseEvidence.add("network:" + connectionNetworkTimeout);
+                      yield null;
+                    }
                     default -> org.mockito.Mockito.RETURNS_DEFAULTS.answer(invocation);
                   });
       when(connection.getTransactionIsolation()).thenReturn(Connection.TRANSACTION_SERIALIZABLE);

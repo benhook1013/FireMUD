@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.sql.DataSource;
 import net.firedevops.firemud.accountservice.entity.Account;
 import net.firedevops.firemud.accountservice.repository.AccountCapacityRefusalBudgetRepository;
@@ -26,12 +27,14 @@ import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.configuration.FluentConfiguration;
 import org.jooq.DSLContext;
+import org.jooq.ExecuteListener;
 import org.jooq.SQLDialect;
 import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.postgresql.jdbc.PgStatement;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
@@ -72,18 +75,51 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
       var dsl = DSL.using(new TransactionAwareDataSourceProxy(pool), SQLDialect.POSTGRES);
       var tx = new TransactionTemplate(new DataSourceTransactionManager(pool));
       tx.setReadOnly(true);
-      int backend = dsl.fetchOne("SELECT pg_backend_pid()").get(0, Integer.class);
+      int backend = dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+      var budgetBeforeListener = new AtomicLong();
+      var driverTimeout = new AtomicLong();
+      var queryElapsed = new AtomicLong();
       assertThatThrownBy(() ->
               tx.executeWithoutResult(status -> {
                 dsl.execute("SET LOCAL statement_timeout = 5000");
+                var deadline = Deadline.after(1, TimeUnit.SECONDS);
+                var sampled =
+                    dsl.configuration()
+                        .deriveAppending(
+                            ExecuteListener.onExecuteStart(ctx ->
+                                budgetBeforeListener.set(
+                                    deadline.timeRemaining(TimeUnit.MILLISECONDS))))
+                        .dsl();
                 DSLContext retained =
-                    ReflectionTestUtils.invokeMethod(
-                        AccountTenantCapacityOwner.class,
-                        "retainedQueryDsl",
-                        dsl,
-                        Context.ROOT,
-                        Deadline.after(1, TimeUnit.SECONDS));
-                retained.fetch("SELECT pg_sleep(4)");
+                    java.util.Objects.requireNonNull(
+                        ReflectionTestUtils.invokeMethod(
+                            AccountTenantCapacityOwner.class,
+                            "retainedQueryDsl",
+                            sampled,
+                            Context.ROOT,
+                            deadline));
+                var observed =
+                    retained
+                        .configuration()
+                        .deriveAppending(
+                            ExecuteListener.onExecuteStart(ctx -> {
+                              try {
+                                driverTimeout.set(
+                                    java.util.Objects.requireNonNull(ctx.statement())
+                                        .unwrap(PgStatement.class)
+                                        .getQueryTimeoutMs());
+                              } catch (java.sql.SQLException failure) {
+                                throw new AssertionError(
+                                    "Driver timeout could not be sampled", failure);
+                              }
+                            }))
+                        .dsl();
+                long started = System.nanoTime();
+                try {
+                  observed.fetch("SELECT pg_sleep(4)");
+                } finally {
+                  queryElapsed.set(System.nanoTime() - started);
+                }
               }))
           .isInstanceOfSatisfying(
               DataAccessException.class,
@@ -92,9 +128,13 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
                 assertThat(cancelled)
                     .hasMessageContaining("canceling statement due to user request");
               });
+      assertThat(driverTimeout.get()).isPositive().isLessThanOrEqualTo(budgetBeforeListener.get());
+      // Leave two seconds of scheduler tolerance, but not enough for the full four-second sleep.
+      assertThat(queryElapsed.get()).isPositive().isLessThan(TimeUnit.SECONDS.toNanos(3));
       // The cancel and rollback finished before the very same backend serves its next borrower.
-      assertThat(dsl.fetchOne("SELECT pg_backend_pid()").get(0, Integer.class)).isEqualTo(backend);
-      assertThat(dsl.fetchOne("SELECT 1").get(0, Integer.class)).isEqualTo(1);
+      assertThat(dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class))
+          .isEqualTo(backend);
+      assertThat(dsl.fetchSingle("SELECT 1").get(0, Integer.class)).isEqualTo(1);
     }
   }
 

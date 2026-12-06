@@ -159,13 +159,14 @@ public final class AccountTenantCapacityClient
         request,
         operation,
         (stub, wire) -> {
-          if (operation.isExpiredIncludingWallCutoff(clock)
-              || operation.remainingNanos() < TimeUnit.MILLISECONDS.toNanos(1)) {
+          var effective = operation.withLimit(stub.getCallOptions().getDeadline());
+          if (effective.isExpiredIncludingWallCutoff(clock)
+              || effective.remainingNanos() < TimeUnit.MILLISECONDS.toNanos(1)) {
             throw Status.DEADLINE_EXCEEDED.asRuntimeException();
           }
           Context caller = Context.current();
           if (caller.isCancelled()) throw Status.CANCELLED.asRuntimeException();
-          SendClaim claim = authorize.apply(operation);
+          SendClaim claim = authorize.apply(effective);
           if (claim.retainedDenial() != null) {
             throw CapacityRefusedException.retainedAdmissionDenial(claim.retainedDenial());
           }
@@ -173,7 +174,7 @@ public final class AccountTenantCapacityClient
             case AUTHORIZE_NEW -> {
               CreatingSendBoundary send;
               try {
-                send = new CreatingSendBoundary(request, claim, operation, caller);
+                send = new CreatingSendBoundary(request, claim, effective, caller);
               } catch (RuntimeException stopped) {
                 claim.finish().accept(false);
                 throw stopped;
@@ -186,7 +187,7 @@ public final class AccountTenantCapacityClient
                 send.finish(send.bodyDelegateEntered);
               }
             }
-            case READ_RETAINED -> readRetainedReservationOrDenial(stub, wire, request, operation);
+            case READ_RETAINED -> readRetainedReservationOrDenial(stub, wire, request, effective);
             case EXPIRED_UNSENT -> throw Status.DEADLINE_EXCEEDED.asRuntimeException();
           };
         });
@@ -385,18 +386,7 @@ public final class AccountTenantCapacityClient
     Context recovery = Context.current().fork();
     Context previous = recovery.attach();
     try {
-      var operation = deadline.get();
-      return readRetainedOutcome(
-          request,
-          invoke(
-              request,
-              operation,
-              (stub, wire) -> {
-                requireRetainedReadOpen(operation, recovery);
-                var response = stub.readTenantCapacityAdmissionOutcome(wire);
-                requireRetainedReadOpen(operation, recovery);
-                return response;
-              }));
+      return readRetainedAdmissionOutcome(request, deadline.get(), recovery);
     } finally {
       recovery.detach(previous);
     }
@@ -411,16 +401,22 @@ public final class AccountTenantCapacityClient
 
   public Result readRetainedAdmissionOutcomeWithinCaller(
       Request request, OperationDeadline deadline) {
-    var operation = deadline.withLimit(Context.current().getDeadline());
+    var caller = Context.current();
+    return readRetainedAdmissionOutcome(request, deadline.withLimit(caller.getDeadline()), caller);
+  }
+
+  private Result readRetainedAdmissionOutcome(
+      Request request, OperationDeadline operation, Context caller) {
     return readRetainedOutcome(
         request,
         invoke(
             request,
             operation,
             (stub, wire) -> {
-              requireRetainedReadOpen(operation, Context.current());
+              var effective = operation.withLimit(stub.getCallOptions().getDeadline());
+              requireRetainedReadOpen(effective, caller);
               var response = stub.readTenantCapacityAdmissionOutcome(wire);
-              requireRetainedReadOpen(operation, Context.current());
+              requireRetainedReadOpen(effective, caller);
               return response;
             }));
   }

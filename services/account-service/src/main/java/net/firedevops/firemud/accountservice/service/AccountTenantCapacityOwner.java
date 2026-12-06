@@ -280,6 +280,7 @@ public final class AccountTenantCapacityOwner {
 
   private static void applyRetainedQueryTimeout(
       java.sql.PreparedStatement statement, Context caller, Deadline deadline) {
+    if (statement == null) throw unavailable();
     requireAvailable(caller, deadline);
     try {
       var pg = statement.unwrap(PgStatement.class);
@@ -298,9 +299,30 @@ public final class AccountTenantCapacityOwner {
     dsl.connection(connection -> {
       requireAvailable(caller, deadline);
       if (connection.getAutoCommit() || !connection.isReadOnly()) throw unavailable();
-      setStatementTimeout(connection, remainingMillis(deadline));
+      int budgetMillis = Math.toIntExact(remainingMillis(deadline));
+      try (var restore = boundRetainedSetupResponse(connection, budgetMillis)) {
+        setStatementTimeout(connection, remainingMillis(deadline));
+      }
     });
     requireAvailable(caller, deadline);
+  }
+
+  private static SetupTimeoutRestore boundRetainedSetupResponse(
+      Connection connection, int budgetMillis) throws SQLException {
+    int priorMillis = connection.getNetworkTimeout();
+    if (priorMillis > 0 && priorMillis <= budgetMillis) return () -> {};
+    // The first SET LOCAL cannot be protected by its own server-side statement timeout.
+    // A JDBC response timeout closes a connection that cannot answer this setup command.
+    connection.setNetworkTimeout(Runnable::run, budgetMillis);
+    return () -> {
+      if (!connection.isClosed()) connection.setNetworkTimeout(Runnable::run, priorMillis);
+    };
+  }
+
+  @FunctionalInterface
+  private interface SetupTimeoutRestore extends AutoCloseable {
+    @Override
+    void close() throws SQLException;
   }
 
   public Result commit(Request request, String authenticatedCaller) {

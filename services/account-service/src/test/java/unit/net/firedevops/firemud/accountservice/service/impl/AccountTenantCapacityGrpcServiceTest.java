@@ -302,6 +302,7 @@ class AccountTenantCapacityGrpcServiceTest {
       request.capacityRearmFence()
     };
     DSLContext dsl = mock();
+    stubRetainedQueryConfiguration(dsl);
     Statement statement = mock();
     Connection connection =
         mock(
@@ -541,6 +542,7 @@ class AccountTenantCapacityGrpcServiceTest {
                 evaluationIdentity);
       }
     }
+    verify(dsl).configuration();
     verifyNoMoreInteractions(dsl);
     verifyNoInteractions(accounts, memberships, issuances, scopes, clock);
   }
@@ -596,6 +598,7 @@ class AccountTenantCapacityGrpcServiceTest {
       RetainedReservation retainedReservation) throws Exception {
     var request = CapacityAdmissionTestFixture.playerRequest();
     DSLContext dsl = mock();
+    stubRetainedQueryConfiguration(dsl);
     Statement statement = mock();
     Connection connection =
         mock(
@@ -839,11 +842,16 @@ class AccountTenantCapacityGrpcServiceTest {
         }
       }
       String timeoutPrefix = "SET LOCAL statement_timeout = ";
-      assertThat(statementTimeouts.getAllValues())
-          .containsExactlyElementsOf(
-              expectedConnections == 1
-                  ? java.util.List.of(timeoutPrefix + "4000")
-                  : java.util.List.of(timeoutPrefix + "4000", timeoutPrefix + "3250"));
+      var timeouts = statementTimeouts.getAllValues();
+      assertThat(timeouts)
+          .hasSize(expectedConnections)
+          .allSatisfy(timeout -> assertThat(timeout).startsWith(timeoutPrefix));
+      long first = Long.parseLong(timeouts.getFirst().substring(timeoutPrefix.length()));
+      assertThat(first).isPositive().isLessThanOrEqualTo(4_000L);
+      if (expectedConnections == 2) {
+        long second = Long.parseLong(timeouts.get(1).substring(timeoutPrefix.length()));
+        assertThat(second).isPositive().isLessThanOrEqualTo(Math.min(first, 3_250L));
+      }
       verify(statement, times(expectedConnections)).close();
       verifyNoMoreInteractions(statement);
     }
@@ -852,7 +860,16 @@ class AccountTenantCapacityGrpcServiceTest {
     assertThat(definition.getValue().getIsolationLevel())
         .isEqualTo(TransactionDefinition.ISOLATION_REPEATABLE_READ);
     verifyNoMoreInteractions(observer);
+    verify(dsl).configuration();
     verifyNoMoreInteractions(dsl);
+  }
+
+  private static void stubRetainedQueryConfiguration(DSLContext dsl) {
+    var configuration = mock(org.jooq.Configuration.class);
+    when(dsl.configuration()).thenReturn(configuration);
+    when(configuration.deriveAppending(any(org.jooq.ExecuteListener.class)))
+        .thenReturn(configuration);
+    when(configuration.dsl()).thenReturn(dsl);
   }
 
   private static Stream<RuntimeException> ownerUnavailableFailures() {
