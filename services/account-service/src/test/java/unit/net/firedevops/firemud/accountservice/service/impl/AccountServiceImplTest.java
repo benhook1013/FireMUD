@@ -2275,10 +2275,25 @@ class AccountServiceImplTest {
             org.mockito.ArgumentMatchers.any()))
         .thenReturn(List.of());
     assertTrue(f.characters().isEmpty());
-    org.mockito.Mockito.verify(f.roster)
+    var order =
+        org.mockito.Mockito.inOrder(
+            accountRepository, accountTenantMembershipRepository, f.roster);
+    order.verify(accountRepository, org.mockito.Mockito.calls(1))
+        .findByAccountUuidForUpdate(f.scope.accountId());
+    order.verify(accountTenantMembershipRepository, org.mockito.Mockito.calls(1))
+        .findFreshMembershipForUpdate(f.scope.accountId(), f.scope.tenantId());
+    order.verify(f.roster)
         .read(
             org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.eq(f.scope.accountId()),
+            org.mockito.ArgumentMatchers.any());
+    order.verify(accountRepository).findByAccountUuidForUpdate(f.scope.accountId());
+    order.verify(accountTenantMembershipRepository)
+        .findFreshMembershipForUpdate(f.scope.accountId(), f.scope.tenantId());
+    org.mockito.Mockito.verify(f.roster)
+        .read(
+            org.mockito.ArgumentMatchers.any(),
+            org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.any());
     verifyNoInteractions(accountJoinOperationRepository, accountAuditOutboxRepository);
   }
