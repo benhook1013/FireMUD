@@ -420,6 +420,62 @@ class AccountTenantCapacityClientMtlsTest {
   }
 
   @Test
+  void retainedReservationRecomputesTheWallBoundAfterAuthorization() throws Exception {
+    var request = CapacityAdmissionTestFixture.playerRequest();
+    var base = CapacityAdmissionTestFixture.NOW;
+    var now = new AtomicReference<>(base);
+    var clock = mock(Clock.class);
+    when(clock.instant()).thenAnswer(ignored -> now.get());
+    when(clock.millis()).thenAnswer(ignored -> now.get().toEpochMilli());
+    var channelFactory = new CallOptionsCapturingChannelFactory();
+    var server =
+        startServer(
+            "account",
+            new AccountServiceGrpc.AccountServiceImplBase() {
+              @Override
+              public void readTenantCapacityAdmissionReservation(
+                  CommitTenantCapacityAdmissionRequest wire,
+                  StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
+                observer.onError(Status.PERMISSION_DENIED.asRuntimeException());
+              }
+            });
+    try (var client =
+        client(
+            server,
+            pki.clientProperties(directory, pki.identity("client")),
+            channelFactory,
+            clock)) {
+      client.init();
+      var operation = OperationDeadline.start(clock, base.plusSeconds(4).toEpochMilli());
+      assertThatThrownBy(() ->
+              client.commitWithOwnedSendBoundary(
+                  request,
+                  operation,
+                  ignored -> {
+                    now.set(base.plusSeconds(1));
+                    return new AccountTenantCapacityClient.SendClaim(
+                        AccountTenantCapacityClient.SendDisposition.READ_RETAINED, unused -> {});
+                  }))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode())
+                      .isEqualTo(Status.Code.PERMISSION_DENIED));
+      var retainedRpc =
+          channelFactory.capturedDeadlines.get(
+              AccountServiceGrpc.getReadTenantCapacityAdmissionReservationMethod()
+                  .getFullMethodName());
+      assertThat(retainedRpc).isNotNull();
+      assertThat(
+              retainedRpc.isBefore(operation.toGrpcDeadline().offset(-500, TimeUnit.MILLISECONDS)))
+          .as("the reservation uses the shortened wall bound, not the pre-authorization stub")
+          .isTrue();
+    } finally {
+      stop(server);
+    }
+  }
+
+  @Test
   void denialFoundByTheSendClaimReturnsWithoutStartingAnAccountCall() throws Exception {
     var calls = new AtomicInteger();
     var server = server("account", calls, false);
@@ -876,11 +932,14 @@ class AccountTenantCapacityClientMtlsTest {
       client.init();
       var operation = OperationDeadline.start(clock, base.plusSeconds(4).toEpochMilli());
       now.set(base.plusMillis(3400));
+      var callSetupObservedExpiry = new AtomicBoolean();
       channelFactory.afterCallStart =
-          () ->
-              org.awaitility.Awaitility.await()
-                  .atMost(2, TimeUnit.SECONDS)
-                  .until(() -> channelFactory.capturedDeadline.get().isExpired());
+          () -> {
+            org.awaitility.Awaitility.await()
+                .atMost(2, TimeUnit.SECONDS)
+                .until(() -> channelFactory.capturedDeadline.get().isExpired());
+            callSetupObservedExpiry.set(true);
+          };
       assertThatThrownBy(() ->
               client.commitWithOwnedSendBoundary(
                   request,
@@ -896,6 +955,7 @@ class AccountTenantCapacityClientMtlsTest {
                 assertThat(proof.matches(request)).isTrue();
                 assertThat(proof.getStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED);
               });
+      assertThat(callSetupObservedExpiry).isTrue();
       assertThat(finishes).containsExactly(false);
       assertThat(bodies).hasValue(0);
       assertThat(calls).hasValue(0);

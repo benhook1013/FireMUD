@@ -311,9 +311,13 @@ public final class AccountTenantCapacityClient
       OperationDeadline deadline) {
     Context caller = Context.current();
     requireRetainedReadOpen(deadline, caller);
+    var reservationDeadline =
+        deadline.withLimit(stub.getCallOptions().getDeadline()).toGrpcDeadline(clock);
+    if (reservationDeadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
     final CommitTenantCapacityAdmissionResponse reservation;
     try {
-      reservation = stub.readTenantCapacityAdmissionReservation(wire);
+      reservation =
+          stub.withDeadline(reservationDeadline).readTenantCapacityAdmissionReservation(wire);
     } catch (StatusRuntimeException unavailable) {
       if (unavailable.getStatus().getCode() != Status.Code.UNAVAILABLE) throw unavailable;
       requireRetainedReadOpen(deadline, caller);
