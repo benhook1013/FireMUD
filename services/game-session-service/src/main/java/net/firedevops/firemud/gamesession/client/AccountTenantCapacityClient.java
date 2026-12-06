@@ -169,6 +169,7 @@ public final class AccountTenantCapacityClient
           if (caller.isCancelled()) throw Status.CANCELLED.asRuntimeException();
           SendClaim claim = authorize.apply(effective);
           if (claim.retainedDenial() != null) {
+            requireRetainedReadOpen(effective, caller);
             throw CapacityRefusedException.retainedAdmissionDenial(claim.retainedDenial());
           }
           return switch (claim.disposition()) {

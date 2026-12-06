@@ -117,6 +117,9 @@ public final class CanonicalPreseededActorRuntimeReferenceClient
                   .readPreseededActorRuntimeReference(request);
             });
     requireResponse(request, response);
+    if (operationDeadline != null && operationDeadline.isExpired()) {
+      throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+    }
     return new RuntimeActorReference(namespace, response);
   }
 

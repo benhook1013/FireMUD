@@ -516,18 +516,20 @@ class AccountTenantCapacityClientMtlsTest {
 
   @ParameterizedTest
   @CsvSource({
-    "false, 0, false, false",
-    "true, 0, false, false",
-    "false, 3500, false, false",
-    "false, -3500, false, false",
-    "false, -3500, true, false",
-    "false, -3500, true, true"
+    "false, 0, false, -1",
+    "true, 0, false, -1",
+    "false, 3500, false, -1",
+    "false, -3500, false, -1",
+    "false, -3500, true, -1",
+    "false, -3500, true, 1501",
+    "false, 1500, true, 1499",
+    "false, 1500, true, 1501"
   })
   void lostCommitReplyFallsBackOnlyAfterReservationUnavailable(
       boolean reservationForbidden,
       long wallCorrectionMillis,
       boolean ownedRetainedRead,
-      boolean fallbackExpires)
+      long elapsedAtFallbackCloseMillis)
       throws Exception {
     var request = CapacityAdmissionTestFixture.playerRequest();
     var commits = new AtomicInteger();
@@ -619,8 +621,17 @@ class AccountTenantCapacityClientMtlsTest {
       } else if (ownedRetainedRead) {
         var elapsedMillis = new AtomicLong();
         var operation = testDeadline(elapsedMillis).withWallLimit(clock, now.get().plusSeconds(5));
-        if (fallbackExpires) {
-          channelFactory.afterSuccessfulCallClose = () -> elapsedMillis.set(1_501);
+        boolean isolatedFallback = wallCorrectionMillis == 1_500;
+        if (elapsedAtFallbackCloseMillis >= 0) {
+          channelFactory.afterSuccessfulCallClose =
+              () -> {
+                if (isolatedFallback) {
+                  // Move the wall back after projecting fallback at 1,500 ms. Only its
+                  // monotonic cutoff remains shortened; the reservation still has 3,000 ms.
+                  now.updateAndGet(value -> value.minusMillis(wallCorrectionMillis));
+                }
+                elapsedMillis.set(elapsedAtFallbackCloseMillis);
+              };
         }
         java.util.function.Supplier<TenantCapacityAdmission.Result> read =
             () ->
@@ -628,11 +639,11 @@ class AccountTenantCapacityClientMtlsTest {
                     request,
                     operation,
                     ignored -> {
-                      now.updateAndGet(value -> value.plusMillis(3_500));
+                      now.updateAndGet(value -> value.plusMillis(isolatedFallback ? 2_000 : 3_500));
                       return new AccountTenantCapacityClient.SendClaim(
                           AccountTenantCapacityClient.SendDisposition.READ_RETAINED, finish -> {});
                     });
-        if (fallbackExpires) {
+        if (elapsedAtFallbackCloseMillis > 1_500) {
           assertThatThrownBy(read::get)
               .isInstanceOfSatisfying(
                   StatusRuntimeException.class,
@@ -668,6 +679,10 @@ class AccountTenantCapacityClientMtlsTest {
         if (wallCorrectionMillis > 0) {
           assertThat(requestedReservationMillis.get()).isGreaterThan(1_500);
           assertThat(requestedOutcomeMillis.get()).isLessThanOrEqualTo(1_500);
+        }
+        if (ownedRetainedRead && wallCorrectionMillis == 1_500) {
+          assertThat(reservationDeadline.isExpired()).isFalse();
+          assertThat(outcomeDeadline.isExpired()).isEqualTo(elapsedAtFallbackCloseMillis > 1_500);
         }
       }
     } finally {

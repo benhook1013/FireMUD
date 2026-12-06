@@ -109,6 +109,8 @@ public final class OperationDeadline {
 
   /** Sample Redis TIME, then project the remaining operation and evidence lifetime. */
   public long toRedisCutoff(Clock wallClock, LongSupplier redisTimeMillis) {
+    // Do not start a time sample if there is no longer enough budget to use it.
+    remainingAt(wallClock).wholeRemainingMillis();
     long redisNow = Objects.requireNonNull(redisTimeMillis).getAsLong();
     return Math.addExact(redisNow, remainingAt(wallClock).wholeRemainingMillis());
   }

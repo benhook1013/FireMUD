@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.client;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.grpc.Context;
 import io.grpc.Deadline;
 import io.grpc.Server;
 import io.grpc.ServerInterceptors;
@@ -16,6 +17,8 @@ import java.security.cert.CertificateEncodingException;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongConsumer;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
@@ -34,6 +37,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Controlled loopback transport proof; it does not establish Entity SQL ownership or custody. */
 @Timeout(60)
@@ -74,18 +79,27 @@ class CanonicalPlayerCreatedRuntimeReferenceClientMtlsTest {
     }
   }
 
-  @Test
-  void authenticatedExactResponseProducesReferenceAndMatchesStableSharedWorldSelectors()
-      throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void authenticatedExactResponseProducesReferenceAndMatchesStableSharedWorldSelectors(
+      boolean boundedByCaller) throws Exception {
     var request = request();
     var response = response(request);
     var invocations = new AtomicInteger();
-    var service = service(invocations, response);
+    var receivedBudgetMillis = new AtomicLong();
+    var service = service(invocations, response, receivedBudgetMillis::set);
     Server server = server("entity-server", service);
     var endpoints = endpoints(server);
     try (var client = client(endpoints)) {
       client.init();
-      var reference = client.read(request);
+      long callerBudgetMillis = 5_000;
+      var reference =
+          boundedByCaller
+              ? client.read(request, Deadline.after(callerBudgetMillis, TimeUnit.MILLISECONDS))
+              : client.read(request);
+      if (boundedByCaller) {
+        assertThat(receivedBudgetMillis.get()).isPositive().isLessThanOrEqualTo(callerBudgetMillis);
+      }
       assertThat(reference.workloadNamespace()).isEqualTo(NAMESPACE);
       assertThat(reference.runtimeEntityId().tenantId().toString())
           .isEqualTo(request.getTenantUuid());
@@ -186,6 +200,15 @@ class CanonicalPlayerCreatedRuntimeReferenceClientMtlsTest {
   private static CanonicalPlayerCreatedRuntimeReferenceServiceGrpc
           .CanonicalPlayerCreatedRuntimeReferenceServiceImplBase
       service(AtomicInteger invocations, PlayerCreatedActorRuntimeReferenceResponse response) {
+    return service(invocations, response, ignored -> {});
+  }
+
+  private static CanonicalPlayerCreatedRuntimeReferenceServiceGrpc
+          .CanonicalPlayerCreatedRuntimeReferenceServiceImplBase
+      service(
+          AtomicInteger invocations,
+          PlayerCreatedActorRuntimeReferenceResponse response,
+          LongConsumer observeBudgetMillis) {
     return new CanonicalPlayerCreatedRuntimeReferenceServiceGrpc
         .CanonicalPlayerCreatedRuntimeReferenceServiceImplBase() {
       @Override
@@ -198,6 +221,8 @@ class CanonicalPlayerCreatedRuntimeReferenceClientMtlsTest {
           observer.onError(Status.PERMISSION_DENIED.asRuntimeException());
           return;
         }
+        observeBudgetMillis.accept(
+            Context.current().getDeadline().timeRemaining(TimeUnit.MILLISECONDS));
         observer.onNext(response);
         observer.onCompleted();
       }

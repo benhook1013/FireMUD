@@ -302,7 +302,7 @@ class AccountTenantCapacityGrpcServiceTest {
       request.capacityRearmFence()
     };
     DSLContext dsl = mock();
-    stubRetainedQueryConfiguration(dsl);
+    DSLContext retainedDsl = stubRetainedQueryConfiguration(dsl);
     Statement statement = mock();
     Connection connection =
         mock(
@@ -376,20 +376,20 @@ class AccountTenantCapacityGrpcServiceTest {
       when(reservation.get("evaluation_identity", String.class)).thenReturn(evaluationIdentity);
       Record evaluation = mock(Record.class);
       when(evaluation.get("snapshot_identity", String.class)).thenReturn(snapshotIdentity);
-      when(dsl.fetchOne(
+      when(retainedDsl.fetchOne(
               "SELECT * FROM account_tenant_capacity_reservations WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?",
               request.identity().tenantId(),
               request.identity().requestId(),
               request.identity().admissionId()))
           .thenReturn(reservation);
-      when(dsl.fetchOne(
+      when(retainedDsl.fetchOne(
               "SELECT snapshot_identity FROM account_tenant_capacity_evaluations WHERE evaluation_identity = ?",
               evaluationIdentity))
           .thenReturn(evaluation);
     }
     String sql =
         "SELECT * FROM account_capacity_origin_decisions WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ? AND capacity_rearm_fence = ?";
-    when(dsl.fetchOne(sql, key))
+    when(retainedDsl.fetchOne(sql, key))
         .thenAnswer(invocation -> {
           assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
           assertThat(TransactionSynchronizationManager.isCurrentTransactionReadOnly()).isTrue();
@@ -508,22 +508,22 @@ class AccountTenantCapacityGrpcServiceTest {
         .connection(any(ConnectionRunnable.class));
     if (evidence == RetainedEvidence.WRITABLE_CONNECTION
         || evidence == RetainedEvidence.AUTOCOMMIT_CONNECTION) {
-      verify(dsl, never()).fetchOne(sql, key);
+      verify(retainedDsl, never()).fetchOne(sql, key);
       verifyNoInteractions(statement);
     } else {
-      var orderedSql = inOrder(statement, dsl);
+      var orderedSql = inOrder(statement, retainedDsl);
       orderedSql
           .verify(statement)
           .execute(
               org.mockito.ArgumentMatchers.matches("SET LOCAL statement_timeout = [1-9][0-9]*"));
-      orderedSql.verify(dsl).fetchOne(sql, key);
+      orderedSql.verify(retainedDsl).fetchOne(sql, key);
       if (readsReservation) {
         orderedSql
             .verify(statement)
             .execute(
                 org.mockito.ArgumentMatchers.matches("SET LOCAL statement_timeout = [1-9][0-9]*"));
         orderedSql
-            .verify(dsl)
+            .verify(retainedDsl)
             .fetchOne(
                 "SELECT * FROM account_tenant_capacity_reservations WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?",
                 request.identity().tenantId(),
@@ -536,14 +536,14 @@ class AccountTenantCapacityGrpcServiceTest {
             .execute(
                 org.mockito.ArgumentMatchers.matches("SET LOCAL statement_timeout = [1-9][0-9]*"));
         orderedSql
-            .verify(dsl)
+            .verify(retainedDsl)
             .fetchOne(
                 "SELECT snapshot_identity FROM account_tenant_capacity_evaluations WHERE evaluation_identity = ?",
                 evaluationIdentity);
       }
     }
     verify(dsl).configuration();
-    verifyNoMoreInteractions(dsl);
+    verifyNoMoreInteractions(dsl, retainedDsl);
     verifyNoInteractions(accounts, memberships, issuances, scopes, clock);
   }
 
@@ -598,7 +598,7 @@ class AccountTenantCapacityGrpcServiceTest {
       RetainedReservation retainedReservation) throws Exception {
     var request = CapacityAdmissionTestFixture.playerRequest();
     DSLContext dsl = mock();
-    stubRetainedQueryConfiguration(dsl);
+    DSLContext retainedDsl = stubRetainedQueryConfiguration(dsl);
     Statement statement = mock();
     Connection connection =
         mock(
@@ -690,7 +690,7 @@ class AccountTenantCapacityGrpcServiceTest {
           assertThat(TransactionSynchronizationManager.isCurrentTransactionReadOnly()).isTrue();
         };
     Record reservationResult = reservation;
-    when(dsl.fetchOne(reservationSql, reservationKey))
+    when(retainedDsl.fetchOne(reservationSql, reservationKey))
         .thenAnswer(ignored -> {
           requireActiveReadOnlyTransaction.run();
           elapsedNanos.addAndGet(
@@ -704,7 +704,7 @@ class AccountTenantCapacityGrpcServiceTest {
     Record evaluation = mock(Record.class);
     when(evaluation.get("snapshot_identity", String.class))
         .thenReturn(request.evidence().snapshotIdentity());
-    when(dsl.fetchOne(evaluationSql, request.evidence().evaluationIdentity()))
+    when(retainedDsl.fetchOne(evaluationSql, request.evidence().evaluationIdentity()))
         .thenAnswer(ignored -> {
           requireActiveReadOnlyTransaction.run();
           return evaluation;
@@ -815,7 +815,7 @@ class AccountTenantCapacityGrpcServiceTest {
       assertThat(result.snapshotIdentity()).isEqualTo(request.evidence().snapshotIdentity());
       assertThat(result.evaluationIdentity()).isEqualTo(request.evidence().evaluationIdentity());
       ordered.verify(observer).onCompleted();
-      verify(dsl).fetchOne(evaluationSql, request.evidence().evaluationIdentity());
+      verify(retainedDsl).fetchOne(evaluationSql, request.evidence().evaluationIdentity());
     } else {
       assertFailure(observer, Failure.ENTITLEMENT_UNAVAILABLE);
     }
@@ -823,22 +823,24 @@ class AccountTenantCapacityGrpcServiceTest {
       assertThat(rolledBack.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
       verify(transactions).rollback(any());
       verify(transactions, never()).commit(any());
-      verify(dsl, never()).fetchOne(evaluationSql, request.evidence().evaluationIdentity());
+      verify(retainedDsl, never()).fetchOne(evaluationSql, request.evidence().evaluationIdentity());
     }
     int expectedConnections = reservation == null || expiredBeforeEvaluation ? 1 : 2;
     verify(dsl, times(expectedConnections)).connection(any(ConnectionRunnable.class));
     if (connectionRejected) {
-      verify(dsl, never()).fetchOne(reservationSql, reservationKey);
+      verify(retainedDsl, never()).fetchOne(reservationSql, reservationKey);
       verifyNoInteractions(statement);
     } else {
-      var orderedSql = inOrder(statement, dsl);
+      var orderedSql = inOrder(statement, retainedDsl);
       var statementTimeouts = ArgumentCaptor.forClass(String.class);
       orderedSql.verify(statement).execute(statementTimeouts.capture());
-      orderedSql.verify(dsl).fetchOne(reservationSql, reservationKey);
+      orderedSql.verify(retainedDsl).fetchOne(reservationSql, reservationKey);
       if (expectedConnections == 2) {
         orderedSql.verify(statement).execute(statementTimeouts.capture());
         if (retainedReservation == RetainedReservation.EXACT_POSITIVE) {
-          orderedSql.verify(dsl).fetchOne(evaluationSql, request.evidence().evaluationIdentity());
+          orderedSql
+              .verify(retainedDsl)
+              .fetchOne(evaluationSql, request.evidence().evaluationIdentity());
         }
       }
       String timeoutPrefix = "SET LOCAL statement_timeout = ";
@@ -861,15 +863,17 @@ class AccountTenantCapacityGrpcServiceTest {
         .isEqualTo(TransactionDefinition.ISOLATION_REPEATABLE_READ);
     verifyNoMoreInteractions(observer);
     verify(dsl).configuration();
-    verifyNoMoreInteractions(dsl);
+    verifyNoMoreInteractions(dsl, retainedDsl);
   }
 
-  private static void stubRetainedQueryConfiguration(DSLContext dsl) {
+  private static DSLContext stubRetainedQueryConfiguration(DSLContext dsl) {
     var configuration = mock(org.jooq.Configuration.class);
+    var retainedDsl = mock(DSLContext.class);
     when(dsl.configuration()).thenReturn(configuration);
     when(configuration.deriveAppending(any(org.jooq.ExecuteListener.class)))
         .thenReturn(configuration);
-    when(configuration.dsl()).thenReturn(dsl);
+    when(configuration.dsl()).thenReturn(retainedDsl);
+    return retainedDsl;
   }
 
   private static Stream<RuntimeException> ownerUnavailableFailures() {

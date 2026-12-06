@@ -156,16 +156,22 @@ class AccountTenantCapacityOwnerTest {
       assertThat(result.mutationDigest()).isEqualTo(request.mutationDigest());
     }
     assertThat(f.timeouts).containsExactly(2);
+    String timeoutPrefix = "SET LOCAL statement_timeout = ";
     assertThat(f.statementTimeouts)
-        .containsExactly("SET LOCAL statement_timeout = 900", "SET LOCAL statement_timeout = 900");
-    assertThat(f.setupResponseEvidence)
-        .containsExactly(
-            "network:900",
-            "statement:900",
-            "network:0",
-            "network:900",
-            "statement:900",
-            "network:0");
+        .hasSize(2)
+        .allSatisfy(sql -> {
+          assertThat(sql).startsWith(timeoutPrefix);
+          assertThat(Long.parseLong(sql.substring(timeoutPrefix.length()))).isBetween(1L, 900L);
+        });
+    assertThat(f.setupResponseEvidence).hasSize(6);
+    for (int offset : List.of(0, 3)) {
+      String network = f.setupResponseEvidence.get(offset);
+      assertThat(network).startsWith("network:");
+      long networkMillis = Long.parseLong(network.substring("network:".length()));
+      assertThat(networkMillis).isBetween(1L, 900L);
+      assertThat(f.setupResponseEvidence.subList(offset + 1, offset + 3))
+          .containsExactly("statement:" + networkMillis, "network:0");
+    }
     verify(f.dsl, never()).execute(anyString(), any(Object[].class));
     verifyNoInteractions(f.accounts, f.memberships, f.issuances, f.scopes);
   }
@@ -1049,14 +1055,25 @@ class AccountTenantCapacityOwnerTest {
 
   @Test
   void transactionDeadlineTranslatesForeignTickerWithoutExtendingItsBudget() {
-    var elapsed = new AtomicLong(TimeUnit.MILLISECONDS.toNanos(900));
-    try (var caller = controlledDeadline(elapsed, 1_900)) {
-      elapsed.addAndGet(TimeUnit.SECONDS.toNanos(1));
+    var elapsed = new AtomicLong();
+    var sampledUpperBound = new AtomicReference<Deadline>();
+    var ticker =
+        new Deadline.Ticker() {
+          @Override
+          public long nanoTime() {
+            if (elapsed.get() != 0) {
+              sampledUpperBound.compareAndSet(null, Deadline.after(900, TimeUnit.MILLISECONDS));
+            }
+            return elapsed.get();
+          }
+        };
+    try (var caller = controlledDeadline(ticker, 1_900)) {
+      elapsed.set(TimeUnit.SECONDS.toNanos(1));
       var before = Deadline.after(900, TimeUnit.MILLISECONDS);
       var cutoff = transactionDeadline(caller);
-      var after = Deadline.after(900, TimeUnit.MILLISECONDS);
+      assertThat(sampledUpperBound.get()).isNotNull();
       assertThat(cutoff.compareTo(before)).isGreaterThanOrEqualTo(0);
-      assertThat(cutoff.compareTo(after)).isLessThanOrEqualTo(0);
+      assertThat(cutoff.compareTo(sampledUpperBound.get())).isLessThanOrEqualTo(0);
     }
   }
 
@@ -1088,6 +1105,11 @@ class AccountTenantCapacityOwnerTest {
             return elapsed.get();
           }
         };
+    return controlledDeadline(ticker, deadlineMillis);
+  }
+
+  private static Context.CancellableContext controlledDeadline(
+      Deadline.Ticker ticker, long deadlineMillis) {
     // The ticker controls expiration independently of the real-time cancellation callback.
     var scheduler = mock(ScheduledExecutorService.class);
     doReturn(mock(ScheduledFuture.class))

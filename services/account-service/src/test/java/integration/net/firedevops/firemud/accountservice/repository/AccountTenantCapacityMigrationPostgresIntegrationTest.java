@@ -14,6 +14,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.sql.DataSource;
 import net.firedevops.firemud.accountservice.entity.Account;
 import net.firedevops.firemud.accountservice.repository.AccountCapacityRefusalBudgetRepository;
@@ -82,13 +83,24 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
       assertThatThrownBy(() ->
               tx.executeWithoutResult(status -> {
                 dsl.execute("SET LOCAL statement_timeout = 5000");
-                var deadline = Deadline.after(1, TimeUnit.SECONDS);
+                var executeStart = new AtomicReference<Long>();
+                var ticker =
+                    new Deadline.Ticker() {
+                      @Override
+                      public long nanoTime() {
+                        Long start = executeStart.get();
+                        return start == null ? 0 : System.nanoTime() - start;
+                      }
+                    };
+                var deadline = Deadline.after(1, TimeUnit.SECONDS, ticker);
                 var sampled =
                     dsl.configuration()
                         .deriveAppending(
-                            ExecuteListener.onExecuteStart(ctx ->
-                                budgetBeforeListener.set(
-                                    deadline.timeRemaining(TimeUnit.MILLISECONDS))))
+                            ExecuteListener.onExecuteStart(ctx -> {
+                              executeStart.set(System.nanoTime());
+                              budgetBeforeListener.set(
+                                  deadline.timeRemaining(TimeUnit.MILLISECONDS));
+                            }))
                         .dsl();
                 DSLContext retained =
                     java.util.Objects.requireNonNull(
@@ -128,6 +140,7 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
                 assertThat(cancelled)
                     .hasMessageContaining("canceling statement due to user request");
               });
+      assertThat(budgetBeforeListener.get()).isPositive();
       assertThat(driverTimeout.get()).isPositive().isLessThanOrEqualTo(budgetBeforeListener.get());
       // Leave two seconds of scheduler tolerance, but not enough for the full four-second sleep.
       assertThat(queryElapsed.get()).isPositive().isLessThan(TimeUnit.SECONDS.toNanos(3));

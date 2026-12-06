@@ -114,6 +114,9 @@ public final class CanonicalPlayerCreatedRuntimeReferenceClient
       throw new IllegalStateException(
           "Entity PLAYER_CREATED runtime reference response is invalid", malformed);
     }
+    if (operationDeadline != null && operationDeadline.isExpired()) {
+      throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+    }
     return new RuntimeActorReference(namespace, response);
   }
 
