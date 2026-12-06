@@ -5,10 +5,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import io.grpc.Deadline;
 import java.math.BigInteger;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 
 class CanonicalGameplayAccountInitialBarrierValueTest {
@@ -96,6 +98,7 @@ class CanonicalGameplayAccountInitialBarrierValueTest {
             DIGEST,
             1_000L,
             31_000L,
+            Deadline.after(30, TimeUnit.SECONDS),
             value.fields());
 
     assertThat(proof.originalAttemptFence()).isEqualTo(9L);
@@ -118,6 +121,7 @@ class CanonicalGameplayAccountInitialBarrierValueTest {
                 DIGEST,
                 1_000L,
                 31_000L,
+                Deadline.after(30, TimeUnit.SECONDS),
                 value.fields()))
         .isInstanceOf(IllegalArgumentException.class);
     Map<String, String> changed = new LinkedHashMap<>(value.fields());
@@ -139,6 +143,7 @@ class CanonicalGameplayAccountInitialBarrierValueTest {
                 DIGEST,
                 1_000L,
                 31_000L,
+                Deadline.after(30, TimeUnit.SECONDS),
                 changed))
         .isInstanceOf(IllegalArgumentException.class);
   }

@@ -1,7 +1,7 @@
 {
-  "scriptId": "game-session.region-timeline-initialize.v2",
+  "scriptId": "game-session.region-timeline-initialize.v3",
   "resourcePath": "redis/lua/game-session-region-timeline-initialize.lua",
-  "sha256": "d0e60e8100a658da30c4d652e64883a00b784a5354a1a5f25df5ae10c8c1940d",
+  "sha256": "45af030aabd6badde2c3867873b7ca01ca7558772f6f2acff91ea522041690bc",
   "owner": "game-session-service",
   "principal": "gamesession_coord_app",
   "role": "COORDINATION",
@@ -12,7 +12,7 @@
   "arguments": [
     {"name": "schema"}, {"name": "action"}, {"name": "token"}, {"name": "expectedRegionEpoch"},
     {"name": "initializationOperationId"}, {"name": "preparationDigest"}, {"name": "leaseTtlMs"},
-    {"name": "mayCreateFromAbsence"}, {"name": "absoluteDeadlineMillis"}
+    {"name": "minimumCommittedTickId"}, {"name": "mayCreateFromAbsence"}, {"name": "absoluteDeadlineMillis"}
   ],
   "category": "TICK_LOCK",
   "outcomes": [
@@ -28,8 +28,8 @@
   ],
   "resetSensitivity": "REGION",
   "lossClass": "STAGED_EFFECT_OR_RETRY",
-  "tailLossBehavior": "Only the original durable preparation may establish the complete epoch-1 and tick-minus-one APPLIED baseline. The original single-use SQL creation permission remains required. The deadline-bound PROBE requires TIME and the exact write permissions before the creation permission is consumed. INITIALIZE checks TIME and any required write permissions before writing either key. Once that permission is consumed, every INITIALIZE outcome other than success, including DEADLINE_EXPIRED (-3) and CREATE_ACL_REFUSED (-4), leaves the preparation held. Redis refuses a delayed INITIALIZE mutation after the frozen operation deadline. Exact retained metadata and the matching live original token permit a read-only replay. Absence alone never authorizes creation: only proved absence with the fresh single-use SQL creation permission and a live deadline creates both keys, and a retry without that permission stays held. Missing or expired leases and changed or partial state never authorize replacement.",
+  "tailLossBehavior": "Only the original durable preparation may establish the complete epoch-1 and tick-minus-one APPLIED baseline. The original single-use SQL creation permission remains required. The deadline-bound PROBE requires TIME and the exact write permissions before the creation permission is consumed. INITIALIZE checks TIME and any required write permissions before writing either key. Once that permission is consumed, every INITIALIZE outcome other than success, including DEADLINE_EXPIRED (-3) and CREATE_ACL_REFUSED (-4), leaves the preparation held. Redis refuses a delayed INITIALIZE mutation after the frozen operation deadline. Exact retained metadata and the matching live original token permit a read-only replay. Absence alone never authorizes creation: only proved absence with the fresh single-use SQL creation permission and a live deadline creates both keys, and a retry without that permission stays held. VERIFY rejects a timeline whose current tick is below the caller’s durable committed SQL tick. At equality, the timeline must have exact terminal metadata; only a later tick may still be staged or resolving. Version 3 adds a read-only SQL floor and leaves existing timeline and lease keys unchanged. Missing or expired leases and changed or partial state never authorize replacement.",
   "compatibilityLevel": "COMPATIBLE",
-  "supportedCoexistence": [{"callerVersion": "v2", "payloadVersion": "none"}],
+  "supportedCoexistence": [{"callerVersion": "v3", "payloadVersion": "none"}],
   "legacyPayloadShape": null
 }

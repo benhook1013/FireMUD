@@ -138,17 +138,17 @@ The lease key stores only the opaque Redis liveness token. `region_epoch` is a s
 
 To keep AOF replay and retries safe, Lua scripts must be **deterministic functions of their inputs and current Redis state**:
 
-- Scripts may only use:
+- Apart from the refusal-only cutoff guard below, scripts may only use:
   - The `KEYS` and `ARGV` provided by the caller.
   - The current contents of Redis keys they read.
 - Scripts must **not**:
   - Call `math.random` or any other RNG to influence behavior or generate IDs.
-  - Use `TIME` or any other clock-based primitive to affect keys, members, scores, or control flow.
+  - Use a clock-based primitive to select a mutation or derive keys, members, scores, deadlines, or stored values. The only exception is Redis `TIME` read before any write to return an explicit no-mutation refusal at or after a declared cutoff, as specified in [ADR 0084](./decisions/adr-0084-evidence-scoped-redis-lua-compatibility.md).
   - Synthesize new identifiers (for example, random suffixes or timestamps embedded in keys, ZSET members, or values) inside the Lua code.
   - Depend on external state or side effects outside Redis (for example, global variables mutated across runs).
 - When randomness or time is required for a workflow:
   - Those values are generated in the caller (for example, Java code), passed in via `ARGV`, and treated as ordinary arguments.
-  - AOF replay re-runs the script with the **same** `ARGV`, preserving idempotent behavior.
+  - An application retry uses the **same** stable `ARGV`. With Redis effects replication, replicas and AOF replay apply the resulting writes without re-running the script.
 
 Scripts that violate these determinism requirements cannot guarantee safe replay and must be rejected during review and CI.
 
@@ -454,7 +454,7 @@ The registry descriptors are sufficient to **drive a generic test harness** over
 CI enforces the following invariants for registered scripts:
 
 - Every Lua file under the coordination scripting path has a corresponding registry entry; unregistered scripts fail CI.
-- Scripts pass determinism checks (no disallowed commands such as `TIME` and no RNG usage) and are covered by idempotency tests similar to the patterns in this document.
+- Scripts pass determinism checks (no RNG and no `TIME` outside the refusal-only cutoff guard) and are covered by idempotency tests similar to the patterns in this document.
 - Registry metadata is validated against tests so that `KEYS`/`ARGV` expectations stay in sync with callers.
 - Registry entries for coordination scripts are rejected if:
   - They declare a Redis role other than `coordination`, or
@@ -466,15 +466,15 @@ CI enforces the following invariants for registered scripts:
 
 ## Call-Side Time and Randomness Contract
 
-Determinism requirements forbid time and randomness inside Lua itself. Callers must:
+Determinism requirements forbid randomness inside Lua and allow Redis `TIME` only for the refusal-only cutoff guard above. Callers must:
 
 - Generate any required timestamps or random tokens in application code and pass them via `ARGV`.
-- Treat those values as **stable inputs**: AOF replay reuses the same `ARGV` so repeated executions see identical arguments.
+- Treat those values as **stable inputs** to an exact retry of the same invocation and identity: reuse its `ARGV`. A separately authorized fresh handoff preparation is a new invocation with its own nonce, not a retry that can replace the old identity. Redis effects replication applies the already generated writes.
 - Avoid embedding current time or random suffixes in Redis key names from inside Lua; any such keys must be constructed by callers and passed in through `KEYS`.
 - For timer scripts, pass `now_ms` (or equivalent) via `ARGV` and treat it as the sole time source for comparisons; scripts must not invoke Redis `TIME`.
 - For retry scripts, pass tick-timeline inputs (for example `current_tick_id`, `next_eligible_tick_id`, and expected `region_epoch`) via `ARGV`; retry eligibility is based on tick IDs rather than wall-clock time.
 
-CI and code review treat violations of this contract (for example, new scripts that invoke `TIME` or synthesize random IDs) as blocking issues.
+CI and code review treat violations of this contract (for example, using `TIME` to select a write or synthesizing random IDs in Lua) as blocking issues.
 
 ## Related Documentation
 

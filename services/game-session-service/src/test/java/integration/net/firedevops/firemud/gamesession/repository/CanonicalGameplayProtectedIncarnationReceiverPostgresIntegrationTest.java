@@ -482,6 +482,7 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
     AtomicLong trustedMillis = new AtomicLong(NOW.toEpochMilli());
     Clock trustedClock = mock(Clock.class);
     when(trustedClock.millis()).thenAnswer(ignored -> trustedMillis.get());
+    when(trustedClock.instant()).thenAnswer(ignored -> Instant.ofEpochMilli(trustedMillis.get()));
     try (Fixture.InitialFixture fixture = Fixture.InitialFixture.open();
         InitialRedisFixture physical = InitialRedisFixture.open();
         var login = fixture.originalLogin();

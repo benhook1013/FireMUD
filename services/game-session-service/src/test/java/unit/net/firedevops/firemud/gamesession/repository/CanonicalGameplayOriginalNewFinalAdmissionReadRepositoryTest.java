@@ -40,10 +40,13 @@ class CanonicalGameplayOriginalNewFinalAdmissionReadRepositoryTest {
 
   @ParameterizedTest
   @CsvSource({
+    "REQUIRED,,,11,true",
     "REQUIRED,,,20,true",
     "REQUIRED,member,,20,false",
     "REQUIRED,,10,10,false",
     "REQUIRED,,,10,false",
+    "REQUIRED,,,9,false",
+    "REQUIRED,,,21,false",
     "PRESENT_AWAITING_COVERAGE,member,10,10,true",
     "PRESENT_AWAITING_COVERAGE,other,10,10,false",
     "PRESENT_AWAITING_COVERAGE,,10,10,false",
@@ -65,6 +68,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionReadRepositoryTest {
     when(repair.get("original_projection_member", String.class)).thenReturn(member);
     when(repair.get("original_projection_inventory_revision", BigDecimal.class))
         .thenReturn(originalRevision == null ? null : new BigDecimal(originalRevision));
+    when(repair.get("inventory_snapshot_revision", BigDecimal.class)).thenReturn(BigDecimal.TEN);
     when(repair.get("completed_inventory_revision", BigDecimal.class))
         .thenReturn(BigDecimal.valueOf(20));
     when(obligation.get("projection_inventory_revision", BigDecimal.class))
