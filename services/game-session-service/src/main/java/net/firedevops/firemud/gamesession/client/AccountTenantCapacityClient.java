@@ -139,7 +139,15 @@ public final class AccountTenantCapacityClient
     return commitWithOwnedSendBoundary(
         request,
         legacyDeadline(absoluteDeadlineMillis, enclosingDeadline),
-        deadline -> authorize.apply(deadline.toEpochCutoff(clock), deadline.toGrpcDeadline()));
+        deadline -> {
+          final long cutoff;
+          try {
+            cutoff = deadline.toEpochCutoff(clock);
+          } catch (IllegalStateException expired) {
+            throw Status.DEADLINE_EXCEEDED.withCause(expired).asRuntimeException();
+          }
+          return authorize.apply(cutoff, deadline.toGrpcDeadline());
+        });
   }
 
   public Result commitWithOwnedSendBoundary(
@@ -313,6 +321,7 @@ public final class AccountTenantCapacityClient
     requireRetainedReadOpen(deadline, caller);
     var reservationDeadline =
         deadline.withLimit(stub.getCallOptions().getDeadline()).toGrpcDeadline(clock);
+    var retainedBudget = deadline.withLimit(reservationDeadline);
     if (reservationDeadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
     final CommitTenantCapacityAdmissionResponse reservation;
     try {
@@ -320,17 +329,16 @@ public final class AccountTenantCapacityClient
           stub.withDeadline(reservationDeadline).readTenantCapacityAdmissionReservation(wire);
     } catch (StatusRuntimeException unavailable) {
       if (unavailable.getStatus().getCode() != Status.Code.UNAVAILABLE) throw unavailable;
-      requireRetainedReadOpen(deadline, caller);
+      requireRetainedReadOpen(retainedBudget, caller);
       // Account may have committed after the reservation read. The outcome read
       // corroborates the exact reservation or proves a denial under the same deadline.
-      var fallbackDeadline =
-          deadline.withLimit(stub.getCallOptions().getDeadline()).toGrpcDeadline(clock);
+      var fallbackDeadline = retainedBudget.toGrpcDeadline(clock);
       if (fallbackDeadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
       var response = stub.withDeadline(fallbackDeadline).readTenantCapacityAdmissionOutcome(wire);
-      requireRetainedReadOpen(deadline, caller);
+      requireRetainedReadOpen(retainedBudget.withLimit(fallbackDeadline), caller);
       return readRetainedOutcome(request, response);
     }
-    requireRetainedReadOpen(deadline, caller);
+    requireRetainedReadOpen(retainedBudget, caller);
     try {
       return TenantCapacityAdmissionGrpcCodec.requireResponse(request, reservation);
     } catch (IllegalArgumentException inexactResponse) {

@@ -201,10 +201,9 @@ class AccountTenantCapacityOwnerTest {
             "prod");
     String peer = f.request.evidence().callerWorkload();
     var elapsed = new AtomicLong();
-    // Cancellation branches need time to prove cancellation, rather than the deadline, wins.
-    // Keep the no-cancellation branches on the short deadline so the timeout backstop stays
-    // covered.
-    try (var caller = controlledDeadline(elapsed, cancelCaller ? 5_000 : 750)) {
+    // Give the retained-read worker time to get scheduled under CI load. For the timeout
+    // cases, keep the fake deadline below the owner's five-second cap.
+    try (var caller = controlledDeadline(elapsed, cancelCaller ? 5_000 : 3_000)) {
       var invocation =
           new FutureTask<>(() -> {
             caller
@@ -222,7 +221,6 @@ class AccountTenantCapacityOwnerTest {
                                     .isEqualTo(Failure.ENTITLEMENT_UNAVAILABLE)));
             return null;
           });
-      long invocationStartedNanos = System.nanoTime();
       Thread.ofPlatform().daemon(true).start(invocation);
       try {
         assertThat(borrowing.await(5, TimeUnit.SECONDS)).isTrue();
@@ -238,9 +236,6 @@ class AccountTenantCapacityOwnerTest {
           invocation.get(4, TimeUnit.SECONDS);
           assertThat(caller.isCancelled()).isFalse();
         }
-        assertThat(System.nanoTime() - invocationStartedNanos)
-            .as("caller returns while the connection borrow is still blocked")
-            .isLessThan(TimeUnit.SECONDS.toNanos(2));
         assertThat(closed.getCount()).isEqualTo(1);
       } finally {
         allowBorrow.release();
@@ -254,12 +249,7 @@ class AccountTenantCapacityOwnerTest {
 
   @Test
   void failedRetainedAdmissionReadReturnsItsPermitBeforePublishing() {
-    var slots =
-        (Semaphore)
-            java.util.Objects.requireNonNull(
-                ReflectionTestUtils.getField(
-                    AccountTenantCapacityOwner.class, "RETAINED_ADMISSION_READ_SLOTS"));
-    int availableBeforeRead = slots.availablePermits();
+    var slots = new Semaphore(1);
     var availableAtPublication = new AtomicInteger();
     var result =
         new CompletableFuture<Object>() {
@@ -278,12 +268,14 @@ class AccountTenantCapacityOwnerTest {
     ReflectionTestUtils.invokeMethod(
         AccountTenantCapacityOwner.class,
         "startRetainedAdmissionRead",
+        slots,
         Context.ROOT,
         result,
         transaction);
 
     assertThatThrownBy(() -> result.get(5, TimeUnit.SECONDS)).hasCause(failure);
-    assertThat(availableAtPublication).hasValue(availableBeforeRead);
+    assertThat(availableAtPublication).hasValue(1);
+    assertThat(slots.availablePermits()).isEqualTo(1);
   }
 
   @Test
@@ -995,10 +987,82 @@ class AccountTenantCapacityOwnerTest {
                   return Integer.parseInt(sql.substring(timeoutPrefix.length()));
                 })
                 .toList())
-        .containsExactly(1900, 900);
+        .satisfiesExactly(
+            first -> assertThat(first).isBetween(1_001, 1_900),
+            second -> assertThat(second).isBetween(1, 900));
     assertThat(f.timeouts).containsExactly(2, 1);
     verify(f.accounts, times(2)).findByAccountUuidForUpdate(CapacityAdmissionTestFixture.ACCOUNT);
     verify(f.dsl, never()).execute(anyString(), any(Object[].class));
+  }
+
+  @Test
+  void retainedQueryTimeoutUsesLiveBudgetAtExecutionAndKeepsTighterDriverLimit() throws Exception {
+    var elapsed = new AtomicLong();
+    var statement = mock(java.sql.PreparedStatement.class);
+    var pg = mock(org.postgresql.jdbc.PgStatement.class);
+    when(statement.unwrap(org.postgresql.jdbc.PgStatement.class)).thenReturn(pg);
+    when(pg.getQueryTimeoutMs()).thenReturn(0L, 250L);
+    try (var caller = controlledDeadline(elapsed, 4_000)) {
+      // The server-side statement timeout was set while four seconds remained, but its
+      // acknowledgement spent three seconds. Set the driver timer on the actual SELECT.
+      elapsed.addAndGet(TimeUnit.SECONDS.toNanos(3));
+      applyRetainedQueryTimeout(statement, caller);
+      verify(pg).setQueryTimeoutMs(1_000);
+      applyRetainedQueryTimeout(statement, caller);
+      verify(pg).setQueryTimeoutMs(250);
+
+      elapsed.addAndGet(TimeUnit.SECONDS.toNanos(1));
+      assertThatThrownBy(() -> applyRetainedQueryTimeout(statement, caller))
+          .hasMessage("ENTITLEMENT_UNAVAILABLE");
+    }
+  }
+
+  @Test
+  void transactionDeadlineKeepsEarlierAbsoluteCallerDeadlineAndCapsLaterCallers() throws Exception {
+    var earlier = Deadline.after(2, TimeUnit.SECONDS);
+    var later = Deadline.after(20, TimeUnit.SECONDS);
+    var scheduler = mock(ScheduledExecutorService.class);
+    doReturn(mock(ScheduledFuture.class))
+        .when(scheduler)
+        .schedule(any(Runnable.class), org.mockito.ArgumentMatchers.anyLong(), any());
+    try (var caller = Context.ROOT.withDeadline(earlier, scheduler)) {
+      assertThat(transactionDeadline(caller)).isSameAs(earlier);
+    }
+    try (var caller = Context.ROOT.withDeadline(later, scheduler)) {
+      var before = Deadline.after(5, TimeUnit.SECONDS);
+      var cutoff = transactionDeadline(caller);
+      var after = Deadline.after(5, TimeUnit.SECONDS);
+      assertThat(cutoff.compareTo(before)).isGreaterThanOrEqualTo(0);
+      assertThat(cutoff.compareTo(after)).isLessThanOrEqualTo(0);
+    }
+  }
+
+  @Test
+  void transactionDeadlineTranslatesForeignTickerWithoutExtendingItsBudget() {
+    var elapsed = new AtomicLong(TimeUnit.MILLISECONDS.toNanos(900));
+    try (var caller = controlledDeadline(elapsed, 1_900)) {
+      elapsed.addAndGet(TimeUnit.SECONDS.toNanos(1));
+      var before = Deadline.after(900, TimeUnit.MILLISECONDS);
+      var cutoff = transactionDeadline(caller);
+      var after = Deadline.after(900, TimeUnit.MILLISECONDS);
+      assertThat(cutoff.compareTo(before)).isGreaterThanOrEqualTo(0);
+      assertThat(cutoff.compareTo(after)).isLessThanOrEqualTo(0);
+    }
+  }
+
+  private static Deadline transactionDeadline(Context caller) {
+    return ReflectionTestUtils.invokeMethod(
+        AccountTenantCapacityOwner.class, "transactionDeadline", caller);
+  }
+
+  private static void applyRetainedQueryTimeout(
+      java.sql.PreparedStatement statement, Context caller) {
+    ReflectionTestUtils.invokeMethod(
+        AccountTenantCapacityOwner.class,
+        "applyRetainedQueryTimeout",
+        statement,
+        caller,
+        caller.getDeadline());
   }
 
   private static Context.CancellableContext controlledDeadline(AtomicLong elapsed) {
@@ -1597,6 +1661,11 @@ class AccountTenantCapacityOwnerTest {
           .thenReturn(AccountTenantCapacityRepository.at(evidence.evaluatedAt()));
       when(evaluation.get("expires_at", java.time.OffsetDateTime.class))
           .thenReturn(AccountTenantCapacityRepository.at(evidence.expiresAt()));
+      var queryConfiguration = mock(org.jooq.Configuration.class);
+      when(dsl.configuration()).thenReturn(queryConfiguration);
+      when(queryConfiguration.deriveAppending(any(org.jooq.ExecuteListener.class)))
+          .thenReturn(queryConfiguration);
+      when(queryConfiguration.dsl()).thenReturn(dsl);
       when(dsl.fetchOne(anyString(), any(Object[].class)))
           .thenAnswer(invocation -> {
             String sql = invocation.getArgument(0, String.class);

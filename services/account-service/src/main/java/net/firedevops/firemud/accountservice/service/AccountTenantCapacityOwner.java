@@ -21,7 +21,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.function.Function;
+import java.util.function.BiFunction;
 import java.util.function.Supplier;
 import net.firedevops.firemud.accountservice.repository.AccountCanonicalRuntimeMembershipSnapshotRepository;
 import net.firedevops.firemud.accountservice.repository.AccountCapacityOriginDecisionRepository;
@@ -44,7 +44,9 @@ import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrp
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import org.jooq.DSLContext;
+import org.jooq.ExecuteListener;
 import org.jooq.Record;
+import org.postgresql.jdbc.PgStatement;
 import org.springframework.dao.CannotSerializeTransactionException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -120,11 +122,12 @@ public final class AccountTenantCapacityOwner {
     return readRetainedAdmission(
         request,
         authenticatedCaller,
-        beforeStatement -> {
+        (readDsl, beforeStatement) -> {
           beforeStatement.run();
-          var decision = originDecisions.readExactDecision(request);
+          var decision =
+              new AccountCapacityOriginDecisionRepository(readDsl).readExactDecision(request);
           if (decision == null) throw unavailable();
-          Result reservation = findRetainedAdmissionReservation(request, beforeStatement);
+          Result reservation = findRetainedAdmissionReservation(readDsl, request, beforeStatement);
           if ("ACCEPTED".equals(decision.get("decision", String.class))) {
             if (reservation == null || decision.get("refusal_code", String.class) != null)
               throw unavailable();
@@ -147,24 +150,26 @@ public final class AccountTenantCapacityOwner {
     return readRetainedAdmission(
         request,
         authenticatedCaller,
-        beforeStatement -> {
-          Result reservation = findRetainedAdmissionReservation(request, beforeStatement);
+        (readDsl, beforeStatement) -> {
+          Result reservation = findRetainedAdmissionReservation(readDsl, request, beforeStatement);
           if (reservation == null) throw unavailable();
           return reservation;
         });
   }
 
-  private Result findRetainedAdmissionReservation(Request request, Runnable beforeStatement) {
+  private Result findRetainedAdmissionReservation(
+      DSLContext readDsl, Request request, Runnable beforeStatement) {
+    var retainedCapacity = new AccountTenantCapacityRepository(readDsl);
     beforeStatement.run();
-    Record reservation = capacity.findForReplayReadOnly(request.identity());
+    Record reservation = retainedCapacity.findForReplayReadOnly(request.identity());
     if (reservation == null) return null;
     // PostgreSQL applies statement_timeout per statement, including the evaluation lookup.
     beforeStatement.run();
-    return capacity.exactReadOnly(request, reservation);
+    return retainedCapacity.exactReadOnly(request, reservation);
   }
 
   private <T> T readRetainedAdmission(
-      Request request, String authenticatedCaller, Function<Runnable, T> read) {
+      Request request, String authenticatedCaller, BiFunction<DSLContext, Runnable, T> read) {
     requireCaller(request, authenticatedCaller);
     if (!TenantCapacityAdmission.expectedWorkload(namespace, Owner.GAME_SESSION)
         .equals(authenticatedCaller)) throw new CapacityException(Failure.PERMISSION_DENIED);
@@ -184,6 +189,7 @@ public final class AccountTenantCapacityOwner {
       work.addListener(onCancel, Runnable::run);
       try {
         startRetainedAdmissionRead(
+            RETAINED_ADMISSION_READ_SLOTS,
             work,
             result,
             () -> {
@@ -191,7 +197,10 @@ public final class AccountTenantCapacityOwner {
               var attempt =
                   withTimeout(retainedAdmissionReadTransaction, remainingMillis(deadline));
               return attempt.execute(status -> {
-                T value = read.apply(() -> boundRetainedAdmissionStatement(work, deadline));
+                requireAvailable(work, deadline);
+                var readDsl = retainedQueryDsl(dsl, work, deadline);
+                T value =
+                    read.apply(readDsl, () -> boundRetainedAdmissionStatement(work, deadline));
                 requireAvailable(work, deadline);
                 return value;
               });
@@ -212,6 +221,7 @@ public final class AccountTenantCapacityOwner {
           if (failure.code() == Failure.IDEMPOTENCY_CONFLICT) throw unavailable();
           throw failure;
         }
+        if (hasSqlState(cause, "57014")) throw unavailable(); // PostgreSQL query cancelled.
         if (cause instanceof Error error) throw error;
         if (cause instanceof RuntimeException failure
             && !(failure instanceof IllegalArgumentException)) throw failure;
@@ -223,8 +233,8 @@ public final class AccountTenantCapacityOwner {
   }
 
   private static <T> void startRetainedAdmissionRead(
-      Context work, CompletableFuture<T> result, Supplier<T> transaction) {
-    if (!RETAINED_ADMISSION_READ_SLOTS.tryAcquire()) throw unavailable();
+      Semaphore slots, Context work, CompletableFuture<T> result, Supplier<T> transaction) {
+    if (!slots.tryAcquire()) throw unavailable();
     try {
       Thread.ofPlatform()
           .daemon(true)
@@ -242,7 +252,7 @@ public final class AccountTenantCapacityOwner {
                 }
               } finally {
                 // Spring owns the connection until execute returns, including late rollback/close.
-                RETAINED_ADMISSION_READ_SLOTS.release();
+                slots.release();
               }
             } catch (RuntimeException | Error failure) {
               result.completeExceptionally(failure);
@@ -251,13 +261,36 @@ public final class AccountTenantCapacityOwner {
             result.complete(value);
           });
     } catch (RuntimeException | Error failure) {
-      RETAINED_ADMISSION_READ_SLOTS.release();
+      slots.release();
       throw failure;
     }
   }
 
   private static void requireAvailable(Context caller, Deadline deadline) {
-    if (caller.isCancelled() || deadline.isExpired()) throw unavailable();
+    if (!stillOpen(caller, deadline)) throw unavailable();
+  }
+
+  private static DSLContext retainedQueryDsl(DSLContext dsl, Context work, Deadline deadline) {
+    return dsl.configuration()
+        .deriveAppending(
+            ExecuteListener.onExecuteStart(
+                ctx -> applyRetainedQueryTimeout(ctx.statement(), work, deadline)))
+        .dsl();
+  }
+
+  private static void applyRetainedQueryTimeout(
+      java.sql.PreparedStatement statement, Context caller, Deadline deadline) {
+    requireAvailable(caller, deadline);
+    try {
+      var pg = statement.unwrap(PgStatement.class);
+      long currentTimeout = pg.getQueryTimeoutMs();
+      // jOOQ has prepared and bound this exact statement. pgjdbc arms its timer on execute and
+      // waits for cancellation to finish before returning the statement to transaction cleanup.
+      long remaining = remainingMillis(deadline);
+      pg.setQueryTimeoutMs(currentTimeout == 0 ? remaining : Math.min(currentTimeout, remaining));
+    } catch (SQLException unavailableDriverTimeout) {
+      throw unavailable();
+    }
   }
 
   private void boundRetainedAdmissionStatement(Context caller, Deadline deadline) {
@@ -576,13 +609,13 @@ public final class AccountTenantCapacityOwner {
   private <T> T commitWithFreshSnapshot(Supplier<T> action) {
     Context caller = Context.current();
     Deadline retryDeadline = transactionDeadline(caller);
-    if (caller.isCancelled() || retryDeadline.isExpired()) throw unavailable();
+    if (!stillOpen(caller, retryDeadline)) throw unavailable();
     for (int attempt = 1; ; attempt++) {
       try {
         // Each attempt's database waits share the one retry budget.
         return inTransaction(
             () -> {
-              if (caller.isCancelled() || retryDeadline.isExpired()) throw unavailable();
+              if (!stillOpen(caller, retryDeadline)) throw unavailable();
               return action.get();
             },
             retryDeadline);
@@ -610,7 +643,7 @@ public final class AccountTenantCapacityOwner {
       Thread.currentThread().interrupt();
       return false;
     }
-    return !caller.isCancelled() && !deadline.isExpired();
+    return stillOpen(caller, deadline);
   }
 
   private static boolean serializationFailure(RuntimeException failure) {
@@ -653,18 +686,31 @@ public final class AccountTenantCapacityOwner {
   }
 
   private static Deadline transactionDeadline(Context caller) {
-    Deadline local = Deadline.after(TRANSACTION_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+    Deadline anchor = Deadline.after(0, TimeUnit.NANOSECONDS);
+    Deadline local = anchor.offset(TRANSACTION_TIMEOUT_SECONDS, TimeUnit.SECONDS);
     Deadline incoming = caller.getDeadline();
-    // Pick the sooner deadline without comparing their tickers.
-    return incoming != null
-            && incoming.timeRemaining(TimeUnit.NANOSECONDS)
-                < local.timeRemaining(TimeUnit.NANOSECONDS)
-        ? incoming
-        : local;
+    if (incoming == null) return local;
+    try {
+      return local.minimum(incoming);
+    } catch (AssertionError differentTickers) {
+      // Anchor before sampling the foreign ticker so translation cannot extend its budget.
+      return local.minimum(
+          anchor.offset(incoming.timeRemaining(TimeUnit.NANOSECONDS), TimeUnit.NANOSECONDS));
+    }
+  }
+
+  private static boolean stillOpen(Context caller, Deadline budget) {
+    Deadline incoming = caller.getDeadline();
+    return !caller.isCancelled()
+        && !budget.isExpired()
+        && (incoming == null || !incoming.isExpired());
   }
 
   private static long remainingMillis(Deadline budget) {
     long remaining = budget.timeRemaining(TimeUnit.MILLISECONDS);
+    Deadline incoming = Context.current().getDeadline();
+    if (incoming != null)
+      remaining = Math.min(remaining, incoming.timeRemaining(TimeUnit.MILLISECONDS));
     if (remaining <= 0) throw unavailable();
     return remaining;
   }

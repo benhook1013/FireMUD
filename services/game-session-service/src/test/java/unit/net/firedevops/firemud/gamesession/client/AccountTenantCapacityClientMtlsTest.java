@@ -513,9 +513,16 @@ class AccountTenantCapacityClientMtlsTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"false, 0", "true, 0", "false, 3500", "false, -3500"})
+  @CsvSource({
+    "false, 0, false",
+    "true, 0, false",
+    "false, 3500, false",
+    "false, -3500, false",
+    "false, -3500, true"
+  })
   void lostCommitReplyFallsBackOnlyAfterReservationUnavailable(
-      boolean reservationForbidden, long wallCorrectionMillis) throws Exception {
+      boolean reservationForbidden, long wallCorrectionMillis, boolean ownedRetainedRead)
+      throws Exception {
     var request = CapacityAdmissionTestFixture.playerRequest();
     var commits = new AtomicInteger();
     var reservationReads = new AtomicInteger();
@@ -603,6 +610,19 @@ class AccountTenantCapacityClientMtlsTest {
                 failure ->
                     assertThat(failure.getStatus().getCode())
                         .isEqualTo(Status.Code.PERMISSION_DENIED));
+      } else if (ownedRetainedRead) {
+        var operation =
+            testDeadline(new AtomicLong()).withWallLimit(clock, now.get().plusSeconds(5));
+        assertThat(
+                client.commitWithOwnedSendBoundary(
+                    request,
+                    operation,
+                    ignored -> {
+                      now.updateAndGet(value -> value.plusMillis(3_500));
+                      return new AccountTenantCapacityClient.SendClaim(
+                          AccountTenantCapacityClient.SendDisposition.READ_RETAINED, finish -> {});
+                    }))
+            .isEqualTo(retainedResult);
       } else {
         assertThat(client.readRetainedReservationOrDenial(request, deadline()))
             .isEqualTo(retainedResult);
@@ -1086,6 +1106,42 @@ class AccountTenantCapacityClientMtlsTest {
       assertThat(finishes).containsExactly(false);
       assertThat(channelFactory.callsCreated).hasValue(1);
       assertThat(bodies).hasValue(0);
+      assertThat(calls).hasValue(0);
+    } finally {
+      stop(server);
+    }
+  }
+
+  @Test
+  void legacyClaimReportsDeadlineExceededWhenEpochConversionFindsExpiredWallCutoff()
+      throws Exception {
+    var calls = new AtomicInteger();
+    var server = server("account", calls, false);
+    var request = CapacityAdmissionTestFixture.playerRequest();
+    var clock = mock(Clock.class);
+    var now = CapacityAdmissionTestFixture.NOW;
+    long cutoff = now.plusSeconds(3).toEpochMilli();
+    when(clock.instant()).thenReturn(now);
+    when(clock.millis()).thenReturn(cutoff);
+    try (var client =
+        client(
+            server,
+            pki.clientProperties(directory, pki.identity("client")),
+            new CallOptionsCapturingChannelFactory(),
+            clock)) {
+      client.init();
+      assertThatThrownBy(() ->
+              client.commitWithOwnedSendBoundary(
+                  request,
+                  cutoff,
+                  (epoch, monotonic) -> {
+                    throw new AssertionError("An expired cutoff cannot authorize a claim");
+                  }))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode())
+                      .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
       assertThat(calls).hasValue(0);
     } finally {
       stop(server);

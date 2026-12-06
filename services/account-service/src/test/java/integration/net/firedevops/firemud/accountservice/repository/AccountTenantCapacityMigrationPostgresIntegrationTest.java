@@ -3,12 +3,16 @@ package integration.net.firedevops.firemud.accountservice.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.zaxxer.hikari.HikariDataSource;
 import integration.net.firedevops.firemud.accountservice.AccountTenantCreatorBootstrapIntegrationFixture;
+import io.grpc.Context;
+import io.grpc.Deadline;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import javax.sql.DataSource;
 import net.firedevops.firemud.accountservice.entity.Account;
 import net.firedevops.firemud.accountservice.repository.AccountCapacityRefusalBudgetRepository;
@@ -16,11 +20,14 @@ import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantCapacityRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantCreationBootstrapOperationRepository;
 import net.firedevops.firemud.accountservice.repository.FreshTenantIdentityAssociationRepository;
+import net.firedevops.firemud.accountservice.service.AccountTenantCapacityOwner;
 import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
 import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.configuration.FluentConfiguration;
+import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
+import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -28,6 +35,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -53,6 +61,41 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
         .defaultSchema(schema)
         .placeholders(java.util.Map.of("serviceSchema", schema))
         .locations("classpath:db/migration");
+  }
+
+  @Test
+  void retainedStatementCancelsWithinRemainingBudgetWithoutDiscardingPooledConnection() {
+    try (var pool = new HikariDataSource()) {
+      pool.setDataSource(POSTGRES.dataSource());
+      pool.setMaximumPoolSize(1);
+      pool.setMinimumIdle(0);
+      var dsl = DSL.using(new TransactionAwareDataSourceProxy(pool), SQLDialect.POSTGRES);
+      var tx = new TransactionTemplate(new DataSourceTransactionManager(pool));
+      tx.setReadOnly(true);
+      int backend = dsl.fetchOne("SELECT pg_backend_pid()").get(0, Integer.class);
+      assertThatThrownBy(() ->
+              tx.executeWithoutResult(status -> {
+                dsl.execute("SET LOCAL statement_timeout = 5000");
+                DSLContext retained =
+                    ReflectionTestUtils.invokeMethod(
+                        AccountTenantCapacityOwner.class,
+                        "retainedQueryDsl",
+                        dsl,
+                        Context.ROOT,
+                        Deadline.after(1, TimeUnit.SECONDS));
+                retained.fetch("SELECT pg_sleep(4)");
+              }))
+          .isInstanceOfSatisfying(
+              DataAccessException.class,
+              cancelled -> {
+                assertThat(cancelled.sqlState()).isEqualTo("57014");
+                assertThat(cancelled)
+                    .hasMessageContaining("canceling statement due to user request");
+              });
+      // The cancel and rollback finished before the very same backend serves its next borrower.
+      assertThat(dsl.fetchOne("SELECT pg_backend_pid()").get(0, Integer.class)).isEqualTo(backend);
+      assertThat(dsl.fetchOne("SELECT 1").get(0, Integer.class)).isEqualTo(1);
+    }
   }
 
   @Test
