@@ -10,6 +10,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
+import tools.jackson.databind.json.JsonMapper;
 
 /** Exact original-NEW execution binding. Content is not an Account grant or owner attestation. */
 public record OriginalNewCapacityExecution(
@@ -19,10 +20,13 @@ public record OriginalNewCapacityExecution(
     String candidateDigest,
     String selectedOwnerId,
     long selectedOwnerFence) {
+  private static final JsonMapper MAPPER = JsonMapper.builder().build();
+
   public OriginalNewCapacityExecution {
     requireOriginalNewRequest(request);
     Objects.requireNonNull(reservation).requireBinding(request);
     TenantCapacityAdmission.uuid(transitionId);
+    // One owner grammar across the region lease, SQL CHECKs and the capacity Redis script.
     if (selectedOwnerId == null || !selectedOwnerId.matches("[A-Za-z0-9._:-]{1,120}"))
       throw new IllegalArgumentException("Exact selected owner instance required");
     if ((reservation.state() != TenantCapacityAdmission.State.RESERVED
@@ -46,7 +50,7 @@ public record OriginalNewCapacityExecution(
     }
   }
 
-  /** All strings have closed grammars; the complete canonical attempt includes Account evidence. */
+  /** Canonical JSON escapes runtime identity text; the attempt includes exact Account evidence. */
   public byte[] canonicalBytes() {
     Map<String, String> fields = new LinkedHashMap<>();
     fields.put("schema", "gs-original-new-capacity-execution/v1");
@@ -70,13 +74,8 @@ public record OriginalNewCapacityExecution(
     fields.put(
         "canonicalAttemptPayload",
         Base64.getEncoder().encodeToString(CapacityAdmissionDigest.preimage(request)));
-    StringBuilder json = new StringBuilder("{");
-    fields.forEach((name, value) -> {
-      if (json.length() > 1) json.append(',');
-      json.append('"').append(name).append("\":\"").append(value).append('"');
-    });
     try {
-      return Rfc8785CanonicalJson.canonicalizeUtf8(json.append('}').toString());
+      return Rfc8785CanonicalJson.canonicalizeUtf8(MAPPER.writeValueAsString(fields));
     } catch (java.io.IOException malformed) {
       throw new IllegalArgumentException("Invalid capacity execution", malformed);
     }
