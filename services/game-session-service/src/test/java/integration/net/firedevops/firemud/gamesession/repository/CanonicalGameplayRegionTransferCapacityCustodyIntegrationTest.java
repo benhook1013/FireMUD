@@ -2962,7 +2962,9 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       assertThat((byte[]) prepared.get(1)).isEqualTo(nonce);
       assertThat((byte[]) prepared.get(2)).isEqualTo(ascii("PREPARED"));
       assertThat(redis.exists(keys[0])).isZero();
-      var fields = List.of("digest", "dispatch", "incarnation", "nonce", "state");
+      assertThat(redis.hget(keys[1], ascii("schema")))
+          .isEqualTo(ascii("gs-region-transfer-receipt/v1"));
+      var fields = List.of("digest", "dispatch", "incarnation", "nonce", "schema", "state");
       var before = fields.stream().map(field -> redis.hget(keys[1], ascii(field))).toList();
 
       args[0] = ascii("APPLY");
@@ -2973,7 +2975,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       assertThat((byte[]) refused.get(1)).isEqualTo(nonce);
       assertThat((byte[]) refused.get(2)).isEqualTo(ascii("PREPARED"));
       assertThat(redis.exists(keys[0])).isZero();
-      assertThat(redis.hlen(keys[1])).isEqualTo(5L);
+      assertThat(redis.hlen(keys[1])).isEqualTo((long) fields.size());
       for (int i = 0; i < fields.size(); i++) {
         assertThat(redis.hget(keys[1], ascii(fields.get(i)))).isEqualTo(before.get(i));
       }
