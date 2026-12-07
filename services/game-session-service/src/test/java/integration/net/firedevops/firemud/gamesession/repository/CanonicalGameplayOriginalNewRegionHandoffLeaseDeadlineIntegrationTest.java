@@ -216,20 +216,25 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
             .fetchSingle("SELECT last_value FROM game_session_region_executor_fence_seq")
             .get(0, Long.class);
     admin.pexpire(ascii(original.grant.key()), 0);
-    assertThatThrownBy(() ->
-            owner.installForTransition(
-                null, original.transitionId, original.worldRequest, transfer, handoffDeadline))
-        .isInstanceOf(CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed.class)
-        .hasRootCauseInstanceOf(
-            CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
-    assertThat(finalLockReached).isTrue();
-    assertThat(installBudget).hasValue(sampledCutoff.get());
-    assertThat(sampledCutoff.get().isExpired()).isTrue();
-    assertThat(enclosingCutoff.get().isExpired()).isFalse();
-    assertThat(finalInstallReleased.get())
-        .as("the final SQL scope uses a retained operation budget")
-        .isNotNull();
-    finalInstallReleased.get().get(5, TimeUnit.SECONDS);
+    try (AutoCloseable drain =
+        () -> {
+          var released = finalInstallReleased.get();
+          if (released != null) released.get(5, TimeUnit.SECONDS);
+        }) {
+      assertThatThrownBy(() ->
+              owner.installForTransition(
+                  null, original.transitionId, original.worldRequest, transfer, handoffDeadline))
+          .isInstanceOf(CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed.class)
+          .hasRootCauseInstanceOf(
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+      assertThat(finalLockReached).isTrue();
+      assertThat(installBudget).hasValue(sampledCutoff.get());
+      assertThat(sampledCutoff.get().isExpired()).isTrue();
+      assertThat(enclosingCutoff.get().isExpired()).isFalse();
+      assertThat(finalInstallReleased.get())
+          .as("the final SQL scope uses a retained operation budget")
+          .isNotNull();
+    }
     assertThat(
             fixture
                 .dsl()

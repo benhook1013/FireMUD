@@ -55,6 +55,14 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
 
   /** Loads or allocates a mapping only for the persisted candidate of this exact transition. */
   public Assignment assignmentForTransition(UUID transitionId) {
+    return assignmentForTransition(transitionId, true);
+  }
+
+  Assignment existingAssignmentForTransition(UUID transitionId) {
+    return assignmentForTransition(transitionId, false);
+  }
+
+  private Assignment assignmentForTransition(UUID transitionId, boolean allowAllocation) {
     requireNonNil(transitionId, "transitionId");
     return dsl.transactionResult(configuration -> {
       DSLContext transaction = DSL.using(configuration);
@@ -64,7 +72,11 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
       BindingTarget source = loadBindingTarget(transaction, transitionId);
       requireTenantClaim(transaction, source.tenantId());
       return resolveMapping(
-          transaction, source, allocationVersion, tagFor(source.tenantId(), allocationVersion));
+          transaction,
+          source,
+          allocationVersion,
+          tagFor(source.tenantId(), allocationVersion),
+          allowAllocation);
     });
   }
 
@@ -502,13 +514,22 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
 
   private Assignment resolveMapping(
       DSLContext transaction, Target source, int candidateVersion, String candidateTag) {
+    return resolveMapping(transaction, source, candidateVersion, candidateTag, true);
+  }
+
+  private Assignment resolveMapping(
+      DSLContext transaction,
+      Target source,
+      int candidateVersion,
+      String candidateTag,
+      boolean allowAllocation) {
     Record mapping =
         transaction.fetchOne(
             "SELECT allocation_version, tenant_gameplay_tag FROM "
                 + MAPPING
                 + " WHERE tenant_id = ? FOR UPDATE",
             source.tenantId());
-    if (mapping == null) {
+    if (mapping == null && allowAllocation) {
       transaction.fetchOne(
           "INSERT INTO "
               + MAPPING
@@ -525,7 +546,10 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
               source.tenantId());
     }
     if (mapping == null) {
-      throw conflict("A gameplay tag candidate is already owned by a different tenant");
+      throw conflict(
+          allowAllocation
+              ? "A gameplay tag candidate is already owned by a different tenant"
+              : "The current transition has no retained gameplay tag mapping");
     }
 
     return exactMapping(source, mapping);

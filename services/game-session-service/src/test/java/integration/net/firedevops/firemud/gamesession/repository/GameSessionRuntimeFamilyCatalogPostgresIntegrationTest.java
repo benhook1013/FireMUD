@@ -1577,11 +1577,23 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               sql ->
                   assertThat(sql)
                       .contains("(execution_digest)")
-                      .endsWith("WHERE (fence_readback IS NOT NULL)"));
+                      .endsWith("WHERE (fence_readback IS NOT NULL)"))
+          .hasEntrySatisfying(
+              "gs_capacity_evidence_charge_active",
+              sql ->
+                  assertThat(sql)
+                      .contains("account_denial_id IS NULL")
+                      .contains("account_send_state IS DISTINCT FROM 'RELEASED_UNSENT'"));
       assertThat(current.constraints())
           .containsEntry(
               "game_session_region_owner_transfer_item.gs_region_fence_receipt_dispatch_incarnation",
-              expectedReceiptBinding(current) + ":true");
+              expectedReceiptBinding(current) + ":true")
+          .hasEntrySatisfying(
+              "game_session_original_new_capacity_execution.gs_capacity_execution_record_bytes",
+              sql -> assertThat(sql).contains("octet_length(canonical_execution) <= 1048064"))
+          .hasEntrySatisfying(
+              "game_session_original_new_capacity_execution.gs_capacity_terminal_record_bytes",
+              sql -> assertThat(sql).contains("octet_length(terminal_readback) <= 512"));
       assertCapacityTransferTriggerShapes(current);
     }
   }

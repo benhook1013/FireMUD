@@ -860,7 +860,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     if (!digest.equals(transfer.get("source_digest", String.class))) throw unavailable();
     requireTerminalOnly(tx, transferId, transfer);
     var freshness = operation.deadline();
-    requireLive(freshness);
+    requireLiveObservation(freshness);
     return new Completion(transferId, digest, null, null, freshness);
   }
 
@@ -1070,7 +1070,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     } catch (DataAccessException failure) {
       if (!"57014".equals(failure.sqlState()) && !"25P04".equals(failure.sqlState())) throw failure;
       throw new CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException(
-          "Protected transfer observation SQL was cancelled");
+          "Protected transfer observation SQL was cancelled", failure);
     }
   }
 
@@ -1733,8 +1733,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     }
 
     void requireFresh() {
-      if (round == null) requireLive(freshness);
-      else requireLiveObservation(freshness);
+      requireLiveObservation(freshness);
     }
   }
 }

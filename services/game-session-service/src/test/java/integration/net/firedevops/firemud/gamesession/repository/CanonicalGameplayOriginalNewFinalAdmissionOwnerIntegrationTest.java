@@ -426,7 +426,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                 "controlled-image"),
             Duration.ofSeconds(30),
             CLOCK);
-    assertThat(admin.pexpire(ascii(original.grant.key()), 0)).isTrue();
+    admin.pexpire(ascii(original.grant.key()), 0);
+    assertThat(admin.get(ascii(original.grant.key()))).isNull();
     var installed =
         successor.installForTransition(
             null, original.transitionId, sources.request, transfer, deadline());

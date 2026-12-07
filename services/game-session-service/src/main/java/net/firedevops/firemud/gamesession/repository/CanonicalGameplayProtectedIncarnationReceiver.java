@@ -1436,6 +1436,10 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     ObservationUnavailableException(String message) {
       super(message);
     }
+
+    ObservationUnavailableException(String message, Throwable cause) {
+      super(message, cause);
+    }
   }
 
   static final class ObservationRejectedException extends RuntimeException {

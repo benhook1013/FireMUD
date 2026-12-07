@@ -107,7 +107,7 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
       });
     } catch (DataAccessException failure) {
       if ("57014".equals(failure.sqlState()) || "25P04".equals(failure.sqlState())) {
-        throw CanonicalGameplayOriginalNewCapacityExecutionBudget.unavailable();
+        throw CanonicalGameplayOriginalNewCapacityExecutionBudget.unavailable(failure);
       }
       throw failure;
     }

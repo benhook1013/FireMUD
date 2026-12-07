@@ -83,9 +83,9 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION require_gs_capacity_evidence_active_room(
+CREATE FUNCTION has_gs_capacity_evidence_active_room(
     p_tenant UUID, p_records INTEGER, p_binding_bytes BIGINT, p_reserved_bytes INTEGER
-) RETURNS VOID LANGUAGE plpgsql AS $$
+) RETURNS BOOLEAN LANGUAGE plpgsql AS $$
 DECLARE used_records BIGINT; record_limit BIGINT;
 BEGIN
     record_limit := least(p_records,p_binding_bytes / p_reserved_bytes);
@@ -95,7 +95,17 @@ BEGIN
             AND account_send_state IS DISTINCT FROM 'RELEASED_UNSENT'
         LIMIT record_limit
     ) active;
-    IF used_records >= record_limit THEN
+    RETURN used_records < record_limit;
+END;
+$$;
+
+CREATE FUNCTION require_gs_capacity_evidence_active_room(
+    p_tenant UUID, p_records INTEGER, p_binding_bytes BIGINT, p_reserved_bytes INTEGER
+) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT has_gs_capacity_evidence_active_room(
+        p_tenant,p_records,p_binding_bytes,p_reserved_bytes
+    ) THEN
         RAISE EXCEPTION 'Capacity evidence budget is exhausted' USING ERRCODE='23514';
     END IF;
 END;
@@ -176,7 +186,8 @@ END;
 $$;
 
 CREATE OR REPLACE FUNCTION settle_gs_capacity_evidence_charge() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-DECLARE limits game_session_capacity_evidence_budget%ROWTYPE; skipped_send BOOLEAN; claiming_send BOOLEAN; checked_at TIMESTAMPTZ;
+DECLARE limits game_session_capacity_evidence_budget%ROWTYPE; skipped_send BOOLEAN; claiming_send BOOLEAN;
+    has_active_room BOOLEAN := true; checked_at TIMESTAMPTZ;
 BEGIN
     IF TG_OP <> 'UPDATE' OR current_setting('transaction_isolation') <> 'read committed' THEN
         RAISE EXCEPTION 'Capacity evidence charge history is retained' USING ERRCODE='23514';
@@ -279,7 +290,7 @@ BEGIN
             RAISE EXCEPTION 'Capacity send requires still-current original evidence' USING ERRCODE='23514';
         END IF;
         IF OLD.account_send_state='RELEASED_UNSENT' THEN
-            PERFORM require_gs_capacity_evidence_active_room(
+            has_active_room := has_gs_capacity_evidence_active_room(
                 OLD.tenant_id,limits.maximum_records,limits.maximum_binding_bytes,OLD.reserved_binding_bytes);
         END IF;
         -- The transition lock and active-budget check may outlast the original send window.
@@ -295,6 +306,9 @@ BEGIN
                 NEW.account_send_expiry_confirmed_at := checked_at;
             END IF;
             RETURN NEW;
+        END IF;
+        IF NOT has_active_room THEN
+            RAISE EXCEPTION 'Capacity evidence budget is exhausted' USING ERRCODE='23514';
         END IF;
         RETURN NEW;
     END IF;

@@ -41,15 +41,17 @@ if not capacity or capacity.schema ~= 'gs-original-new-capacity-execution/v1'
 local slot='{'..ARGV[8]..'}'
 if KEYS[1]~='session:game:capacity-execution:'..slot..':'..capacity.admissionAttemptId
  or KEYS[2]~='session:game:capacity-transfer-receipt:'..slot..':'..capacity.admissionAttemptId then return {-2,'',''} end
+local receiptSchema='gs-region-transfer-receipt/v1'
 local kind=redis.call('TYPE',KEYS[2]).ok
 if kind=='none' then
  if action~='PREPARE' then return {-1,'',''} end
  -- A nonce has exactly one transport submission. No clock wait or replay permission.
- redis.call('HSET',KEYS[2],'digest',digest,'dispatch',dispatch,'incarnation',incarnation,
+ redis.call('HSET',KEYS[2],'schema',receiptSchema,'digest',digest,'dispatch',dispatch,'incarnation',incarnation,
   'nonce',nonce,'state','PREPARED')
  return {1,nonce,'PREPARED'}
 end
-if kind~='hash' or redis.call('PTTL',KEYS[2])~=-1 or redis.call('HLEN',KEYS[2])~=5
+if kind~='hash' or redis.call('PTTL',KEYS[2])~=-1 or redis.call('HLEN',KEYS[2])~=6
+ or redis.call('HGET',KEYS[2],'schema')~=receiptSchema
  or redis.call('HGET',KEYS[2],'digest')~=digest or redis.call('HGET',KEYS[2],'dispatch')~=dispatch
  or redis.call('HGET',KEYS[2],'incarnation')~=incarnation then return {-1,'',''} end
 local state=redis.call('HGET',KEYS[2],'state')

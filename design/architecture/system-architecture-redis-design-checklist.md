@@ -154,12 +154,12 @@ Use this when adding or changing Lua scripts that operate on coordination or cac
 
 ### Determinism
 
-- [ ] Script behavior is a pure function of:
+- [ ] Except for the refusal-only cutoff guard below, script behavior is a pure function of:
   - [ ] `KEYS[...]` and `ARGV[...]` arguments.
   - [ ] Current Redis state for the keys it reads.
 - [ ] Script does **not** use:
   - [ ] `math.random` or other RNG to influence behavior.
-  - [ ] `TIME` or other clock‑dependent primitives in control flow or key contents.
+  - [ ] `TIME` or other clock-dependent primitives to select writes or derive keys, deadlines, or stored values. Only the pre-write, no-mutation cutoff refusal in [ADR 0084](./decisions/adr-0084-evidence-scoped-redis-lua-compatibility.md) may use Redis `TIME`. Timer scripts still must not use Redis `TIME`.
   - [ ] Global mutable state or side effects outside Redis.
 
 ### Key Handling and Hash Tags

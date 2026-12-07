@@ -50,6 +50,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -270,8 +272,10 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
     }
   }
 
-  @Test
-  void handoffApplyCreatesTheExactBindingFromAnAbsentPreimage() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void handoffApplyCreatesTheExactBindingFromAnAbsentPreimage(boolean explicit)
+      throws Exception {
     try (RedisFixture redis = RedisFixture.open()) {
       var owner =
           new CanonicalGameplayRegionLeaseRedisOwner(
@@ -292,8 +296,9 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
       var applicationClock =
           java.time.Clock.fixed(java.time.Instant.now().plusSeconds(30), java.time.ZoneOffset.UTC);
       long handoffMillis = 4_000L;
-      long elapsedMillis = 1_000L;
+      long elapsedMillis = explicit ? 250L : 1_000L;
       long wallCutoff = applicationClock.millis() + handoffMillis;
+      long explicitCutoff = applicationClock.millis() + 2_000L;
       var tickerNanos = new java.util.concurrent.atomic.AtomicLong();
       var ticker =
           new io.grpc.Deadline.Ticker() {
@@ -308,22 +313,31 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
                       OperationDeadline.class, "testing", ticker))
               .withWallLimit(applicationClock, wallCutoff);
       tickerNanos.set(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(elapsedMillis));
-      var boundedOwner = owner.forHandoffDeadline(applicationClock, operation);
+      var observedClock =
+          explicit
+              ? java.time.Clock.offset(applicationClock, Duration.ofMillis(elapsedMillis))
+              : applicationClock;
+      var boundedOwner = owner.forHandoffDeadline(observedClock, operation);
       var appliedCutoffs = new java.util.concurrent.CopyOnWriteArrayList<Long>();
       var timeSamples = new java.util.concurrent.CopyOnWriteArrayList<Long>();
       var cutoffRecorder = recordApplyCutoffs(appliedCutoffs, timeSamples::add);
       redis.ownerClient().addListener(cutoffRecorder);
       try {
-        boundedOwner.applySessionBindingWithinHandoff(
-            grant, status, entity, SESSION_ID.toString(), generation);
+        if (explicit) {
+          boundedOwner.applySessionBinding(
+              grant, status, entity, SESSION_ID.toString(), generation, explicitCutoff);
+        } else {
+          boundedOwner.applySessionBindingWithinHandoff(
+              grant, status, entity, SESSION_ID.toString(), generation);
+        }
         assertThat(appliedCutoffs).hasSize(1);
         assertThat(timeSamples).hasSize(1);
-        // Exactly one second elapsed before dispatch; the wall clock did not move.
+        long remainingMillis = (explicit ? 2_000L : handoffMillis) - elapsedMillis;
         assertThat(appliedCutoffs.getFirst())
-            .as("handoff APPLY projects the available inherited budget onto Redis TIME")
+            .as("handoff APPLY projects only its remaining deadline onto Redis TIME")
             .isBetween(
-                timeSamples.getFirst() + handoffMillis - elapsedMillis - 2,
-                timeSamples.getFirst() + handoffMillis - elapsedMillis);
+                timeSamples.getFirst() + remainingMillis - 2,
+                timeSamples.getFirst() + remainingMillis);
       } finally {
         redis.ownerClient().removeListener(cutoffRecorder);
       }

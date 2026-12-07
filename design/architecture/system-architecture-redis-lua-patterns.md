@@ -62,7 +62,7 @@ Tick-related scripts must be idempotent: **re-running the same script with the s
 
 Before authoring or reviewing a new script, use this quick checklist:
 
-- The script is **deterministic**: no RNG (`math.random`), no time-based control flow (`TIME`), and no external/global state.
+- The script is **deterministic**: no RNG (`math.random`) or external/global state. Redis `TIME` is allowed only before any write to return an explicit no-mutation refusal at or after a declared cutoff, as specified in [ADR 0084](./decisions/adr-0084-evidence-scoped-redis-lua-compatibility.md).
 - All keys are passed via `KEYS[...]` and built using shared key helpers; no hard-coded string concatenation of prefixes.
 - The script’s category (region-lease, session-only, maintenance, automation, etc.) is clearly identified, and the expected **invariants** (lease token, epoch, lock tokens, session binding) are validated before any write.
 - Shard-local multi-key scripts resolve all declared keys to one slot. Ordinary declarations use one shared explicit hash tag; the sole full-key-anchor exception is the Account owner-local `account-tenant-creation-admission.v1` descriptor, with exactly two keys in order: `tokenRecord` (`session:auth:token:`, `FULL_KEY_ANCHOR`) and `creationReceipt` (`session:auth:creation-admission:`, `EXACT_FULL_KEY_ANCHOR_TAG`). The second key's sole nonempty tag equals the complete bytes of the first untagged key; no other full-key-anchor or mixed-tag shape is accepted.

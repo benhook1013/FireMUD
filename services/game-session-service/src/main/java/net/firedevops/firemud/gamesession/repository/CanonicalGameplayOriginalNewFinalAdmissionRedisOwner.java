@@ -377,7 +377,10 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
                 "FINAL",
                 () -> openMutationDeadline(accountOpen, grantDeadline),
                 null,
-                Supplier::get);
+                command -> {
+                  requireCurrentOpenWindow(accountOpen, clock.millis());
+                  return command.get();
+                });
         if (result != 1L && result != 2L) throw unavailable();
         // FINAL already verified the two OPEN records in the atomic effect. Their later closure
         // must still allow exact positive-effect retention, before the coordinator checks serving.

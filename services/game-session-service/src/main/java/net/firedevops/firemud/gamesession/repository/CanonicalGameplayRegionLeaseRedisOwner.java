@@ -510,11 +510,15 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
   }
 
   void renew(LeaseGrant grant, Duration leaseTtl, Clock clock, OperationDeadline freshness) {
+    withGrantDeadline(clock, freshness).renew(grant, leaseTtl);
+  }
+
+  CanonicalGameplayRegionLeaseRedisOwner withGrantDeadline(
+      Clock clock, OperationDeadline freshness) {
     if (coordinationUri == null || freshness.isExpired()) throw unavailable();
     var cutoff = handoffDeadline == null ? freshness : freshness.withLimit(handoffDeadline);
-    new CanonicalGameplayRegionLeaseRedisOwner(
-            redisClient, coordinationUri, catalog, clock, cutoff, installationBudget, handoffDialer)
-        .renew(grant, leaseTtl);
+    return new CanonicalGameplayRegionLeaseRedisOwner(
+        redisClient, coordinationUri, catalog, clock, cutoff, installationBudget, handoffDialer);
   }
 
   void requireCurrent(LeaseGrant grant) {
@@ -1303,9 +1307,17 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     if (budget == null || handoffDeadline == null) return await(operation, budget);
     long before = Math.min(COMMAND_TIMEOUT_MILLIS, remainingHandoffMillis(budget));
-    T result = await(operation.get(), before);
-    remainingHandoffMillis(budget);
-    return result;
+    RedisFuture<T> future = operation.get();
+    if (future == null) throw unavailable();
+    try {
+      T result = await(future, Math.min(before, remainingHandoffMillis(budget)));
+      remainingHandoffMillis(budget);
+      return result;
+    } catch (RuntimeException failure) {
+      // The authenticated connection stays owned by closeAfter until disposal.
+      future.cancel(true);
+      throw failure;
+    }
   }
 
   private <T> T awaitTimeWithinHandoff(

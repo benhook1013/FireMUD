@@ -74,7 +74,7 @@ final class CanonicalGameplayIssuerAdmissionBarrierRepository
             ISSUER);
     CanonicalGameplayTenantGameplayTagRepository.Assignment requestAssignment =
         originalOperationInitializer == null
-            ? tenantTags.assignmentForTransition(transitionForLocalOperation(operationId))
+            ? assignmentForRead(transitionForLocalOperation(operationId), confirmedOnly)
             : null;
     CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerState before =
         readCurrentState();
@@ -278,6 +278,13 @@ final class CanonicalGameplayIssuerAdmissionBarrierRepository
     requireStillCurrent(prepared, false);
   }
 
+  private CanonicalGameplayTenantGameplayTagRepository.Assignment assignmentForRead(
+      UUID transitionId, boolean confirmedOnly) {
+    return confirmedOnly
+        ? tenantTags.existingAssignmentForTransition(transitionId)
+        : tenantTags.assignmentForTransition(transitionId);
+  }
+
   void requireStillCurrent(
       CanonicalGameplayIssuerAdmissionBarrierRedisOwner.PreparedInitializer prepared,
       boolean confirmedOnly) {
@@ -293,7 +300,7 @@ final class CanonicalGameplayIssuerAdmissionBarrierRepository
     CanonicalGameplayTenantGameplayTagRepository.Assignment assignment =
         prepared.assignment() == null
             ? null
-            : tenantTags.assignmentForTransition(prepared.assignment().transitionId());
+            : assignmentForRead(prepared.assignment().transitionId(), confirmedOnly);
     if (assignment != null) requireSameAssignment(prepared.assignment(), assignment);
     dsl.transactionResult(configuration -> {
       DSLContext transaction = DSL.using(configuration);

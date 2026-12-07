@@ -323,7 +323,9 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
       requireOriginalJournalStillCurrent(transaction, current);
       requireSameReadbackContext(current, readback);
       long now = clock.millis();
-      if (now <= 0
+      if (readback.beforeIncarnation().observationDeadline().isExpired()
+          || readback.afterIncarnation().observationDeadline().isExpired()
+          || now <= 0
           || now < readback.beforeIncarnation().issuedAtEpochMillis()
           || now >= readback.beforeIncarnation().expiresAtEpochMillis()
           || now < readback.afterIncarnation().issuedAtEpochMillis()

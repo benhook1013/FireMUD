@@ -1289,9 +1289,31 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                 throw new AssertionError(interrupted);
               }
             });
-        try (var session =
-            deadlineBoundRedisOwner.prepareTimelineInitialization(
-                preparation, Duration.ofSeconds(30), identity)) {
+        var retainedWorkRequested = new AtomicBoolean();
+        var permits =
+            (java.util.concurrent.Semaphore)
+                org.springframework.test.util.ReflectionTestUtils.getField(
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.class,
+                    "BACKGROUND_OPERATIONS");
+        int slots = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
+        try (AutoCloseable drainPermits =
+                () -> {
+                  if (retainedWorkRequested.get()) {
+                    assertThat(permits.tryAcquire(slots, 5, TimeUnit.SECONDS))
+                        .as("the closed preparation session returned its background permit")
+                        .isTrue();
+                    permits.release(slots);
+                  }
+                };
+            AutoCloseable drainCallback =
+                () -> {
+                  callbackRelease.countDown();
+                  if (retainedWorkRequested.get()) callback.get(5, TimeUnit.SECONDS);
+                };
+            var session =
+                deadlineBoundRedisOwner.prepareTimelineInitialization(
+                    preparation, Duration.ofSeconds(30), identity)) {
+          retainedWorkRequested.set(true);
           var claim =
               session.runWithinRetainedPermit(
                   budget ->
@@ -1300,10 +1322,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
           assertThat(callbackEntered.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
           assertThat(session.initialize(claim.orElseThrow())).isNotNull();
           assertThat(callback.isDone()).isFalse();
-        } finally {
-          callbackRelease.countDown();
         }
-        callback.get(5, java.util.concurrent.TimeUnit.SECONDS);
       }
     } finally {
       dropSchema(testSchema.schema());

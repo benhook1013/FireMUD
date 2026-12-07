@@ -1272,9 +1272,17 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     private BudgetUnavailable() {
       super("Original NEW capacity execution budget is unavailable");
     }
+
+    private BudgetUnavailable(Throwable cause) {
+      super("Original NEW capacity execution budget is unavailable", cause);
+    }
   }
 
   static BudgetUnavailable unavailable() {
     return new BudgetUnavailable();
+  }
+
+  static BudgetUnavailable unavailable(Throwable cause) {
+    return new BudgetUnavailable(cause);
   }
 }
