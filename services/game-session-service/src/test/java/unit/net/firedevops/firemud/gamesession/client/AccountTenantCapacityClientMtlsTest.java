@@ -1280,7 +1280,8 @@ class AccountTenantCapacityClientMtlsTest {
           }
         };
     OperationDeadline operation =
-        ReflectionTestUtils.invokeMethod(OperationDeadline.class, "testing", ticker);
+        Objects.requireNonNull(
+            ReflectionTestUtils.invokeMethod(OperationDeadline.class, "testing", ticker));
     var originalCutoff = operation.toGrpcDeadline();
     var evidenceCutoff = Deadline.after(4, TimeUnit.SECONDS, ticker);
     try (var client =
