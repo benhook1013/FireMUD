@@ -7,6 +7,8 @@ import static org.mockito.Mockito.verifyNoInteractions;
 
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
+import io.lettuce.core.ScriptOutputType;
+import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.codec.ByteArrayCodec;
 import io.lettuce.core.event.command.CommandListener;
 import io.lettuce.core.event.command.CommandSucceededEvent;
@@ -2827,6 +2829,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       var wireDeadlines = new java.util.EnumMap<ReceiptAction, Long>(ReceiptAction.class);
       var redisTimeSample = new AtomicReference<List<byte[]>>();
       var redisTimeReads = new AtomicInteger();
+      var sampledConnection = new AtomicReference<StatefulRedisConnection<byte[], byte[]>>();
+      var applyConnection = new AtomicReference<StatefulRedisConnection<byte[], byte[]>>();
       var remainingAtRedisTime = new AtomicLong();
       proof.transfers.within(
           OperationDeadline.start(proof.clock, operationExpiry),
@@ -2852,18 +2856,24 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                     proof.scripts,
                     proof.clock,
                     proof.tags.withCapacityExecutionDsl(budget.sql(proof.sql)),
-                    () ->
-                        recordingReceiptDeadline(
-                            CanonicalGameplayOriginalNewCapacityExecutionOwner.connectForRead(
-                                proof.redis, budget),
-                            wireDeadlines,
-                            redisTimeSample,
-                            redisTimeReads,
-                            () ->
-                                remainingAtRedisTime.set(
-                                    constrained
-                                        .toGrpcDeadline(proof.clock)
-                                        .timeRemaining(TimeUnit.MILLISECONDS))),
+                    () -> {
+                      var connection =
+                          CanonicalGameplayOriginalNewCapacityExecutionOwner.connectForRead(
+                              proof.redis, budget);
+                      return recordingReceiptDeadline(
+                          connection,
+                          wireDeadlines,
+                          redisTimeSample,
+                          redisTimeReads,
+                          () -> {
+                            sampledConnection.set(connection);
+                            remainingAtRedisTime.set(
+                                constrained
+                                    .toGrpcDeadline(proof.clock)
+                                    .timeRemaining(TimeUnit.MILLISECONDS));
+                          },
+                          () -> applyConnection.set(connection));
+                    },
                     budget::remainingMillis,
                     budget::awaitAsyncClose);
             dispatch.seal(
@@ -2878,6 +2888,9 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
             assertThat(wireDeadlines).containsOnlyKeys(ReceiptAction.PREPARE, ReceiptAction.APPLY);
             assertThat(wireDeadlines.get(ReceiptAction.PREPARE)).isEqualTo(1L);
             assertThat(redisTimeReads).hasValue(1);
+            // The fixture authenticates as gamesession_coord_app and disables reconnection.
+            assertThat(sampledConnection.get()).isNotNull();
+            assertThat(applyConnection.get()).isSameAs(sampledConnection.get());
             var sampledTime = redisTimeSample.get();
             assertThat(sampledTime).isNotNull().hasSize(2);
             long redisSampleMillis =
@@ -2900,19 +2913,87 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
     }
   }
 
+  @Test
+  void transferReceiptRefusesApplyAtAnElapsedRedisCutoffWithoutWriting() throws Exception {
+    try (var proof = new TransferSqlProof();
+        var connection = proof.redis.connect(ByteArrayCodec.INSTANCE)) {
+      proof.seedUndeliveredDispatch(proof.execution);
+      UUID id = proof.begin();
+      var item =
+          proof.transfers.within(
+              transferDeadline(), ignored -> proof.transfers.capture(id).getFirst());
+      var redis = connection.sync();
+      assertThat(redis.aclWhoami()).isEqualTo("gamesession_coord_app");
+      var descriptor = proof.scripts.require("game-session.region-transfer-receipt.v1");
+      String sha;
+      try (var script = getClass().getClassLoader().getResourceAsStream(descriptor.resourcePath())) {
+        assertThat(script).isNotNull();
+        sha = redis.scriptLoad(script.readAllBytes());
+      }
+
+      var execution = item.execution();
+      var tag = item.assignment().tenantGameplayTag();
+      var attempt = execution.request().admissionAttemptId();
+      byte[][] keys = {
+        ascii(CanonicalGameplaySessionRedisKeys.capacityExecution(tag, attempt)),
+        ascii(CanonicalGameplaySessionRedisKeys.capacityTransferReceipt(tag, attempt))
+      };
+      byte[] nonce = ascii(UUID.randomUUID().toString());
+      var time = redis.time();
+      long elapsedCutoff =
+          Long.parseLong(new String(time.getFirst(), StandardCharsets.US_ASCII)) * 1_000L
+              + Long.parseLong(new String(time.get(1), StandardCharsets.US_ASCII)) / 1_000L
+              - 1_000L;
+      byte[][] args = {
+        ascii("PREPARE"),
+        execution.canonicalBytes(),
+        ascii(execution.digest()),
+        ascii(UUID.randomUUID().toString()),
+        ascii("sha256:" + "a".repeat(64)),
+        nonce,
+        ascii("1"),
+        ascii(tag),
+        ascii(item.assignment().tenantId().toString())
+      };
+      List<Object> prepared = redis.evalsha(sha, ScriptOutputType.MULTI, keys, args);
+      assertThat(prepared).hasSize(3);
+      assertThat(prepared.getFirst()).isEqualTo(1L);
+      assertThat((byte[]) prepared.get(1)).isEqualTo(nonce);
+      assertThat((byte[]) prepared.get(2)).isEqualTo(ascii("PREPARED"));
+      assertThat(redis.exists(keys[0])).isZero();
+      var fields = List.of("digest", "dispatch", "incarnation", "nonce", "state");
+      var before = fields.stream().map(field -> redis.hget(keys[1], ascii(field))).toList();
+
+      args[0] = ascii("APPLY");
+      args[6] = ascii(Long.toString(elapsedCutoff));
+      List<Object> refused = redis.evalsha(sha, ScriptOutputType.MULTI, keys, args);
+      assertThat(refused).hasSize(3);
+      assertThat(refused.getFirst()).isEqualTo(-1L);
+      assertThat((byte[]) refused.get(1)).isEqualTo(nonce);
+      assertThat((byte[]) refused.get(2)).isEqualTo(ascii("PREPARED"));
+      assertThat(redis.exists(keys[0])).isZero();
+      assertThat(redis.hlen(keys[1])).isEqualTo(5L);
+      for (int i = 0; i < fields.size(); i++) {
+        assertThat(redis.hget(keys[1], ascii(fields.get(i)))).isEqualTo(before.get(i));
+      }
+    }
+  }
+
   private static io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]>
       recordingReceiptDeadline(
           io.lettuce.core.api.StatefulRedisConnection<byte[], byte[]> real,
           java.util.EnumMap<ReceiptAction, Long> deadlines,
           AtomicReference<List<byte[]>> redisTimeSample,
           AtomicInteger redisTimeReads,
-          Runnable afterTimeReply) {
+          Runnable afterTimeReply,
+          Runnable onApply) {
     return recordingTransferSubmission(
         real,
         (action, cutoff) -> {
           if (deadlines.putIfAbsent(action, cutoff) != null) {
             throw new AssertionError("Transfer receipt action was submitted more than once");
           }
+          if (action == ReceiptAction.APPLY) onApply.run();
         },
         () -> {},
         redisTimeSample,
