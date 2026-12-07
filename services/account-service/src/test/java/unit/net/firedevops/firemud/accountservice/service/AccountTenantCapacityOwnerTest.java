@@ -8,6 +8,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -17,6 +18,7 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import io.grpc.Context;
+import io.grpc.Deadline;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Clock;
@@ -27,8 +29,18 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
+import javax.sql.DataSource;
 import net.firedevops.firemud.accountservice.entity.Account;
 import net.firedevops.firemud.accountservice.repository.AccountCanonicalRuntimeMembershipSnapshotRepository;
 import net.firedevops.firemud.accountservice.repository.AccountConnectScopeRepository;
@@ -52,7 +64,10 @@ import org.jooq.Record;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionStatus;
@@ -118,6 +133,184 @@ class AccountTenantCapacityOwnerTest {
     verifyNoInteractions(f.accounts, f.memberships, f.issuances, f.scopes);
     verify(f.dsl, never()).fetchOne(startsWith("SELECT observed < ?"), any(Object[].class));
     verify(f.dsl, never()).execute(anyString(), any(Object[].class));
+  }
+
+  @Test
+  void retainedReservationReadAcceptsExactFenceAboveOneWithinRemainingBudget() throws Exception {
+    Request request =
+        requestWithCapacityRearmFence(CapacityAdmissionTestFixture.playerRequest(), 2);
+    var f = new Fixture(false, request);
+    f.retainedReservationFence = 2;
+    f.readOnlyTransaction = true;
+    f.readOnlyConnection = true;
+
+    var elapsed = new AtomicLong();
+    f.onTransactionStart = () -> elapsed.addAndGet(TimeUnit.SECONDS.toNanos(1));
+    try (var caller = controlledDeadline(elapsed)) {
+      var result =
+          caller.call(() ->
+              f.owner.readRetainedAdmissionReservation(
+                  request, request.evidence().callerWorkload()));
+
+      assertThat(result.capacityRearmFence()).isEqualTo(2);
+      assertThat(result.mutationDigest()).isEqualTo(request.mutationDigest());
+    }
+    assertThat(f.timeouts).containsExactly(2);
+    String timeoutPrefix = "SET LOCAL statement_timeout = ";
+    assertThat(f.statementTimeouts)
+        .hasSize(2)
+        .allSatisfy(sql -> {
+          assertThat(sql).startsWith(timeoutPrefix);
+          assertThat(Long.parseLong(sql.substring(timeoutPrefix.length()))).isBetween(1L, 900L);
+        });
+    assertThat(f.setupResponseEvidence).hasSize(6);
+    for (int offset : List.of(0, 3)) {
+      String network = f.setupResponseEvidence.get(offset);
+      assertThat(network).startsWith("network:");
+      long networkMillis = Long.parseLong(network.substring("network:".length()));
+      assertThat(networkMillis).isBetween(1L, 900L);
+      String statement = f.setupResponseEvidence.get(offset + 1);
+      String statementPrefix = "statement:" + timeoutPrefix;
+      assertThat(statement).startsWith(statementPrefix);
+      long statementMillis = Long.parseLong(statement.substring(statementPrefix.length()));
+      assertThat(statementMillis).isBetween(1L, networkMillis);
+      assertThat(f.setupResponseEvidence.get(offset + 2)).isEqualTo("network:0");
+    }
+    verify(f.dsl, never()).execute(anyString(), any(Object[].class));
+    verifyNoInteractions(f.accounts, f.memberships, f.issuances, f.scopes);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+  void retainedReadDeadlineIncludesBlockedConnectionBorrow(
+      boolean readOutcome, boolean cancelCaller) throws Exception {
+    var f = new Fixture(false);
+    var dataSource = mock(DataSource.class);
+    var connection = mock(Connection.class);
+    var borrowing = new CountDownLatch(1);
+    var allowBorrow = new Semaphore(0);
+    var closed = new CountDownLatch(1);
+    var marker = Context.<String>key("retained-read-test");
+    var borrowerMarker = new AtomicReference<String>();
+    when(connection.getAutoCommit()).thenReturn(true);
+    when(dataSource.getConnection())
+        .thenAnswer(ignored -> {
+          borrowerMarker.set(marker.get());
+          borrowing.countDown();
+          allowBorrow.acquireUninterruptibly();
+          return connection;
+        });
+    doAnswer(
+            ignored -> {
+              closed.countDown();
+              return null;
+            })
+        .when(connection)
+        .close();
+    var owner =
+        new AccountTenantCapacityOwner(
+            f.dsl,
+            f.accounts,
+            f.memberships,
+            f.issuances,
+            f.scopes,
+            new DataSourceTransactionManager(dataSource),
+            f.clock,
+            "prod");
+    String peer = f.request.evidence().callerWorkload();
+    var elapsed = new AtomicLong();
+    // Give the retained-read worker time to get scheduled under CI load. For the timeout
+    // cases, keep the fake deadline below the owner's five-second cap.
+    try (var caller = controlledDeadline(elapsed, cancelCaller ? 5_000 : 3_000)) {
+      var invocation =
+          new FutureTask<>(() -> {
+            caller
+                .withValue(marker, "caller")
+                .run(() ->
+                    assertThatThrownBy(
+                            () -> {
+                              if (readOutcome) owner.readRetainedAdmissionOutcome(f.request, peer);
+                              else owner.readRetainedAdmissionReservation(f.request, peer);
+                            })
+                        .isInstanceOfSatisfying(
+                            AccountTenantCapacityRepository.CapacityException.class,
+                            failure ->
+                                assertThat(failure.code())
+                                    .isEqualTo(Failure.ENTITLEMENT_UNAVAILABLE)));
+            return null;
+          });
+      Thread.ofPlatform().daemon(true).start(invocation);
+      try {
+        assertThat(borrowing.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(borrowerMarker.get()).isEqualTo("caller");
+        if (cancelCaller) {
+          assertThat(caller.getDeadline().isExpired()).isFalse();
+          assertThat(invocation.isDone()).isFalse();
+          caller.cancel(null);
+          invocation.get(1, TimeUnit.SECONDS);
+          assertThat(caller.getDeadline().isExpired()).isFalse();
+        } else {
+          // The scheduler never delivers cancellation. The read itself must bound the wait.
+          invocation.get(4, TimeUnit.SECONDS);
+          assertThat(caller.isCancelled()).isFalse();
+        }
+        assertThat(closed.getCount()).isEqualTo(1);
+      } finally {
+        allowBorrow.release();
+      }
+      assertThat(closed.await(5, TimeUnit.SECONDS)).isTrue();
+      if (!cancelCaller) assertThat(caller.isCancelled()).isFalse();
+    }
+    verify(connection).rollback();
+    verifyNoInteractions(f.dsl, f.accounts, f.memberships, f.issuances, f.scopes);
+  }
+
+  @Test
+  void failedRetainedAdmissionReadReturnsItsPermitBeforePublishing() {
+    var slots = new Semaphore(1);
+    var availableAtPublication = new AtomicInteger();
+    var result =
+        new CompletableFuture<Object>() {
+          @Override
+          public boolean completeExceptionally(Throwable failure) {
+            availableAtPublication.set(slots.availablePermits());
+            return super.completeExceptionally(failure);
+          }
+        };
+    var failure = new IllegalStateException("Retained read transaction failed");
+    Supplier<Object> transaction =
+        () -> {
+          throw failure;
+        };
+
+    ReflectionTestUtils.invokeMethod(
+        AccountTenantCapacityOwner.class,
+        "startRetainedAdmissionRead",
+        slots,
+        Context.ROOT,
+        result,
+        transaction);
+
+    assertThatThrownBy(() -> result.get(5, TimeUnit.SECONDS)).hasCause(failure);
+    assertThat(availableAtPublication).hasValue(1);
+    assertThat(slots.availablePermits()).isEqualTo(1);
+  }
+
+  @Test
+  void retainedReservationReadRejectsDifferentFenceWithoutMutation() throws Exception {
+    Request request =
+        requestWithCapacityRearmFence(CapacityAdmissionTestFixture.playerRequest(), 2);
+    var f = new Fixture(false, request);
+    f.retainedReservationFence = 3;
+    f.readOnlyTransaction = true;
+    f.readOnlyConnection = true;
+
+    assertThatThrownBy(() ->
+            f.owner.readRetainedAdmissionReservation(request, request.evidence().callerWorkload()))
+        .hasMessage("ENTITLEMENT_UNAVAILABLE");
+
+    verify(f.dsl, never()).execute(anyString(), any(Object[].class));
+    verifyNoInteractions(f.accounts, f.memberships, f.issuances, f.scopes);
   }
 
   @Test
@@ -791,38 +984,143 @@ class AccountTenantCapacityOwnerTest {
     f.existing = false;
     var aborted = serializationFailure();
     var elapsed = new AtomicLong();
-    var ticker =
-        new io.grpc.Deadline.Ticker() {
-          @Override
-          public long nanoTime() {
-            return elapsed.get();
-          }
-        };
     // Each aborted attempt spends one controlled second of the caller's 1.9 s budget.
     when(f.accounts.findByAccountUuidForUpdate(CapacityAdmissionTestFixture.ACCOUNT))
         .thenAnswer(ignored -> {
-          elapsed.addAndGet(java.util.concurrent.TimeUnit.SECONDS.toNanos(1));
+          elapsed.addAndGet(TimeUnit.SECONDS.toNanos(1));
           throw aborted;
         });
-    // The cancellation callback never runs; only the controlled deadline ends the retries.
-    var scheduler = mock(java.util.concurrent.ScheduledExecutorService.class);
-    org.mockito.Mockito.doReturn(mock(java.util.concurrent.ScheduledFuture.class))
-        .when(scheduler)
-        .schedule(any(Runnable.class), org.mockito.ArgumentMatchers.anyLong(), any());
-    try (var caller =
-        Context.current()
-            .withDeadline(
-                io.grpc.Deadline.after(1900, java.util.concurrent.TimeUnit.MILLISECONDS, ticker),
-                scheduler)) {
+    try (var caller = controlledDeadline(elapsed)) {
       caller.run(() ->
           assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()))
               .isSameAs(aborted));
     }
     // PostgreSQL bounds each attempt by the exact remaining milliseconds; Spring's whole-second
     // timeout is only a backstop. No transaction starts once the budget is spent.
-    assertThat(f.statementTimeouts)
-        .containsExactly("SET LOCAL statement_timeout = 1900", "SET LOCAL statement_timeout = 900");
+    String timeoutPrefix = "SET LOCAL statement_timeout = ";
+    assertThat(
+            f.statementTimeouts.stream()
+                .map(sql -> {
+                  assertThat(sql).startsWith(timeoutPrefix);
+                  return Integer.parseInt(sql.substring(timeoutPrefix.length()));
+                })
+                .toList())
+        .satisfiesExactly(
+            first -> assertThat(first).isBetween(1_001, 1_900),
+            second -> assertThat(second).isBetween(1, 900));
     assertThat(f.timeouts).containsExactly(2, 1);
+    verify(f.accounts, times(2)).findByAccountUuidForUpdate(CapacityAdmissionTestFixture.ACCOUNT);
+    verify(f.dsl, never()).execute(anyString(), any(Object[].class));
+  }
+
+  @Test
+  void retainedQueryTimeoutUsesLiveBudgetAtExecutionAndKeepsTighterDriverLimit() throws Exception {
+    var elapsed = new AtomicLong();
+    var statement = mock(java.sql.PreparedStatement.class);
+    var pg = mock(org.postgresql.jdbc.PgStatement.class);
+    when(statement.unwrap(org.postgresql.jdbc.PgStatement.class)).thenReturn(pg);
+    when(pg.getQueryTimeoutMs()).thenReturn(0L, 250L);
+    try (var caller = controlledDeadline(elapsed, 4_000)) {
+      assertThatThrownBy(() -> applyRetainedQueryTimeout(null, caller))
+          .hasMessage("ENTITLEMENT_UNAVAILABLE");
+      // The server-side statement timeout was set while four seconds remained, but its
+      // acknowledgement spent three seconds. Set the driver timer on the actual SELECT.
+      elapsed.addAndGet(TimeUnit.SECONDS.toNanos(3));
+      applyRetainedQueryTimeout(statement, caller);
+      verify(pg).setQueryTimeoutMs(1_000);
+      applyRetainedQueryTimeout(statement, caller);
+      verify(pg).setQueryTimeoutMs(250);
+
+      elapsed.addAndGet(TimeUnit.SECONDS.toNanos(1));
+      assertThatThrownBy(() -> applyRetainedQueryTimeout(statement, caller))
+          .hasMessage("ENTITLEMENT_UNAVAILABLE");
+    }
+  }
+
+  @Test
+  void transactionDeadlineKeepsEarlierAbsoluteCallerDeadlineAndCapsLaterCallers() throws Exception {
+    var earlier = Deadline.after(2, TimeUnit.SECONDS);
+    var later = Deadline.after(20, TimeUnit.SECONDS);
+    var scheduler = mock(ScheduledExecutorService.class);
+    doReturn(mock(ScheduledFuture.class))
+        .when(scheduler)
+        .schedule(any(Runnable.class), org.mockito.ArgumentMatchers.anyLong(), any());
+    try (var caller = Context.ROOT.withDeadline(earlier, scheduler)) {
+      assertThat(transactionDeadline(caller)).isSameAs(earlier);
+    }
+    try (var caller = Context.ROOT.withDeadline(later, scheduler)) {
+      var before = Deadline.after(5, TimeUnit.SECONDS);
+      var cutoff = transactionDeadline(caller);
+      var after = Deadline.after(5, TimeUnit.SECONDS);
+      assertThat(cutoff.compareTo(before)).isGreaterThanOrEqualTo(0);
+      assertThat(cutoff.compareTo(after)).isLessThanOrEqualTo(0);
+    }
+  }
+
+  @Test
+  void transactionDeadlineTranslatesForeignTickerWithoutExtendingItsBudget() {
+    var elapsed = new AtomicLong();
+    var sampledUpperBound = new AtomicReference<Deadline>();
+    var ticker =
+        new Deadline.Ticker() {
+          @Override
+          public long nanoTime() {
+            if (elapsed.get() != 0) {
+              sampledUpperBound.compareAndSet(null, Deadline.after(900, TimeUnit.MILLISECONDS));
+            }
+            return elapsed.get();
+          }
+        };
+    try (var caller = controlledDeadline(ticker, 1_900)) {
+      elapsed.set(TimeUnit.SECONDS.toNanos(1));
+      var before = Deadline.after(900, TimeUnit.MILLISECONDS);
+      var cutoff = transactionDeadline(caller);
+      assertThat(sampledUpperBound.get()).isNotNull();
+      assertThat(cutoff.compareTo(before)).isGreaterThanOrEqualTo(0);
+      assertThat(cutoff.compareTo(sampledUpperBound.get())).isLessThanOrEqualTo(0);
+    }
+  }
+
+  private static Deadline transactionDeadline(Context caller) {
+    return ReflectionTestUtils.invokeMethod(
+        AccountTenantCapacityOwner.class, "transactionDeadline", caller);
+  }
+
+  private static void applyRetainedQueryTimeout(
+      java.sql.PreparedStatement statement, Context caller) {
+    ReflectionTestUtils.invokeMethod(
+        AccountTenantCapacityOwner.class,
+        "applyRetainedQueryTimeout",
+        statement,
+        caller,
+        caller.getDeadline());
+  }
+
+  private static Context.CancellableContext controlledDeadline(AtomicLong elapsed) {
+    return controlledDeadline(elapsed, 1900);
+  }
+
+  private static Context.CancellableContext controlledDeadline(
+      AtomicLong elapsed, long deadlineMillis) {
+    var ticker =
+        new Deadline.Ticker() {
+          @Override
+          public long nanoTime() {
+            return elapsed.get();
+          }
+        };
+    return controlledDeadline(ticker, deadlineMillis);
+  }
+
+  private static Context.CancellableContext controlledDeadline(
+      Deadline.Ticker ticker, long deadlineMillis) {
+    // The ticker controls expiration independently of the real-time cancellation callback.
+    var scheduler = mock(ScheduledExecutorService.class);
+    doReturn(mock(ScheduledFuture.class))
+        .when(scheduler)
+        .schedule(any(Runnable.class), org.mockito.ArgumentMatchers.anyLong(), any());
+    return Context.current()
+        .withDeadline(Deadline.after(deadlineMillis, TimeUnit.MILLISECONDS, ticker), scheduler);
   }
 
   private static org.jooq.exception.DataAccessException serializationFailure() {
@@ -1195,6 +1493,22 @@ class AccountTenantCapacityOwnerTest {
         creating);
   }
 
+  private static Request requestWithCapacityRearmFence(Request request, long fence) {
+    return new Request(
+            request.identity(),
+            request.admissionAttemptId(),
+            fence,
+            request.targetNamespace(),
+            request.context(),
+            request.operation(),
+            request.priorShape(),
+            request.requestedShape(),
+            request.evidence(),
+            request.capacityDelta(),
+            null)
+        .withDigest();
+  }
+
   /** The exact connect scope expires at the same instant as the capacity evaluation. */
   @SuppressWarnings("unchecked")
   private static Request qualifiedRequestWithScopeAtEvaluationExpiry(boolean creating) {
@@ -1285,6 +1599,8 @@ class AccountTenantCapacityOwnerTest {
     private final List<String> transactionEvents = new ArrayList<>();
     private final List<Integer> timeouts = new ArrayList<>();
     private final List<String> statementTimeouts = new ArrayList<>();
+    private final List<String> setupResponseEvidence = new ArrayList<>();
+    private int connectionNetworkTimeout;
     private final DSLContext dsl = mock(DSLContext.class);
     private final AccountRepository accounts = mock(AccountRepository.class);
     private final AccountCanonicalRuntimeMembershipSnapshotRepository memberships =
@@ -1304,6 +1620,10 @@ class AccountTenantCapacityOwnerTest {
     private boolean databaseExpired;
     private boolean databaseRejectsDeferredCommit;
     private boolean pendingReservation;
+    private long retainedReservationFence = 1;
+    private boolean readOnlyTransaction;
+    private boolean readOnlyConnection;
+    private Runnable onTransactionStart = () -> {};
     private Record originDecision;
     private Record pendingOriginDecision;
 
@@ -1326,17 +1646,30 @@ class AccountTenantCapacityOwnerTest {
           mock(
               java.sql.Statement.class,
               invocation -> {
-                if (invocation.getMethod().getName().equals("execute"))
-                  statementTimeouts.add(invocation.getArgument(0));
+                if (invocation.getMethod().getName().equals("execute")) {
+                  String sql = invocation.getArgument(0);
+                  statementTimeouts.add(sql);
+                  if (readOnlyConnection) {
+                    setupResponseEvidence.add("statement:" + sql);
+                  }
+                }
                 return org.mockito.Mockito.RETURNS_DEFAULTS.answer(invocation);
               });
       Connection connection =
           mock(
               Connection.class,
               invocation ->
-                  invocation.getMethod().getName().equals("createStatement")
-                      ? statement
-                      : org.mockito.Mockito.RETURNS_DEFAULTS.answer(invocation));
+                  switch (invocation.getMethod().getName()) {
+                    case "createStatement" -> statement;
+                    case "isReadOnly" -> readOnlyConnection;
+                    case "getNetworkTimeout" -> connectionNetworkTimeout;
+                    case "setNetworkTimeout" -> {
+                      connectionNetworkTimeout = invocation.getArgument(1);
+                      setupResponseEvidence.add("network:" + connectionNetworkTimeout);
+                      yield null;
+                    }
+                    default -> org.mockito.Mockito.RETURNS_DEFAULTS.answer(invocation);
+                  });
       when(connection.getTransactionIsolation()).thenReturn(Connection.TRANSACTION_SERIALIZABLE);
       doAnswer(
               invocation -> {
@@ -1351,7 +1684,8 @@ class AccountTenantCapacityOwnerTest {
       when(row.get("admission_id", UUID.class)).thenReturn(request.identity().admissionId());
       when(row.get("admission_attempt_id", UUID.class)).thenReturn(request.admissionAttemptId());
       when(row.get("reservation_id", UUID.class)).thenReturn(reservation);
-      when(row.get("capacity_rearm_fence", Long.class)).thenReturn(1L);
+      when(row.get("capacity_rearm_fence", Long.class))
+          .thenAnswer(ignored -> retainedReservationFence);
       when(row.get("reservation_fence", Long.class)).thenReturn(1L);
       when(row.get("mutation_digest", String.class)).thenReturn(request.mutationDigest());
       when(row.get("canonical_payload", byte[].class))
@@ -1376,6 +1710,11 @@ class AccountTenantCapacityOwnerTest {
           .thenReturn(AccountTenantCapacityRepository.at(evidence.evaluatedAt()));
       when(evaluation.get("expires_at", java.time.OffsetDateTime.class))
           .thenReturn(AccountTenantCapacityRepository.at(evidence.expiresAt()));
+      var queryConfiguration = mock(org.jooq.Configuration.class);
+      when(dsl.configuration()).thenReturn(queryConfiguration);
+      when(queryConfiguration.deriveAppending(any(org.jooq.ExecuteListener.class)))
+          .thenReturn(queryConfiguration);
+      when(queryConfiguration.dsl()).thenReturn(dsl);
       when(dsl.fetchOne(anyString(), any(Object[].class)))
           .thenAnswer(invocation -> {
             String sql = invocation.getArgument(0, String.class);
@@ -1445,15 +1784,20 @@ class AccountTenantCapacityOwnerTest {
         @org.jspecify.annotations.Nullable TransactionDefinition definition) {
       assertThat(definition).isNotNull();
       assertThat(definition.getIsolationLevel())
-          .isEqualTo(TransactionDefinition.ISOLATION_SERIALIZABLE);
+          .isEqualTo(
+              fixture.readOnlyTransaction
+                  ? TransactionDefinition.ISOLATION_REPEATABLE_READ
+                  : TransactionDefinition.ISOLATION_SERIALIZABLE);
       assertThat(definition.getPropagationBehavior())
           .isEqualTo(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
       assertThat(definition.getTimeout()).isBetween(1, 5);
       fixture.timeouts.add(definition.getTimeout());
-      assertThat(definition.isReadOnly()).isFalse();
+      assertThat(definition.isReadOnly()).isEqualTo(fixture.readOnlyTransaction);
       fixture.transactionEvents.add("begin");
+      fixture.onTransactionStart.run();
       fixture.pendingOriginDecision = null;
       TransactionSynchronizationManager.setActualTransactionActive(true);
+      TransactionSynchronizationManager.setCurrentTransactionReadOnly(fixture.readOnlyTransaction);
       return new SimpleTransactionStatus();
     }
 
@@ -1470,6 +1814,7 @@ class AccountTenantCapacityOwnerTest {
         fixture.originDecision = fixture.pendingOriginDecision;
       fixture.pendingOriginDecision = null;
       TransactionSynchronizationManager.setActualTransactionActive(false);
+      TransactionSynchronizationManager.setCurrentTransactionReadOnly(false);
     }
 
     @Override
@@ -1478,6 +1823,7 @@ class AccountTenantCapacityOwnerTest {
       fixture.pendingReservation = false;
       fixture.pendingOriginDecision = null;
       TransactionSynchronizationManager.setActualTransactionActive(false);
+      TransactionSynchronizationManager.setCurrentTransactionReadOnly(false);
     }
   }
 }
