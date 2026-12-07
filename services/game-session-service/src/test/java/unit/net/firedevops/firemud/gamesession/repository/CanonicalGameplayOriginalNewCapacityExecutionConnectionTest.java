@@ -4,12 +4,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.grpc.Context;
 import io.grpc.Context.CancellableContext;
+import io.grpc.Deadline;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.api.StatefulRedisConnection;
@@ -23,9 +25,9 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicLong;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayOriginalNewFinalAdmissionRedisScriptContribution;
 import org.awaitility.Awaitility;
 import org.jooq.DSLContext;
@@ -388,46 +390,55 @@ class CanonicalGameplayOriginalNewCapacityExecutionConnectionTest {
   }
 
   @Test
-  void standaloneConnectionIsClosedIfDeadlineExpiresAfterConnectorHandoff() throws Exception {
+  void scopedConnectionIsClosedIfDeadlineExpiresAfterConnectorHandoff() throws Exception {
     RedisClient redis = mock();
-    DSLContext dsl = mock();
-    CanonicalGameplayTenantGameplayTagRepository tags = mock();
     StatefulRedisConnection<byte[], byte[]> connection = mock();
-    Clock clock = mock();
-    var handoffWorker = new AtomicReference<Thread>();
-    var remainingClockReads = new AtomicInteger();
-    when(clock.millis())
-        .thenAnswer(invocation ->
-            Thread.currentThread() == handoffWorker.get()
-                    && remainingClockReads.decrementAndGet() <= 0
-                ? 5_000L
-                : 0L);
+    var elapsed = new AtomicLong();
+    OperationDeadline deadline =
+        ReflectionTestUtils.invokeMethod(
+            OperationDeadline.class,
+            "testing",
+            new Deadline.Ticker() {
+              @Override
+              public long nanoTime() {
+                return elapsed.get();
+              }
+            });
+    assertThat(deadline).isNotNull();
     when(redis.connect(ByteArrayCodec.INSTANCE)).thenReturn(connection);
     when(connection.isOpen()).thenReturn(true);
+    var options = ClientOptions.builder().autoReconnect(false).build();
     when(connection.getOptions())
         .thenAnswer(invocation -> {
-          // The connector's last local check passes. The outer worker's next check expires.
-          remainingClockReads.set(2);
-          handoffWorker.set(Thread.currentThread());
-          return ClientOptions.builder().autoReconnect(false).build();
-        });
+          // The physical connector has handed off the connection before the outer check expires.
+          assertThat(deadline.isExpired()).isFalse();
+          elapsed.set(TimeUnit.MILLISECONDS.toNanos(OperationDeadline.MAX_MILLIS));
+          return options;
+        })
+        .thenReturn(options);
     var pendingClose = new CompletableFuture<Void>();
     when(connection.closeAsync()).thenReturn(pendingClose);
-    var owner =
-        new CanonicalGameplayOriginalNewCapacityExecutionOwner(
-            dsl, redis, RedisScriptCatalog.fromContributions(List.of()), clock, tags);
     Semaphore permits =
         (Semaphore)
             java.util.Objects.requireNonNull(
                 ReflectionTestUtils.getField(
                     CanonicalGameplayOriginalNewCapacityExecutionBudget.class, "OPERATIONS"));
     try {
-      assertThatThrownBy(owner::connectForRead).isInstanceOf(IllegalStateException.class);
+      assertThatThrownBy(() ->
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+                  Clock.systemUTC(),
+                  deadline,
+                  budget ->
+                      CanonicalGameplayOriginalNewCapacityExecutionOwner.connectForRead(
+                          redis, budget)))
+          .isInstanceOf(IllegalStateException.class);
       verify(connection, timeout(2000)).closeAsync();
+      // Wait for the timed cleanup signal before inspecting the pair of option reads; the
+      // second read can race with the worker that retires a connection after expiry.
+      verify(connection, times(2)).getOptions();
       assertThat(permits.availablePermits())
           .isEqualTo(
               CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_IN_FLIGHT_OPERATIONS - 1);
-      verifyNoInteractions(dsl, tags);
     } finally {
       pendingClose.complete(null);
     }

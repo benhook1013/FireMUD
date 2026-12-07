@@ -190,25 +190,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         new CanonicalGameplayOriginalNewFinalAdmissionTestFixture.ControlledRegionSources(
             binding.dsl(), binding.originalPreparedDecisionWithControlledAccountLease(), directory);
     region =
-        CanonicalGameplayRegionBindingBridgeOwnerFactory.compose(
-            binding.dsl(),
-            coordination,
-            coordinationUri,
-            scripts,
-            CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
-                ::controlledRegionIncarnation,
-            sources.resolver,
-            sources.entity,
-            new RuntimeIdentity(
-                "game-session-service",
-                "actual-final-composition",
-                "localhost",
-                Instant.now(),
-                "test",
-                "test",
-                "controlled-test-image"),
-            Duration.ofSeconds(30),
-            CLOCK);
+        new CanonicalGameplayRegionBindingBridgeOwner(
+            composeRegionLeaseOwner("actual-final-composition"), sources.entity);
     attestor = new CanonicalGameplayControlledInitialObservationFixture();
     initialRepository =
         new CanonicalGameplayAccountInitialBarrierInitializerRepository(binding.dsl());
@@ -799,6 +782,32 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         CLOCK);
   }
 
+  public Receipt completeAfterInitialOpenWindow(
+      AccountGameplayAdmissionLeaseClient account,
+      AccountPublicJwksCache jwks,
+      String originalLoginJwt,
+      net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
+      net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request
+          capacityRequest) {
+    removeInitialBarrierForFault();
+    if (!initialBarrierAbsent())
+      throw new IllegalStateException("Controlled INITIAL OPEN barrier was not removed");
+    // The controlled attestor can refresh its 30-second proof on each read. Advance only the
+    // admission coordinator. The barrier stays absent, so the retained Account denial must be
+    // settled before the coordinator could depend on a refreshed INITIAL OPEN proof.
+    var expiredClock = Clock.offset(CLOCK, Duration.ofMinutes(2));
+    return complete(
+        decision,
+        regionInstallation,
+        account,
+        jwks,
+        originalLoginJwt,
+        Math.max(System.currentTimeMillis(), expiredClock.millis()) + 10_000L,
+        capacityClient,
+        capacityRequest,
+        expiredClock);
+  }
+
   private Receipt complete(
       CanonicalGameplayAdmissionDecision admission,
       CanonicalGameplayRegionLeaseOwner.Installation installation,
@@ -810,6 +819,34 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request
           capacityRequest,
       Clock coordinatorClock) {
+    var result =
+        coordinator(account, jwks, capacityClient, coordinatorClock)
+            .completeOriginalNew(
+                admission, originalLoginJwt, installation, 120_000L, deadline, capacityRequest);
+    return new Receipt(
+        result.transitionId(),
+        result.admissionAtMillis(),
+        result.continuityExpiresAtMillis(),
+        result.canonicalSessionDurationMillis(),
+        result.finalSessionSha256());
+  }
+
+  public net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal
+      settlePredecessorDenial(
+          AccountGameplayAdmissionLeaseClient account,
+          AccountPublicJwksCache jwks,
+          net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
+          net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request request,
+          Clock coordinatorClock) {
+    return coordinator(account, jwks, capacityClient, coordinatorClock)
+        .settlePredecessorDenial(decision, request, coordinatorClock.millis() + 5_000L);
+  }
+
+  private CanonicalGameplayOriginalNewFinalAdmissionCoordinator coordinator(
+      AccountGameplayAdmissionLeaseClient account,
+      AccountPublicJwksCache jwks,
+      net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
+      Clock coordinatorClock) {
     // Recreate the coordinator and its SQL/INITIAL/issuer/final owners on every invocation.
     var issuerSource = binding.currentIssuerSource();
     var issuer =
@@ -819,33 +856,66 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
             new CanonicalGameplayIssuerAdmissionBarrierRepository(
                 binding.dsl(), tags, issuerSource),
             issuerSource);
-    var coordinator =
-        new CanonicalGameplayOriginalNewFinalAdmissionCoordinator(
-            new CanonicalGameplayBindingInventoryRepository(binding.dsl()),
-            account,
-            initialOwner(),
-            issuer,
-            region,
-            new CanonicalGameplayOriginalNewBoundCredentialVerifier(jwks, CLOCK),
-            new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
-                coordination, scripts, CLOCK, tags),
-            coordinatorClock,
-            capacityClient,
-            new CanonicalGameplayOriginalNewCapacityExecutionOwner(
-                binding.dsl(), coordination, scripts, CLOCK, tags));
-    var result =
-        coordinator.completeOriginalNew(
-            admission, originalLoginJwt, installation, 120_000L, deadline, capacityRequest);
-    return new Receipt(
-        result.transitionId(),
-        result.admissionAtMillis(),
-        result.continuityExpiresAtMillis(),
-        result.canonicalSessionDurationMillis(),
-        result.finalSessionSha256());
+    return new CanonicalGameplayOriginalNewFinalAdmissionCoordinator(
+        new CanonicalGameplayBindingInventoryRepository(binding.dsl()),
+        account,
+        initialOwner(),
+        issuer,
+        region,
+        new CanonicalGameplayOriginalNewBoundCredentialVerifier(jwks, CLOCK),
+        new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
+            coordination, scripts, CLOCK, tags),
+        coordinatorClock,
+        capacityClient,
+        new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+            binding.dsl(), coordination, scripts, CLOCK, tags));
   }
 
   public Candidate candidate() {
     return binding.candidate();
+  }
+
+  /** Replaces the original executor through the real acquire and transfer protocol. */
+  public void handoffOriginalRegion(long deadline) throws Exception {
+    var repository = new CanonicalGameplayRegionOwnerTransferRepository(binding.dsl(), CLOCK, tags);
+    var receiver =
+        new CanonicalGameplayControlledRegionTransferObservationFixture()
+            .receiver(repository, tags);
+    var executionOwner =
+        new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+            binding.dsl(), coordination, scripts, CLOCK, tags);
+    var transfer =
+        new CanonicalGameplayRegionOwnerTransferCoordinator(
+            binding.dsl(), CLOCK, repository, executionOwner, receiver);
+    var original = regionInstallation;
+    var successor = composeRegionLeaseOwner("final-owner-handoff");
+    if (CLOCK.millis() >= deadline)
+      throw new IllegalStateException("Region handoff deadline elapsed");
+    administration.sync().pexpire(ascii(original.grant.key()), 0);
+    regionInstallation =
+        successor.installForTransition(
+            null, original.transitionId, original.worldRequest, transfer, deadline);
+    region = new CanonicalGameplayRegionBindingBridgeOwner(successor, sources.entity);
+  }
+
+  private CanonicalGameplayRegionLeaseOwner composeRegionLeaseOwner(String instanceId) {
+    return CanonicalGameplayRegionLeaseOwnerFactory.compose(
+        binding.dsl(),
+        coordination,
+        coordinationUri,
+        scripts,
+        CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture::controlledRegionIncarnation,
+        sources.resolver,
+        new RuntimeIdentity(
+            "game-session-service",
+            instanceId,
+            "localhost",
+            Instant.now(),
+            "test",
+            "test",
+            "controlled-test-image"),
+        Duration.ofSeconds(30),
+        CLOCK);
   }
 
   public Target target() {
@@ -872,10 +942,24 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     return administration.sync().get(ascii(candidateInstallation.sessionKey()));
   }
 
-  /** Establishes a real held charge before controlled delay of the original Account request. */
+  /** Retains the exact precharge for the original Account request. */
   public void prechargeCapacityForControlledRecovery(
       net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request request,
       Clock prechargeClock) {
+    prepareCapacityForControlledRecovery(request, prechargeClock, false);
+  }
+
+  /** Claims the exact creating send before controlled delay of the original Account request. */
+  public void claimCapacitySendForControlledRecovery(
+      net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request request,
+      Clock prechargeClock) {
+    prepareCapacityForControlledRecovery(request, prechargeClock, true);
+  }
+
+  private void prepareCapacityForControlledRecovery(
+      net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request request,
+      Clock prechargeClock,
+      boolean claimSend) {
     var source =
         new CanonicalGameplayBindingInventoryRepository(binding.dsl())
             .readOriginalNewFinalAdmissionSource(decision);
@@ -885,12 +969,19 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     long deadline = prechargeClock.millis() + 5_000L;
     var selectedOwner = owner.requireRequestBinding(source, request, deadline);
     var retained = owner.precharge(source, request, selectedOwner, deadline);
-    if (retained != null && retained.accountDenial() != null)
+    if (retained != null && retained.accountDenial() != null) {
       throw new IllegalStateException("Exact retained capacity charge is terminally denied");
+    }
+    if (claimSend
+        && owner.authorizeAccountSend(source, request, selectedOwner, deadline)
+            != net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition
+                .AUTHORIZE_NEW) {
+      throw new IllegalStateException("Expected a newly claimed exact Account send");
+    }
   }
 
-  /** Actual Account commit followed by a controlled selected-owner movement before GS binding. */
-  public OwnerMovementFault commitThenMoveSelectedOwnerForFault(
+  /** Actual Account commit and a test-owned attempt to replace the unsettled selected owner. */
+  public OwnerMovementFault commitBeforeOwnerReplacement(
       net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient client,
       net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request request,
       long deadline) {
@@ -902,25 +993,34 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
             binding.dsl(), coordination, scripts, CLOCK, tags);
     var selected = executionOwner.requireRequestBinding(source, request, deadline);
     executionOwner.precharge(source, request, selected, deadline);
-    var result = client.commit(request, deadline);
+    var result =
+        client.commitWithOwnedSendBoundary(
+            request,
+            deadline,
+            (wall, monotonic) ->
+                executionOwner.claimAccountSend(source, request, selected, wall, monotonic));
     var identity = source.candidate().bindingIdentity();
-    if (binding
-            .dsl()
-            .execute(
-                "UPDATE game_session_region_runtime_status SET executor_fence = executor_fence + 1 WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
-                identity.tenantId(),
-                identity.gameInstanceId(),
-                identity.regionId())
-        != 1)
-      throw new IllegalStateException("Controlled owner movement did not affect the selected row");
     return new OwnerMovementFault(
         result,
-        () -> executionOwner.bind(source, request, result, CLOCK.millis() + 10_000L, selected));
+        () -> {
+          int updated =
+              binding
+                  .dsl()
+                  .execute(
+                      "UPDATE game_session_region_runtime_status SET executor_fence = executor_fence + 1"
+                          + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
+                      identity.tenantId(),
+                      identity.gameInstanceId(),
+                      identity.regionId());
+          if (updated != 1) {
+            throw new AssertionError("Expected the owner replacement to update exactly one row");
+          }
+        });
   }
 
   public record OwnerMovementFault(
       net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Result reservation,
-      Runnable bindOriginal) {}
+      Runnable replaceOwner) {}
 
   /** Read-only images of the isolated fixture's actual admission SQL and Redis state. */
   public java.util.Map<String, String> capacityStateImage() {
@@ -1008,6 +1108,10 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         });
     commands.srem(ascii(candidateInstallation.accountTenantIndexKey()), sessionId);
     commands.srem(ascii(candidateInstallation.tenantIndexKey()), sessionId);
+  }
+
+  public void expirePrivateRegionGrantForFault() {
+    administration.sync().pexpire(ascii(regionInstallation.grant.key()), 0);
   }
 
   public void removeInitialBarrierForFault() {

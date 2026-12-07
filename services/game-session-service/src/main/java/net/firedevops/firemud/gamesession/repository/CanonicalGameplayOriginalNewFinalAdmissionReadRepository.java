@@ -667,13 +667,24 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
   }
 
   private static boolean projectionRevisionMatchesRepair(Record obligation, Record repair) {
-    BigInteger originalProjectionRevision =
-        decimalNullable(repair, "original_projection_inventory_revision");
-    BigInteger expected =
-        originalProjectionRevision == null
-            ? decimal(repair, "completed_inventory_revision")
-            : originalProjectionRevision;
-    return expected.equals(decimal(obligation, "projection_inventory_revision"));
+    return projectionRevisionMatchesRepair(
+        decimalNullable(repair, "original_projection_inventory_revision"),
+        decimal(repair, "inventory_snapshot_revision"),
+        decimal(repair, "completed_inventory_revision"),
+        decimal(obligation, "projection_inventory_revision"));
+  }
+
+  static boolean projectionRevisionMatchesRepair(
+      BigInteger originalProjectionRevision,
+      BigInteger snapshotRevision,
+      BigInteger completedRevision,
+      BigInteger persistedProjectionRevision) {
+    if (originalProjectionRevision != null) {
+      return originalProjectionRevision.equals(persistedProjectionRevision);
+    }
+    return persistedProjectionRevision != null
+        && persistedProjectionRevision.compareTo(snapshotRevision) > 0
+        && persistedProjectionRevision.compareTo(completedRevision) <= 0;
   }
 
   private static void requireNoActiveTransitionAccountControl(Record transition) {

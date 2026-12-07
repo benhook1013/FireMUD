@@ -39,6 +39,7 @@ import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentCorePa
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentExpectedTarget;
 import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorRuntimeReferenceRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorRuntimeReferenceResponse;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.client.CanonicalPreseededActorRuntimeReferenceClient;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionBindingBridgeRedisScriptContribution;
@@ -175,6 +176,202 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
       assertThat(redis.admin().hget(ascii(key), ascii("binding_generation")))
           .containsExactly(ascii("2"));
     }
+  }
+
+  @Test
+  void bindingApplyUsesRedisCutoffBeforeCreatingButPreservesExactReplay() throws Exception {
+    try (RedisFixture redis = RedisFixture.open()) {
+      var owner =
+          new CanonicalGameplayRegionLeaseRedisOwner(
+              redis.ownerClient(), RedisFixture.redisUri(PRINCIPAL, PASSWORD), redis.catalog());
+      var source = source();
+      var identity = runtimeIdentity("instance-a");
+      seedMeta(redis.admin(), source, "1");
+      var grant = owner.acquire(source, 1L, Duration.ofSeconds(30), identity);
+      var status = status(source, grant, identity);
+      var entity = readActualEntityReference().runtimeEntityId();
+      byte[] key =
+          ascii(
+              CanonicalGameplayRegionRedisKeys.sessionBinding(
+                  TENANT_ID, GAME_INSTANCE_ID, REGION_ID, entity.value()));
+      var generation = java.math.BigInteger.ONE;
+      long redisSecond =
+          Long.parseLong(new String(redis.admin().time().getFirst(), StandardCharsets.US_ASCII));
+      long elapsedCutoff = redisSecond * 1_000L - 1L;
+
+      byte[] script;
+      try (var input =
+          getClass()
+              .getClassLoader()
+              .getResourceAsStream("redis/lua/game-session-region-session-binding-bridge.lua")) {
+        script = java.util.Objects.requireNonNull(input).readAllBytes();
+      }
+      byte[] grantKey = ascii(grant.key());
+      byte[][] keys = {
+        grantKey,
+        ascii(CanonicalGameplayRegionRedisKeys.meta(TENANT_ID, GAME_INSTANCE_ID, REGION_ID)),
+        key
+      };
+      byte[] token = redis.admin().get(grantKey);
+      java.util.function.LongUnaryOperator applyWithRedisCutoff =
+          cutoff ->
+              redis
+                  .admin()
+                  .<Long>eval(
+                      script,
+                      io.lettuce.core.ScriptOutputType.INTEGER,
+                      keys,
+                      ascii("gs_region_binding_bridge/v2"),
+                      ascii("APPLY"),
+                      token,
+                      ascii("1"),
+                      ascii(SESSION_ID.toString()),
+                      ascii(generation.toString()),
+                      ascii(Long.toString(cutoff)));
+      assertThat(applyWithRedisCutoff.applyAsLong(elapsedCutoff)).isZero();
+      assertThat(redis.admin().type(key)).isEqualTo("none");
+
+      long positiveCutoff = elapsedCutoff + 10_000L;
+      assertThatThrownBy(() ->
+              owner.applySessionBinding(
+                  grant, status, entity, SESSION_ID.toString(), generation, positiveCutoff))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(redis.admin().type(key)).isEqualTo("none");
+
+      var applicationClock =
+          java.time.Clock.offset(java.time.Clock.systemUTC(), Duration.ofSeconds(30));
+      var appliedCutoffs = new java.util.concurrent.CopyOnWriteArrayList<Long>();
+      var cutoffRecorder = recordApplyCutoffs(appliedCutoffs, ignored -> {});
+      redis.ownerClient().addListener(cutoffRecorder);
+      try {
+        long applyWindowMillis = 2_000L;
+        long applyDeadline = applicationClock.millis() + applyWindowMillis;
+        long redisAfterDeadline = redisTimeMillis(redis.admin());
+        assertThat(applyDeadline).isGreaterThan(redisAfterDeadline + applyWindowMillis + 20_000L);
+        // Spend part of the original window before the owner can translate the deadline.
+        Thread.sleep(250);
+        long redisBeforeApply = redisTimeMillis(redis.admin());
+        owner
+            .forHandoffDeadline(applicationClock, applicationClock.millis() + 4_000L)
+            .applySessionBinding(
+                grant, status, entity, SESSION_ID.toString(), generation, applyDeadline);
+        assertThat(appliedCutoffs).hasSize(1);
+        assertThat(appliedCutoffs.getFirst())
+            .isGreaterThan(redisBeforeApply)
+            .isLessThanOrEqualTo(redisAfterDeadline + applyWindowMillis);
+      } finally {
+        redis.ownerClient().removeListener(cutoffRecorder);
+      }
+      byte[] applied = redis.admin().dump(key);
+      assertThat(applied).isNotNull();
+      assertThat(applyWithRedisCutoff.applyAsLong(elapsedCutoff)).isEqualTo(2L);
+      assertThat(redis.admin().dump(key)).containsExactly(applied);
+      assertThat(redis.admin().pexpiretime(key)).isEqualTo(-1L);
+    }
+  }
+
+  @Test
+  void handoffApplyCreatesTheExactBindingFromAnAbsentPreimage() throws Exception {
+    try (RedisFixture redis = RedisFixture.open()) {
+      var owner =
+          new CanonicalGameplayRegionLeaseRedisOwner(
+              redis.ownerClient(), RedisFixture.redisUri(PRINCIPAL, PASSWORD), redis.catalog());
+      var source = source();
+      var identity = runtimeIdentity("instance-a");
+      seedMeta(redis.admin(), source, "1");
+      var grant = owner.acquire(source, 1L, Duration.ofSeconds(30), identity);
+      var status = status(source, grant, identity);
+      var entity = readActualEntityReference().runtimeEntityId();
+      byte[] key =
+          ascii(
+              CanonicalGameplayRegionRedisKeys.sessionBinding(
+                  TENANT_ID, GAME_INSTANCE_ID, REGION_ID, entity.value()));
+      var generation = java.math.BigInteger.ONE;
+      assertThat(redis.admin().type(key)).isEqualTo("none");
+
+      var applicationClock =
+          java.time.Clock.fixed(java.time.Instant.now().plusSeconds(30), java.time.ZoneOffset.UTC);
+      long handoffMillis = 4_000L;
+      long elapsedMillis = 1_000L;
+      long wallCutoff = applicationClock.millis() + handoffMillis;
+      var tickerNanos = new java.util.concurrent.atomic.AtomicLong();
+      var ticker =
+          new io.grpc.Deadline.Ticker() {
+            @Override
+            public long nanoTime() {
+              return tickerNanos.get();
+            }
+          };
+      var operation =
+          java.util.Objects.requireNonNull(
+                  org.springframework.test.util.ReflectionTestUtils.<OperationDeadline>invokeMethod(
+                      OperationDeadline.class, "testing", ticker))
+              .withWallLimit(applicationClock, wallCutoff);
+      tickerNanos.set(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(elapsedMillis));
+      var boundedOwner = owner.forHandoffDeadline(applicationClock, operation);
+      var appliedCutoffs = new java.util.concurrent.CopyOnWriteArrayList<Long>();
+      var timeSamples = new java.util.concurrent.CopyOnWriteArrayList<Long>();
+      var cutoffRecorder = recordApplyCutoffs(appliedCutoffs, timeSamples::add);
+      redis.ownerClient().addListener(cutoffRecorder);
+      try {
+        boundedOwner.applySessionBindingWithinHandoff(
+            grant, status, entity, SESSION_ID.toString(), generation);
+        assertThat(appliedCutoffs).hasSize(1);
+        assertThat(timeSamples).hasSize(1);
+        // Exactly one second elapsed before dispatch; the wall clock did not move.
+        assertThat(appliedCutoffs.getFirst())
+            .as("handoff APPLY projects the available inherited budget onto Redis TIME")
+            .isBetween(
+                timeSamples.getFirst() + handoffMillis - elapsedMillis - 2,
+                timeSamples.getFirst() + handoffMillis - elapsedMillis);
+      } finally {
+        redis.ownerClient().removeListener(cutoffRecorder);
+      }
+      var readback =
+          owner.readBackSessionBinding(grant, status, entity, SESSION_ID.toString(), generation);
+      assertThat(readback.runtimeEntityId()).isEqualTo(entity);
+      assertThat(readback.sessionId()).isEqualTo(SESSION_ID.toString());
+      assertThat(readback.bindingGeneration()).isEqualTo(generation);
+      assertThat(redis.admin().pexpiretime(key)).isEqualTo(-1L);
+    }
+  }
+
+  private static io.lettuce.core.event.command.CommandListener recordApplyCutoffs(
+      List<Long> appliedCutoffs, java.util.function.LongConsumer recordRedisTime) {
+    return new io.lettuce.core.event.command.CommandListener() {
+      @Override
+      public void commandSucceeded(io.lettuce.core.event.command.CommandSucceededEvent event) {
+        if (event.getCommand().getType() == CommandType.TIME
+            && event.getCommand().getOutput().get() instanceof List<?> stamp
+            && stamp.size() == 2
+            && stamp.get(0) instanceof byte[] seconds
+            && stamp.get(1) instanceof byte[] micros) {
+          recordRedisTime.accept(redisTimeMillis(seconds, micros));
+        }
+      }
+
+      @Override
+      public void commandStarted(io.lettuce.core.event.command.CommandStartedEvent event) {
+        if (event.getCommand().getType() != CommandType.EVALSHA) return;
+        String arguments = event.getCommand().getArgs().toCommandString();
+        if (!arguments.contains("value<APPLY>")) return;
+        String last = arguments.substring(arguments.lastIndexOf(' ') + 1);
+        appliedCutoffs.add(
+            last.matches("value<[0-9]+>")
+                ? Long.parseLong(last.substring("value<".length(), last.length() - 1))
+                : -1L);
+      }
+    };
+  }
+
+  private static long redisTimeMillis(RedisCommands<byte[], byte[]> admin) {
+    var time = admin.time();
+    return redisTimeMillis(time.get(0), time.get(1));
+  }
+
+  private static long redisTimeMillis(byte[] seconds, byte[] micros) {
+    return Long.parseLong(new String(seconds, StandardCharsets.US_ASCII)) * 1000L
+        + Long.parseLong(new String(micros, StandardCharsets.US_ASCII)) / 1000L;
   }
 
   @Test
@@ -512,6 +709,7 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
               .addCommand(CommandType.ACL, CommandKeyword.WHOAMI)
               .addCommand(CommandType.SCRIPT, CommandKeyword.LOAD)
               .addCommand(CommandType.EVALSHA)
+              .addCommand(CommandType.TIME)
               .addCommand(CommandType.TYPE)
               .addCommand(CommandType.PTTL)
               .addCommand(CommandType.GET)
@@ -530,13 +728,17 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
     }
 
     private static RedisClient createClient(String username, String password) {
+      RedisClient client = RedisClient.create(redisUri(username, password));
+      client.setOptions(ClientOptions.builder().autoReconnect(false).build());
+      return client;
+    }
+
+    private static RedisURI redisUri(String username, String password) {
       RedisURI.Builder builder =
           RedisURI.Builder.redis(REDIS.getHost(), REDIS.getMappedPort(PORT))
               .withTimeout(Duration.ofSeconds(3));
       if (username != null) builder.withAuthentication(username, password);
-      RedisClient client = RedisClient.create(builder.build());
-      client.setOptions(ClientOptions.builder().autoReconnect(false).build());
-      return client;
+      return builder.build();
     }
 
     RedisClient ownerClient() {

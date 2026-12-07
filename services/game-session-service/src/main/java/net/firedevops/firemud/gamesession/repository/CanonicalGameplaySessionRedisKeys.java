@@ -100,8 +100,20 @@ public final class CanonicalGameplaySessionRedisKeys {
 
   /** The shard-local original-NEW capacity execution record for one admission attempt. */
   static String capacityExecution(String tenantGameplayTag, java.util.UUID admissionAttemptId) {
+    return capacityKey("capacity-execution", tenantGameplayTag, admissionAttemptId);
+  }
+
+  static String capacityTransferReceipt(
+      String tenantGameplayTag, java.util.UUID admissionAttemptId) {
+    return capacityKey("capacity-transfer-receipt", tenantGameplayTag, admissionAttemptId);
+  }
+
+  private static String capacityKey(
+      String family, String tenantGameplayTag, java.util.UUID admissionAttemptId) {
     CanonicalGameplayTenantGameplayTagRepository.requireCanonicalTag(tenantGameplayTag);
-    return "session:game:capacity-execution:{"
+    return "session:game:"
+        + family
+        + ":{"
         + tenantGameplayTag
         + "}:"
         + java.util.Objects.requireNonNull(admissionAttemptId, "admissionAttemptId");

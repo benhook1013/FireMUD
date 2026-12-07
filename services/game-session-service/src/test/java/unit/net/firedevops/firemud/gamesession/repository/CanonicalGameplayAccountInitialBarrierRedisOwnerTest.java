@@ -1,15 +1,22 @@
 package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
+import io.grpc.Deadline;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisFuture;
 import io.lettuce.core.api.StatefulRedisConnection;
@@ -17,20 +24,201 @@ import io.lettuce.core.api.async.RedisAsyncCommands;
 import io.lettuce.core.codec.ByteArrayCodec;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.time.Clock;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayAccountInitialBarrierRedisScriptContribution;
+import org.jooq.ConnectionProvider;
+import org.jooq.impl.DSL;
+import org.jooq.impl.DefaultConfiguration;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
   private static final String DIGEST = "sha256:" + "a".repeat(64);
+
+  @Test
+  void budgetedTargetReadReturnsAtDeadlineAndRetiresLateJdbcBorrow() throws Exception {
+    var provider = mock(ConnectionProvider.class);
+    var retirer = mock(CanonicalGameplayOriginalNewCapacityExecutionBudget.ConnectionRetirer.class);
+    Connection late = mock(Connection.class);
+    var borrowEntered = new CountDownLatch(1);
+    var allowBorrow = new CountDownLatch(1);
+    when(provider.acquire())
+        .thenAnswer(ignored -> {
+          borrowEntered.countDown();
+          if (!allowBorrow.await(5, TimeUnit.SECONDS)) {
+            throw new IllegalStateException("Controlled JDBC borrow was not released");
+          }
+          return late;
+        });
+    RedisClient redis = mock(RedisClient.class);
+    Clock clock = Clock.systemUTC();
+    var repository =
+        spy(
+            new CanonicalGameplayAccountInitialBarrierInitializerRepository(
+                DSL.using(
+                    new DefaultConfiguration()
+                        .set(new RetiringConnectionProvider(provider, retirer)))));
+    var owner =
+        new CanonicalGameplayAccountInitialBarrierRedisOwner(
+            redis,
+            mock(RedisScriptCatalog.class),
+            repository,
+            mock(CanonicalGameplayTenantGameplayTagRepository.class),
+            mock(CanonicalGameplayProtectedIncarnationReceiver.class));
+    Semaphore permits =
+        (Semaphore)
+            Objects.requireNonNull(
+                ReflectionTestUtils.getField(
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.class, "OPERATIONS"));
+    int maximum = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_IN_FLIGHT_OPERATIONS;
+    var originalDeadline = new java.util.concurrent.atomic.AtomicReference<OperationDeadline>();
+    doAnswer(
+            call -> {
+              CanonicalGameplayOriginalNewCapacityExecutionBudget budget = call.getArgument(0);
+              assertThat(budget.deadline()).isSameAs(originalDeadline.get());
+              return call.callRealMethod();
+            })
+        .when(repository)
+        .forBudget(any());
+    var result =
+        CompletableFuture.supplyAsync(() -> {
+          UUID accountId = UUID.randomUUID();
+          UUID tenantId = UUID.randomUUID();
+          UUID namespaceId = UUID.randomUUID();
+          var deadline =
+              OperationDeadline.start(clock, Long.MAX_VALUE)
+                  .withLimit(Deadline.after(1, TimeUnit.SECONDS));
+          originalDeadline.set(deadline);
+          return owner.verifyCurrentOpenForTarget(
+              accountId, tenantId, namespaceId, clock, deadline);
+        });
+    try {
+      assertThat(borrowEntered.await(2, TimeUnit.SECONDS)).isTrue();
+      assertThatThrownBy(() -> result.get(2, TimeUnit.SECONDS))
+          .hasCauseInstanceOf(
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+      assertThat(permits.availablePermits()).isEqualTo(maximum - 1);
+      verifyNoInteractions(late, redis);
+    } finally {
+      allowBorrow.countDown();
+    }
+    verify(provider, timeout(2_000)).release(late);
+    var order = inOrder(provider, retirer);
+    order.verify(provider).acquire();
+    order.verify(retirer).retire(late);
+    order.verify(provider).release(late);
+    verifyNoInteractions(late, redis);
+    boolean recoveredAllPermits = permits.tryAcquire(maximum, 2, TimeUnit.SECONDS);
+    try {
+      assertThat(recoveredAllPermits).isTrue();
+      assertThat(permits.availablePermits()).isZero();
+    } finally {
+      if (recoveredAllPermits) permits.release(maximum);
+    }
+  }
+
+  @Test
+  void budgetedTargetReadRefusesSpringTransactionBeforeBorrowingJdbc() {
+    var provider = mock(ConnectionProvider.class);
+    RedisClient redis = mock(RedisClient.class);
+    var owner = ownerWithConnectionProvider(provider, redis);
+    Clock clock = Clock.systemUTC();
+    TransactionSynchronizationManager.initSynchronization();
+    try {
+      assertThatThrownBy(() ->
+              owner.verifyCurrentOpenForTarget(
+                  UUID.randomUUID(),
+                  UUID.randomUUID(),
+                  UUID.randomUUID(),
+                  clock,
+                  OperationDeadline.start(clock, Long.MAX_VALUE)))
+          .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class);
+    } finally {
+      TransactionSynchronizationManager.clearSynchronization();
+    }
+    verifyNoInteractions(provider, redis);
+  }
+
+  @Test
+  void budgetedTargetReadChecksPhysicalAutoCommitBeforeReadingSource() throws Exception {
+    var provider = mock(ConnectionProvider.class);
+    Connection transaction = mock(Connection.class);
+    when(provider.acquire()).thenReturn(transaction);
+    when(transaction.getAutoCommit()).thenReturn(false);
+    RedisClient redis = mock(RedisClient.class);
+    var owner = ownerWithConnectionProvider(provider, redis);
+    Clock clock = Clock.systemUTC();
+
+    assertThat(
+            owner.verifyCurrentOpenForTarget(
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                clock,
+                OperationDeadline.start(clock, Long.MAX_VALUE)))
+        .isEqualTo(
+            new CanonicalGameplayAccountInitialOpenProof.Refused(
+                CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE));
+    verify(provider).acquire();
+    verify(transaction).getAutoCommit();
+    verify(provider).release(transaction);
+    verifyNoMoreInteractions(transaction);
+    verifyNoInteractions(redis);
+  }
+
+  private static CanonicalGameplayAccountInitialBarrierRedisOwner ownerWithConnectionProvider(
+      ConnectionProvider provider, RedisClient redis) {
+    return new CanonicalGameplayAccountInitialBarrierRedisOwner(
+        redis,
+        mock(RedisScriptCatalog.class),
+        new CanonicalGameplayAccountInitialBarrierInitializerRepository(
+            DSL.using(new DefaultConfiguration().set(provider))),
+        mock(CanonicalGameplayTenantGameplayTagRepository.class),
+        mock(CanonicalGameplayProtectedIncarnationReceiver.class));
+  }
+
+  private record RetiringConnectionProvider(
+      ConnectionProvider connections,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget.ConnectionRetirer retirer)
+      implements ConnectionProvider,
+          CanonicalGameplayOriginalNewCapacityExecutionBudget.ConnectionRetirer {
+    @Override
+    public Connection acquire() {
+      return connections.acquire();
+    }
+
+    @Override
+    public void release(Connection connection) {
+      connections.release(connection);
+    }
+
+    @Override
+    public void retire(Connection connection) throws SQLException {
+      retirer.retire(connection);
+    }
+  }
 
   @Test
   @SuppressWarnings({"unchecked", "rawtypes"})
@@ -236,9 +424,28 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     verify(commands).evalsha(any(), any(), any(byte[][].class), any(byte[][].class));
   }
 
-  @Test
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "live",
+        "second observation earlier while live",
+        "redis wait",
+        "final wall expiry",
+        "final wall rewind",
+        "first observation expiry",
+        "second observation expiry",
+        "read and close fail"
+      })
   @SuppressWarnings({"unchecked", "rawtypes"})
-  void exactSameOriginalOpenReplayIsReadOnlyAndReturnsCurrentTypedProof() throws Exception {
+  void exactSameOriginalOpenReplayRequiresBothObservationWindows(String phase) throws Exception {
+    boolean expiresDuringReadback = "redis wait".equals(phase);
+    boolean expiresOnWall = "final wall expiry".equals(phase);
+    boolean wallRewinds = "final wall rewind".equals(phase);
+    boolean firstObservationExpires = "first observation expiry".equals(phase);
+    boolean secondObservationExpires = "second observation expiry".equals(phase);
+    boolean secondObservationIsEarlier =
+        secondObservationExpires || "second observation earlier while live".equals(phase);
+    boolean readAndCloseFail = "read and close fail".equals(phase);
     UUID requestId = UUID.randomUUID();
     UUID callerContextId = UUID.randomUUID();
     UUID initializerId = UUID.randomUUID();
@@ -280,12 +487,49 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     when(assignment.tenantGameplayTag()).thenReturn(tag);
     var repository = mock(CanonicalGameplayAccountInitialBarrierInitializerRepository.class);
     when(repository.beginOrRead(any(), any(), any(), any())).thenReturn(snapshot);
-    when(repository.readCurrent(requestId)).thenReturn(snapshot);
     var tenantTags = mock(CanonicalGameplayTenantGameplayTagRepository.class);
     when(tenantTags.assignmentForInitialBarrierTarget(requestId)).thenReturn(assignment);
-    var observation = initialObservation(snapshot);
-    var receiver = mock(CanonicalGameplayProtectedIncarnationReceiver.class);
-    when(receiver.observeForInitialAccountBarrier(requestId)).thenReturn(observation);
+    var beforeReadback = initialObservation(snapshot);
+    var afterReadback = initialObservation(snapshot);
+    var elapsed = new AtomicLong();
+    var wallTime = new AtomicLong(2_100L);
+    Deadline.Ticker ticker =
+        new Deadline.Ticker() {
+          @Override
+          public long nanoTime() {
+            return elapsed.get();
+          }
+        };
+    when(beforeReadback.observationDeadline())
+        .thenReturn(Deadline.after(secondObservationIsEarlier ? 40 : 20, TimeUnit.SECONDS, ticker));
+    when(beforeReadback.expiresAtEpochMillis()).thenReturn(21_000L);
+    when(afterReadback.observationDeadline())
+        .thenReturn(Deadline.after(30, TimeUnit.SECONDS, ticker));
+    when(afterReadback.issuedAtEpochMillis()).thenReturn(2_000L);
+    when(afterReadback.observedAtEpochMillis()).thenReturn(2_100L);
+    var observationClock = mock(Clock.class);
+    when(observationClock.millis()).thenAnswer(ignored -> wallTime.get());
+    var receiver =
+        spy(
+            new CanonicalGameplayProtectedIncarnationReceiver(
+                repository, tenantTags, null, null, observationClock));
+    var readbackCompleted = new AtomicBoolean();
+    doReturn(beforeReadback)
+        .doAnswer(ignored -> {
+          assertThat(readbackCompleted.get()).as("Redis readback completed").isTrue();
+          return afterReadback;
+        })
+        .when(receiver)
+        .observeForInitialAccountBarrier(requestId);
+    when(repository.readCurrent(requestId))
+        .thenReturn(snapshot)
+        .thenAnswer(ignored -> {
+          if (expiresOnWall) wallTime.set(21_000L);
+          if (wallRewinds) wallTime.set(1_999L);
+          if (firstObservationExpires) elapsed.set(TimeUnit.SECONDS.toNanos(20));
+          if (secondObservationExpires) elapsed.set(TimeUnit.SECONDS.toNanos(30));
+          return snapshot;
+        });
 
     var expected =
         CanonicalGameplayAccountInitialBarrierValue.open(
@@ -307,24 +551,90 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     doReturn(future("hash")).when(commands).type(any(byte[].class));
     doReturn(future(-1L)).when(commands).pttl(any(byte[].class));
     doReturn(future(9L)).when(commands).hlen(any(byte[].class));
-    doReturn(future(raw)).when(commands).hgetall(any(byte[].class));
+    var redisReadback = mock(RedisFuture.class);
+    var readbackEntered = new CountDownLatch(1);
+    var releaseReadback = new CountDownLatch(1);
+    var readFailure = new AssertionError("Controlled Redis read failure");
+    var closeFailure = new IllegalStateException("Controlled Redis close failure");
+    if (readAndCloseFail) {
+      doAnswer(
+              ignored -> {
+                throw closeFailure;
+              })
+          .when(connection)
+          .close();
+    }
+    when(redisReadback.get(anyLong(), eq(TimeUnit.MILLISECONDS)))
+        .thenAnswer(ignored -> {
+          readbackEntered.countDown();
+          if (!releaseReadback.await(5, TimeUnit.SECONDS)) {
+            throw new IllegalStateException("Controlled Redis readback was not released");
+          }
+          if (readAndCloseFail) throw readFailure;
+          readbackCompleted.set(true);
+          return raw;
+        });
+    doReturn(redisReadback).when(commands).hgetall(any(byte[].class));
     RedisScriptCatalog catalog = mock(RedisScriptCatalog.class);
     var owner =
         new CanonicalGameplayAccountInitialBarrierRedisOwner(
             redis, catalog, repository, tenantTags, receiver);
 
-    var proof =
-        owner.initializeOnce(
-            original, mock(CanonicalGameplayLoginResult.class), tenantId, namespaceId);
+    var proofFuture =
+        CompletableFuture.supplyAsync(() ->
+            owner.initializeOnce(
+                original, mock(CanonicalGameplayLoginResult.class), tenantId, namespaceId));
+    try {
+      assertThat(readbackEntered.await(2, TimeUnit.SECONDS)).isTrue();
+      assertThat(proofFuture).isNotDone();
+      if (expiresDuringReadback) elapsed.set(TimeUnit.SECONDS.toNanos(20));
+    } finally {
+      releaseReadback.countDown();
+    }
+    if (readAndCloseFail) {
+      assertThatThrownBy(() -> proofFuture.get(5, TimeUnit.SECONDS))
+          .isInstanceOfSatisfying(
+              ExecutionException.class,
+              failure -> {
+                assertThat(failure.getCause()).isSameAs(readFailure);
+                assertThat(readFailure.getSuppressed()).containsExactly(closeFailure);
+              });
+      return;
+    }
+    var proof = proofFuture.get(5, TimeUnit.SECONDS);
 
-    assertThat(proof).isInstanceOf(CanonicalGameplayAccountInitialOpenProof.CurrentOpen.class);
-    var current = (CanonicalGameplayAccountInitialOpenProof.CurrentOpen) proof;
-    assertThat(current.originalRequestId()).isEqualTo(requestId);
-    assertThat(current.sourceControlEpoch()).isEqualTo(BigInteger.valueOf(8));
-    assertThat(current.exactFields()).isEqualTo(expected.fields());
-    verify(repository, org.mockito.Mockito.times(2)).readCurrent(requestId);
+    if (expiresDuringReadback
+        || expiresOnWall
+        || wallRewinds
+        || firstObservationExpires
+        || secondObservationExpires) {
+      assertThat(proof)
+          .isEqualTo(
+              new CanonicalGameplayAccountInitialOpenProof.Refused(
+                  CanonicalGameplayAccountInitialOpenProof.Reason
+                      .PROTECTED_OBSERVATION_UNAVAILABLE));
+    } else {
+      assertThat(proof).isInstanceOf(CanonicalGameplayAccountInitialOpenProof.CurrentOpen.class);
+      var current = (CanonicalGameplayAccountInitialOpenProof.CurrentOpen) proof;
+      assertThat(current.originalRequestId()).isEqualTo(requestId);
+      assertThat(current.sourceControlEpoch()).isEqualTo(BigInteger.valueOf(8));
+      assertThat(current.exactFields()).isEqualTo(expected.fields());
+      assertThat(current.expiresAtEpochMillis()).isEqualTo(21_000L);
+      assertThat(current.observationDeadline())
+          .isSameAs(
+              secondObservationIsEarlier
+                  ? afterReadback.observationDeadline()
+                  : beforeReadback.observationDeadline());
+    }
+    verify(repository, org.mockito.Mockito.times(expiresDuringReadback ? 1 : 2))
+        .readCurrent(requestId);
     verify(repository).beginOrRead(eq(original), any(), eq(tenantId), eq(namespaceId));
     verify(repository, org.mockito.Mockito.times(3)).requireNoAmbientTransaction();
+    var observationOrder = org.mockito.Mockito.inOrder(receiver, commands, redisReadback);
+    observationOrder.verify(receiver).observeForInitialAccountBarrier(requestId);
+    observationOrder.verify(commands).hgetall(any(byte[].class));
+    observationOrder.verify(redisReadback).get(anyLong(), eq(TimeUnit.MILLISECONDS));
+    observationOrder.verify(receiver).observeForInitialAccountBarrier(requestId);
     verify(receiver, org.mockito.Mockito.times(2)).observeForInitialAccountBarrier(requestId);
     verifyNoInteractions(catalog);
     verify(commands).hgetall(any(byte[].class));
@@ -379,9 +689,12 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     when(repository.readCurrent(requestId)).thenReturn(snapshot);
     var tenantTags = mock(CanonicalGameplayTenantGameplayTagRepository.class);
     when(tenantTags.assignmentForInitialBarrierTarget(requestId)).thenReturn(assignment);
-    var observation = initialObservation(snapshot);
+    var beforeReadback = initialObservation(snapshot);
+    var afterReadback = initialObservation(snapshot);
+    when(beforeReadback.observationDeadline()).thenReturn(Deadline.after(20, TimeUnit.SECONDS));
     var receiver = mock(CanonicalGameplayProtectedIncarnationReceiver.class);
-    when(receiver.observeForInitialAccountBarrier(requestId)).thenReturn(observation);
+    when(receiver.observeForInitialAccountBarrier(requestId))
+        .thenReturn(beforeReadback, afterReadback);
 
     var expected =
         CanonicalGameplayAccountInitialBarrierValue.open(
@@ -403,7 +716,8 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     doReturn(future("hash")).when(commands).type(any(byte[].class));
     doReturn(future(-1L)).when(commands).pttl(any(byte[].class));
     doReturn(future(9L)).when(commands).hlen(any(byte[].class));
-    doReturn(future(raw)).when(commands).hgetall(any(byte[].class));
+    var redisReadback = future(raw);
+    doReturn(redisReadback).when(commands).hgetall(any(byte[].class));
     RedisScriptCatalog catalog = mock(RedisScriptCatalog.class);
     var owner =
         new CanonicalGameplayAccountInitialBarrierRedisOwner(
@@ -415,9 +729,15 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     var current = (CanonicalGameplayAccountInitialOpenProof.CurrentOpen) proof;
     assertThat(current.originalRequestId()).isEqualTo(requestId);
     assertThat(current.exactFields()).isEqualTo(expected.fields());
+    assertThat(current.observationDeadline()).isSameAs(beforeReadback.observationDeadline());
     verify(repository).readInstalledOpenForTarget(accountId, tenantId, namespaceId);
     verify(repository, org.mockito.Mockito.times(2)).readCurrent(requestId);
     verify(tenantTags).assignmentForInitialBarrierTarget(requestId);
+    var observationOrder = org.mockito.Mockito.inOrder(receiver, commands, redisReadback);
+    observationOrder.verify(receiver).observeForInitialAccountBarrier(requestId);
+    observationOrder.verify(commands).hgetall(any(byte[].class));
+    observationOrder.verify(redisReadback).get(anyLong(), eq(TimeUnit.MILLISECONDS));
+    observationOrder.verify(receiver).observeForInitialAccountBarrier(requestId);
     verify(receiver, org.mockito.Mockito.times(2)).observeForInitialAccountBarrier(requestId);
     verifyNoInteractions(catalog);
     verify(commands).hgetall(any(byte[].class));
@@ -496,10 +816,11 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     verifyNoInteractions(tenantTags, receiver, redis, catalog);
   }
 
-  @Test
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
   @SuppressWarnings({"unchecked", "rawtypes"})
-  void ambiguousDispatchRetryRequiresExactOpenReadbackBeforeCompletingOriginalReceipt()
-      throws Exception {
+  void ambiguousDispatchRetryRequiresExactOpenReadbackBeforeCompletingOriginalReceipt(
+      boolean attestationChanged) throws Exception {
     UUID requestId = UUID.randomUUID();
     UUID callerContextId = UUID.randomUUID();
     UUID initializerId = UUID.randomUUID();
@@ -568,9 +889,15 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     when(repository.acceptOpenReadback(any(), any())).thenReturn(installed);
     var tenantTags = mock(CanonicalGameplayTenantGameplayTagRepository.class);
     when(tenantTags.assignmentForInitialBarrierTarget(requestId)).thenReturn(assignment);
-    var observation = initialObservation(pending);
+    var beforeReadback = initialObservation(pending);
+    var afterReadback = initialObservation(pending);
+    when(beforeReadback.observationDeadline()).thenReturn(Deadline.after(20, TimeUnit.SECONDS));
+    if (attestationChanged) {
+      when(afterReadback.acceptedAttestationDigest()).thenReturn("sha256:" + "b".repeat(64));
+    }
     var receiver = mock(CanonicalGameplayProtectedIncarnationReceiver.class);
-    when(receiver.observeForInitialAccountBarrier(requestId)).thenReturn(observation);
+    when(receiver.observeForInitialAccountBarrier(requestId))
+        .thenReturn(beforeReadback, afterReadback);
 
     var expected =
         CanonicalGameplayAccountInitialBarrierValue.open(
@@ -592,7 +919,8 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     doReturn(future("hash")).when(commands).type(any(byte[].class));
     doReturn(future(-1L)).when(commands).pttl(any(byte[].class));
     doReturn(future(9L)).when(commands).hlen(any(byte[].class));
-    doReturn(future(raw)).when(commands).hgetall(any(byte[].class));
+    var redisReadback = future(raw);
+    doReturn(redisReadback).when(commands).hgetall(any(byte[].class));
     RedisScriptCatalog catalog = mock(RedisScriptCatalog.class);
     var owner =
         new CanonicalGameplayAccountInitialBarrierRedisOwner(
@@ -602,12 +930,36 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
         owner.initializeOnce(
             original, mock(CanonicalGameplayLoginResult.class), tenantId, namespaceId);
 
+    if (attestationChanged) {
+      assertThat(proof)
+          .isEqualTo(
+              new CanonicalGameplayAccountInitialOpenProof.Refused(
+                  CanonicalGameplayAccountInitialOpenProof.Reason
+                      .PROTECTED_OBSERVATION_UNAVAILABLE));
+      verify(repository, org.mockito.Mockito.never()).acceptOpenReadback(any(), any());
+      verify(commands).hgetall(any(byte[].class));
+      verify(commands, org.mockito.Mockito.never())
+          .evalsha(any(), any(), any(byte[][].class), any(byte[][].class));
+      return;
+    }
     assertThat(proof).isInstanceOf(CanonicalGameplayAccountInitialOpenProof.CurrentOpen.class);
     var current = (CanonicalGameplayAccountInitialOpenProof.CurrentOpen) proof;
     assertThat(current.originalRequestId()).isEqualTo(requestId);
     assertThat(current.exactFields()).isEqualTo(expected.fields());
-    verify(repository).acceptOpenReadback(eq(requestId), any());
+    assertThat(current.observationDeadline()).isSameAs(beforeReadback.observationDeadline());
     verify(repository).readCurrent(requestId);
+    var observationOrder =
+        org.mockito.Mockito.inOrder(receiver, commands, redisReadback, repository);
+    observationOrder.verify(receiver).observeForInitialAccountBarrier(requestId);
+    observationOrder.verify(commands).hgetall(any(byte[].class));
+    observationOrder.verify(redisReadback).get(anyLong(), eq(TimeUnit.MILLISECONDS));
+    observationOrder.verify(receiver).observeForInitialAccountBarrier(requestId);
+    var persisted =
+        org.mockito.ArgumentCaptor.forClass(
+            CanonicalGameplayAccountInitialBarrierRedisOwner.Readback.class);
+    observationOrder.verify(repository).acceptOpenReadback(eq(requestId), persisted.capture());
+    assertThat(persisted.getValue().beforeIncarnation()).isSameAs(beforeReadback);
+    assertThat(persisted.getValue().afterIncarnation()).isSameAs(afterReadback);
     verify(receiver, org.mockito.Mockito.times(2)).observeForInitialAccountBarrier(requestId);
     verifyNoInteractions(catalog);
     verify(commands).hgetall(any(byte[].class));
@@ -676,6 +1028,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     when(observation.issuedAtEpochMillis()).thenReturn(1_000L);
     when(observation.observedAtEpochMillis()).thenReturn(1_100L);
     when(observation.expiresAtEpochMillis()).thenReturn(31_000L);
+    when(observation.observationDeadline()).thenReturn(Deadline.after(30, TimeUnit.SECONDS));
     return observation;
   }
 
