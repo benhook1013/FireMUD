@@ -2926,7 +2926,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       assertThat(redis.aclWhoami()).isEqualTo("gamesession_coord_app");
       var descriptor = proof.scripts.require("game-session.region-transfer-receipt.v1");
       String sha;
-      try (var script = getClass().getClassLoader().getResourceAsStream(descriptor.resourcePath())) {
+      try (var script =
+          getClass().getClassLoader().getResourceAsStream(descriptor.resourcePath())) {
         assertThat(script).isNotNull();
         sha = redis.scriptLoad(script.readAllBytes());
       }
