@@ -987,6 +987,12 @@ final class CanonicalGameplayRegionLeaseOwner {
       transferTopologyCandidate = terminal.topologyCandidate();
       transferSource = terminal.committedSource();
     }
+    // A recovered installation did not renew its lease. Limit verification and return to
+    // the expiry of this exact grant, not only to the new operation or transfer proof.
+    if (installedForGrant) {
+      verificationDeadline =
+          redisOwner.forHandoffDeadline(clock, verificationDeadline).requireCurrentDeadline(grant);
+    }
     // Empty advances have no transfer receipt and still require the exact installed timeline.
     return verifyInstallation(
         bindingInventory,
@@ -1221,8 +1227,8 @@ final class CanonicalGameplayRegionLeaseOwner {
     var recovered =
         transfer
             .owner()
-            .recoverCompleted(
-                transfer.id(), grant.ownerInstanceId(), grant.tokenCorrelation(), budget);
+            .recheckCommittedSuccessor(
+                transfer.id(), grant.ownerInstanceId(), grant.tokenCorrelation(), budget, observed);
     requireCurrentSuccessorOwnerStatus(installation.source, observed, recovered.status());
     redisOwner
         .forHandoffDeadline(clock, recovered.freshness())
@@ -1798,10 +1804,12 @@ final class CanonicalGameplayRegionLeaseOwner {
   }
 
   private CanonicalGameplayRegionLeaseRedisOwner redisForBridgeRead(BridgeContext context) {
-    return redisOwner.requiresHeldTransport()
-        ? redisOwner.forHandoffDeadline(
-            clock, Objects.requireNonNull(context.grantDeadline(), "held bridge deadline"))
-        : redisOwner;
+    var deadline = context.grantDeadline();
+    if (deadline != null) {
+      return redisOwner.forHandoffDeadline(clock, deadline);
+    }
+    if (redisOwner.requiresHeldTransport()) throw unavailable();
+    return redisOwner;
   }
 
   RegionBridgePreimage probeRegionSessionBinding(
@@ -1885,7 +1893,7 @@ final class CanonicalGameplayRegionLeaseOwner {
       CanonicalGameplayRegionRuntimeStatus currentStatus,
       CanonicalGameplayRuntimeActorReference reference) {
     BridgeContext context = currentBridgeContext(installation);
-    if (!context.status.equals(currentStatus)) throw unavailable();
+    requireCurrentSuccessorOwnerStatus(context.source, currentStatus, context.status);
     return redisForBridgeRead(context)
         .readBackSessionBinding(
             installation.grant,
@@ -1904,8 +1912,7 @@ final class CanonicalGameplayRegionLeaseOwner {
     requireOwnedContext(installation, context);
     BridgeContext finalContext = currentBridgeContext(installation);
     requireOwnedContext(installation, finalContext);
-    if (!context.status.equals(finalContext.status)
-        || !context.source.equals(finalContext.source)
+    if (!context.source.equals(finalContext.source)
         || !CanonicalGameplayRegionBindingBridgeProofs.worldSourceDigest(
                 installation.worldRequest, context.resolvedRegion)
             .equals(
@@ -1913,6 +1920,7 @@ final class CanonicalGameplayRegionLeaseOwner {
                     installation.worldRequest, finalContext.resolvedRegion))) {
       throw unavailable();
     }
+    requireCurrentSuccessorOwnerStatus(finalContext.source, context.status, finalContext.status);
     java.util.function.Function<
             CanonicalGameplayBindingInventoryRepository,
             CanonicalGameplayBindingInventoryRepository.RegionBridgeAcknowledgement>

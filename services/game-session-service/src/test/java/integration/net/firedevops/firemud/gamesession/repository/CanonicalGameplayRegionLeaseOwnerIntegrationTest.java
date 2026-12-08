@@ -1148,7 +1148,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
               CanonicalGameplayRegionRedisKeys.meta(ACCOUNT_ID, CHARACTER_ID, CANONICAL_REGION_ID));
       byte[][] keys = {leaseKey, metaKey};
       byte[][] arguments = {
-        ascii("gs_region_timeline_init/v3"),
+        ascii("gs_region_timeline_init/v4"),
         ascii("INITIALIZE"),
         ascii("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
         ascii("1"),
@@ -1157,6 +1157,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
         ascii("30000"),
         ascii("-1"),
         ascii("1"),
+        ascii("1"),
         ascii("1")
       };
       Long expired = redis.admin().eval(script, ScriptOutputType.INTEGER, keys, arguments);
@@ -1164,27 +1165,29 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       assertThat(redis.admin().type(leaseKey)).isEqualTo("none");
       assertThat(redis.admin().type(metaKey)).isEqualTo("none");
 
-      arguments[9] = ascii("9007199254740993");
+      arguments[10] = ascii("9007199254740993");
       Long unrepresentable = redis.admin().eval(script, ScriptOutputType.INTEGER, keys, arguments);
       assertThat(unrepresentable).isEqualTo(-1L);
       assertThat(redis.admin().type(leaseKey)).isEqualTo("none");
       assertThat(redis.admin().type(metaKey)).isEqualTo("none");
 
       long submittedDeadline = redisTimeMillis(redis.admin()) + 10_000L;
-      arguments[9] = ascii(Long.toString(submittedDeadline));
+      long frozenExpiry = submittedDeadline - 2_000L;
+      arguments[8] = ascii(Long.toString(frozenExpiry));
+      arguments[10] = ascii(Long.toString(submittedDeadline));
       Long initialized = redis.admin().eval(script, ScriptOutputType.INTEGER, keys, arguments);
       assertThat(initialized).isEqualTo(1L);
       assertThat(redis.admin().pttl(leaseKey)).isPositive();
-      assertThat(redis.admin().pexpiretime(leaseKey))
-          .isPositive()
-          .isLessThanOrEqualTo(submittedDeadline);
+      assertThat(redis.admin().pexpiretime(leaseKey)).isEqualTo(frozenExpiry);
       assertThat(redis.admin().pttl(metaKey)).isEqualTo(-1L);
 
       byte[] retainedMeta = redis.admin().dump(metaKey);
       assertThat(redis.admin().pexpire(leaseKey, 0)).isTrue();
       arguments[2] = ascii("dddddddd-dddd-4ddd-8ddd-dddddddddddd");
-      arguments[8] = ascii("0");
-      arguments[9] = ascii(Long.toString(redisTimeMillis(redis.admin()) + 10_000L));
+      arguments[9] = ascii("0");
+      String retryCutoff = Long.toString(redisTimeMillis(redis.admin()) + 10_000L);
+      arguments[8] = ascii(retryCutoff);
+      arguments[10] = ascii(retryCutoff);
       Long retainedWithoutLease =
           redis.admin().eval(script, ScriptOutputType.INTEGER, keys, arguments);
       assertThat(retainedWithoutLease).isZero();

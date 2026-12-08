@@ -272,6 +272,7 @@ final class HandoffRedisDialer {
         closing,
         bootstrap;
     private boolean closeStarted, channelClosed, shutdownStarted, shutdownSucceeded, unknown;
+    private boolean channelSlotHeld;
 
     private Attempt(RedisURI uri, InetSocketAddress address, Deadline cutoff) {
       this.uri = uri;
@@ -303,10 +304,10 @@ final class HandoffRedisDialer {
         warnSlotsExhausted("channel", CHANNEL_WARNING_AT);
         throw new IllegalStateException("held Redis channel unavailable");
       }
-      disposed.thenRun(REDIS_CHANNEL_SLOTS::release);
+      channelSlotHeld = true;
       if (cutoff.isExpired()) {
         closing = true;
-        disposed.complete(null);
+        completeProvenDisposal();
         throw new IllegalStateException("held Redis setup expired");
       }
       started = true;
@@ -315,7 +316,7 @@ final class HandoffRedisDialer {
       } catch (RuntimeException | Error refusal) {
         // Worker must pass the same monitor before calling submit. Fence any late worker.
         closing = true;
-        disposed.complete(null);
+        completeProvenDisposal();
         throw refusal;
       }
     }
@@ -368,7 +369,7 @@ final class HandoffRedisDialer {
       ready.completeExceptionally(new IllegalStateException("attempt closed"));
       if (!submissionClaimed) {
         // Fence entry under the same monitor. A queued worker has not reached the driver.
-        disposed.complete(null);
+        completeProvenDisposal();
       } else {
         afterProgress();
       }
@@ -423,7 +424,17 @@ final class HandoffRedisDialer {
         AttemptClient ownedClient = client;
         Thread.ofVirtual().start(() -> shutdownAttempt(ownedClient));
       }
-      if (!unknown && shutdownSucceeded && (!bootstrap || channelClosed)) disposed.complete(null);
+      if (!unknown && shutdownSucceeded && (!bootstrap || channelClosed)) completeProvenDisposal();
+    }
+
+    // Call under this attempt's monitor, only after an existing disposal proof.
+    // Observers may run inline on completion, so return custody before publishing it.
+    private void completeProvenDisposal() {
+      if (channelSlotHeld) {
+        channelSlotHeld = false;
+        REDIS_CHANNEL_SLOTS.release();
+      }
+      disposed.complete(null);
     }
 
     private void shutdownAttempt(AttemptClient ownedClient) {

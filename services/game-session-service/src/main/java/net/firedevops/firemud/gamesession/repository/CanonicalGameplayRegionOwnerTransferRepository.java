@@ -1446,7 +1446,14 @@ final class CanonicalGameplayRegionOwnerTransferRepository
       if (!Arrays.equals(canonical, result.canonicalBytes())) throw unavailable();
       return result;
     } catch (RuntimeException invalid) {
-      throw unavailable();
+      // Parser messages can contain retained values; preserve only the category and stack frames.
+      var diagnostic =
+          new IllegalStateException(
+              "Retained execution decoding failed (" + invalid.getClass().getSimpleName() + ")");
+      diagnostic.setStackTrace(invalid.getStackTrace());
+      var held = unavailable();
+      held.initCause(diagnostic);
+      throw held;
     }
   }
 

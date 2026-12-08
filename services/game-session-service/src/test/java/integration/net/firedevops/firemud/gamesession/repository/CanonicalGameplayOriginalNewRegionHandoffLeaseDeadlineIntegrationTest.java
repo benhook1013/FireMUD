@@ -447,15 +447,35 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
             .close();
       }
       var worker = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
-      try (AutoCloseable shutdown =
-          () -> {
-            worker.shutdownNow();
-            assertThat(worker.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS))
-                .as("bounded SQL observation caller termination")
-                .isTrue();
-          }) {
+      var observationStarted = new java.util.concurrent.atomic.AtomicBoolean();
+      var observationReleased = new java.util.concurrent.CompletableFuture<Void>();
+      // Close in reverse order: undo the blocker, stop the caller, then drain its SQL scope.
+      try (AutoCloseable drain =
+              () -> {
+                if (observationStarted.get()) observationReleased.get(5, TimeUnit.SECONDS);
+              };
+          AutoCloseable shutdown =
+              () -> {
+                worker.shutdownNow();
+                assertThat(worker.awaitTermination(5, TimeUnit.SECONDS))
+                    .as("bounded SQL observation caller termination")
+                    .isTrue();
+              }) {
         var pending =
-            worker.submit(() -> receiver.observeForRegionOwnerTransfer(transferId, 0, deadline()));
+            worker.submit(
+                () -> {
+                  long observationDeadline = deadline();
+                  observationStarted.set(true);
+                  return CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
+                      CLOCK,
+                      observationDeadline,
+                      budget ->
+                          repository.withinAdmitted(
+                              budget,
+                              admitted ->
+                                  receiver.observeForRegionOwnerTransfer(transferId, 0, admitted)),
+                      () -> observationReleased.complete(null));
+                });
         try (AutoCloseable cancel = () -> pending.cancel(true);
             AutoCloseable rollback = blocker::rollback) {
           var observation = pending.get(5, java.util.concurrent.TimeUnit.SECONDS);

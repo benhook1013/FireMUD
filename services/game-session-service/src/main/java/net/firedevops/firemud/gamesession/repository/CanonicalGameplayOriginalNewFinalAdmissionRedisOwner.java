@@ -107,7 +107,9 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
           argument("issuerPayloadBytes"),
           argument("capacityExecutionBytes"),
           argument("capacityAction"),
-          argument("capacityExecutionDigest"));
+          argument("capacityExecutionDigest"),
+          argument("finalAdmissionAtMillis"),
+          argument("finalContinuityExpiresAtMillis"));
   private static final List<RedisScriptDescriptor.OutcomeSpec> EXPECTED_OUTCOMES =
       List.of(
           outcome(
@@ -1066,6 +1068,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
                       accountJson,
                       issuerJson,
                       wireDeadline,
+                      0L,
+                      0L,
                       issuerPayload,
                       execution,
                       "INSTALL",
@@ -1517,9 +1521,19 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       // Receipt/FINAL readback uses the operation. This child bounds only dispatch.
       requireNonReconnecting(connection);
       OperationDeadline cutoff = mutationDeadline.get();
+      // Use the admitted sample on the same connection to freeze FINAL's stored times.
+      var sampledRedisMillis = new java.util.concurrent.atomic.AtomicLong();
       long wireDeadlineMillis =
           cutoff.toRedisCutoffWithBudget(
-              clock, sampled -> redisTimeMillis(boundedTo(sampled).awaitCommand(commands::time)));
+              clock,
+              sampled -> {
+                long redisNow = redisTimeMillis(boundedTo(sampled).awaitCommand(commands::time));
+                sampledRedisMillis.set(redisNow);
+                return redisNow;
+              });
+      long finalAdmissionAtMillis = "FINAL".equals(action) ? sampledRedisMillis.get() : 0L;
+      long finalContinuityExpiresAtMillis =
+          "FINAL".equals(action) ? Math.addExact(finalAdmissionAtMillis, durationMillis) : 0L;
       if (beforeMutation != null) beforeMutation.run();
       if (cutoff.isExpiredIncludingWallCutoff(clock)) throw unavailable();
       return executeLoaded(
@@ -1535,6 +1549,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
           accountJson,
           issuerJson,
           wireDeadlineMillis,
+          finalAdmissionAtMillis,
+          finalContinuityExpiresAtMillis,
           issuerPayload,
           execution,
           action,
@@ -1567,6 +1583,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       byte[] accountJson,
       byte[] issuerJson,
       long wireDeadlineMillis,
+      long finalAdmissionAtMillis,
+      long finalContinuityExpiresAtMillis,
       byte[] issuerPayload,
       OriginalNewCapacityExecution execution,
       String action,
@@ -1597,7 +1615,9 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
               issuerPayload,
               execution.canonicalBytes(),
               ascii(action),
-              ascii(execution.digest()));
+              ascii(execution.digest()),
+              ascii(Long.toString(finalAdmissionAtMillis)),
+              ascii(Long.toString(finalContinuityExpiresAtMillis)));
         }));
   }
 

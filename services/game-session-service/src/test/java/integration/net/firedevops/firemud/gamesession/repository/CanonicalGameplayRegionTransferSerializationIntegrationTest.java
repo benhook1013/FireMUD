@@ -1222,6 +1222,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
   void rawTransferChildInsertSerializesWithCompletionAcrossCurrentAndOlderSnapshots()
       throws Exception {
     try (var proof = new TransferSqlProof();
+        var olderSnapshotSource = boundedWorkerDataSource(proof);
         ExecutorService executor = Executors.newFixedThreadPool(2)) {
       proof.seedUndeliveredDispatch(proof.execution);
       UUID transferId = proof.begin();
@@ -1254,7 +1255,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       Future<String> oldSnapshotCompletion =
           executor.submit(() ->
               sqlStateOf(() ->
-                  proof.sql.transaction(configuration -> {
+                  DSL.using(olderSnapshotSource, SQLDialect.POSTGRES).transaction(configuration -> {
                     DSLContext tx = DSL.using(configuration);
                     tx.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
                     tx.fetchSingle(

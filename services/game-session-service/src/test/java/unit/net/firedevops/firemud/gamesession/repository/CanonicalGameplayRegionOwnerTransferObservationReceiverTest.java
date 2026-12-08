@@ -37,7 +37,7 @@ import tools.jackson.databind.json.JsonMapper;
 
 /** Real RSA verification with controlled local signing custody, not deployed attestor proof. */
 class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
-  private static final String SCHEMA = "firemud.gs.protected-region-owner-transfer-read/v1";
+  private static final String SCHEMA = "firemud.gs.protected-region-owner-transfer-read/v2";
   private static final String ACCOUNT_SCHEMA = "firemud.gs.protected-incarnation-read/v1";
   private static final String INITIAL_SCHEMA =
       "firemud.gs.protected-initial-account-barrier-read/v1";
@@ -53,6 +53,18 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
   private static final long NOW = 1_794_355_200_000L;
   private static final JsonMapper JSON = JsonMapper.builder().build();
   private static final KeyPair KEYS = controlledKeys();
+
+  @Test
+  void verifiesExactPositiveInt64TransferIdentityBeyondJsonSafeIntegers() {
+    long fence = Long.MAX_VALUE;
+    long epoch = 9_007_199_254_740_993L;
+    var fixture = new Fixture("game-session-original", "FROZEN", null, fence, epoch);
+
+    var context = fixture.observe(NOW + 500L).regionOwnerTransferContext();
+
+    assertThat(context.oldRegionOwnerFence()).isEqualTo(fence);
+    assertThat(context.regionEpoch()).isEqualTo(epoch);
+  }
 
   @Test
   void verifiesExactFrozenItemTwiceWithRealSignatureAndCapsAtOperationDeadline() {
@@ -1031,6 +1043,11 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
     }
 
     private Fixture(String ownerId, String controlState, String completionDigest) {
+      this(ownerId, controlState, completionDigest, 7L, 11L);
+    }
+
+    private Fixture(
+        String ownerId, String controlState, String completionDigest, long fence, long epoch) {
       UUID tenant = UUID.randomUUID();
       original =
           new CanonicalGameplayRegionOwnerTransferObservationSource.Context(
@@ -1039,11 +1056,11 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
               TRANSFER_INTENT_DIGEST,
               FROZEN_SOURCE_DIGEST,
               ownerId,
-              7L,
+              fence,
               tenant,
               UUID.randomUUID(),
               UUID.randomUUID(),
-              11L,
+              epoch,
               UUID.randomUUID(),
               UUID.randomUUID(),
               UUID.randomUUID(),
@@ -1243,10 +1260,10 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
       owner.put("transferIntentDigest", c.transferIntentDigest());
       owner.put("frozenSourceDigest", c.frozenSourceDigest());
       owner.put("oldRegionOwnerId", c.oldRegionOwnerId());
-      owner.put("oldRegionOwnerFence", c.oldRegionOwnerFence());
+      owner.put("oldRegionOwnerFence", Long.toString(c.oldRegionOwnerFence()));
       owner.put("gameInstanceId", c.gameInstanceId().toString());
       owner.put("regionId", c.regionId().toString());
-      owner.put("regionEpoch", c.regionEpoch());
+      owner.put("regionEpoch", Long.toString(c.regionEpoch()));
       owner.put("transitionId", c.transitionId().toString());
       owner.put("requestId", c.requestId().toString());
       owner.put("accountId", c.accountId().toString());

@@ -392,7 +392,7 @@ Packet 2 historical-alias rule: `MS-AA-TOKEN-REVOCATION` is a superseded service
 
 `AUTH-02` was first reviewed and revised on 2026-07-18. Its further narrow revision on 2026-11-01 aligns ADR 0021 with the already accepted `AUTH-06` / ADR 0025 enrollment-only rule; it clarifies no other target decision and is not blanket acceptance of unrelated changes. The User’s exact resolution was: “Keep existing members’ access; block new joins/reactivation only.” Accordingly, `allowPublicJoin=false` blocks a required public-production join or `INACTIVE` restoration; an existing `ACTIVE` member must still pass every independent current admission gate. Immutable source: Overseer call `call_f17cf625f7d549abaf2e36bb25fd38df`, message `msg_9a1ec39e854b957746daeb6546528fc3`, timestamp `2026-11-01T01:13:36Z`.
 
-`REDIS-04` was reviewed and revised on 2026-07-20. The human owner approved a narrow amendment on 2026-12-06: Redis `TIME` may only refuse an operation at or after its declared cutoff before any mutation. The amendment does not authorize clock-selected writes or activation. See [ADR 0084’s Decision Record](../../architecture/decisions/adr-0084-evidence-scoped-redis-lua-compatibility.md#decision-record).
+- [x] `REDIS-07` — `accepted` on 2026-12-06; the human product and architecture owner approved Redis `TIME` only to refuse late writes before any mutation, with no authorization to change what is written or to activate a feature; [ADR 0187](../../architecture/decisions/adr-0187-redis-time-for-late-write-refusal-only.md)
 
 ### Allocation Notes
 

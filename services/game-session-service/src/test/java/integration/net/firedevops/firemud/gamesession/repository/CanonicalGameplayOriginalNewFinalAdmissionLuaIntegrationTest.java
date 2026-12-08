@@ -214,7 +214,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
   }
 
   @Test
-  void firstCasStoresServerTimesAndExactReplayPreservesEveryPostimage() throws Exception {
+  void firstCasStoresSubmittedTimesAndExactReplayPreservesEveryPostimage() throws Exception {
     ScriptCase testCase = seed();
     Map<String, byte[]> accountFields = accountPhysicalFields();
     Map<String, byte[]> issuerFields = issuerPhysicalFields();
@@ -225,7 +225,14 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
     var finalizedNode = JSON.readTree(new String(finalized, StandardCharsets.UTF_8));
     long admissionAt = Long.parseLong(finalizedNode.get("admissionAt").stringValue());
     long continuity = Long.parseLong(finalizedNode.get("continuityBindingExpiresAt").stringValue());
-    assertThat(admissionAt).isPositive();
+    assertThat(admissionAt)
+        .isEqualTo(Long.parseLong(new String(testCase.arguments()[19], StandardCharsets.US_ASCII)));
+    assertThat(continuity)
+        .isEqualTo(Long.parseLong(new String(testCase.arguments()[20], StandardCharsets.US_ASCII)));
+    assertThat(admin.hget(ascii(testCase.keys()[6]), ascii("admissionAt")))
+        .containsExactly(testCase.arguments()[19]);
+    assertThat(admin.hget(ascii(testCase.keys()[6]), ascii("continuityExpiresAt")))
+        .containsExactly(testCase.arguments()[20]);
     assertThat(continuity - admissionAt).isEqualTo(DURATION_MILLIS);
     assertThat(admin.pttl(ascii(testCase.keys()[0]))).isEqualTo(-1L);
     assertThat(admin.get(ascii(testCase.keys()[1]))).containsExactly(testCase.arguments()[9]);
@@ -762,7 +769,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
           issuerBarrierKey,
           "session:game:capacity-execution:{" + TAG + "}:" + ATTEMPT
         };
-    long now = System.currentTimeMillis();
+    long now = redisTimeMillis();
     Map<String, Object> lease = leaseEvidence(now + 60_000L);
     Map<String, Object> candidate = candidate(lease);
     byte[] candidateBytes = canonicalBytes(candidate);
@@ -804,7 +811,9 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
           ISSUER_PAYLOAD.clone(),
           capacityBytes,
           ascii("FINAL"),
-          ascii(capacityDigest)
+          ascii(capacityDigest),
+          ascii(Long.toString(now)),
+          ascii(Long.toString(now + DURATION_MILLIS))
         };
 
     admin.set(ascii(sessionKey), candidateBytes);
@@ -850,6 +859,10 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
   private static ScriptCase action(ScriptCase source, String action) {
     byte[][] arguments = source.arguments().clone();
     arguments[17] = ascii(action);
+    if (!"FINAL".equals(action)) {
+      arguments[19] = ascii("0");
+      arguments[20] = ascii("0");
+    }
     if ("FENCE".equals(action)) arguments[15] = fenceDispatchId(source);
     return new ScriptCase(source.keys(), arguments);
   }
@@ -1002,6 +1015,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
     var capacity = new LinkedHashMap<>(capacity(expiresAt));
     byte[][] args = original.arguments().clone();
     args[14] = ascii(Long.toString(operationDeadline));
+    args[19] = ascii(Long.toString(redisNow));
+    args[20] = ascii(Long.toString(redisNow + DURATION_MILLIS));
     args[16] = canonicalBytes(capacity);
     String digest = "sha256:" + HexFormatHolder.sha256(args[16]);
     args[18] = ascii(digest);
@@ -1169,7 +1184,11 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
     byte[][] keyBytes = new byte[testCase.keys().length][];
     for (int index = 0; index < keyBytes.length; index++)
       keyBytes[index] = ascii(testCase.keys()[index]);
-    return owner.evalsha(sha, ScriptOutputType.INTEGER, keyBytes, testCase.arguments());
+    byte[][] arguments =
+        sha.equals(preFenceScriptSha)
+            ? java.util.Arrays.copyOf(testCase.arguments(), 19)
+            : testCase.arguments();
+    return owner.evalsha(sha, ScriptOutputType.INTEGER, keyBytes, arguments);
   }
 
   private RedisClient createClient(String username, String password) {

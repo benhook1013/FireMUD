@@ -43,7 +43,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
   private static final String INITIAL_OBSERVATION_SCHEMA =
       "firemud.gs.protected-initial-account-barrier-read/v1";
   private static final String REGION_OWNER_TRANSFER_OBSERVATION_SCHEMA =
-      "firemud.gs.protected-region-owner-transfer-read/v1";
+      "firemud.gs.protected-region-owner-transfer-read/v2";
   private static final String INCARNATION_BINDING_SCHEMA =
       "firemud.gs.protected-incarnation-binding/v1";
   private static final Pattern KEY_ID = Pattern.compile("[A-Za-z0-9_-]{1,64}");
@@ -677,10 +677,9 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
       requireText(owner, "transferIntentDigest", transfer.transferIntentDigest());
       requireText(owner, "frozenSourceDigest", transfer.frozenSourceDigest());
       requireText(owner, "oldRegionOwnerId", transfer.oldRegionOwnerId());
-      if (requiredPositiveLong(owner, "oldRegionOwnerFence") != transfer.oldRegionOwnerFence()
-          || requiredPositiveLong(owner, "regionEpoch") != transfer.regionEpoch()) {
-        throw new ObservationRejectedException("Protected transfer owner fence or epoch differs");
-      }
+      // The source context already enforces positive int64; match its canonical decimal exactly.
+      requireText(owner, "oldRegionOwnerFence", Long.toString(transfer.oldRegionOwnerFence()));
+      requireText(owner, "regionEpoch", Long.toString(transfer.regionEpoch()));
       requireText(owner, "gameInstanceId", transfer.gameInstanceId().toString());
       requireText(owner, "regionId", transfer.regionId().toString());
       requireText(owner, "transitionId", transfer.transitionId().toString());

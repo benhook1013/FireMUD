@@ -944,9 +944,12 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     } finally {
       logger.detachAppender(events);
       events.stop();
-      dialer.shutdown().get(3, TimeUnit.SECONDS);
-      // Only the injected pre-cancelled future was used; there is no real resolver or socket.
-      if (resolverSlots.availablePermits() == originalPermits - 1) resolverSlots.release();
+      try {
+        dialer.shutdown().get(3, TimeUnit.SECONDS);
+      } finally {
+        // Only the injected pre-cancelled future was used; there is no real resolver or socket.
+        if (resolverSlots.availablePermits() == originalPermits - 1) resolverSlots.release();
+      }
     }
   }
 

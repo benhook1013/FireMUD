@@ -25,7 +25,8 @@ Evidence-scoped Lua compatibility is accepted target state. Registry coverage, c
 - Human review date: 2026-07-20
 - Human review disposition: Revised
 - Review source: `REDIS-04`
-- Refusal-only cutoff amendment: approved by the FireMUD human product and architecture owner on 2026-12-06. This amendment permits only a pre-write `TIME` refusal, not clock-selected mutation or activation.
+
+The historical decision below is amended by [ADR 0187](./adr-0187-redis-time-for-late-write-refusal-only.md) only for the pre-write late-refusal guard.
 
 ## Context
 
@@ -35,9 +36,7 @@ Compatibility must be defined by the callers and payloads that can actually coex
 
 ## Decision
 
-Every Redis Lua script determines its writes from its declared `KEYS`, `ARGV`, and current Redis state. It does not derive correctness behavior from randomness, process-local state, completion order, or undeclared external input.
-
-A script may read Redis `TIME` only before any write to reject an invocation that has reached or passed its declared cutoff. This guard returns an explicit no-mutation outcome. It must not choose between mutations, derive a key or stored value, extend a deadline, or turn an otherwise refused operation into an eligible one. Redis 7 and later replicate script effects: replicas and AOF replay the resulting writes rather than rerunning the Lua clock read. Replication semantics do not establish clock agreement, continuity across failover, or durability. [Redis scripting documentation: replicating commands instead of scripts](https://redis.io/docs/latest/develop/programmability/eval-intro/#replicating-commands-instead-of-scripts).
+Every Redis Lua script is deterministic from its declared `KEYS`, `ARGV`, and current Redis state. It does not derive correctness behavior from Redis `TIME`, randomness, process-local state, completion order, or undeclared external input.
 
 Mutation scripts return explicit, low-cardinality outcomes whose meanings are declared for that mutation class. Callers branch on those stable outcomes rather than free-form messages, truthiness, or incidental Redis return shapes. Every supported outcome defines whether mutation occurred and the state the caller may rely on.
 
@@ -80,7 +79,7 @@ Rejected because syntactic acceptance does not prove equivalent fencing, idempot
 
 Maintain a registry for every coordination Lua script that records its immutable identity or upgrade relationship, mutation class, declared keys and arguments, explicit outcome set, supported caller versions, supported stored payload versions, versionless legacy rule when any, compatibility mode, and smallest required reset scope when coexistence is impossible.
 
-Proof must cover deterministic writes; absence of randomness and any time dependency outside the pre-write refusal guard; before-cutoff, exactly-at-cutoff, and after-cutoff behavior for that guard; every mutation-class outcome and its mutation/no-mutation meaning; validation before mutation; unknown-version non-mutating failure; proven and rejected versionless legacy payloads; every evidenced caller/payload coexistence combination; rolling upgrade and rollback; immutable old/new script selection where used; semantic fencing and idempotency preservation; incompatible coexistence detection; and the fenced smallest-scope reset and reconciliation path.
+Proof must cover determinism; absence of time and randomness dependencies; every mutation-class outcome and its mutation/no-mutation meaning; validation before mutation; unknown-version non-mutating failure; proven and rejected versionless legacy payloads; every evidenced caller/payload coexistence combination; rolling upgrade and rollback; immutable old/new script selection where used; semantic fencing and idempotency preservation; incompatible coexistence detection; and the fenced smallest-scope reset and reconciliation path.
 
 The current registry coverage, mutation-outcome standardization, caller and stored-version coexistence evidence, versionless legacy proof, reset-sensitivity declarations, and focused compatibility proof are incomplete and are not claimed by this decision.
 

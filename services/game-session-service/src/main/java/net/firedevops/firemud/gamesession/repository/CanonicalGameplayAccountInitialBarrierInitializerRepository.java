@@ -10,10 +10,13 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import org.jooq.DSLContext;
 import org.jooq.Record;
+import org.jooq.TransactionContext;
+import org.jooq.TransactionListener;
 import org.jooq.impl.DSL;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import tools.jackson.databind.json.JsonMapper;
@@ -309,8 +312,21 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
     }
     requireReadback(readback);
     String fieldsDigest = digestFields(readback.value().fields());
+    var newlyInstalled = new AtomicBoolean();
+    var guarded =
+        DSL.using(
+            dsl.configuration()
+                .deriveAppending(
+                    new TransactionListener() {
+                      @Override
+                      public void commitStart(TransactionContext ignored) {
+                        if (newlyInstalled.get()) {
+                          requireFreshReadback(readback);
+                        }
+                      }
+                    }));
 
-    return dsl.transactionResult(configuration -> {
+    return guarded.transactionResult(configuration -> {
       DSLContext transaction = DSL.using(configuration);
       lockInventoryRevision(transaction);
       Record locator = readInitializer(transaction, originalRequestId, false);
@@ -322,16 +338,7 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
       requireSameCurrentSource(current, source);
       requireOriginalJournalStillCurrent(transaction, current);
       requireSameReadbackContext(current, readback);
-      long now = clock.millis();
-      if (readback.beforeIncarnation().observationDeadline().isExpired()
-          || readback.afterIncarnation().observationDeadline().isExpired()
-          || now <= 0
-          || now < readback.beforeIncarnation().issuedAtEpochMillis()
-          || now >= readback.beforeIncarnation().expiresAtEpochMillis()
-          || now < readback.afterIncarnation().issuedAtEpochMillis()
-          || now >= readback.afterIncarnation().expiresAtEpochMillis()) {
-        throw conflict("INITIAL protected incarnation observation expired before SQL completion");
-      }
+      requireFreshReadback(readback);
       if (current.state() == State.OPEN_INSTALLED) {
         if (!fieldsDigest.equals(current.installedFieldsDigest())) {
           throw conflict("An installed INITIAL OPEN value cannot be replaced");
@@ -362,8 +369,23 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
         throw conflict("INITIAL OPEN completion readback differs from its exact SQL postimage");
       }
       requireSameCurrentSource(saved, source);
+      newlyInstalled.set(true);
       return saved;
     });
+  }
+
+  private void requireFreshReadback(
+      CanonicalGameplayAccountInitialBarrierRedisOwner.Readback readback) {
+    long now = clock.millis();
+    if (readback.beforeIncarnation().observationDeadline().isExpired()
+        || readback.afterIncarnation().observationDeadline().isExpired()
+        || now <= 0
+        || now < readback.beforeIncarnation().issuedAtEpochMillis()
+        || now >= readback.beforeIncarnation().expiresAtEpochMillis()
+        || now < readback.afterIncarnation().issuedAtEpochMillis()
+        || now >= readback.afterIncarnation().expiresAtEpochMillis()) {
+      throw conflict("INITIAL protected incarnation observation expired before SQL completion");
+    }
   }
 
   void requireNoAmbientSpringTransaction() {

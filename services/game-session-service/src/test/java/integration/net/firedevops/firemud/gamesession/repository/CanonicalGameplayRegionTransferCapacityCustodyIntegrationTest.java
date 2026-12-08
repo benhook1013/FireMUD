@@ -118,11 +118,14 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       var receiver =
           new CanonicalGameplayControlledRegionTransferObservationFixture(proof.clock)
               .receiver(transfers, readerTags);
+      var readerCapacity =
+          new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+              proof.sql, proof.redis, proof.scripts, proof.clock, readerTags);
+      var readerCoordinator =
+          new CanonicalGameplayRegionOwnerTransferCoordinator(
+              proof.sql, proof.clock, transfers, readerCapacity, receiver);
       proof.transfers = transfers;
       proof.receiver = receiver;
-      proof.coordinator =
-          new CanonicalGameplayRegionOwnerTransferCoordinator(
-              proof.sql, proof.clock, transfers, proof.capacity(proof.sql), receiver);
 
       UUID transferId = proof.begin();
       var captured = transfers.within(transferDeadline(), ignored -> transfers.capture(transferId));
@@ -138,12 +141,30 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                       transferId)
                   .get(0, String.class))
           .isEqualTo("test");
-      proof.fence(captured.getFirst());
-      proof.verifyPage(transferId);
+      var item = captured.getFirst();
+      proof.fence(item, readerCapacity);
       boolean verified =
-          transfers.within(transferDeadline(), ignored -> transfers.finishVerification(transferId));
+          transfers.within(
+              transferDeadline(),
+              budget -> {
+                var page = transfers.page(transferId, transfers.verificationCursor(transferId));
+                assertThat(page).hasSize(1);
+                var retained = page.getFirst();
+                assertThat(retained.ordinal()).isEqualTo(item.ordinal());
+                assertThat(retained.assignment().workloadNamespace()).isEqualTo("test");
+                var before =
+                    receiver.observeForRegionOwnerTransfer(transferId, retained.ordinal(), budget);
+                var physical =
+                    readerCapacity
+                        .forTransferBudget(budget)
+                        .readTransferFence(retained, budget.absoluteDeadlineMillis());
+                var after =
+                    receiver.observeForRegionOwnerTransfer(transferId, retained.ordinal(), budget);
+                transfers.retainVerification(retained, physical, before, after);
+                return transfers.finishVerification(transferId);
+              });
       assertThat(verified).isTrue();
-      var installed = proof.install(transferId);
+      var installed = proof.install(readerCoordinator, transferId, transferDeadline());
       assertThat(installed.executorFence()).isGreaterThan(proof.prior.executorFence());
       assertThat(proof.currentOwner()).isEqualTo(installed);
     }
@@ -847,7 +868,21 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
         assertThat(proof.physicalExecutionExists(item.execution())).isFalse();
         assertThat(proof.itemImage(id)).isEqualTo(retained);
       } else {
-        proof.fence(item);
+        var applySubmissions = new AtomicInteger();
+        var legacyFenceSubmissions = new AtomicInteger();
+        var observedRedis =
+            recordingTransferRedis(
+                proof.redis,
+                (action, cutoff) -> {
+                  if (action == ReceiptAction.APPLY) applySubmissions.incrementAndGet();
+                },
+                legacyFenceSubmissions::incrementAndGet);
+        var recreatedCapacity =
+            new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+                proof.sql, observedRedis, proof.scripts, proof.clock, proof.tags);
+        proof.fence(item, recreatedCapacity);
+        assertThat(applySubmissions).hasValue(1);
+        assertThat(legacyFenceSubmissions).hasValue(0);
         assertThat(proof.physicalExecutionExists(item.execution())).isTrue();
         assertThat(proof.itemImage(id)).doesNotContain("\"fence_readback\": null");
       }

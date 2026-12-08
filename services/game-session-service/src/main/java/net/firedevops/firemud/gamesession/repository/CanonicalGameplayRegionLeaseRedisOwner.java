@@ -42,6 +42,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 final class CanonicalGameplayRegionLeaseRedisOwner {
   private static final String PRINCIPAL = "gamesession_coord_app";
   private static final String SCHEMA = "gs_region_lease/v1";
+  private static final String READ_TTL_SCHEMA = "gs_region_lease_read_ttl/v1";
   private static final String DEADLINE_SCHEMA = "gs_region_lease/v2";
   private static final int MAX_SCRIPT_BYTES = 16 * 1024;
   private static final long COMMAND_TIMEOUT_MILLIS = 5_000L;
@@ -57,7 +58,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
               RedisScriptDescriptor.HashTagDeclaration.REQUIRED),
           new RedisScriptDescriptor.KeySpec(
               "regionMeta", "tick:", RedisScriptDescriptor.HashTagDeclaration.REQUIRED));
-  private static final String TIMELINE_SCHEMA = "gs_region_timeline_init/v3";
+  private static final String TIMELINE_SCHEMA = "gs_region_timeline_init/v4";
   // Read-only PROBE/VERIFY outside an installation budget pass the largest exact Lua integer.
   private static final String NO_TIMELINE_DEADLINE = "9007199254740991";
   private static final List<String> TIMELINE_ARGUMENTS =
@@ -70,6 +71,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           "preparationDigest",
           "leaseTtlMs",
           "minimumCommittedTickId",
+          "absoluteLeaseExpiryMillis",
           "mayCreateFromAbsence",
           "absoluteDeadlineMillis");
   private static final String BRIDGE_SCHEMA = "gs_region_binding_bridge/v2";
@@ -336,6 +338,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           ascii(sourceDigest),
           ascii(Long.toString(ttlMillis)),
           ascii("-1"),
+          null,
           ascii("0"),
           null
         };
@@ -355,6 +358,9 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       long timeSentNanos = System.nanoTime();
       long[] cutoff = redisCutoff(commands, budget);
       arguments[arguments.length - 1] = ascii(Long.toString(cutoff[0]));
+      // Freeze the lease expiry at the same sampled Redis instant as the command cutoff.
+      long leaseExpiry = Math.subtractExact(cutoff[0], Math.max(0L, cutoff[1] - ttlMillis));
+      arguments[arguments.length - 3] = ascii(Long.toString(leaseExpiry));
       long redisCutoffNanos =
           timeSentNanos + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, cutoff[1] - 1L));
       byte[][] probe = arguments.clone();
@@ -532,6 +538,30 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
             0L,
             false);
     if (outcome != 1L) throw unavailable();
+  }
+
+  /** Returns a conservative expiry only for the exact live grant on a bounded owner. */
+  OperationDeadline requireCurrentDeadline(LeaseGrant grant) {
+    requireNoAmbientTransaction();
+    if (handoffDeadline == null) throw unavailable();
+    // The sample precedes the Redis command. Use the earlier monotonic anchor and
+    // inset the integer PTTL by one millisecond to allow for Redis rounding.
+    Deadline beforeRead = Deadline.after(0, TimeUnit.NANOSECONDS);
+    long ttl =
+        execute(
+            CanonicalGameplayRegionLeaseRedisScriptContribution.READ_ID,
+            CanonicalGameplayRegionLeaseRedisScriptContribution.READ_PATH,
+            READ_ARGUMENTS,
+            Objects.requireNonNull(grant, "grant"),
+            0L,
+            false,
+            READ_TTL_SCHEMA);
+    if (ttl <= 1) throw unavailable();
+    long remainingMillis = Math.min(ttl - 1, COMMAND_TIMEOUT_MILLIS);
+    OperationDeadline expiry =
+        handoffDeadline.withLimit(beforeRead.offset(remainingMillis, TimeUnit.MILLISECONDS));
+    if (expiry.isExpiredIncludingWallCutoff(handoffClock)) throw unavailable();
+    return expiry;
   }
 
   /**
@@ -847,6 +877,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           ascii(sourceDigest),
           ascii(Long.toString(ttlMillis)),
           ascii(Long.toString(minimumCommittedTickId)),
+          ascii("0"), // Preliminary PROBE and VERIFY cannot create a lease.
           ascii("0"),
           ascii(NO_TIMELINE_DEADLINE)
         };
@@ -1082,6 +1113,17 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       LeaseGrant grant,
       long ttlMillis,
       boolean includeTtl) {
+    return execute(scriptId, resourcePath, expectedArguments, grant, ttlMillis, includeTtl, null);
+  }
+
+  private long execute(
+      String scriptId,
+      String resourcePath,
+      List<String> expectedArguments,
+      LeaseGrant grant,
+      long ttlMillis,
+      boolean includeTtl,
+      String readSchema) {
     RedisScriptDescriptor descriptor = requireDescriptor(scriptId, resourcePath, expectedArguments);
     byte[] source = scriptSource(descriptor);
     byte[][] keys =
@@ -1092,6 +1134,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
                   grant.source.tenantId(), grant.source.gameInstanceId(), grant.source.regionId()))
         };
     byte[][] arguments = grant.arguments(includeTtl ? ttlMillis : null);
+    if (readSchema != null) arguments[0] = ascii(readSchema);
     if (arguments.length != expectedArguments.size()) throw unavailable();
     return executeInteger(source, keys, arguments, includeTtl);
   }
@@ -1254,10 +1297,30 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
         throw unavailable(failure);
       }
     }
+    Deadline connectCutoff = Deadline.after(timeout, TimeUnit.MILLISECONDS);
     RedisURI bounded = RedisURI.builder(uri).withTimeout(Duration.ofMillis(timeout)).build();
     var pending = redisClient.connectAsync(ByteArrayCodec.INSTANCE, bounded);
     try {
-      return new OwnedConnection(pending.get(timeout, TimeUnit.MILLISECONDS), null);
+      long waitNanos;
+      try {
+        waitNanos =
+            Math.min(
+                connectCutoff.timeRemaining(TimeUnit.NANOSECONDS),
+                TimeUnit.MILLISECONDS.toNanos(remainingHandoffMillis(budget)));
+      } catch (RuntimeException expired) {
+        retainLateConnectionCleanup(pending, budget);
+        throw unavailable(expired);
+      }
+      if (waitNanos <= 0) throw new TimeoutException("held Redis setup expired");
+      var connection = pending.get(waitNanos, TimeUnit.NANOSECONDS);
+      if (connectCutoff.isExpired()) throw new TimeoutException("held Redis setup expired");
+      try {
+        remainingHandoffMillis(budget);
+      } catch (RuntimeException expired) {
+        retainLateConnectionCleanup(pending, budget);
+        throw unavailable(expired);
+      }
+      return new OwnedConnection(connection, null);
     } catch (InterruptedException interrupted) {
       try {
         retainLateConnectionCleanup(pending, budget);

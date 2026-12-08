@@ -50,10 +50,12 @@ if kind=='none' then
   'nonce',nonce,'state','PREPARED')
  return {1,nonce,'PREPARED'}
 end
-if kind~='hash' or redis.call('PTTL',KEYS[2])~=-1 or redis.call('HLEN',KEYS[2])~=6
- or redis.call('HGET',KEYS[2],'schema')~=receiptSchema
+if kind~='hash' or redis.call('PTTL',KEYS[2])~=-1
  or redis.call('HGET',KEYS[2],'digest')~=digest or redis.call('HGET',KEYS[2],'dispatch')~=dispatch
  or redis.call('HGET',KEYS[2],'incarnation')~=incarnation then return {-1,'',''} end
+local storedSchema=redis.call('HGET',KEYS[2],'schema')
+if storedSchema and storedSchema~='' and storedSchema~=receiptSchema then return {-3,'',''} end
+if storedSchema~=receiptSchema or redis.call('HLEN',KEYS[2])~=6 then return {-1,'',''} end
 local state=redis.call('HGET',KEYS[2],'state')
 local winner=redis.call('HGET',KEYS[2],'nonce')
 if not uuid(winner) or (state~='PREPARED' and state~='APPLIED') then return {-1,'',''} end

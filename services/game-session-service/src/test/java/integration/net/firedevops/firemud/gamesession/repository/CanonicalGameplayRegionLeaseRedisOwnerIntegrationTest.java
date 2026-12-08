@@ -74,10 +74,11 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         long nowMillis =
             Long.parseLong(new String(redisTime.get(0), StandardCharsets.US_ASCII)) * 1_000L
                 + Long.parseLong(new String(redisTime.get(1), StandardCharsets.US_ASCII)) / 1_000L;
-        String deadline = live ? Long.toString(nowMillis + 30_000L) : "1";
+        long frozenExpiry = live ? nowMillis + 30_000L : 1L;
+        String deadline = Long.toString(frozenExpiry);
         for (String action : java.util.List.of("PROBE", "INITIALIZE")) {
           byte[][] args = {
-            ascii("gs_region_timeline_init/v3"),
+            ascii("gs_region_timeline_init/v4"),
             ascii(action),
             ascii(token),
             ascii("1"),
@@ -86,6 +87,7 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
             // Request a TTL longer than the remaining deadline so the cap is observable.
             ascii("120000"),
             ascii("-1"),
+            ascii(Long.toString(frozenExpiry)),
             ascii("1"),
             ascii(deadline)
           };
@@ -95,8 +97,7 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
           if (live && "INITIALIZE".equals(action)) {
             assertThat(redis.admin().get(keys[0])).containsExactly(ascii(token));
             assertThat(redis.admin().pttl(keys[0])).isPositive();
-            assertThat(redis.admin().pexpiretime(keys[0]))
-                .isLessThanOrEqualTo(Long.parseLong(deadline));
+            assertThat(redis.admin().pexpiretime(keys[0])).isEqualTo(frozenExpiry);
             assertThat(redis.admin().hget(keys[1], ascii("first_timeline_operation_id")))
                 .containsExactly(ascii(operationId));
             assertThat(redis.admin().hget(keys[1], ascii("first_timeline_source_digest")))
@@ -105,6 +106,7 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
 
             args[1] = ascii("VERIFY");
             args[8] = ascii("0");
+            args[9] = ascii("0");
             assertThat(
                     commands.<Long>evalsha(
                         sha, io.lettuce.core.ScriptOutputType.INTEGER, keys, args))
