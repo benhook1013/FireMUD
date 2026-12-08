@@ -140,22 +140,20 @@ final class HandoffRedisDialer {
     // The worker and executor-refusal path race to claim this one entry. Timeout alone never
     // returns a slot. The pre-entry refusal can fence the worker even if it appears later.
     var entry = new AtomicBoolean();
-    terminal.whenComplete((address, failure) -> DNS_SLOTS.release());
     try {
       resolutionExecutor.execute(() -> {
         if (!entry.compareAndSet(false, true)) return;
         if (cutoff.isExpired()) {
-          terminal.completeExceptionally(
-              new IllegalStateException("held DNS expired before entry"));
+          completeResolution(
+              terminal, null, new IllegalStateException("held DNS expired before entry"));
           return;
         }
         try {
           resolve
               .apply(uri.getHost())
               .whenComplete((address, failure) -> {
-                if (failure == null) terminal.complete(address);
-                else if (failure instanceof CancellationException) warnSlotRetained("dns");
-                else terminal.completeExceptionally(failure);
+                if (failure instanceof CancellationException) warnSlotRetained("dns");
+                else completeResolution(terminal, address, failure);
               });
         } catch (RuntimeException | Error ambiguous) {
           // The resolver was entered, so a throw with no terminal receipt cannot return the slot.
@@ -163,7 +161,7 @@ final class HandoffRedisDialer {
         }
       });
     } catch (RuntimeException | Error refusal) {
-      if (entry.compareAndSet(false, true)) terminal.completeExceptionally(refusal);
+      if (entry.compareAndSet(false, true)) completeResolution(terminal, null, refusal);
       else throw refusal;
     }
     try {
@@ -181,6 +179,14 @@ final class HandoffRedisDialer {
     } catch (ExecutionException | TimeoutException | UnknownHostException failure) {
       throw new IllegalStateException("held Redis resolution unavailable", failure);
     }
+  }
+
+  // Only the terminal owner, or the winner proving no resolver was entered, calls this.
+  private static void completeResolution(
+      CompletableFuture<InetAddress> terminal, InetAddress address, Throwable failure) {
+    DNS_SLOTS.release();
+    if (failure == null) terminal.complete(address);
+    else terminal.completeExceptionally(failure);
   }
 
   private CompletableFuture<InetAddress> startNettyResolve(String host) {

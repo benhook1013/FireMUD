@@ -708,7 +708,8 @@ final class CanonicalGameplayRegionLeaseOwner {
                   ? completedInstallationTransfer == null
                       ? InstallationVerification.RETAINED_GRANT
                       : InstallationVerification.RECOVERED_TRANSFER
-                  : InstallationVerification.EXACT);
+                  : InstallationVerification.EXACT)
+          .installation();
     } catch (RuntimeException failure) {
       if (pending == null) throw failure;
       throw new TransferCompletionUnconfirmed(pending, failure);
@@ -1050,7 +1051,8 @@ final class CanonicalGameplayRegionLeaseOwner {
             ? InstallationVerification.EXACT
             : transferId == null
                 ? InstallationVerification.RETAINED_GRANT
-                : InstallationVerification.RECOVERED_TRANSFER);
+                : InstallationVerification.RECOVERED_TRANSFER)
+        .installation();
   }
 
   private enum InstallationVerification {
@@ -1060,7 +1062,9 @@ final class CanonicalGameplayRegionLeaseOwner {
     SERVING_SUCCESSOR
   }
 
-  private Installation verifyInstallation(
+  private record VerifiedInstallation(Installation installation, OperationDeadline grantDeadline) {}
+
+  private VerifiedInstallation verifyInstallation(
       CanonicalGameplayBindingInventoryRepository bindingInventory,
       CanonicalGameplayRegionRuntimeStatusRepository statusRepository,
       CanonicalGameplayRegionLeaseRedisOwner redisOwner,
@@ -1185,16 +1189,18 @@ final class CanonicalGameplayRegionLeaseOwner {
     requireLiveTransferFreshness(finalGrantDeadline);
     requireLiveTransferFreshness(handoffDeadline);
     requireLiveTransferFreshness(transferFreshness);
-    return new Installation(
-        transitionId,
-        worldRequest,
-        evidence,
-        source,
-        incarnation,
-        preparation,
-        grant,
-        finalStatus,
-        completedTransfer);
+    return new VerifiedInstallation(
+        new Installation(
+            transitionId,
+            worldRequest,
+            evidence,
+            source,
+            incarnation,
+            preparation,
+            grant,
+            finalStatus,
+            completedTransfer),
+        finalGrantDeadline);
   }
 
   private static void requireInstallationStatus(
@@ -1413,8 +1419,8 @@ final class CanonicalGameplayRegionLeaseOwner {
         grantDeadline);
   }
 
-  /** Requalifies installed successor topology for the exact terminal original receipt. */
-  void requireCurrentTransferredOriginal(
+  /** Requalifies successor topology and returns the exact observed grant cutoff. */
+  OperationDeadline requireCurrentTransferredOriginal(
       Installation installation,
       CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource original,
       OperationDeadline operation) {
@@ -1429,7 +1435,7 @@ final class CanonicalGameplayRegionLeaseOwner {
             <= 0) {
       throw unavailable();
     }
-    CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+    return CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
         clock,
         operation,
         budget -> {
@@ -1443,29 +1449,32 @@ final class CanonicalGameplayRegionLeaseOwner {
                   .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
           requireCurrentSuccessorOwnerStatus(
               installation.source, installation.status, currentStatus);
-          verifyInstallation(
-              inventory,
-              statusRepository.forBudget(budget),
-              redisOwner.forInstallation(clock, budget),
-              installation.transitionId,
-              installation.worldRequest,
-              null,
-              installation.source,
-              installation.incarnation,
-              installation.preparation,
-              installation.grant,
-              currentStatus,
-              topology,
-              null,
-              null,
-              installation.completedTransfer,
-              true,
-              null,
-              budget.deadline(),
-              budget,
-              InstallationVerification.SERVING_SUCCESSOR);
+          var verified =
+              verifyInstallation(
+                  inventory,
+                  statusRepository.forBudget(budget),
+                  redisOwner.forInstallation(clock, budget),
+                  installation.transitionId,
+                  installation.worldRequest,
+                  null,
+                  installation.source,
+                  installation.incarnation,
+                  installation.preparation,
+                  installation.grant,
+                  currentStatus,
+                  topology,
+                  null,
+                  null,
+                  installation.completedTransfer,
+                  true,
+                  null,
+                  budget.deadline(),
+                  budget,
+                  InstallationVerification.SERVING_SUCCESSOR);
+          var grantDeadline = verified.grantDeadline();
+          if (grantDeadline == null) throw unavailable();
           budget.checkIncludingWallCutoff();
-          return null;
+          return grantDeadline;
         });
   }
 
@@ -1573,6 +1582,8 @@ final class CanonicalGameplayRegionLeaseOwner {
               .forInstallation(clock, budget)
               .verifyInitializedTimeline(
                   installation.grant, installation.preparation, status.lastCommittedTickId());
+          requireSameIncarnation(
+              proof.incarnation, readInstallationIncarnation(budget, proof.source));
           budget.checkIncludingWallCutoff();
           return null;
         });

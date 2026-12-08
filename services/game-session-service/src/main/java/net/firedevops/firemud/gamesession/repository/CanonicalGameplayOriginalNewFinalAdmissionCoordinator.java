@@ -539,14 +539,15 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
     var initial = readAccountOpen(source, operation);
     OperationDeadline before = openDeadline(initial, operation);
     var issuer = readExistingIssuerOpen(source, before);
-    regionBridge.requireCurrentTransferredOriginal(installation, source, before);
+    var successorDeadline =
+        regionBridge.requireCurrentTransferredOriginal(installation, source, before);
     requireDeadline(before);
 
     var confirmation =
         accountClient.confirmOriginalNewGameplayAdmission(
             originalLoginJwt,
             originalLeaseBytes,
-            accountWriteDeadline(before),
+            accountWriteDeadline(before.withLimit(successorDeadline)),
             committed.selector());
     requireConfirmation(source, confirmation, null, originalDecision);
     committed.selector().requireExactResult(confirmation.committedCapacityResult());

@@ -267,7 +267,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
     }
 
     byte[][] expiredArguments = testCase.arguments().clone();
-    expiredArguments[14] = ascii(Long.toString(System.currentTimeMillis() - 1L));
+    expiredArguments[14] = ascii(Long.toString(redisTimeMillis() - 1L));
     assertThat(eval(new ScriptCase(testCase.keys(), expiredArguments))).isEqualTo(-1L);
     assertThat(admin.get(ascii(testCase.keys()[0]))).containsExactly(finalized);
   }
@@ -804,7 +804,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
                 + "\"}");
     byte[] capacityBytes = canonicalBytes(capacity(now + 60_000L));
     String capacityDigest = "sha256:" + HexFormatHolder.sha256(capacityBytes);
-    var sessionTemplate = template(candidate, lease);
+    var sessionTemplate = template(candidate, lease, now);
     sessionTemplate.put("capacityExecutionDigest", capacityDigest);
     byte[] templateBytes = canonicalBytes(sessionTemplate);
     Map<String, String> account = accountFields();
@@ -1120,7 +1120,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
   }
 
   private static Map<String, Object> template(
-      Map<String, Object> candidate, Map<String, Object> lease) {
+      Map<String, Object> candidate, Map<String, Object> lease, long redisNowMillis) {
     Map<String, Object> value = new LinkedHashMap<>();
     value.put("schemaVersion", 2);
     value.put("admissionState", "COMPLETE");
@@ -1131,7 +1131,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
     value.put("regionBridgeState", "ACKNOWLEDGED");
     value.put("admissionAt", "__ORIGINAL_NEW_ADMISSION_AT_MS__");
     value.put("authTokenHash", "a".repeat(64));
-    long nowSeconds = System.currentTimeMillis() / 1000L;
+    long nowSeconds = redisNowMillis / 1000L;
     value.put("authTokenIssuedAt", Long.toString(nowSeconds - 10L));
     value.put("authTokenExpiresAt", Long.toString(nowSeconds + 290L));
     value.put("tokenGeneration", "1");

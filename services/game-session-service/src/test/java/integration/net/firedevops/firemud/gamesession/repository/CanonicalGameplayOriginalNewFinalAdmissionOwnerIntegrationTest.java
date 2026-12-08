@@ -591,8 +591,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     String beforeSql = sqlImage();
     var beforeRedis = physicalImage();
     sources.withholdWorldRead = worldRead;
-    long wallCutoff = CLOCK.millis() + 4_000;
     var cutoff = io.grpc.Deadline.after(3_000, TimeUnit.MILLISECONDS);
+    long wallCutoff = CLOCK.millis() + 4_000;
     var remainingAtReturn = new java.util.concurrent.atomic.AtomicLong(Long.MIN_VALUE);
     var worldRemainingAtReturn = new java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE);
 

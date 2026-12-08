@@ -216,11 +216,11 @@ final class CanonicalGameplayRegionBindingBridgeOwner {
     return currentness;
   }
 
-  void requireCurrentTransferredOriginal(
+  OperationDeadline requireCurrentTransferredOriginal(
       CanonicalGameplayRegionLeaseOwner.Installation installation,
       CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource original,
       OperationDeadline operation) {
-    regionLeaseOwner.requireCurrentTransferredOriginal(installation, original, operation);
+    return regionLeaseOwner.requireCurrentTransferredOriginal(installation, original, operation);
   }
 
   private CanonicalGameplayRuntimeActorReference readReference(
