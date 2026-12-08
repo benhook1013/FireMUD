@@ -394,11 +394,6 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
     };
   }
 
-  private static long redisTimeMillis(RedisCommands<byte[], byte[]> admin) {
-    var time = admin.time();
-    return redisTimeMillis(time.get(0), time.get(1));
-  }
-
   private static long redisTimeMillis(byte[] seconds, byte[] micros) {
     return Long.parseLong(new String(seconds, StandardCharsets.US_ASCII)) * 1000L
         + Long.parseLong(new String(micros, StandardCharsets.US_ASCII)) / 1000L;

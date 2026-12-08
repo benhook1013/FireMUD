@@ -1384,11 +1384,21 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
             .isEqualTo("PROBE");
         assertThat(new String(arguments[1], java.nio.charset.StandardCharsets.US_ASCII))
             .isEqualTo("INITIALIZE");
-        assertThat(new String(arguments[8], java.nio.charset.StandardCharsets.US_ASCII))
+        int leaseExpiryIndex = 8;
+        int mayCreateIndex = 9;
+        int deadlineIndex = 10;
+        assertThat(new String(probe[mayCreateIndex], java.nio.charset.StandardCharsets.US_ASCII))
+            .isEqualTo("0");
+        assertThat(
+                new String(arguments[mayCreateIndex], java.nio.charset.StandardCharsets.US_ASCII))
             .isEqualTo("1");
-        assertThat(arguments[9]).containsExactly(probe[9]);
+        assertThat(arguments[leaseExpiryIndex]).containsExactly(probe[leaseExpiryIndex]);
+        assertThat(arguments[deadlineIndex]).containsExactly(probe[deadlineIndex]);
+        // The 30-second lease is capped by this four-second handoff's frozen deadline.
+        assertThat(arguments[leaseExpiryIndex]).containsExactly(arguments[deadlineIndex]);
         long redisDeadline =
-            Long.parseLong(new String(arguments[9], java.nio.charset.StandardCharsets.US_ASCII));
+            Long.parseLong(
+                new String(arguments[deadlineIndex], java.nio.charset.StandardCharsets.US_ASCII));
         assertThat(sampledTime).isTrue();
         assertThat(redisDeadline)
             .isBetween(
