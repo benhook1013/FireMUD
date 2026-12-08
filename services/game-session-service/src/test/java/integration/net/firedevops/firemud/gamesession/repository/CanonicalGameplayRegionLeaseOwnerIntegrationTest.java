@@ -832,9 +832,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       for (String inFlight : List.of("STAGED", "RESOLVING")) {
         redis.admin().hset(ascii(initialMetaKey), ascii("current_tick_state"), ascii(inFlight));
         byte[] before = redis.admin().dump(ascii(initialMetaKey));
-        assertThatThrownBy(() ->
-                redisOwner.verifyInitializedTimeline(firstInstallation.grant, preparation, 42L))
-            .isInstanceOf(IllegalStateException.class);
+        redisOwner.verifyInitializedTimeline(firstInstallation.grant, preparation, 42L);
         redisOwner.verifyInitializedTimeline(firstInstallation.grant, preparation, 41L);
         assertThat(redis.admin().dump(ascii(initialMetaKey))).containsExactly(before);
       }

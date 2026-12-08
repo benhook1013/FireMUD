@@ -1255,22 +1255,23 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       Future<String> oldSnapshotCompletion =
           executor.submit(() ->
               sqlStateOf(() ->
-                  DSL.using(olderSnapshotSource, SQLDialect.POSTGRES).transaction(configuration -> {
-                    DSLContext tx = DSL.using(configuration);
-                    tx.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
-                    tx.fetchSingle(
-                        "SELECT state FROM game_session_region_owner_transfer WHERE"
-                            + " transfer_id=?",
-                        transferId);
-                    tx.execute(
-                        "UPDATE game_session_region_owner_transfer SET"
-                            + " state='COMPLETED',"
-                            + "new_owner_id='sql-proof-successor',new_owner_fence=?,new_lease_correlation=?"
-                            + " WHERE transfer_id=?",
-                        proof.prior.executorFence().longValueExact() + 1,
-                        "e".repeat(64),
-                        transferId);
-                  })));
+                  DSL.using(olderSnapshotSource, SQLDialect.POSTGRES)
+                      .transaction(configuration -> {
+                        DSLContext tx = DSL.using(configuration);
+                        tx.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+                        tx.fetchSingle(
+                            "SELECT state FROM game_session_region_owner_transfer WHERE"
+                                + " transfer_id=?",
+                            transferId);
+                        tx.execute(
+                            "UPDATE game_session_region_owner_transfer SET"
+                                + " state='COMPLETED',"
+                                + "new_owner_id='sql-proof-successor',new_owner_fence=?,new_lease_correlation=?"
+                                + " WHERE transfer_id=?",
+                            proof.prior.executorFence().longValueExact() + 1,
+                            "e".repeat(64),
+                            transferId);
+                      })));
       try {
         assertDatabaseWaitsFor(proof.sql, blockerPid.get());
         assertThat(oldSnapshotCompletion.isDone()).isFalse();

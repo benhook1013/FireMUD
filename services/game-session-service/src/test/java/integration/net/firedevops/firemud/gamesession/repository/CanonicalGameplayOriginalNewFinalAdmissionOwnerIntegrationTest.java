@@ -1548,7 +1548,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     byte[] key = ascii("session:game:index:account:" + decision.candidate().accountId());
     assertThat(admin.sadd(key, ascii(member))).isEqualTo(1L);
     var projection = inventory.markCandidateAccountIndexPresent(prepared, member);
-    assertThat(projection.projectionInventoryRevision()).isGreaterThan(frozen.inventorySnapshotRevision());
+    assertThat(projection.projectionInventoryRevision())
+        .isGreaterThan(frozen.inventorySnapshotRevision());
     assertThat(inventory.beginAccountMemberRepair(fixture.transitionId())).isEqualTo(frozen);
 
     repairAccountMember();
@@ -1556,11 +1557,13 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     var source = inventory.readOriginalNewFinalAdmissionSource(decision);
     var accountOpen = controlledAccountOpen();
     var issuerOpen = issuerOpen();
-    try (var credential = new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(
-            source.candidate(), CLOCK);
+    try (var credential =
+            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
         var template = credential.template();
-        var actual = finalOwner().finalizeOriginalNewOnce(
-            source, template, accountOpen, issuerOpen, controlledCapacity, deadline())) {
+        var actual =
+            finalOwner()
+                .finalizeOriginalNewOnce(
+                    source, template, accountOpen, issuerOpen, controlledCapacity, deadline())) {
       assertThat(inventory.commitOriginalNewFinalAdmission(actual).status())
           .isEqualTo(CanonicalGameplayBindingTransitionSnapshot.Status.COMMITTED);
       var readback = reader().readActualOriginalFinalAdmission(credential.selector(), "test");

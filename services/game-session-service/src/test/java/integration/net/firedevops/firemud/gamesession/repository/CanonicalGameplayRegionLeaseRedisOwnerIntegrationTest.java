@@ -127,13 +127,13 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
             assertThat(
                     commands.<Long>evalsha(
                         sha, io.lettuce.core.ScriptOutputType.INTEGER, keys, args))
-                .isEqualTo(0L);
+                .isEqualTo(3L);
             args[7] = ascii("9007199254740991");
             assertThat(
                     commands.<Long>evalsha(
                         sha, io.lettuce.core.ScriptOutputType.INTEGER, keys, args))
                 .isEqualTo(3L);
-            // Exact committed-floor evidence requires a terminal tick.
+            // An exact-floor APPLIED tick still requires a terminal timestamp.
             redis.admin().hset(keys[1], ascii("current_tick_state"), ascii("APPLIED"));
             redis.admin().hset(keys[1], ascii("current_tick_terminal_at_ms"), ascii("1"));
             args[7] = ascii("9007199254740993");

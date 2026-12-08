@@ -259,14 +259,17 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
                       OperationDeadline.class, "testing", ticker))
               .withWallLimit(applicationClock, applicationClock.millis() + 4_000L);
       tickerNanos.set(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(elapsedMillis));
-      var observedClock = java.time.Clock.offset(applicationClock, Duration.ofMillis(elapsedMillis));
+      var observedClock =
+          java.time.Clock.offset(applicationClock, Duration.ofMillis(elapsedMillis));
       var appliedCutoffs = new java.util.concurrent.CopyOnWriteArrayList<Long>();
       var timeSamples = new java.util.concurrent.CopyOnWriteArrayList<Long>();
       var cutoffRecorder = recordApplyCutoffs(appliedCutoffs, timeSamples::add);
       redis.ownerClient().addListener(cutoffRecorder);
       try {
-        owner.forHandoffDeadline(observedClock, operation).applySessionBinding(
-            grant, status, entity, SESSION_ID.toString(), generation, applyDeadline);
+        owner
+            .forHandoffDeadline(observedClock, operation)
+            .applySessionBinding(
+                grant, status, entity, SESSION_ID.toString(), generation, applyDeadline);
         assertThat(appliedCutoffs).hasSize(1);
         assertThat(timeSamples).hasSize(1);
         long remainingMillis = applyWindowMillis - elapsedMillis;

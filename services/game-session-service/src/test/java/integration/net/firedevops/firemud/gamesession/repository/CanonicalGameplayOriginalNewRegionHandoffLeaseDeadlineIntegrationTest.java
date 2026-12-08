@@ -462,20 +462,19 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
                     .isTrue();
               }) {
         var pending =
-            worker.submit(
-                () -> {
-                  long observationDeadline = deadline();
-                  observationStarted.set(true);
-                  return CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
-                      CLOCK,
-                      observationDeadline,
-                      budget ->
-                          repository.withinAdmitted(
-                              budget,
-                              admitted ->
-                                  receiver.observeForRegionOwnerTransfer(transferId, 0, admitted)),
-                      () -> observationReleased.complete(null));
-                });
+            worker.submit(() -> {
+              long observationDeadline = deadline();
+              observationStarted.set(true);
+              return CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
+                  CLOCK,
+                  observationDeadline,
+                  budget ->
+                      repository.withinAdmitted(
+                          budget,
+                          admitted ->
+                              receiver.observeForRegionOwnerTransfer(transferId, 0, admitted)),
+                  () -> observationReleased.complete(null));
+            });
         try (AutoCloseable cancel = () -> pending.cancel(true);
             AutoCloseable rollback = blocker::rollback) {
           var observation = pending.get(5, java.util.concurrent.TimeUnit.SECONDS);
