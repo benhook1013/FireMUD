@@ -80,8 +80,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         creation.providerCustomerId(),
         dispatch.providerPaymentMethodId())) throw awaitingPaymentRefused();
     var policy = policies.requireCurrent(creation.planQuote());
-    Instant databaseNow =
-        dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
+    Instant databaseNow = databaseWallTime();
     Instant now = clock.instant();
     if (!dispatch.readyForProviderIo()
         || !"provisioning".equals(current.status())
@@ -194,7 +193,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     } catch (AccountHostingBillingPolicyRepository.CurrentPolicyRefused refused) {
       throw awaitingPaymentRefused();
     }
-    if (!now().isBefore(retained.expiresAt())) throw awaitingPaymentRefused();
+    if (!databaseWallTime().isBefore(retained.expiresAt())) throw awaitingPaymentRefused();
     return retained;
   }
 
@@ -618,10 +617,13 @@ public final class AccountHostingFirstInvoicePaymentRepository {
   }
 
   private Instant currentConsentTime(Instant issuedAt, Instant validUntil) {
-    Instant observed =
-        dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
+    Instant observed = databaseWallTime();
     if (observed.isBefore(issuedAt) || !observed.isBefore(validUntil)) throw refused();
     return observed;
+  }
+
+  private Instant databaseWallTime() {
+    return dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
   }
 
   /** A separate transaction and current owner/policy readback precede any provider confirmation. */

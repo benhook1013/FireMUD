@@ -734,7 +734,7 @@ public final class AccountHostingSubscriptionLifecycleRepository {
   private TransitionResult apply(
       Preparation prepared,
       StripeHostingSubscriptionObserver.Result result,
-      boolean unconfirmedProvisioningCancellation) {
+      boolean requireProvisioningCancellation) {
     requireTransaction();
     Objects.requireNonNull(prepared);
     Objects.requireNonNull(result);
@@ -744,7 +744,8 @@ public final class AccountHostingSubscriptionLifecycleRepository {
             retained.get("creation_request_id", UUID.class),
             retained.get("reserved_row_version", Long.class));
     Record operation = operationForUpdate(prepared.requestId());
-    if (unconfirmedProvisioningCancellation && operation.get("provisioning_attempt_id") == null) {
+    boolean provisioningCancellation = operation.get("provisioning_attempt_id") != null;
+    if (requireProvisioningCancellation && !provisioningCancellation) {
       throw new FenceRejectedException("Retained provisioning cancellation is required");
     }
     Instant now = now();
@@ -782,6 +783,9 @@ public final class AccountHostingSubscriptionLifecycleRepository {
             AccountHostingSubscriptionLifecycleEvidence.encode(
                 AccountHostingSubscriptionLifecycleEvidence.facts(result)));
     ObservedSubscription observed = result instanceof ObservedSubscription value ? value : null;
+    // Every caller must honor the durable provisioning cancellation's provider fence.
+    boolean unconfirmedProvisioningCancellation =
+        provisioningCancellation && observed != null && !observed.providerStatusIsCanceled();
     boolean paidFirstInvoiceCancellation =
         oldReceipt == null
             && "provisioning".equals(current.status())

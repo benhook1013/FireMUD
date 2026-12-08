@@ -467,6 +467,10 @@ public final class StripeHostingFirstInvoicePaymentClient {
     private final String status;
     private final String clientSecret;
 
+    public static Handoff authorizedNotConfirmed() {
+      return new Handoff("AUTHORIZED_NOT_CONFIRMED", null);
+    }
+
     private Handoff(String status, String secret) {
       this.status = status;
       this.clientSecret = secret;

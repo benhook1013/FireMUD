@@ -48,7 +48,6 @@ class StripeFirstInvoiceHttpClientTest {
         var transport = HttpClient.newBuilder().connectTimeout(loopbackSetupTimeout).build()) {
       server.bind(new InetSocketAddress("127.0.0.1", 0));
       server.setSoTimeout(Math.toIntExact(loopbackSetupTimeout.toMillis()));
-      var client = new StripeFirstInvoiceHttpClient(Duration.ofSeconds(1), bodyTimeout);
       var observedTransport = mock(HttpClient.class);
       when(observedTransport.sendAsync(
               any(HttpRequest.class),
@@ -69,7 +68,7 @@ class StripeFirstInvoiceHttpClientTest {
             initialBodyBytesDelivered.get(loopbackSetupTimeout.toMillis(), TimeUnit.MILLISECONDS);
             return exchange;
           });
-      ReflectionTestUtils.setField(client, "transport", observedTransport);
+      var client = withTransport(bodyTimeout, observedTransport);
       var stripe =
           com.stripe.StripeClient.builder()
               .setApiKey("sk_test_controlled")
@@ -161,7 +160,6 @@ class StripeFirstInvoiceHttpClientTest {
   @Test
   void responseDeadlineExpiresDespiteControlledLateBodyDelivery() throws Exception {
     var responseTimeout = Duration.ofSeconds(4);
-    var client = new StripeFirstInvoiceHttpClient(Duration.ofSeconds(1), responseTimeout);
     var transport = mock(HttpClient.class);
     var exchange = spy(new CompletableFuture<HttpResponse<String>>());
     var responseBody = new AtomicReference<HttpResponse.BodySubscriber<String>>();
@@ -199,7 +197,7 @@ class StripeFirstInvoiceHttpClientTest {
         .when(exchange)
         .get(anyLong(), any(TimeUnit.class));
 
-    ReflectionTestUtils.setField(client, "transport", transport);
+    var client = withTransport(responseTimeout, transport);
     var stripe =
         com.stripe.StripeClient.builder()
             .setApiKey("sk_test_controlled")
@@ -228,6 +226,15 @@ class StripeFirstInvoiceHttpClientTest {
     assertThat(subscriber.getBody().toCompletableFuture())
         .isCompletedWithValue("{ \"object\":\"invoice\",\"id\":\"in_exact\"}");
     assertThat(lateResponseAccepted).isCompletedWithValue(false);
+  }
+
+  private static StripeFirstInvoiceHttpClient withTransport(
+      Duration responseTimeout, HttpClient replacement) {
+    var client = new StripeFirstInvoiceHttpClient(Duration.ofSeconds(1), responseTimeout);
+    var original = (HttpClient) ReflectionTestUtils.getField(client, "transport");
+    java.util.Objects.requireNonNull(original, "owned JDK transport").close();
+    ReflectionTestUtils.setField(client, "transport", replacement);
+    return client;
   }
 
   private static <T> HttpResponse.BodySubscriber<T> observeBodyBytes(

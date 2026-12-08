@@ -383,7 +383,11 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   void unmatchedSignedSuccessRetainsIntakeWithoutProviderOrFulfillment() throws Exception {
     var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
     when(verifier.verify("signed", "header")).thenReturn(event);
-    when(payments.candidateForSignedEvent(event)).thenReturn(Optional.empty());
+    when(payments.candidateForSignedEvent(event))
+        .thenAnswer(ignored -> {
+          assertThat(transactions.committedTransactions).isOne();
+          return Optional.empty();
+        });
 
     assertThat(service.completeSigned("signed", "header"))
         .isEqualTo(new AccountHostingFirstInvoicePaymentService.Completion("IGNORED", null, null));
@@ -1047,6 +1051,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     private static final long serialVersionUID = 1L;
 
     private transient Object currentTransaction;
+    private int committedTransactions;
     private boolean signedSuccessPending;
     private boolean signedSuccessCommitted;
 
@@ -1067,6 +1072,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
 
     @Override
     protected void doCommit(DefaultTransactionStatus status) {
+      committedTransactions++;
       if (signedSuccessPending) {
         signedSuccessCommitted = true;
         signedSuccessPending = false;

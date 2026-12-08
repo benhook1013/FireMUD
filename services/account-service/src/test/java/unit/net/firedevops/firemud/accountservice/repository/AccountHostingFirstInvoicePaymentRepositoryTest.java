@@ -471,7 +471,13 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
             invoice.providerPaymentMethodId()))
         .thenReturn(mock(Record.class), (Record) null);
 
+    var databaseClock = mock(Record.class);
+    when(databaseClock.get(0, OffsetDateTime.class))
+        .thenReturn(invoice.capturedAt().atOffset(ZoneOffset.UTC));
+    when(dsl.fetchSingle("SELECT clock_timestamp()")).thenReturn(databaseClock);
+
     assertThat(repository.findPayableAwaitingPayment(claim)).isSameAs(invoice);
+    verify(dsl).fetchSingle("SELECT clock_timestamp()");
     assertThatThrownBy(() -> repository.findPayableAwaitingPayment(claim))
         .isInstanceOf(FenceRejectedException.class);
     assertThat(repository.findAwaitingPayment(claim)).isSameAs(invoice);

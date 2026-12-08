@@ -24,9 +24,9 @@ import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
-import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HexFormat;
@@ -382,7 +382,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
         });
     var claim =
         in(transaction, () -> lifecycle.claim(creation.requestId(), 1, UUID.randomUUID()).claim());
-    clock.alignToClaim(claim.claimedAt());
+    clock.alignToDatabaseTime(claim.claimedAt());
     var prepared =
         in(transaction, () -> lifecycle.prepareProviderDispatch(claim, UUID.randomUUID()));
     var dispatch = in(transaction, () -> lifecycle.readProviderDispatch(prepared));
@@ -565,6 +565,8 @@ public final class CanonicalHostingSubscriptionTestFixture {
                     invoice.digest(),
                     evidence);
               });
+      // A claim uses this clock, so first catch up to the committed database consent.
+      alignFixtureClockToDatabase();
       return in(transaction, () -> payments.readDispatch(prepared, invoice.ownerAccountId()));
     }
 
@@ -652,7 +654,18 @@ public final class CanonicalHostingSubscriptionTestFixture {
             provider.confirmationTransportBudget(),
             bearerExpiresAt);
       });
+      // Provider success uses the same test clock; do not backdate it before committed consent.
+      alignFixtureClockToDatabase();
       return bearerExpiresAt;
+    }
+
+    private void alignFixtureClockToDatabase() {
+      if (!(clock instanceof MutableClock mutableClock)) {
+        throw new IllegalStateException("Mutable test clock required");
+      }
+      Instant databaseNow =
+          dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
+      mutableClock.alignToDatabaseTime(databaseNow);
     }
 
     public AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch authorize(
@@ -1135,9 +1148,8 @@ public final class CanonicalHostingSubscriptionTestFixture {
       current = current.plus(duration);
     }
 
-    private void alignToClaim(Instant claimedAt) {
-      Instant postgresTime = current.truncatedTo(ChronoUnit.MICROS);
-      current = postgresTime.isBefore(claimedAt) ? claimedAt : postgresTime;
+    private void alignToDatabaseTime(Instant databaseTime) {
+      if (databaseTime.isAfter(current)) current = databaseTime;
     }
 
     @Override

@@ -313,7 +313,7 @@ public final class AccountHostingFirstInvoicePaymentService {
                         return actor.expiresAt();
                       }));
     } catch (InsufficientDispatchBudgetException noSend) {
-      return new Handoff("AUTHORIZED_NOT_CONFIRMED", null);
+      return Handoff.authorizedNotConfirmed();
     }
     if (handoff.clientSecret() != null) {
       Instant bearerExpiry =
