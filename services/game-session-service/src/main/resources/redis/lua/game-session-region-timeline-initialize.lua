@@ -2,15 +2,17 @@
 -- Redis TIME refuses PROBE/INITIALIZE after the caller's frozen operation deadline.
 local leaseKey = KEYS[1]
 local metaKey = KEYS[2]
-if #KEYS ~= 2 or #ARGV ~= 9 or ARGV[1] ~= 'gs_region_timeline_init/v2' then return -1 end
+if #KEYS ~= 2 or #ARGV ~= 11 or ARGV[1] ~= 'gs_region_timeline_init/v4' then return -1 end
 local action = ARGV[2]
 local token = ARGV[3]
 local expectedEpoch = ARGV[4]
 local operationId = ARGV[5]
 local sourceDigest = ARGV[6]
 local ttl = ARGV[7]
-local mayCreate = ARGV[8]
-local absoluteDeadlineMillis = ARGV[9]
+local minimumCommittedTickId = ARGV[8]
+local absoluteLeaseExpiryMillis = ARGV[9]
+local mayCreate = ARGV[10]
+local absoluteDeadlineMillis = ARGV[11]
 
 local function validUuid(value)
   return string.len(value) == 36
@@ -44,9 +46,20 @@ local function validTimelineMeta()
   local state = redis.call('HGET', metaKey, 'current_tick_state')
   local terminalAt = redis.call('HGET', metaKey, 'current_tick_terminal_at_ms')
   if not tickId then return false end
-  if tickId == '-1' then return state == 'APPLIED' and not terminalAt end
+  if tickId == '-1' then
+    return minimumCommittedTickId == '-1' and state == 'APPLIED' and not terminalAt
+  end
   if not nonnegativeInt64(tickId) then return false end
-  if state == 'STAGED' or state == 'RESOLVING' then return not terminalAt end
+  -- Tick IDs are int64. Compare canonical decimal strings without losing Lua number precision.
+  if minimumCommittedTickId ~= '-1'
+    and (string.len(tickId) < string.len(minimumCommittedTickId)
+      or (string.len(tickId) == string.len(minimumCommittedTickId)
+        and tickId < minimumCommittedTickId)) then return false end
+  if state == 'STAGED' or state == 'RESOLVING' then
+    -- SQL can durably commit this exact tick before fenced Redis cleanup.
+    return not terminalAt
+  end
+  if state == 'ABANDONED' and tickId == minimumCommittedTickId then return false end
   if state == 'APPLIED' or state == 'ABANDONED' then return positiveInt64(terminalAt or '') end
   return false
 end
@@ -55,6 +68,11 @@ local tag1 = string.match(leaseKey, '^tick%-executor%-lease:{([^{}:]+)}$')
 local tag2 = string.match(metaKey, '^tick:{([^{}:]+)}:meta$')
 local tagTenant, tagGame, tagRegion =
   string.match(tag1 or '', '^r1%-([0-9a-f]+)%-([0-9a-f]+)%-([0-9a-f]+)$')
+local function positiveExactMillis(value)
+  return positiveInt64(value) and string.len(value) <= 16
+    and (string.len(value) < 16 or value <= '9007199254740991')
+end
+
 if not tag1 or tag1 ~= tag2
   or string.len(tag1) ~= 101
   or not tagTenant or string.len(tagTenant) ~= 32
@@ -65,21 +83,30 @@ if not tag1 or tag1 ~= tag2
   or not validUuid(operationId)
   or not string.match(sourceDigest, '^[0-9a-f]+$') or string.len(sourceDigest) ~= 64
   or not positiveInt64(ttl)
+  or (minimumCommittedTickId ~= '-1'
+    and (action ~= 'VERIFY' or not nonnegativeInt64(minimumCommittedTickId)))
   or (mayCreate ~= '0' and mayCreate ~= '1')
-  or not positiveInt64(absoluteDeadlineMillis)
-  or string.len(absoluteDeadlineMillis) > 16
-  or (string.len(absoluteDeadlineMillis) == 16 and absoluteDeadlineMillis > '9007199254740991')
+  or not positiveExactMillis(absoluteDeadlineMillis)
+  or (absoluteLeaseExpiryMillis == '0' and action == 'INITIALIZE')
+  or (absoluteLeaseExpiryMillis ~= '0' and action == 'VERIFY')
+  or (absoluteLeaseExpiryMillis ~= '0' and
+    (not positiveExactMillis(absoluteLeaseExpiryMillis)
+      or tonumber(absoluteLeaseExpiryMillis) > tonumber(absoluteDeadlineMillis)))
   then return -1 end
 
--- Check TIME before any mutation. A permission change after PROBE still leaves a
--- definite no-write outcome for this exact initialization claim.
-if not redis.acl_check_cmd('TIME') then return -4 end
-local redisTime = redis.call('TIME')
-local redisNowMillis = tonumber(redisTime[1]) * 1000 + math.floor(tonumber(redisTime[2]) / 1000)
-local remainingMillis = tonumber(absoluteDeadlineMillis) - redisNowMillis
-if (action == 'PROBE' or action == 'INITIALIZE') and remainingMillis <= 0 then return -3 end
-if action == 'INITIALIZE' then
-  ttl = math.min(tonumber(ttl), remainingMillis)
+-- VERIFY only reads the exact retained grant. Redis expiry and its positive
+-- PTTL establish liveness without a separate TIME sample.
+if action ~= 'VERIFY' then
+  -- A permission change after PROBE still produces a definite no-write refusal.
+  if not redis.acl_check_cmd('TIME') then return -4 end
+  local redisTime = redis.call('TIME')
+  local redisNowMillis = tonumber(redisTime[1]) * 1000 + math.floor(tonumber(redisTime[2]) / 1000)
+  if redisNowMillis >= tonumber(absoluteDeadlineMillis) then return -3 end
+  if absoluteLeaseExpiryMillis ~= '0' then
+    local leaseRemainingMillis = tonumber(absoluteLeaseExpiryMillis) - redisNowMillis
+    -- A backward time step must not extend the originally requested lease duration.
+    if leaseRemainingMillis <= 0 or leaseRemainingMillis > tonumber(ttl) then return -3 end
+  end
 end
 
 local leaseType = redis.call('TYPE', leaseKey).ok
@@ -97,13 +124,15 @@ local function canCreateMeta()
 end
 
 local function canCreateLease()
-  return redis.acl_check_cmd('SET', leaseKey, token, 'PX', ttl, 'NX')
+  -- Preliminary absence probes have no frozen lease expiry and cannot write.
+  local expiry = absoluteLeaseExpiryMillis == '0' and absoluteDeadlineMillis or absoluteLeaseExpiryMillis
+  return redis.acl_check_cmd('SET', leaseKey, token, 'PXAT', expiry, 'NX')
 end
 
 if action == 'PROBE' then
   if leaseType == 'none' and metaType == 'none' then
     if not canCreateMeta() or not canCreateLease() then return -4 end
-    return 1
+    return 4
   end
   return 0
 end
@@ -138,6 +167,6 @@ if leaseType == 'string' then
   return 0
 end
 
-local result = redis.call('SET', leaseKey, token, 'PX', ttl, 'NX')
+local result = redis.call('SET', leaseKey, token, 'PXAT', absoluteLeaseExpiryMillis, 'NX')
 if result and result.ok == 'OK' then return 1 end
 return 0

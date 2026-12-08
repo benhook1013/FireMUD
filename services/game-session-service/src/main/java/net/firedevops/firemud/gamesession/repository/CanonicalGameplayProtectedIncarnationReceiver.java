@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import io.grpc.Deadline;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
@@ -10,6 +11,7 @@ import java.security.SecureRandom;
 import java.security.Signature;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -21,6 +23,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -40,6 +43,8 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
   private static final String OBSERVATION_SCHEMA = "firemud.gs.protected-incarnation-read/v1";
   private static final String INITIAL_OBSERVATION_SCHEMA =
       "firemud.gs.protected-initial-account-barrier-read/v1";
+  private static final String REGION_OWNER_TRANSFER_OBSERVATION_SCHEMA =
+      "firemud.gs.protected-region-owner-transfer-read/v2";
   private static final String INCARNATION_BINDING_SCHEMA =
       "firemud.gs.protected-incarnation-binding/v1";
   private static final Pattern KEY_ID = Pattern.compile("[A-Za-z0-9_-]{1,64}");
@@ -91,6 +96,24 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
           "tenantGameplayTag",
           "workloadNamespace",
           "allocationVersion");
+  private static final Set<String> REGION_OWNER_TRANSFER_OWNER_FIELDS =
+      Set.of(
+          "ownerKind",
+          "transferId",
+          "transferIntentDigest",
+          "frozenSourceDigest",
+          "oldRegionOwnerId",
+          "oldRegionOwnerFence",
+          "gameInstanceId",
+          "regionId",
+          "regionEpoch",
+          "transitionId",
+          "requestId",
+          "accountId",
+          "executionDigest",
+          "candidateDigest",
+          "controlState",
+          "completionDigest");
   private static final Set<String> EVIDENCE_FIELDS =
       Set.of(
           "deploymentIdentity",
@@ -112,6 +135,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
 
   private final CanonicalGameplayAccountAdmissionBarrierRepository intentRepository;
   private final CanonicalGameplayAccountInitialBarrierInitializerRepository initialRepository;
+  private final CanonicalGameplayRegionOwnerTransferObservationSource regionOwnerTransferSource;
   private final CanonicalGameplayTenantGameplayTagRepository tenantTagRepository;
   private final ProtectedObservationChannel observationChannel;
   private final TrustedConfiguration trustedConfiguration;
@@ -126,6 +150,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
       Clock clock) {
     this(
         intentRepository,
+        null,
         null,
         tenantTagRepository,
         observationChannel,
@@ -143,6 +168,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
       SecureRandom secureRandom) {
     this(
         intentRepository,
+        null,
         null,
         tenantTagRepository,
         observationChannel,
@@ -160,6 +186,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     this(
         null,
         initialRepository,
+        null,
         tenantTagRepository,
         observationChannel,
         trustedConfiguration,
@@ -167,9 +194,20 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
         new SecureRandom());
   }
 
+  static CanonicalGameplayProtectedIncarnationReceiver forRegionOwnerTransfer(
+      CanonicalGameplayRegionOwnerTransferObservationSource source,
+      CanonicalGameplayTenantGameplayTagRepository tags,
+      ProtectedObservationChannel channel,
+      TrustedConfiguration trust,
+      Clock clock) {
+    return new CanonicalGameplayProtectedIncarnationReceiver(
+        null, null, source, tags, channel, trust, clock, new SecureRandom());
+  }
+
   private CanonicalGameplayProtectedIncarnationReceiver(
       CanonicalGameplayAccountAdmissionBarrierRepository intentRepository,
       CanonicalGameplayAccountInitialBarrierInitializerRepository initialRepository,
+      CanonicalGameplayRegionOwnerTransferObservationSource regionOwnerTransferSource,
       CanonicalGameplayTenantGameplayTagRepository tenantTagRepository,
       ProtectedObservationChannel observationChannel,
       TrustedConfiguration trustedConfiguration,
@@ -177,6 +215,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
       SecureRandom secureRandom) {
     this.intentRepository = intentRepository;
     this.initialRepository = initialRepository;
+    this.regionOwnerTransferSource = regionOwnerTransferSource;
     this.tenantTagRepository = tenantTagRepository;
     this.observationChannel = observationChannel;
     this.trustedConfiguration = trustedConfiguration;
@@ -205,23 +244,114 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
    * Reads a separate INITIAL original-attempt context under the same trusted signature verifier.
    */
   VerifiedIncarnation observeForInitialAccountBarrier(UUID originalRequestId) {
-    requireNoAmbientTransaction();
+    return observeForInitialAccountBarrier(originalRequestId, null);
+  }
+
+  boolean isObservationWallWindowInvalid(long issuedAtEpochMillis, long expiresAtEpochMillis) {
+    long now = clock.millis();
+    return now < issuedAtEpochMillis || now >= expiresAtEpochMillis;
+  }
+
+  VerifiedIncarnation observeForInitialAccountBarrier(
+      UUID originalRequestId, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    requireNoAmbientTransaction(OwnerKind.INITIAL_ACCOUNT_BARRIER, budget);
     requireNonNil(originalRequestId, "originalRequestId");
     requireAvailable(OwnerKind.INITIAL_ACCOUNT_BARRIER);
-    CurrentContext before = loadInitialCurrentContext(originalRequestId);
-    return observeCurrentContext(before, () -> loadInitialCurrentContext(originalRequestId));
+    if (budget != null) budget.check();
+    CurrentContext before = loadInitialCurrentContext(originalRequestId, budget);
+    return observeCurrentContext(
+        before,
+        () -> {
+          if (budget != null) budget.check();
+          return loadInitialCurrentContext(originalRequestId, budget);
+        },
+        budget);
+  }
+
+  /**
+   * Current-read proof for normal transfer or sealed successor currentness, never mutation
+   * authority. It is not reset recovery or historical no-execution proof.
+   */
+  VerifiedIncarnation observeForRegionOwnerTransfer(
+      UUID transferId, long targetOrdinal, long absoluteDeadlineMillis) {
+    requireNoAmbientTransaction();
+    requireNonNil(transferId, "transferId");
+    if (targetOrdinal < 0L) {
+      throw new IllegalArgumentException("targetOrdinal must not be negative");
+    }
+    requireAvailable(OwnerKind.REGION_OWNER_TRANSFER);
+    if (absoluteDeadlineMillis <= clock.millis()) {
+      throw new ObservationUnavailableException("Protected transfer observation deadline expired");
+    }
+    try {
+      return regionOwnerTransferSource.withinObservation(
+          clock,
+          absoluteDeadlineMillis,
+          budget -> observeForRegionOwnerTransfer(transferId, targetOrdinal, budget));
+    } catch (CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable expired) {
+      throw new ObservationUnavailableException(
+          "Protected transfer observation deadline or admission unavailable");
+    }
+  }
+
+  VerifiedIncarnation observeForRegionOwnerTransfer(
+      UUID transferId,
+      long targetOrdinal,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    requireNoAmbientTransaction();
+    requireAvailable(OwnerKind.REGION_OWNER_TRANSFER);
+    CurrentContext before =
+        loadRegionOwnerTransferCurrentContext(transferId, targetOrdinal, budget);
+    budget.check();
+    return observeCurrentContext(
+        before,
+        () -> {
+          budget.check();
+          return loadRegionOwnerTransferCurrentContext(transferId, targetOrdinal, budget);
+        },
+        budget);
   }
 
   private VerifiedIncarnation observeCurrentContext(
       CurrentContext before, java.util.function.Supplier<CurrentContext> reload) {
-    long issuedAt = clock.millis();
+    return observeCurrentContext(before, reload, null);
+  }
+
+  private VerifiedIncarnation observeCurrentContext(
+      CurrentContext before,
+      java.util.function.Supplier<CurrentContext> reload,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    long ttlMillis = trustedConfiguration.observationTtlMillis();
+    // Anchor the observation lifetime on the admitted operation ticker before reading the wall.
+    var bounded =
+        budget == null ? null : budget.deadline().withElapsedLimit(Duration.ofMillis(ttlMillis));
+    // Use one wall sample for both the encoded interval and the earlier monotonic cutoff.
+    // A later wall-clock step cannot extend the lifetime of this observation.
+    var wallProjection = bounded == null ? null : bounded.sampleWallProjection(clock);
+    Deadline observationDeadline =
+        wallProjection == null
+            ? Deadline.after(ttlMillis, TimeUnit.MILLISECONDS)
+            : wallProjection.conservative().toGrpcDeadline();
+    long issuedAt =
+        wallProjection == null ? clock.millis() : wallProjection.instant().toEpochMilli();
     if (issuedAt <= 0L) {
       throw new ObservationUnavailableException("Protected observation clock is unavailable");
     }
     long expiresAt;
     try {
-      expiresAt = Math.addExact(issuedAt, trustedConfiguration.observationTtlMillis());
-    } catch (ArithmeticException overflow) {
+      expiresAt = Math.addExact(issuedAt, ttlMillis);
+      if (wallProjection != null) {
+        expiresAt =
+            Math.min(
+                expiresAt,
+                wallProjection
+                    .conservative()
+                    .toEpochCutoff(Clock.fixed(wallProjection.instant(), ZoneOffset.UTC)));
+      }
+    } catch (ArithmeticException | IllegalStateException invalid) {
+      throw new ObservationUnavailableException("Protected observation time window is invalid");
+    }
+    if (expiresAt <= issuedAt) {
       throw new ObservationUnavailableException("Protected observation time window is invalid");
     }
     byte[] nonceBytes = new byte[32];
@@ -239,7 +369,11 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
             trustedConfiguration.coordOpsRoAclDigest(),
             trustedConfiguration.coordRedisConfigObservedDigest());
 
-    requireNoAmbientTransaction();
+    requireNoAmbientTransaction(before.ownerKind(), budget);
+    if (budget != null) budget.check();
+    if (clock.millis() >= expiresAt || observationDeadline.isExpired()) {
+      throw new ObservationUnavailableException("Protected observation deadline expired");
+    }
     SignedObservation signed;
     try {
       signed = observationChannel.observe(request);
@@ -248,11 +382,22 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     } catch (RuntimeException unavailable) {
       throw new ObservationUnavailableException("Protected observation source is unavailable");
     }
-    requireNoAmbientTransaction();
+    long receivedAt = clock.millis();
+    requireNoAmbientTransaction(before.ownerKind(), budget);
     if (signed == null) {
       throw new ObservationUnavailableException("Protected observation source returned no bytes");
     }
     VerifiedPayload payload = verifyObservation(signed, request, before);
+    long verifiedAt = clock.millis();
+    if (budget != null) budget.check();
+    if (receivedAt < issuedAt
+        || receivedAt >= expiresAt
+        || verifiedAt < issuedAt
+        || verifiedAt >= expiresAt
+        || payload.observedAtEpochMillis() > receivedAt
+        || observationDeadline.isExpired()) {
+      throw new ObservationRejectedException("Protected observation is expired or out of window");
+    }
     CurrentContext after = reload.get();
     if (!before.equals(after)) {
       throw new ObservationRejectedException("Protected observation owner context changed");
@@ -260,6 +405,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     long now = clock.millis();
     if (now < issuedAt
         || now >= expiresAt
+        || observationDeadline.isExpired()
         || payload.observedAtEpochMillis() < issuedAt
         || payload.observedAtEpochMillis() > now
         || payload.expiresAtEpochMillis() != expiresAt) {
@@ -273,6 +419,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
         issuedAt,
         payload.observedAtEpochMillis(),
         expiresAt,
+        observationDeadline,
         payload.payloadDigest(),
         incarnationDigest(trustedConfiguration));
   }
@@ -280,6 +427,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
   private void requireAvailable(OwnerKind ownerKind) {
     if ((ownerKind == OwnerKind.ACCOUNT_FENCE && intentRepository == null)
         || (ownerKind == OwnerKind.INITIAL_ACCOUNT_BARRIER && initialRepository == null)
+        || (ownerKind == OwnerKind.REGION_OWNER_TRANSFER && regionOwnerTransferSource == null)
         || tenantTagRepository == null
         || observationChannel == null
         || trustedConfiguration == null
@@ -347,15 +495,21 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
         null,
         null,
         null,
+        null,
         null);
   }
 
-  private CurrentContext loadInitialCurrentContext(UUID originalRequestId) {
-    requireNoAmbientTransaction();
+  private CurrentContext loadInitialCurrentContext(
+      UUID originalRequestId, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    if (budget == null) requireNoAmbientTransaction();
+    if (budget != null) budget.check();
     CanonicalGameplayAccountInitialBarrierInitializerRepository.InitialObservationContext context =
-        initialRepository.readCurrentObservationContext(originalRequestId);
+        (budget == null ? initialRepository : initialRepository.forBudget(budget))
+            .readCurrentObservationContext(originalRequestId);
     CanonicalGameplayTenantGameplayTagRepository.Assignment assignment =
-        tenantTagRepository.assignmentForInitialBarrierTarget(originalRequestId);
+        (budget == null ? tenantTagRepository : tenantTagRepository.forCapacityExecution(budget))
+            .existingAssignmentForInitialBarrierTarget(originalRequestId);
+    if (budget != null) budget.check();
     CanonicalGameplayAccountInitialBarrierKey.forTarget(
         assignment, context.initializerId(), context.originalRequestId());
     if (!assignment.isInitialBarrierTarget()
@@ -388,7 +542,60 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
         context.sourceControlState(),
         context.sourceControlEpoch().toString(),
         context.accountLoginEvidenceDigest(),
-        context.sourceControlDigest());
+        context.sourceControlDigest(),
+        null);
+  }
+
+  private CurrentContext loadRegionOwnerTransferCurrentContext(
+      UUID transferId,
+      long targetOrdinal,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    requireNoAmbientTransaction();
+    CanonicalGameplayRegionOwnerTransferObservationSource.Context context =
+        regionOwnerTransferSource.readCurrent(transferId, targetOrdinal, budget);
+    if (context == null
+        || !transferId.equals(context.transferId())
+        || targetOrdinal != context.targetOrdinal()) {
+      throw new ObservationRejectedException("Protected transfer observation source differs");
+    }
+    CanonicalGameplayTenantGameplayTagRepository.Assignment assignment =
+        regionOwnerTransferSource.readAssignment(context, tenantTagRepository, budget);
+    if (assignment == null
+        || !assignment.isBindingTransition()
+        || !context.transitionId().equals(assignment.transitionId())
+        || !context.accountId().equals(assignment.accountId())
+        || !context.tenantId().equals(assignment.tenantId())
+        || !context.gameInstanceId().equals(assignment.gameInstanceId())
+        || !context.playableStateNamespaceId().equals(assignment.playableStateNamespaceId())
+        || !context.tenantGameplayTag().equals(assignment.tenantGameplayTag())
+        || !context.workloadNamespace().equals(assignment.workloadNamespace())
+        || context.allocationVersion() != assignment.allocationVersion()) {
+      throw new ObservationRejectedException(
+          "Protected transfer observation differs from current transition assignment");
+    }
+    return new CurrentContext(
+        OwnerKind.REGION_OWNER_TRANSFER,
+        context.transferId(),
+        context.requestId(),
+        context.accountId(),
+        null,
+        null,
+        null,
+        null,
+        null,
+        context.targetOrdinal(),
+        context.tenantId(),
+        context.playableStateNamespaceId(),
+        context.tenantGameplayTag(),
+        context.workloadNamespace(),
+        context.allocationVersion(),
+        null,
+        0L,
+        null,
+        null,
+        null,
+        null,
+        context);
   }
 
   private VerifiedPayload verifyObservation(
@@ -422,9 +629,11 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
 
     requireExactFields(root, ROOT_FIELDS);
     String expectedSchema =
-        expected.ownerKind() == OwnerKind.ACCOUNT_FENCE
-            ? OBSERVATION_SCHEMA
-            : INITIAL_OBSERVATION_SCHEMA;
+        switch (expected.ownerKind()) {
+          case ACCOUNT_FENCE -> OBSERVATION_SCHEMA;
+          case INITIAL_ACCOUNT_BARRIER -> INITIAL_OBSERVATION_SCHEMA;
+          case REGION_OWNER_TRANSFER -> REGION_OWNER_TRANSFER_OBSERVATION_SCHEMA;
+        };
     requireText(root, "schema", expectedSchema);
     requireText(root, "attestorBinding", trustedConfiguration.attestorBinding());
     requireText(root, "attestorKeyId", keyId);
@@ -454,7 +663,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
       requireText(owner, "inventorySnapshotRevision", expected.inventorySnapshotRevision());
       requireText(owner, "cohortDigest", expected.cohortDigest());
       requireText(owner, "barrierTargetDigest", expected.barrierTargetDigest());
-    } else {
+    } else if (expected.ownerKind() == OwnerKind.INITIAL_ACCOUNT_BARRIER) {
       requireExactFields(owner, INITIAL_OWNER_FIELDS);
       requireText(owner, "ownerKind", OwnerKind.INITIAL_ACCOUNT_BARRIER.name());
       requireText(owner, "initializerId", expected.operationId().toString());
@@ -470,6 +679,32 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
       requireText(owner, "accountLoginEvidenceDigest", expected.accountLoginEvidenceDigest());
       requireText(owner, "sourceControlDigest", expected.sourceControlDigest());
       requireText(owner, "targetDigest", expected.barrierTargetDigest());
+    } else {
+      requireExactFields(owner, REGION_OWNER_TRANSFER_OWNER_FIELDS);
+      var transfer = expected.regionOwnerTransferContext();
+      requireText(owner, "ownerKind", OwnerKind.REGION_OWNER_TRANSFER.name());
+      requireText(owner, "transferId", transfer.transferId().toString());
+      requireText(owner, "transferIntentDigest", transfer.transferIntentDigest());
+      requireText(owner, "frozenSourceDigest", transfer.frozenSourceDigest());
+      requireText(owner, "oldRegionOwnerId", transfer.oldRegionOwnerId());
+      // The source context already enforces positive int64; match its canonical decimal exactly.
+      requireText(owner, "oldRegionOwnerFence", Long.toString(transfer.oldRegionOwnerFence()));
+      requireText(owner, "regionEpoch", Long.toString(transfer.regionEpoch()));
+      requireText(owner, "gameInstanceId", transfer.gameInstanceId().toString());
+      requireText(owner, "regionId", transfer.regionId().toString());
+      requireText(owner, "transitionId", transfer.transitionId().toString());
+      requireText(owner, "requestId", transfer.requestId().toString());
+      requireText(owner, "accountId", transfer.accountId().toString());
+      requireText(owner, "executionDigest", transfer.executionDigest());
+      requireText(owner, "candidateDigest", transfer.candidateDigest());
+      requireText(owner, "controlState", transfer.controlState());
+      if (transfer.completionDigest() == null) {
+        if (!owner.get("completionDigest").isNull()) {
+          throw new ObservationRejectedException("Protected FROZEN context has a completion");
+        }
+      } else {
+        requireText(owner, "completionDigest", transfer.completionDigest());
+      }
     }
 
     JsonNode target = requiredObject(root, "target");
@@ -540,6 +775,17 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     List<String> sorted = new ArrayList<>(nodes);
     Collections.sort(sorted);
     return sorted.equals(nodes);
+  }
+
+  private void requireNoAmbientTransaction(
+      OwnerKind ownerKind, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    if (budget != null
+        && ownerKind == OwnerKind.INITIAL_ACCOUNT_BARRIER
+        && initialRepository != null) {
+      initialRepository.requireNoAmbientSpringTransaction();
+    } else {
+      requireNoAmbientTransaction();
+    }
   }
 
   private void requireNoAmbientTransaction() {
@@ -943,7 +1189,8 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
 
   enum OwnerKind {
     ACCOUNT_FENCE,
-    INITIAL_ACCOUNT_BARRIER
+    INITIAL_ACCOUNT_BARRIER,
+    REGION_OWNER_TRANSFER
   }
 
   /** Discriminated current owner and exact target tuple obtained from the actual SQL owners. */
@@ -968,7 +1215,8 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
       String sourceControlState,
       String sourceControlEpoch,
       String accountLoginEvidenceDigest,
-      String sourceControlDigest) {
+      String sourceControlDigest,
+      CanonicalGameplayRegionOwnerTransferObservationSource.Context regionOwnerTransferContext) {
     CurrentContext {
       Objects.requireNonNull(ownerKind, "ownerKind");
       Objects.requireNonNull(operationId, "operationId");
@@ -983,7 +1231,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
         Objects.requireNonNull(operationFence, "operationFence");
         Objects.requireNonNull(cohortDigest, "cohortDigest");
         Objects.requireNonNull(barrierTargetDigest, "barrierTargetDigest");
-      } else {
+      } else if (ownerKind == OwnerKind.INITIAL_ACCOUNT_BARRIER) {
         Objects.requireNonNull(originalCallerContextId, "originalCallerContextId");
         Objects.requireNonNull(sourceControlState, "sourceControlState");
         Objects.requireNonNull(accountLoginEvidenceDigest, "accountLoginEvidenceDigest");
@@ -997,6 +1245,35 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
           throw new IllegalArgumentException(
               "INITIAL owner context is not the positively read NO_ACTIVE arm");
         }
+      } else {
+        Objects.requireNonNull(regionOwnerTransferContext, "regionOwnerTransferContext");
+        if (!operationId.equals(regionOwnerTransferContext.transferId())
+            || !requestId.equals(regionOwnerTransferContext.requestId())
+            || !accountId.equals(regionOwnerTransferContext.accountId())
+            || targetOrdinal != regionOwnerTransferContext.targetOrdinal()
+            || !tenantId.equals(regionOwnerTransferContext.tenantId())
+            || !playableStateNamespaceId.equals(
+                regionOwnerTransferContext.playableStateNamespaceId())
+            || !tenantGameplayTag.equals(regionOwnerTransferContext.tenantGameplayTag())
+            || !workloadNamespace.equals(regionOwnerTransferContext.workloadNamespace())
+            || allocationVersion != regionOwnerTransferContext.allocationVersion()
+            || operationFence != null
+            || plannedAccountAdmissionFence != null
+            || inventorySnapshotRevision != null
+            || cohortDigest != null
+            || barrierTargetDigest != null
+            || originalCallerContextId != null
+            || originalAttemptFence != 0L
+            || sourceControlState != null
+            || sourceControlEpoch != null
+            || accountLoginEvidenceDigest != null
+            || sourceControlDigest != null) {
+          throw new IllegalArgumentException(
+              "Transfer context must use its separate typed owner arm");
+        }
+      }
+      if (ownerKind != OwnerKind.REGION_OWNER_TRANSFER && regionOwnerTransferContext != null) {
+        throw new IllegalArgumentException("Transfer context cannot be used by another owner kind");
       }
     }
   }
@@ -1016,6 +1293,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     private final long issuedAtEpochMillis;
     private final long observedAtEpochMillis;
     private final long expiresAtEpochMillis;
+    private final Deadline observationDeadline;
     private final String payloadDigest;
     private final String incarnationDigest;
 
@@ -1027,6 +1305,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
         long issuedAtEpochMillis,
         long observedAtEpochMillis,
         long expiresAtEpochMillis,
+        Deadline observationDeadline,
         String payloadDigest,
         String incarnationDigest) {
       this.context = Objects.requireNonNull(context);
@@ -1036,6 +1315,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
       this.issuedAtEpochMillis = issuedAtEpochMillis;
       this.observedAtEpochMillis = observedAtEpochMillis;
       this.expiresAtEpochMillis = expiresAtEpochMillis;
+      this.observationDeadline = Objects.requireNonNull(observationDeadline);
       this.payloadDigest = Objects.requireNonNull(payloadDigest);
       this.incarnationDigest = Objects.requireNonNull(incarnationDigest);
     }
@@ -1046,6 +1326,14 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
 
     OwnerKind ownerKind() {
       return context.ownerKind();
+    }
+
+    CanonicalGameplayRegionOwnerTransferObservationSource.Context regionOwnerTransferContext() {
+      if (context.ownerKind() != OwnerKind.REGION_OWNER_TRANSFER) {
+        throw new ObservationRejectedException(
+            "Protected observation is not a region-owner transfer");
+      }
+      return context.regionOwnerTransferContext();
     }
 
     UUID requestId() {
@@ -1140,6 +1428,10 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
       return expiresAtEpochMillis;
     }
 
+    Deadline observationDeadline() {
+      return observationDeadline;
+    }
+
     String payloadDigest() {
       return payloadDigest;
     }
@@ -1152,6 +1444,10 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
   static final class ObservationUnavailableException extends RuntimeException {
     ObservationUnavailableException(String message) {
       super(message);
+    }
+
+    ObservationUnavailableException(String message, Throwable cause) {
+      super(message, cause);
     }
   }
 

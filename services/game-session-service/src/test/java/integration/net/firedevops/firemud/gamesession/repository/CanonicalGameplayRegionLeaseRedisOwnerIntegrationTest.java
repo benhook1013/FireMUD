@@ -19,12 +19,14 @@ import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.Test;
@@ -72,10 +74,11 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         long nowMillis =
             Long.parseLong(new String(redisTime.get(0), StandardCharsets.US_ASCII)) * 1_000L
                 + Long.parseLong(new String(redisTime.get(1), StandardCharsets.US_ASCII)) / 1_000L;
-        String deadline = live ? Long.toString(nowMillis + 30_000L) : "1";
+        long frozenExpiry = live ? nowMillis + 30_000L : 1L;
+        String deadline = Long.toString(frozenExpiry);
         for (String action : java.util.List.of("PROBE", "INITIALIZE")) {
           byte[][] args = {
-            ascii("gs_region_timeline_init/v2"),
+            ascii("gs_region_timeline_init/v4"),
             ascii(action),
             ascii(token),
             ascii("1"),
@@ -83,22 +86,70 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
             ascii(sourceDigest),
             // Request a TTL longer than the remaining deadline so the cap is observable.
             ascii("120000"),
+            ascii("-1"),
+            ascii(Long.toString(frozenExpiry)),
             ascii("1"),
             ascii(deadline)
           };
           Long outcome =
               commands.evalsha(sha, io.lettuce.core.ScriptOutputType.INTEGER, keys, args);
-          assertThat(outcome).isEqualTo(live ? 1L : -3L);
-          if (live && "INITIALIZE".equals(action)) {
+          boolean initializing = "INITIALIZE".equals(action);
+          long successfulOutcome = initializing ? 1L : 4L;
+          assertThat(outcome).isEqualTo(live ? successfulOutcome : -3L);
+          if (live && initializing) {
             assertThat(redis.admin().get(keys[0])).containsExactly(ascii(token));
             assertThat(redis.admin().pttl(keys[0])).isPositive();
-            assertThat(redis.admin().pexpiretime(keys[0]))
-                .isLessThanOrEqualTo(Long.parseLong(deadline));
+            assertThat(redis.admin().pexpiretime(keys[0])).isEqualTo(frozenExpiry);
             assertThat(redis.admin().hget(keys[1], ascii("first_timeline_operation_id")))
                 .containsExactly(ascii(operationId));
             assertThat(redis.admin().hget(keys[1], ascii("first_timeline_source_digest")))
                 .containsExactly(ascii(sourceDigest));
             assertThat(redis.admin().pttl(keys[1])).isEqualTo(-1L);
+
+            args[1] = ascii("VERIFY");
+            args[8] = ascii("0");
+            args[9] = ascii("0");
+            assertThat(
+                    commands.<Long>evalsha(
+                        sha, io.lettuce.core.ScriptOutputType.INTEGER, keys, args))
+                .isEqualTo(3L);
+            assertThat(redis.admin().get(keys[0])).containsExactly(ascii(token));
+            assertThat(redis.admin().pexpiretime(keys[0])).isEqualTo(frozenExpiry);
+            args[7] = ascii("0");
+            assertThat(
+                    commands.<Long>evalsha(
+                        sha, io.lettuce.core.ScriptOutputType.INTEGER, keys, args))
+                .isEqualTo(0L);
+            redis.admin().hset(keys[1], ascii("current_tick_id"), ascii("9007199254740992"));
+            redis.admin().hset(keys[1], ascii("current_tick_state"), ascii("STAGED"));
+            args[7] = ascii("9007199254740993");
+            assertThat(
+                    commands.<Long>evalsha(
+                        sha, io.lettuce.core.ScriptOutputType.INTEGER, keys, args))
+                .isEqualTo(0L);
+            args[7] = ascii("9007199254740992");
+            assertThat(
+                    commands.<Long>evalsha(
+                        sha, io.lettuce.core.ScriptOutputType.INTEGER, keys, args))
+                .isEqualTo(3L);
+            args[7] = ascii("9007199254740991");
+            assertThat(
+                    commands.<Long>evalsha(
+                        sha, io.lettuce.core.ScriptOutputType.INTEGER, keys, args))
+                .isEqualTo(3L);
+            // An exact-floor APPLIED tick still requires a terminal timestamp.
+            redis.admin().hset(keys[1], ascii("current_tick_state"), ascii("APPLIED"));
+            redis.admin().hset(keys[1], ascii("current_tick_terminal_at_ms"), ascii("1"));
+            args[7] = ascii("9007199254740993");
+            assertThat(
+                    commands.<Long>evalsha(
+                        sha, io.lettuce.core.ScriptOutputType.INTEGER, keys, args))
+                .isEqualTo(0L);
+            args[7] = ascii("9007199254740992");
+            assertThat(
+                    commands.<Long>evalsha(
+                        sha, io.lettuce.core.ScriptOutputType.INTEGER, keys, args))
+                .isEqualTo(3L);
           } else {
             assertThat(redis.admin().type(keys[0])).isEqualTo("none");
             assertThat(redis.admin().type(keys[1])).isEqualTo("none");
@@ -224,7 +275,8 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
 
   @ParameterizedTest
   @ValueSource(ints = {-30, 30})
-  void boundedAcquireAndRepeatedRenewalUseRedisTime(int applicationOffsetSeconds) {
+  void boundedAcquireAndRepeatedRenewalUseRedisTime(int applicationOffsetSeconds)
+      throws InterruptedException {
     try (RedisFixture redis = RedisFixture.open()) {
       var owner =
           new CanonicalGameplayRegionLeaseRedisOwner(
@@ -243,8 +295,23 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
 
       // Record the deadline argument (last ARGV) of each owner EVALSHA.
       var cutoffs = new java.util.concurrent.CopyOnWriteArrayList<Long>();
+      var ownerTimes = new java.util.concurrent.CopyOnWriteArrayList<Long>();
       io.lettuce.core.event.command.CommandListener cutoffRecorder =
           new io.lettuce.core.event.command.CommandListener() {
+            @Override
+            public void commandSucceeded(
+                io.lettuce.core.event.command.CommandSucceededEvent event) {
+              if (event.getCommand().getType() == CommandType.TIME
+                  && event.getCommand().getOutput().get() instanceof List<?> stamp
+                  && stamp.size() == 2
+                  && stamp.get(0) instanceof byte[] seconds
+                  && stamp.get(1) instanceof byte[] micros) {
+                ownerTimes.add(
+                    Long.parseLong(new String(seconds, StandardCharsets.US_ASCII)) * 1_000L
+                        + Long.parseLong(new String(micros, StandardCharsets.US_ASCII)) / 1_000L);
+              }
+            }
+
             @Override
             public void commandStarted(io.lettuce.core.event.command.CommandStartedEvent event) {
               if (event.getCommand().getType() != CommandType.EVALSHA) return;
@@ -262,11 +329,11 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         var grant = boundedOwner.acquire(source, 7L, Duration.ofSeconds(30), identity("bounded"));
         long remainingLeaseMillis = redis.admin().pttl(leaseKey);
         assertThat(remainingLeaseMillis).isPositive().isLessThanOrEqualTo(handoffMillis);
-        // The acquired lease never outlives the cutoff sent with acquisition.
+        // The requested lease is longer than the handoff, so the frozen expiry equals its cutoff.
         long acquireCutoff = cutoffs.get(cutoffs.size() - 1);
         // Millisecond truncation of TIME and the remaining budget can shift it by a few ms.
         assertThat(acquireCutoff).isBetween(redisBefore + 1, redisBefore + handoffMillis + 5);
-        assertThat(redis.admin().pexpiretime(leaseKey)).isLessThanOrEqualTo(acquireCutoff);
+        assertThat(redis.admin().pexpiretime(leaseKey)).isEqualTo(acquireCutoff);
         byte[] token = redis.admin().get(leaseKey);
         assertThat(token).isNotNull();
 
@@ -277,10 +344,81 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         boundedOwner.renew(grant, Duration.ofSeconds(60));
         assertThat(redis.admin().pttl(leaseKey)).isGreaterThan(30_000);
         assertThat(redis.admin().get(leaseKey)).containsExactly(token);
-        // Each bounded renewal sends a positive cutoff derived from Redis time, never 0.
+        // Each projection stays inside the original operation window. Sampling latency
+        // can make an individual projection shorter than a later one on the same budget.
         assertThat(cutoffs.subList(beforeRenewals, cutoffs.size()))
             .hasSize(2)
-            .allSatisfy(cutoff -> assertThat(cutoff).isBetween(redisBefore + 1, acquireCutoff + 5));
+            .allSatisfy(cutoff ->
+                assertThat(cutoff).isBetween(redisBefore + 1, redisBefore + handoffMillis + 5));
+
+        // A separate renewal gets a fresh enclosing budget. The captured command cutoff then
+        // distinguishes its much shorter freshness limit independently of the previous reads.
+        var freshnessClock = Clock.fixed(applicationClock.instant(), applicationClock.getZone());
+        long freshnessMillis = 2_000;
+        var freshnessElapsedNanos = new java.util.concurrent.atomic.AtomicLong();
+        io.grpc.Deadline.Ticker freshnessTicker =
+            new io.grpc.Deadline.Ticker() {
+              @Override
+              public long nanoTime() {
+                return freshnessElapsedNanos.get();
+              }
+            };
+        java.util.function.Supplier<OperationDeadline> operation =
+            () ->
+                java.util.Objects.requireNonNull(
+                    org.springframework.test.util.ReflectionTestUtils
+                        .<OperationDeadline>invokeMethod(
+                            OperationDeadline.class, "testing", freshnessTicker));
+        var renewalBudget =
+            operation.get().withWallLimit(freshnessClock, freshnessClock.millis() + handoffMillis);
+        var freshnessOwner = owner.forHandoffDeadline(freshnessClock, renewalBudget);
+        var transferFreshness =
+            operation
+                .get()
+                .withElapsedLimit(Duration.ofMillis(freshnessMillis))
+                .withWallLimit(
+                    freshnessClock, freshnessClock.instant().plusMillis(freshnessMillis));
+        // Spend half of the freshness window without relying on CI scheduling.
+        freshnessElapsedNanos.set(TimeUnit.MILLISECONDS.toNanos(freshnessMillis / 2));
+        long remainingAtSample = TimeUnit.NANOSECONDS.toMillis(transferFreshness.remainingNanos());
+        assertThat(remainingAtSample).isEqualTo(freshnessMillis / 2);
+        assertThat(TimeUnit.NANOSECONDS.toMillis(renewalBudget.remainingNanos()))
+            .isGreaterThan(remainingAtSample + 1_000);
+        int precedingSamples = ownerTimes.size();
+        freshnessOwner.renew(grant, Duration.ofSeconds(75), freshnessClock, transferFreshness);
+        assertThat(ownerTimes).hasSize(precedingSamples + 1);
+        long sampledRedisTime = ownerTimes.getLast();
+        assertThat(cutoffs.getLast())
+            .isBetween(
+                sampledRedisTime + remainingAtSample - 2, sampledRedisTime + remainingAtSample);
+        assertThat(redis.admin().pttl(leaseKey)).isGreaterThan(60_000);
+
+        // Freshness now outlives the operation. The Redis projection must use the other bound.
+        long shortHandoffMillis = 2_000;
+        freshnessElapsedNanos.set(0L);
+        var shortHandoff =
+            operation
+                .get()
+                .withWallLimit(
+                    freshnessClock, freshnessClock.instant().plusMillis(shortHandoffMillis));
+        freshnessElapsedNanos.set(TimeUnit.MILLISECONDS.toNanos(shortHandoffMillis / 4));
+        long remainingHandoffMillis = TimeUnit.NANOSECONDS.toMillis(shortHandoff.remainingNanos());
+        assertThat(remainingHandoffMillis).isEqualTo(3 * shortHandoffMillis / 4);
+        var longerFreshness =
+            operation.get().withWallLimit(freshnessClock, freshnessClock.millis() + handoffMillis);
+        assertThat(longerFreshness.remainingNanos())
+            .isGreaterThan(shortHandoff.remainingNanos() + TimeUnit.SECONDS.toNanos(1));
+        precedingSamples = ownerTimes.size();
+        owner
+            .forHandoffDeadline(freshnessClock, shortHandoff)
+            .renew(grant, Duration.ofSeconds(90), freshnessClock, longerFreshness);
+        assertThat(ownerTimes).hasSize(precedingSamples + 1);
+        sampledRedisTime = ownerTimes.getLast();
+        assertThat(cutoffs.getLast())
+            .isBetween(
+                sampledRedisTime + remainingHandoffMillis - 2,
+                sampledRedisTime + remainingHandoffMillis);
+        assertThat(redis.admin().pttl(leaseKey)).isGreaterThan(75_000);
       } finally {
         redis.ownerClient().removeListener(cutoffRecorder);
       }

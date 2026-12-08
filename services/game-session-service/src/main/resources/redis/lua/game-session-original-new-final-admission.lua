@@ -17,6 +17,11 @@ local sessionNames = {'schemaVersion', 'admissionState', 'originalCandidate', 'b
   'authTokenIssuedAt', 'authTokenExpiresAt', 'tokenGeneration', 'issuanceFence', 'rebindHandle',
   'continuityBindingExpiresAt', 'membershipBaseline', 'authorityTuple', 'outboxCheckpoints',
   'canonicalSessionDurationMillis', 'capacityExecutionDigest'}
+-- Same shape as the SQL selected_owner_id and the region owner id.
+local function ownerIdentity(value)
+  return type(value) == 'string' and #value >= 1 and #value <= 120
+    and string.match(value, '^[%w%.:_%-]+$') ~= nil
+end
 local function uuid(value)
   return type(value) == 'string' and #value == 36 and value == string.lower(value)
     and value ~= '00000000-0000-0000-0000-000000000000'
@@ -71,16 +76,17 @@ local function decode(bytes, maximum)
   if not ok or type(value) ~= 'table' then return nil end
   return value
 end
-if #KEYS ~= 7 or #ARGV ~= 19 then return -2 end
+if #KEYS ~= 7 or #ARGV ~= 21 then return -2 end
 local capacityBytes, action, capacityDigest = ARGV[17], ARGV[18], ARGV[19]
 if action ~= 'FINAL' and action ~= 'INSTALL' and action ~= 'CLOSE' and action ~= 'FENCE' then return -2 end
+if action ~= 'FINAL' and (ARGV[20] ~= '0' or ARGV[21] ~= '0') then return -2 end
 local capacity = decode(capacityBytes, 1048576)
 if not capacity or capacity.schema ~= 'gs-original-new-capacity-execution/v1'
     or type(capacityDigest) ~= 'string' or #capacityDigest ~= 71
     or not string.match(capacityDigest, '^sha256:[0-9a-f]+$')
     or not uuid(capacity.requestId) or not uuid(capacity.admissionId)
     or not uuid(capacity.admissionAttemptId) or not uuid(capacity.reservationId)
-    or type(capacity.selectedOwnerId) ~= 'string' or #capacity.selectedOwnerId < 1 or #capacity.selectedOwnerId > 120
+    or not ownerIdentity(capacity.selectedOwnerId)
     or not uuid(capacity.transitionId)
     or not positive(capacity.capacityRearmFence) or not positive(capacity.reservationFence)
     or not positive(capacity.selectedOwnerFence) then return -2 end
@@ -301,16 +307,22 @@ end
 if capacityState ~= 'AUTHORIZED' or now >= capacityExpiry
     or now >= leaseExpiry or now >= expiresAt * 1000
     or issuedAt * 1000 > now + 5000 then return -1 end
+-- The admitted caller sample fixes the written times. Lua TIME only refuses admission.
+local admissionAt, continuityExpiresAt = ARGV[20], ARGV[21]
+local admitted, continuity = exactNumber(admissionAt), exactNumber(continuityExpiresAt)
+if not admitted or not continuity or admitted > 9007199254740991 - duration
+    or continuity ~= admitted + duration or admitted >= deadline then return -2 end
+if now < admitted or now >= continuity then return -1 end
+-- Match the FINAL readback parser's whole-second credential issue window.
+if issuedAt > math.floor(admitted / 1000) + 5 then return -1 end
 local admissionCount, continuityCount
 local finalBytes
 finalBytes, admissionCount = string.gsub(templateBytes, '"admissionAt":"' .. admissionPlaceholder .. '"',
-  '"admissionAt":"' .. string.format('%.0f', now) .. '"')
+  '"admissionAt":"' .. admissionAt .. '"')
 finalBytes, continuityCount = string.gsub(finalBytes, '"continuityBindingExpiresAt":"' .. continuityPlaceholder .. '"',
-  '"continuityBindingExpiresAt":"' .. string.format('%.0f', now + duration) .. '"')
+  '"continuityBindingExpiresAt":"' .. continuityExpiresAt .. '"')
 if admissionCount ~= 1 or continuityCount ~= 1 then return -2 end
 local sessionSha1 = redis.sha1hex(finalBytes)
-local admissionAt = string.format('%.0f', now)
-local continuityExpiresAt = string.format('%.0f', now + duration)
 -- An ACL error on the second command cannot undo an earlier Redis write.
 if not redis.acl_check_cmd('SET', KEYS[1], finalBytes)
     or not redis.acl_check_cmd('HSET', KEYS[7], 'state', 'COMMITTED', 'sessionSha1', sessionSha1,

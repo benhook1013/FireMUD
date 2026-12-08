@@ -55,6 +55,14 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
 
   /** Loads or allocates a mapping only for the persisted candidate of this exact transition. */
   public Assignment assignmentForTransition(UUID transitionId) {
+    return assignmentForTransition(transitionId, true);
+  }
+
+  Assignment existingAssignmentForTransition(UUID transitionId) {
+    return assignmentForTransition(transitionId, false);
+  }
+
+  private Assignment assignmentForTransition(UUID transitionId, boolean allowAllocation) {
     requireNonNil(transitionId, "transitionId");
     return dsl.transactionResult(configuration -> {
       DSLContext transaction = DSL.using(configuration);
@@ -64,7 +72,11 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
       BindingTarget source = loadBindingTarget(transaction, transitionId);
       requireTenantClaim(transaction, source.tenantId());
       return resolveMapping(
-          transaction, source, allocationVersion, tagFor(source.tenantId(), allocationVersion));
+          transaction,
+          source,
+          allocationVersion,
+          tagFor(source.tenantId(), allocationVersion),
+          allowAllocation);
     });
   }
 
@@ -90,24 +102,38 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
 
   /** Reads retained topology in a single snapshot without locking inventory or allocating a tag. */
   Assignment readAssignmentForRetainedCapacityExecution(UUID transitionId) {
+    return readAssignmentForRetainedCapacityExecution(transitionId, workloadNamespace);
+  }
+
+  Assignment readAssignmentForRetainedCapacityExecution(
+      UUID transitionId, String retainedBridgeNamespace) {
     requireNonNil(transitionId, "transitionId");
     return dsl.transactionResult(configuration -> {
       DSLContext transaction = DSL.using(configuration);
       transaction.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
-      return readAssignmentForRetainedCapacityExecution(transaction, transitionId);
+      return readAssignmentForRetainedCapacityExecution(
+          transaction, transitionId, retainedBridgeNamespace);
     });
   }
 
   Assignment readAssignmentForRetainedCapacityExecution(DSLContext transaction, UUID transitionId) {
+    return readAssignmentForRetainedCapacityExecution(transaction, transitionId, workloadNamespace);
+  }
+
+  Assignment readAssignmentForRetainedCapacityExecution(
+      DSLContext transaction, UUID transitionId, String retainedBridgeNamespace) {
     requireNonNil(transitionId, "transitionId");
+    if (!GrpcPeerIdentity.isValidNamespace(retainedBridgeNamespace)) {
+      throw conflict("Retained capacity execution workload namespace is invalid");
+    }
     BindingTarget source = retainedCapacityTarget(transaction, transitionId, false);
-    requireTenantClaim(transaction, source.tenantId());
+    requireTenantClaim(transaction, source.tenantId(), retainedBridgeNamespace);
     Record mapping =
         transaction.fetchOne(
             "SELECT allocation_version, tenant_gameplay_tag FROM " + MAPPING + " WHERE tenant_id=?",
             source.tenantId());
     if (mapping == null) throw conflict("Retained capacity execution mapping is unavailable");
-    return exactMapping(source, mapping);
+    return exactMapping(source, mapping, retainedBridgeNamespace);
   }
 
   private BindingTarget retainedCapacityTarget(
@@ -128,12 +154,10 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
     return loadBindingTarget(transaction, transitionId, null, aborted, lock);
   }
 
-  /** Reads the immutable allocation without changing the transfer's region-lock order. */
+  /** Reads the exact claim and immutable allocation without changing the region-lock order. */
   int requireRetainedAllocation(
-      DSLContext transaction, UUID tenantId, String expectedTag, String expectedNamespace) {
-    if (!workloadNamespace.equals(expectedNamespace)) {
-      throw conflict("Retained capacity execution workload namespace differs");
-    }
+      DSLContext transaction, UUID tenantId, String expectedTag, String retainedNamespace) {
+    requireTenantClaim(transaction, tenantId, retainedNamespace);
     Record mapping =
         transaction.fetchOne(
             "SELECT allocation_version, tenant_gameplay_tag FROM "
@@ -238,6 +262,15 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
 
   /** Resolves topology only for the persisted exact original-attempt INITIAL target. */
   Assignment assignmentForInitialBarrierTarget(UUID originalRequestId) {
+    return assignmentForInitialBarrierTarget(originalRequestId, true);
+  }
+
+  Assignment existingAssignmentForInitialBarrierTarget(UUID originalRequestId) {
+    return assignmentForInitialBarrierTarget(originalRequestId, false);
+  }
+
+  private Assignment assignmentForInitialBarrierTarget(
+      UUID originalRequestId, boolean allowAllocation) {
     requireNonNil(originalRequestId, "originalRequestId");
     return dsl.transactionResult(configuration -> {
       DSLContext transaction = DSL.using(configuration);
@@ -314,7 +347,11 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
       InitialTarget source =
           new InitialTarget(initializerId, originalRequestId, accountId, tenantId, namespaceId);
       return resolveMapping(
-          transaction, source, allocationVersion, tagFor(tenantId, allocationVersion));
+          transaction,
+          source,
+          allocationVersion,
+          tagFor(tenantId, allocationVersion),
+          allowAllocation);
     });
   }
 
@@ -458,6 +495,10 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
   }
 
   private void requireTenantClaim(DSLContext transaction, UUID tenantId) {
+    requireTenantClaim(transaction, tenantId, workloadNamespace);
+  }
+
+  private void requireTenantClaim(DSLContext transaction, UUID tenantId, String targetNamespace) {
     Record row =
         transaction.fetchOne(
             "SELECT claim.association_kind"
@@ -476,23 +517,32 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
                 + " AND retained.canonical_tenant_id = claim.canonical_tenant_id"
                 + " AND retained.operation_id = claim.association_operation_id"
                 + " AND retained.association_request_id = claim.association_request_id)))",
-            workloadNamespace,
+            targetNamespace,
             tenantId);
     if (row == null) {
       throw conflict(
-          "The durable tenant claim is not associated with this configured Game Session workload");
+          "The durable tenant claim is not associated with the required workload namespace");
     }
   }
 
   private Assignment resolveMapping(
       DSLContext transaction, Target source, int candidateVersion, String candidateTag) {
+    return resolveMapping(transaction, source, candidateVersion, candidateTag, true);
+  }
+
+  private Assignment resolveMapping(
+      DSLContext transaction,
+      Target source,
+      int candidateVersion,
+      String candidateTag,
+      boolean allowAllocation) {
     Record mapping =
         transaction.fetchOne(
             "SELECT allocation_version, tenant_gameplay_tag FROM "
                 + MAPPING
                 + " WHERE tenant_id = ? FOR UPDATE",
             source.tenantId());
-    if (mapping == null) {
+    if (mapping == null && allowAllocation) {
       transaction.fetchOne(
           "INSERT INTO "
               + MAPPING
@@ -509,13 +559,20 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
               source.tenantId());
     }
     if (mapping == null) {
-      throw conflict("A gameplay tag candidate is already owned by a different tenant");
+      throw conflict(
+          allowAllocation
+              ? "A gameplay tag candidate is already owned by a different tenant"
+              : "The current target has no retained gameplay tag mapping");
     }
 
     return exactMapping(source, mapping);
   }
 
   private Assignment exactMapping(Target source, Record mapping) {
+    return exactMapping(source, mapping, workloadNamespace);
+  }
+
+  private Assignment exactMapping(Target source, Record mapping, String targetNamespace) {
     Integer storedVersion = mapping.get("allocation_version", Integer.class);
     String storedTag = mapping.get("tenant_gameplay_tag", String.class);
     if (storedVersion == null || storedVersion <= 0) {
@@ -525,7 +582,7 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
     if (!tagFor(source.tenantId(), storedVersion).equals(storedTag)) {
       throw conflict("Persisted tenant tag differs from its immutable tenant/version assignment");
     }
-    return new Assignment(source, workloadNamespace, storedVersion, storedTag);
+    return new Assignment(source, targetNamespace, storedVersion, storedTag);
   }
 
   private static boolean transitionRefMatches(

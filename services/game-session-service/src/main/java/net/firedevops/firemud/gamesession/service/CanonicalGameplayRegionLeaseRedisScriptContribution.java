@@ -14,10 +14,13 @@ import tools.jackson.databind.json.JsonMapper;
 public final class CanonicalGameplayRegionLeaseRedisScriptContribution
     implements RedisScriptContribution {
   public static final String ACQUIRE_ID = "game-session.region-lease-acquire.v2";
+  public static final String BOUNDED_ACQUIRE_ID = "game-session.region-lease-acquire-bounded.v1";
   public static final String RENEW_ID = "game-session.region-lease-renew.v2";
   public static final String READ_ID = "game-session.region-lease-read.v1";
-  public static final String TIMELINE_INITIALIZE_ID = "game-session.region-timeline-initialize.v2";
+  public static final String TIMELINE_INITIALIZE_ID = "game-session.region-timeline-initialize.v4";
   public static final String ACQUIRE_PATH = "redis/lua/game-session-region-lease-acquire.lua";
+  public static final String BOUNDED_ACQUIRE_PATH =
+      "redis/lua/game-session-region-lease-acquire-bounded.lua";
   public static final String RENEW_PATH = "redis/lua/game-session-region-lease-renew.lua";
   public static final String READ_PATH = "redis/lua/game-session-region-lease-read.lua";
   public static final String TIMELINE_INITIALIZE_PATH =
@@ -38,6 +41,7 @@ public final class CanonicalGameplayRegionLeaseRedisScriptContribution
   public Collection<RedisScriptDescriptor> descriptors() {
     return List.of(
         read("/redis/scripts/game-session-region-lease-acquire.json", ACQUIRE_ID),
+        read("/redis/scripts/game-session-region-lease-acquire-bounded.json", BOUNDED_ACQUIRE_ID),
         read("/redis/scripts/game-session-region-lease-renew.json", RENEW_ID),
         read("/redis/scripts/game-session-region-lease-read.json", READ_ID),
         read(

@@ -341,6 +341,7 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
           var holder = Fixture.dataSource(fixture.schema).getConnection();
           var tagConnection = Fixture.dataSource(fixture.schema).getConnection();
           var dispatchConnection = Fixture.dataSource(fixture.schema).getConnection()) {
+        fixture.tenantTags.assignmentForInitialBarrierTarget(fixture.original.requestId());
         var observation =
             fixture
                 .receiver(new ControlledSigner(fixture.keyPair))
@@ -482,6 +483,7 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
     AtomicLong trustedMillis = new AtomicLong(NOW.toEpochMilli());
     Clock trustedClock = mock(Clock.class);
     when(trustedClock.millis()).thenAnswer(ignored -> trustedMillis.get());
+    when(trustedClock.instant()).thenAnswer(ignored -> Instant.ofEpochMilli(trustedMillis.get()));
     try (Fixture.InitialFixture fixture = Fixture.InitialFixture.open();
         InitialRedisFixture physical = InitialRedisFixture.open();
         var login = fixture.originalLogin();
@@ -815,6 +817,7 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
   void initialArmVerifiesExactOriginalAndNonzeroNoActiveEpochWithSameTrustedVerifier()
       throws Exception {
     try (Fixture.InitialFixture fixture = Fixture.InitialFixture.open()) {
+      fixture.tenantTags.assignmentForInitialBarrierTarget(fixture.original().requestId());
       ControlledSigner channel = new ControlledSigner(fixture.keyPair());
       var receiver = fixture.receiver(channel);
 
@@ -853,6 +856,7 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
   @Test
   void changedNoActiveEpochAfterInitialObservationCannotProduceVerifiedEvidence() throws Exception {
     try (Fixture.InitialFixture fixture = Fixture.InitialFixture.open()) {
+      fixture.tenantTags.assignmentForInitialBarrierTarget(fixture.original().requestId());
       ControlledSigner channel =
           new ControlledSigner(fixture.keyPair(), Mutation.NONE, fixture.dsl());
 

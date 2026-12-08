@@ -56,6 +56,8 @@ tasks.named("generateTestFixturesProto") {
 
 dependencies {
     annotationProcessor(libs.spring.boot.configuration.processor)
+    // Resolve the annotations declared provided/optional by the pinned jOOQ API during analysis.
+    compileOnly(libs.jetbrains.annotations)
     implementation("com.fasterxml.jackson.core:jackson-databind")
     implementation(libs.spring.boot.starter.websocket)
     implementation(project(":common-saga"))
@@ -190,6 +192,7 @@ val gameSessionClassesProofJar by tasks.registering(Jar::class) {
         include("net/firedevops/firemud/gamesession/repository/CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture*.class")
         include("net/firedevops/firemud/gamesession/repository/CanonicalPublishedAdmissionActualOwnerCompositionFixture*.class")
         include("net/firedevops/firemud/gamesession/repository/CanonicalGameplayControlledInitialObservationFixture*.class")
+        include("net/firedevops/firemud/gamesession/repository/CanonicalGameplayControlledRegionTransferObservationFixture*.class")
         include("net/firedevops/firemud/gamesession/repository/CanonicalGameplayOriginalNewFinalAdmissionTestFixture*.class")
         include("net/firedevops/firemud/gamesession/service/InitialGameplayLoginPhysicalCompositionFixture*.class")
     }
@@ -218,10 +221,14 @@ val gameSessionClassesProofJar by tasks.registering(Jar::class) {
         include("redis/scripts/game-session-original-new-candidate-close.json")
         include("redis/lua/game-session-original-new-final-admission.lua")
         include("redis/scripts/game-session-original-new-final-admission.json")
+        include("redis/lua/game-session-region-transfer-receipt.lua")
+        include("redis/scripts/game-session-region-transfer-receipt.json")
     }
     from("src/main/resources") {
         include("redis/lua/game-session-region-lease-acquire.lua")
         include("redis/scripts/game-session-region-lease-acquire.json")
+        include("redis/lua/game-session-region-lease-acquire-bounded.lua")
+        include("redis/scripts/game-session-region-lease-acquire-bounded.json")
         include("redis/lua/game-session-region-lease-renew.lua")
         include("redis/scripts/game-session-region-lease-renew.json")
         include("redis/lua/game-session-region-lease-read.lua")

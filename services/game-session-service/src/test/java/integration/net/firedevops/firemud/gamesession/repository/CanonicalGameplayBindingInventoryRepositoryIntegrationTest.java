@@ -489,8 +489,10 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
     }
   }
 
-  @Test
-  void memberRepairPreservesAnEarlierPresentObservationUntilActualAcknowledgement() {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void memberRepairPreservesTheFrozenProjectionContractAcrossConcurrentObservation(
+      boolean observeAfterFreeze) throws Exception {
     TestSchema testSchema = newTestSchema("gs_member_present_");
     RedisMemberFixture redisFixture = null;
     try {
@@ -500,6 +502,8 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
       String member =
           CanonicalGameplayAccountIndexMember.of(fixture.evidence().candidate()).value();
 
+      var frozenBeforeObservation =
+          observeAfterFreeze ? fixture.repository().beginAccountMemberRepair(TRANSITION_ID) : null;
       // The old owner records PRESENT_AWAITING_COVERAGE but does not satisfy the obligation.
       var historicalObservation =
           fixture.repository().markCandidateAccountIndexPresent(fixture.evidence(), member);
@@ -508,6 +512,19 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
               net.firedevops.firemud.gamesession.binding
                   .CanonicalGameplayBindingAccountIndexProjectionReceipt.State
                   .PRESENT_AWAITING_COVERAGE);
+      var persistedObservation =
+          testSchema
+              .dsl()
+              .fetchSingle(
+                  "SELECT projection_state, projection_member, projection_inventory_revision"
+                      + " FROM game_session_canonical_binding_account_index_obligation"
+                      + " WHERE transition_id = ? AND obligation_ordinal = 0",
+                  TRANSITION_ID);
+      assertThat(persistedObservation.get("projection_state", String.class))
+          .isEqualTo("PRESENT_AWAITING_COVERAGE");
+      assertThat(persistedObservation.get("projection_member", String.class)).isEqualTo(member);
+      assertThat(persistedObservation.get("projection_inventory_revision").toString())
+          .isEqualTo(historicalObservation.projectionInventoryRevision().toString());
       var beforeRepair = fixture.repository().readSnapshot();
       assertThat(beforeRepair.accountIndexObligations().getFirst().status())
           .isEqualTo(
@@ -515,14 +532,14 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
                   .CanonicalGameplayBindingAccountIndexObligation.Status.REQUIRED);
 
       var operation = fixture.repository().beginAccountMemberRepair(TRANSITION_ID);
-      assertThat(operation.originalObligation().projectionState())
-          .isEqualTo(
-              net.firedevops.firemud.gamesession.binding
-                  .CanonicalGameplayBindingAccountIndexObligation.ProjectionState
-                  .PRESENT_AWAITING_COVERAGE);
-      assertThat(operation.originalObligation().projectedMember()).isEqualTo(member);
-      assertThat(operation.originalObligation().inventoryRevision())
-          .isEqualTo(historicalObservation.projectionInventoryRevision());
+      if (observeAfterFreeze) {
+        assertThat(operation).isEqualTo(frozenBeforeObservation);
+        assertThat(operation.originalObligation().projectionInventoryRevision()).isNull();
+      } else {
+        assertThat(operation.originalObligation().projectedMember()).isEqualTo(member);
+        assertThat(operation.originalObligation().projectionInventoryRevision())
+            .isEqualTo(historicalObservation.projectionInventoryRevision());
+      }
       assertThat(fixture.repository().readSnapshot()).isEqualTo(beforeRepair);
 
       var redisOwner =
@@ -530,9 +547,36 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
               redisFixture.applicationClient(),
               RedisScriptCatalog.loadInstalled(getClass().getClassLoader()));
       var readback = redisOwner.projectAndRead(operation);
+      String frozenProjectionSql =
+          "SELECT original_projection_state, original_projection_member,"
+              + " original_projection_inventory_revision"
+              + " FROM game_session_canonical_account_member_repair_operation"
+              + " WHERE transition_id = ?";
+      var frozenProjection = testSchema.dsl().fetchSingle(frozenProjectionSql, TRANSITION_ID);
       var acknowledgement =
           fixture.repository().acknowledgeAccountMemberRepair(operation, readback);
+      assertThat(testSchema.dsl().fetchSingle(frozenProjectionSql, TRANSITION_ID))
+          .isEqualTo(frozenProjection);
       assertThat(acknowledgement.member()).isEqualTo(member);
+      var completed = fixture.repository().readSnapshot();
+      assertThat(completed.accountIndexObligations().getFirst().projectionInventoryRevision())
+          .isEqualTo(historicalObservation.projectionInventoryRevision());
+      if (observeAfterFreeze) {
+        assertThat(historicalObservation.projectionInventoryRevision())
+            .isGreaterThan(operation.inventorySnapshotRevision())
+            .isLessThan(completed.inventoryRevision());
+      }
+      String repairImageSql =
+          "SELECT to_jsonb(repair)::text AS evidence, repair.xmin::text AS row_version FROM"
+              + " game_session_canonical_account_member_repair_operation repair"
+              + " WHERE transition_id = ?";
+      var immutableRepairBefore = testSchema.dsl().fetchSingle(repairImageSql, TRANSITION_ID);
+      assertThat(fixture.repository().acknowledgeAccountMemberRepair(operation, readback))
+          .isEqualTo(acknowledgement);
+      assertThat(acknowledgement.operation()).isEqualTo(operation);
+      assertThat(testSchema.dsl().fetchSingle(repairImageSql, TRANSITION_ID))
+          .isEqualTo(immutableRepairBefore);
+      assertThat(fixture.repository().readSnapshot()).isEqualTo(completed);
       assertThat(fixture.repository().readSnapshot().accountIndexObligations())
           .singleElement()
           .satisfies(obligation -> {

@@ -1,7 +1,7 @@
 {
   "scriptId": "game-session.original-new-final-admission.v1",
   "resourcePath": "redis/lua/game-session-original-new-final-admission.lua",
-  "sha256": "47f70dd670a717949827ac1aed594ca678360fb060701d7910038ccaf677ef57",
+  "sha256": "516f742ab297eb8a8dfc447c7712b07f854a7408717eec1ec3dbbb9e4de857dc",
   "owner": "game-session-service",
   "principal": "gamesession_coord_app",
   "role": "COORDINATION",
@@ -99,6 +99,12 @@
     },
     {
       "name": "capacityExecutionDigest"
+    },
+    {
+      "name": "finalAdmissionAtMillis"
+    },
+    {
+      "name": "finalContinuityExpiresAtMillis"
     }
   ],
   "category": "SESSION_CAS",
@@ -161,7 +167,7 @@
   ],
   "resetSensitivity": "CLUSTER",
   "lossClass": "EMPTY_REDIS_COLD_START_OR_RESET",
-  "tailLossBehavior": "Missing capacity execution remains historically indeterminate. The owner commits SQL INSTALL dispatch custody before the first submission and only inspects Redis on retry, so a lost hash is never reinstalled by the owner. Under separately qualified current-incarnation normal owner handoff only, FENCE creates an exact persistent FENCED_INDETERMINATE deny with the UUID dispatch identity in the issuer payload argument, or reads that same dispatch's exact deny (a missing or different dispatch identity refuses), excluding delayed INSTALL/FINAL without claiming no earlier execution, permitting reset adoption, or authorizing Account release/rearm. FENCE preserves exact COMMITTED and CLOSED outcomes. The first mutation must meet the frozen Redis TIME deadline. Completed exact replay is read-only. FINAL and INSTALL still require a live deadline to observe a completed outcome. CLOSE and FENCE may observe an exact completed outcome before checking the deadline. A late FINAL or INSTALL refusal does not establish absence of committed evidence. CLOSED is irreversible and fences every delayed same-attempt FINAL. INSTALL, CLOSE and FENCE may report a read-only COMMITTED hash observation. Only FINAL's exact replay verifies the finalized session against its template in Lua. The owner returns evidence only after independent exact physical readback. Account alone consumes exact terminal evidence to mutate capacity. A missing or changed candidate, tenant index, OPEN barrier, or Redis state fails closed for admission. Exact final retry preserves the first Redis TIME values. The script never repairs indexes, recreates barriers, transfers a controller, or claims that the supplied OPEN sources establish the complete admission flow. Reset-sensitive state requires its owning recovery before the final consumer can proceed.",
+  "tailLossBehavior": "Missing capacity execution remains historically indeterminate. The owner commits SQL INSTALL dispatch custody before the first submission and only inspects Redis on retry, so a lost hash is never reinstalled by the owner. Current normal owner handoff uses the separate sealed transfer-receipt protocol. FENCE remains in this Lua script for legacy UUID-only dispatch compatibility. The owner may only read back the exact retained legacy dispatch outcome; it does not submit another legacy FENCE. That readback does not prove absence of earlier execution, permit reset adoption, or authorize Account release/rearm. The first mutation must meet the frozen Redis TIME deadline. Completed exact replay is read-only. FINAL and INSTALL still require a live deadline to observe a completed outcome. CLOSE and FENCE may observe an exact completed outcome before checking the deadline. A late FINAL or INSTALL refusal does not establish absence of committed evidence. CLOSED is irreversible and fences every delayed same-attempt FINAL. INSTALL, CLOSE and FENCE may report a read-only COMMITTED hash observation. Only FINAL's exact replay verifies the finalized session against its template in Lua. The owner returns evidence only after independent exact physical readback. Account alone consumes exact terminal evidence to mutate capacity. A missing or changed candidate, tenant index, OPEN barrier, or Redis state fails closed for admission. FINAL writes the frozen admitted Redis sample time and absolute continuity expiry; script TIME only refuses and never supplies stored values. An exact retry preserves the original admitted values. Both final-time arguments are zero for other actions. The script never repairs indexes, recreates barriers, transfers a controller, or claims that the supplied OPEN sources establish the complete admission flow. Reset-sensitive state requires its owning recovery before the final consumer can proceed.",
   "compatibilityLevel": "REQUIRES_CLUSTER_RESET",
   "supportedCoexistence": [
     {
