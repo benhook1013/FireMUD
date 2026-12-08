@@ -683,32 +683,34 @@ final class CanonicalGameplayRegionLeaseOwner {
       // A terminal (committed or aborted) source is topology only and carries no provisional
       // evidence into the installation.
       return verifyInstallation(
-          bindingInventory,
-          statusRepository,
-          redisOwner,
-          transitionId,
-          worldRequest,
-          transferTopologyCandidate == null && transferSource == null ? evidence : null,
-          source,
-          incarnation,
-          preparation,
-          grant,
-          installed,
-          transferSource,
-          transferTopologyCandidate,
-          transferOwner,
-          completedInstallationTransfer,
-          handoffPreparation != null || reusingRegionGrant || completedInstallationTransfer != null,
-          transferFreshness,
-          recoveringRetainedGrant ? handoffDeadline : installDeadline,
-          admittedBudget,
-          reusingServingSuccessor
-              ? InstallationVerification.SERVING_SUCCESSOR
-              : recoveringRetainedGrant
-                  ? completedInstallationTransfer == null
-                      ? InstallationVerification.RETAINED_GRANT
-                      : InstallationVerification.RECOVERED_TRANSFER
-                  : InstallationVerification.EXACT)
+              bindingInventory,
+              statusRepository,
+              redisOwner,
+              transitionId,
+              worldRequest,
+              transferTopologyCandidate == null && transferSource == null ? evidence : null,
+              source,
+              incarnation,
+              preparation,
+              grant,
+              installed,
+              transferSource,
+              transferTopologyCandidate,
+              transferOwner,
+              completedInstallationTransfer,
+              handoffPreparation != null
+                  || reusingRegionGrant
+                  || completedInstallationTransfer != null,
+              transferFreshness,
+              recoveringRetainedGrant ? handoffDeadline : installDeadline,
+              admittedBudget,
+              reusingServingSuccessor
+                  ? InstallationVerification.SERVING_SUCCESSOR
+                  : recoveringRetainedGrant
+                      ? completedInstallationTransfer == null
+                          ? InstallationVerification.RETAINED_GRANT
+                          : InstallationVerification.RECOVERED_TRANSFER
+                      : InstallationVerification.EXACT)
           .installation();
     } catch (RuntimeException failure) {
       if (pending == null) throw failure;
@@ -1028,30 +1030,30 @@ final class CanonicalGameplayRegionLeaseOwner {
     }
     // Empty advances have no transfer receipt and still require the exact installed timeline.
     return verifyInstallation(
-        bindingInventory,
-        statusRepository,
-        redisOwner,
-        pending.transitionId(),
-        pending.worldRequest(),
-        transferTopologyCandidate == null && transferSource == null ? pending.evidence() : null,
-        pending.source(),
-        pending.incarnation(),
-        pending.preparation(),
-        pending.grant(),
-        installed,
-        transferSource,
-        transferTopologyCandidate,
-        pending.transferOwner(),
-        transferId == null ? null : new CompletedTransfer(transferId, transferOwner),
-        true,
-        transferFreshness,
-        verificationDeadline,
-        null,
-        !installedForGrant
-            ? InstallationVerification.EXACT
-            : transferId == null
-                ? InstallationVerification.RETAINED_GRANT
-                : InstallationVerification.RECOVERED_TRANSFER)
+            bindingInventory,
+            statusRepository,
+            redisOwner,
+            pending.transitionId(),
+            pending.worldRequest(),
+            transferTopologyCandidate == null && transferSource == null ? pending.evidence() : null,
+            pending.source(),
+            pending.incarnation(),
+            pending.preparation(),
+            pending.grant(),
+            installed,
+            transferSource,
+            transferTopologyCandidate,
+            pending.transferOwner(),
+            transferId == null ? null : new CompletedTransfer(transferId, transferOwner),
+            true,
+            transferFreshness,
+            verificationDeadline,
+            null,
+            !installedForGrant
+                ? InstallationVerification.EXACT
+                : transferId == null
+                    ? InstallationVerification.RETAINED_GRANT
+                    : InstallationVerification.RECOVERED_TRANSFER)
         .installation();
   }
 
