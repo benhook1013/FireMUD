@@ -78,6 +78,9 @@ class AccountRecentReauthenticationReplayTest {
                   assertThat(effective).isSameAs(policy);
                   verify(f.accounts).findByAccountUuidForUpdate(f.account);
                   throw new IllegalStateException("Insufficient effective billing window");
+                },
+                issuedAt -> {
+                  throw new AssertionError("Proof issuance must stay untouched");
                 }))
         .hasMessage("Insufficient effective billing window");
     verifyNoInteractions(f.primary);
