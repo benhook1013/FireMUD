@@ -1143,24 +1143,29 @@ final class CanonicalGameplayRegionLeaseOwner {
     if (!matches) throw unavailable();
   }
 
-  private CanonicalGameplayRegionOwnerTransferCoordinator.VerifiedSuccessor
-      recheckServingSuccessor(
-          CompletedTransfer transfer,
-          CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant grant,
-          CanonicalGameplayRegionRuntimeStatus minimumStatus,
-          OperationDeadline deadline,
-          CanonicalGameplayOriginalNewCapacityExecutionBudget admittedBudget) {
+  private CanonicalGameplayRegionOwnerTransferCoordinator.VerifiedSuccessor recheckServingSuccessor(
+      CompletedTransfer transfer,
+      CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant grant,
+      CanonicalGameplayRegionRuntimeStatus minimumStatus,
+      OperationDeadline deadline,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget admittedBudget) {
     CanonicalGameplayRegionOwnerTransferRepository.requireLive(deadline);
     return admittedBudget == null
         ? transfer
             .owner()
             .recheckCommittedSuccessor(
-                transfer.id(), grant.ownerInstanceId(), grant.tokenCorrelation(), deadline,
+                transfer.id(),
+                grant.ownerInstanceId(),
+                grant.tokenCorrelation(),
+                deadline,
                 minimumStatus)
         : transfer
             .owner()
             .recheckCommittedSuccessor(
-                transfer.id(), grant.ownerInstanceId(), grant.tokenCorrelation(), admittedBudget,
+                transfer.id(),
+                grant.ownerInstanceId(),
+                grant.tokenCorrelation(),
+                admittedBudget,
                 minimumStatus);
   }
 

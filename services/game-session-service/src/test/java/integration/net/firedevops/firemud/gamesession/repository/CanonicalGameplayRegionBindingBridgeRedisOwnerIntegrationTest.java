@@ -274,8 +274,7 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
-  void handoffApplyCreatesTheExactBindingFromAnAbsentPreimage(boolean explicit)
-      throws Exception {
+  void handoffApplyCreatesTheExactBindingFromAnAbsentPreimage(boolean explicit) throws Exception {
     try (RedisFixture redis = RedisFixture.open()) {
       var owner =
           new CanonicalGameplayRegionLeaseRedisOwner(
