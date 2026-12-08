@@ -1099,13 +1099,17 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
         .isEqualTo("canceled");
     assertThat(count(c, "subscription_first_invoice_completions")).isZero();
 
+    int readsBeforeReplay = f.transport().reads;
     var stableReplay = owner.completeSigned(redelivery.payload(), redelivery.signature());
+    assertThat(f.transport().reads).isEqualTo(readsBeforeReplay);
     assertThat(stableReplay.state()).isEqualTo("CANCELED");
     assertThat(stableReplay.requestId()).isEqualTo(paid.requestId());
     var successor = replaceCanceledSubscription(f, request);
     assertThat(successor.subscriptionId()).isNotEqualTo(paid.invoice().subscriptionId());
+    int readsAfterReplacement = f.transport().reads;
     assertThat(owner.completeSigned(redelivery.payload(), redelivery.signature()))
         .isEqualTo(stableReplay);
+    assertThat(f.transport().reads).isEqualTo(readsAfterReplacement);
     assertThat(count(c, "subscription_first_invoice_success_evidence")).isOne();
     assertThat(checkout.confirmations()).isOne();
   }

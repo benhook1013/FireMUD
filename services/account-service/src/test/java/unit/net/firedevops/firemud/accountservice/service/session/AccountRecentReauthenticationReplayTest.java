@@ -46,7 +46,9 @@ class AccountRecentReauthenticationReplayTest {
           return "a".repeat(64);
         });
     AccountRecentReauthenticationEvidence replayed =
-        f.service.reauthenticate(f.request(f.operation));
+        AccountRecentReauthenticationPolicy.BILLING_PURPOSE.equals(purpose)
+            ? replayBilling(f)
+            : f.service.reauthenticate(f.request(f.operation));
     assertThat(replayed).isSameAs(f.evidence);
     verify(f.crypto, times(2)).recentReauthenticationRequestMac(eq("prior-key"), any());
     verify(f.crypto, never()).currentKeyId();
@@ -195,7 +197,7 @@ class AccountRecentReauthenticationReplayTest {
     var f = new Fixture(AccountRecentReauthenticationPolicy.BILLING_PURPOSE);
     when(f.crypto.recentReauthenticationRequestMac(eq("prior-key"), any()))
         .thenReturn("a".repeat(64));
-    assertThat(f.service.reauthenticate(f.request(f.operation))).isSameAs(f.evidence);
+    assertThat(replayBilling(f)).isSameAs(f.evidence);
     verifyNoInteractions(f.primary, f.accounts, f.generations, f.policies);
     var wrongPurpose = new Fixture(AccountRecentReauthenticationPolicy.BILLING_PURPOSE);
     var changed =
@@ -209,6 +211,17 @@ class AccountRecentReauthenticationReplayTest {
     assertThatThrownBy(() -> wrongPurpose.service.reauthenticate(changed))
         .isInstanceOf(AccountRecentReauthenticationService.IdempotencyConflictException.class);
     verifyNoInteractions(wrongPurpose.primary, wrongPurpose.crypto);
+  }
+
+  private static AccountRecentReauthenticationEvidence replayBilling(Fixture fixture) {
+    return fixture.service.reauthenticate(
+        fixture.request(fixture.operation),
+        policy -> {
+          throw new AssertionError("Retained billing replay must not consult fresh checkout policy");
+        },
+        issuedAt -> {
+          throw new AssertionError("Retained billing replay must not issue new proof");
+        });
   }
 
   private static final class Fixture {

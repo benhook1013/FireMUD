@@ -1,7 +1,10 @@
 package integration.net.firedevops.firemud.accountservice.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import com.stripe.exception.StripeException;
 import com.stripe.model.StripeObject;
@@ -77,6 +80,7 @@ import net.firedevops.firemud.accountservice.repository.StripeEventInboxReposito
 import net.firedevops.firemud.accountservice.service.AccountHostingSubscriptionLifecycleService;
 import net.firedevops.firemud.accountservice.service.AccountPasswordResetDraftSourceChangeRepository;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiKeyring;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiResponseCryptography;
 import net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationEvidence;
@@ -84,6 +88,7 @@ import net.firedevops.firemud.accountservice.service.session.AccountRecentReauth
 import net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationPolicyRepository;
 import net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationRepository;
 import net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationService;
+import net.firedevops.firemud.accountservice.service.session.FirstInvoiceOwnerClockTestFixture;
 import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
 import net.firedevops.firemud.common.tenant.FreshTenantCreatorDigest;
 import net.firedevops.firemud.common.tenant.FreshTenantCreatorEvidence;
@@ -565,14 +570,40 @@ public final class CanonicalHostingSubscriptionTestFixture {
           in(
               transaction,
               () -> accounts.findByAccountUuidForUpdate(invoice.ownerAccountId()).orElseThrow());
-      return reauthentication.reauthenticate(
-          new AccountRecentReauthenticationService.Request(
+      String controlledBearer = "controlled-first-invoice-owner";
+      var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+      when(actor.accountId()).thenReturn(invoice.ownerAccountId());
+      var actors = mock(AccountControlUiActorService.class);
+      when(actors.withCurrentAccount(eq(controlledBearer), any()))
+          .thenAnswer(call -> {
+            java.util.function.Function<AccountControlUiActorService.AccountAuthenticatedActor, ?>
+                action = call.getArgument(1);
+            return in(transaction, () -> action.apply(actor));
+          });
+      var owner =
+          FirstInvoiceOwnerClockTestFixture.owner(
+              actors,
+              reauthentication,
+              payments,
+              new StripeEventInboxRepository(dsl),
+              provider,
+              verifier,
+              mock(AccountHostingSubscriptionLifecycleService.class),
+              Objects.requireNonNull(transaction.getTransactionManager()),
+              clock);
+      UUID evidenceId =
+          owner.reauthenticate(
+              controlledBearer,
+              invoice.subscriptionId(),
               UUID.randomUUID(),
-              invoice.ownerAccountId(),
-              AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
               requestId,
               account.getEmail(),
-              password));
+              password);
+      return in(
+          transaction,
+          () ->
+              reauthentication.requireCurrentBillingEvidenceLocked(
+                  evidenceId, invoice.ownerAccountId(), requestId));
     }
 
     public void renewConsent(

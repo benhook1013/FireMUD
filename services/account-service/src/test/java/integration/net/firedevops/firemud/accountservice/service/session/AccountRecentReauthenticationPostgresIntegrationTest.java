@@ -1527,7 +1527,8 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
   @Test
   void concurrentExactBillingReplaysReturnTheSingleOriginalEvidence() throws Exception {
     Context c = context();
-    Account account = c.account("PASSWORD");
+    Account account = c.account("EMAIL_OTP");
+    c.challenge(account);
     c.tx(() -> {
       c.dsl.execute(
           "INSERT INTO account_billing_reauthentication_policy_values"
@@ -1545,8 +1546,19 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
             AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
             UUID.randomUUID(),
             account.getEmail(),
-            PASSWORD);
-    var original = c.service.reauthenticate(request);
+            OTP);
+    Instant invoiceExpiry = BASE.plusSeconds(600);
+    java.util.concurrent.Callable<AccountRecentReauthenticationEvidence> reauthenticate =
+        () ->
+            c.service.reauthenticate(
+                request,
+                policy -> {
+                  assertThat(policy.recentAgeSeconds()).isEqualTo(300L);
+                  assertThat(policy.maxClockSkewSeconds()).isEqualTo(30L);
+                },
+                issuedAt -> assertThat(issuedAt).isBefore(invoiceExpiry));
+    var original = reauthenticate.call();
+    assertThat(c.challenges.findByAccountId(account.getId())).isEmpty();
     Record retained = c.evidenceRow(original.evidenceId());
     // The row's creation transaction proves it was not rewritten, without
     // exposing the replay credential material in assertion output.
@@ -1562,8 +1574,8 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
             // The public method must start its own transaction. Hold its real request lock in a
             // separate fixture transaction until both callers are waiting on that exact lock.
             c.evidenceRepository.lockRequest(original.requestId());
-            var first = executor.submit(() -> c.service.reauthenticate(request));
-            var second = executor.submit(() -> c.service.reauthenticate(request));
+            var first = executor.submit(reauthenticate);
+            var second = executor.submit(reauthenticate);
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
             long waiting = 0;
             while (waiting < 2 && System.nanoTime() < deadline) {
@@ -1593,6 +1605,7 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
       assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
     }
     assertThat(c.evidenceRow(original.evidenceId())).isEqualTo(retained);
+    assertThat(c.challenges.findByAccountId(account.getId())).isEmpty();
     assertThat(
             c.dsl
                 .fetchSingle(replayCredentialVersionQuery, original.evidenceId())

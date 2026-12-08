@@ -514,13 +514,15 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           return evidence;
         });
 
+    UUID reauthenticationRequestId = UUID.randomUUID();
+    UUID confirmationRequestId = UUID.randomUUID();
     Supplier<UUID> invoke =
         () ->
             liveService.reauthenticate(
                 "bearer",
                 invoice.subscriptionId(),
-                UUID.randomUUID(),
-                UUID.randomUUID(),
+                reauthenticationRequestId,
+                confirmationRequestId,
                 "person@example.test",
                 "test-only-secret");
     if (expiresDuringPrimary) {
@@ -531,6 +533,16 @@ class AccountHostingFirstInvoicePaymentServiceTest {
       assertThat(invoke.get()).isEqualTo(evidenceId);
     }
 
+    var ownerRequest =
+        org.mockito.ArgumentCaptor.forClass(AccountRecentReauthenticationService.Request.class);
+    verify(reauthentication).reauthenticate(ownerRequest.capture(), any(), any());
+    assertThat(ownerRequest.getValue())
+        .extracting("requestId", "accountId", "purpose", "creationOperationId")
+        .containsExactly(
+            reauthenticationRequestId,
+            invoice.ownerAccountId(),
+            AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
+            confirmationRequestId);
     verify(payments).requireReauthenticationEligible(invoice, invoice.ownerAccountId());
     verify(provider, never()).confirm(any(), any(), any());
   }

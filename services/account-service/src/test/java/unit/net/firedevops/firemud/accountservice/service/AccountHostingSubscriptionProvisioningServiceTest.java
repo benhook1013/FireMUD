@@ -523,8 +523,16 @@ class AccountHostingSubscriptionProvisioningServiceTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"none", "provider subscription", "invoice", "payment intent"})
-  void onlyExactRetainedFirstInvoiceMappingIsPayable(String changedIdentity) throws Exception {
+  @CsvSource({
+    "none,false",
+    "provider subscription,false",
+    "invoice,false",
+    "payment intent,false",
+    "none,true",
+    "payment intent,true"
+  })
+  void onlyExactRetainedFirstInvoiceMappingIsPayable(
+      String changedIdentity, boolean retainedAfterDeferral) throws Exception {
     ProviderDispatch dispatch = mock(ProviderDispatch.class);
     when(dispatch.claim()).thenReturn(claim);
     when(repository.prepareProviderDispatch(any(), any())).thenReturn(dispatch);
@@ -550,7 +558,16 @@ class AccountHostingSubscriptionProvisioningServiceTest {
         .thenReturn("payment intent".equals(changedIdentity) ? "pi_other" : "pi_exact");
     when(mapping.amount()).thenReturn(2500L);
     when(mapping.currency()).thenReturn("usd");
-    when(firstInvoices.findPayableAwaitingPayment(claim)).thenReturn(null, mapping);
+    if (retainedAfterDeferral) {
+      when(firstInvoices.findPayableAwaitingPayment(claim))
+          .thenReturn(null)
+          .thenReturn(null)
+          .thenReturn(mapping);
+      when(repository.deferUnresolved(claim))
+          .thenThrow(new FenceRejectedException("the retained checkout won deferral"));
+    } else {
+      when(firstInvoices.findPayableAwaitingPayment(claim)).thenReturn(null, mapping);
+    }
 
     var result = service.provision(claim, UUID.randomUUID(), UUID.randomUUID());
 
@@ -565,9 +582,15 @@ class AccountHostingSubscriptionProvisioningServiceTest {
                   new StripeHostingSubscriptionProvisioner.Pending(
                       "FIRST_INVOICE_READBACK_UNCONFIRMED", null)));
     }
-    verify(firstInvoices, times(2)).findPayableAwaitingPayment(claim);
-    verify(repository, never()).deferUnresolved(any());
+    verify(firstInvoices, times(retainedAfterDeferral ? 3 : 2)).findPayableAwaitingPayment(claim);
+    if (retainedAfterDeferral) {
+      verify(repository).deferUnresolved(claim);
+    } else {
+      verify(repository, never()).deferUnresolved(any());
+    }
+    verify(provider).provision(dispatch);
     verify(firstInvoiceProvider).capture(dispatch, "sub_exact");
+    verify(firstInvoices).retainAwaitingPayment(dispatch, "sub_exact", observed);
   }
 
   @ParameterizedTest

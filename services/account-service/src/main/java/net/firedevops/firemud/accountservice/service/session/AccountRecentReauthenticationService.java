@@ -76,6 +76,8 @@ public final class AccountRecentReauthenticationService {
    * exact Account/action/creation-operation evidence in the same writable owner transaction.
    */
   public AccountRecentReauthenticationEvidence reauthenticate(Request request) {
+    Objects.requireNonNull(request, "Account reauthentication request is required");
+    if (!AccountRecentReauthenticationPolicy.PURPOSE.equals(request.purpose)) throw conflict();
     return reauthenticate(request, policy -> {}, issuedAt -> {});
   }
 
