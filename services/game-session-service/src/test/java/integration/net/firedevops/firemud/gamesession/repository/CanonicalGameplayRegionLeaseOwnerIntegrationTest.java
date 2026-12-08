@@ -2168,7 +2168,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
             .isNull();
         assertThat(completed).isNotDone();
         // PROBE succeeded, Redis time had passed the cutoff, and the SQL gate refused.
-        assertThat(probeResults).containsExactly(1L);
+        assertThat(probeResults).containsExactly(4L);
         assertThat(observedAfterCutoff.get()).isGreaterThanOrEqualTo(probeCutoff.get());
       } finally {
         redis.ownerClient().removeListener(observedOwnerCommand);
@@ -2260,7 +2260,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       try {
         assertThatThrownBy(() -> owner.installForTransition(TRANSITION_ID, world.request()))
             .isInstanceOf(IllegalStateException.class);
-        assertThat(probe.get(2, TimeUnit.SECONDS)).isEqualTo(1L);
+        assertThat(probe.get(2, TimeUnit.SECONDS)).isEqualTo(4L);
         assertThat(refusedClaim.get()).isNotNull();
         assertThat(initialize.get(2, TimeUnit.SECONDS)).isEqualTo(-4L);
         // Permissions are checked before either write, and the consumed claim stays held.

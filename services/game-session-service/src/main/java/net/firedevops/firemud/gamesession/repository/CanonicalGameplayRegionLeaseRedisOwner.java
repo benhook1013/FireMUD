@@ -68,6 +68,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           new RedisScriptDescriptor.KeySpec(
               "regionMeta", "tick:", RedisScriptDescriptor.HashTagDeclaration.REQUIRED));
   private static final String TIMELINE_SCHEMA = "gs_region_timeline_init/v4";
+  private static final long TIMELINE_ABSENT = 4L;
   // Read-only PROBE/VERIFY outside an installation budget pass the largest exact Lua integer.
   private static final String NO_TIMELINE_DEADLINE = "9007199254740991";
   private static final List<String> TIMELINE_ARGUMENTS =
@@ -255,7 +256,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
             incarnation.digest(),
             1L,
             -1L);
-    if (outcome != 1L) throw unavailable();
+    if (outcome != TIMELINE_ABSENT) throw unavailable();
     return new TimelineAbsenceProof(
         source,
         incarnation.scopeBytes(),
@@ -380,8 +381,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           await(() -> commands.evalsha(loadedSha, ScriptOutputType.INTEGER, keys, probe), budget);
       // A PREPARED row may claim creation only after proved absence and create permission.
       if (result == null
-          || (result != 0L && result != 1L)
-          || (result != 1L
+          || (result != 0L && result != TIMELINE_ABSENT)
+          || (result != TIMELINE_ABSENT
               && preparation.phase()
                   == CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase
                       .PREPARED)) throw unavailable();
@@ -803,14 +804,24 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       RuntimeException initializationFailure = null;
       Long outcome = null;
       try {
-        long timeout = Math.min(COMMAND_TIMEOUT_MILLIS, budget.remainingMillis());
         budget.checkIncludingWallCutoff();
         requireBeforeRedisCutoff();
         RedisFuture<Long> future =
             commands.evalsha(loadedSha, ScriptOutputType.INTEGER, keys, evalArguments);
         initialization.set(future);
         if (caller.isCancelled()) future.cancel(true);
-        outcome = await(future, timeout);
+        long timeoutNanos = 0L;
+        if (!future.isDone()) {
+          try {
+            timeoutNanos =
+                Math.min(
+                    TimeUnit.MILLISECONDS.toNanos(COMMAND_TIMEOUT_MILLIS), budget.remainingNanos());
+          } catch (RuntimeException expired) {
+            // Keep an outcome that already won the race with cancellation, without waiting again.
+            if (future.cancel(true) || !future.isDone()) throw expired;
+          }
+        }
+        outcome = await(future, timeoutNanos, TimeUnit.NANOSECONDS);
       } catch (RuntimeException failure) {
         initializationFailure = failure;
       } finally {
@@ -892,8 +903,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           ascii("0"),
           ascii(NO_TIMELINE_DEADLINE)
         };
-    // A deadline-bound caller replaces the last argument with its Redis TIME cutoff.
-    return executeInteger(script, keys, arguments, deadlineBound);
+    // VERIFY keeps the local operation cutoff and stable connection, but needs no Redis TIME.
+    return executeInteger(script, keys, arguments, deadlineBound, 0L, !"VERIFY".equals(action));
   }
 
   private RedisScriptDescriptor timelineDescriptor() {
@@ -1179,6 +1190,17 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       byte[][] arguments,
       boolean hasDeadlineArgument,
       long boundedAcquireTtlMillis) {
+    return executeInteger(
+        script, keys, arguments, hasDeadlineArgument, boundedAcquireTtlMillis, true);
+  }
+
+  private long executeInteger(
+      byte[] script,
+      byte[][] keys,
+      byte[][] arguments,
+      boolean hasDeadlineArgument,
+      long boundedAcquireTtlMillis,
+      boolean sampleRedisTime) {
     requireNoAmbientTransaction();
     if (installationBudget != null) {
       return executeInteger(
@@ -1187,15 +1209,22 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           arguments,
           hasDeadlineArgument,
           installationBudget,
-          boundedAcquireTtlMillis);
+          boundedAcquireTtlMillis,
+          sampleRedisTime);
     }
     if (handoffClock != null) {
       return withinHandoff(budget ->
           executeInteger(
-              script, keys, arguments, hasDeadlineArgument, budget, boundedAcquireTtlMillis));
+              script,
+              keys,
+              arguments,
+              hasDeadlineArgument,
+              budget,
+              boundedAcquireTtlMillis,
+              sampleRedisTime));
     }
     if (boundedAcquireTtlMillis != 0L) throw unavailable();
-    return executeInteger(script, keys, arguments, false, null, 0L);
+    return executeInteger(script, keys, arguments, false, null, 0L, sampleRedisTime);
   }
 
   private long executeInteger(
@@ -1204,7 +1233,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       byte[][] arguments,
       boolean hasDeadlineArgument,
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
-      long boundedAcquireTtlMillis) {
+      long boundedAcquireTtlMillis,
+      boolean sampleRedisTime) {
     if (budget != null) budget.check();
     OwnedConnection connection = openConnection(budget);
     RuntimeException primary = null;
@@ -1215,7 +1245,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       String loadedSha = awaitWithinHandoff(() -> commands.scriptLoad(script), budget);
       if (!digest("SHA-1", script).equals(loadedSha)) throw unavailable();
       OperationDeadline dispatchCutoff;
-      if (hasDeadlineArgument) {
+      if (hasDeadlineArgument && sampleRedisTime) {
         int deadlineIndex = arguments.length - 1;
         long suppliedCutoff =
             Long.parseLong(new String(arguments[deadlineIndex], StandardCharsets.US_ASCII));
@@ -1243,7 +1273,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           arguments[deadlineIndex - 1] = ascii(Long.toString(expiry));
         }
       } else {
-        dispatchCutoff = null;
+        dispatchCutoff = hasDeadlineArgument ? budget.deadline().withLimit(handoffDeadline) : null;
       }
       Long result =
           awaitWithinHandoff(
@@ -1610,8 +1640,12 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
   }
 
   private static <T> T await(RedisFuture<T> future, long timeoutMillis) {
+    return await(future, timeoutMillis, TimeUnit.MILLISECONDS);
+  }
+
+  private static <T> T await(RedisFuture<T> future, long timeout, TimeUnit unit) {
     try {
-      return future.get(timeoutMillis, TimeUnit.MILLISECONDS);
+      return future.get(timeout, unit);
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
       future.cancel(true);

@@ -93,8 +93,10 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
           };
           Long outcome =
               commands.evalsha(sha, io.lettuce.core.ScriptOutputType.INTEGER, keys, args);
-          assertThat(outcome).isEqualTo(live ? 1L : -3L);
-          if (live && "INITIALIZE".equals(action)) {
+          boolean initializing = "INITIALIZE".equals(action);
+          long successfulOutcome = initializing ? 1L : 4L;
+          assertThat(outcome).isEqualTo(live ? successfulOutcome : -3L);
+          if (live && initializing) {
             assertThat(redis.admin().get(keys[0])).containsExactly(ascii(token));
             assertThat(redis.admin().pttl(keys[0])).isPositive();
             assertThat(redis.admin().pexpiretime(keys[0])).isEqualTo(frozenExpiry);
@@ -111,6 +113,8 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
                     commands.<Long>evalsha(
                         sha, io.lettuce.core.ScriptOutputType.INTEGER, keys, args))
                 .isEqualTo(3L);
+            assertThat(redis.admin().get(keys[0])).containsExactly(ascii(token));
+            assertThat(redis.admin().pexpiretime(keys[0])).isEqualTo(frozenExpiry);
             args[7] = ascii("0");
             assertThat(
                     commands.<Long>evalsha(

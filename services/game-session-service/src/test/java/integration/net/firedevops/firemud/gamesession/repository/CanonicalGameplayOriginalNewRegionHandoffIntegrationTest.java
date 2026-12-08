@@ -333,7 +333,9 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
           }
           // The first bridge read precedes renewal. Stall the second read until explicitly
           // released.
-          if (blockPostRenewalRead.get() && bridgeReads.incrementAndGet() == 2) {
+          if (blockPostRenewalRead.get()
+              && bridgeReads.incrementAndGet() == 2
+              && blockPostRenewalRead.compareAndSet(true, false)) {
             postRenewalReadEntered.complete(null);
             try {
               releasePostRenewalRead.join();
@@ -453,20 +455,24 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
         }) {
       blockPostRenewalRead.set(true);
       var bridge = workers.submit(() -> restarted.currentBridgeContext(liveGrantRecovery));
-      try {
+      try (AutoCloseable releaseAndJoinRead =
+          () -> {
+            // If the callback claimed the gate, join it even if it had not signaled entry yet.
+            boolean callbackClaimed = !blockPostRenewalRead.getAndSet(false);
+            releasePostRenewalRead.complete(null);
+            bridge.cancel(true);
+            if (callbackClaimed) {
+              postRenewalReadExited.get(2, java.util.concurrent.TimeUnit.SECONDS);
+            }
+          }) {
         postRenewalReadEntered.get(7, java.util.concurrent.TimeUnit.SECONDS);
         assertThatThrownBy(() -> bridge.get(7, java.util.concurrent.TimeUnit.SECONDS))
             .isInstanceOf(java.util.concurrent.ExecutionException.class)
             .hasCauseInstanceOf(
                 CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
         assertThat(postRenewalReadExited).isNotDone();
-      } finally {
-        blockPostRenewalRead.set(false);
-        releasePostRenewalRead.complete(null);
-        bridge.cancel(true);
       }
     }
-    postRenewalReadExited.get(2, java.util.concurrent.TimeUnit.SECONDS);
     byte[] fenceKey = ascii(capacityKey(tags.assignmentForTransition(original.transitionId)));
     byte[] retainedFence = admin.dump(fenceKey);
     assertThat(retainedFence).isNotNull();

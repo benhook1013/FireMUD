@@ -88,22 +88,25 @@ if not tag1 or tag1 ~= tag2
   or (mayCreate ~= '0' and mayCreate ~= '1')
   or not positiveExactMillis(absoluteDeadlineMillis)
   or (absoluteLeaseExpiryMillis == '0' and action == 'INITIALIZE')
+  or (absoluteLeaseExpiryMillis ~= '0' and action == 'VERIFY')
   or (absoluteLeaseExpiryMillis ~= '0' and
     (not positiveExactMillis(absoluteLeaseExpiryMillis)
       or tonumber(absoluteLeaseExpiryMillis) > tonumber(absoluteDeadlineMillis)))
   then return -1 end
 
--- Check TIME before any mutation. A permission change after PROBE still leaves a
--- definite no-write outcome for this exact initialization claim.
-if not redis.acl_check_cmd('TIME') then return -4 end
-local redisTime = redis.call('TIME')
-local redisNowMillis = tonumber(redisTime[1]) * 1000 + math.floor(tonumber(redisTime[2]) / 1000)
-if (action == 'PROBE' or action == 'INITIALIZE')
-  and redisNowMillis >= tonumber(absoluteDeadlineMillis) then return -3 end
-if absoluteLeaseExpiryMillis ~= '0' then
-  local leaseRemainingMillis = tonumber(absoluteLeaseExpiryMillis) - redisNowMillis
-  -- A backward time step must not extend the originally requested lease duration.
-  if leaseRemainingMillis <= 0 or leaseRemainingMillis > tonumber(ttl) then return -3 end
+-- VERIFY only reads the exact retained grant. Redis expiry and its positive
+-- PTTL establish liveness without a separate TIME sample.
+if action ~= 'VERIFY' then
+  -- A permission change after PROBE still produces a definite no-write refusal.
+  if not redis.acl_check_cmd('TIME') then return -4 end
+  local redisTime = redis.call('TIME')
+  local redisNowMillis = tonumber(redisTime[1]) * 1000 + math.floor(tonumber(redisTime[2]) / 1000)
+  if redisNowMillis >= tonumber(absoluteDeadlineMillis) then return -3 end
+  if absoluteLeaseExpiryMillis ~= '0' then
+    local leaseRemainingMillis = tonumber(absoluteLeaseExpiryMillis) - redisNowMillis
+    -- A backward time step must not extend the originally requested lease duration.
+    if leaseRemainingMillis <= 0 or leaseRemainingMillis > tonumber(ttl) then return -3 end
+  end
 end
 
 local leaseType = redis.call('TYPE', leaseKey).ok
@@ -129,7 +132,7 @@ end
 if action == 'PROBE' then
   if leaseType == 'none' and metaType == 'none' then
     if not canCreateMeta() or not canCreateLease() then return -4 end
-    return 1
+    return 4
   end
   return 0
 end

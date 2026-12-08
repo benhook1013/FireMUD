@@ -722,7 +722,15 @@ final class CanonicalGameplayRegionLeaseOwner {
     var original = ((UnqualifiedAdvance) pending.advance()).original();
     var transferOwner = pending.transferOwner();
     java.util.function.Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> requireGrant =
-        budget -> handoffRedisOwner.forInstallation(clock, budget).requireCurrent(pending.grant());
+        budget -> {
+          // This runs at SQL freeze commit admission as well as before later
+          // transfer steps. A successful but late token read is not currentness.
+          var grantDeadline =
+              handoffRedisOwner
+                  .forInstallation(clock, budget)
+                  .requireCurrentDeadline(pending.grant());
+          if (grantDeadline.isExpiredIncludingWallCutoff(clock)) throw unavailable();
+        };
     var transferId =
         original == null
             ? transferOwner.advanceWithSuccessorGrant(
@@ -1125,9 +1133,9 @@ final class CanonicalGameplayRegionLeaseOwner {
     // the same bounded owner and original deadline; never return a stale installation grant.
     var finalRedisOwner = handoffRedisOwner;
     OperationDeadline retainedGrantDeadline = null;
-    // Only a bounded transfer owner can return a conservative live-grant expiry. A compatibility
-    // first-owner recovery has no handoff deadline and keeps the exact live-grant read.
-    if (recoveringRetainedGrant && transferOwner != null) {
+    // Bounded retained recovery and serving-successor reuse preserve the exact grant's expiry.
+    // Unbounded compatibility recovery keeps the exact live-grant read.
+    if (handoffDeadline != null && (recoveringRetainedGrant || readCommittedSuccessor)) {
       retainedGrantDeadline = handoffRedisOwner.requireCurrentDeadline(grant);
       if (transferFreshness != null) {
         retainedGrantDeadline = retainedGrantDeadline.withLimit(transferFreshness);

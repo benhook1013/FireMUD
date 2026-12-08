@@ -1812,22 +1812,21 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
   }
 
   private static void requireNoCompatibilityLeaseAcquire(RegionRedis redis, Runnable attempt) {
-    String acquireSha;
-    try (var input =
-        CanonicalGameplayRegionOwnerCompositionFixture.class.getResourceAsStream(
-            "/" + CanonicalGameplayRegionLeaseRedisScriptContribution.ACQUIRE_PATH)) {
-      acquireSha = redis.admin().digest(Objects.requireNonNull(input).readAllBytes());
-    } catch (IOException failure) {
-      throw new AssertionError("Cannot identify the region lease acquire script", failure);
-    }
+    var acquireShas =
+        Set.of(
+            leaseAcquireDigest(
+                redis, CanonicalGameplayRegionLeaseRedisScriptContribution.ACQUIRE_PATH),
+            leaseAcquireDigest(
+                redis, CanonicalGameplayRegionLeaseRedisScriptContribution.BOUNDED_ACQUIRE_PATH));
     var acquireCommand = new AtomicReference<RedisCommand<?, ?, ?>>();
     var listener =
         new CommandListener() {
           @Override
           public void commandStarted(CommandStartedEvent event) {
             var command = event.getCommand();
-            if (command.getType() == CommandType.EVALSHA
-                && acquireSha.equals(command.getArgs().getFirstString())) {
+            if (command.getType() != CommandType.EVALSHA) return;
+            String sha = command.getArgs().getFirstString();
+            if (sha != null && acquireShas.contains(sha)) {
               acquireCommand.compareAndSet(null, command);
             }
           }
@@ -1848,6 +1847,15 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
                 + command.getOutput().get(),
             attemptFailure);
       }
+    }
+  }
+
+  private static String leaseAcquireDigest(RegionRedis redis, String path) {
+    try (var input =
+        CanonicalGameplayRegionOwnerCompositionFixture.class.getResourceAsStream("/" + path)) {
+      return redis.admin().digest(Objects.requireNonNull(input).readAllBytes());
+    } catch (IOException failure) {
+      throw new AssertionError("Cannot identify the region lease acquire script", failure);
     }
   }
 

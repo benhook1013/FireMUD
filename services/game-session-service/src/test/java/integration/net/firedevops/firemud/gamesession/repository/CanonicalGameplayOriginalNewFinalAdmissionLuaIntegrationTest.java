@@ -254,12 +254,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
           CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(
               admin, ascii(testCase.keys()[i]));
     }
-    // A later delivery may carry freshly calculated times for the same request.
-    // Use an earlier valid pair here so both admission timestamps are already live.
-    byte[][] replayArguments = testCase.arguments().clone();
-    replayArguments[19] = ascii(Long.toString(admissionAt - 1L));
-    replayArguments[20] = ascii(Long.toString(continuity - 1L));
-    assertThat(eval(new ScriptCase(testCase.keys(), replayArguments))).isEqualTo(2L);
+    // The later seed pair is valid for the same request without changing its identity.
+    assertThat(eval(seeded)).isEqualTo(2L);
     assertThat(admin.get(ascii(testCase.keys()[0]))).containsExactly(finalized);
     assertHash(testCase.keys()[4], accountFields);
     assertHash(testCase.keys()[5], issuerFields);

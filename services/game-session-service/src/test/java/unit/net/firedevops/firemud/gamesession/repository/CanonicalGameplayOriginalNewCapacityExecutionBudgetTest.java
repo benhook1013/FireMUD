@@ -876,7 +876,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
               return original;
             });
     var uri = RedisURI.create("rediss://coordination.fixture.test:6379");
-    try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+    try (AutoCloseable stopDialer = () -> dialer.shutdown().get(3, TimeUnit.SECONDS);
+        var executor = Executors.newVirtualThreadPerTaskExecutor();
+        AutoCloseable releaseResolution =
+            () -> original.completeExceptionally(new IllegalStateException("fixture shutdown"))) {
       var refusal =
           (java.util.concurrent.Callable<Throwable>)
               () -> {
@@ -902,9 +905,6 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
       assertThat(channelSlots.availablePermits()).isEqualTo(channelMaximum);
       assertThat(refusal.call()).isInstanceOf(IllegalStateException.class);
       assertThat(originalCalls).hasValue(3);
-    } finally {
-      original.completeExceptionally(new IllegalStateException("fixture shutdown"));
-      dialer.shutdown().get(3, TimeUnit.SECONDS);
     }
   }
 

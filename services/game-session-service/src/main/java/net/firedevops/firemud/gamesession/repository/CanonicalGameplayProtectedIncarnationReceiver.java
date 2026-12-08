@@ -324,19 +324,28 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     // Anchor the observation lifetime on the admitted operation ticker before reading the wall.
     var bounded =
         budget == null ? null : budget.deadline().withElapsedLimit(Duration.ofMillis(ttlMillis));
+    // Use one wall sample for both the encoded interval and the earlier monotonic cutoff.
+    // A later wall-clock step cannot extend the lifetime of this observation.
+    var wallProjection = bounded == null ? null : bounded.sampleWallProjection(clock);
     Deadline observationDeadline =
-        bounded == null
+        wallProjection == null
             ? Deadline.after(ttlMillis, TimeUnit.MILLISECONDS)
-            : bounded.toGrpcDeadline();
-    long issuedAt = clock.millis();
+            : wallProjection.conservative().toGrpcDeadline();
+    long issuedAt =
+        wallProjection == null ? clock.millis() : wallProjection.instant().toEpochMilli();
     if (issuedAt <= 0L) {
       throw new ObservationUnavailableException("Protected observation clock is unavailable");
     }
     long expiresAt;
     try {
       expiresAt = Math.addExact(issuedAt, ttlMillis);
-      if (bounded != null) {
-        expiresAt = Math.min(expiresAt, bounded.toEpochCutoff(clock));
+      if (wallProjection != null) {
+        expiresAt =
+            Math.min(
+                expiresAt,
+                wallProjection
+                    .conservative()
+                    .toEpochCutoff(Clock.fixed(wallProjection.instant(), clock.getZone())));
       }
     } catch (ArithmeticException | IllegalStateException invalid) {
       throw new ObservationUnavailableException("Protected observation time window is invalid");
