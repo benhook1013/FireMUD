@@ -1051,6 +1051,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
               connection,
               retainedTemplateBytes,
               readinessDeadline,
+              accountOpen,
               () ->
                   executeLoaded(
                       commands,
@@ -1087,16 +1088,19 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
     private final StatefulRedisConnection<byte[], byte[]> connection;
     private final byte[] templateBytes;
     private final OperationDeadline mutationDeadline;
+    private final CanonicalGameplayAccountInitialOpenProof.CurrentOpen accountOpen;
     private final java.util.function.LongSupplier command;
 
     private PreparedCapacityInstall(
         StatefulRedisConnection<byte[], byte[]> connection,
         byte[] templateBytes,
         OperationDeadline mutationDeadline,
+        CanonicalGameplayAccountInitialOpenProof.CurrentOpen accountOpen,
         java.util.function.LongSupplier command) {
       this.connection = connection;
       this.templateBytes = templateBytes;
       this.mutationDeadline = mutationDeadline;
+      this.accountOpen = accountOpen;
       this.command = command;
     }
 
@@ -1104,6 +1108,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       if (!connection.isOpen() || mutationDeadline.isExpiredIncludingWallCutoff(clock)) {
         throw unavailable();
       }
+      requireCurrentOpenWindow(accountOpen, clock.millis());
     }
 
     long dispatch() {
