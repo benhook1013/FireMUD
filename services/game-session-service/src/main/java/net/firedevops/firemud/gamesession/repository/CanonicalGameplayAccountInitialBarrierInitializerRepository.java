@@ -719,7 +719,7 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
     return digestUnchecked(fields);
   }
 
-  private static String digestFields(Map<String, String> fields) {
+  static String digestFields(Map<String, String> fields) {
     return digestUnchecked(new java.util.TreeMap<>(fields));
   }
 

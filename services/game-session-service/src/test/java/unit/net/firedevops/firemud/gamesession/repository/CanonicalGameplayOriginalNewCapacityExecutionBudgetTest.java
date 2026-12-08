@@ -1119,6 +1119,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     when(preparation.operationId()).thenReturn(operationId);
     when(preparation.sourceDigest()).thenReturn(sourceDigest);
     when(preparation.regionEpoch()).thenReturn(1L);
+    when(preparation.phase())
+        .thenReturn(
+            CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.PREPARED);
     when(redis.connectAsync(eq(ByteArrayCodec.INSTANCE), any(RedisURI.class)))
         .thenReturn(
             ConnectionFuture.from(
@@ -1146,7 +1149,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     RedisFuture<Long> probed = mock();
     when(commands.<Long>evalsha(any(), any(), any(byte[][].class), any(byte[][].class)))
         .thenReturn(probed);
-    when(probed.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(1L);
+    when(probed.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(4L);
     RuntimeIdentity identity =
         new RuntimeIdentity(
             "game-session-service",
@@ -1226,6 +1229,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     RedisAsyncCommands<byte[], byte[]> commands = mock();
     RedisFuture<String> principal = mock();
     RedisFuture<String> scriptLoad = mock();
+    RedisFuture<Long> probed = mock();
     RedisFuture<Long> initialized = mock();
     CompletableFuture<Void> close = new CompletableFuture<>();
     UUID tenantId = UUID.randomUUID();
@@ -1243,6 +1247,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     when(preparation.operationId()).thenReturn(operationId);
     when(preparation.sourceDigest()).thenReturn(sourceDigest);
     when(preparation.regionEpoch()).thenReturn(1L);
+    when(preparation.phase())
+        .thenReturn(
+            CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.PREPARED);
     when(redis.connectAsync(eq(ByteArrayCodec.INSTANCE), any(RedisURI.class)))
         .thenReturn(
             ConnectionFuture.from(
@@ -1286,8 +1293,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
         });
     when(connection.closeAsync()).thenReturn(close);
     when(commands.<Long>evalsha(any(), any(), any(byte[][].class), any(byte[][].class)))
+        .thenReturn(probed)
         .thenReturn(initialized);
-    when(initialized.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(1L);
+    when(probed.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(4L);
+    when(initialized.get(anyLong(), eq(TimeUnit.NANOSECONDS))).thenReturn(1L);
     RuntimeIdentity identity =
         new RuntimeIdentity(
             "game-session-service",

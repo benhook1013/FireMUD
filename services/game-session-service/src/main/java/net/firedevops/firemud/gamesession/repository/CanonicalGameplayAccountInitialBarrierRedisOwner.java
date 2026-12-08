@@ -121,7 +121,7 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
 
     try {
       CanonicalGameplayTenantGameplayTagRepository.Assignment assignment =
-          requireInitialAssignment(snapshot.originalRequestId(), snapshot);
+          requireInitialAssignment(snapshot.originalRequestId(), snapshot, null, true);
       CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation before =
           incarnationReceiver.observeForInitialAccountBarrier(snapshot.originalRequestId());
       requireObservation(snapshot, before);
@@ -187,7 +187,7 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
     try {
       checkBudget(budget);
       CanonicalGameplayTenantGameplayTagRepository.Assignment assignment =
-          requireInitialAssignment(originalRequestId, snapshot, budget);
+          requireInitialAssignment(originalRequestId, snapshot, budget, false);
       checkBudget(budget);
       CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation before =
           observeInitial(originalRequestId, budget);
@@ -237,7 +237,13 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
             != CanonicalGameplayAccountInitialBarrierInitializerRepository.State.OPEN_INSTALLED) {
           return refused(CanonicalGameplayAccountInitialOpenProof.Reason.CURRENT_CONTROL_CHANGED);
         }
-        return currentProof(current, key, value.fields(), before, after);
+        if (!CanonicalGameplayAccountInitialBarrierInitializerRepository.digestFields(physical)
+            .equals(current.installedFieldsDigest())) {
+          return refused(
+              CanonicalGameplayAccountInitialOpenProof.Reason
+                  .PHYSICAL_VALUE_MISSING_OR_CONFLICTING);
+        }
+        return currentProof(current, key, physical, before, after);
       }
       var accepted = initializer(budget).acceptOpenReadback(originalRequestId, readback);
       if (accepted.state()
@@ -371,17 +377,14 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
 
   private CanonicalGameplayTenantGameplayTagRepository.Assignment requireInitialAssignment(
       UUID originalRequestId,
-      CanonicalGameplayAccountInitialBarrierInitializerRepository.InitializerSnapshot snapshot) {
-    return requireInitialAssignment(originalRequestId, snapshot, null);
-  }
-
-  private CanonicalGameplayTenantGameplayTagRepository.Assignment requireInitialAssignment(
-      UUID originalRequestId,
       CanonicalGameplayAccountInitialBarrierInitializerRepository.InitializerSnapshot snapshot,
-      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
+      boolean allowAllocation) {
     var tags = budget == null ? tenantTags : tenantTags.forCapacityExecution(budget);
     CanonicalGameplayTenantGameplayTagRepository.Assignment assignment =
-        tags.assignmentForInitialBarrierTarget(originalRequestId);
+        allowAllocation
+            ? tags.assignmentForInitialBarrierTarget(originalRequestId)
+            : tags.existingAssignmentForInitialBarrierTarget(originalRequestId);
     if (!assignment.isInitialBarrierTarget()
         || !snapshot.initializerId().equals(assignment.initialBarrierInitializerId())
         || !snapshot.originalRequestId().equals(assignment.initialBarrierOriginalRequestId())

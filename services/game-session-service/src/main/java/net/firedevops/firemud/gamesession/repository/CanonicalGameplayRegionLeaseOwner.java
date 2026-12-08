@@ -685,8 +685,11 @@ final class CanonicalGameplayRegionLeaseOwner {
           transferFreshness,
           recoveringRetainedGrant ? handoffDeadline : installDeadline,
           admittedBudget,
-          recoveringRetainedGrant,
-          reusingServingSuccessor);
+          reusingServingSuccessor
+              ? InstallationVerification.SERVING_SUCCESSOR
+              : recoveringRetainedGrant
+                  ? InstallationVerification.RETAINED_GRANT
+                  : InstallationVerification.EXACT);
     } catch (RuntimeException failure) {
       if (pending == null) throw failure;
       throw new TransferCompletionUnconfirmed(pending, failure);
@@ -895,8 +898,8 @@ final class CanonicalGameplayRegionLeaseOwner {
         installed = current;
       } else {
         var recovered =
-            transferOwner.recoverCompleted(
-                transferId, grant.ownerInstanceId(), grant.tokenCorrelation(), deadline);
+            transferOwner.recheckCommittedSuccessor(
+                transferId, grant.ownerInstanceId(), grant.tokenCorrelation(), deadline, current);
         installed = recovered.status();
         transferFreshness = recovered.freshness();
       }
@@ -1023,8 +1026,18 @@ final class CanonicalGameplayRegionLeaseOwner {
         transferFreshness,
         verificationDeadline,
         null,
-        installedForGrant,
-        false);
+        !installedForGrant
+            ? InstallationVerification.EXACT
+            : transferId == null
+                ? InstallationVerification.RETAINED_GRANT
+                : InstallationVerification.RECOVERED_TRANSFER);
+  }
+
+  private enum InstallationVerification {
+    EXACT,
+    RETAINED_GRANT,
+    RECOVERED_TRANSFER,
+    SERVING_SUCCESSOR
   }
 
   private Installation verifyInstallation(
@@ -1048,8 +1061,10 @@ final class CanonicalGameplayRegionLeaseOwner {
       OperationDeadline transferFreshness,
       OperationDeadline handoffDeadline,
       CanonicalGameplayOriginalNewCapacityExecutionBudget admittedBudget,
-      boolean recoveringRetainedGrant,
-      boolean readCommittedSuccessor) {
+      InstallationVerification verification) {
+    boolean allowCommittedProgress =
+        verification == InstallationVerification.RECOVERED_TRANSFER
+            || verification == InstallationVerification.SERVING_SUCCESSOR;
     CanonicalGameplayRegionLeaseRedisOwner handoffRedisOwner =
         transferOwner == null ? redisOwner : redisOwner.forHandoffDeadline(clock, handoffDeadline);
     handoffRedisOwner.requireCurrent(grant);
@@ -1062,7 +1077,7 @@ final class CanonicalGameplayRegionLeaseOwner {
                 handoffDeadline,
                 repository -> repository.find(source))
             .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
-    requireInstallationStatus(installed, observed, readCommittedSuccessor);
+    requireInstallationStatus(installed, observed, allowCommittedProgress);
     CanonicalGameplayRegionRuntimeStatusRepository.Source afterInstall =
         resolveCurrentInstallationSource(
             bindingInventory,
@@ -1112,12 +1127,12 @@ final class CanonicalGameplayRegionLeaseOwner {
                 handoffDeadline,
                 repository -> repository.find(source))
             .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
-    requireInstallationStatus(observed, finalStatus, readCommittedSuccessor);
+    requireInstallationStatus(observed, finalStatus, allowCommittedProgress);
     if (handoffDeadline != null && handoffDeadline.isExpired()) throw unavailable();
     if (completedTransfer != null) {
       // The earlier readback qualified its own observation. Recheck the protected inventory after
       // the final World, incarnation and status reads, within the original handoff budget.
-      if (readCommittedSuccessor) {
+      if (allowCommittedProgress) {
         var verified =
             recheckServingSuccessor(
                 completedTransfer, grant, finalStatus, handoffDeadline, admittedBudget);
@@ -1132,21 +1147,22 @@ final class CanonicalGameplayRegionLeaseOwner {
     // The final World/incarnation/SQL reads may outlive a short Redis lease. Recheck using
     // the same bounded owner and original deadline; never return a stale installation grant.
     var finalRedisOwner = handoffRedisOwner;
-    OperationDeadline retainedGrantDeadline = null;
-    // Bounded retained recovery and serving-successor reuse preserve the exact grant's expiry.
+    OperationDeadline finalGrantDeadline = null;
+    // Bound both the exact grant read and the timeline read by any transfer proof already held.
     // Unbounded compatibility recovery keeps the exact live-grant read.
-    if (handoffDeadline != null && (recoveringRetainedGrant || readCommittedSuccessor)) {
-      retainedGrantDeadline = handoffRedisOwner.requireCurrentDeadline(grant);
+    if (handoffDeadline != null
+        && (verification != InstallationVerification.EXACT || transferFreshness != null)) {
       if (transferFreshness != null) {
-        retainedGrantDeadline = retainedGrantDeadline.withLimit(transferFreshness);
+        finalRedisOwner = finalRedisOwner.withGrantDeadline(clock, transferFreshness);
       }
-      finalRedisOwner = handoffRedisOwner.withGrantDeadline(clock, retainedGrantDeadline);
+      finalGrantDeadline = finalRedisOwner.requireCurrentDeadline(grant);
+      finalRedisOwner = finalRedisOwner.withGrantDeadline(clock, finalGrantDeadline);
     } else {
-      handoffRedisOwner.requireCurrent(grant);
+      finalRedisOwner.requireCurrent(grant);
     }
     finalRedisOwner.verifyInitializedTimeline(
         grant, preparation, finalStatus.lastCommittedTickId());
-    requireLiveTransferFreshness(retainedGrantDeadline);
+    requireLiveTransferFreshness(finalGrantDeadline);
     requireLiveTransferFreshness(handoffDeadline);
     requireLiveTransferFreshness(transferFreshness);
     return new Installation(
@@ -1164,9 +1180,9 @@ final class CanonicalGameplayRegionLeaseOwner {
   private static void requireInstallationStatus(
       CanonicalGameplayRegionRuntimeStatus expected,
       CanonicalGameplayRegionRuntimeStatus current,
-      boolean readCommittedSuccessor) {
+      boolean allowCommittedProgress) {
     boolean matches =
-        readCommittedSuccessor
+        allowCommittedProgress
             ? CanonicalGameplayRegionOwnerTransferRepository.isCurrentSuccessorStatus(
                 expected, current)
             : expected.equals(current) && !current.paused();
@@ -1427,8 +1443,7 @@ final class CanonicalGameplayRegionLeaseOwner {
               null,
               budget.deadline(),
               budget,
-              true,
-              true);
+              InstallationVerification.SERVING_SUCCESSOR);
           budget.checkIncludingWallCutoff();
           return null;
         });

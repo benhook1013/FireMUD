@@ -507,7 +507,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
             .readCurrentObservationContext(originalRequestId);
     CanonicalGameplayTenantGameplayTagRepository.Assignment assignment =
         (budget == null ? tenantTagRepository : tenantTagRepository.forCapacityExecution(budget))
-            .assignmentForInitialBarrierTarget(originalRequestId);
+            .existingAssignmentForInitialBarrierTarget(originalRequestId);
     if (budget != null) budget.check();
     CanonicalGameplayAccountInitialBarrierKey.forTarget(
         assignment, context.initializerId(), context.originalRequestId());

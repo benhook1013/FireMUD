@@ -637,12 +637,16 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       String tenantGameplayTag = assignment.tenantGameplayTag();
       UUID admissionAttemptId = execution.request().admissionAttemptId();
       String actualAction = action;
+      OperationDeadline mutationDeadline =
+          "PREPARE".equals(action) || "APPLY_ONCE".equals(action)
+              ? transferMutationDeadline(dispatch)
+              : null;
       long wireDeadline = 1L; // Read-only receipt actions do not admit Redis mutations.
       UUID nonce;
       if ("PREPARE".equals(action)) {
         // Preparation uses one SQL-issued nonce and the original observation, without Redis TIME.
         long sampledAt = System.nanoTime();
-        long remaining = transferMutationDeadline(dispatch).remainingNanos();
+        long remaining = mutationDeadline.remainingNanos();
         if (remaining <= TimeUnit.MILLISECONDS.toNanos(1)) throw unavailable();
         var submission =
             dispatch.issuePreparation(sampledAt + remaining - TimeUnit.MILLISECONDS.toNanos(1));
@@ -657,7 +661,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
         if ("APPLY_ONCE".equals(action)) {
           // A closed mutation cutoff still permits exact inspection under the original operation.
           actualAction = "OBSERVE";
-          long cutoff = claimTransferApplyCutoff(commands, dispatch, beforeApply);
+          long cutoff = claimTransferApplyCutoff(commands, dispatch, mutationDeadline, beforeApply);
           if (cutoff > 0) {
             actualAction = "APPLY";
             wireDeadline = cutoff;
@@ -665,29 +669,37 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
         }
       }
       final String submittedAction = actualAction;
-      final long submittedDeadline = wireDeadline;
+      byte[][] keys =
+          new byte[][] {
+            ascii(
+                CanonicalGameplaySessionRedisKeys.capacityExecution(
+                    tenantGameplayTag, admissionAttemptId)),
+            ascii(
+                CanonicalGameplaySessionRedisKeys.capacityTransferReceipt(
+                    tenantGameplayTag, admissionAttemptId))
+          };
+      byte[][] arguments =
+          new byte[][] {
+            ascii(submittedAction),
+            execution.canonicalBytes(),
+            ascii(execution.digest()),
+            ascii(dispatch.receiptId().toString()),
+            ascii(dispatch.incarnationDigest()),
+            ascii(nonce.toString()),
+            ascii(Long.toString(wireDeadline)),
+            ascii(assignment.tenantGameplayTag()),
+            ascii(assignment.tenantId().toString())
+          };
       Object result =
-          awaitCommand(() ->
-              commands.evalsha(
-                  sha,
-                  ScriptOutputType.MULTI,
-                  new byte[][] {
-                    ascii(
-                        CanonicalGameplaySessionRedisKeys.capacityExecution(
-                            tenantGameplayTag, admissionAttemptId)),
-                    ascii(
-                        CanonicalGameplaySessionRedisKeys.capacityTransferReceipt(
-                            tenantGameplayTag, admissionAttemptId))
-                  },
-                  ascii(submittedAction),
-                  execution.canonicalBytes(),
-                  ascii(execution.digest()),
-                  ascii(dispatch.receiptId().toString()),
-                  ascii(dispatch.incarnationDigest()),
-                  ascii(nonce.toString()),
-                  ascii(Long.toString(submittedDeadline)),
-                  ascii(assignment.tenantGameplayTag()),
-                  ascii(assignment.tenantId().toString())));
+          awaitCommand(() -> {
+            // Check the identical admitted observation at dispatch, not just at
+            // the SQL nonce/claim. Exact readback remains available without it.
+            if (("PREPARE".equals(submittedAction) || "APPLY".equals(submittedAction))
+                && mutationDeadline.isExpiredIncludingWallCutoff(clock)) {
+              throw unavailable();
+            }
+            return commands.evalsha(sha, ScriptOutputType.MULTI, keys, arguments);
+          });
       if (!(result instanceof List<?> values)
           || values.size() < 3
           || !(values.get(0) instanceof Long code)
@@ -788,9 +800,9 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
   private long claimTransferApplyCutoff(
       RedisAsyncCommands<byte[], byte[]> commands,
       CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch dispatch,
+      OperationDeadline mutationDeadline,
       Runnable beforeApply) {
     long oneMillisecond = TimeUnit.MILLISECONDS.toNanos(1);
-    OperationDeadline mutationDeadline = transferMutationDeadline(dispatch);
     if (mutationDeadline.remainingNanos() <= oneMillisecond) return 0L;
     long beforeSample = System.nanoTime();
     List<byte[]> time;

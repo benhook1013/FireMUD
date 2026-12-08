@@ -72,6 +72,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
   void ownerInstallUsesFreshReadCommittedSnapshotAfterWaitingForAdvisoryLock(
       boolean dispatchWhileWaiting) throws Exception {
     try (var proof = new TransferSqlProof();
+        var dispatchSource = boundedWorkerDataSource(proof);
         ExecutorService executor = Executors.newSingleThreadExecutor();
         var blocker =
             java.sql.DriverManager.getConnection(
@@ -173,8 +174,15 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
         assertDatabaseWaitsFor(proof.sql, blockerPid);
         assertThat(installIsolation.get()).isEqualTo(Connection.TRANSACTION_READ_COMMITTED);
         assertThat(custodyReads.get()).isZero();
-        if (dispatchWhileWaiting)
-          proof.insertExecution(proof.sql, dispatched, "INSTALL_DISPATCHED", null);
+        if (dispatchWhileWaiting) {
+          // Keep this write independent of the blocked installer and bound JDBC I/O before
+          // releasing the blocker. The fixture datasource uses separate autocommit connections.
+          proof.insertExecution(
+              DSL.using(dispatchSource, SQLDialect.POSTGRES),
+              dispatched,
+              "INSTALL_DISPATCHED",
+              null);
+        }
       } finally {
         blocker.commit();
       }

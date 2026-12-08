@@ -938,7 +938,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
         .isTrue();
 
     var nextRequest = freshChargeRequest(request);
-    assertThat(nextRequest.evidence()).isNotSameAs(request.evidence());
+    assertThat(nextRequest.evidence().evaluationIdentity())
+        .isNotEqualTo(request.evidence().evaluationIdentity());
     insertChargeForRequest(nextRequest, request.admissionAttemptId());
     try (AutoCloseable capacityDrain =
         CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest::awaitAllOperationSlots) {

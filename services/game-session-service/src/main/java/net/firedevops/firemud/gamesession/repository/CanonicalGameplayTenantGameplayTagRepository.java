@@ -262,6 +262,15 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
 
   /** Resolves topology only for the persisted exact original-attempt INITIAL target. */
   Assignment assignmentForInitialBarrierTarget(UUID originalRequestId) {
+    return assignmentForInitialBarrierTarget(originalRequestId, true);
+  }
+
+  Assignment existingAssignmentForInitialBarrierTarget(UUID originalRequestId) {
+    return assignmentForInitialBarrierTarget(originalRequestId, false);
+  }
+
+  private Assignment assignmentForInitialBarrierTarget(
+      UUID originalRequestId, boolean allowAllocation) {
     requireNonNil(originalRequestId, "originalRequestId");
     return dsl.transactionResult(configuration -> {
       DSLContext transaction = DSL.using(configuration);
@@ -338,7 +347,11 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
       InitialTarget source =
           new InitialTarget(initializerId, originalRequestId, accountId, tenantId, namespaceId);
       return resolveMapping(
-          transaction, source, allocationVersion, tagFor(tenantId, allocationVersion));
+          transaction,
+          source,
+          allocationVersion,
+          tagFor(tenantId, allocationVersion),
+          allowAllocation);
     });
   }
 
@@ -549,7 +562,7 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
       throw conflict(
           allowAllocation
               ? "A gameplay tag candidate is already owned by a different tenant"
-              : "The current transition has no retained gameplay tag mapping");
+              : "The current target has no retained gameplay tag mapping");
     }
 
     return exactMapping(source, mapping);

@@ -260,7 +260,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     when(repository.readCurrent(requestId)).thenReturn(snapshot);
     var tenantTags = mock(CanonicalGameplayTenantGameplayTagRepository.class);
     var assignment = mock(CanonicalGameplayTenantGameplayTagRepository.Assignment.class);
-    when(tenantTags.assignmentForInitialBarrierTarget(requestId)).thenReturn(assignment);
+    when(tenantTags.existingAssignmentForInitialBarrierTarget(requestId)).thenReturn(assignment);
     when(assignment.isInitialBarrierTarget()).thenReturn(true);
     when(assignment.initialBarrierInitializerId()).thenReturn(initializerId);
     when(assignment.initialBarrierOriginalRequestId()).thenReturn(requestId);
@@ -368,6 +368,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     var tenantTags = mock(CanonicalGameplayTenantGameplayTagRepository.class);
     var assignment = mock(CanonicalGameplayTenantGameplayTagRepository.Assignment.class);
     when(tenantTags.assignmentForInitialBarrierTarget(requestId)).thenReturn(assignment);
+    when(tenantTags.existingAssignmentForInitialBarrierTarget(requestId)).thenReturn(assignment);
     when(assignment.isInitialBarrierTarget()).thenReturn(true);
     when(assignment.initialBarrierInitializerId()).thenReturn(initializerId);
     when(assignment.initialBarrierOriginalRequestId()).thenReturn(requestId);
@@ -454,6 +455,9 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     UUID namespaceId = UUID.randomUUID();
     String tag = "g8-" + "b".repeat(32);
     var original = new InitialGameplayLoginAttemptCoordinates(requestId, callerContextId, 17L);
+    var expected =
+        CanonicalGameplayAccountInitialBarrierValue.open(
+            accountId, tenantId, namespaceId, tag, initializerId, BigInteger.valueOf(8), DIGEST);
     var snapshot =
         new CanonicalGameplayAccountInitialBarrierInitializerRepository.InitializerSnapshot(
             initializerId,
@@ -475,7 +479,8 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
             1_000L,
             1_100L,
             31_000L,
-            DIGEST,
+            CanonicalGameplayAccountInitialBarrierInitializerRepository.digestFields(
+                expected.fields()),
             DIGEST);
     var assignment = mock(CanonicalGameplayTenantGameplayTagRepository.Assignment.class);
     when(assignment.isInitialBarrierTarget()).thenReturn(true);
@@ -488,7 +493,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     var repository = mock(CanonicalGameplayAccountInitialBarrierInitializerRepository.class);
     when(repository.beginOrRead(any(), any(), any(), any())).thenReturn(snapshot);
     var tenantTags = mock(CanonicalGameplayTenantGameplayTagRepository.class);
-    when(tenantTags.assignmentForInitialBarrierTarget(requestId)).thenReturn(assignment);
+    when(tenantTags.existingAssignmentForInitialBarrierTarget(requestId)).thenReturn(assignment);
     var beforeReadback = initialObservation(snapshot);
     var afterReadback = initialObservation(snapshot);
     var elapsed = new AtomicLong();
@@ -531,9 +536,6 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
           return snapshot;
         });
 
-    var expected =
-        CanonicalGameplayAccountInitialBarrierValue.open(
-            accountId, tenantId, namespaceId, tag, initializerId, BigInteger.valueOf(8), DIGEST);
     Map<byte[], byte[]> raw = new HashMap<>();
     expected
         .fields()
@@ -652,6 +654,9 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     UUID tenantId = UUID.randomUUID();
     UUID namespaceId = UUID.randomUUID();
     String tag = "g8-" + "b".repeat(32);
+    var expected =
+        CanonicalGameplayAccountInitialBarrierValue.open(
+            accountId, tenantId, namespaceId, tag, initializerId, BigInteger.valueOf(8), DIGEST);
     var snapshot =
         new CanonicalGameplayAccountInitialBarrierInitializerRepository.InitializerSnapshot(
             initializerId,
@@ -673,7 +678,8 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
             1_000L,
             1_100L,
             31_000L,
-            DIGEST,
+            CanonicalGameplayAccountInitialBarrierInitializerRepository.digestFields(
+                expected.fields()),
             DIGEST);
     var assignment = mock(CanonicalGameplayTenantGameplayTagRepository.Assignment.class);
     when(assignment.isInitialBarrierTarget()).thenReturn(true);
@@ -688,7 +694,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
         .thenReturn(snapshot);
     when(repository.readCurrent(requestId)).thenReturn(snapshot);
     var tenantTags = mock(CanonicalGameplayTenantGameplayTagRepository.class);
-    when(tenantTags.assignmentForInitialBarrierTarget(requestId)).thenReturn(assignment);
+    when(tenantTags.existingAssignmentForInitialBarrierTarget(requestId)).thenReturn(assignment);
     var beforeReadback = initialObservation(snapshot);
     var afterReadback = initialObservation(snapshot);
     when(beforeReadback.observationDeadline()).thenReturn(Deadline.after(20, TimeUnit.SECONDS));
@@ -696,9 +702,6 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     when(receiver.observeForInitialAccountBarrier(requestId))
         .thenReturn(beforeReadback, afterReadback);
 
-    var expected =
-        CanonicalGameplayAccountInitialBarrierValue.open(
-            accountId, tenantId, namespaceId, tag, initializerId, BigInteger.valueOf(8), DIGEST);
     Map<byte[], byte[]> raw = new HashMap<>();
     expected
         .fields()
@@ -732,7 +735,9 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     assertThat(current.observationDeadline()).isSameAs(beforeReadback.observationDeadline());
     verify(repository).readInstalledOpenForTarget(accountId, tenantId, namespaceId);
     verify(repository, org.mockito.Mockito.times(2)).readCurrent(requestId);
-    verify(tenantTags).assignmentForInitialBarrierTarget(requestId);
+    verify(repository, org.mockito.Mockito.never()).acceptOpenReadback(any(), any());
+    verify(tenantTags).existingAssignmentForInitialBarrierTarget(requestId);
+    verify(tenantTags, org.mockito.Mockito.never()).assignmentForInitialBarrierTarget(requestId);
     var observationOrder = org.mockito.Mockito.inOrder(receiver, commands, redisReadback);
     observationOrder.verify(receiver).observeForInitialAccountBarrier(requestId);
     observationOrder.verify(commands).hgetall(any(byte[].class));
@@ -888,7 +893,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     when(repository.readCurrent(requestId)).thenReturn(pending);
     when(repository.acceptOpenReadback(any(), any())).thenReturn(installed);
     var tenantTags = mock(CanonicalGameplayTenantGameplayTagRepository.class);
-    when(tenantTags.assignmentForInitialBarrierTarget(requestId)).thenReturn(assignment);
+    when(tenantTags.existingAssignmentForInitialBarrierTarget(requestId)).thenReturn(assignment);
     var beforeReadback = initialObservation(pending);
     var afterReadback = initialObservation(pending);
     when(beforeReadback.observationDeadline()).thenReturn(Deadline.after(20, TimeUnit.SECONDS));

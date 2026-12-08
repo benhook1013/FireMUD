@@ -341,6 +341,7 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
           var holder = Fixture.dataSource(fixture.schema).getConnection();
           var tagConnection = Fixture.dataSource(fixture.schema).getConnection();
           var dispatchConnection = Fixture.dataSource(fixture.schema).getConnection()) {
+        fixture.tenantTags.assignmentForInitialBarrierTarget(fixture.original.requestId());
         var observation =
             fixture
                 .receiver(new ControlledSigner(fixture.keyPair))
@@ -816,6 +817,7 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
   void initialArmVerifiesExactOriginalAndNonzeroNoActiveEpochWithSameTrustedVerifier()
       throws Exception {
     try (Fixture.InitialFixture fixture = Fixture.InitialFixture.open()) {
+      fixture.tenantTags.assignmentForInitialBarrierTarget(fixture.original().requestId());
       ControlledSigner channel = new ControlledSigner(fixture.keyPair());
       var receiver = fixture.receiver(channel);
 
@@ -854,6 +856,7 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
   @Test
   void changedNoActiveEpochAfterInitialObservationCannotProduceVerifiedEvidence() throws Exception {
     try (Fixture.InitialFixture fixture = Fixture.InitialFixture.open()) {
+      fixture.tenantTags.assignmentForInitialBarrierTarget(fixture.original().requestId());
       ControlledSigner channel =
           new ControlledSigner(fixture.keyPair(), Mutation.NONE, fixture.dsl());
 

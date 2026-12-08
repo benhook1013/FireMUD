@@ -14,6 +14,7 @@ import java.security.interfaces.RSAPublicKey;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -218,7 +219,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
     when(fixture.assignment.isInitialBarrierTarget()).thenReturn(true);
     when(fixture.assignment.initialBarrierInitializerId()).thenReturn(initial.initializerId());
     when(fixture.assignment.initialBarrierOriginalRequestId()).thenReturn(context.requestId());
-    when(fixture.tags.assignmentForInitialBarrierTarget(context.requestId()))
+    when(fixture.tags.existingAssignmentForInitialBarrierTarget(context.requestId()))
         .thenReturn(fixture.assignment);
     var receiver =
         new CanonicalGameplayProtectedIncarnationReceiver(
@@ -597,22 +598,16 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
   }
 
   @Test
-  void wallClockStepBackDuringExpiryProjectionRefusesBeforeAttestorDispatch() {
+  void wallDeadlineReachedBeforeDispatchLeavesChannelUnused() {
     var fixture = new Fixture();
-    var projectionSamples = new AtomicInteger();
-    var stepBackArmed = new java.util.concurrent.atomic.AtomicBoolean();
-    when(fixture.clock.millis())
-        .thenAnswer(ignored -> {
-          if (!stepBackArmed.get()) return NOW;
-          return projectionSamples.getAndIncrement() == 0 ? NOW + 1_000L : NOW - 1_000L;
-        });
-    fixture.onSourceRead = () -> stepBackArmed.set(true);
+    var deadlineReached = new java.util.concurrent.atomic.AtomicBoolean();
+    when(fixture.clock.millis()).thenAnswer(ignored -> deadlineReached.get() ? NOW + 1_000L : NOW);
+    fixture.onSourceRead = () -> deadlineReached.set(true);
 
     assertThatThrownBy(() -> fixture.observe(NOW + 1_000L))
         .isInstanceOf(
             CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException.class)
-        .hasMessage("Protected observation time window is invalid");
-    assertThat(projectionSamples).hasValue(2);
+        .hasMessage("Protected observation deadline expired");
     assertThat(fixture.sourceReads).hasValue(1);
     assertThat(fixture.channelCalls).hasValue(0);
     assertThat(fixture.signedBytes).hasValue(0);
@@ -1077,6 +1072,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
       current = new AtomicReference<>(original);
       when(clock.millis()).thenAnswer(invocation -> now.get());
       when(clock.instant()).thenAnswer(invocation -> Instant.ofEpochMilli(now.get()));
+      when(clock.getZone()).thenReturn(ZoneOffset.UTC);
       when(tags.forCapacityExecution(org.mockito.ArgumentMatchers.any())).thenReturn(tags);
       when(tags.readAssignmentForRetainedCapacityExecution(
               original.transitionId(), original.workloadNamespace()))

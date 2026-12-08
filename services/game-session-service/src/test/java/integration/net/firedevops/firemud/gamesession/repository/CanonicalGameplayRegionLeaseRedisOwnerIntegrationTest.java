@@ -354,7 +354,7 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         // A separate renewal gets a fresh enclosing budget. The captured command cutoff then
         // distinguishes its much shorter freshness limit independently of the previous reads.
         var freshnessClock = Clock.fixed(applicationClock.instant(), applicationClock.getZone());
-        long freshnessMillis = 500;
+        long freshnessMillis = 2_000;
         var freshnessElapsedNanos = new java.util.concurrent.atomic.AtomicLong();
         io.grpc.Deadline.Ticker freshnessTicker =
             new io.grpc.Deadline.Ticker() {
@@ -378,10 +378,10 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
                 .withElapsedLimit(Duration.ofMillis(freshnessMillis))
                 .withWallLimit(
                     freshnessClock, freshnessClock.instant().plusMillis(freshnessMillis));
-        // Materially spend half of the original 500 ms freshness window without sleeping.
-        freshnessElapsedNanos.set(TimeUnit.MILLISECONDS.toNanos(250));
+        // Spend half of the freshness window without relying on CI scheduling.
+        freshnessElapsedNanos.set(TimeUnit.MILLISECONDS.toNanos(freshnessMillis / 2));
         long remainingAtSample = TimeUnit.NANOSECONDS.toMillis(transferFreshness.remainingNanos());
-        assertThat(remainingAtSample).isEqualTo(250L);
+        assertThat(remainingAtSample).isEqualTo(freshnessMillis / 2);
         assertThat(TimeUnit.NANOSECONDS.toMillis(renewalBudget.remainingNanos()))
             .isGreaterThan(remainingAtSample + 1_000);
         int precedingSamples = ownerTimes.size();
@@ -394,16 +394,16 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         assertThat(redis.admin().pttl(leaseKey)).isGreaterThan(60_000);
 
         // Freshness now outlives the operation. The Redis projection must use the other bound.
-        long shortHandoffMillis = 1_000;
+        long shortHandoffMillis = 2_000;
         freshnessElapsedNanos.set(0L);
         var shortHandoff =
             operation
                 .get()
                 .withWallLimit(
                     freshnessClock, freshnessClock.instant().plusMillis(shortHandoffMillis));
-        freshnessElapsedNanos.set(TimeUnit.MILLISECONDS.toNanos(250));
+        freshnessElapsedNanos.set(TimeUnit.MILLISECONDS.toNanos(shortHandoffMillis / 4));
         long remainingHandoffMillis = TimeUnit.NANOSECONDS.toMillis(shortHandoff.remainingNanos());
-        assertThat(remainingHandoffMillis).isEqualTo(750L);
+        assertThat(remainingHandoffMillis).isEqualTo(3 * shortHandoffMillis / 4);
         var longerFreshness =
             operation.get().withWallLimit(freshnessClock, freshnessClock.millis() + handoffMillis);
         assertThat(longerFreshness.remainingNanos())

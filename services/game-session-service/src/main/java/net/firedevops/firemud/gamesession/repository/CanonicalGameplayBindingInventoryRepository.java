@@ -4996,7 +4996,8 @@ public final class CanonicalGameplayBindingInventoryRepository {
     Record operation =
         transaction.fetchOne(
             "SELECT operation_id, account_id, lifecycle, operation_fence, coverage_fence,"
-                + " account_admission_fence, historical_account_admission_fence"
+                + " account_admission_fence, historical_account_admission_fence,"
+                + " inventory_snapshot_revision, coverage_generation"
                 + " FROM game_session_canonical_account_coverage_operation "
                 + "WHERE operation_id = ? AND account_id = ?",
             operationId,
@@ -5005,6 +5006,12 @@ public final class CanonicalGameplayBindingInventoryRepository {
         || !state.equals(operation.get("lifecycle", String.class))
         || !operationFence.equals(readBigInteger(operation, "operation_fence"))
         || !coverageFence.equals(operation.get("coverage_fence", UUID.class))
+        || !Objects.equals(
+            nullableBigInteger(control, "inventory_snapshot_revision"),
+            nullableBigInteger(operation, "inventory_snapshot_revision"))
+        || !Objects.equals(
+            nullableBigInteger(control, "coverage_generation"),
+            nullableBigInteger(operation, "coverage_generation"))
         || !Objects.equals(
             accountAdmissionFence, operation.get("account_admission_fence", UUID.class))
         || !Objects.equals(
