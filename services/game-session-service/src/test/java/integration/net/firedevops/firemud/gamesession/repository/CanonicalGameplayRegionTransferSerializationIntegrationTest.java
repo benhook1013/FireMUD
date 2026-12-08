@@ -306,11 +306,13 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
               return refusal;
             }
           });
-      gate.awaitLock();
-
-      assertThat(proof.fixture.recordOtherAccountAbort(seed).isAccountAborted()).isTrue();
-      assertThat(charge.isDone()).isFalse();
-      gate.release();
+      try {
+        gate.awaitLock();
+        assertThat(proof.fixture.recordOtherAccountAbort(seed).isAccountAborted()).isTrue();
+        assertThat(charge.isDone()).isFalse();
+      } finally {
+        gate.release();
+      }
 
       Throwable refusal = charge.get(10, TimeUnit.SECONDS);
       assertThat(refusal).isInstanceOf(RuntimeException.class);
@@ -898,7 +900,7 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
   }
 
   @Test
-  void rawFrozenTransferInsertWaitsForActualDispatchAndRetainsIt() throws Exception {
+  void rawFrozenTransferInsertWaitsForAuthorizationAndRetainsIt() throws Exception {
     try (var proof = new TransferSqlProof();
         var credential =
             new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(

@@ -216,7 +216,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
             accountClient.confirmOriginalNewGameplayAdmission(
                 originalLoginJwt,
                 originalLeaseBytes,
-                accountWriteDeadline(operation),
+                accountConfirmationDeadline(beforeEffects, operation),
                 committedCapacity.selector());
         requireDeadline(operation);
         requireConfirmation(source, recoveredConfirmation, null, originalDecision);
@@ -383,7 +383,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                   accountClient.confirmOriginalNewGameplayAdmission(
                       originalLoginJwt,
                       originalLeaseBytes,
-                      accountWriteDeadline(operation),
+                      accountConfirmationDeadline(beforeConfirmation, operation),
                       committedCapacity == null ? null : committedCapacity.selector());
               requireDeadline(operation);
               requireConfirmation(source, confirmation, credential, originalDecision);
@@ -931,6 +931,12 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
     if (now < accountOpen.issuedAtEpochMillis() || now >= accountOpen.expiresAtEpochMillis()) {
       throw unavailable();
     }
+  }
+
+  private Deadline accountConfirmationDeadline(Currentness current, OperationDeadline operation) {
+    return accountWriteDeadline(
+        openDeadline(current.accountOpen, operation)
+            .withLimit(current.regionCurrent.grantDeadline()));
   }
 
   private Deadline accountWriteDeadline(OperationDeadline operation) {

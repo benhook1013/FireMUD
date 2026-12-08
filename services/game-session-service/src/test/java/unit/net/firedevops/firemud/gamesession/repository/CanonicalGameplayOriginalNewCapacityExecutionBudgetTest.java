@@ -766,7 +766,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     int maximum = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
 
     var wallClock = Clock.fixed(CLOCK.instant(), java.time.ZoneOffset.UTC);
-    var admittedCutoffNanos = new AtomicLong();
+    var earliestAdmittedCutoffNanos = new AtomicLong();
+    var latestAdmittedCutoffNanos = new AtomicLong();
     var callerReturned = new AtomicLong();
     try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
       // Leave the resource worker ample time to reach the blocked connect before the deadline.
@@ -777,10 +778,12 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
                         wallClock,
                         wallClock.millis() + 2_000,
                         budget -> {
-                          long sampledAtNanos = System.nanoTime();
+                          long sampledBeforeNanos = System.nanoTime();
                           long remainingNanos =
                               budget.operationDeadline().timeRemaining(TimeUnit.NANOSECONDS);
-                          admittedCutoffNanos.set(sampledAtNanos + remainingNanos);
+                          long sampledAfterNanos = System.nanoTime();
+                          earliestAdmittedCutoffNanos.set(sampledBeforeNanos + remainingNanos);
+                          latestAdmittedCutoffNanos.set(sampledAfterNanos + remainingNanos);
                           return ReflectionTestUtils.invokeMethod(owner, "openConnection", budget);
                         }))
                 .isInstanceOf(IllegalStateException.class);
@@ -789,10 +792,13 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
       try {
         assertThat(connected.await(4, TimeUnit.SECONDS)).isTrue();
         caller.get(4, TimeUnit.SECONDS);
-        // The handshake waits in whole milliseconds. Allow that truncation and scheduler slack.
+        // Bracket the clock read so a pause between samples cannot bias either bound.
+        // The handshake waits in whole milliseconds; retain truncation and scheduler slack.
         assertThat(callerReturned.get())
-            .isGreaterThanOrEqualTo(admittedCutoffNanos.get() - TimeUnit.MILLISECONDS.toNanos(1))
-            .isLessThanOrEqualTo(admittedCutoffNanos.get() + TimeUnit.MILLISECONDS.toNanos(1_100));
+            .isGreaterThanOrEqualTo(
+                earliestAdmittedCutoffNanos.get() - TimeUnit.MILLISECONDS.toNanos(1))
+            .isLessThanOrEqualTo(
+                latestAdmittedCutoffNanos.get() + TimeUnit.MILLISECONDS.toNanos(1_100));
         assertThat(handshake.isDone()).isFalse();
         assertPermitRemainsHeld(permits, maximum);
         assertThat(lateCleanupEntered.await(2, TimeUnit.SECONDS)).isTrue();
@@ -2878,6 +2884,25 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
           .fetchOptional(contains("transaction_timeout"), eq(500L), eq(500L), eq(500L));
     }
     verify(transaction).fetchSingle(contains("statement_timeout"), eq(1_000L), eq(1_000L));
+  }
+
+  @Test
+  void scopedStatementEntersDriverWithLiveRetainedWallLimit() throws Exception {
+    ConnectionProvider provider = mock();
+    PreparedStatement statement = mock();
+    when(provider.acquire()).thenReturn(preparedConnection(statement));
+    when(statement.execute()).thenReturn(true);
+    var clock = Clock.fixed(CLOCK.instant(), CLOCK.getZone());
+    var deadline = testDeadline(() -> 0L).withWallLimit(clock, clock.instant().plusSeconds(3));
+    DSLContext dsl = source(provider);
+
+    boolean executed =
+        CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+            clock, deadline, budget -> execute(budget.sql(dsl)));
+
+    assertThat(executed).isTrue();
+    verify(statement).setQueryTimeout(3);
+    verify(statement).execute();
   }
 
   @Test

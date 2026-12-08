@@ -661,14 +661,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
         if ("APPLY_ONCE".equals(action)) {
           // A closed mutation cutoff still permits exact inspection under the original operation.
           actualAction = "OBSERVE";
-          long cutoff = claimTransferApplyCutoff(commands, dispatch, mutationDeadline, beforeApply);
-          if (cutoff > 0) {
-            actualAction = "APPLY";
-            wireDeadline = cutoff;
-          }
         }
       }
-      final String submittedAction = actualAction;
       byte[][] keys =
           new byte[][] {
             ascii(
@@ -680,7 +674,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
           };
       byte[][] arguments =
           new byte[][] {
-            ascii(submittedAction),
+            ascii(actualAction),
             execution.canonicalBytes(),
             ascii(execution.digest()),
             ascii(dispatch.receiptId().toString()),
@@ -690,6 +684,17 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
             ascii(assignment.tenantGameplayTag()),
             ascii(assignment.tenantId().toString())
           };
+      if ("APPLY_ONCE".equals(action)
+          && hasExactPreparedTransferReceipt(
+              commands, sha, keys, arguments, nonce, mutationDeadline)) {
+        long cutoff = claimTransferApplyCutoff(commands, dispatch, mutationDeadline, beforeApply);
+        if (cutoff > 0) {
+          actualAction = "APPLY";
+          arguments[0] = ascii(actualAction);
+          arguments[6] = ascii(Long.toString(cutoff));
+        }
+      }
+      final String submittedAction = actualAction;
       Object result =
           awaitCommand(() -> {
             // Check the identical admitted observation at dispatch, not just at
@@ -759,6 +764,36 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
             operationFailure);
       }
     }
+  }
+
+  private boolean hasExactPreparedTransferReceipt(
+      RedisAsyncCommands<byte[], byte[]> commands,
+      String sha,
+      byte[][] keys,
+      byte[][] observationArguments,
+      UUID sealedNonce,
+      OperationDeadline mutationDeadline) {
+    if (mutationDeadline.isExpiredIncludingWallCutoff(clock)) return false;
+    byte[][] probeArguments = observationArguments.clone();
+    probeArguments[0] = ascii("READ_PREPARED");
+    Object readback;
+    try {
+      readback =
+          boundedTo(mutationDeadline)
+              .awaitCommand(
+                  () -> commands.evalsha(sha, ScriptOutputType.MULTI, keys, probeArguments));
+    } catch (IllegalStateException refusal) {
+      if (!Thread.currentThread().isInterrupted()
+          && mutationDeadline.isExpiredIncludingWallCutoff(clock)) return false;
+      throw refusal;
+    }
+    return readback instanceof List<?> values
+        && values.size() == 3
+        && Long.valueOf(TRANSFER_RECEIPT_PREPARATION_OBSERVED).equals(values.get(0))
+        && values.get(1) instanceof byte[] winner
+        && Arrays.equals(winner, ascii(sealedNonce.toString()))
+        && values.get(2) instanceof byte[] state
+        && Arrays.equals(state, ascii("PREPARED"));
   }
 
   private String loadTransferReceiptScript(RedisAsyncCommands<byte[], byte[]> commands) {
@@ -1059,13 +1094,12 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       var commands = requireCommands(connection);
       String sha = loadScript(commands, script);
       requireNonReconnecting(connection);
-      OperationDeadline mutationDeadline = openMutationDeadline(accountOpen, null);
+      OperationDeadline mutationDeadline =
+          openMutationDeadline(accountOpen, null)
+              .withWallLimit(clock, execution.reservation().expiresAt().toEpochMilli());
       var sampleStarted = Deadline.after(0, TimeUnit.NANOSECONDS);
-      long redisNow = redisTimeMillis(awaitCommand(commands::time));
-      long wireDeadline =
-          Math.min(
-              mutationDeadline.toRedisCutoff(clock, () -> redisNow),
-              execution.reservation().expiresAt().toEpochMilli());
+      long redisNow = redisTimeMillis(boundedTo(mutationDeadline).awaitCommand(commands::time));
+      long wireDeadline = mutationDeadline.toRedisCutoff(clock, () -> redisNow);
       // Redis sampled TIME after this local anchor. Account for the wire cutoff's millisecond
       // rounding as well, so SQL cannot commit custody after the projected dispatch window.
       var readinessDeadline =

@@ -1738,6 +1738,24 @@ public final class CanonicalGameplayBindingInventoryRepository {
       CanonicalGameplayRuntimeActorReference runtimeReference,
       CanonicalGameplayRegionRuntimeStatus ownerStatus,
       CanonicalGameplayRegionLeaseRedisOwner.BindingPreimage preimage) {
+    return prepareRegionBridge(
+        expectedEvidence,
+        worldRequest,
+        resolvedRegion,
+        runtimeReference,
+        ownerStatus,
+        preimage,
+        false);
+  }
+
+  CanonicalGameplayBindingRegionBridgeObligation prepareRegionBridge(
+      CanonicalGameplayBindingProvisionalCasEvidence expectedEvidence,
+      CanonicalInitialPlayerLocationRequest worldRequest,
+      CanonicalInitialPlayerLocationRegionResolver.ResolvedRegion resolvedRegion,
+      CanonicalGameplayRuntimeActorReference runtimeReference,
+      CanonicalGameplayRegionRuntimeStatus ownerStatus,
+      CanonicalGameplayRegionLeaseRedisOwner.BindingPreimage preimage,
+      boolean afterReadback) {
     requireNoAmbientTransaction();
     Objects.requireNonNull(expectedEvidence, "expectedEvidence");
     Objects.requireNonNull(preimage, "preimage");
@@ -1755,7 +1773,10 @@ public final class CanonicalGameplayBindingInventoryRepository {
           null);
       // Region authorization locks region before transition; retain runtime-before-region
       // ordering and never hold the transition while waiting for the current region owner.
-      requireCurrentRegionOwner(transaction, ownerStatus);
+      requireCurrentRegionOwner(
+          transaction,
+          ownerStatus,
+          afterReadback ? RegionOwnerWatermark.MONOTONIC : RegionOwnerWatermark.EXACT);
       CanonicalGameplayBindingProvisionalCasEvidence currentEvidence =
           loadProvisionalCasEvidence(
               transaction, expectedEvidence.transition().transitionId(), true);

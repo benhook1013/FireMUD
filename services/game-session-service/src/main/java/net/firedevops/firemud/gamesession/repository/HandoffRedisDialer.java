@@ -424,6 +424,10 @@ final class HandoffRedisDialer {
         AttemptClient ownedClient = client;
         Thread.ofVirtual().start(() -> shutdownAttempt(ownedClient));
       }
+      if (shutdownSucceeded && bootstrap && channel == null) {
+        // The client stopped, but there is no observation of the original physical channel.
+        markDisposalUnproved();
+      }
       if (!unknown && shutdownSucceeded && (!bootstrap || channelClosed)) completeProvenDisposal();
     }
 

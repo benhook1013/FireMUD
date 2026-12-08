@@ -940,7 +940,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     var nextRequest = freshChargeRequest(request);
     assertThat(nextRequest.evidence().evaluationIdentity())
         .isNotEqualTo(request.evidence().evaluationIdentity());
-    insertChargeForRequest(nextRequest, request.admissionAttemptId());
+    assertThat(owner.precharge(source, nextRequest, selected, deadline())).isNull();
     try (AutoCloseable capacityDrain =
         CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest::awaitAllOperationSlots) {
       var freshRetry =

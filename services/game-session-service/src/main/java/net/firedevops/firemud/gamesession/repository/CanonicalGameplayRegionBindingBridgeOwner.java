@@ -162,7 +162,7 @@ final class CanonicalGameplayRegionBindingBridgeOwner {
         sqlPhaseRunner.run(
             SqlPhase.PREPARE,
             () ->
-                regionLeaseOwner.prepareBridge(
+                regionLeaseOwner.prepareBridgeAfterReadback(
                     installation, beforeAckPreimage, afterReadbackReference));
 
     CanonicalGameplayBindingRegionBridgeObligation acknowledgementPreparation = prepared;

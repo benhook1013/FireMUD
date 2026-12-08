@@ -264,6 +264,7 @@ final class CanonicalGameplayRegionLeaseOwner {
     CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant grant;
     boolean reusingRegionGrant = false;
     boolean recoveringRetainedGrant = false;
+    CanonicalGameplayRegionRuntimeStatus retainedRecoveryStatus = null;
     if (prior == null) {
       if (existingRegionInstallation != null) throw unavailable();
       if (transferOwner == null && admittedBudget != null) {
@@ -450,22 +451,37 @@ final class CanonicalGameplayRegionLeaseOwner {
             grant, preparation, prior.lastCommittedTickId());
         // The timeline marker follows the current owner, including a successor. Requalify any
         // retained transfer before the live token can supply an installation.
-        var completedTransfer =
+        record RetainedGrantStatus(
+            CanonicalGameplayRegionRuntimeStatus status, Optional<UUID> completedTransfer) {}
+        var retainedStatus =
             withTransferStatusRepository(
                 statusRepository,
                 transferOwner,
                 handoffDeadline,
                 repository -> {
-                  if (repository.find(source).filter(prior::equals).isEmpty()) throw unavailable();
-                  return repository.findCompletedTransfer(prior);
+                  var current =
+                      repository
+                          .find(source)
+                          .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
+                  var completed = repository.findCompletedTransfer(prior);
+                  if (completed.isPresent() && !installedPreparation) throw unavailable();
+                  requireInstallationStatus(prior, current, completed.isPresent());
+                  return new RetainedGrantStatus(current, completed);
                 });
-        if (completedTransfer.isPresent()) {
+        if (retainedStatus.completedTransfer().isPresent()) {
           if (transferOwner == null) throw unavailable();
           completedInstallationTransfer =
-              new CompletedTransfer(completedTransfer.orElseThrow(), transferOwner);
-          transferFreshness =
-              requireCurrentCompletedTransfer(
-                  completedInstallationTransfer, grant, prior, handoffDeadline, admittedBudget);
+              new CompletedTransfer(
+                  retainedStatus.completedTransfer().orElseThrow(), transferOwner);
+          var verified =
+              recheckServingSuccessor(
+                  completedInstallationTransfer,
+                  grant,
+                  retainedStatus.status(),
+                  handoffDeadline,
+                  admittedBudget);
+          transferFreshness = handoffDeadline.withLimit(verified.freshness());
+          retainedRecoveryStatus = verified.status();
         }
         recoveringRetainedGrant = true;
       } else if (existingRegionInstallation == null) {
@@ -558,7 +574,8 @@ final class CanonicalGameplayRegionLeaseOwner {
     }
     boolean reusingServingSuccessor =
         reusingRegionGrant && completedInstallationTransfer != null && !recoveringRetainedGrant;
-    CanonicalGameplayRegionRuntimeStatus reusedStatus = prior;
+    CanonicalGameplayRegionRuntimeStatus reusedStatus =
+        retainedRecoveryStatus == null ? prior : retainedRecoveryStatus;
     try {
       if (reusingRegionGrant) {
         handoffRedisOwner.requireGrantScope(
@@ -688,7 +705,9 @@ final class CanonicalGameplayRegionLeaseOwner {
           reusingServingSuccessor
               ? InstallationVerification.SERVING_SUCCESSOR
               : recoveringRetainedGrant
-                  ? InstallationVerification.RETAINED_GRANT
+                  ? completedInstallationTransfer == null
+                      ? InstallationVerification.RETAINED_GRANT
+                      : InstallationVerification.RECOVERED_TRANSFER
                   : InstallationVerification.EXACT);
     } catch (RuntimeException failure) {
       if (pending == null) throw failure;
@@ -919,7 +938,7 @@ final class CanonicalGameplayRegionLeaseOwner {
               transferSource,
               transferTopologyCandidate,
               transferOwner,
-              deadline));
+              installDeadline));
       installRedisOwner.requireCurrent(grant);
       var prepareCurrentSourceCheck =
           prepareInstallationSourceCheck(
@@ -940,7 +959,7 @@ final class CanonicalGameplayRegionLeaseOwner {
         if (transferId == null) {
           requireSameIncarnation(
               pending.incarnation(),
-              readInstallationIncarnation(transferOwner, deadline, pending.source()));
+              readInstallationIncarnation(transferOwner, installDeadline, pending.source()));
           installRedisOwner.requireCurrent(grant);
           installed =
               withInstallationStatusRepository(
@@ -1831,6 +1850,21 @@ final class CanonicalGameplayRegionLeaseOwner {
       Installation installation,
       RegionBridgePreimage preimage,
       CanonicalGameplayRuntimeActorReference reference) {
+    return prepareBridge(installation, preimage, reference, false);
+  }
+
+  CanonicalGameplayBindingRegionBridgeObligation prepareBridgeAfterReadback(
+      Installation installation,
+      RegionBridgePreimage preimage,
+      CanonicalGameplayRuntimeActorReference reference) {
+    return prepareBridge(installation, preimage, reference, true);
+  }
+
+  private CanonicalGameplayBindingRegionBridgeObligation prepareBridge(
+      Installation installation,
+      RegionBridgePreimage preimage,
+      CanonicalGameplayRuntimeActorReference reference,
+      boolean afterReadback) {
     Objects.requireNonNull(preimage, "preimage");
     BridgeContext context = preimage.context();
     requireOwnedContext(installation, context);
@@ -1840,7 +1874,8 @@ final class CanonicalGameplayRegionLeaseOwner {
         context.resolvedRegion,
         reference,
         context.status,
-        preimage.redisPreimage());
+        preimage.redisPreimage(),
+        afterReadback);
   }
 
   private CanonicalGameplayRegionLeaseRedisOwner redisForBridgeRead(BridgeContext context) {

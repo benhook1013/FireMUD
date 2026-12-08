@@ -18,6 +18,7 @@ import java.sql.Statement;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
@@ -99,8 +100,6 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
   private final Object lifecycle = new Object();
   private final Map<Connection, OwnedConnection> connections = new IdentityHashMap<>();
   private final Map<DSLContext, DSLContext> contexts = new IdentityHashMap<>();
-  private Statement active;
-  private OwnedConnection activeConnection;
   private int outstandingAsyncCloses;
   private int outstandingRetainedWork;
   private boolean workerDone;
@@ -785,17 +784,16 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       if (workerDone && outstandingRetainedWork == 0) return;
       cancellationStarted = true;
     }
-    // One coordinator retires the loans while at most one statement cancellation runs separately.
+    // One coordinator retires the loans while a single helper cancels their active statements.
     // Both must finish before returning the operation permit.
     Runnable cancellation =
         () -> {
           CompletableFuture<Void> statementCancellation = null;
           try {
             synchronized (resources) {
-              if (activeConnection != null) {
-                statementCancellation = activeConnection.cancelStatement(active);
-              }
-              for (OwnedConnection connection : new ArrayList<>(connections.values())) {
+              var owned = new ArrayList<>(connections.values());
+              statementCancellation = cancelActiveStatements(owned);
+              for (OwnedConnection connection : owned) {
                 // The releasing thread alone owns the outcome of an attempted pool return.
                 if (connection.releaseAttempted && !connection.returned) continue;
                 try {
@@ -824,6 +822,40 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         releaseIfFinished();
       }
     }
+  }
+
+  // Called under resources before retirement; pool return waits for the helper.
+  private CompletableFuture<Void> cancelActiveStatements(List<OwnedConnection> owned) {
+    var statements = new ArrayList<Statement>();
+    var finished = new CompletableFuture<Void>();
+    for (OwnedConnection connection : owned) {
+      if (connection.activeStatement == null || connection.releaseAttempted || connection.retired) {
+        continue;
+      }
+      statements.add(connection.activeStatement);
+      connection.statementCancellation = finished;
+    }
+    if (statements.isEmpty()) return null;
+    try {
+      Thread.ofVirtual()
+          .name("original-new-capacity-statement-cancel")
+          .start(() -> {
+            try {
+              for (Statement statement : statements) {
+                try {
+                  statement.cancel();
+                } catch (SQLException | RuntimeException ignored) {
+                  // Cancellation is best effort; retirement proceeds independently.
+                }
+              }
+            } finally {
+              finished.complete(null);
+            }
+          });
+    } catch (RuntimeException | Error startupFailure) {
+      finished.complete(null);
+    }
+    return finished;
   }
 
   private void releaseOutstandingConnections() {
@@ -1030,6 +1062,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     private boolean retired;
     private boolean retirementFailed;
     private boolean rollbackFailed;
+    private Statement activeStatement;
     private CompletableFuture<Void> statementCancellation;
     // Until the owner acknowledges a full transaction end, an auto-commit reset can commit work.
     private boolean transactionMayHaveWork = true;
@@ -1150,10 +1183,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
             if (name.equals("getConnection")) return proxy;
             if (name.equals("close")) {
               synchronized (resources) {
-                if (active == rawStatement) {
-                  active = null;
-                  activeConnection = null;
-                }
+                if (activeStatement == rawStatement) activeStatement = null;
               }
               // Close outside the lock so a stalled driver close cannot block retirement.
               return invoke(rawStatement, method, args);
@@ -1163,8 +1193,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                 check();
                 if (releaseAttempted) throw unavailable();
                 if (beforeCommit != null) transactionMayHaveWork = true;
-                active = rawStatement;
-                activeConnection = this;
+                activeStatement = rawStatement;
                 rawStatement.setQueryTimeout(
                     (int) Math.max(1, (remainingNanos() + 999_999_999L) / 1_000_000_000L));
               }
@@ -1172,28 +1201,6 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
             } else if (!name.equals("isClosed") && !name.equals("cancel")) check();
             return invoke(rawStatement, method, args);
           });
-    }
-
-    // Called under resources while this statement and connection still identify the same loan.
-    CompletableFuture<Void> cancelStatement(Statement statement) {
-      var finished = new CompletableFuture<Void>();
-      statementCancellation = finished;
-      try {
-        Thread.ofVirtual()
-            .name("original-new-capacity-statement-cancel")
-            .start(() -> {
-              try {
-                statement.cancel();
-              } catch (SQLException | RuntimeException ignored) {
-                // Cancellation is best effort. The coordinator still retires the loan.
-              } finally {
-                finished.complete(null);
-              }
-            });
-      } catch (RuntimeException | Error startupFailure) {
-        finished.complete(null);
-      }
-      return finished;
     }
 
     void release() {
@@ -1205,10 +1212,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
           if (pendingCancellation == null || pendingCancellation.isDone()) {
             if (cancelled.get() || rollbackFailed || retirementFailed) retire();
             releaseAttempted = true;
-            if (activeConnection == this) {
-              active = null;
-              activeConnection = null;
-            }
+            activeStatement = null;
             break;
           }
         }
