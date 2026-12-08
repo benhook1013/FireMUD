@@ -1411,7 +1411,17 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch dispatch,
       long deadline,
       Runnable beforeApply) {
-    return fenceForTransfer(item, dispatch, OperationDeadline.start(clock, deadline), beforeApply);
+    var operation = OperationDeadline.start(clock, deadline);
+    return fenceForTransfer(
+        item,
+        dispatch,
+        operation,
+        beforeApply == null
+            ? null
+            : () -> {
+              beforeApply.run();
+              return operation;
+            });
   }
 
   TransferFence fenceForTransfer(
@@ -1425,7 +1435,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       CanonicalGameplayRegionOwnerTransferRepository.Item item,
       CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch dispatch,
       OperationDeadline deadline,
-      Runnable beforeApply) {
+      Supplier<OperationDeadline> beforeApply) {
     if (budget == null)
       return within(
           deadline, owner -> owner.fenceForTransfer(item, dispatch, deadline, beforeApply));
@@ -1478,10 +1488,12 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     exact(row, execution);
     CanonicalGameplayCapacityEvidenceBudget.requireCharge(
         sql(), execution, item.assignment().tenantGameplayTag());
+    // Legacy FENCE keeps the validation callback, not the APPLY-only deadline.
+    Runnable beforeFence = beforeApply == null ? null : beforeApply::get;
     long result =
         scopedFinalOwner()
             .fenceCapacityExecutionOnce(
-                execution, item.candidate(), item.assignment(), dispatchId, operation, beforeApply);
+                execution, item.candidate(), item.assignment(), dispatchId, operation, beforeFence);
     if (result == CAPACITY_EXECUTION_COMMITTED_OBSERVED) {
       // Merely seeing a COMMITTED hash must not release old-generation custody.
       retainCommittedBeforeCleanup(execution.request(), execution.reservation(), operation);

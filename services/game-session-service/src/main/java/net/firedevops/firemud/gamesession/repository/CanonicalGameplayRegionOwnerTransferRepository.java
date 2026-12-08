@@ -612,7 +612,9 @@ final class CanonicalGameplayRegionOwnerTransferRepository
         .sqlWithCommitGuard(
             dsl,
             () -> {
-              if (nonceIssued.get()) requireBeforeFenceClaimCutoff(dispatch, claimCutoffNanos);
+              if (nonceIssued.get()) {
+                requireBeforeFenceClaimCutoff(dispatch, claimCutoffNanos, null);
+              }
             })
         .transactionResult(configuration -> {
           var tx = DSL.using(configuration);
@@ -626,7 +628,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
           if (dispatch.observationExpired(clock.millis())) throw unavailable();
           if (issued.length >= 16) return null;
           requireUnpausedPredecessor(transfer);
-          requireBeforeFenceClaimCutoff(dispatch, claimCutoffNanos);
+          requireBeforeFenceClaimCutoff(dispatch, claimCutoffNanos, null);
           UUID nonce = UUID.randomUUID();
           if (tx.execute(
                   "UPDATE "
@@ -697,13 +699,16 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     dispatch.sealedNonce = receipt.nonce();
   }
 
-  private boolean claimApply(FenceDispatch dispatch, long claimCutoffNanos) {
+  private boolean claimApply(
+      FenceDispatch dispatch, long claimCutoffNanos, OperationDeadline admissionDeadline) {
     var issued = new java.util.concurrent.atomic.AtomicBoolean();
     return budget()
         .sqlWithCommitGuard(
             dsl,
             () -> {
-              if (issued.get()) requireBeforeFenceClaimCutoff(dispatch, claimCutoffNanos);
+              if (issued.get()) {
+                requireBeforeFenceClaimCutoff(dispatch, claimCutoffNanos, admissionDeadline);
+              }
             })
         .transactionResult(configuration -> {
           var tx = DSL.using(configuration);
@@ -716,7 +721,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
           requireUnpausedPredecessor(transfer);
           // Check after acquiring the locks. The guarded connection checks again at commit
           // admission; once COMMIT enters the driver, an uncertain outcome stays held.
-          requireBeforeFenceClaimCutoff(dispatch, claimCutoffNanos);
+          requireBeforeFenceClaimCutoff(dispatch, claimCutoffNanos, admissionDeadline);
           if (tx.execute(
                   "UPDATE "
                       + ITEM
@@ -731,8 +736,11 @@ final class CanonicalGameplayRegionOwnerTransferRepository
         });
   }
 
-  private void requireBeforeFenceClaimCutoff(FenceDispatch dispatch, long claimCutoffNanos) {
-    if (dispatch.observationExpired(clock.millis()) || System.nanoTime() - claimCutoffNanos >= 0)
+  private void requireBeforeFenceClaimCutoff(
+      FenceDispatch dispatch, long claimCutoffNanos, OperationDeadline admissionDeadline) {
+    if (dispatch.observationExpired(clock.millis())
+        || System.nanoTime() - claimCutoffNanos >= 0
+        || (admissionDeadline != null && admissionDeadline.isExpiredIncludingWallCutoff(clock)))
       throw unavailable();
   }
 
@@ -1674,10 +1682,14 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     }
 
     synchronized boolean claimApply(long claimCutoffNanos) {
+      return claimApply(claimCutoffNanos, null);
+    }
+
+    synchronized boolean claimApply(long claimCutoffNanos, OperationDeadline admissionDeadline) {
       if (repository == null || !sealed()) throw unavailable();
       if (submitted) return false;
       submitted = true;
-      return repository.claimApply(this, claimCutoffNanos);
+      return repository.claimApply(this, claimCutoffNanos, admissionDeadline);
     }
 
     synchronized UUID takeSubmission(Item expected) {

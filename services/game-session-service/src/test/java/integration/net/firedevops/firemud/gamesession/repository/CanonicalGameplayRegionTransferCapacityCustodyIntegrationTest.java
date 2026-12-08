@@ -384,7 +384,11 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           .as("receipt recovery observes retained state without a legacy FENCE submission")
           .isZero();
       assertThat(applySubmissions.get()).as("APPLY submissions during recovery").isZero();
-      assertThat(recoveredActions).isNotEmpty().containsOnly(ReceiptAction.OBSERVE);
+      assertThat(List.copyOf(recoveredActions))
+          .as("restored receipt recovery is read-only")
+          .isIn(
+              List.of(ReceiptAction.OBSERVE),
+              List.of(ReceiptAction.READ_PREPARED, ReceiptAction.OBSERVE));
       assertThat(proof.physicalExecutionExists(item.execution())).isTrue();
       assertThat(proof.itemImage(id)).isEqualTo(retained);
       assertThatThrownBy(() ->
@@ -638,10 +642,15 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
               proof.sql, observedRedis, proof.scripts, proof.clock, proof.tags);
       assertThatThrownBy(() -> proof.fence(item, recreatedCapacity))
           .isInstanceOf(IllegalStateException.class);
-      assertThat(receiptActions)
+      assertThat(List.copyOf(receiptActions))
           .as("recreated-owner retry only observes the receipt")
-          .containsExactly(
-              ReceiptAction.PREPARE, ReceiptAction.READ_PREPARED, ReceiptAction.OBSERVE);
+          .isIn(
+              List.of(ReceiptAction.PREPARE, ReceiptAction.READ_PREPARED, ReceiptAction.OBSERVE),
+              List.of(
+                  ReceiptAction.PREPARE,
+                  ReceiptAction.READ_PREPARED,
+                  ReceiptAction.READ_PREPARED,
+                  ReceiptAction.OBSERVE));
       assertThat(legacyFenceSubmissions.get()).as("legacy FENCE on recreated-owner retry").isZero();
       assertThat(proof.itemImage(id)).isEqualTo(retained);
       assertThat(proof.physicalExecutionExists(item.execution())).isFalse();
@@ -1095,6 +1104,10 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
               ReceiptAction action = null;
               for (var candidate : ReceiptAction.values()) {
                 if (java.util.Arrays.equals(values[0], ascii(candidate.name()))) action = candidate;
+              }
+              // The exact preparation probe is read-only, not a terminal observation.
+              if (action == ReceiptAction.READ_PREPARED) {
+                return invokeRedis(actual, method, arguments);
               }
               int index = commands.getAndIncrement();
               if (action != ReceiptAction.OBSERVE || index >= completed.size()) {

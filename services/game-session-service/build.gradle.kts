@@ -56,6 +56,8 @@ tasks.named("generateTestFixturesProto") {
 
 dependencies {
     annotationProcessor(libs.spring.boot.configuration.processor)
+    // Resolve the annotations declared provided/optional by the pinned jOOQ API during analysis.
+    compileOnly(libs.jetbrains.annotations)
     implementation("com.fasterxml.jackson.core:jackson-databind")
     implementation(libs.spring.boot.starter.websocket)
     implementation(project(":common-saga"))

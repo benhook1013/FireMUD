@@ -545,7 +545,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       CanonicalGameplayTenantGameplayTagRepository.Assignment assignment,
       CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch dispatch,
       OperationDeadline deadline,
-      Runnable beforeApply) {
+      Supplier<OperationDeadline> beforeApply) {
     if (!dispatch.sealed()) throw unavailable();
     return withinConnectionBudget(
         deadline,
@@ -615,7 +615,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       CanonicalGameplayTenantGameplayTagRepository.Assignment assignment,
       CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch dispatch,
       TransferReceiptReader retainedReader,
-      Runnable beforeApply) {
+      Supplier<OperationDeadline> beforeApply) {
     requireNoAmbientTransaction();
     if (retainedReader != null && !"OBSERVE".equals(action)) throw unavailable();
     requireAssignment(assignment, candidate);
@@ -684,23 +684,26 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
             ascii(assignment.tenantGameplayTag()),
             ascii(assignment.tenantId().toString())
           };
+      ApplyAdmission admission = null;
       if ("APPLY_ONCE".equals(action)
           && hasExactPreparedTransferReceipt(
               commands, sha, keys, arguments, nonce, mutationDeadline)) {
-        long cutoff = claimTransferApplyCutoff(commands, dispatch, mutationDeadline, beforeApply);
-        if (cutoff > 0) {
+        admission = claimTransferApplyCutoff(commands, dispatch, mutationDeadline, beforeApply);
+        if (admission != null) {
           actualAction = "APPLY";
           arguments[0] = ascii(actualAction);
-          arguments[6] = ascii(Long.toString(cutoff));
+          arguments[6] = ascii(Long.toString(admission.redisCutoff()));
         }
       }
       final String submittedAction = actualAction;
+      final OperationDeadline admittedDeadline =
+          admission == null ? mutationDeadline : admission.deadline();
       Object result =
           awaitCommand(() -> {
             // Check the identical admitted observation at dispatch, not just at
             // the SQL nonce/claim. Exact readback remains available without it.
             if (("PREPARE".equals(submittedAction) || "APPLY".equals(submittedAction))
-                && mutationDeadline.isExpiredIncludingWallCutoff(clock)) {
+                && admittedDeadline.isExpiredIncludingWallCutoff(clock)) {
               throw unavailable();
             }
             return commands.evalsha(sha, ScriptOutputType.MULTI, keys, arguments);
@@ -832,43 +835,51 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
     }
   }
 
-  private long claimTransferApplyCutoff(
+  private record ApplyAdmission(long redisCutoff, OperationDeadline deadline) {}
+
+  private ApplyAdmission claimTransferApplyCutoff(
       RedisAsyncCommands<byte[], byte[]> commands,
       CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch dispatch,
       OperationDeadline mutationDeadline,
-      Runnable beforeApply) {
+      Supplier<OperationDeadline> beforeApply) {
     long oneMillisecond = TimeUnit.MILLISECONDS.toNanos(1);
-    if (mutationDeadline.remainingNanos() <= oneMillisecond) return 0L;
+    if (mutationDeadline.remainingNanos() <= oneMillisecond) return null;
+    // Qualify the exact grant once, then preserve its remaining bound through
+    // tenant TIME, the locked claim, commit admission, and dispatch.
+    var admissionDeadline =
+        beforeApply == null
+            ? mutationDeadline
+            : mutationDeadline.withLimit(Objects.requireNonNull(beforeApply.get()));
+    if (admissionDeadline.remainingNanos() <= oneMillisecond) return null;
     long beforeSample = System.nanoTime();
     List<byte[]> time;
     try {
-      time = boundedTo(mutationDeadline).awaitCommand(commands::time);
+      time = boundedTo(admissionDeadline).awaitCommand(commands::time);
     } catch (IllegalStateException failedSample) {
       if (!Thread.currentThread().isInterrupted()
-          && (mutationDeadline.isExpiredIncludingWallCutoff(clock)
-              || mutationDeadline.remainingNanos() <= oneMillisecond)) {
+          && (admissionDeadline.isExpiredIncludingWallCutoff(clock)
+              || admissionDeadline.remainingNanos() <= oneMillisecond)) {
         // No APPLY was claimed; the original operation may still observe the exact receipt.
-        return 0L;
+        return null;
       }
       throw failedSample;
     }
     long redisNow = redisTimeMillis(time);
     long redisCutoff;
     try {
-      redisCutoff = mutationDeadline.toRedisCutoff(clock, () -> redisNow);
+      redisCutoff = admissionDeadline.toRedisCutoff(clock, () -> redisNow);
     } catch (IllegalStateException elapsed) {
       // TIME was read successfully, but no whole mutation millisecond remains.
-      return 0L;
+      return null;
     }
     long windowMillis = redisCutoff - redisNow;
-    if (windowMillis <= 1L) return 0L;
+    if (windowMillis <= 1L) return null;
     // Reserve the truncated fraction from Redis TIME when qualifying the durable claim.
     long claimCutoffNanos = beforeSample + TimeUnit.MILLISECONDS.toNanos(windowMillis - 1L);
-    if (beforeApply != null) beforeApply.run();
-    if (mutationDeadline.isExpiredIncludingWallCutoff(clock)
-        || !dispatch.claimApply(claimCutoffNanos)
-        || mutationDeadline.isExpiredIncludingWallCutoff(clock)) return 0L;
-    return redisCutoff;
+    if (admissionDeadline.isExpiredIncludingWallCutoff(clock)
+        || !dispatch.claimApply(claimCutoffNanos, admissionDeadline)
+        || admissionDeadline.isExpiredIncludingWallCutoff(clock)) return null;
+    return new ApplyAdmission(redisCutoff, admissionDeadline);
   }
 
   private OperationDeadline transferMutationDeadline(

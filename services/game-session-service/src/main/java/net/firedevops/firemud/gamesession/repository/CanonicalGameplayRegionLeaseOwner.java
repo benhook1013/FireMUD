@@ -743,7 +743,7 @@ final class CanonicalGameplayRegionLeaseOwner {
       OperationDeadline deadline) {
     var original = ((UnqualifiedAdvance) pending.advance()).original();
     var transferOwner = pending.transferOwner();
-    java.util.function.Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> requireGrant =
+    Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, OperationDeadline> requireGrant =
         budget -> {
           // This runs at SQL freeze commit admission as well as before later
           // transfer steps. A successful but late token read is not currentness.
@@ -752,6 +752,7 @@ final class CanonicalGameplayRegionLeaseOwner {
                   .forInstallation(clock, budget)
                   .requireCurrentDeadline(pending.grant());
           if (grantDeadline.isExpiredIncludingWallCutoff(clock)) throw unavailable();
+          return grantDeadline;
         };
     var transferId =
         original == null

@@ -11,6 +11,7 @@ import java.security.SecureRandom;
 import java.security.Signature;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -345,7 +346,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
                 expiresAt,
                 wallProjection
                     .conservative()
-                    .toEpochCutoff(Clock.fixed(wallProjection.instant(), clock.getZone())));
+                    .toEpochCutoff(Clock.fixed(wallProjection.instant(), ZoneOffset.UTC)));
       }
     } catch (ArithmeticException | IllegalStateException invalid) {
       throw new ObservationUnavailableException("Protected observation time window is invalid");

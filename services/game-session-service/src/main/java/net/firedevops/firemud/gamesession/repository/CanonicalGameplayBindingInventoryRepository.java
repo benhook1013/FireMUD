@@ -2326,11 +2326,6 @@ public final class CanonicalGameplayBindingInventoryRepository {
         assignment.preparationInputDigest());
   }
 
-  private static void requireCurrentRegionOwner(
-      DSLContext transaction, CanonicalGameplayRegionRuntimeStatus expected) {
-    requireCurrentRegionOwner(transaction, expected, true);
-  }
-
   static void requireCurrentRegionOwner(
       DSLContext transaction,
       CanonicalGameplayRegionRuntimeStatus expected,

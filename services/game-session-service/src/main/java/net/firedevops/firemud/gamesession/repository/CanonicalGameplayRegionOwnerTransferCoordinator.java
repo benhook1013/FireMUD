@@ -8,6 +8,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import org.jooq.DSLContext;
@@ -151,7 +152,10 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
         source,
         prior,
         OperationDeadline.start(clock, deadline).withLimit(monotonicDeadline),
-        requireCurrentSuccessorGrant);
+        budget -> {
+          requireCurrentSuccessorGrant.accept(budget);
+          return budget.deadline();
+        });
   }
 
   UUID resumeWithSuccessorGrant(
@@ -159,7 +163,8 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
       CanonicalGameplayRegionRuntimeStatusRepository.Source source,
       CanonicalGameplayRegionRuntimeStatus prior,
       OperationDeadline deadline,
-      Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> requireCurrentSuccessorGrant) {
+      Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, OperationDeadline>
+          requireCurrentSuccessorGrant) {
     return advance(
         source,
         prior,
@@ -179,14 +184,18 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
         source,
         prior,
         OperationDeadline.start(clock, deadline).withLimit(monotonicDeadline),
-        requireCurrentSuccessorGrant);
+        budget -> {
+          requireCurrentSuccessorGrant.accept(budget);
+          return budget.deadline();
+        });
   }
 
   UUID advanceWithSuccessorGrant(
       CanonicalGameplayRegionRuntimeStatusRepository.Source source,
       CanonicalGameplayRegionRuntimeStatus prior,
       OperationDeadline deadline,
-      Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> requireCurrentSuccessorGrant) {
+      Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, OperationDeadline>
+          requireCurrentSuccessorGrant) {
     return advance(
         source,
         prior,
@@ -200,16 +209,18 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
       CanonicalGameplayRegionRuntimeStatus prior,
       OperationDeadline deadline,
       CanonicalGameplayRegionOwnerTransferRepository.FrozenOriginal original,
-      Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> requireCurrentSuccessorGrant) {
+      Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, OperationDeadline>
+          requireCurrentSuccessorGrant) {
     return repository.within(
         deadline,
         budget -> {
-          Runnable requireGrant = () -> requireCurrentSuccessorGrant.accept(budget);
-          requireGrant.run();
+          Supplier<OperationDeadline> requireGrant =
+              () -> requireCurrentSuccessorGrant.apply(budget);
+          requireGrant.get();
           if (original != null) repository.requireFrozenOriginal(original, source, prior);
           UUID transfer =
               original == null
-                  ? repository.begin(source, prior, requireGrant)
+                  ? repository.begin(source, prior, requireGrant::get)
                   : original.transferId();
           if (transfer == null) return null;
           var owner = capacity.forTransferBudget(budget);
