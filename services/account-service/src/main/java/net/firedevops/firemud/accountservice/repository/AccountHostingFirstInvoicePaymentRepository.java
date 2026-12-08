@@ -204,6 +204,20 @@ public final class AccountHostingFirstInvoicePaymentRepository {
    * immutable invoice only after rechecking the original claim, dispatch, owner and history.
    */
   public AccountHostingFirstInvoicePayment findAwaitingPayment(ProvisioningClaim claim) {
+    return validateAwaitingPayment(claim, null);
+  }
+
+  // Only lifecycle's WAITING-only replay may supply its separately locked pending fence.
+  AccountHostingFirstInvoicePayment findAwaitingPaymentForLifecycleReplay(
+      ProvisioningClaim claim, AccountSubscriptionCurrentRecord current) {
+    Objects.requireNonNull(current, "Locked lifecycle replay fence is required");
+    if (current.rowVersion() != Math.addExact(claim.subscriptionRowVersion(), 2L))
+      throw awaitingPaymentRefused();
+    return validateAwaitingPayment(claim, current);
+  }
+
+  private AccountHostingFirstInvoicePayment validateAwaitingPayment(
+      ProvisioningClaim claim, AccountSubscriptionCurrentRecord lockedLifecycleReplay) {
     transaction();
     Objects.requireNonNull(claim, "Original retained provisioning claim is required");
     var creation = claim.creation();
@@ -227,8 +241,10 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       throw awaitingPaymentRefused();
 
     var current =
-        intents.lockForLifecycle(
-            creation.requestId(), Math.addExact(claim.subscriptionRowVersion(), 1L));
+        lockedLifecycleReplay != null
+            ? lockedLifecycleReplay
+            : intents.lockForLifecycle(
+                creation.requestId(), Math.addExact(claim.subscriptionRowVersion(), 1L));
     if (!"provisioning".equals(current.status())
         || current.supersededAt() != null
         || !creation.subscriptionId().equals(current.subscriptionId())
@@ -477,7 +493,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
                 .issuedAt()
                 .plusSeconds(
                     reauthentication.recentAgeSeconds() - reauthentication.maxClockSkewSeconds()));
-    if (!now().isBefore(validUntil)) throw refused();
+    Instant consentedAt = currentConsentTime(reauthentication.issuedAt(), validUntil);
     dsl.execute(
         "INSERT INTO subscription_first_invoice_confirmations (request_id, subscription_id,"
             + " account_uuid, tuple_digest, expected_row_version, reauthentication_evidence_id,"
@@ -492,20 +508,20 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         UUID.randomUUID(),
         UUID.randomUUID(),
         UUID.randomUUID(),
-        utc(now()),
+        utc(consentedAt),
         utc(validUntil));
     dsl.execute(
         "INSERT INTO subscription_first_invoice_dispatches (request_id, subscription_id,"
             + " authorized_at) VALUES (?, ?, ?::timestamptz)",
         requestId,
         subscriptionId,
-        utc(now()));
+        utc(consentedAt));
     Record original =
         Objects.requireNonNull(
             dsl.fetchOne(
                 "SELECT * FROM subscription_first_invoice_confirmations WHERE request_id = ?",
                 requestId));
-    retainAuthorization(original, invoice, requestId, 1, reauthentication, validUntil);
+    retainAuthorization(original, invoice, requestId, 1, reauthentication, consentedAt, validUntil);
     return authorizedDispatch(original, authorization(requestId), invoice, false, true);
   }
 
@@ -560,13 +576,14 @@ public final class AccountHostingFirstInvoicePaymentRepository {
                 .issuedAt()
                 .plusSeconds(
                     reauthentication.recentAgeSeconds() - reauthentication.maxClockSkewSeconds()));
-    if (!now().isBefore(validUntil)) throw refused();
+    Instant consentedAt = currentConsentTime(reauthentication.issuedAt(), validUntil);
     retainAuthorization(
         original,
         invoice,
         authorizationRequestId,
         Math.addExact(expectedAuthorizationVersion, 1),
         reauthentication,
+        consentedAt,
         validUntil);
     return authorizedDispatch(
         original, authorization(authorizationRequestId), invoice, false, true);
@@ -585,6 +602,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       UUID authorizationRequestId,
       long version,
       AccountRecentReauthenticationEvidence evidence,
+      Instant consentedAt,
       Instant validUntil) {
     dsl.execute(
         "INSERT INTO subscription_first_invoice_authorizations (authorization_request_id,"
@@ -595,8 +613,15 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         invoice.subscriptionId(),
         version,
         evidence.evidenceId(),
-        version == 1 ? original.get("consented_at", OffsetDateTime.class) : utc(now()),
+        utc(consentedAt),
         utc(validUntil));
+  }
+
+  private Instant currentConsentTime(Instant issuedAt, Instant validUntil) {
+    Instant observed =
+        dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
+    if (observed.isBefore(issuedAt) || !observed.isBefore(validUntil)) throw refused();
+    return observed;
   }
 
   /** A separate transaction and current owner/policy readback precede any provider confirmation. */
@@ -731,19 +756,22 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     Record currentClaim =
         dsl.fetchOne(
             """
-            SELECT request_id FROM subscription_first_invoice_command_claims
+            SELECT clock_timestamp() + (?::bigint * interval '1 millisecond')
+                       < LEAST(?::timestamptz, ?::timestamptz) AS transport_time_available
+            FROM subscription_first_invoice_command_claims
             WHERE request_id = ? AND subscription_id = ? AND authorization_request_id = ?
               AND created_transaction_id <> txid_current()
-              AND clock_timestamp() + (?::bigint * interval '1 millisecond')
-                  < LEAST(?::timestamptz, ?::timestamptz)
             """,
-            dispatch.requestId(),
-            dispatch.invoice().subscriptionId(),
-            dispatch.authorizationRequestId(),
             budgetMillis,
             utc(dispatch.validUntil()),
-            utc(bearerExpiresAt));
+            utc(bearerExpiresAt),
+            dispatch.requestId(),
+            dispatch.invoice().subscriptionId(),
+            dispatch.authorizationRequestId());
     if (currentClaim == null) throw refused();
+    if (!Boolean.TRUE.equals(currentClaim.get("transport_time_available", Boolean.class))) {
+      throw new InsufficientDispatchBudgetException();
+    }
   }
 
   /** The lifecycle owner read already holds the wallet lock for this original reservation. */
@@ -1027,6 +1055,13 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     if (!TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
       throw new IllegalStateException("Writable Account owner transaction required");
+    }
+  }
+
+  /** Final current authorization was valid, but a complete transport attempt no longer fits. */
+  public static final class InsufficientDispatchBudgetException extends IllegalStateException {
+    public InsufficientDispatchBudgetException() {
+      super("First-invoice confirmation transport budget exhausted");
     }
   }
 

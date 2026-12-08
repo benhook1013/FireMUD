@@ -98,6 +98,41 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
       new PostgreSQLContainer<>(TestContainerImages.postgres());
 
   @Test
+  void originalProvisioningClaimWaitsDuringSignedLifecyclePreparation() {
+    Context c = context("1041");
+    Fixture f = fixture(c);
+    var confirmation = paidClaim(f);
+    UUID creationId = f.creation().requestId();
+    UUID attemptId =
+        one(
+                c,
+                "SELECT last_attempt_id FROM subscription_provisioning_work WHERE request_id = ?",
+                creationId)
+            .get("last_attempt_id", UUID.class);
+    var before = f.service().claimProvisioning(creationId, 1L, attemptId);
+    assertThat(before.disposition())
+        .isEqualTo(AccountHostingSubscriptionLifecycleRepository.Disposition.WAITING);
+    assertThat(before.claim()).isNull();
+
+    in(
+        c,
+        () ->
+            f.owner()
+                .prepare(
+                    confirmation.lifecycleRequestId(),
+                    creationId,
+                    confirmation.expectedRowVersion(),
+                    f.providerId(),
+                    null));
+
+    var replay = f.service().claimProvisioning(creationId, 1L, attemptId);
+    assertThat(replay).isEqualTo(before);
+    assertThat(count(c, "subscription_provisioning_attempts")).isOne();
+    assertThat(count(c, "subscription_provider_dispatch_claim")).isOne();
+    assertThat(count(c, "subscription_first_invoice_completions")).isZero();
+  }
+
+  @Test
   void actualSdkReadCommitsExactMappingReceiptCanonicalStreamsAndConsistentReaderThenReplays() {
     Context c = context("1041");
     Fixture f = fixture(c);
@@ -819,31 +854,55 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     Instant frozenApplicationTime = f.clock().instant();
     c.tx()
         .executeWithoutResult(status -> {
-          var times = c.dsl().fetchSingle("SELECT transaction_timestamp(), clock_timestamp()");
-          Instant transactionStart = times.get(0, OffsetDateTime.class).toInstant();
-          Instant databaseNow = times.get(1, OffsetDateTime.class).toInstant();
-          Duration budget =
-              Duration.ofMillis(
-                  Duration.between(databaseNow.plusSeconds(10), dispatch.validUntil()).toMillis());
-          assertThat(budget).isGreaterThan(Duration.ZERO);
-          Instant cutoff = dispatch.validUntil().minus(budget);
-          assertThat(transactionStart).isBefore(cutoff);
-          assertThat(frozenApplicationTime).isBefore(cutoff);
+          Instant transactionStart =
+              c.dsl()
+                  .fetchSingle("SELECT transaction_timestamp()")
+                  .get(0, OffsetDateTime.class)
+                  .toInstant();
+          Duration budget = null;
+          Instant cutoff = null;
+          for (int attempt = 0; attempt < 3; attempt++) {
+            Instant databaseNow =
+                c.dsl()
+                    .fetchSingle("SELECT clock_timestamp()")
+                    .get(0, OffsetDateTime.class)
+                    .toInstant();
+            Duration candidateBudget =
+                Duration.ofMillis(
+                    Duration.between(databaseNow.plusSeconds(10), dispatch.validUntil())
+                        .toMillis());
+            assertThat(candidateBudget).isGreaterThan(Duration.ZERO);
+            Instant candidateCutoff = dispatch.validUntil().minus(candidateBudget);
+            assertThat(transactionStart).isBefore(candidateCutoff);
+            assertThat(frozenApplicationTime).isBefore(candidateCutoff);
 
-          // Prove the same dispatch and budget can claim before the cutoff. Roll back the
-          // control insert without ending this transaction or moving its start timestamp.
-          Object control = status.createSavepoint();
-          assertThat(
-                  checkout
-                      .payments()
-                      .claimCommand(
-                          dispatch,
-                          dispatch.invoice().ownerAccountId(),
-                          budget,
-                          dispatch.validUntil().plusSeconds(60)))
-              .isNotNull();
-          status.rollbackToSavepoint(control);
-          status.releaseSavepoint(control);
+            // Roll back the control insert without changing the transaction start timestamp.
+            Object control = status.createSavepoint();
+            var claim =
+                checkout
+                    .payments()
+                    .claimCommand(
+                        dispatch,
+                        dispatch.invoice().ownerAccountId(),
+                        candidateBudget,
+                        dispatch.validUntil().plusSeconds(60));
+            Instant afterControl =
+                c.dsl()
+                    .fetchSingle("SELECT clock_timestamp()")
+                    .get(0, OffsetDateTime.class)
+                    .toInstant();
+            status.rollbackToSavepoint(control);
+            status.releaseSavepoint(control);
+            if (claim != null) {
+              budget = candidateBudget;
+              cutoff = candidateCutoff;
+              break;
+            }
+            assertThat(afterControl)
+                .as("a refused control claim must have exhausted its database-time budget")
+                .isAfterOrEqualTo(candidateCutoff);
+          }
+          assertThat(cutoff).as("successful pre-cutoff control claim").isNotNull();
 
           c.dsl().execute("SET LOCAL statement_timeout = '20s'");
           c.dsl()
@@ -1100,16 +1159,20 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     assertThat(count(c, "subscription_first_invoice_completions")).isZero();
 
     int readsBeforeReplay = f.transport().reads;
+    int invoiceReadsBeforeReplay = checkout.invoiceReads();
     var stableReplay = owner.completeSigned(redelivery.payload(), redelivery.signature());
     assertThat(f.transport().reads).isEqualTo(readsBeforeReplay);
+    assertThat(checkout.invoiceReads()).isEqualTo(invoiceReadsBeforeReplay);
     assertThat(stableReplay.state()).isEqualTo("CANCELED");
     assertThat(stableReplay.requestId()).isEqualTo(paid.requestId());
     var successor = replaceCanceledSubscription(f, request);
     assertThat(successor.subscriptionId()).isNotEqualTo(paid.invoice().subscriptionId());
     int readsAfterReplacement = f.transport().reads;
+    int invoiceReadsAfterReplacement = checkout.invoiceReads();
     assertThat(owner.completeSigned(redelivery.payload(), redelivery.signature()))
         .isEqualTo(stableReplay);
     assertThat(f.transport().reads).isEqualTo(readsAfterReplacement);
+    assertThat(checkout.invoiceReads()).isEqualTo(invoiceReadsAfterReplacement);
     assertThat(count(c, "subscription_first_invoice_success_evidence")).isOne();
     assertThat(checkout.confirmations()).isOne();
   }

@@ -326,7 +326,6 @@ public final class CanonicalHostingSubscriptionTestFixture {
     var fixture = create(source, account);
     fixture.custodyRoot = custodyRoot;
     fixture.awaitFirstInvoice();
-    fixture.providerStatus("incomplete");
     return fixture;
   }
 
@@ -533,6 +532,10 @@ public final class CanonicalHostingSubscriptionTestFixture {
 
     public int confirmations() {
       return transport.confirmations;
+    }
+
+    public int invoiceReads() {
+      return transport.invoiceReads;
     }
 
     public AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch
@@ -753,6 +756,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     private final Clock clock;
     private String status = "requires_confirmation";
     private int confirmations;
+    private int invoiceReads;
     private String confirmationIdempotencyKey;
     private String confirmationStatus = "succeeded";
     private volatile String confirmedSuccessPayload;
@@ -806,6 +810,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
                 + "\"}}";
       } else if (path.equals("/v1/invoices/" + invoiceId)) {
         assertThat(method).isEqualTo(RequestMethod.GET);
+        invoiceReads++;
         boolean paid = "succeeded".equals(status);
         json =
             "{\"id\":\""
@@ -1026,7 +1031,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
 
     /** Retains the actual existing invoice without granting payment or hosting authority. */
     public FirstInvoiceCheckout awaitFirstInvoice() {
-      if (checkout == null)
+      if (checkout == null) {
         checkout =
             prepareFirstInvoice(
                 source,
@@ -1038,6 +1043,8 @@ public final class CanonicalHostingSubscriptionTestFixture {
                 clock,
                 lifecycleRepository,
                 Objects.requireNonNull(custodyRoot, "JUnit-owned custody root"));
+        providerStatus("incomplete");
+      }
       return checkout;
     }
 

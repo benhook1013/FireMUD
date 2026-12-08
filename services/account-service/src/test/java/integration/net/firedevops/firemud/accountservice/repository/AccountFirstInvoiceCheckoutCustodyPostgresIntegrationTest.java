@@ -328,7 +328,8 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
           if (retained == null) {
             OffsetDateTime checkoutTime =
                 fixture.jdbc().queryForObject("SELECT clock_timestamp()", OffsetDateTime.class);
-            retained = java.util.Objects.requireNonNull(checkoutTime).toInstant().plusSeconds(3);
+            // Leave time for the remaining owner writes before the database wait.
+            retained = java.util.Objects.requireNonNull(checkoutTime).toInstant().plusSeconds(8);
             invoiceExpiry.set(retained);
           }
           return retained;

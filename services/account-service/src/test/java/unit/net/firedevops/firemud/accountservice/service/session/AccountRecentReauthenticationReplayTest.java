@@ -217,7 +217,8 @@ class AccountRecentReauthenticationReplayTest {
     return fixture.service.reauthenticate(
         fixture.request(fixture.operation),
         policy -> {
-          throw new AssertionError("Retained billing replay must not consult fresh checkout policy");
+          throw new AssertionError(
+              "Retained billing replay must not consult fresh checkout policy");
         },
         issuedAt -> {
           throw new AssertionError("Retained billing replay must not issue new proof");

@@ -158,7 +158,10 @@ public final class AccountRecentReauthenticationService {
             ScopeState authority = generations.read(AuthorityScope.account(request.accountId));
             requireAccountAuthority(request.accountId, authority);
             IssuanceFence fence = Objects.requireNonNull(authority.issuanceFence());
-            var issuedAt = clock.instant().truncatedTo(ChronoUnit.MICROS);
+            var issuedAt =
+                AccountRecentReauthenticationPolicy.BILLING_PURPOSE.equals(request.purpose)
+                    ? evidenceRepository.billingWallClock()
+                    : clock.instant().truncatedTo(ChronoUnit.MICROS);
             // A fresh proof must still qualify after primary authentication.
             // A refusal here rolls back successful OTP consumption with issuance.
             validateNewProofTime.accept(issuedAt);
@@ -310,8 +313,8 @@ public final class AccountRecentReauthenticationService {
       return new Validation(Disposition.EXACT_REPLAY, evidence);
     }
 
-    requireCurrentEvidence(evidence);
-    evidenceRepository.insertConsumption(evidence, clock.instant());
+    Instant consumedAt = requireCurrentEvidence(evidence);
+    evidenceRepository.insertConsumption(evidence, consumedAt);
     return new Validation(Disposition.CONSUMED, evidence);
   }
 
@@ -376,7 +379,7 @@ public final class AccountRecentReauthenticationService {
     return exact;
   }
 
-  private void requireCurrentEvidence(AccountRecentReauthenticationEvidence evidence) {
+  private Instant requireCurrentEvidence(AccountRecentReauthenticationEvidence evidence) {
     Account account = requireCurrentAccount(evidence.accountId());
     if (account.getAccountUuidProvenance() != evidence.identityProvenance()
         || !Objects.equals(
@@ -397,14 +400,19 @@ public final class AccountRecentReauthenticationService {
 
     AccountRecentReauthenticationPolicy.Effective policy =
         policyRepository.resolveCurrentForPurpose(evidence.purpose());
+    Instant observed =
+        AccountRecentReauthenticationPolicy.BILLING_PURPOSE.equals(evidence.purpose())
+            ? evidenceRepository.billingWallClock()
+            : clock.instant();
     if (policy.platformVersion() != evidence.platformPolicyVersion()
         || policy.deploymentVersion() != evidence.deploymentPolicyVersion()
         || !policy.effectivePolicyVersion().equals(evidence.effectivePolicyVersion())
         || policy.recentAgeSeconds() != evidence.recentAgeSeconds()
         || policy.maxClockSkewSeconds() != evidence.maxClockSkewSeconds()
-        || !policy.isRecent(evidence.issuedAt(), clock.instant())) {
+        || !policy.isRecent(evidence.issuedAt(), observed)) {
       throw unavailable();
     }
+    return observed;
   }
 
   private Account requireCurrentAccount(UUID accountId) {

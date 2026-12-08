@@ -201,6 +201,27 @@ class AccountHostingSubscriptionProvisioningServiceTest {
   }
 
   @Test
+  void refusedDispatchReturnsTheExactCommittedCancellationWithoutDeferring() {
+    UUID dispatchId = UUID.randomUUID();
+    UUID lifecycleId = UUID.randomUUID();
+    when(repository.prepareProviderDispatch(claim, dispatchId))
+        .thenThrow(new FenceRejectedException("cancellation won the fence"));
+    var committed = mock(Preparation.class);
+    var result = new TransitionResult(lifecycleId, Outcome.COMMITTED, 4L, null);
+    when(committed.outcome()).thenReturn(Outcome.COMMITTED);
+    when(committed.result()).thenReturn(result);
+    when(repository.resumeProvisioningCancellation(claim, lifecycleId)).thenReturn(committed);
+
+    assertThat(service.provision(claim, dispatchId, lifecycleId))
+        .isEqualTo(
+            new AccountHostingSubscriptionProvisioningService.CancellationReconciliation(result));
+    verify(repository).resumeProvisioningCancellation(claim, lifecycleId);
+    verify(repository, never()).resumePendingProvisioningCancellation(any());
+    verify(repository, never()).deferUnresolved(any());
+    verifyNoInteractions(provider, firstInvoiceProvider);
+  }
+
+  @Test
   void refusedInitialRetainedReadReturnsWaitingBeforeDispatch() {
     when(firstInvoices.findPayableAwaitingPayment(claim))
         .thenThrow(new FenceRejectedException("retained read refused"));

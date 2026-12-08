@@ -31,6 +31,7 @@ import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.InsufficientDispatchBudgetException;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.RetainedSuccess;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.TransitionResult;
@@ -695,6 +696,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         authorization = UUID.randomUUID(),
         subscription = UUID.randomUUID(),
         evidenceId = UUID.randomUUID();
+    var liveService = serviceAt(Instant.parse("2026-11-09T23:59:30Z"));
     var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
     when(actor.accountId()).thenReturn(account);
     var bearerExpiry = Instant.parse("2026-11-10T00:00:00Z");
@@ -741,13 +743,14 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         });
     if (bearerExpiresDuringProviderRead) {
       assertThatThrownBy(() ->
-              service.renew(
+              liveService.renew(
                   "bearer", subscription, original, authorization, 3, 1, evidenceId, "tuple"))
           .isSameAs(bearerRefusal);
       verify(payments, never()).claimCommand(any(), any(), any(), any());
     } else {
       var result =
-          service.renew("bearer", subscription, original, authorization, 3, 1, evidenceId, "tuple");
+          liveService.renew(
+              "bearer", subscription, original, authorization, 3, 1, evidenceId, "tuple");
       assertThat(result.status()).isEqualTo("AUTHORIZED_NOT_CONFIRMED");
       assertThat(result.clientSecret()).isNull();
       verify(payments).claimCommand(dispatch, account, transportBudget, bearerExpiry);
@@ -764,15 +767,16 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void finalDispatchAuthorizationUsesExactClaimActorEvidenceBudgetAndBearerExpiry(
-      boolean authorized) throws Exception {
+  @ValueSource(strings = {"AUTHORIZED", "INSUFFICIENT_BUDGET", "REFUSED"})
+  void finalDispatchAuthorizationUsesExactClaimActorEvidenceBudgetAndBearerExpiry(String outcome)
+      throws Exception {
     UUID account = UUID.randomUUID(),
         subscription = UUID.randomUUID(),
         requestId = UUID.randomUUID(),
         evidenceId = UUID.randomUUID();
     long expectedRowVersion = 7;
     String acceptedTupleDigest = "sha256:" + "d".repeat(64);
+    var liveService = serviceAt(Instant.parse("2026-11-09T23:59:30Z"));
     var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
     when(actor.accountId()).thenReturn(account);
     var bearerExpiry = Instant.parse("2026-11-10T00:00:00Z");
@@ -805,8 +809,13 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             net.firedevops.firemud.accountservice.repository
                 .AccountHostingFirstInvoicePaymentRepository.CommandClaim.class);
     when(payments.claimCommand(dispatch, account, transportBudget, bearerExpiry)).thenReturn(claim);
-    if (!authorized) {
-      org.mockito.Mockito.doThrow(new IllegalStateException("final authorization refused"))
+    var refusal = new IllegalStateException("final authorization refused");
+    if (!"AUTHORIZED".equals(outcome)) {
+      var failure =
+          "INSUFFICIENT_BUDGET".equals(outcome)
+              ? new InsufficientDispatchBudgetException()
+              : refusal;
+      org.mockito.Mockito.doThrow(failure)
           .when(payments)
           .authorizeClaimedDispatch(dispatch, claim, account, proof, transportBudget, bearerExpiry);
     }
@@ -828,27 +837,31 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           return handoff;
         });
 
-    if (authorized) {
-      assertThat(
-              service.confirm(
-                  "bearer",
-                  subscription,
-                  requestId,
-                  expectedRowVersion,
-                  evidenceId,
-                  acceptedTupleDigest))
-          .isSameAs(handoff);
-    } else {
+    if ("REFUSED".equals(outcome)) {
       assertThatThrownBy(() ->
-              service.confirm(
+              liveService.confirm(
                   "bearer",
                   subscription,
                   requestId,
                   expectedRowVersion,
                   evidenceId,
                   acceptedTupleDigest))
-          .isInstanceOf(IllegalStateException.class)
-          .hasMessage("final authorization refused");
+          .isSameAs(refusal);
+    } else {
+      var result =
+          liveService.confirm(
+              "bearer",
+              subscription,
+              requestId,
+              expectedRowVersion,
+              evidenceId,
+              acceptedTupleDigest);
+      if ("INSUFFICIENT_BUDGET".equals(outcome)) {
+        assertThat(result.status()).isEqualTo("AUTHORIZED_NOT_CONFIRMED");
+        assertThat(result.clientSecret()).isNull();
+      } else {
+        assertThat(result).isSameAs(handoff);
+      }
     }
 
     verify(payments)
@@ -867,8 +880,10 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         subscription = UUID.randomUUID(),
         requestId = UUID.randomUUID(),
         evidenceId = UUID.randomUUID();
+    var liveService = serviceAt(Instant.parse("2026-11-09T23:59:30Z"));
     var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
     when(actor.accountId()).thenReturn(account);
+    when(actor.expiresAt()).thenReturn(Instant.parse("2026-11-10T00:00:00Z"));
     when(actors.withCurrentAccount(eq("bearer"), any()))
         .thenAnswer(call -> {
           java.util.function.Function<
@@ -907,7 +922,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         .validateHandoffAuthorization(dispatch, account, proof);
 
     assertThatThrownBy(
-            () -> service.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple"))
+            () -> liveService.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple"))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("authorization superseded");
 

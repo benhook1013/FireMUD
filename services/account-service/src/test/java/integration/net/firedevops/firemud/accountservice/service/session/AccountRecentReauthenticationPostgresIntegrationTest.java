@@ -1547,7 +1547,12 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
             UUID.randomUUID(),
             account.getEmail(),
             OTP);
-    Instant invoiceExpiry = BASE.plusSeconds(600);
+    Instant beforeIssuance =
+        c.dsl
+            .fetchSingle("SELECT clock_timestamp()")
+            .get(0, java.time.OffsetDateTime.class)
+            .toInstant();
+    Instant invoiceExpiry = beforeIssuance.plusSeconds(600);
     java.util.concurrent.Callable<AccountRecentReauthenticationEvidence> reauthenticate =
         () ->
             c.service.reauthenticate(
@@ -1556,7 +1561,8 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
                   assertThat(policy.recentAgeSeconds()).isEqualTo(300L);
                   assertThat(policy.maxClockSkewSeconds()).isEqualTo(30L);
                 },
-                issuedAt -> assertThat(issuedAt).isBefore(invoiceExpiry));
+                issuedAt ->
+                    assertThat(issuedAt).isAfterOrEqualTo(beforeIssuance).isBefore(invoiceExpiry));
     var original = reauthenticate.call();
     assertThat(c.challenges.findByAccountId(account.getId())).isEmpty();
     Record retained = c.evidenceRow(original.evidenceId());

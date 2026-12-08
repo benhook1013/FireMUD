@@ -1504,7 +1504,8 @@ public final class AccountHostingSubscriptionLifecycleRepository {
       if (prior != null) {
         var original = intents.findCreation(requestId).orElseThrow();
         var firstInvoices = new AccountHostingFirstInvoicePaymentRepository(dsl, intents, clock);
-        if (firstInvoices.findAwaitingPayment(claim(original, prior)) != null) {
+        var retainedClaim = claim(original, prior);
+        if (awaitingFirstInvoiceClaimReplay(firstInvoices, retainedClaim)) {
           return new ClaimResult(Disposition.WAITING, null);
         }
       }
@@ -1603,6 +1604,39 @@ public final class AccountHostingSubscriptionLifecycleRepository {
         dsl.fetchOne(
             "SELECT * FROM subscription_provisioning_attempts WHERE attempt_id = ?", attemptId);
     return new ClaimResult(Disposition.CLAIMED, claim(original, Objects.requireNonNull(attempt)));
+  }
+
+  private boolean awaitingFirstInvoiceClaimReplay(
+      AccountHostingFirstInvoicePaymentRepository firstInvoices, ProvisioningClaim claim) {
+    try {
+      return firstInvoices.findAwaitingPayment(claim) != null;
+    } catch (FenceRejectedException invoiceFenceRefused) {
+      if (claim.subscriptionRowVersion() > Long.MAX_VALUE - 2L) throw invoiceFenceRefused;
+      long invoiceVersion = claim.subscriptionRowVersion() + 1L;
+      var current = intents.lockForLifecycle(claim.creation().requestId(), invoiceVersion + 1L);
+      var currentLinks = links(current.subscriptionId());
+      UUID inflight = currentLinks.get("lifecycle_inflight_request_id", UUID.class);
+      if (inflight == null || currentLinks.get("current_receipt_request_id") != null)
+        throw invoiceFenceRefused;
+      Record operation =
+          dsl.fetchOne(
+              "SELECT request_id FROM subscription_lifecycle_operations"
+                  + " WHERE request_id = ? AND creation_request_id = ? AND subscription_id = ?"
+                  + " AND tenant_id = ? AND expected_row_version = ? AND reserved_row_version = ?"
+                  + " AND provider_subscription_id = ? AND provisioning_attempt_id IS NULL"
+                  + " AND state = 'PENDING'",
+              inflight,
+              claim.creation().requestId(),
+              current.subscriptionId(),
+              current.tenantId(),
+              invoiceVersion,
+              current.rowVersion(),
+              current.providerSubscriptionId());
+      if (operation == null
+          || firstInvoices.findAwaitingPaymentForLifecycleReplay(claim, current) == null)
+        throw invoiceFenceRefused;
+      return true;
+    }
   }
 
   private boolean awaitingExactFirstInvoice(

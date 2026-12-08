@@ -689,8 +689,8 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     assertThatThrownBy(() ->
             f.repository.authorizeClaimedDispatch(
                 dispatch, claim, actor, f.evidence, COMMAND_BUDGET, bearerExpiry))
-        .isInstanceOf(IllegalStateException.class)
-        .hasMessage("Exact current first-invoice owner/payment evidence refused");
+        .isInstanceOf(
+            AccountHostingFirstInvoicePaymentRepository.InsufficientDispatchBudgetException.class);
     assertThat(f.commandClaimed).isTrue();
   }
 
@@ -868,6 +868,14 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     assertThat(invoiceBound.evidence.issuedAt().plusSeconds(115L))
         .isAfter(invoiceBound.invoice.expiresAt());
     assertThat(capped.validUntil()).isEqualTo(invoiceBound.invoice.expiresAt());
+    assertThat(
+            invoiceBound
+                .authorizations
+                .get(invoiceBound.authorizationId)
+                .get("consented_at", OffsetDateTime.class)
+                .toInstant())
+        .isEqualTo(RenewalFixture.NOW);
+    verify(invoiceBound.dsl).fetchSingle("SELECT clock_timestamp()");
   }
 
   /** Controlled SQL results exercise the owner methods, not physical PostgreSQL constraints. */
@@ -899,6 +907,10 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     }
 
     RenewalFixture(Instant invoiceExpiresAt) {
+      Record consentClock = mock(Record.class);
+      when(consentClock.get(0, OffsetDateTime.class))
+          .thenAnswer(ignored -> clock.instant().atOffset(ZoneOffset.UTC));
+      when(dsl.fetchSingle("SELECT clock_timestamp()")).thenReturn(consentClock);
       TransactionSynchronizationManager.setActualTransactionActive(true);
       var policy =
           new AccountHostingBillingPolicyRepository.Policy("price_exact", 1, 1, 2400, "usd");
@@ -1004,17 +1016,20 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                       "< LEAST(?::timestamptz, ?::timestamptz)");
               assertThat(values)
                   .containsExactly(
-                      originalId,
-                      invoice.subscriptionId(),
-                      authorizationId,
                       COMMAND_BUDGET.toMillis(),
                       authorizations.get(authorizationId).get("valid_until", OffsetDateTime.class),
-                      bearerExpiresAtExpected.atOffset(ZoneOffset.UTC));
-              Instant validUntil = ((OffsetDateTime) values[4]).toInstant();
-              Instant bearerExpiry = ((OffsetDateTime) values[5]).toInstant();
+                      bearerExpiresAtExpected.atOffset(ZoneOffset.UTC),
+                      originalId,
+                      invoice.subscriptionId(),
+                      authorizationId);
+              Instant validUntil = ((OffsetDateTime) values[1]).toInstant();
+              Instant bearerExpiry = ((OffsetDateTime) values[2]).toInstant();
               Instant cutoff = validUntil.isBefore(bearerExpiry) ? validUntil : bearerExpiry;
-              return commandClaimed && databaseClaimTime.plus(COMMAND_BUDGET).isBefore(cutoff)
-                  ? original
+              return commandClaimed
+                  ? row(
+                      Map.of(
+                          "transport_time_available",
+                          databaseClaimTime.plus(COMMAND_BUDGET).isBefore(cutoff)))
                   : null;
             }
             if (sql.contains("COALESCE(MAX")) return row(Map.of("version", latestVersion));

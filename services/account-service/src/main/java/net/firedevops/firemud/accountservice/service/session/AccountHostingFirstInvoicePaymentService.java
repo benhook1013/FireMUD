@@ -14,6 +14,7 @@ import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePay
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.InsufficientDispatchBudgetException;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
 import net.firedevops.firemud.accountservice.repository.StripeEventInboxRepository;
 import net.firedevops.firemud.accountservice.service.AccountHostingSubscriptionLifecycleService;
@@ -184,13 +185,16 @@ public final class AccountHostingFirstInvoicePaymentService {
                   actor.accountId(),
                   AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
                   requestId);
-              return payments.prepareConfirmation(
-                  actor.accountId(),
-                  requestId,
-                  subscriptionId,
-                  expectedRowVersion,
-                  acceptedTupleDigest,
-                  evidence);
+              var consent =
+                  payments.prepareConfirmation(
+                      actor.accountId(),
+                      requestId,
+                      subscriptionId,
+                      expectedRowVersion,
+                      acceptedTupleDigest,
+                      evidence);
+              requireUnexpiredConsentBearer(actor.expiresAt());
+              return consent;
             });
     return dispatch(bearer, prepared);
   }
@@ -220,17 +224,28 @@ public final class AccountHostingFirstInvoicePaymentService {
                   actor.accountId(),
                   AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
                   authorizationRequestId);
-              return payments.renewAuthorization(
-                  actor.accountId(),
-                  requestId,
-                  authorizationRequestId,
-                  subscriptionId,
-                  expectedRowVersion,
-                  expectedAuthorizationVersion,
-                  acceptedTupleDigest,
-                  evidence);
+              var consent =
+                  payments.renewAuthorization(
+                      actor.accountId(),
+                      requestId,
+                      authorizationRequestId,
+                      subscriptionId,
+                      expectedRowVersion,
+                      expectedAuthorizationVersion,
+                      acceptedTupleDigest,
+                      evidence);
+              requireUnexpiredConsentBearer(actor.expiresAt());
+              return consent;
             });
     return dispatch(bearer, prepared);
+  }
+
+  private void requireUnexpiredConsentBearer(Instant expiresAt) {
+    // Account still owns the writable transaction. An elapsed bearer must roll back consent
+    // and proof consumption together, including when an owner lock delayed this action.
+    if (expiresAt == null || !clock.instant().isBefore(expiresAt)) {
+      throw new IllegalStateException("Original bearer expired during first-invoice consent");
+    }
   }
 
   private void requireCompatibleBillingWindow(AccountRecentReauthenticationEvidence evidence) {
@@ -260,41 +275,46 @@ public final class AccountHostingFirstInvoicePaymentService {
               return payments.readDispatch(prepared, actor.accountId());
             });
     outsideSql();
-    Handoff handoff =
-        provider.confirm(
-            dispatch,
-            () ->
-                actors.withCurrentAccount(
-                    bearer,
-                    actor -> {
-                      reauthentication.requireCurrentBillingEvidenceLocked(
-                          dispatch.reauthenticationEvidenceId(),
-                          actor.accountId(),
-                          dispatch.authorizationRequestId());
-                      return payments.claimCommand(
-                          dispatch,
-                          actor.accountId(),
-                          provider.confirmationTransportBudget(),
-                          actor.expiresAt());
-                    }),
-            claim ->
-                actors.withCurrentAccount(
-                    bearer,
-                    actor -> {
-                      var evidence =
-                          reauthentication.requireCurrentBillingEvidenceLocked(
-                              dispatch.reauthenticationEvidenceId(),
-                              actor.accountId(),
-                              dispatch.authorizationRequestId());
-                      payments.authorizeClaimedDispatch(
-                          dispatch,
-                          claim,
-                          actor.accountId(),
-                          evidence,
-                          provider.confirmationTransportBudget(),
-                          actor.expiresAt());
-                      return actor.expiresAt();
-                    }));
+    Handoff handoff;
+    try {
+      handoff =
+          provider.confirm(
+              dispatch,
+              () ->
+                  actors.withCurrentAccount(
+                      bearer,
+                      actor -> {
+                        reauthentication.requireCurrentBillingEvidenceLocked(
+                            dispatch.reauthenticationEvidenceId(),
+                            actor.accountId(),
+                            dispatch.authorizationRequestId());
+                        return payments.claimCommand(
+                            dispatch,
+                            actor.accountId(),
+                            provider.confirmationTransportBudget(),
+                            actor.expiresAt());
+                      }),
+              claim ->
+                  actors.withCurrentAccount(
+                      bearer,
+                      actor -> {
+                        var evidence =
+                            reauthentication.requireCurrentBillingEvidenceLocked(
+                                dispatch.reauthenticationEvidenceId(),
+                                actor.accountId(),
+                                dispatch.authorizationRequestId());
+                        payments.authorizeClaimedDispatch(
+                            dispatch,
+                            claim,
+                            actor.accountId(),
+                            evidence,
+                            provider.confirmationTransportBudget(),
+                            actor.expiresAt());
+                        return actor.expiresAt();
+                      }));
+    } catch (InsufficientDispatchBudgetException noSend) {
+      return new Handoff("AUTHORIZED_NOT_CONFIRMED", null);
+    }
     if (handoff.clientSecret() != null) {
       Instant bearerExpiry =
           actors.withCurrentAccount(
