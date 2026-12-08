@@ -336,7 +336,9 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
       AccountControlSource source = readNoActiveControl(control, located.accountId());
       InitializerSnapshot current = readRequiredCurrent(transaction, originalRequestId, true);
       requireSameCurrentSource(current, source);
-      requireOriginalJournalStillCurrent(transaction, current);
+      // A new acknowledgement must commit before abandonment can change this exact journal row.
+      requireOriginalJournalStillCurrent(
+          transaction, current, current.state() == State.DISPATCH_POSSIBLE);
       requireSameReadbackContext(current, readback);
       requireFreshReadback(readback);
       if (current.state() == State.OPEN_INSTALLED) {
@@ -543,12 +545,18 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
 
   private static void requireOriginalJournalStillCurrent(
       DSLContext transaction, InitializerSnapshot snapshot) {
+    requireOriginalJournalStillCurrent(transaction, snapshot, false);
+  }
+
+  private static void requireOriginalJournalStillCurrent(
+      DSLContext transaction, InitializerSnapshot snapshot, boolean lockThroughAcknowledgement) {
     Record row =
         transaction.fetchOne(
             "SELECT caller_context_id, expected_attempt_fence, abandoned"
                 + " FROM "
                 + ORIGINAL
-                + " WHERE request_id = ?",
+                + " WHERE request_id = ?"
+                + (lockThroughAcknowledgement ? " FOR SHARE" : ""),
             snapshot.originalRequestId());
     if (row == null
         || !snapshot.originalCallerContextId().equals(row.get("caller_context_id", UUID.class))

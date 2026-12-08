@@ -34,6 +34,15 @@ The refusal-only exception is accepted target state. This decision does not qual
 
 Before any mutation, a script may read Redis `TIME` only to return an explicit no-mutation refusal at or after its declared cutoff. The sample does not select a mutation, derive keys or values, extend a deadline, or authorize an otherwise refused write. The caller declares the cutoff and any independent lease expiry; a successful script uses those declared values unchanged. All other rules in ADR 0084 remain in force.
 
+## Alternatives Considered
+
+- **Keep the caller-side check only.** This needs no Redis clock, but a submitted command can execute after the caller's check or timeout. A caller cannot refuse that write once the command reaches Redis.
+- **Use Redis `TIME` to calculate written values.** This would let execution time change lease expiry or stored timestamps. It weakens the deterministic-write contract rather than just refusing late work.
+
 ## Consequences
 
 Required proof covers before, at, and after the cutoff, including that refusal has no write effect and that a successful path writes the same declared values. Redis replication of script effects does not prove clock agreement, continuity, or durability. Exact deployment qualification and explicit activation approval remain separate requirements.
+
+## Reversibility and Revisit Triggers
+
+The exception leaves key identities and successful write values unchanged. A different execution-time guard could replace it if it gives the same explicit no-mutation refusal without changing successful writes. Revisit the choice if a qualified replacement becomes available or deployment evidence cannot establish the clock behavior the cutoff needs. Reconsidering the guard does not extend the cutoff or authorize activation.

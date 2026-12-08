@@ -1543,25 +1543,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           .hasEntrySatisfying(
               "gs_capacity_evidence_charge_active",
               sql -> assertThat(sql).contains("account_denial_id IS NULL"));
-      assertThat(f.routines())
-          .hasEntrySatisfying(
-              "reject_gs_capacity_close_after_final_receipt()",
-              sql ->
-                  assertThat(sql)
-                      .contains(
-                          "t.status='COMMITTED'",
-                          "t.original_new_capacity_execution_digest=OLD.execution_digest",
-                          "t.admission_request_id=OLD.request_id"))
-          .hasEntrySatisfying(
-              "require_gs_region_transfer_successor_installation()",
-              sql ->
-                  assertThat(sql)
-                      .contains(
-                          "s.owner_service='game-session-service' AND NOT s.paused",
-                          "s.owner_instance_id=NEW.new_owner_id",
-                          "s.executor_fence=NEW.new_owner_fence",
-                          "s.lease_token_correlation=NEW.new_lease_correlation",
-                          "FOR UPDATE"));
+      assertCapacityTransferGuardBodies(f);
       assertCapacityTransferTriggerShapes(f);
     }
     try (Fixture current = fixture(null)) {
@@ -1594,8 +1576,31 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           .hasEntrySatisfying(
               "game_session_original_new_capacity_execution.gs_capacity_terminal_record_bytes",
               sql -> assertThat(sql).contains("octet_length(terminal_readback) <= 512"));
+      assertCapacityTransferGuardBodies(current);
       assertCapacityTransferTriggerShapes(current);
     }
+  }
+
+  private static void assertCapacityTransferGuardBodies(Fixture f) {
+    assertThat(f.routines())
+        .hasEntrySatisfying(
+            "reject_gs_capacity_close_after_final_receipt()",
+            sql ->
+                assertThat(sql)
+                    .contains(
+                        "t.status='COMMITTED'",
+                        "t.original_new_capacity_execution_digest=OLD.execution_digest",
+                        "t.admission_request_id=OLD.request_id"))
+        .hasEntrySatisfying(
+            "require_gs_region_transfer_successor_installation()",
+            sql ->
+                assertThat(sql)
+                    .contains(
+                        "s.owner_service='game-session-service' AND NOT s.paused",
+                        "s.owner_instance_id=NEW.new_owner_id",
+                        "s.executor_fence=NEW.new_owner_fence",
+                        "s.lease_token_correlation=NEW.new_lease_correlation",
+                        "FOR UPDATE"));
   }
 
   private static String expectedReceiptBinding(Fixture f) {

@@ -1561,10 +1561,6 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     var transfer =
         new CanonicalGameplayRegionOwnerTransferCoordinator(
             fixture.dsl(), CLOCK, repository, capacityOwner(), receiver);
-    String oldSha =
-        admin.scriptLoad(
-            CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest
-                .predecessorLuaForOwnerProof());
     var entered = new CountDownLatch(1);
     var release = new CountDownLatch(1);
     var cancelled = new java.util.concurrent.atomic.AtomicBoolean();
@@ -1577,7 +1573,6 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
         .thenAnswer(ignored ->
             delayedConnection(
                 ownerClient.connect(ByteArrayCodec.INSTANCE),
-                oldSha,
                 action,
                 entered,
                 release,
@@ -1672,7 +1667,6 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
   @SuppressWarnings("unchecked")
   private static StatefulRedisConnection<byte[], byte[]> delayedConnection(
       StatefulRedisConnection<byte[], byte[]> actual,
-      String predecessorSha,
       String action,
       CountDownLatch entered,
       CountDownLatch release,
@@ -1689,14 +1683,13 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
               if (method.getName().equals("evalsha")
                   && args.length == 4
                   && args[3] instanceof byte[][] values
-                  && values.length == 19
+                  && values.length == 21
                   && action.equals(new String(values[17], StandardCharsets.US_ASCII))) {
                 entered.countDown();
                 if (!release.await(10, java.util.concurrent.TimeUnit.SECONDS))
                   throw new AssertionError("Delayed old invocation not released to Redis");
                 if (cancelled.get()) throw new java.util.concurrent.CancellationException();
                 Object[] original = args.clone();
-                original[0] = predecessorSha;
                 try {
                   dispatchedAt.set(CLOCK.millis());
                   var reply = (io.lettuce.core.RedisFuture<Long>) method.invoke(commands, original);

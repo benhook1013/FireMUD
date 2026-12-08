@@ -313,6 +313,8 @@ local admitted, continuity = exactNumber(admissionAt), exactNumber(continuityExp
 if not admitted or not continuity or admitted > 9007199254740991 - duration
     or continuity ~= admitted + duration or admitted >= deadline then return -2 end
 if now < admitted or now >= continuity then return -1 end
+-- Match the FINAL readback parser's whole-second credential issue window.
+if issuedAt > math.floor(admitted / 1000) + 5 then return -1 end
 local admissionCount, continuityCount
 local finalBytes
 finalBytes, admissionCount = string.gsub(templateBytes, '"admissionAt":"' .. admissionPlaceholder .. '"',

@@ -621,6 +621,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
   @Test
   void stalledChannelReturnsByDeadlineAndRetainsBackgroundAdmission() throws Exception {
     var fixture = new Fixture();
+    fixture.controlledTickerMillis = null;
     var entered = new CountDownLatch(1);
     var release = new CountDownLatch(1);
     var peerEntered = new CountDownLatch(1);
@@ -738,6 +739,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
       // Both stalled workers still hold their permits; none was released early.
       assertThat(backgroundPermits.availablePermits()).isZero();
       var denied = new Fixture();
+      denied.controlledTickerMillis = null;
       assertThatThrownBy(() -> denied.observe(NOW + 500L))
           .isInstanceOf(
               CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException.class);
@@ -1017,7 +1019,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
     private final AtomicInteger sourceReads = new AtomicInteger();
     private final AtomicLong admittedCutoffMillis = new AtomicLong();
     private final AtomicReference<io.grpc.Deadline> readDeadline = new AtomicReference<>();
-    private AtomicLong controlledTickerMillis;
+    private AtomicLong controlledTickerMillis = new AtomicLong();
     private Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> beforeObservation =
         ignored -> {};
     private final AtomicInteger channelCalls = new AtomicInteger();

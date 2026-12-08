@@ -1685,7 +1685,8 @@ class CanonicalGameplayRegionTransferSerializationIntegrationTest
       proof.seedUndeliveredDispatch(proof.execution);
       var original = proof.region.installation();
       byte[] leaseKey = ascii(original.grant.key());
-      assertThat(redis.sync().pexpire(leaseKey, 0)).isTrue();
+      redis.sync().pexpire(leaseKey, 0);
+      assertThat(redis.sync().get(leaseKey)).isNull();
       var guardedTransfers = proof.transfers(gate.attach(proof.sql));
       var receiver =
           new CanonicalGameplayControlledRegionTransferObservationFixture(proof.clock)

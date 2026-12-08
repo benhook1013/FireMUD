@@ -793,7 +793,19 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
     OperationDeadline mutationDeadline = transferMutationDeadline(dispatch);
     if (mutationDeadline.remainingNanos() <= oneMillisecond) return 0L;
     long beforeSample = System.nanoTime();
-    long redisNow = redisTimeMillis(awaitCommand(commands::time));
+    List<byte[]> time;
+    try {
+      time = boundedTo(mutationDeadline).awaitCommand(commands::time);
+    } catch (IllegalStateException failedSample) {
+      if (!Thread.currentThread().isInterrupted()
+          && (mutationDeadline.isExpiredIncludingWallCutoff(clock)
+              || mutationDeadline.remainingNanos() <= oneMillisecond)) {
+        // No APPLY was claimed; the original operation may still observe the exact receipt.
+        return 0L;
+      }
+      throw failedSample;
+    }
+    long redisNow = redisTimeMillis(time);
     long redisCutoff;
     try {
       redisCutoff = mutationDeadline.toRedisCutoff(clock, () -> redisNow);

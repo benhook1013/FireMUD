@@ -1839,7 +1839,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
           null);
       // Region authorization locks region before transition; retain runtime-before-region
       // ordering and never hold the transition while waiting for the current region owner.
-      requireCurrentRegionOwner(transaction, ownerStatus);
+      requireCurrentRegionOwner(transaction, ownerStatus, RegionOwnerWatermark.MONOTONIC);
       CanonicalGameplayBindingProvisionalCasEvidence currentEvidence =
           loadProvisionalCasEvidence(transaction, prepared.transitionId(), true);
       requireSameProvisionalOperation(expectedEvidence, currentEvidence);
@@ -2314,6 +2314,22 @@ public final class CanonicalGameplayBindingInventoryRepository {
       DSLContext transaction,
       CanonicalGameplayRegionRuntimeStatus expected,
       boolean requireOriginalWatermark) {
+    requireCurrentRegionOwner(
+        transaction,
+        expected,
+        requireOriginalWatermark ? RegionOwnerWatermark.EXACT : RegionOwnerWatermark.IGNORE);
+  }
+
+  private enum RegionOwnerWatermark {
+    EXACT,
+    MONOTONIC,
+    IGNORE
+  }
+
+  private static void requireCurrentRegionOwner(
+      DSLContext transaction,
+      CanonicalGameplayRegionRuntimeStatus expected,
+      RegionOwnerWatermark watermark) {
     Record row =
         transaction.fetchOne(
             "SELECT * FROM game_session_region_runtime_status"
@@ -2342,14 +2358,25 @@ public final class CanonicalGameplayBindingInventoryRepository {
         || !Objects.equals(
             row.get("preparation_input_digest", String.class), expected.preparationInputDigest())
         || !Boolean.FALSE.equals(row.get("paused", Boolean.class))
-        || (requireOriginalWatermark
-            && (!Objects.equals(
-                    row.get("last_committed_tick_id", Long.class), expected.lastCommittedTickId())
-                || !Objects.equals(
-                    row.get("last_committed_tick_batch_id", String.class),
-                    expected.lastCommittedTickBatchId())))) {
+        || !matchesRegionOwnerWatermark(row, expected, watermark)) {
       throw conflict("Durable region owner, timeline, or executor fence changed");
     }
+  }
+
+  private static boolean matchesRegionOwnerWatermark(
+      Record row, CanonicalGameplayRegionRuntimeStatus expected, RegionOwnerWatermark watermark) {
+    if (watermark == RegionOwnerWatermark.IGNORE) {
+      return true;
+    }
+    Long tick = row.get("last_committed_tick_id", Long.class);
+    if (tick == null || tick < expected.lastCommittedTickId()) {
+      return false;
+    }
+    if (tick > expected.lastCommittedTickId()) {
+      return watermark == RegionOwnerWatermark.MONOTONIC;
+    }
+    return Objects.equals(
+        row.get("last_committed_tick_batch_id", String.class), expected.lastCommittedTickBatchId());
   }
 
   private static void requireNoAmbientTransaction() {
@@ -3286,9 +3313,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
     CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
         clock,
         operation,
-        budget ->
-            new CanonicalGameplayBindingInventoryRepository(budget.sql(dsl))
-                .commitVerifiedOriginalNewFinalAdmission(verified));
+        budget -> forBudget(budget).commitVerifiedOriginalNewFinalAdmission(verified));
   }
 
   private record VerifiedOriginalNewFinalReadback(

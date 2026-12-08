@@ -215,7 +215,14 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
 
   @Test
   void firstCasStoresSubmittedTimesAndExactReplayPreservesEveryPostimage() throws Exception {
-    ScriptCase testCase = seed();
+    ScriptCase seeded = seed();
+    byte[][] submitted = seeded.arguments().clone();
+    // Distinguish the submitted admission time from FINAL's execution clock.
+    long submittedAt =
+        Long.parseLong(new String(submitted[19], StandardCharsets.US_ASCII)) - 1_000L;
+    submitted[19] = ascii(Long.toString(submittedAt));
+    submitted[20] = ascii(Long.toString(submittedAt + DURATION_MILLIS));
+    ScriptCase testCase = new ScriptCase(seeded.keys(), submitted);
     Map<String, byte[]> accountFields = accountPhysicalFields();
     Map<String, byte[]> issuerFields = issuerPhysicalFields();
 
@@ -241,10 +248,27 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
     assertThat(admin.pttl(ascii(testCase.keys()[2]))).isEqualTo(-1L);
     assertThat(admin.pttl(ascii(testCase.keys()[3]))).isEqualTo(-1L);
 
-    assertThat(eval(testCase)).isEqualTo(2L);
+    var firstPostimages = new byte[testCase.keys().length][];
+    for (int i = 0; i < testCase.keys().length; i++) {
+      firstPostimages[i] =
+          CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(
+              admin, ascii(testCase.keys()[i]));
+    }
+    // A later delivery may carry freshly calculated times for the same request.
+    // Use an earlier valid pair here so both admission timestamps are already live.
+    byte[][] replayArguments = testCase.arguments().clone();
+    replayArguments[19] = ascii(Long.toString(admissionAt - 1L));
+    replayArguments[20] = ascii(Long.toString(continuity - 1L));
+    assertThat(eval(new ScriptCase(testCase.keys(), replayArguments))).isEqualTo(2L);
     assertThat(admin.get(ascii(testCase.keys()[0]))).containsExactly(finalized);
     assertHash(testCase.keys()[4], accountFields);
     assertHash(testCase.keys()[5], issuerFields);
+    for (int i = 0; i < testCase.keys().length; i++) {
+      assertThat(
+              CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(
+                  admin, ascii(testCase.keys()[i])))
+          .containsExactly(firstPostimages[i]);
+    }
 
     byte[][] expiredArguments = testCase.arguments().clone();
     expiredArguments[14] = ascii(Long.toString(System.currentTimeMillis() - 1L));

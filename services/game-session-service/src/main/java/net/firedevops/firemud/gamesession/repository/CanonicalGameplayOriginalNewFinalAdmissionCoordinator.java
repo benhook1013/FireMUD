@@ -181,6 +181,13 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                 operation);
           }
           throw refusal;
+        } catch (RuntimeException outcomeReadFailure) {
+          throw reconcileAbortedDenialOrOriginalFailure(
+              originalDecision,
+              capacityRequest,
+              privateRegionInstallation,
+              operation,
+              outcomeReadFailure);
         }
         requireDeadline(operation);
       }

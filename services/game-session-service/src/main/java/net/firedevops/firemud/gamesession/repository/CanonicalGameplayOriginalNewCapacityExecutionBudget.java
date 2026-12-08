@@ -796,6 +796,8 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
                 statementCancellation = activeConnection.cancelStatement(active);
               }
               for (OwnedConnection connection : new ArrayList<>(connections.values())) {
+                // The releasing thread alone owns the outcome of an attempted pool return.
+                if (connection.releaseAttempted && !connection.returned) continue;
                 try {
                   connection.retire();
                 } catch (RuntimeException ignored) {
@@ -1159,7 +1161,7 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
             if (name.startsWith("execute")) {
               synchronized (resources) {
                 check();
-                if (returned) throw unavailable();
+                if (releaseAttempted) throw unavailable();
                 if (beforeCommit != null) transactionMayHaveWork = true;
                 active = rawStatement;
                 activeConnection = this;
@@ -1195,29 +1197,25 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
     }
 
     void release() {
-      CompletableFuture<Void> pendingCancellation;
-      synchronized (resources) {
-        pendingCancellation = statementCancellation;
-        if (pendingCancellation == null || pendingCancellation.isDone()) {
-          releaseUnderCustody();
-          return;
+      while (true) {
+        CompletableFuture<Void> pendingCancellation;
+        synchronized (resources) {
+          if (returned || releaseAttempted) return;
+          pendingCancellation = statementCancellation;
+          if (pendingCancellation == null || pendingCancellation.isDone()) {
+            if (cancelled.get() || rollbackFailed || retirementFailed) retire();
+            releaseAttempted = true;
+            if (activeConnection == this) {
+              active = null;
+              activeConnection = null;
+            }
+            break;
+          }
         }
+        // The cancel request can still touch this loan even after physical retirement.
+        pendingCancellation.join();
       }
-      // The cancel request can still touch this loan even after physical retirement.
-      pendingCancellation.join();
-      synchronized (resources) {
-        releaseUnderCustody();
-      }
-    }
-
-    private void releaseUnderCustody() {
-      if (returned || releaseAttempted) return;
-      if (cancelled.get() || rollbackFailed || retirementFailed) retire();
-      releaseAttempted = true;
-      if (activeConnection == this) {
-        active = null;
-        activeConnection = null;
-      }
+      // Pool return can block on driver I/O; let cancellation retire other loans independently.
       // A throwing provider release has uncertain ownership. Do not retry it blindly or free
       // the resource permit as though that connection were known to have returned to its pool.
       try {
@@ -1232,8 +1230,10 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         }
         throw uncertainReturn;
       }
-      returned = true;
-      if (connections.remove(proxy) != null) outstandingConnections.decrementAndGet();
+      synchronized (resources) {
+        returned = true;
+        if (connections.remove(proxy) != null) outstandingConnections.decrementAndGet();
+      }
     }
 
     /**

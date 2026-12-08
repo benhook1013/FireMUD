@@ -44,10 +44,19 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
   private static final String SCHEMA = "gs_region_lease/v1";
   private static final String READ_TTL_SCHEMA = "gs_region_lease_read_ttl/v1";
   private static final String DEADLINE_SCHEMA = "gs_region_lease/v2";
+  private static final String BOUNDED_ACQUIRE_SCHEMA = "gs_region_lease_acquire_bounded/v1";
+  private static final long MAX_EXACT_REDIS_MILLIS = 9_007_199_254_740_991L;
   private static final int MAX_SCRIPT_BYTES = 16 * 1024;
   private static final long COMMAND_TIMEOUT_MILLIS = 5_000L;
   private static final List<String> LEASE_ARGUMENTS =
       List.of("schema", "token", "expectedRegionEpoch", "leaseTtlMs", "absoluteDeadlineMillis");
+  private static final List<String> BOUNDED_ACQUIRE_ARGUMENTS =
+      List.of(
+          "schema",
+          "token",
+          "expectedRegionEpoch",
+          "absoluteExpiryMillis",
+          "absoluteDeadlineMillis");
   private static final List<String> READ_ARGUMENTS =
       List.of("schema", "token", "expectedRegionEpoch");
   private static final List<RedisScriptDescriptor.KeySpec> EXPECTED_KEYS =
@@ -210,13 +219,15 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     String token = UUID.randomUUID().toString();
     LeaseGrant grant = new LeaseGrant(source, regionEpoch, token, ownerService, ownerInstance);
     long outcome =
-        execute(
-            CanonicalGameplayRegionLeaseRedisScriptContribution.ACQUIRE_ID,
-            CanonicalGameplayRegionLeaseRedisScriptContribution.ACQUIRE_PATH,
-            LEASE_ARGUMENTS,
-            grant,
-            ttlMillis,
-            true);
+        handoffClock == null
+            ? execute(
+                CanonicalGameplayRegionLeaseRedisScriptContribution.ACQUIRE_ID,
+                CanonicalGameplayRegionLeaseRedisScriptContribution.ACQUIRE_PATH,
+                LEASE_ARGUMENTS,
+                grant,
+                ttlMillis,
+                true)
+            : executeBoundedAcquire(grant, ttlMillis);
     if (outcome == 0L) throw unavailable();
     if (outcome != 1L && outcome != 2L) {
       throw unavailable(new IllegalStateException("Region lease acquire outcome was " + outcome));
@@ -352,17 +363,17 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       String loadedSha = await(() -> commands.scriptLoad(script), budget);
       if (!digest("SHA-1", script).equals(loadedSha)) throw unavailable();
       // Keep one translated cutoff across the probe, source rechecks, SQL claim and dispatch.
-      // The local claim gate comes from the same whole-millisecond remainder sent to Redis,
-      // less 1 ms for the discarded TIME fraction, measured from the TIME send instant. So it
-      // is never later than the Redis cutoff, and a later clock step cannot extend it.
+      // The local claim gate uses the earlier frozen command cutoff or lease expiry,
+      // less 1 ms for the discarded TIME fraction, measured from the TIME send instant.
       long timeSentNanos = System.nanoTime();
       long[] cutoff = redisCutoff(commands, budget);
       arguments[arguments.length - 1] = ascii(Long.toString(cutoff[0]));
       // Freeze the lease expiry at the same sampled Redis instant as the command cutoff.
       long leaseExpiry = Math.subtractExact(cutoff[0], Math.max(0L, cutoff[1] - ttlMillis));
       arguments[arguments.length - 3] = ascii(Long.toString(leaseExpiry));
+      long gateRemainingMillis = Math.min(cutoff[1], ttlMillis);
       long redisCutoffNanos =
-          timeSentNanos + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, cutoff[1] - 1L));
+          timeSentNanos + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, gateRemainingMillis - 1L));
       byte[][] probe = arguments.clone();
       probe[1] = ascii("PROBE");
       Long result =
@@ -1126,30 +1137,40 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       String readSchema) {
     RedisScriptDescriptor descriptor = requireDescriptor(scriptId, resourcePath, expectedArguments);
     byte[] source = scriptSource(descriptor);
-    byte[][] keys =
-        new byte[][] {
-          ascii(grant.key()),
-          ascii(
-              CanonicalGameplayRegionRedisKeys.meta(
-                  grant.source.tenantId(), grant.source.gameInstanceId(), grant.source.regionId()))
-        };
     byte[][] arguments = grant.arguments(includeTtl ? ttlMillis : null);
     if (readSchema != null) arguments[0] = ascii(readSchema);
     if (arguments.length != expectedArguments.size()) throw unavailable();
-    return executeInteger(source, keys, arguments, includeTtl);
+    return executeInteger(source, leaseKeys(grant), arguments, includeTtl);
+  }
+
+  private long executeBoundedAcquire(LeaseGrant grant, long ttlMillis) {
+    RedisScriptDescriptor descriptor =
+        requireDescriptor(
+            CanonicalGameplayRegionLeaseRedisScriptContribution.BOUNDED_ACQUIRE_ID,
+            CanonicalGameplayRegionLeaseRedisScriptContribution.BOUNDED_ACQUIRE_PATH,
+            BOUNDED_ACQUIRE_ARGUMENTS);
+    byte[][] arguments = {
+      ascii(BOUNDED_ACQUIRE_SCHEMA),
+      ascii(grant.token),
+      ascii(Long.toString(grant.regionEpoch)),
+      ascii("0"),
+      ascii("0")
+    };
+    return executeInteger(scriptSource(descriptor), leaseKeys(grant), arguments, true, ttlMillis);
+  }
+
+  private static byte[][] leaseKeys(LeaseGrant grant) {
+    return new byte[][] {
+      ascii(grant.key()),
+      ascii(
+          CanonicalGameplayRegionRedisKeys.meta(
+              grant.source.tenantId(), grant.source.gameInstanceId(), grant.source.regionId()))
+    };
   }
 
   private long executeInteger(
       byte[] script, byte[][] keys, byte[][] arguments, boolean hasDeadlineArgument) {
-    requireNoAmbientTransaction();
-    if (installationBudget != null) {
-      return executeInteger(script, keys, arguments, hasDeadlineArgument, installationBudget);
-    }
-    if (handoffClock != null) {
-      return withinHandoff(
-          budget -> executeInteger(script, keys, arguments, hasDeadlineArgument, budget));
-    }
-    return executeInteger(script, keys, arguments, false, null);
+    return executeInteger(script, keys, arguments, hasDeadlineArgument, 0L);
   }
 
   private long executeInteger(
@@ -1157,7 +1178,33 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       byte[][] keys,
       byte[][] arguments,
       boolean hasDeadlineArgument,
-      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+      long boundedAcquireTtlMillis) {
+    requireNoAmbientTransaction();
+    if (installationBudget != null) {
+      return executeInteger(
+          script,
+          keys,
+          arguments,
+          hasDeadlineArgument,
+          installationBudget,
+          boundedAcquireTtlMillis);
+    }
+    if (handoffClock != null) {
+      return withinHandoff(budget ->
+          executeInteger(
+              script, keys, arguments, hasDeadlineArgument, budget, boundedAcquireTtlMillis));
+    }
+    if (boundedAcquireTtlMillis != 0L) throw unavailable();
+    return executeInteger(script, keys, arguments, false, null, 0L);
+  }
+
+  private long executeInteger(
+      byte[] script,
+      byte[][] keys,
+      byte[][] arguments,
+      boolean hasDeadlineArgument,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
+      long boundedAcquireTtlMillis) {
     if (budget != null) budget.check();
     OwnedConnection connection = openConnection(budget);
     RuntimeException primary = null;
@@ -1176,15 +1223,25 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
         // The supplied legacy cutoff is a protocol limit, not a new operation budget.
         dispatchCutoff =
             suppliedCutoff == 0 ? cutoff : cutoff.withWallLimit(handoffClock, suppliedCutoff);
-        arguments[deadlineIndex] =
-            ascii(
-                Long.toString(
-                    dispatchCutoff.toRedisCutoffWithBudget(
-                        handoffClock,
-                        sampled ->
-                            redisTimeMillis(
-                                awaitTimeWithinHandoff(
-                                    commands::time, budget, sampled.toGrpcDeadline())))));
+        long[] redisNow = new long[1];
+        long redisDeadline =
+            dispatchCutoff.toRedisCutoffWithBudget(
+                handoffClock,
+                sampled -> {
+                  redisNow[0] =
+                      redisTimeMillis(
+                          awaitTimeWithinHandoff(commands::time, budget, sampled.toGrpcDeadline()));
+                  return redisNow[0];
+                });
+        arguments[deadlineIndex] = ascii(Long.toString(redisDeadline));
+        if (boundedAcquireTtlMillis > 0) {
+          if (redisNow[0] <= 0
+              || redisDeadline <= redisNow[0]
+              || redisDeadline > MAX_EXACT_REDIS_MILLIS) throw unavailable();
+          long expiry =
+              Math.min(redisDeadline, Math.addExact(redisNow[0], boundedAcquireTtlMillis));
+          arguments[deadlineIndex - 1] = ascii(Long.toString(expiry));
+        }
       } else {
         dispatchCutoff = null;
       }

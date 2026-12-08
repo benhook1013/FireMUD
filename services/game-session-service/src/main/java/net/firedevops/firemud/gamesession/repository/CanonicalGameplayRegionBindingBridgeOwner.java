@@ -146,9 +146,18 @@ final class CanonicalGameplayRegionBindingBridgeOwner {
     if (!sameReference(reference, afterReadbackReference)) throw unavailable();
     CanonicalGameplayRegionLeaseOwner.RegionBridgePreimage beforeAckPreimage =
         regionLeaseOwner.probeRegionSessionBinding(installation, afterReadbackReference);
-    if (!beforeReadbackPreimage.context().status().equals(beforeAckPreimage.context().status())) {
+    var beforeReadback = beforeReadbackPreimage.context();
+    var beforeAck = beforeAckPreimage.context();
+    if (!beforeReadback.source().equals(beforeAck.source())
+        || !beforeReadback.status().executorFence().equals(beforeAck.status().executorFence())
+        || !beforeReadback
+            .status()
+            .leaseTokenCorrelation()
+            .equals(beforeAck.status().leaseTokenCorrelation())) {
       throw unavailable();
     }
+    CanonicalGameplayRegionLeaseOwner.requireCurrentSuccessorOwnerStatus(
+        beforeReadback.source(), beforeReadback.status(), beforeAck.status());
     prepared =
         sqlPhaseRunner.run(
             SqlPhase.PREPARE,

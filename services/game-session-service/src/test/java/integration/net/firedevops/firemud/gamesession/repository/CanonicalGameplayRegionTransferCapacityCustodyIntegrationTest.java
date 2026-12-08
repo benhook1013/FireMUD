@@ -3141,7 +3141,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
   }
 
   private static boolean isLegacyFence(byte[][] values) {
-    return values.length == 19 && java.util.Arrays.equals(values[17], ascii("FENCE"));
+    return values.length == 21 && java.util.Arrays.equals(values[17], ascii("FENCE"));
   }
 
   @Test

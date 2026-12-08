@@ -685,6 +685,7 @@ final class CanonicalGameplayRegionLeaseOwner {
           transferFreshness,
           recoveringRetainedGrant ? handoffDeadline : installDeadline,
           admittedBudget,
+          recoveringRetainedGrant,
           reusingServingSuccessor);
     } catch (RuntimeException failure) {
       if (pending == null) throw failure;
@@ -1014,6 +1015,7 @@ final class CanonicalGameplayRegionLeaseOwner {
         transferFreshness,
         verificationDeadline,
         null,
+        installedForGrant,
         false);
   }
 
@@ -1038,6 +1040,7 @@ final class CanonicalGameplayRegionLeaseOwner {
       OperationDeadline transferFreshness,
       OperationDeadline handoffDeadline,
       CanonicalGameplayOriginalNewCapacityExecutionBudget admittedBudget,
+      boolean recoveringRetainedGrant,
       boolean readCommittedSuccessor) {
     CanonicalGameplayRegionLeaseRedisOwner handoffRedisOwner =
         transferOwner == null ? redisOwner : redisOwner.forHandoffDeadline(clock, handoffDeadline);
@@ -1120,9 +1123,22 @@ final class CanonicalGameplayRegionLeaseOwner {
     }
     // The final World/incarnation/SQL reads may outlive a short Redis lease. Recheck using
     // the same bounded owner and original deadline; never return a stale installation grant.
-    handoffRedisOwner.requireCurrent(grant);
-    handoffRedisOwner.verifyInitializedTimeline(
+    var finalRedisOwner = handoffRedisOwner;
+    OperationDeadline retainedGrantDeadline = null;
+    // Only a bounded transfer owner can return a conservative live-grant expiry. A compatibility
+    // first-owner recovery has no handoff deadline and keeps the exact live-grant read.
+    if (recoveringRetainedGrant && transferOwner != null) {
+      retainedGrantDeadline = handoffRedisOwner.requireCurrentDeadline(grant);
+      if (transferFreshness != null) {
+        retainedGrantDeadline = retainedGrantDeadline.withLimit(transferFreshness);
+      }
+      finalRedisOwner = handoffRedisOwner.withGrantDeadline(clock, retainedGrantDeadline);
+    } else {
+      handoffRedisOwner.requireCurrent(grant);
+    }
+    finalRedisOwner.verifyInitializedTimeline(
         grant, preparation, finalStatus.lastCommittedTickId());
+    requireLiveTransferFreshness(retainedGrantDeadline);
     requireLiveTransferFreshness(handoffDeadline);
     requireLiveTransferFreshness(transferFreshness);
     return new Installation(
@@ -1133,7 +1149,7 @@ final class CanonicalGameplayRegionLeaseOwner {
         incarnation,
         preparation,
         grant,
-        installed,
+        finalStatus,
         completedTransfer);
   }
 
@@ -1403,6 +1419,7 @@ final class CanonicalGameplayRegionLeaseOwner {
               null,
               budget.deadline(),
               budget,
+              true,
               true);
           budget.checkIncludingWallCutoff();
           return null;

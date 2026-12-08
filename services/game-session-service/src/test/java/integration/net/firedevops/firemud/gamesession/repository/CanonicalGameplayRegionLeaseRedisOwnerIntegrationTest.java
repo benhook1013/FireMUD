@@ -325,11 +325,11 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         var grant = boundedOwner.acquire(source, 7L, Duration.ofSeconds(30), identity("bounded"));
         long remainingLeaseMillis = redis.admin().pttl(leaseKey);
         assertThat(remainingLeaseMillis).isPositive().isLessThanOrEqualTo(handoffMillis);
-        // The acquired lease never outlives the cutoff sent with acquisition.
+        // The requested lease is longer than the handoff, so the frozen expiry equals its cutoff.
         long acquireCutoff = cutoffs.get(cutoffs.size() - 1);
         // Millisecond truncation of TIME and the remaining budget can shift it by a few ms.
         assertThat(acquireCutoff).isBetween(redisBefore + 1, redisBefore + handoffMillis + 5);
-        assertThat(redis.admin().pexpiretime(leaseKey)).isLessThanOrEqualTo(acquireCutoff);
+        assertThat(redis.admin().pexpiretime(leaseKey)).isEqualTo(acquireCutoff);
         byte[] token = redis.admin().get(leaseKey);
         assertThat(token).isNotNull();
 
