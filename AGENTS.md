@@ -33,6 +33,7 @@ This is the always-on guidance for AI agents working in FireMUD. It states inten
 - Once the human picks a workstream, keep going through its clear next steps (implementation, validation, PR publication, review fixes) without checking in at each step. An explicit pause or stop wins: finish only the in-progress step, or the boundary the human states, and start nothing new (including pushes, PR publication and review requests) until resumed; an immediate stop finishes nothing more.
 - Match process to risk. Do not build ledgers, audit suites, or extra review machinery for small changes.
 - Add a test only for behaviour no existing test covers, and prefer extending an existing (often table-driven) test over a near-copy. Keep new tests fast, and say so in the PR when one is slow.
+- Fix what would hurt in normal use. Anything else: say why it doesn't matter and move on. This applies to any fix, and a question such as "is this legit?" asks for a judgement and report, not a fix.
 - Triage every review finding as Fix now, Route, or Reject under [PR lifecycle](design/developer-workflows/pr-lifecycle.md#finding-triage).
 
 ## Documentation
