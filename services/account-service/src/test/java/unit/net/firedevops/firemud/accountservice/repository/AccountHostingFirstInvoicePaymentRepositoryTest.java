@@ -854,6 +854,59 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     assertThat(f.commandClaimed).isTrue();
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void retainedSignedSuccessRefusesClaimAndFinalAuthorization(boolean retainedBeforeClaim) {
+    var f = new RenewalFixture();
+    var dispatch = f.repository.readDispatch(f.renew(), f.invoice.ownerAccountId());
+    f.signedSuccessRetained = retainedBeforeClaim;
+    if (retainedBeforeClaim) {
+      assertThatThrownBy(
+              () ->
+                  f.repository.claimCommand(
+                      dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET, TEST_BEARER_EXPIRY))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Exact current first-invoice owner/payment evidence refused");
+      assertThat(f.commandClaimed).isFalse();
+      return;
+    }
+    var claim =
+        f.repository.claimCommand(
+            dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET, TEST_BEARER_EXPIRY);
+    assertThat(claim.takePermission(dispatch)).isTrue();
+    f.signedSuccessRetained = true;
+    assertThatThrownBy(
+            () ->
+                f.repository.authorizeClaimedDispatch(
+                    dispatch,
+                    claim,
+                    f.invoice.ownerAccountId(),
+                    f.evidence,
+                    COMMAND_BUDGET,
+                    TEST_BEARER_EXPIRY))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Exact current first-invoice owner/payment evidence refused");
+    assertThat(f.commandClaimed).isTrue();
+  }
+
+  @Test
+  void retainedSignedSuccessRefusesFreshRenewalButKeepsExactReplay() {
+    var f = new RenewalFixture();
+    f.signedSuccessRetained = true;
+    assertThatThrownBy(f::renew)
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Exact current first-invoice owner/payment evidence refused");
+    assertThat(f.authorizations).isEmpty();
+
+    f.signedSuccessRetained = false;
+    var original = f.renew();
+    f.signedSuccessRetained = true;
+    var replay = f.renew();
+    assertThat(replay.authorizationRequestId()).isEqualTo(original.authorizationRequestId());
+    assertThat(replay.authorizationVersion()).isEqualTo(original.authorizationVersion());
+    assertThat(f.authorizations).hasSize(1);
+  }
+
   @Test
   void claimedDispatchRefusesBearerExpiredAtDatabaseReadback() {
     var f = new RenewalFixture();
@@ -1165,6 +1218,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     boolean originalConfirmationPresent = true;
     boolean operationFencePresent = true;
     boolean reservedInstrumentCurrent = true;
+    boolean signedSuccessRetained;
     Instant databaseClaimTime = NOW;
 
     RenewalFixture() {
@@ -1203,6 +1257,13 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
               false,
               base.capturedAt(),
               invoiceExpiresAt);
+      Record signedSuccess = mock(Record.class);
+      when(signedSuccess.get(0, Boolean.class)).thenAnswer(ignored -> signedSuccessRetained);
+      when(dsl.fetchSingle(
+              "SELECT account_first_invoice_signed_success_retained(?, ?)",
+              invoice.paymentIntentId(),
+              invoice.livemode()))
+          .thenReturn(signedSuccess);
       repository = spy(new AccountHostingFirstInvoicePaymentRepository(dsl, intents, clock));
       when(clock.instant()).thenReturn(NOW);
       doReturn(invoice)

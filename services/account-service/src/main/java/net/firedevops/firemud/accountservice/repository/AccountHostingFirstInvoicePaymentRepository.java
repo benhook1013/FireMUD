@@ -365,6 +365,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || !retained
             .providerSubscriptionId()
             .equals(row.get("provider_subscription_id", String.class))) throw refused();
+    requireNoRetainedSignedSuccess(retained);
     requireBillingInvoiceUnexpired(retained);
   }
 
@@ -509,6 +510,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       if (context.expectedAuthorizationVersion() != 0L) throw refused();
       if (fence == null) {
         if (original != null || currentAuthorizationVersion != 0L) throw refused();
+        requireNoRetainedSignedSuccess(invoice);
         dsl.execute(
             "INSERT INTO subscription_first_invoice_operation_fences (subscription_id, request_id, account_uuid, tuple_digest, "
                 + "expected_row_version, invoice_expires_at, reauthentication_evidence_id, binding_digest) "
@@ -720,6 +722,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     if (authorizationVersion(subscriptionId) != 0L) throw refused();
     requireCurrentReservedInstrument(invoice);
     intents.lockForLifecycle(invoice.creationRequestId(), expectedVersion);
+    requireNoRetainedSignedSuccess(invoice);
     Instant validUntil =
         earlier(
             invoice.expiresAt(),
@@ -826,6 +829,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || context.expectedRowVersion() != expectedVersion
         || !context.tupleDigest().equals(acceptedTupleDigest)) throw refused();
     requireCurrentReservedInstrument(invoice);
+    requireNoRetainedSignedSuccess(invoice);
     Instant validUntil =
         earlier(
             invoice.expiresAt(),
@@ -1090,6 +1094,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || dispatch.authorizationVersion() != auth.get("authorization_version", Long.class)
         || dispatch.authorizationVersion() != authorizationVersion(invoice.subscriptionId())
         || !dispatch.validUntil().equals(validUntil)) throw refused();
+    requireNoRetainedSignedSuccess(invoice);
     // Sample database wall time once under the owner fence. Use that exact instant for
     // both the claim journal and the authorization/bearer transport budget.
     // Fresh authorization is still required at the final dispatch guard.
@@ -1166,6 +1171,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     validateHandoffAuthorization(dispatch, actor, evidence);
     intents.lockForFirstInvoiceCommand(
         dispatch.invoice().creationRequestId(), dispatch.expectedRowVersion());
+    requireNoRetainedSignedSuccess(dispatch.invoice());
     Instant authorizedAt = requireClaimTransportAvailable(dispatch, claim, actor, transportBudget);
     if (!authorizedAt.isBefore(bearerExpiresAt)) throw new VerificationException();
     if (!authorizedAt.plus(transportBudget).isBefore(bearerExpiresAt)) {
@@ -1371,6 +1377,21 @@ public final class AccountHostingFirstInvoicePaymentRepository {
   }
 
   public record SignedClassification(ConfirmationDispatch candidate, boolean reconciliationOnly) {}
+
+  /**
+   * Keeps fresh local authority behind signed intake. Call only after locking the owner.
+   * The volatile database function takes the exact intent lock, then checks the retained
+   * success under a fresh READ COMMITTED snapshot; intake takes that same intent lock.
+   */
+  private void requireNoRetainedSignedSuccess(AccountHostingFirstInvoicePayment invoice) {
+    Boolean retained =
+        dsl.fetchSingle(
+                "SELECT account_first_invoice_signed_success_retained(?, ?)",
+                invoice.paymentIntentId(),
+                invoice.livemode())
+            .get(0, Boolean.class);
+    if (!Boolean.FALSE.equals(retained)) throw refused();
+  }
 
   /** Read-only status evidence; does not establish paid provider readback or fulfillment. */
   public boolean hasQualifyingSignedSuccessIntake(
