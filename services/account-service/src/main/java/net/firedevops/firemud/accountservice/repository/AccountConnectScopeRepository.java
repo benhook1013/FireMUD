@@ -218,6 +218,27 @@ public class AccountConnectScopeRepository {
     }
   }
 
+  /** Uses the same database clock as the consumer of an issued scope. */
+  public Instant canonicalIssuanceTime() {
+    requireWritableOwnerTransaction();
+    return AccountTenantCapacityRepository.databaseNow(dsl);
+  }
+
+  /** Selects the Account pair to lock; the later full scope read still verifies authority. */
+  @Transactional(propagation = Propagation.MANDATORY)
+  public boolean matchesCanonicalLockScope(String connectScopeId, UUID accountId, UUID tenantId) {
+    requireWritableOwnerTransaction();
+    requireCanonicalDependencies();
+    return dsl.fetchOne(
+            "SELECT 1 FROM account_connect_scope_records WHERE scope_token_hash = ? "
+                + "AND scope_digest_version = 2 AND target_class = 'PUBLIC_PRODUCTION' "
+                + "AND account_uuid = ? AND tenant_uuid = ?",
+            AccountJoinDigest.tokenHash(connectScopeId),
+            accountId,
+            tenantId)
+        != null;
+  }
+
   /** Resolves v2 only from a bearer whose exact immutable owner evidence is persisted. */
   @Transactional(propagation = Propagation.MANDATORY)
   public Optional<CanonicalJoinScopeV2> findCanonical(String connectScopeId) {

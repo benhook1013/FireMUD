@@ -1,6 +1,7 @@
 package net.firedevops.firemud.gamesession.repository;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
@@ -81,10 +82,22 @@ final class CanonicalGameplayCapacityEvidenceBudget {
         != null) throw unavailable();
     // Match Account's durable timestamp precision. Historical exact charges above don't use
     // current evidence, and a stale uncharged request cannot consume a new slot.
+    var evidence = request.evidence();
+    // Account's translated cutoff is for its own PostgreSQL clock. For a new-format paid
+    // evaluation, capture this database's time before measuring the remaining caller window.
+    var databaseNow =
+        evidence.hasSeparatePaidDeadline()
+            ? tx.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant()
+            : null;
     var now = clock.instant();
-    if (now.isBefore(request.evidence().evaluatedAt().truncatedTo(ChronoUnit.MICROS))
-        || !now.isBefore(request.evidence().expiresAt().truncatedTo(ChronoUnit.MICROS)))
-      throw unavailable();
+    var applicationExpiry = evidence.applicationExpiresAt().truncatedTo(ChronoUnit.MICROS);
+    if (now.isBefore(evidence.evaluatedAt().truncatedTo(ChronoUnit.MICROS))
+        || !now.isBefore(applicationExpiry)) throw unavailable();
+    var chargeExpiry = applicationExpiry;
+    if (databaseNow != null && databaseNow.isBefore(now)) {
+      chargeExpiry =
+          databaseNow.plus(Duration.between(now, applicationExpiry)).truncatedTo(ChronoUnit.MICROS);
+    }
     // A fresh charge needs one slot. Retire at most one expired positively unsent
     // charge in the tenant, even if its original region owner has since moved.
     tx.execute(
@@ -114,8 +127,7 @@ final class CanonicalGameplayCapacityEvidenceBudget {
               candidateDigest,
               selected.instanceId(),
               selected.fence(),
-              OffsetDateTime.ofInstant(
-                  request.evidence().expiresAt().truncatedTo(ChronoUnit.MICROS), ZoneOffset.UTC));
+              OffsetDateTime.ofInstant(chargeExpiry, ZoneOffset.UTC));
       if (inserted != 1) throw unavailable();
       return null;
     } catch (DataAccessException failure) {

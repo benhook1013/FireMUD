@@ -16,6 +16,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import io.grpc.protobuf.StatusProto;
@@ -23,6 +24,7 @@ import io.grpc.stub.StreamObserver;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLTimeoutException;
+import java.sql.Types;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -33,6 +35,8 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.stream.Stream;
 import javax.sql.DataSource;
+import javax.sql.rowset.RowSetMetaDataImpl;
+import javax.sql.rowset.RowSetProvider;
 import net.firedevops.firemud.account.v1.ReadPlayerAdmissionEntitlementResponse;
 import net.firedevops.firemud.accountservice.client.CanonicalGameplayAdmissionDecisionReadClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver;
@@ -62,6 +66,7 @@ import net.firedevops.firemud.accountservice.repository.AccountSubscriptionInten
 import net.firedevops.firemud.accountservice.repository.AccountTenantAuthorityEventRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantAuthorityEventRepository.SourceKind;
 import net.firedevops.firemud.accountservice.repository.AccountTenantAuthorityEventRepository.SourceSelection;
+import net.firedevops.firemud.accountservice.repository.AccountTenantCapacityRepository;
 import net.firedevops.firemud.accountservice.security.AccountPlayerAdmissionEntitlementWorkloadGuard;
 import net.firedevops.firemud.accountservice.service.AccountPlayerAdmissionEntitlementOwner;
 import net.firedevops.firemud.accountservice.service.AccountPlayerAdmissionEntitlementOwner.Request;
@@ -113,6 +118,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 class AccountPlayerAdmissionEntitlementOwnerTest {
   private static final UUID ACCOUNT = UUID.fromString("11111111-1111-4111-8111-111111111111");
   private static final UUID TENANT = UUID.fromString("22222222-2222-4222-8222-222222222222");
+  private static final UUID BILLING_OWNER = UUID.fromString("00000000-0000-4000-8000-000000000001");
   private static final String ISSUER = "firemud-account-service";
   private static final String PEER = "spiffe://firemud/ns/prod/sa/game-session-service";
   private static final String PREFIX = "account:auth-authority:v1:";
@@ -123,6 +129,7 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
   void clearTransactionFlags() {
     TransactionSynchronizationManager.setActualTransactionActive(false);
     TransactionSynchronizationManager.setCurrentTransactionReadOnly(false);
+    TransactionSynchronizationManager.setCurrentTransactionIsolationLevel(null);
   }
 
   @Test
@@ -164,7 +171,8 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
     assertThat(binding.get("playableStateScope")).isEqualTo("SHARED");
     assertThat(binding.get("characterCreationPolicy")).isEqualTo("PRESEEDED_ONLY");
     assertThat(value.toString()).doesNotContain("controlled-token", f.scope.connectScopeId());
-    assertThat(f.transactions.events).containsExactly("begin", "commit", "begin", "commit");
+    assertThat(f.transactions.events)
+        .containsExactly("begin", "commit", "begin", "commit", "begin", "commit");
     verifyNoInteractions(f.hosting, f.observer);
   }
 
@@ -205,6 +213,7 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
           assertThat(source.eventDigest()).startsWith("sha256:");
         });
     var order = inOrder(f.accounts, f.issuances, f.memberships, f.scopes, f.demos);
+    order.verify(f.scopes).matchesCanonicalLockScope(f.scope.connectScopeId(), ACCOUNT, TENANT);
     order.verify(f.accounts).findByAccountUuidForUpdate(ACCOUNT);
     order.verify(f.issuances).readCurrentCommittedCandidateByJti(f.identity.tokenJti());
     order.verify(f.memberships).readCurrent(ACCOUNT, TENANT);
@@ -223,6 +232,157 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
             Arguments.of(Status.ACTIVE, 10L, 10L, true)));
   }
 
+  @Test
+  void capacityEvidenceFreshnessUsesDatabaseTimeWhenApplicationClockTrails() throws Exception {
+    Fixture f = new Fixture(true);
+    f.time.set(NOW.minusSeconds(1));
+    f.databaseTime.set(NOW);
+
+    var value = f.owner.evaluate(f.request, "controlled-token");
+
+    assertThat(value.evaluatedAt()).isEqualTo(NOW);
+    assertThat(value.evaluatedAt()).isAfter(f.time.get());
+  }
+
+  @Test
+  void capacityCaptureRejectsConnectScopeExpiredAtDatabaseStamp() throws Exception {
+    Fixture f = new Fixture(false);
+    f.databaseTime.set(NOW.plusSeconds(60));
+
+    assertThatThrownBy(() -> f.owner.evaluate(f.request, "controlled-token"))
+        .isInstanceOf(AccountPlayerAdmissionEntitlementOwner.SourceUnavailableException.class)
+        .hasMessage("ENTITLEMENT_UNAVAILABLE: current player source evidence is unavailable")
+        .hasNoCause();
+    assertThat(f.retainedCapacity).isEmpty();
+    assertThat(f.transactions.events).containsExactly("begin", "commit", "begin", "rollback");
+  }
+
+  @Test
+  void capacityCaptureRejectsDelegationExpiredAtDatabaseStamp() throws Exception {
+    Instant callerDeadline = NOW.plusSeconds(30);
+    Fixture f = new Fixture(false, "SHARED", callerDeadline);
+    f.databaseTime.set(callerDeadline);
+
+    assertThatThrownBy(() -> f.owner.evaluate(f.request, "controlled-token"))
+        .isInstanceOf(AccountPlayerAdmissionEntitlementOwner.SourceUnavailableException.class)
+        .hasMessage("ENTITLEMENT_UNAVAILABLE: current player source evidence is unavailable")
+        .hasNoCause();
+    assertThat(f.retainedCapacity).isEmpty();
+    assertThat(f.transactions.events).containsExactly("begin", "commit", "begin", "rollback");
+  }
+
+  @Test
+  void capacityCaptureRejectsPaidReceiptExpiredAtDatabaseStamp() throws Exception {
+    Fixture f = new Fixture(true);
+    when(f.sources.readCurrentSourceSelection(TENANT))
+        .thenReturn(new SourceSelection(SourceKind.PAID_HOSTING, f.tenantEvent));
+    var fence = mock(ReadFence.class);
+    var observed = mock(StripeHostingSubscriptionObserver.ObservedSubscription.class);
+    when(f.hosting.prepareCurrentRead(TENANT)).thenReturn(fence);
+    when(f.observer.observe(fence.binding())).thenReturn(observed);
+    var receipt = f.receipt(Status.ACTIVE);
+    receipt =
+        new AccountHostingSubscriptionCurrentReceipt(
+            receipt.current(),
+            receipt.receiptRequestId(),
+            receipt.subscriptionStatus(),
+            receipt.gameplayAvailable(),
+            receipt.allowPublicJoin(),
+            receipt.allowNewGameplayBindings(),
+            receipt.allowNewInstanceStarts(),
+            receipt.entitlementVersion(),
+            receipt.tenantBillingSequence(),
+            receipt.billingEventId(),
+            receipt.billingEventDigest(),
+            receipt.tenantAuthorityEvent(),
+            receipt.rawProviderStatus(),
+            receipt.currentPeriodStart(),
+            receipt.currentPeriodEnd(),
+            receipt.cancelAtPeriodEnd(),
+            receipt.cancelAt(),
+            receipt.cutoffAt(),
+            receipt.evaluatedAt(),
+            NOW.plusSeconds(1));
+    when(f.hosting.readCurrent(fence, observed)).thenReturn(receipt);
+    f.databaseTime.set(NOW.plusSeconds(1));
+
+    assertThatThrownBy(() -> f.owner.evaluate(f.request, "controlled-token"))
+        .isInstanceOf(AccountPlayerAdmissionEntitlementOwner.SourceUnavailableException.class)
+        .hasMessage("ENTITLEMENT_UNAVAILABLE: current player source evidence is unavailable")
+        .hasNoCause();
+    assertThat(f.retainedCapacity).isEmpty();
+    assertThat(f.transactions.events)
+        .containsExactly("begin", "commit", "begin", "commit", "begin", "rollback");
+  }
+
+  @Test
+  void paidEvaluationRetainsOriginalAndTranslatedCutoffsWhenDatabaseTrails() throws Exception {
+    Fixture f = new Fixture(true);
+    var fence = mock(ReadFence.class);
+    var observed = mock(StripeHostingSubscriptionObserver.ObservedSubscription.class);
+    when(f.sources.readCurrentSourceSelection(TENANT))
+        .thenReturn(new SourceSelection(SourceKind.PAID_HOSTING, f.tenantEvent));
+    when(f.hosting.prepareCurrentRead(TENANT)).thenReturn(fence);
+    when(f.observer.observe(fence.binding())).thenReturn(observed);
+    var originalCutoff = NOW.plusSeconds(60).plusNanos(123_789);
+    var receipt = f.receipt(Status.ACTIVE, originalCutoff);
+    when(f.hosting.readCurrent(fence, observed)).thenReturn(receipt);
+    f.time.set(NOW.plusSeconds(12));
+    f.databaseTime.set(NOW);
+
+    var value = f.owner.evaluate(f.request, "controlled-token");
+
+    var sources = (Map<?, ?>) value.fields().get("sourceReferences");
+    assertThat(sources.get("paidReceiptValidUntil")).isEqualTo(originalCutoff.toString());
+    assertThat(sources.get("paidReceiptDatabaseValidUntil"))
+        .isEqualTo(originalCutoff.minusSeconds(12).toString());
+    assertThat(value.evaluatedAt()).isEqualTo(NOW);
+    var evaluation = f.retainedCapacity.get(value.fields().get("evaluationIdentity"));
+    assertThat(evaluation.get("canonical_evidence", byte[].class))
+        .containsExactly(value.canonicalBytes());
+    assertThat(evaluation.get("original_paid_cutoff", java.time.OffsetDateTime.class))
+        .isEqualTo(NOW.plusSeconds(60).plusNanos(123_000).atOffset(java.time.ZoneOffset.UTC));
+
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    var repository = new AccountTenantCapacityRepository(f.dsl);
+    repository.retainPlayerEvaluation(value, originalCutoff);
+    assertThatThrownBy(
+            () -> repository.retainPlayerEvaluation(value, originalCutoff.plusSeconds(1)))
+        .isInstanceOf(AccountTenantCapacityRepository.CapacityException.class);
+    assertThat(f.retainedCapacity).hasSize(1);
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {1, 2})
+  void paidCaptureFailsWhenOriginalAppReceiptExpiresDuringDatabaseRead(int expiringRead)
+      throws Exception {
+    Fixture f = new Fixture(true);
+    var fence = mock(ReadFence.class);
+    var observed = mock(StripeHostingSubscriptionObserver.ObservedSubscription.class);
+    when(f.sources.readCurrentSourceSelection(TENANT))
+        .thenReturn(new SourceSelection(SourceKind.PAID_HOSTING, f.tenantEvent));
+    when(f.hosting.prepareCurrentRead(TENANT)).thenReturn(fence);
+    when(f.observer.observe(fence.binding())).thenReturn(observed);
+    var receipt = f.receipt(Status.ACTIVE, NOW.plusSeconds(5));
+    when(f.hosting.readCurrent(fence, observed)).thenReturn(receipt);
+    var dbReads = new java.util.concurrent.atomic.AtomicInteger();
+    var stamp = mock(org.jooq.Record.class);
+    when(stamp.get("observed_at", java.time.OffsetDateTime.class))
+        .thenReturn(AccountTenantCapacityRepository.at(NOW));
+    when(f.dsl.fetchSingle("SELECT clock_timestamp() AS observed_at"))
+        .thenAnswer(invocation -> {
+          if (dbReads.incrementAndGet() == expiringRead) f.time.set(NOW.plusSeconds(5));
+          return stamp;
+        });
+
+    assertThatThrownBy(() -> f.owner.evaluate(f.request, "controlled-token"))
+        .isInstanceOf(AccountPlayerAdmissionEntitlementOwner.SourceUnavailableException.class);
+    assertThat(dbReads).hasValue(expiringRead);
+    if (expiringRead == 1) {
+      assertThat(f.retainedCapacity).isEmpty();
+    }
+  }
+
   @ParameterizedTest
   @MethodSource("paidReceiptCutoffs")
   void paidReadRunsProviderOutsideSqlThenCapturesCurrentReceiptAndPlayerInFinalTransaction(
@@ -239,17 +399,24 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
     when(f.hosting.prepareCurrentRead(TENANT))
         .thenAnswer(invocation -> {
           assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+          assertThat(f.accountLocks)
+              .containsExactly(BILLING_OWNER, ACCOUNT, BILLING_OWNER, ACCOUNT);
           return fence;
         });
     when(f.observer.observe(fence.binding()))
         .thenAnswer(invocation -> {
           assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+          assertThat(f.accountLocks)
+              .containsExactly(BILLING_OWNER, ACCOUNT, BILLING_OWNER, ACCOUNT);
           return observed;
         });
     Instant paidReceiptCutoff = NOW.plusSeconds(receiptLifetimeSeconds);
     when(f.hosting.readCurrent(fence, observed))
         .thenAnswer(invocation -> {
           assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+          assertThat(f.accountLocks)
+              .containsExactly(
+                  BILLING_OWNER, ACCOUNT, BILLING_OWNER, ACCOUNT, BILLING_OWNER, ACCOUNT);
           return f.receipt(status, paidReceiptCutoff);
         });
     if (receiptLifetimeSeconds == evaluationLifetimeSeconds) {
@@ -259,7 +426,7 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
               f.time.set(
                   reachesReceiptCutoffAtCommit
                       ? paidReceiptCutoff
-                      : paidReceiptCutoff.minusMillis(1));
+                      : paidReceiptCutoff.minusSeconds(2));
     }
     if (reachesReceiptCutoffAtCommit) {
       assertThat(Instant.parse(f.scope.connectScopeExpiresAt())).isAfter(paidReceiptCutoff);
@@ -268,8 +435,12 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
       assertThatThrownBy(() -> f.owner.evaluate(f.request, "controlled-token"))
           .isExactlyInstanceOf(
               AccountPlayerAdmissionEntitlementOwner.SourceUnavailableException.class);
+      assertThat(f.retainedCapacity.values())
+          .extracting(row -> AccountTenantCapacityRepository.time(row, "expires_at"))
+          .containsExactly(paidReceiptCutoff);
       assertThat(f.transactions.events)
-          .containsExactly("begin", "commit", "begin", "commit", "begin", "commit");
+          .containsExactly(
+              "begin", "commit", "begin", "commit", "begin", "commit", "begin", "commit");
       return;
     }
     var value = f.owner.evaluate(f.request, "controlled-token");
@@ -297,12 +468,15 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
         .containsEntry("allowNewGameplayBindings", available && status != Status.GRACE)
         .containsEntry("allowNewInstanceStarts", available && status != Status.GRACE);
     assertThat(f.transactions.events)
-        .containsExactly("begin", "commit", "begin", "commit", "begin", "commit");
-    var order = inOrder(f.observer, f.accounts, f.hosting);
+        .containsExactly(
+            "begin", "commit", "begin", "commit", "begin", "commit", "begin", "commit");
+    var order = inOrder(f.hosting, f.observer, f.accounts, f.issuances, f.memberships);
     order.verify(f.hosting).prepareCurrentRead(TENANT);
     order.verify(f.observer).observe(fence.binding());
-    order.verify(f.accounts).findByAccountUuidForUpdate(ACCOUNT);
     order.verify(f.hosting).readCurrent(fence, observed);
+    order.verify(f.accounts).findByAccountUuidForUpdate(ACCOUNT);
+    order.verify(f.issuances).readCurrentCommittedCandidateByJti(f.identity.tokenJti());
+    order.verify(f.memberships).readCurrent(ACCOUNT, TENANT);
   }
 
   @ParameterizedTest
@@ -366,14 +540,30 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
     Fixture f = new Fixture(false);
     var dataSource = mock(DataSource.class);
     var connection = mock(Connection.class);
-    try (var statement = mock(PreparedStatement.class)) {
+    try (var statement = mock(PreparedStatement.class);
+        var lookup = mock(PreparedStatement.class);
+        var noBillingOwner = RowSetProvider.newFactory().createCachedRowSet()) {
+      var columns = new RowSetMetaDataImpl();
+      columns.setColumnCount(1);
+      columns.setColumnName(1, "owner_account_uuid");
+      columns.setColumnLabel(1, "owner_account_uuid");
+      columns.setColumnType(1, Types.OTHER);
+      columns.setColumnTypeName(1, "uuid");
+      noBillingOwner.setMetaData(columns);
+      when(lookup.execute()).thenReturn(true);
+      when(lookup.getResultSet()).thenReturn(noBillingOwner);
       when(dataSource.getConnection()).thenReturn(connection);
       when(connection.getAutoCommit()).thenReturn(true, false);
       when(connection.getTransactionIsolation())
           .thenReturn(Connection.TRANSACTION_READ_COMMITTED, Connection.TRANSACTION_SERIALIZABLE);
       when(connection.prepareStatement(anyString()))
           .thenAnswer(invocation -> {
-            assertThat(invocation.getArgument(0, String.class)).endsWith("for update");
+            String sql = invocation.getArgument(0, String.class);
+            if (sql.equals(
+                "SELECT owner_account_uuid FROM account_tenant_billing_owners WHERE tenant_uuid = ?"))
+              return lookup;
+            assertThat(sql)
+                .isEqualTo("SELECT account_uuid FROM accounts WHERE account_uuid = ? FOR UPDATE");
             return statement;
           });
       when(statement.execute()).thenThrow(new SQLTimeoutException("Controlled timeout", "57014"));
@@ -400,19 +590,15 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
       assertThatThrownBy(() -> owner.evaluate(f.request, "controlled-token"))
           .isExactlyInstanceOf(DataAccessException.class)
           .hasRootCauseExactlyInstanceOf(SQLTimeoutException.class);
+      verify(lookup).execute();
       verify(statement).execute();
       verify(statement).close();
       verify(statement).setQueryTimeout(intThat(seconds -> seconds > 0 && seconds <= 5));
       verify(connection).rollback();
+      verify(f.scopes).matchesCanonicalLockScope(f.scope.connectScopeId(), ACCOUNT, TENANT);
+      verifyNoMoreInteractions(f.scopes);
       verifyNoInteractions(
-          f.issuances,
-          f.memberships,
-          f.scopes,
-          f.hosting,
-          f.observer,
-          f.demos,
-          f.sources,
-          f.targets);
+          f.issuances, f.memberships, f.hosting, f.observer, f.demos, f.sources, f.targets);
     }
   }
 
@@ -487,7 +673,9 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
         .thenReturn(Optional.empty());
     assertThatThrownBy(() -> f.owner.evaluate(f.request, "controlled-token"))
         .hasMessageContaining("ENTITLEMENT_UNAVAILABLE");
-    verifyNoInteractions(f.memberships, f.scopes, f.demos, f.hosting, f.observer);
+    verify(f.scopes).matchesCanonicalLockScope(f.scope.connectScopeId(), ACCOUNT, TENANT);
+    verifyNoMoreInteractions(f.scopes);
+    verifyNoInteractions(f.memberships, f.demos, f.hosting, f.observer, f.sources, f.targets);
     assertThat(f.transactions.events).containsExactly("begin", "rollback");
   }
 
@@ -510,6 +698,61 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
     assertThatThrownBy(() -> f.owner.evaluate(f.request, "controlled-token"))
         .hasMessageContaining("ENTITLEMENT_UNAVAILABLE");
     verifyNoInteractions(f.demos);
+  }
+
+  @Test
+  void callerDeadlineExpiresDuringFinalClockCommit() throws Exception {
+    Instant callerDeadline = NOW.plusSeconds(30);
+    Fixture f = new Fixture(false, "SHARED", callerDeadline);
+    assertThat(callerDeadline).isBefore(Instant.parse(f.scope.connectScopeExpiresAt()));
+    f.transactions.afterThirdCommit = () -> f.time.set(callerDeadline);
+    assertThatThrownBy(() -> f.owner.evaluate(f.request, "controlled-token"))
+        .hasMessageContaining("ENTITLEMENT_UNAVAILABLE");
+    assertThat(f.transactions.events)
+        .containsExactly("begin", "commit", "begin", "commit", "begin", "commit");
+  }
+
+  @Test
+  void finalDatabaseSampleRefusesEvidenceAtRetainedCapacityExpiry() throws Exception {
+    Fixture f = new Fixture(false);
+    Instant capacityDeadline = NOW.plusSeconds(15);
+    assertThat(Instant.parse(f.scope.connectScopeExpiresAt())).isAfter(capacityDeadline);
+    assertThat(Instant.ofEpochSecond(f.identity.expiresAtEpochSecond())).isAfter(capacityDeadline);
+    f.transactions.afterSecondCommit = () -> f.databaseTime.set(capacityDeadline);
+
+    assertThatThrownBy(() -> f.owner.evaluate(f.request, "controlled-token"))
+        .isInstanceOf(AccountPlayerAdmissionEntitlementOwner.SourceUnavailableException.class);
+    assertThat(f.retainedCapacity.values())
+        .extracting(row -> AccountTenantCapacityRepository.time(row, "expires_at"))
+        .containsExactly(capacityDeadline);
+    assertThat(f.transactions.events)
+        .containsExactly("begin", "commit", "begin", "commit", "begin", "commit");
+  }
+
+  @Test
+  void finalDatabaseSampleCanAgePastDelegationDeadlineBeforePublication() throws Exception {
+    Instant callerDeadline = NOW.plusSeconds(5);
+    Fixture f = new Fixture(false, "SHARED", callerDeadline);
+    f.transactions.afterSecondCommit = () -> f.databaseTime.set(callerDeadline.minusMillis(1));
+    f.transactions.afterThirdCommit =
+        () -> {
+          try {
+            assertThat(
+                    new java.util.concurrent.CountDownLatch(1)
+                        .await(10, java.util.concurrent.TimeUnit.MILLISECONDS))
+                .isFalse();
+          } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("The controlled commit wait was interrupted", interrupted);
+          }
+        };
+
+    assertThatThrownBy(() -> f.owner.evaluate(f.request, "controlled-token"))
+        .hasMessageContaining("ENTITLEMENT_UNAVAILABLE");
+    assertThat(f.time.get()).isBefore(callerDeadline);
+    assertThat(f.databaseTime.get()).isBefore(callerDeadline);
+    assertThat(f.transactions.events)
+        .containsExactly("begin", "commit", "begin", "commit", "begin", "commit");
   }
 
   @Test
@@ -979,6 +1222,7 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
 
   private static final class Fixture {
     private final AccountRepository accounts = mock(AccountRepository.class);
+    private final DSLContext dsl = mock(DSLContext.class);
     private final AccountGameplayAdmissionCallerVerifier callers =
         mock(AccountGameplayAdmissionCallerVerifier.class);
     private final AccountGameplayDelegationIssuanceRepository issuances =
@@ -997,27 +1241,18 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
     private final CanonicalGameplayAdmissionDecisionReadClient targets =
         mock(CanonicalGameplayAdmissionDecisionReadClient.class);
     private final RecordingTransactions transactions = new RecordingTransactions();
+    private final List<UUID> accountLocks = new ArrayList<>();
     private final Map<String, org.jooq.Record> retainedCapacity = new LinkedHashMap<>();
     private boolean refuseCapacityRetention;
     private boolean missingCapacityRetentionReadback;
     private final java.util.concurrent.atomic.AtomicReference<Instant> time =
         new java.util.concurrent.atomic.AtomicReference<>(NOW);
+    private final java.util.concurrent.atomic.AtomicReference<Instant> databaseTime =
+        new java.util.concurrent.atomic.AtomicReference<>(NOW);
     private final FreshTenantCreationEvidence source = source();
     private final TenantAuthorityEventV1Codec.Event tenantEvent = tenantEvent(source);
     private final CanonicalJoinScopeV2 scope;
-    private final AccountGameplayDelegationPendingIdentity identity =
-        new AccountGameplayDelegationPendingIdentity(
-            UUID.randomUUID(),
-            UUID.randomUUID(),
-            ACCOUNT,
-            PEER,
-            UUID.randomUUID(),
-            mock(AccountGameplayCredentialRequestBinding.class),
-            HASH,
-            UUID.randomUUID(),
-            NOW.minusSeconds(10).getEpochSecond(),
-            NOW.minusSeconds(10).getEpochSecond(),
-            NOW.plusSeconds(120).getEpochSecond());
+    private final AccountGameplayDelegationPendingIdentity identity;
     private final DemoTenantEntitlementSnapshot demo =
         new DemoTenantEntitlementSnapshot(
             TENANT,
@@ -1051,6 +1286,23 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
     }
 
     private Fixture(boolean exists, String stateScope) throws Exception {
+      this(exists, stateScope, NOW.plusSeconds(120));
+    }
+
+    private Fixture(boolean exists, String stateScope, Instant callerDeadline) throws Exception {
+      identity =
+          new AccountGameplayDelegationPendingIdentity(
+              UUID.randomUUID(),
+              UUID.randomUUID(),
+              ACCOUNT,
+              PEER,
+              UUID.randomUUID(),
+              mock(AccountGameplayCredentialRequestBinding.class),
+              HASH,
+              UUID.randomUUID(),
+              NOW.minusSeconds(10).getEpochSecond(),
+              NOW.minusSeconds(10).getEpochSecond(),
+              callerDeadline.getEpochSecond());
       scope =
           new CanonicalJoinScopeV2(
               "private-bearer-" + UUID.randomUUID(),
@@ -1086,7 +1338,8 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
               scope.connectScopeId(),
               PEER);
       controlledTarget(targets);
-      var dsl = mock(DSLContext.class);
+      when(scopes.matchesCanonicalLockScope(scope.connectScopeId(), ACCOUNT, TENANT))
+          .thenReturn(true);
       // Controlled retention content, not physical atomicity or Account source authentication.
       when(dsl.execute(anyString(), any(Object[].class)))
           .thenAnswer(invocation -> {
@@ -1120,11 +1373,30 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
       when(dsl.fetchOne(anyString(), any(Object[].class)))
           .thenAnswer(invocation -> {
             String sql = invocation.getArgument(0, String.class);
+            if (sql.startsWith("SELECT owner_account_uuid FROM account_tenant_billing_owners ")) {
+              var owner = mock(org.jooq.Record.class);
+              when(owner.get("owner_account_uuid", UUID.class)).thenReturn(BILLING_OWNER);
+              return owner;
+            }
+            if (sql.startsWith("SELECT account_uuid FROM accounts WHERE account_uuid = ?")) {
+              assertThat(sql).endsWith("FOR UPDATE");
+              Object[] values = (Object[]) invocation.getRawArguments()[1];
+              UUID accountId = (UUID) values[0];
+              accountLocks.add(accountId);
+              var accountLock = mock(org.jooq.Record.class);
+              when(accountLock.get("account_uuid", UUID.class)).thenReturn(accountId);
+              return accountLock;
+            }
             if (!sql.startsWith("SELECT * FROM account_tenant_capacity_evaluations "))
               throw new AssertionError(sql);
             Object[] values = (Object[]) invocation.getRawArguments()[1];
             return retainedCapacity.get((String) values[0]);
           });
+      var evaluationTime = mock(org.jooq.Record.class);
+      when(evaluationTime.get("observed_at", java.time.OffsetDateTime.class))
+          .thenAnswer(invocation -> AccountTenantCapacityRepository.at(databaseTime.get()));
+      when(dsl.fetchSingle("SELECT clock_timestamp() AS observed_at"))
+          .thenAnswer(invocation -> evaluationTime);
       var connection = mock(Connection.class);
       when(connection.getTransactionIsolation()).thenReturn(Connection.TRANSACTION_SERIALIZABLE);
       doAnswer(
@@ -1215,6 +1487,10 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
               TenantProvenanceKind.FRESH_GAME_DESIGN,
               source.operationId(),
               source.evidenceDigest()));
+    }
+
+    private AccountHostingSubscriptionCurrentReceipt receipt(Status status) {
+      return receipt(status, NOW.plusSeconds(60));
     }
 
     private AccountHostingSubscriptionCurrentReceipt receipt(Status status, Instant validUntil) {
@@ -1403,6 +1679,10 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
       }
       events.add("begin");
       TransactionSynchronizationManager.setActualTransactionActive(true);
+      if (definition != null) {
+        TransactionSynchronizationManager.setCurrentTransactionIsolationLevel(
+            definition.getIsolationLevel());
+      }
       return new SimpleTransactionStatus();
     }
 
@@ -1410,6 +1690,7 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
     public void commit(TransactionStatus status) {
       events.add("commit");
       TransactionSynchronizationManager.setActualTransactionActive(false);
+      TransactionSynchronizationManager.setCurrentTransactionIsolationLevel(null);
       if (events.size() == 4) afterSecondCommit.run();
       if (events.size() == 6) afterThirdCommit.run();
       if (failCommit && events.size() == 4)
@@ -1420,6 +1701,7 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
     public void rollback(TransactionStatus status) {
       events.add("rollback");
       TransactionSynchronizationManager.setActualTransactionActive(false);
+      TransactionSynchronizationManager.setCurrentTransactionIsolationLevel(null);
     }
   }
 }

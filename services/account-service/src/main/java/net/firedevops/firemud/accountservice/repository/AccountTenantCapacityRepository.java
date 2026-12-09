@@ -5,7 +5,6 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.Arrays;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -38,13 +37,12 @@ public final class AccountTenantCapacityRepository {
   }
 
   /** Called by the actual Account player evaluator before its final source transaction commits. */
-  public void retainPlayerEvaluation(RuntimePlayerAdmissionEntitlementEvidence source) {
-    retain(Evidence.player(source));
-  }
-
-  private void retain(Evidence evidence) {
+  public void retainPlayerEvaluation(
+      RuntimePlayerAdmissionEntitlementEvidence source, Instant originalPaidCutoff) {
     transaction();
-    Instant paidCutoff = originalPaidCutoff(evidence);
+    Evidence evidence = Evidence.player(source);
+    OffsetDateTime cutoff = originalPaidCutoff == null ? null : at(originalPaidCutoff);
+    requirePaidCutoff(evidence, cutoff);
     int inserted =
         dsl.execute(
             "INSERT INTO account_tenant_capacity_evaluations "
@@ -58,12 +56,44 @@ public final class AccountTenantCapacityRepository {
             evidence.canonicalBytes(),
             at(evidence.evaluatedAt()),
             at(evidence.expiresAt()),
-            paidCutoff == null ? null : at(paidCutoff));
+            cutoff);
     if (inserted != 0 && inserted != 1) throw unavailable();
-    requireRetained(evidence);
+    OffsetDateTime retained =
+        retainedEvaluation(evidence).get("original_paid_cutoff", OffsetDateTime.class);
+    if (!Objects.equals(toInstant(cutoff), toInstant(retained))) throw unavailable();
   }
 
+  /** Returns the retained application-clock cutoff. The caller must check evaluation freshness. */
   public Instant requireRetained(Evidence evidence) {
+    OffsetDateTime cutoff =
+        retainedEvaluation(evidence).get("original_paid_cutoff", OffsetDateTime.class);
+    if ("PAID_HOSTING".equals(evidence.fields().get("sourceKind"))
+        && cutoff == null
+        && !evidence.hasSeparatePaidDeadline()) {
+      throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
+    }
+    requirePaidCutoff(evidence, cutoff);
+    return toInstant(cutoff);
+  }
+
+  public Instant requireRetainedOriginalPaidCutoff(Evidence evidence) {
+    return requireRetained(evidence);
+  }
+
+  private static void requirePaidCutoff(Evidence evidence, OffsetDateTime cutoff) {
+    if ("PAID_HOSTING".equals(evidence.fields().get("sourceKind")) != (cutoff != null)
+        || (cutoff != null && cutoff.isBefore(at(evidence.expiresAt())))
+        || (evidence.hasSeparatePaidDeadline()
+            && !Objects.equals(
+                at(evidence.originalPaidReceiptDeadline()).toInstant(), toInstant(cutoff))))
+      throw unavailable();
+  }
+
+  private static Instant toInstant(OffsetDateTime value) {
+    return value == null ? null : value.toInstant();
+  }
+
+  private Record retainedEvaluation(Evidence evidence) {
     transaction();
     Record row =
         dsl.fetchOne(
@@ -83,24 +113,7 @@ public final class AccountTenantCapacityRepository {
             .expiresAt()
             .truncatedTo(java.time.temporal.ChronoUnit.MICROS)
             .equals(time(row, "expires_at"))) throw unavailable();
-    Instant paidCutoff = originalPaidCutoff(evidence);
-    OffsetDateTime retainedCutoff = row.get("original_paid_cutoff", OffsetDateTime.class);
-    if (paidCutoff != null && retainedCutoff == null) {
-      throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
-    }
-    if (!Objects.equals(
-        paidCutoff == null ? null : at(paidCutoff).toInstant(),
-        retainedCutoff == null ? null : retainedCutoff.toInstant())) {
-      throw unavailable();
-    }
-    return paidCutoff;
-  }
-
-  private static Instant originalPaidCutoff(Evidence evidence) {
-    var fields = evidence.fields();
-    if (!"PAID_HOSTING".equals(fields.get("sourceKind"))) return null;
-    var sources = (Map<?, ?>) fields.get("sourceReferences");
-    return Instant.parse((String) sources.get("paidReceiptValidUntil"));
+    return row;
   }
 
   /**
@@ -220,6 +233,12 @@ public final class AccountTenantCapacityRepository {
         || history.get("owner_readback", byte[].class) == null) throw conflict();
   }
 
+  /** Fresh database time, not the transaction-start timestamp or an injected application clock. */
+  public void requireFresh(Evidence evidence) {
+    if (retainedEvaluationExpired(evidence))
+      throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
+  }
+
   /**
    * Reads PostgreSQL wall time for evidence creation/freshness checks across application clocks.
    */
@@ -229,13 +248,15 @@ public final class AccountTenantCapacityRepository {
         "observed_at");
   }
 
-  /** The caller holds the usage lock; deferred validation rechecks the evaluation lifetime. */
+  /** Retains acceptance only after the locked quota check, in the same reservation transaction. */
   public Optional<Result> createWithLockedUsageIfQuotaAvailable(
       Request request, Record usage, Instant expiresAt) {
     long delta = Objects.requireNonNull(request.capacityDelta());
     long occupied = Math.addExact(number(usage, "held_units"), number(usage, "used_units"));
     if (delta > request.evidence().quota() - occupied) return Optional.empty();
+    if (retainedEvaluationExpired(request.evidence())) throw new PreAcceptanceExpiredException();
     new AccountCapacityOriginDecisionRepository(dsl).accept(request);
+    requireFresh(request.evidence());
     long held = Math.addExact(number(usage, "held_units"), delta);
     updateUsage(request, usage, held, number(usage, "used_units"));
     int created =
@@ -348,6 +369,13 @@ public final class AccountTenantCapacityRepository {
 
   public static CapacityException unavailable() {
     return new CapacityException(Failure.ENTITLEMENT_UNAVAILABLE);
+  }
+
+  /** An exact evaluation elapsed while no acceptance had yet been written. */
+  public static final class PreAcceptanceExpiredException extends IllegalStateException {
+    private PreAcceptanceExpiredException() {
+      super("Capacity evaluation expired before acceptance");
+    }
   }
 
   public static final class CapacityException extends IllegalStateException {

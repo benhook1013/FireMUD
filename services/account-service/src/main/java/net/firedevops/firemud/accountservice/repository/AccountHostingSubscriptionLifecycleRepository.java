@@ -1721,6 +1721,10 @@ public final class AccountHostingSubscriptionLifecycleRepository {
 
   /** Captures the locked current fence; it contains no gameplay permission and is not a receipt. */
   public ReadFence prepareCurrentRead(UUID tenantId) {
+    return prepareCurrentRead(tenantId, false);
+  }
+
+  ReadFence prepareCurrentRead(UUID tenantId, boolean captureObservationBounds) {
     requireTransaction();
     var candidate = intents.findCurrentByTenant(tenantId).orElseThrow();
     var current = intents.lockForLifecycle(candidate.creationRequestId(), candidate.rowVersion());
@@ -1758,12 +1762,19 @@ public final class AccountHostingSubscriptionLifecycleRepository {
     }
     tenantEvents.readHostingCheckpoint(tenantId, receipt.get("request_id", UUID.class));
     var original = intents.findCreation(current.creationRequestId()).orElseThrow();
+    UUID receiptId = receipt.get("request_id", UUID.class);
+    Duration observationLimit =
+        captureObservationBounds
+            ? retainedPolicy(operationForUpdateRead(receiptId)).maximumObservationAge()
+            : null;
     return new ReadFence(
         tenantId,
         current.creationRequestId(),
         current.rowVersion(),
-        receipt.get("request_id", UUID.class),
-        expected(original, current.providerSubscriptionId()));
+        receiptId,
+        expected(original, current.providerSubscriptionId()),
+        observationLimit,
+        captureObservationBounds ? instant(receipt, "valid_until") : null);
   }
 
   /**
@@ -1810,15 +1821,18 @@ public final class AccountHostingSubscriptionLifecycleRepository {
       throw new FenceRejectedException(
           "ENTITLEMENT_UNAVAILABLE: provider facts differ from the committed receipt");
     }
-    Instant evaluatedAt = clock.instant();
+    Instant preciseEvaluatedAt = clock.instant();
+    Instant evaluatedAt = preciseEvaluatedAt.truncatedTo(ChronoUnit.MICROS);
     var operationPolicy = retainedPolicy(operation);
     var decision =
         "canceled".equals(current.status())
                 && "incomplete_expired".equals(observed.providerStatus())
             ? operationPolicy.evaluateUnpaidCancellation(
-                observed, evaluatedAt, committedUnpaidInvoiceExpiry(current, receipt, operation))
+                observed,
+                preciseEvaluatedAt,
+                committedUnpaidInvoiceExpiry(current, receipt, operation))
             : operationPolicy.evaluate(
-                observed, evaluatedAt, nullableInstant(receipt, "past_due_since"));
+                observed, preciseEvaluatedAt, nullableInstant(receipt, "past_due_since"));
     if (!decision.resolved() || !decision.status().storageValue().equals(current.status())) {
       throw new FenceRejectedException(
           "ENTITLEMENT_UNAVAILABLE: lifecycle/period requires reconciliation");
@@ -1893,7 +1907,7 @@ public final class AccountHostingSubscriptionLifecycleRepository {
         observed.cancelAtPeriodEnd(),
         observed.cancelAt().orElse(null),
         nullableInstant(receipt, "cutoff_at"),
-        evaluatedAt.truncatedTo(ChronoUnit.MICROS),
+        evaluatedAt,
         decision.status() == Status.CANCELED
             ? decision.validUntil()
             : earlier(instant(receipt, "valid_until"), decision.validUntil()));
@@ -1905,14 +1919,32 @@ public final class AccountHostingSubscriptionLifecycleRepository {
     private final long version;
     private final UUID receiptId;
     private final ExpectedBinding binding;
+    private final Duration observationLimit;
+    private final Instant receiptValidUntil;
 
     private ReadFence(
-        UUID tenantId, UUID creationId, long version, UUID receiptId, ExpectedBinding binding) {
+        UUID tenantId,
+        UUID creationId,
+        long version,
+        UUID receiptId,
+        ExpectedBinding binding,
+        Duration observationLimit,
+        Instant receiptValidUntil) {
       this.tenantId = tenantId;
       this.creationId = creationId;
       this.version = version;
       this.receiptId = receiptId;
       this.binding = binding;
+      this.observationLimit = observationLimit;
+      this.receiptValidUntil = receiptValidUntil;
+    }
+
+    Duration observationLimit() {
+      return observationLimit;
+    }
+
+    Instant receiptValidUntil() {
+      return receiptValidUntil;
     }
 
     public ExpectedBinding binding() {
