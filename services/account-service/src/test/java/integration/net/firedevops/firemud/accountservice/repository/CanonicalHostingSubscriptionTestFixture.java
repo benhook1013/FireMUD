@@ -1148,7 +1148,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
             fixture.creation(), fixture.instrument(), fixture.providerId(), false, fixture.clock());
     long receivedSecond = fixture.clock().instant().getEpochSecond();
     String intent = transport.intent("succeeded");
-    if (!matchingIntent) intent = intent.replace(transport.intentId, "pi_unmapped_test_only");
+    if (!matchingIntent) intent = intent.replace(transport.intentId, "pi_unmappedTestOnly");
     String payload =
         transport.successEvent(
             matchingIntent ? "evt_match_" : "evt_unrelated_", receivedSecond, intent);

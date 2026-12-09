@@ -42,7 +42,7 @@ BEGIN
         WHERE NOT EXISTS (
             SELECT 1 FROM subscription_first_invoice_success_evidence success
             WHERE success.subscription_id = invoice.subscription_id
-                AND success.provider_event_id = inbox.provider_event_id
+                AND success.tuple_digest = invoice.tuple_digest
         ) AND NOT EXISTS (
             SELECT 1 FROM subscription_first_invoice_late_paid_conflicts conflict
             WHERE conflict.provider_event_id = inbox.provider_event_id
