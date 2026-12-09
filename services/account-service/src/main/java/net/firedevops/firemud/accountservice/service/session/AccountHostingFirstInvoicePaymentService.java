@@ -149,7 +149,7 @@ public final class AccountHostingFirstInvoicePaymentService {
               invoice.expiresAt(),
               confirmationRequestId,
               confirmationRequestId == null && "AWAITING_PAYMENT".equals(state)
-                  ? payments.openingRequestId(invoice, rowVersion)
+                  ? payments.preRowOriginalRequestId(subscriptionId, actor.accountId())
                   : null,
               payments.authorizationVersion(subscriptionId));
         });
@@ -169,7 +169,12 @@ public final class AccountHostingFirstInvoicePaymentService {
           return "OPERATOR_RECONCILIATION_REQUIRED";
         })
         .orElseGet(() -> {
-          if (canceled) return "CANCELED";
+          if (canceled) {
+            return confirmationRequestId != null
+                    && payments.hasReconciliationOnlySignedSuccessIntake(invoice)
+                ? "RECONCILING"
+                : "CANCELED";
+          }
           if ((confirmationRequestId != null
                   && payments.hasQualifyingSignedSuccessIntake(invoice, confirmationRequestId))
               || payments.hasReconciliationOnlySignedSuccessIntake(invoice)) {
@@ -281,7 +286,7 @@ public final class AccountHostingFirstInvoicePaymentService {
                       evidence);
               // The owner transaction must not retain consent under a bearer that elapsed while
               // waiting for the billing locks.
-              actors.requireCurrentOriginalToken(actor);
+              requireCurrentCheckoutBearer(actor);
               return consent;
             });
     return dispatch(bearer, prepared);
@@ -324,10 +329,19 @@ public final class AccountHostingFirstInvoicePaymentService {
                       evidence);
               // The owner transaction must not retain consent under a bearer that elapsed while
               // waiting for the billing locks.
-              actors.requireCurrentOriginalToken(actor);
+              requireCurrentCheckoutBearer(actor);
               return consent;
             });
     return dispatch(bearer, prepared);
+  }
+
+  private void requireCurrentCheckoutBearer(
+      AccountControlUiActorService.AccountAuthenticatedActor actor) {
+    try {
+      actors.requireCurrentOriginalToken(actor);
+    } catch (AccountControlUiActorService.OriginalAccountBearerTimeRefused expired) {
+      throw new VerificationException();
+    }
   }
 
   private void requireCompatibleBillingWindow(AccountRecentReauthenticationEvidence evidence) {
@@ -438,8 +452,16 @@ public final class AccountHostingFirstInvoicePaymentService {
                     dispatch.reauthenticationEvidenceId(),
                     actor.accountId(),
                     dispatch.authorizationRequestId());
-            payments.authorizeClaimedDispatch(
-                dispatch, claim, actor.accountId(), evidence, transportBudget, actor.expiresAt());
+            try {
+              payments.authorizeClaimedDispatch(
+                  dispatch, claim, actor.accountId(), evidence, transportBudget, actor.expiresAt());
+            } catch (ClaimTransportBudgetRefused billingRefusal) {
+              // Keep the exact billing witness when both deadlines were reached at its sample.
+              if (!billingRefusal.observedAtFor(claim).isBefore(actor.expiresAt())) {
+                concurrentBearerRefusal.set(new VerificationException());
+              }
+              throw billingRefusal;
+            }
             actors.requireCurrentOriginalToken(actor);
             return actor.expiresAt();
           });
@@ -733,7 +755,7 @@ public final class AccountHostingFirstInvoicePaymentService {
       String state,
       java.time.Instant expiresAt,
       UUID confirmationRequestId,
-      UUID openingRequestId,
+      UUID preRowOriginalRequestId,
       long authorizationVersion) {}
 
   public record Completion(String state, UUID requestId, String reason) {

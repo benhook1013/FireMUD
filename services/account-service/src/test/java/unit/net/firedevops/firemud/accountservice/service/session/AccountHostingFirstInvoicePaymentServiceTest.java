@@ -76,6 +76,35 @@ class AccountHostingFirstInvoicePaymentServiceTest {
       TransactionSynchronizationManager.clearSynchronization();
   }
 
+  @Test
+  void authenticatedOwnerReadExposesOnlyTheVerifiedOriginalReferenceWithoutRestoringProof() {
+    var invoice = signedCandidate().invoice();
+    var original = UUID.randomUUID();
+    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+    when(actor.accountId()).thenReturn(invoice.ownerAccountId());
+    when(actors.withCurrentAccount(eq("bearer"), any()))
+        .thenAnswer(
+            call -> {
+              java.util.function.Function<
+                      AccountControlUiActorService.AccountAuthenticatedActor, Object>
+                  action = call.getArgument(1);
+              return action.apply(actor);
+            });
+    when(payments.requireOwner(invoice.subscriptionId(), invoice.ownerAccountId()))
+        .thenReturn(invoice);
+    when(payments.ownerRowVersion(invoice.subscriptionId(), invoice.ownerAccountId()))
+        .thenReturn(3L);
+    when(payments.preRowOriginalRequestId(invoice.subscriptionId(), invoice.ownerAccountId()))
+        .thenReturn(original);
+    var view = service.describeOwner("bearer", invoice.subscriptionId());
+    assertThat(view.preRowOriginalRequestId()).isEqualTo(original);
+    assertThat(view.confirmationRequestId()).isNull();
+    assertThat(view.authorizationVersion()).isZero();
+    assertThat(view.expectedRowVersion()).isEqualTo(3);
+    assertThat(view.tupleDigest()).isEqualTo(invoice.digest());
+    verifyNoInteractions(reauthentication, provider, lifecycle, inbox, verifier);
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void initialFulfillmentAndReplayUseTheSameImmutableReceiptAfterAuthorityAdvance(
@@ -420,7 +449,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
 
     assertThat(status.state()).isEqualTo("RECONCILING");
     assertThat(status.confirmationRequestId()).isEqualTo(candidate.requestId());
-    assertThat(status.openingRequestId()).isNull();
+    assertThat(status.preRowOriginalRequestId()).isNull();
     verifyNoInteractions(inbox, reauthentication, provider, lifecycle);
   }
 
@@ -448,7 +477,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
 
     assertThat(status.state()).isEqualTo("RECONCILING");
     assertThat(status.confirmationRequestId()).isEqualTo(confirmationRequestId);
-    assertThat(status.openingRequestId()).isNull();
+    assertThat(status.preRowOriginalRequestId()).isNull();
     verifyNoInteractions(inbox, reauthentication, provider, lifecycle);
   }
 
@@ -497,19 +526,29 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(payments.hasCanceledCheckout(invoice)).thenReturn(true);
     var unprovedCancellation = service.describeOwner("bearer", subscriptionId);
     assertThat(unprovedCancellation.state()).isEqualTo("OPERATOR_RECONCILIATION_REQUIRED");
-    assertThat(unprovedCancellation.openingRequestId()).isNull();
+    assertThat(unprovedCancellation.preRowOriginalRequestId()).isNull();
     var canceled = service.describeOwner("bearer", subscriptionId);
     assertThat(canceled.state()).isEqualTo("CANCELED");
     assertThat(canceled.confirmationRequestId()).isEqualTo(confirmationId);
-    assertThat(canceled.openingRequestId()).isNull();
+    assertThat(canceled.preRowOriginalRequestId()).isNull();
 
     when(payments.retainedSuccess(subscriptionId)).thenReturn(Optional.empty());
     assertThat(service.describeOwner("bearer", subscriptionId).state()).isEqualTo("CANCELED");
+    when(payments.hasReconciliationOnlySignedSuccessIntake(invoice)).thenReturn(true);
+    var canceledWithRetainedIntake = service.describeOwner("bearer", subscriptionId);
+    assertThat(canceledWithRetainedIntake.state()).isEqualTo("RECONCILING");
+    assertThat(canceledWithRetainedIntake.confirmationRequestId()).isEqualTo(confirmationId);
+    assertThat(canceledWithRetainedIntake.preRowOriginalRequestId()).isNull();
     when(payments.hasRetainedLatePaidConflict(invoice, confirmationId)).thenReturn(true);
     var latePaidConflict = service.describeOwner("bearer", subscriptionId);
     assertThat(latePaidConflict.state()).isEqualTo("OPERATOR_RECONCILIATION_REQUIRED");
     assertThat(latePaidConflict.confirmationRequestId()).isEqualTo(confirmationId);
-    assertThat(latePaidConflict.openingRequestId()).isNull();
+    assertThat(latePaidConflict.preRowOriginalRequestId()).isNull();
+    when(payments.confirmationRequestId(subscriptionId)).thenReturn(null);
+    var canceledWithoutConfirmation = service.describeOwner("bearer", subscriptionId);
+    assertThat(canceledWithoutConfirmation.state()).isEqualTo("CANCELED");
+    assertThat(canceledWithoutConfirmation.confirmationRequestId()).isNull();
+    assertThat(canceledWithoutConfirmation.preRowOriginalRequestId()).isNull();
     verify(payments, times(2)).hasCommittedCancellationForPaidFailure(invoice, lifecycleRequestId);
     verifyNoInteractions(reauthentication, provider, lifecycle);
   }

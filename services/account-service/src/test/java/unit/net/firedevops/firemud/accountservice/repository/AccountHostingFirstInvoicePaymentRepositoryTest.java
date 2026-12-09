@@ -8,6 +8,7 @@ import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -40,6 +41,7 @@ import net.firedevops.firemud.accountservice.repository.AccountSubscriptionCreat
 import net.firedevops.firemud.accountservice.repository.AccountSubscriptionIntentRepository.FenceRejectedException;
 import net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationEvidence;
 import net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationPolicy;
+import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationException;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.junit.jupiter.api.AfterEach;
@@ -61,6 +63,114 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
   void clearTransactions() {
     TransactionSynchronizationManager.setActualTransactionActive(false);
     TransactionSynchronizationManager.setCurrentTransactionReadOnly(false);
+  }
+
+  @Test
+  void ownerReadRecoversOnlyTheExactPreRowIdentityEvenAfterExpiryWithoutMutation() {
+    var f = new OwnerReferenceFixture();
+    assertThat(f.read()).isEqualTo(f.original);
+    verify(f.repository).requireOwner(f.invoice.subscriptionId(), f.invoice.ownerAccountId());
+    verify(f.repository).requireAwaitingPayment(f.invoice, 3);
+    verify(f.dsl)
+        .fetchOne(
+            "SELECT * FROM subscription_first_invoice_operation_fences WHERE subscription_id = ? FOR UPDATE",
+            f.invoice.subscriptionId());
+    verify(f.dsl, never()).execute(anyString(), any(Object[].class));
+    f.fencePresent = false;
+    assertThat(f.read()).isNull();
+
+    f.fencePresent = true;
+    f.confirmation = UUID.randomUUID();
+    assertThat(f.read()).isNull();
+  }
+
+  @Test
+  void inconsistentExistingFenceCannotLookLikeAnAbsentOriginalOperation() {
+    for (var mismatch :
+        Map.<String, Object>of(
+                "subscription_id", UUID.randomUUID(),
+                "account_uuid", UUID.randomUUID(),
+                "tuple_digest", "sha256:" + "c".repeat(64),
+                "expected_row_version", 4L,
+                "invoice_expires_at", Instant.EPOCH.atOffset(java.time.ZoneOffset.UTC))
+            .entrySet()) {
+      var f = new OwnerReferenceFixture();
+      f.fields.put(mismatch.getKey(), mismatch.getValue());
+      assertThatThrownBy(f::read).isInstanceOf(IllegalStateException.class);
+    }
+    var missingIdentity = new OwnerReferenceFixture();
+    missingIdentity.fields.remove("request_id");
+    assertThatThrownBy(missingIdentity::read).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  void preRowReferenceRefusesAuthorizationDispatchOrCommandWithoutAConfirmation() {
+    var f = new OwnerReferenceFixture();
+    f.version = 1;
+    assertThatThrownBy(f::read).isInstanceOf(IllegalStateException.class);
+    f.version = 0;
+    f.dispatched = true;
+    assertThatThrownBy(f::read).isInstanceOf(IllegalStateException.class);
+    f.dispatched = false;
+    f.commandClaimed = true;
+    assertThatThrownBy(f::read).isInstanceOf(IllegalStateException.class);
+    f.fencePresent = false;
+    assertThatThrownBy(f::read).isInstanceOf(IllegalStateException.class);
+  }
+
+  private static final class OwnerReferenceFixture {
+    final DSLContext dsl = mock(DSLContext.class);
+    final AccountHostingFirstInvoicePayment invoice = invoice("in_exact", "pi_exact", 2400, "usd");
+    final UUID original = UUID.randomUUID();
+    final Map<String, Object> fields = new HashMap<>();
+    final AccountHostingFirstInvoicePaymentRepository repository;
+    UUID confirmation;
+    long version;
+    boolean fencePresent = true;
+    boolean dispatched;
+    boolean commandClaimed;
+
+    OwnerReferenceFixture() {
+      TransactionSynchronizationManager.setActualTransactionActive(true);
+      repository =
+          spy(
+              new AccountHostingFirstInvoicePaymentRepository(
+                  dsl,
+                  mock(AccountSubscriptionIntentRepository.class),
+                  Clock.fixed(invoice.expiresAt().plusSeconds(1), java.time.ZoneOffset.UTC)));
+      doReturn(invoice)
+          .when(repository)
+          .requireOwner(invoice.subscriptionId(), invoice.ownerAccountId());
+      doReturn(3L)
+          .when(repository)
+          .ownerRowVersion(invoice.subscriptionId(), invoice.ownerAccountId());
+      doAnswer(call -> confirmation)
+          .when(repository)
+          .confirmationRequestId(invoice.subscriptionId());
+      doAnswer(call -> version).when(repository).authorizationVersion(invoice.subscriptionId());
+      doNothing().when(repository).requireAwaitingPayment(invoice, 3);
+      fields.put("subscription_id", invoice.subscriptionId());
+      fields.put("request_id", original);
+      fields.put("account_uuid", invoice.ownerAccountId());
+      fields.put("tuple_digest", invoice.digest());
+      fields.put("expected_row_version", 3L);
+      fields.put("invoice_expires_at", invoice.expiresAt().atOffset(java.time.ZoneOffset.UTC));
+      Record fence = row(fields);
+      when(dsl.fetchOne(anyString(), any(Object[].class)))
+          .thenAnswer(
+              call -> {
+                String sql = call.getArgument(0);
+                if (sql.contains("operation_fences")) return fencePresent ? fence : null;
+                if (sql.contains("first_invoice_dispatches")) return dispatched ? fence : null;
+                if (sql.contains("first_invoice_command_claims"))
+                  return commandClaimed ? fence : null;
+                throw new AssertionError(sql);
+              });
+    }
+
+    UUID read() {
+      return repository.preRowOriginalRequestId(invoice.subscriptionId(), invoice.ownerAccountId());
+    }
   }
 
   @Test
@@ -744,6 +854,59 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     assertThat(f.commandClaimed).isTrue();
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void retainedSignedSuccessRefusesClaimAndFinalAuthorization(boolean retainedBeforeClaim) {
+    var f = new RenewalFixture();
+    var dispatch = f.repository.readDispatch(f.renew(), f.invoice.ownerAccountId());
+    f.signedSuccessRetained = retainedBeforeClaim;
+    if (retainedBeforeClaim) {
+      assertThatThrownBy(
+              () ->
+                  f.repository.claimCommand(
+                      dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET, TEST_BEARER_EXPIRY))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Exact current first-invoice owner/payment evidence refused");
+      assertThat(f.commandClaimed).isFalse();
+      return;
+    }
+    var claim =
+        f.repository.claimCommand(
+            dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET, TEST_BEARER_EXPIRY);
+    assertThat(claim.takePermission(dispatch)).isTrue();
+    f.signedSuccessRetained = true;
+    assertThatThrownBy(
+            () ->
+                f.repository.authorizeClaimedDispatch(
+                    dispatch,
+                    claim,
+                    f.invoice.ownerAccountId(),
+                    f.evidence,
+                    COMMAND_BUDGET,
+                    TEST_BEARER_EXPIRY))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Exact current first-invoice owner/payment evidence refused");
+    assertThat(f.commandClaimed).isTrue();
+  }
+
+  @Test
+  void retainedSignedSuccessRefusesFreshRenewalButKeepsExactReplay() {
+    var f = new RenewalFixture();
+    f.signedSuccessRetained = true;
+    assertThatThrownBy(f::renew)
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Exact current first-invoice owner/payment evidence refused");
+    assertThat(f.authorizations).isEmpty();
+
+    f.signedSuccessRetained = false;
+    var original = f.renew();
+    f.signedSuccessRetained = true;
+    var replay = f.renew();
+    assertThat(replay.authorizationRequestId()).isEqualTo(original.authorizationRequestId());
+    assertThat(replay.authorizationVersion()).isEqualTo(original.authorizationVersion());
+    assertThat(f.authorizations).hasSize(1);
+  }
+
   @Test
   void claimedDispatchRefusesBearerExpiredAtDatabaseReadback() {
     var f = new RenewalFixture();
@@ -763,9 +926,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                 f.evidence,
                 COMMAND_BUDGET,
                 bearerExpiry))
-        .isInstanceOfSatisfying(
-            ClaimBearerBudgetRefused.class, refusal -> refusal.requireClaim(claim))
-        .hasMessage("The original bearer lacks the required confirmation transport window");
+        .isInstanceOf(VerificationException.class);
     assertThat(f.commandClaimed).isTrue();
   }
 
@@ -1057,6 +1218,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     boolean originalConfirmationPresent = true;
     boolean operationFencePresent = true;
     boolean reservedInstrumentCurrent = true;
+    boolean signedSuccessRetained;
     Instant databaseClaimTime = NOW;
 
     RenewalFixture() {
@@ -1095,6 +1257,13 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
               false,
               base.capturedAt(),
               invoiceExpiresAt);
+      Record signedSuccess = mock(Record.class);
+      when(signedSuccess.get(0, Boolean.class)).thenAnswer(ignored -> signedSuccessRetained);
+      when(dsl.fetchSingle(
+              "SELECT account_first_invoice_signed_success_retained(?, ?)",
+              invoice.paymentIntentId(),
+              invoice.livemode()))
+          .thenReturn(signedSuccess);
       repository = spy(new AccountHostingFirstInvoicePaymentRepository(dsl, intents, clock));
       when(clock.instant()).thenReturn(NOW);
       doReturn(invoice)
