@@ -82,6 +82,19 @@ public class AccountEmailLoginChallengeRepository {
     }
   }
 
+  /** Confirms consumption of the exact challenge despite concurrent expired-row cleanup. */
+  public boolean consumeCurrent(AccountEmailLoginChallenge entity) {
+    return entity != null
+        && entity.getId() != null
+        && dsl.deleteFrom(ACCOUNT_EMAIL_LOGIN_CHALLENGE)
+                .where(ACCOUNT_EMAIL_LOGIN_CHALLENGE.ID.eq(entity.getId()))
+                .and(ACCOUNT_EMAIL_LOGIN_CHALLENGE.ACCOUNT_ID.eq(entity.getAccountId()))
+                .and(ACCOUNT_EMAIL_LOGIN_CHALLENGE.CODE_HASH.eq(entity.getCodeHash()))
+                .and(ACCOUNT_EMAIL_LOGIN_CHALLENGE.EXPIRES_AT.eq(entity.getExpiresAt()))
+                .execute()
+            == 1;
+  }
+
   /** Deletes at most {@code batchSize} expired rows in deterministic expiry/id order. */
   public int deleteExpired(LocalDateTime capturedNow, int batchSize) {
     return JooqAccountRepositorySupport.deleteExpired(

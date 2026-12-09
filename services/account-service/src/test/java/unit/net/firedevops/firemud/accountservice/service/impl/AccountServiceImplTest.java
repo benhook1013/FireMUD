@@ -688,6 +688,9 @@ class AccountServiceImplTest {
     current.setUpdatedAt(java.time.LocalDateTime.now());
     when(accountEmailLoginChallengeRepository.tryLockAccountChallenge(account.getId()))
         .thenReturn(true);
+    if (active) {
+      when(accountEmailLoginChallengeRepository.consumeCurrent(current)).thenReturn(true);
+    }
 
     TransactionSynchronizationManager.setActualTransactionActive(true);
     try {
@@ -704,10 +707,10 @@ class AccountServiceImplTest {
       TransactionSynchronizationManager.clear();
     }
     if (active) {
-      verify(accountEmailLoginChallengeRepository).delete(current);
+      verify(accountEmailLoginChallengeRepository).consumeCurrent(current);
     } else {
       verify(accountEmailLoginChallengeRepository, never())
-          .delete(org.mockito.ArgumentMatchers.any());
+          .consumeCurrent(org.mockito.ArgumentMatchers.any());
     }
     verify(accountEmailLoginChallengeRepository, never()).save(org.mockito.ArgumentMatchers.any());
   }

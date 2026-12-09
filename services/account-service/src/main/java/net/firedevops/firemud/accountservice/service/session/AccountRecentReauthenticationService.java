@@ -29,6 +29,7 @@ import net.firedevops.firemud.accountservice.service.exception.AuthenticationExc
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl.BillingPrimaryVerification;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl.ControlUiPrimaryIdentity;
+import net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose;
 import net.firedevops.firemud.common.EmailCanonicalization;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -125,7 +126,13 @@ public final class AccountRecentReauthenticationService {
                             actor.accountId(),
                             request.creationOperationId);
                     bind.accept(evidence);
-                    requireCurrentEvidence(evidence);
+                    Instant validatedAt = requireCurrentEvidence(evidence);
+                    var billing = evidence.billingContext();
+                    if (billing.authorizationPurpose()
+                            == BillingAuthorizationPurpose.PRE_ROW_RENEWAL
+                        && !validatedAt.isBefore(billing.invoiceExpiresAt())) {
+                      throw unavailable();
+                    }
                     actors.requireCurrentOriginalToken(actor);
                   }
                   return attempt;

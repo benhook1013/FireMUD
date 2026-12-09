@@ -656,7 +656,7 @@ public final class AccountHostingSubscriptionLifecycleRepository {
     }
     Objects.requireNonNull(captured);
     if (captured.replayResult() != null) return captured.replayResult();
-    Instant evaluated = now();
+    Instant evaluated = clock.instant();
     if (!(result instanceof ObservedSubscription observed)
         || observed.readStartedAt().isBefore(captured.capturedAt)
         || !captured.meetsReadCutoff(observed.readStartedAt())
@@ -1107,7 +1107,10 @@ public final class AccountHostingSubscriptionLifecycleRepository {
     if (requireProvisioningCancellation && !provisioningCancellation) {
       throw new FenceRejectedException("Retained provisioning cancellation is required");
     }
-    Instant now = now();
+    // Provider observations and policy use the full clock sample; durable timestamps use
+    // microseconds.
+    Instant evaluatedAt = clock.instant();
+    Instant now = evaluatedAt.truncatedTo(ChronoUnit.MICROS);
     Record attempt =
         dsl.fetchOne(
             "SELECT * FROM subscription_lifecycle_attempts WHERE attempt_id = ?",
@@ -1143,12 +1146,13 @@ public final class AccountHostingSubscriptionLifecycleRepository {
       if (!(result instanceof ObservedSubscription observed)) {
         throw new FenceRejectedException("Fresh exact terminal unpaid SDK evidence is required");
       }
-      decision = operationPolicy.evaluateUnpaidCancellation(observed, now, unpaidInvoiceExpiry);
+      decision =
+          operationPolicy.evaluateUnpaidCancellation(observed, evaluatedAt, unpaidInvoiceExpiry);
       if (decision.status() != Status.CANCELED) {
         throw new FenceRejectedException("Fresh exact terminal unpaid SDK evidence is required");
       }
     } else {
-      decision = operationPolicy.evaluate(result, now, origin);
+      decision = operationPolicy.evaluate(result, evaluatedAt, origin);
     }
     byte[] observation = AccountHostingSubscriptionLifecycleEvidence.observation(result);
     String observationDigest = AccountHostingSubscriptionLifecycleEvidence.digest(observation);
@@ -1806,7 +1810,7 @@ public final class AccountHostingSubscriptionLifecycleRepository {
       throw new FenceRejectedException(
           "ENTITLEMENT_UNAVAILABLE: provider facts differ from the committed receipt");
     }
-    Instant evaluatedAt = now();
+    Instant evaluatedAt = clock.instant();
     var operationPolicy = retainedPolicy(operation);
     var decision =
         "canceled".equals(current.status())

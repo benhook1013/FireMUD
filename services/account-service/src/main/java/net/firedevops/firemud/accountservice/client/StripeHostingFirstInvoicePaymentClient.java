@@ -455,6 +455,11 @@ public final class StripeHostingFirstInvoicePaymentClient {
               && (paid || (purpose == InvoiceReadPurpose.SIGNED_SUCCESS && unpaidOpen)));
     } else {
       require(unpaidOpen);
+      if (purpose == InvoiceReadPurpose.ALLOW_UNASSIGNED && preConfirmation(intent.getStatus())) {
+        require(
+            !"paid".equals(payment.getStatus())
+                && (payment.getAmountPaid() == null || payment.getAmountPaid() == 0L));
+      }
       if (purpose == InvoiceReadPurpose.SIGNED_SUCCESS
           || (purpose == InvoiceReadPurpose.ALLOW_UNASSIGNED
               && preConfirmation(intent.getStatus()))) {
