@@ -212,6 +212,8 @@ public final class StripeHostingFirstInvoicePaymentClient {
     if (payment == null) throw refused();
     require(
         Boolean.TRUE.equals(payment.getIsDefault())
+            && !"paid".equals(payment.getStatus())
+            && (payment.getAmountPaid() == null || payment.getAmountPaid() == 0L)
             && payment.getPayment() != null
             && "payment_intent".equals(payment.getPayment().getType())
             && expected.paymentIntentId().equals(payment.getPayment().getPaymentIntent()));
@@ -283,7 +285,9 @@ public final class StripeHostingFirstInvoicePaymentClient {
             && Long.valueOf(dispatch.invoice().amount()).equals(intent.getAmount())
             && dispatch.invoice().currency().equals(intent.getCurrency()));
     if (preConfirmation(intent.getStatus())) {
-      require(preConfirmation(read.observation().status()));
+      require(
+          preConfirmation(read.observation().status())
+              && Long.valueOf(0).equals(intent.getAmountReceived()));
       if (read.unassigned()) {
         requireUnassignedReplaySubscription(dispatch);
         return Handoff.authorizedNotConfirmed();
@@ -451,7 +455,9 @@ public final class StripeHostingFirstInvoicePaymentClient {
               && (paid || (purpose == InvoiceReadPurpose.SIGNED_SUCCESS && unpaidOpen)));
     } else {
       require(unpaidOpen);
-      if (purpose == InvoiceReadPurpose.SIGNED_SUCCESS) {
+      if (purpose == InvoiceReadPurpose.SIGNED_SUCCESS
+          || (purpose == InvoiceReadPurpose.ALLOW_UNASSIGNED
+              && preConfirmation(intent.getStatus()))) {
         require(Long.valueOf(0).equals(intent.getAmountReceived()));
       }
     }

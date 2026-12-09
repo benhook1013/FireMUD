@@ -10,11 +10,14 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.BearerExpiredBeforePost;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.Handoff;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.NoSendBeforePost;
+import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused;
+import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.SignedPaymentRead;
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
@@ -353,6 +356,9 @@ public final class AccountHostingFirstInvoicePaymentService {
               return payments.readDispatch(prepared, actor.accountId());
             });
     outsideSql();
+    // The provider callback may translate a same-claim billing refusal into a
+    // no-send witness. Preserve the bearer failure for this invocation only.
+    var concurrentBearerRefusal = new AtomicReference<VerificationException>();
     try {
       Handoff handoff =
           provider.confirm(
@@ -376,7 +382,7 @@ public final class AccountHostingFirstInvoicePaymentService {
                             provider.confirmationTransportBudget(),
                             actor.expiresAt());
                       }),
-              claim -> authorizeDispatch(bearer, dispatch, claim));
+              claim -> authorizeDispatch(bearer, dispatch, claim, concurrentBearerRefusal));
       if (handoff.clientSecret() != null) {
         Instant bearerExpiry =
             actors.withCurrentAccount(
@@ -407,6 +413,8 @@ public final class AccountHostingFirstInvoicePaymentService {
       throw new VerificationException();
     } catch (NoSendBeforePost observation) {
       boolean retained = retainOriginalNoSendObservation(observation);
+      var bearerRefusal = concurrentBearerRefusal.get();
+      if (bearerRefusal != null) throw bearerRefusal;
       if (retained) {
         return Handoff.authorizedNotConfirmed();
       }
@@ -417,7 +425,8 @@ public final class AccountHostingFirstInvoicePaymentService {
   private Instant authorizeDispatch(
       String bearer,
       AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch dispatch,
-      AccountHostingFirstInvoicePaymentRepository.CommandClaim claim) {
+      AccountHostingFirstInvoicePaymentRepository.CommandClaim claim,
+      AtomicReference<VerificationException> concurrentBearerRefusal) {
     var transportBudget = provider.confirmationTransportBudget();
     try {
       return actors.withCurrentAccount(
@@ -445,6 +454,9 @@ public final class AccountHostingFirstInvoicePaymentService {
             payments.requireClaimTransportAvailable(
                 dispatch, claim, dispatch.invoice().ownerAccountId(), transportBudget));
       } catch (ClaimTransportBudgetRefused exactRefusal) {
+        if (authorizationRefusal instanceof VerificationException bearerRefusal) {
+          concurrentBearerRefusal.set(bearerRefusal);
+        }
         throw exactRefusal;
       } catch (RuntimeException unprovenExpiry) {
         authorizationRefusal.addSuppressed(unprovenExpiry);
@@ -556,11 +568,27 @@ public final class AccountHostingFirstInvoicePaymentService {
                       .filter(success -> success.lifecycleRequestId().equals(lifecycleRequestId))
                       .isPresent()));
       if (!retained) {
-        var read = provider.observeSignedPayment(candidate.invoice());
-        if (read == StripeHostingFirstInvoicePaymentClient.SignedPaymentRead.Pending.OPEN_INVOICE) {
+        SignedPaymentRead read;
+        try {
+          read = provider.observeSignedPayment(candidate.invoice());
+        } catch (StripeException | ProviderEvidenceRefused readFailure) {
+          UUID concurrentlyRetainedConflict;
+          try {
+            concurrentlyRetainedConflict =
+                transaction.execute(status -> payments.retainedSignedConflictRequestId(event));
+          } catch (RuntimeException recoveryFailure) {
+            readFailure.addSuppressed(recoveryFailure);
+            throw readFailure;
+          }
+          if (concurrentlyRetainedConflict != null) {
+            return new Completion("OPERATOR_RECONCILIATION_REQUIRED", concurrentlyRetainedConflict);
+          }
+          throw readFailure;
+        }
+        if (read == SignedPaymentRead.Pending.OPEN_INVOICE) {
           return new Completion("RECONCILING", candidate.requestId(), "FIRST_INVOICE_STILL_OPEN");
         }
-        var paid = (StripeHostingFirstInvoicePaymentClient.SignedPaymentRead.Paid) read;
+        var paid = (SignedPaymentRead.Paid) read;
         var signed = retainOriginalSignedObservation(event, paid.observation());
         if (signed.latePaidConflict()) {
           return new Completion("OPERATOR_RECONCILIATION_REQUIRED", candidate.requestId());
@@ -632,13 +660,13 @@ public final class AccountHostingFirstInvoicePaymentService {
       String message) {
     Duration remaining =
         MAX_OBSERVATION_CLOCK_WAIT.minusNanos(monotonicTime.getAsLong() - startedAt);
-    if (remaining.isPositive() && delay.compareTo(remaining) > 0) {
+    if (remaining.isPositive() && delay.compareTo(remaining) >= 0) {
       // The database sampled before its transaction returned. Refresh the same observation
       // once before refusing, without assuming its clock advanced like the monotonic clock.
       delay = Objects.requireNonNull(resample.get());
       remaining = MAX_OBSERVATION_CLOCK_WAIT.minusNanos(monotonicTime.getAsLong() - startedAt);
     }
-    if (!remaining.isPositive() || delay.compareTo(remaining) > 0) {
+    if (!remaining.isPositive() || delay.compareTo(remaining) >= 0) {
       throw new IllegalStateException(message);
     }
     return delay;

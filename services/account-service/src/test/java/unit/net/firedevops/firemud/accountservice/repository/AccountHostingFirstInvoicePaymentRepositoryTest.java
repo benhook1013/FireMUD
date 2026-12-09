@@ -225,9 +225,10 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     var receiptTimes =
         Map.of(
             "evt_019", providerSecond.plusNanos(200_000_000),
-            "evt_027", providerSecond.plusNanos(700_000_000),
+            "evt_027", providerSecond.plusSeconds(1).plusNanos(200_000_000),
             "evt_062", providerSecond.plusNanos(700_000_000),
-            "evt_063", providerSecond.plusNanos(700_000_000));
+            "evt_063", providerSecond.plusNanos(700_000_000),
+            "evt_064", providerSecond.plusNanos(700_000_000));
     List<List<Object>> boundLookups = new ArrayList<>();
     when(dsl.fetchOne(anyString(), any(Object[].class)))
         .thenAnswer(call -> {
@@ -283,7 +284,14 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
         .isEqualTo(
             new AccountHostingFirstInvoicePaymentRepository.SignedClassification(null, true));
 
-    var exact = repository.classifySignedEvent(signedPaymentIntentEvent("evt_027", "pi_exact"));
+    // A receipt after consent cannot qualify a success created in the consent second.
+    assertThat(repository.classifySignedEvent(signedPaymentIntentEvent("evt_064", "pi_exact")))
+        .isEqualTo(
+            new AccountHostingFirstInvoicePaymentRepository.SignedClassification(null, true));
+
+    var laterSuccess = signedPaymentIntentEvent("evt_027", "pi_exact");
+    when(laterSuccess.eventCreatedAtEpochSeconds()).thenReturn(providerSecond.toEpochSecond() + 1);
+    var exact = repository.classifySignedEvent(laterSuccess);
     assertThat(exact.reconciliationOnly()).isFalse();
     assertThat(exact.candidate()).isNotNull();
     assertThat(exact.candidate().requestId()).isEqualTo(requestId);
@@ -302,6 +310,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
             List.of("evt_041", "pi_exact"),
             List.of("evt_062", "pi_exact"),
             List.of("evt_063", "pi_exact"),
+            List.of("evt_064", "pi_exact"),
             List.of("evt_027", "pi_exact"),
             List.of("evt_041", "pi_renewal"),
             List.of("evt_052", "pi_unrelated"));

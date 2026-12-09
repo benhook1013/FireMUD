@@ -624,6 +624,9 @@ public final class AccountHostingSubscriptionLifecycleRepository {
     var current = intents.lockForLifecycle(creationId, expectedVersion);
     ExpectedBinding binding = expected(original, providerId);
     var invoice = requireUnpaidFirstInvoice(current, binding);
+    if (hasRetainedFirstInvoiceSuccess(current.subscriptionId())) {
+      throw new FenceRejectedException("Exact unpaid first invoice is required for cancellation");
+    }
     var claim = cancellationClaim(current.subscriptionId());
     if (links(current.subscriptionId()).get("lifecycle_inflight_request_id") != null) {
       throw new FenceRejectedException("Another lifecycle request owns the current fence");
@@ -873,6 +876,10 @@ public final class AccountHostingSubscriptionLifecycleRepository {
         var invoice = requireUnpaidFirstInvoice(current, expected(original, providerId));
         if (!invoice.digest().equals(cancellation.invoice.digest())) {
           throw new FenceRejectedException("First-invoice cancellation evidence changed");
+        }
+        if (hasRetainedFirstInvoiceSuccess(current.subscriptionId())) {
+          return new Preparation(
+              requestId, null, null, Outcome.RECONCILING, "UNPAID_CANCELLATION_UNCONFIRMED", 0);
         }
         if (cancellation.claim == null) {
           if (Boolean.TRUE.equals(
@@ -1447,15 +1454,18 @@ public final class AccountHostingSubscriptionLifecycleRepository {
         || !binding.providerPaymentMethodId().equals(invoice.providerPaymentMethodId())
         || !binding.providerPriceId().equals(invoice.providerPriceId())
         || binding.expectedQuantity() != invoice.providerQuantity()
-        || binding.livemode() != invoice.livemode()
-        || dsl.fetchOne(
-                "SELECT 1 FROM subscription_first_invoice_success_evidence WHERE subscription_id = ?",
-                current.subscriptionId())
-            != null) {
+        || binding.livemode() != invoice.livemode()) {
       throw new FenceRejectedException("Exact unpaid first invoice is required for cancellation");
     }
     payments.requireAwaitingPayment(invoice, current.rowVersion());
     return invoice;
+  }
+
+  private boolean hasRetainedFirstInvoiceSuccess(UUID subscriptionId) {
+    return dsl.fetchOne(
+            "SELECT 1 FROM subscription_first_invoice_success_evidence WHERE subscription_id = ?",
+            subscriptionId)
+        != null;
   }
 
   private CancellationClaim cancellationClaim(UUID subscriptionId) {

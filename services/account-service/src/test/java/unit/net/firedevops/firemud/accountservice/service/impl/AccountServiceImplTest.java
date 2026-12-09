@@ -558,9 +558,9 @@ class AccountServiceImplTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"password, true", "123456, false", "wrong, false"})
+  @CsvSource({"password, true, false", "123456, false, true", "wrong, false, false"})
   void billingVerificationKeepsOnlyAcceptedPasswordWhenChallengeIsReplaced(
-      String credential, boolean passwordAccepted) {
+      String credential, boolean passwordAccepted, boolean otpAccepted) {
     Account account = ordinaryIssuanceAccount();
     ordinaryIssuanceChallenge(account);
     var verification =
@@ -582,10 +582,16 @@ class AccountServiceImplTest {
             service.applyBillingPrimaryVerification(account, verification).accountId());
         verify(accountEmailLoginChallengeRepository, never())
             .tryLockAccountChallenge(account.getId());
-      } else {
+      } else if (otpAccepted) {
         assertThrows(
             IllegalStateException.class,
             () -> service.applyBillingPrimaryVerification(account, verification));
+      } else {
+        var denied =
+            assertThrows(
+                AuthenticationException.class,
+                () -> service.applyBillingPrimaryVerification(account, verification));
+        assertEquals(AuthenticationErrorCodes.INVALID_CREDENTIALS, denied.getCode());
       }
     } finally {
       TransactionSynchronizationManager.clear();

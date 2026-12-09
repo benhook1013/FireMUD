@@ -2427,12 +2427,6 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
   }
 
   private static AccountRecentReauthenticationEvidence.BillingContext billingContext(
-      Account account, UUID subscriptionId, UUID originalRequestId, UUID authorizationRequestId) {
-    return billingContext(
-        account, subscriptionId, originalRequestId, authorizationRequestId, BASE.plusSeconds(60));
-  }
-
-  private static AccountRecentReauthenticationEvidence.BillingContext billingContext(
       Account account,
       UUID subscriptionId,
       UUID originalRequestId,
