@@ -958,7 +958,8 @@ public final class AccountHostingSubscriptionLifecycleRepository {
       if (unpaidCancellation) {
         Instant settlementNow = now();
         if (!settlementNow.isBefore(cancellation.capturedAt.plus(limits.lease()))
-            || !settlementNow.isBefore(terminalObservationCutoff)) {
+            || !settlementNow.isBefore(terminalObservationCutoff)
+            || !databaseNow().isBefore(terminalObservationCutoff)) {
           return new Preparation(
               requestId, null, null, Outcome.RECONCILING, "UNPAID_CANCELLATION_UNCONFIRMED", 0);
         }

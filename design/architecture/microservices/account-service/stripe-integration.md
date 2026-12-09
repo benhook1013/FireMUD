@@ -58,7 +58,7 @@ The Account lifecycle transaction atomically commits the exact completion, hosti
 
 An absent committed confirmation ID cannot authorize replacement consent, request identity, or charge. Retained subscription qualification remains an [activation prerequisite](../../../project-management/implementation-tracking/player-access-and-session.md#canonical-billing-and-retention-receiving).
 
-If the invocation that won the committed command claim observes authorization expiry before entering the Stripe confirm call, Account retains that observation independently against the original claim. The claim permanently consumes the one-shot command permission. A failed or uncertain claim commit, process loss, provider timeout, or a later read of the intent cannot establish that the confirm call was never entered.
+If the invocation that won the committed command claim observes authorization expiry before entering the Stripe confirm call, Account attempts to retain that observation independently against the original claim. If retention fails, the claim remains held without durable no-send evidence. The claim permanently consumes the one-shot command permission. A failed or uncertain claim commit, process loss, provider timeout, or a later read of the intent cannot establish that the confirm call was never entered.
 
 ### Durable opening proof and explicit pre-row renewal
 
