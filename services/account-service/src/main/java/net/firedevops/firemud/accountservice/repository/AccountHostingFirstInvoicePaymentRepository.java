@@ -18,6 +18,7 @@ import net.firedevops.firemud.accountservice.repository.AccountSubscriptionInten
 import net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationEvidence;
 import net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose;
 import net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationPolicy;
+import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationException;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -435,15 +436,36 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     return row == null ? null : row.get("request_id", UUID.class);
   }
 
-  public UUID openingRequestId(AccountHostingFirstInvoicePayment invoice, long rowVersion) {
+  /** Observational recovery identity only; never restores consent, proof or command permission. */
+  public UUID preRowOriginalRequestId(UUID subscriptionId, UUID actor) {
     transaction();
-    Record fence = operationFence(invoice.subscriptionId(), false);
+    var invoice = requireOwner(subscriptionId, actor);
+    // Existing confirmations own their scoped recovery, including historical rows without a fence.
+    if (confirmationRequestId(subscriptionId) != null) return null;
+    Record fence = operationFence(subscriptionId, true);
+    if (authorizationVersion(subscriptionId) != 0L
+        || dsl.fetchOne(
+                "SELECT 1 FROM subscription_first_invoice_dispatches WHERE subscription_id = ? LIMIT 1",
+                subscriptionId)
+            != null
+        || dsl.fetchOne(
+                "SELECT 1 FROM subscription_first_invoice_command_claims WHERE subscription_id = ? LIMIT 1",
+                subscriptionId)
+            != null) throw refused();
     if (fence == null) return null;
-    if (!invoice.ownerAccountId().equals(fence.get("account_uuid", UUID.class))
+    long rowVersion = ownerRowVersion(subscriptionId, actor);
+    UUID originalRequestId = fence.get("request_id", UUID.class);
+    OffsetDateTime fenceExpiry = fence.get("invoice_expires_at", OffsetDateTime.class);
+    AccountBillingCustomerRecord.requireUuid(originalRequestId);
+    if (!subscriptionId.equals(fence.get("subscription_id", UUID.class))
+        || !actor.equals(fence.get("account_uuid", UUID.class))
         || !invoice.digest().equals(fence.get("tuple_digest", String.class))
-        || rowVersion != fence.get("expected_row_version", Long.class)
-        || !invoice.expiresAt().equals(instant(fence, "invoice_expires_at"))) throw refused();
-    return fence.get("request_id", UUID.class);
+        || !Long.valueOf(rowVersion).equals(fence.get("expected_row_version", Long.class))
+        || fenceExpiry == null
+        || !invoice.expiresAt().equals(fenceExpiry.toInstant())) throw refused();
+    requireAwaitingPayment(invoice, rowVersion);
+    // Expired invoices may still be inspected; mutation owners independently enforce expiry.
+    return originalRequestId;
   }
 
   public long authorizationVersion(UUID subscriptionId) {
@@ -1145,6 +1167,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     intents.lockForFirstInvoiceCommand(
         dispatch.invoice().creationRequestId(), dispatch.expectedRowVersion());
     Instant authorizedAt = requireClaimTransportAvailable(dispatch, claim, actor, transportBudget);
+    if (!authorizedAt.isBefore(bearerExpiresAt)) throw new VerificationException();
     if (!authorizedAt.plus(transportBudget).isBefore(bearerExpiresAt)) {
       throw new ClaimBearerBudgetRefused(claim);
     }
@@ -1328,6 +1351,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     return new SignedClassification(null, true);
   }
 
+  /** Verifies retained first-invoice linkage without establishing consent or payment authority. */
   public boolean hasSignedFirstInvoiceLinkage(VerifiedEvent verified) {
     transaction();
     if (!"payment_intent.succeeded".equals(verified.eventType())) return false;
@@ -1370,12 +1394,14 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     String classification =
         reconciliationOnly
             ? """
-            AND subscription.status = 'provisioning'
-            AND EXISTS (
-              SELECT 1 FROM subscription_provisioning_work work
-              WHERE work.subscription_id = invoice.subscription_id
-                AND work.request_id = invoice.creation_request_id
-                AND work.phase = 'AWAITING_PAYMENT'
+            AND (
+              (subscription.status = 'canceled' AND subscription.superseded_at IS NULL)
+              OR (subscription.status = 'provisioning' AND EXISTS (
+                SELECT 1 FROM subscription_provisioning_work work
+                WHERE work.subscription_id = invoice.subscription_id
+                  AND work.request_id = invoice.creation_request_id
+                  AND work.phase = 'AWAITING_PAYMENT'
+              ))
             )
             AND (consent.request_id IS NULL OR intake.received_at < consent.consented_at
               OR intake.provider_created_at_epoch_seconds <= floor(EXTRACT(EPOCH FROM consent.consented_at)))
