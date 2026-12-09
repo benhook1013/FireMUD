@@ -593,12 +593,15 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
 
     assertThat(provisioning.provision(claim, dispatchId, lifecycleId)).isEqualTo(awaiting);
 
-    awaitDatabaseTime(f, invoice.expiresAt());
+    Instant applicationTime = f.clock().instant();
+    assertThat(applicationTime).isBefore(invoice.expiresAt());
+    waitForDatabaseTime(f.dsl(), invoice.expiresAt());
     for (int replay = 0; replay < 2; replay++) {
       assertThat(provisioning.provision(claim, dispatchId, lifecycleId))
           .isInstanceOfSatisfying(
               AccountHostingSubscriptionProvisioningService.Pending.class,
               pending -> assertThat(pending.disposition()).isEqualTo(Disposition.WAITING));
+      assertThat(f.clock().instant()).isEqualTo(applicationTime).isBefore(invoice.expiresAt());
       assertThat(in(f.tx(), () -> firstInvoices.findAwaitingPayment(claim))).isEqualTo(invoice);
     }
     assertThat(f.transport().creates).isOne();
@@ -1345,18 +1348,22 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   }
 
   private static void awaitDatabaseTime(Fixture f, Instant deadline) {
+    f.clock().now = waitForDatabaseTime(f.dsl(), deadline);
+  }
+
+  private static Instant waitForDatabaseTime(DSLContext dsl, Instant deadline) {
     Instant before =
-        Objects.requireNonNull(f.dsl().fetchOne("SELECT clock_timestamp() AS now"))
+        Objects.requireNonNull(dsl.fetchOne("SELECT clock_timestamp() AS now"))
             .get("now", OffsetDateTime.class)
             .toInstant();
     assertThat(Duration.between(before, deadline)).isLessThanOrEqualTo(Duration.ofSeconds(12));
-    f.dsl().execute("SELECT pg_sleep_until(?::timestamptz)", deadline.atOffset(ZoneOffset.UTC));
+    dsl.execute("SELECT pg_sleep_until(?::timestamptz)", deadline.atOffset(ZoneOffset.UTC));
     Instant after =
-        Objects.requireNonNull(f.dsl().fetchOne("SELECT clock_timestamp() AS now"))
+        Objects.requireNonNull(dsl.fetchOne("SELECT clock_timestamp() AS now"))
             .get("now", OffsetDateTime.class)
             .toInstant();
     assertThat(after).isAfterOrEqualTo(deadline);
-    f.clock().now = after;
+    return after;
   }
 
   private static AccountHostingSubscriptionProvisioningService service(Fixture f) {

@@ -425,26 +425,33 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         });
     when(payments.requireOwner(invoice.subscriptionId(), invoice.ownerAccountId()))
         .thenReturn(invoice);
-    var expiredService = serviceAt(invoice.expiresAt());
+    var policy = mock(AccountRecentReauthenticationPolicy.Effective.class);
+    when(policy.recentAgeSeconds()).thenReturn(300L);
+    when(policy.maxClockSkewSeconds()).thenReturn(30L);
+    when(provider.confirmationTransportBudget()).thenReturn(Duration.ofSeconds(2));
+    var refusal = new IllegalStateException("First invoice expired");
+    org.mockito.Mockito.doThrow(refusal)
+        .when(payments)
+        .requireReauthenticationEligible(invoice, invoice.ownerAccountId());
     when(reauthentication.reauthenticate(any(), any(), any()))
         .thenAnswer(call -> {
           Consumer<AccountRecentReauthenticationPolicy.Effective> check = call.getArgument(1);
-          check.accept(mock(AccountRecentReauthenticationPolicy.Effective.class));
+          check.accept(policy);
           throw new AssertionError("An expired invoice must refuse before primary authentication");
         });
 
     assertThatThrownBy(() ->
-            expiredService.reauthenticate(
+            service.reauthenticate(
                 "bearer",
                 invoice.subscriptionId(),
                 UUID.randomUUID(),
                 UUID.randomUUID(),
                 "person@example.test",
                 "test-only-secret"))
-        .isInstanceOf(IllegalStateException.class)
-        .hasMessageContaining("First invoice expired");
-    verify(payments, never()).requireReauthenticationEligible(invoice, invoice.ownerAccountId());
-    verifyNoInteractions(provider);
+        .isSameAs(refusal);
+    verify(payments).requireReauthenticationEligible(invoice, invoice.ownerAccountId());
+    verify(provider).confirmationTransportBudget();
+    org.mockito.Mockito.verifyNoMoreInteractions(provider);
   }
 
   @Test

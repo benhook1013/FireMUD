@@ -1971,16 +1971,28 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     long observationCount =
         one(
                 c,
-                "SELECT count(*) AS observations FROM subscription_lifecycle_observations WHERE request_id = ?",
+                "SELECT count(*) AS observations FROM subscription_lifecycle_observations WHERE"
+                    + " request_id = ?",
                 request)
             .get("observations", Long.class);
-    var retainedObservation =
-        one(
-            c,
-            "SELECT raw_status, mapping_reason FROM subscription_lifecycle_observations WHERE request_id = ? ORDER BY observed_at DESC LIMIT 1",
-            request);
+    String observationSql =
+        """
+        SELECT raw_status, mapping_reason, payload,
+               payload::jsonb->>'kind' AS evidence_kind, payload::jsonb->>'reason' AS evidence_reason
+        FROM (
+            SELECT raw_status, mapping_reason, convert_from(payload, 'UTF8') AS payload
+            FROM subscription_lifecycle_observations
+            WHERE request_id = ?
+            ORDER BY observed_at DESC
+            LIMIT 1
+        ) retained
+        """;
+    var retainedObservation = one(c, observationSql, request);
     assertThat(retainedObservation.get("mapping_reason", String.class))
-        .isNotEqualTo(terminal.reason());
+        .isEqualTo("PROVIDER_UNRESOLVED");
+    assertThat(retainedObservation.get("evidence_kind", String.class)).isEqualTo("SDK_INVALID");
+    assertThat(retainedObservation.get("evidence_reason", String.class))
+        .isEqualTo("PRICE_ID_MISMATCH");
     var replay =
         f.service()
             .reconcile(request, f.creation().requestId(), 2, f.providerId(), claim.attemptId());
@@ -1990,16 +2002,12 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     assertThat(
             one(
                     c,
-                    "SELECT count(*) AS observations FROM subscription_lifecycle_observations WHERE request_id = ?",
+                    "SELECT count(*) AS observations FROM subscription_lifecycle_observations WHERE"
+                        + " request_id = ?",
                     request)
                 .get("observations", Long.class))
         .isEqualTo(observationCount);
-    assertThat(
-            one(
-                c,
-                "SELECT raw_status, mapping_reason FROM subscription_lifecycle_observations WHERE request_id = ? ORDER BY observed_at DESC LIMIT 1",
-                request))
-        .isEqualTo(retainedObservation);
+    assertThat(one(c, observationSql, request)).isEqualTo(retainedObservation);
     assertThat(count(c, "subscription_lifecycle_operator_outbox")).isOne();
     assertThat(count(c, "subscription_lifecycle_receipts")).isZero();
     assertThat(count(c, "subscription_provider_terminal_resolutions")).isZero();

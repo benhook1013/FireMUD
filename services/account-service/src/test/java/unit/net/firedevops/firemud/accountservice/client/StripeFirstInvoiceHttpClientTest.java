@@ -228,6 +228,62 @@ class StripeFirstInvoiceHttpClientTest {
     assertThat(lateResponseAccepted).isCompletedWithValue(false);
   }
 
+  @Test
+  void returnsACompleteInvoiceFromOneLoopbackRequest() throws Exception {
+    var responseTimeout = Duration.ofSeconds(8);
+    try (var server = new ServerSocket();
+        var serverExecutor = Executors.newSingleThreadExecutor();
+        var transport = HttpClient.newBuilder().connectTimeout(responseTimeout).build()) {
+      server.bind(new InetSocketAddress("127.0.0.1", 0));
+      server.setSoTimeout(Math.toIntExact(responseTimeout.toMillis()));
+      var receivedRequest =
+          serverExecutor.submit(() -> {
+            try (var peer = server.accept()) {
+              peer.setSoTimeout(Math.toIntExact(responseTimeout.toMillis()));
+              var inbound =
+                  new BufferedReader(
+                      new InputStreamReader(peer.getInputStream(), StandardCharsets.US_ASCII));
+              String request = inbound.readLine();
+              String header;
+              do {
+                header = inbound.readLine();
+                assertThat(header).isNotNull();
+              } while (!header.isEmpty());
+              byte[] invoice =
+                  "{\"object\":\"invoice\",\"id\":\"in_exact\"}".getBytes(StandardCharsets.UTF_8);
+              var outbound = peer.getOutputStream();
+              outbound.write(
+                  ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                          + "Content-Length: "
+                          + invoice.length
+                          + "\r\n\r\n")
+                      .getBytes(StandardCharsets.US_ASCII));
+              outbound.write(invoice);
+              outbound.flush();
+              return request;
+            }
+          });
+      var stripe =
+          com.stripe.StripeClient.builder()
+              .setApiKey("loopback-fixture")
+              .setApiBase("http://127.0.0.1:" + server.getLocalPort())
+              .setMaxNetworkRetries(0)
+              .setHttpClient(withTransport(responseTimeout, transport))
+              .build();
+      assertThat(stripe.invoices().retrieve("in_exact").getId()).isEqualTo("in_exact");
+      assertThat(receivedRequest.get(responseTimeout.toMillis(), TimeUnit.MILLISECONDS))
+          .startsWith("GET /v1/invoices/in_exact HTTP/");
+      server.setSoTimeout(100);
+      assertThatThrownBy(
+              () -> {
+                try (var unexpected = server.accept()) {
+                  throw new AssertionError("Unexpected second loopback request");
+                }
+              })
+          .isInstanceOf(SocketTimeoutException.class);
+    }
+  }
+
   private static StripeFirstInvoiceHttpClient withTransport(
       Duration responseTimeout, HttpClient replacement) {
     var client = new StripeFirstInvoiceHttpClient(Duration.ofSeconds(1), responseTimeout);
