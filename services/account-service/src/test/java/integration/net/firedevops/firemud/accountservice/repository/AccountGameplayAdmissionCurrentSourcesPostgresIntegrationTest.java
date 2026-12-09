@@ -1054,6 +1054,27 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
       assertThatThrownBy(() -> fresh.requireMatchesOriginalLease(lease))
           .isInstanceOf(IllegalStateException.class);
       fresh.requireMatchesOriginalLease(newLease);
+
+      UUID decisionId = UUID.randomUUID();
+      var finalize =
+          AccountGameplayAdmissionLeaseGrpcCodec.toFinalizeRequest(
+              jwt, newLease.canonicalJson().getBytes(StandardCharsets.UTF_8), decisionId);
+      var parsedFinalize = AccountGameplayAdmissionLeaseGrpcCodec.parseFinalizeRequest(finalize);
+      withPeer(peer, () -> response.set(owner.finalizeLease(finalize)));
+      var committed =
+          AccountGameplayAdmissionLeaseGrpcCodec.parseFinalizeResponse(
+              parsedFinalize, response.get());
+      assertThat(committed.state()).isEqualTo(State.COMMITTED);
+      assertThat(committed.originalAckReceipt()).isNotNull();
+      assertThat(committed.originalAckReceipt().requestId()).isEqualTo(requestId);
+      assertThat(committed.originalAckReceipt().bindingDecisionId()).isEqualTo(decisionId);
+      withPeer(peer, () -> response.set(owner.finalizeLease(finalize)));
+      assertThat(
+              AccountGameplayAdmissionLeaseGrpcCodec.parseFinalizeResponse(
+                      parsedFinalize, response.get())
+                  .originalAckReceipt())
+          .isEqualTo(committed.originalAckReceipt());
+
       assertThat(paid.caller().readLeaseOperation(lease).evidence().canonicalJson())
           .isEqualTo(lease.canonicalJson());
       assertThat(outbox.findEvent(stream, 1L)).contains(firstJoin);

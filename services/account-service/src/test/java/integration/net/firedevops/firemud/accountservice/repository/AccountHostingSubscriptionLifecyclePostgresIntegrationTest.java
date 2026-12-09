@@ -4381,6 +4381,13 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
         .isTrue();
     var secondEvent =
         checkout.signWebhookPayload(signed.payload().replace("evt_", "evt_distinct_"));
+    checkout.status("requires_confirmation");
+    int providerReadsBeforeDistinctEvent = checkout.providerReads();
+    assertThat(owner.completeSigned(secondEvent.payload(), secondEvent.signature()).state())
+        .isEqualTo("RECONCILING");
+    assertThat(checkout.providerReads()).isGreaterThan(providerReadsBeforeDistinctEvent);
+    assertThat(count(c, "subscription_first_invoice_late_paid_conflict_events")).isZero();
+    checkout.status("succeeded");
     assertThat(owner.completeSigned(secondEvent.payload(), secondEvent.signature()))
         .isEqualTo(conflict);
     checkout.status("requires_confirmation");

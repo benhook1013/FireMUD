@@ -196,6 +196,7 @@ public final class AccountGameplayAdmissionCurrentSources {
       selected = caller.selection();
     } else {
       readCommittedCandidate(originalTokenJti, candidate);
+      membershipSnapshots.requireLocallyAdmittingMembership(accountId, tenantId);
       selected = tenantAuthorityEvents.readCurrentSourceSelection(tenantId);
     }
     if (hasPaidCandidate != (selected.kind() == SourceKind.PAID_HOSTING)) throw unavailable();

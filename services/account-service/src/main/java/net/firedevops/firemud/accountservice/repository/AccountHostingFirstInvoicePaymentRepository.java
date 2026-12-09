@@ -1309,17 +1309,17 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     var capturedAt = row.get("original_captured_at", OffsetDateTime.class).toInstant();
     var consent = row.get("consented_at", OffsetDateTime.class);
     var firstReceivedAt = row.get("first_received_at", OffsetDateTime.class);
-    if (verified.eventCreatedAtEpochSeconds() < capturedAt.getEpochSecond()) {
-      // An exact event predating capture remains non-admitting reconciliation evidence.
-      requireSignedTuple(verified, invoice);
-      return new SignedClassification(null, true);
-    }
     if (consent != null
         && firstReceivedAt != null
         && !firstReceivedAt.isBefore(consent)
         && verified.eventCreatedAtEpochSeconds() > consent.toEpochSecond()) {
       requireSignedTuple(verified, invoice);
       return new SignedClassification(dispatch(row, invoice, false, false), false);
+    }
+    if (verified.eventCreatedAtEpochSeconds() < capturedAt.getEpochSecond()) {
+      // An event predating capture without qualifying consent remains reconciliation evidence.
+      requireSignedTuple(verified, invoice);
+      return new SignedClassification(null, true);
     }
     if (!Boolean.TRUE.equals(row.get("original_checkout_held", Boolean.class)))
       return new SignedClassification(null, false);
@@ -1679,9 +1679,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       throw refused();
     OffsetDateTime consentedAt = confirmation.get("consented_at", OffsetDateTime.class);
     if (consentedAt == null) throw refused();
-    Instant consentFloor = consentedAt.toInstant();
-    if (invoice.capturedAt().isAfter(consentFloor)) consentFloor = invoice.capturedAt();
-    requireSignedTuple(verified, consentFloor, invoice);
+    requireSignedTuple(verified, consentedAt.toInstant(), invoice);
   }
 
   public AccountHostingFirstInvoicePayment find(UUID subscriptionId) {
