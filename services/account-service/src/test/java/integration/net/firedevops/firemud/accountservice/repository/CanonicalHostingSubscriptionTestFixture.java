@@ -1060,6 +1060,15 @@ public final class CanonicalHostingSubscriptionTestFixture {
 
     /** Retains the actual existing invoice without granting payment or hosting authority. */
     public FirstInvoiceCheckout awaitFirstInvoice() {
+      return awaitFirstInvoice(checkoutLifecycleRepository);
+    }
+
+    FirstInvoiceCheckout awaitFirstInvoiceWithShortClaimLease() {
+      return awaitFirstInvoice(lifecycleRepository);
+    }
+
+    private FirstInvoiceCheckout awaitFirstInvoice(
+        AccountHostingSubscriptionLifecycleRepository checkoutOwner) {
       if (checkout == null) {
         checkout =
             prepareFirstInvoice(
@@ -1070,7 +1079,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
                 instrument,
                 providerId,
                 clock,
-                checkoutLifecycleRepository,
+                checkoutOwner,
                 Objects.requireNonNull(custodyRoot, "JUnit-owned custody root"));
         providerStatus("incomplete");
       }

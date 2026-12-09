@@ -871,6 +871,11 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
   @Test
   void freshRenewalThirtySecondsBeforeInvoiceExpiryIsCappedAtOriginalInvoiceExpiry() {
     var invoiceBound = new RenewalFixture(RenewalFixture.NOW.plusSeconds(30));
+    Instant observedConsentTime = RenewalFixture.NOW.plusSeconds(1);
+    var dbClock = mock(Record.class);
+    when(dbClock.get(0, OffsetDateTime.class))
+        .thenReturn(observedConsentTime.atOffset(ZoneOffset.UTC));
+    when(invoiceBound.dsl.fetchSingle("SELECT clock_timestamp()")).thenReturn(dbClock);
     var capped = invoiceBound.renew();
     assertThat(invoiceBound.evidence.issuedAt().plusSeconds(115L))
         .isAfter(invoiceBound.invoice.expiresAt());
@@ -881,7 +886,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                 .get(invoiceBound.authorizationId)
                 .get("consented_at", OffsetDateTime.class)
                 .toInstant())
-        .isEqualTo(RenewalFixture.NOW);
+        .isEqualTo(observedConsentTime);
     verify(invoiceBound.dsl).fetchSingle("SELECT clock_timestamp()");
   }
 

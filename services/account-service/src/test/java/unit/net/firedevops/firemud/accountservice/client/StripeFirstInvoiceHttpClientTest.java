@@ -27,6 +27,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
@@ -45,7 +46,11 @@ class StripeFirstInvoiceHttpClientTest {
     var bodyTimeout = Duration.ofSeconds(2);
     try (var server = new ServerSocket();
         var serverExecutor = Executors.newSingleThreadExecutor();
-        var transport = HttpClient.newBuilder().connectTimeout(loopbackSetupTimeout).build()) {
+        var transport =
+            HttpClient.newBuilder()
+                .proxy(HttpClient.Builder.NO_PROXY)
+                .connectTimeout(loopbackSetupTimeout)
+                .build()) {
       server.bind(new InetSocketAddress("127.0.0.1", 0));
       server.setSoTimeout(Math.toIntExact(loopbackSetupTimeout.toMillis()));
       var observedTransport = mock(HttpClient.class);
@@ -65,7 +70,14 @@ class StripeFirstInvoiceHttpClientTest {
                     loopbackRequest,
                     response ->
                         observeBodyBytes(handler.apply(response), initialBodyBytesDelivered));
-            initialBodyBytesDelivered.get(loopbackSetupTimeout.toMillis(), TimeUnit.MILLISECONDS);
+            exchange.whenComplete((response, failure) -> {
+              if (failure != null) initialBodyBytesDelivered.completeExceptionally(failure);
+            });
+            try {
+              initialBodyBytesDelivered.get(loopbackSetupTimeout.toMillis(), TimeUnit.MILLISECONDS);
+            } catch (ExecutionException earlyFailure) {
+              // Let the production client classify the already-failed exchange.
+            }
             return exchange;
           });
       var client = withTransport(bodyTimeout, observedTransport);
@@ -233,7 +245,11 @@ class StripeFirstInvoiceHttpClientTest {
     var responseTimeout = Duration.ofSeconds(8);
     try (var server = new ServerSocket();
         var serverExecutor = Executors.newSingleThreadExecutor();
-        var transport = HttpClient.newBuilder().connectTimeout(responseTimeout).build()) {
+        var transport =
+            HttpClient.newBuilder()
+                .proxy(HttpClient.Builder.NO_PROXY)
+                .connectTimeout(responseTimeout)
+                .build()) {
       server.bind(new InetSocketAddress("127.0.0.1", 0));
       server.setSoTimeout(Math.toIntExact(responseTimeout.toMillis()));
       var receivedRequest =

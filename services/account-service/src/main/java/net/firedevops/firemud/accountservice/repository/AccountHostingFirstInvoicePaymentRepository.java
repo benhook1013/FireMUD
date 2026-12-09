@@ -187,6 +187,15 @@ public final class AccountHostingFirstInvoicePaymentRepository {
   public AccountHostingFirstInvoicePayment findPayableAwaitingPayment(ProvisioningClaim claim) {
     var retained = findAwaitingPayment(claim);
     if (retained == null) return null;
+    // The retained-claim read holds the subscription binding. Use the same
+    // confirmation lock as signed success retention before projecting payable.
+    var confirmation =
+        dsl.fetchOne(
+            "SELECT request_id FROM subscription_first_invoice_confirmations WHERE subscription_id"
+                + " = ? FOR UPDATE",
+            retained.subscriptionId());
+    if (confirmation != null && retainedSuccess(retained.subscriptionId()).isPresent())
+      throw awaitingPaymentRefused();
     if (!isCurrentReservedInstrument(retained)) throw awaitingPaymentRefused();
     try {
       policies.requireUnchanged(retained, claim.creation().planQuote());

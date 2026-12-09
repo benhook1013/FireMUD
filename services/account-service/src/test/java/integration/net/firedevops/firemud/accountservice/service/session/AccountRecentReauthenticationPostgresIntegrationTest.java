@@ -1564,6 +1564,16 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
                 issuedAt ->
                     assertThat(issuedAt).isAfterOrEqualTo(beforeIssuance).isBefore(invoiceExpiry));
     var original = reauthenticate.call();
+    java.util.concurrent.Callable<AccountRecentReauthenticationEvidence> replay =
+        () ->
+            c.service.reauthenticate(
+                request,
+                policy -> {
+                  throw new AssertionError("Exact replay resolved fresh policy");
+                },
+                issuedAt -> {
+                  throw new AssertionError("Exact replay checked fresh issuance time");
+                });
     assertThat(c.challenges.findByAccountId(account.getId())).isEmpty();
     Record retained = c.evidenceRow(original.evidenceId());
     // The row's creation transaction proves it was not rewritten, without
@@ -1580,8 +1590,8 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
             // The public method must start its own transaction. Hold its real request lock in a
             // separate fixture transaction until both callers are waiting on that exact lock.
             c.evidenceRepository.lockRequest(original.requestId());
-            var first = executor.submit(reauthenticate);
-            var second = executor.submit(reauthenticate);
+            var first = executor.submit(replay);
+            var second = executor.submit(replay);
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
             long waiting = 0;
             while (waiting < 2 && System.nanoTime() < deadline) {
@@ -1603,8 +1613,8 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
             assertThat(waiting).as("replays waiting on the original request lock").isEqualTo(2L);
             return List.of(first, second);
           });
-      for (var replay : replays) {
-        assertThat(replay.get(10, TimeUnit.SECONDS)).usingRecursiveComparison().isEqualTo(original);
+      for (var future : replays) {
+        assertThat(future.get(10, TimeUnit.SECONDS)).usingRecursiveComparison().isEqualTo(original);
       }
     } finally {
       executor.shutdownNow();

@@ -167,7 +167,7 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
             EXECUTE FUNCTION wait_for_checkout_claim_expiry();
             """);
 
-    assertThatThrownBy(fixture::awaitFirstInvoice)
+    assertThatThrownBy(fixture::awaitFirstInvoiceWithShortClaimLease)
         .rootCause()
         .isInstanceOfSatisfying(
             PSQLException.class,

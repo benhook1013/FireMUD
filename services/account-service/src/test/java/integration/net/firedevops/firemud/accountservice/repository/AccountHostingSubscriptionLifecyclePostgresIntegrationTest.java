@@ -544,6 +544,14 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
       throws Exception {
     Context c = context("1041");
     Fixture f = fixture(c);
+    in(
+        c,
+        () ->
+            c.dsl()
+                .execute(
+                    "INSERT INTO account_billing_reauthentication_policy_values "
+                        + "(policy_scope, policy_version, recent_age_seconds, max_clock_skew_seconds) "
+                        + "VALUES ('PLATFORM',1,20,5),('DEPLOYMENT',1,20,5)"));
     var checkout =
         CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
             c.source(),
@@ -553,7 +561,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             f.instrument(),
             f.providerId(),
             f.clock(),
-            f.owner(),
+            owner(c, f.clock(), c.intents(), Duration.ofMinutes(1)),
             custodyRoot);
     var provisionalSuccess = checkout.unconfirmedSignedSuccess();
     var authorized = checkout.authorize(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
@@ -605,6 +613,20 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             checkout.verifier(),
             f.service(),
             new DataSourceTransactionManager(c.source()));
+    c.tx()
+        .executeWithoutResult(status -> {
+          c.dsl().execute("SET LOCAL statement_timeout = '20s'");
+          c.dsl()
+              .execute(
+                  "SELECT pg_sleep_until(?::timestamptz)",
+                  authorized.validUntil().plusMillis(20).atOffset(ZoneOffset.UTC));
+          assertThat(
+                  c.dsl()
+                      .fetchSingle("SELECT clock_timestamp()")
+                      .get(0, OffsetDateTime.class)
+                      .toInstant())
+              .isAfter(authorized.validUntil());
+        });
     var completion =
         owner.completeSigned(
             redeliveredSuccessEvent.payload(), redeliveredSuccessEvent.signature());
@@ -2314,7 +2336,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             f.instrument(),
             f.providerId(),
             f.clock(),
-            f.owner(),
+            owner(f.context(), f.clock(), f.context().intents(), Duration.ofMinutes(1)),
             custodyRoot);
     var authorized =
         checkout.authorizeAndRetainSuccess(
@@ -3021,12 +3043,16 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
 
   private static AccountHostingSubscriptionLifecycleRepository owner(
       Context c, Clock clock, AccountSubscriptionIntentRepository intents) {
+    return owner(c, clock, intents, Duration.ofSeconds(10));
+  }
+
+  private static AccountHostingSubscriptionLifecycleRepository owner(
+      Context c, Clock clock, AccountSubscriptionIntentRepository intents, Duration claimLease) {
     return new AccountHostingSubscriptionLifecycleRepository(
         c.dsl(),
         intents,
         clock,
-        new ReconciliationLimits(
-            4, 3, Duration.ofSeconds(10), Duration.ofSeconds(1), Duration.ofHours(1)),
+        new ReconciliationLimits(4, 3, claimLease, Duration.ofSeconds(1), Duration.ofHours(1)),
         new AccountHostingSubscriptionLifecyclePolicy(
             Duration.ofSeconds(15),
             new RecoveryTiming(Duration.ofSeconds(60), Duration.ofSeconds(120))),
