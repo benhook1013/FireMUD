@@ -98,12 +98,7 @@ public final class AccountControlUiActorService {
         AccountControlUiAuthority.ScopeKind.ACCOUNT,
         null,
         null,
-        current ->
-            new AccountAuthenticatedActor(
-                current.stored.accountId,
-                current.stored.operationId,
-                current.stored.tokenHash,
-                current.stored.expiresAt));
+        current -> new AccountAuthenticatedActor(current.stored));
   }
 
   /** Consumes current Account evidence and producer fences in the mutation's owner transaction. */
@@ -111,14 +106,7 @@ public final class AccountControlUiActorService {
       String compactJwt, Function<AccountAuthenticatedActor, T> action) {
     Objects.requireNonNull(action, "current Account action is required");
     return withCurrentAccountSources(
-        compactJwt,
-        current ->
-            action.apply(
-                new AccountAuthenticatedActor(
-                    current.stored.accountId,
-                    current.stored.operationId,
-                    current.stored.tokenHash,
-                    current.stored.expiresAt)));
+        compactJwt, current -> action.apply(new AccountAuthenticatedActor(current.stored)));
   }
 
   /**
@@ -135,7 +123,7 @@ public final class AccountControlUiActorService {
         null,
         current -> {
           fences.lockProducerSourcesNowait(current.source.sources());
-          requireCurrentOriginalToken(current.stored);
+          requireCurrentOriginalToken(current.stored.issuedAt, current.stored.expiresAt, true);
           return action.apply(current);
         });
   }
@@ -248,7 +236,10 @@ public final class AccountControlUiActorService {
         if (!sameCommittedOperation(stored, original)
             || !Arrays.equals(original.activeRegistry, exactRegistry)) throw denied();
       }
-      requireCurrentOriginalToken(stored);
+      requireCurrentOriginalToken(
+          stored.issuedAt,
+          stored.expiresAt,
+          scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT);
       return action.apply(new Current(stored, current));
     });
   }
@@ -422,11 +413,22 @@ public final class AccountControlUiActorService {
   record AcceptedSignerKey(String keyId, String fingerprint) {}
 
   private void requireCurrentOriginalToken(AccountControlUiIssuanceRepository.Stored original) {
+    requireCurrentOriginalToken(original.issuedAt, original.expiresAt, false);
+  }
+
+  /** Checks the original bearer after billing evidence has been bound under Account SQL locks. */
+  void requireCurrentOriginalToken(AccountAuthenticatedActor original) {
+    requireCurrentOriginalToken(original.issuedAt, original.expiresAt, true);
+  }
+
+  private void requireCurrentOriginalToken(
+      Instant issuedAt, Instant expiresAt, boolean presentedAccountBearer) {
     var now = clock.instant();
-    if (original.issuedAt == null
-        || original.expiresAt == null
-        || now.isBefore(original.issuedAt)
-        || !now.isBefore(original.expiresAt)) {
+    if (issuedAt == null || expiresAt == null) {
+      throw denied();
+    }
+    if (now.isBefore(issuedAt) || !now.isBefore(expiresAt)) {
+      if (presentedAccountBearer) throw new OriginalAccountBearerTimeRefused();
       throw denied();
     }
   }
@@ -582,14 +584,15 @@ public final class AccountControlUiActorService {
     private final UUID accountId;
     private final UUID issuanceOperationId;
     private final String tokenHash;
+    private final Instant issuedAt;
     private final Instant expiresAt;
 
-    private AccountAuthenticatedActor(
-        UUID accountId, UUID issuanceOperationId, String tokenHash, Instant expiresAt) {
-      this.accountId = accountId;
-      this.issuanceOperationId = issuanceOperationId;
-      this.tokenHash = tokenHash;
-      this.expiresAt = expiresAt;
+    private AccountAuthenticatedActor(AccountControlUiIssuanceRepository.Stored original) {
+      this.accountId = original.accountId;
+      this.issuanceOperationId = original.operationId;
+      this.tokenHash = original.tokenHash;
+      this.issuedAt = original.issuedAt;
+      this.expiresAt = original.expiresAt;
     }
 
     public UUID accountId() {
@@ -618,6 +621,12 @@ public final class AccountControlUiActorService {
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) {
       throw new IllegalStateException("Signature/registry/JWKS reads must precede owner SQL locks");
+    }
+  }
+
+  static final class OriginalAccountBearerTimeRefused extends IllegalStateException {
+    private OriginalAccountBearerTimeRefused() {
+      super("Exact current authenticated initial creator required");
     }
   }
 

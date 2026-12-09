@@ -5,6 +5,7 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.Arrays;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -43,11 +44,12 @@ public final class AccountTenantCapacityRepository {
 
   private void retain(Evidence evidence) {
     transaction();
+    Instant paidCutoff = originalPaidCutoff(evidence);
     int inserted =
         dsl.execute(
             "INSERT INTO account_tenant_capacity_evaluations "
-                + "(evaluation_identity, snapshot_identity, tenant_uuid, caller_workload, owner_service, canonical_evidence, evaluated_at, expires_at) "
-                + "VALUES (?, ?, ?, ?, ?, ?, ?::timestamptz, ?::timestamptz) ON CONFLICT (evaluation_identity) DO NOTHING",
+                + "(evaluation_identity, snapshot_identity, tenant_uuid, caller_workload, owner_service, canonical_evidence, evaluated_at, expires_at, original_paid_cutoff) "
+                + "VALUES (?, ?, ?, ?, ?, ?, ?::timestamptz, ?::timestamptz, ?::timestamptz) ON CONFLICT (evaluation_identity) DO NOTHING",
             evidence.evaluationIdentity(),
             evidence.snapshotIdentity(),
             evidence.tenantId(),
@@ -55,12 +57,13 @@ public final class AccountTenantCapacityRepository {
             evidence.owner().service(),
             evidence.canonicalBytes(),
             at(evidence.evaluatedAt()),
-            at(evidence.expiresAt()));
+            at(evidence.expiresAt()),
+            paidCutoff == null ? null : at(paidCutoff));
     if (inserted != 0 && inserted != 1) throw unavailable();
     requireRetained(evidence);
   }
 
-  public void requireRetained(Evidence evidence) {
+  public Instant requireRetained(Evidence evidence) {
     transaction();
     Record row =
         dsl.fetchOne(
@@ -80,6 +83,24 @@ public final class AccountTenantCapacityRepository {
             .expiresAt()
             .truncatedTo(java.time.temporal.ChronoUnit.MICROS)
             .equals(time(row, "expires_at"))) throw unavailable();
+    Instant paidCutoff = originalPaidCutoff(evidence);
+    OffsetDateTime retainedCutoff = row.get("original_paid_cutoff", OffsetDateTime.class);
+    if (paidCutoff != null && retainedCutoff == null) {
+      throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
+    }
+    if (!Objects.equals(
+        paidCutoff == null ? null : at(paidCutoff).toInstant(),
+        retainedCutoff == null ? null : retainedCutoff.toInstant())) {
+      throw unavailable();
+    }
+    return paidCutoff;
+  }
+
+  private static Instant originalPaidCutoff(Evidence evidence) {
+    var fields = evidence.fields();
+    if (!"PAID_HOSTING".equals(fields.get("sourceKind"))) return null;
+    var sources = (Map<?, ?>) fields.get("sourceReferences");
+    return Instant.parse((String) sources.get("paidReceiptValidUntil"));
   }
 
   /**
@@ -199,6 +220,15 @@ public final class AccountTenantCapacityRepository {
         || history.get("owner_readback", byte[].class) == null) throw conflict();
   }
 
+  /**
+   * Reads PostgreSQL wall time for evidence creation/freshness checks across application clocks.
+   */
+  public static Instant databaseNow(DSLContext exactDsl) {
+    return time(
+        Objects.requireNonNull(exactDsl).fetchSingle("SELECT clock_timestamp() AS observed_at"),
+        "observed_at");
+  }
+
   /** The caller holds the usage lock; deferred validation rechecks the evaluation lifetime. */
   public Optional<Result> createWithLockedUsageIfQuotaAvailable(
       Request request, Record usage, Instant expiresAt) {
@@ -228,7 +258,13 @@ public final class AccountTenantCapacityRepository {
             at(expiresAt),
             at(expiresAt.plusSeconds(60)));
     if (created != 1) throw unavailable();
-    return Optional.of(exact(request, Objects.requireNonNull(find(request.identity()))));
+    Result reservation = exact(request, Objects.requireNonNull(find(request.identity())));
+    // Check the completed inventory before the still-deferred attempt freshness guard samples
+    // PostgreSQL time at commit. The insert witness is queued after the reservation row event.
+    dsl.execute(
+        "SET CONSTRAINTS account_tenant_capacity_usage_complete, "
+            + "account_tenant_capacity_reservation_complete_insert IMMEDIATE");
+    return Optional.of(reservation);
   }
 
   public void updateUsage(Request request, Record before, long held, long used) {

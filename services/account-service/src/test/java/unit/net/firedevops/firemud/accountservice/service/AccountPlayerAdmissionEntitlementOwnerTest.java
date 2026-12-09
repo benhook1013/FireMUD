@@ -95,7 +95,6 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
-import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -216,10 +215,22 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
     order.verify(f.demos).readCurrent(TENANT);
   }
 
+  private static Stream<Arguments> paidReceiptCutoffs() {
+    return Stream.concat(
+        Stream.of(Status.values()).map(status -> Arguments.of(status, 90L, 15L, false)),
+        Stream.of(
+            Arguments.of(Status.ACTIVE, 10L, 10L, false),
+            Arguments.of(Status.ACTIVE, 10L, 10L, true)));
+  }
+
   @ParameterizedTest
-  @EnumSource(Status.class)
+  @MethodSource("paidReceiptCutoffs")
   void paidReadRunsProviderOutsideSqlThenCapturesCurrentReceiptAndPlayerInFinalTransaction(
-      Status status) throws Exception {
+      Status status,
+      long receiptLifetimeSeconds,
+      long evaluationLifetimeSeconds,
+      boolean reachesReceiptCutoffAtCommit)
+      throws Exception {
     Fixture f = new Fixture(true);
     when(f.sources.readCurrentSourceSelection(TENANT))
         .thenReturn(new SourceSelection(SourceKind.PAID_HOSTING, f.tenantEvent));
@@ -235,17 +246,50 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
           assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
           return observed;
         });
+    Instant paidReceiptCutoff = NOW.plusSeconds(receiptLifetimeSeconds);
     when(f.hosting.readCurrent(fence, observed))
         .thenAnswer(invocation -> {
           assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
-          return f.receipt(status);
+          return f.receipt(status, paidReceiptCutoff);
         });
+    if (receiptLifetimeSeconds == evaluationLifetimeSeconds) {
+      // The receipt is the limiting source; commit near its original deadline without renewing it.
+      f.transactions.afterThirdCommit =
+          () ->
+              f.time.set(
+                  reachesReceiptCutoffAtCommit
+                      ? paidReceiptCutoff
+                      : paidReceiptCutoff.minusMillis(1));
+    }
+    if (reachesReceiptCutoffAtCommit) {
+      assertThat(Instant.parse(f.scope.connectScopeExpiresAt())).isAfter(paidReceiptCutoff);
+      assertThat(Instant.ofEpochSecond(f.identity.expiresAtEpochSecond()))
+          .isAfter(paidReceiptCutoff);
+      assertThatThrownBy(() -> f.owner.evaluate(f.request, "controlled-token"))
+          .isExactlyInstanceOf(
+              AccountPlayerAdmissionEntitlementOwner.SourceUnavailableException.class);
+      assertThat(f.transactions.events)
+          .containsExactly("begin", "commit", "begin", "commit", "begin", "commit");
+      return;
+    }
     var value = f.owner.evaluate(f.request, "controlled-token");
     assertThat(value.fields())
         .containsEntry("sourceKind", "PAID_HOSTING")
         .containsEntry("subscriptionStatus", status.storageValue())
         .containsEntry("tenantBillingSequence", "1")
         .containsEntry("tenantAuthorityGeneration", "2");
+    var retained = f.retainedCapacity.get(value.fields().get("evaluationIdentity"));
+    assertThat(retained.get("original_paid_cutoff", java.time.OffsetDateTime.class).toInstant())
+        .isEqualTo(paidReceiptCutoff);
+    assertThat(retained.get("expires_at", java.time.OffsetDateTime.class).toInstant())
+        .isEqualTo(NOW.plusSeconds(evaluationLifetimeSeconds));
+    assertThat(((Map<?, ?>) value.fields().get("target")).get("connectScopeExpiresAt"))
+        .isEqualTo(NOW.plusSeconds(60).toString());
+    var sourceReferences = (Map<?, ?>) value.fields().get("sourceReferences");
+    assertThat(sourceReferences.get("paidReceiptValidUntil"))
+        .isEqualTo(paidReceiptCutoff.toString());
+    assertThat(sourceReferences.get("callerTokenExpiresAt"))
+        .isEqualTo(NOW.plusSeconds(120).toString());
     boolean available = status != Status.SUSPENDED && status != Status.CANCELED;
     assertThat(value.fields())
         .containsEntry("gameplayAvailable", available)
@@ -1068,6 +1112,8 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
                 .thenReturn((java.time.OffsetDateTime) values[6]);
             when(row.get("expires_at", java.time.OffsetDateTime.class))
                 .thenReturn((java.time.OffsetDateTime) values[7]);
+            when(row.get("original_paid_cutoff", java.time.OffsetDateTime.class))
+                .thenReturn((java.time.OffsetDateTime) values[8]);
             retainedCapacity.put(id, row);
             return 1;
           });
@@ -1171,7 +1217,7 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
               source.evidenceDigest()));
     }
 
-    private AccountHostingSubscriptionCurrentReceipt receipt(Status status) {
+    private AccountHostingSubscriptionCurrentReceipt receipt(Status status, Instant validUntil) {
       var current = mock(AccountSubscriptionCurrentRecord.class);
       when(current.tenantId()).thenReturn(TENANT);
       when(current.subscriptionId()).thenReturn(UUID.randomUUID());
@@ -1198,7 +1244,7 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
           null,
           null,
           NOW,
-          NOW.plusSeconds(60));
+          validUntil);
     }
 
     private Snapshot snapshot(boolean exists) {
@@ -1342,6 +1388,7 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
     private final List<String> events = new ArrayList<>();
     private boolean failCommit;
     private Runnable afterSecondCommit = () -> {};
+    private Runnable afterThirdCommit = () -> {};
 
     @Override
     public TransactionStatus getTransaction(
@@ -1364,6 +1411,7 @@ class AccountPlayerAdmissionEntitlementOwnerTest {
       events.add("commit");
       TransactionSynchronizationManager.setActualTransactionActive(false);
       if (events.size() == 4) afterSecondCommit.run();
+      if (events.size() == 6) afterThirdCommit.run();
       if (failCommit && events.size() == 4)
         throw new IllegalStateException("controlled commit failure");
     }

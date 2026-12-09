@@ -696,6 +696,28 @@ class AccountTenantCapacityOwnerTest {
   }
 
   @Test
+  void paidPreCommitValidationSamplesBothClocksWhileFresh() throws Exception {
+    var f = new Fixture(false, qualifiedRequest(true));
+    Instant cutoff = CapacityAdmissionTestFixture.NOW.plusSeconds(5);
+    when(f.clock.instant()).thenReturn(cutoff.minusNanos(1));
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    TransactionSynchronizationManager.initSynchronization();
+    try {
+      ReflectionTestUtils.invokeMethod(
+          f.owner, "requirePaidFreshnessAtCommit", f.request.evidence(), cutoff);
+      var synchronizations = TransactionSynchronizationManager.getSynchronizations();
+      assertThat(synchronizations).hasSize(1);
+      org.mockito.Mockito.clearInvocations(f.clock);
+      synchronizations.getFirst().beforeCommit(false);
+      verify(f.clock).instant();
+      verify(f.dsl).fetchOne(startsWith("SELECT observed < ?"), any(Object[].class));
+    } finally {
+      TransactionSynchronizationManager.clearSynchronization();
+      TransactionSynchronizationManager.setActualTransactionActive(false);
+    }
+  }
+
+  @Test
   void expiryAtDeferredValidationRollsBackReservationAndDoesNotSupplyDenial() throws Exception {
     var f = new Fixture(false, qualifiedRequest(true));
     f.databaseRejectsDeferredCommit = true;

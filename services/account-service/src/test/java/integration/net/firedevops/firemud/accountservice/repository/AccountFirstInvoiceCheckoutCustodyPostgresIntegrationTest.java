@@ -147,6 +147,50 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
   }
 
   @Test
+  void preRowRenewalCanUseDistinctAuthorizationIdForVersionOne(@TempDir Path custodyRoot) {
+    var fixture = fixture(custodyRoot);
+    requireCurrentCheckoutTransaction(fixture);
+    var dispatch =
+        fixture
+            .awaitFirstInvoice()
+            .authorizePreRowRenewal(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+
+    assertThat(dispatch.authorizationVersion()).isEqualTo(1L);
+    assertThat(dispatch.authorizationRequestId()).isNotEqualTo(dispatch.requestId());
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject(
+                    """
+                    SELECT consent.request_id = ?
+                        AND consent.created_transaction_id = dispatch.created_transaction_id
+                        AND auth.request_id = consent.request_id
+                        AND auth.authorization_request_id = ?
+                        AND auth.authorization_version = 1
+                        AND auth.reauthentication_evidence_id = consent.reauthentication_evidence_id
+                        AND auth.created_transaction_id = consent.created_transaction_id
+                        AND dispatch.created_transaction_id = consent.created_transaction_id
+                        AND EXISTS (SELECT 1 FROM account_recent_reauthentication_consumptions used
+                            WHERE used.evidence_id = auth.reauthentication_evidence_id)
+                        AND NOT EXISTS (SELECT 1 FROM account_recent_reauthentication_consumptions used
+                            WHERE used.evidence_id = opening.reauthentication_evidence_id)
+                    FROM subscription_first_invoice_confirmations consent
+                    JOIN subscription_first_invoice_dispatches dispatch
+                        USING (request_id, subscription_id)
+                    JOIN subscription_first_invoice_authorizations auth
+                        USING (request_id, subscription_id)
+                    JOIN subscription_first_invoice_operation_fences opening USING (subscription_id)
+                    WHERE consent.subscription_id = ?
+                      AND opening.reauthentication_evidence_id <> auth.reauthentication_evidence_id
+                    """,
+                    Boolean.class,
+                    dispatch.requestId(),
+                    dispatch.authorizationRequestId(),
+                    fixture.creation().subscriptionId()))
+        .isTrue();
+  }
+
+  @Test
   void checkoutRefusesClaimThatExpiresBeforeDeferredCustodyCheck(@TempDir Path custodyRoot) {
     var fixture = fixture(custodyRoot);
     fixture
@@ -478,10 +522,11 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
   @Test
   void committedCheckoutAllowsLaterWalletRefresh(@TempDir Path custodyRoot) {
     var source = newSchema();
-    var fixture = CanonicalHostingSubscriptionTestFixture.create(source, custodyRoot);
+    var fixture = CanonicalHostingSubscriptionTestFixture.create(source);
     var lifecycle = spy(fixture.lifecycleRepository());
     var checkout =
         CanonicalHostingSubscriptionTestFixture.prepareFirstInvoice(
+            custodyRoot,
             source,
             fixture.dsl(),
             fixture.transaction(),
@@ -489,8 +534,7 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
             fixture.instrument(),
             fixture.providerId(),
             fixture.clock(),
-            lifecycle,
-            custodyRoot);
+            lifecycle);
     var originalClaim = ArgumentCaptor.forClass(ProvisioningClaim.class);
     verify(lifecycle).prepareProviderDispatch(originalClaim.capture(), any(UUID.class));
     var claim = originalClaim.getValue();
@@ -813,21 +857,22 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
               EXECUTE FUNCTION shift_initial_authorization_consent_for_test();
               """);
     } else {
+      // The owner computes the authorization deadline before the stored consent is shortened.
       shortenOriginalConsentForTest(shortenedConsent);
     }
 
     assertThatThrownBy(() ->
             shortenedConsent
                 .awaitFirstInvoice()
-                .prepareConsent(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD))
+                .prepareConfirmationDispatch(
+                    CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD))
         .rootCause()
         .isInstanceOfSatisfying(
             PSQLException.class,
             failure -> {
               assertThat(failure.getSQLState()).isEqualTo("23514");
-              assertThat(failure.getMessage())
-                  .contains(
-                      "First-invoice authorization requires fresh exact consumed consent and current version");
+              assertThat(failure.getServerErrorMessage().getConstraint())
+                  .isEqualTo("first_invoice_initial_authorization_deadline");
             });
     assertThat(
             shortenedConsent
@@ -861,7 +906,7 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
     var dispatch =
         nominal
             .awaitFirstInvoice()
-            .prepareConsent(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+            .prepareConfirmationDispatch(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
     assertThat(
             nominal
                 .jdbc()
@@ -1105,15 +1150,15 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
     assertThatThrownBy(() ->
             fixture
                 .awaitFirstInvoice()
-                .prepareConsent(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD))
+                .prepareConfirmationDispatch(
+                    CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD))
         .rootCause()
         .isInstanceOfSatisfying(
             PSQLException.class,
             failure -> {
               assertThat(failure.getSQLState()).isEqualTo("23514");
-              assertThat(failure.getMessage())
-                  .contains(
-                      "Initial first-invoice consent must commit with its exact dispatch and authorization version 1");
+              assertThat(failure.getServerErrorMessage().getConstraint())
+                  .isEqualTo("first_invoice_initial_checkout_complete");
             });
     assertThat(
             fixture
@@ -1201,7 +1246,8 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
   }
 
   private static CanonicalHostingSubscriptionTestFixture.Fixture fixture(Path custodyRoot) {
-    return CanonicalHostingSubscriptionTestFixture.create(newSchema(), custodyRoot);
+    return CanonicalHostingSubscriptionTestFixture.create(newSchema())
+        .withCheckoutDirectory(custodyRoot);
   }
 
   private static DataSource newSchema() {

@@ -32,6 +32,12 @@ public class AccountEmailLoginChallengeRepository {
     dsl.fetch("select pg_advisory_xact_lock(?)", accountId);
   }
 
+  /** Billing already holds shared producer locks and must release them on OTP contention. */
+  public boolean tryLockAccountChallenge(long accountId) {
+    return Boolean.TRUE.equals(
+        dsl.fetchSingle("select pg_try_advisory_xact_lock(?)", accountId).get(0, Boolean.class));
+  }
+
   public AccountEmailLoginChallenge save(AccountEmailLoginChallenge entity) {
     if (entity.getId() == null) {
       Long id =
@@ -74,6 +80,19 @@ public class AccountEmailLoginChallengeRepository {
           .where(ACCOUNT_EMAIL_LOGIN_CHALLENGE.ID.eq(entity.getId()))
           .execute();
     }
+  }
+
+  /** Confirms consumption of the exact challenge despite concurrent expired-row cleanup. */
+  public boolean consumeCurrent(AccountEmailLoginChallenge entity) {
+    return entity != null
+        && entity.getId() != null
+        && dsl.deleteFrom(ACCOUNT_EMAIL_LOGIN_CHALLENGE)
+                .where(ACCOUNT_EMAIL_LOGIN_CHALLENGE.ID.eq(entity.getId()))
+                .and(ACCOUNT_EMAIL_LOGIN_CHALLENGE.ACCOUNT_ID.eq(entity.getAccountId()))
+                .and(ACCOUNT_EMAIL_LOGIN_CHALLENGE.CODE_HASH.eq(entity.getCodeHash()))
+                .and(ACCOUNT_EMAIL_LOGIN_CHALLENGE.EXPIRES_AT.eq(entity.getExpiresAt()))
+                .execute()
+            == 1;
   }
 
   /** Deletes at most {@code batchSize} expired rows in deterministic expiry/id order. */

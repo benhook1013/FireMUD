@@ -129,6 +129,8 @@ import tools.jackson.databind.json.JsonMapper;
       "firemud.mail.verification-url=https://account.test/verify-email?token=%s"
     })
 class AccountApplicationIntegrationTest {
+  @TempDir Path invoiceCheckoutDirectory;
+
   private static final HttpClient HTTP_CLIENT = HttpClient.newHttpClient();
 
   @Container
@@ -168,7 +170,6 @@ class AccountApplicationIntegrationTest {
   private org.springframework.data.redis.core.RedisTemplate<String, Object> redisTemplate;
 
   private final JsonMapper jsonMapper = JsonMapper.builder().build();
-  @TempDir private Path checkoutCustodyRoot;
 
   @MockitoBean private EntityManagementClient entityManagementClient;
   @MockitoBean private GameSessionClient gameSessionClient;
@@ -1417,8 +1418,8 @@ class AccountApplicationIntegrationTest {
       if (usePaid) {
         paid =
             integration.net.firedevops.firemud.accountservice.repository
-                .CanonicalHostingSubscriptionTestFixture.create(dataSource, checkoutCustodyRoot);
-        paid.completeFirstInvoice();
+                .CanonicalHostingSubscriptionTestFixture.create(dataSource);
+        paid.withCheckoutDirectory(invoiceCheckoutDirectory).completeFirstInvoice();
         hosting = paid.lifecycleRepository();
         observer = paid.observer();
         tenantId = paid.tenantId();
