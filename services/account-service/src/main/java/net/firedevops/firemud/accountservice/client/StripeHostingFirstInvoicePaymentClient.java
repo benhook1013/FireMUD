@@ -81,7 +81,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
                 binding.expectedQuantity(),
                 started,
                 expiry,
-                InvoiceReadPurpose.STRICT)
+                InvoiceReadPurpose.CAPTURE)
             .observation();
     require(!"succeeded".equals(result.status()));
     return result;
@@ -453,16 +453,22 @@ public final class StripeHostingFirstInvoicePaymentClient {
       require(
           invoice.getAmountDue().equals(intent.getAmountReceived())
               && (paid || (purpose == InvoiceReadPurpose.SIGNED_SUCCESS && unpaidOpen)));
+      if (paid && payment.getAmountPaid() != null) {
+        require(invoice.getAmountDue().equals(payment.getAmountPaid()));
+      }
     } else {
       require(unpaidOpen);
-      if (purpose == InvoiceReadPurpose.ALLOW_UNASSIGNED && preConfirmation(intent.getStatus())) {
+      boolean confirming =
+          purpose == InvoiceReadPurpose.ALLOW_UNASSIGNED && preConfirmation(intent.getStatus());
+      if (purpose == InvoiceReadPurpose.CAPTURE || confirming) {
         require(
             !"paid".equals(payment.getStatus())
                 && (payment.getAmountPaid() == null || payment.getAmountPaid() == 0L));
       }
-      if (purpose == InvoiceReadPurpose.SIGNED_SUCCESS
-          || (purpose == InvoiceReadPurpose.ALLOW_UNASSIGNED
-              && preConfirmation(intent.getStatus()))) {
+      if (confirming) {
+        require(!"canceled".equals(payment.getStatus()));
+      }
+      if (purpose == InvoiceReadPurpose.SIGNED_SUCCESS || confirming) {
         require(Long.valueOf(0).equals(intent.getAmountReceived()));
       }
     }
@@ -516,6 +522,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
 
   private enum InvoiceReadPurpose {
     STRICT,
+    CAPTURE,
     ALLOW_UNASSIGNED,
     SIGNED_SUCCESS
   }

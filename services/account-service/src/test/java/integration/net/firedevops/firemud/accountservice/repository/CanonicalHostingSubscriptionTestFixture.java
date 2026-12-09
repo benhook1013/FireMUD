@@ -906,9 +906,18 @@ public final class CanonicalHostingSubscriptionTestFixture {
                         + "WHERE policy_scope = 'DEPLOYMENT' AND policy_version = 2");
             assertThat(expiryPolicy.get(0, Long.class)).isEqualTo(48L);
             assertThat(expiryPolicy.get(1, Long.class)).isEqualTo(30L);
-            return dsl.execute(
+            dsl.execute(
                 "UPDATE account_billing_reauthentication_policy_current "
-                    + "SET policy_version = 2 WHERE policy_scope = 'DEPLOYMENT'");
+                    + "SET policy_version = 2 WHERE policy_scope = 'DEPLOYMENT' "
+                    + "AND policy_version < 2");
+            var currentPolicy =
+                dsl.fetchSingle(
+                    "SELECT policy_version FROM account_billing_reauthentication_policy_current "
+                        + "WHERE policy_scope = 'DEPLOYMENT'");
+            assertThat(currentPolicy.get(0, Long.class))
+                .as("near-expiry fixture requires deployment billing policy version 2")
+                .isEqualTo(2L);
+            return null;
           });
       mutableClock.advanceToAtLeast(databaseNow);
       return prepareConfirmationDispatch(password);

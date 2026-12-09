@@ -808,10 +808,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
 
     assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();
     assertThat(checkout.confirmations()).isZero();
-    f.clock().advance(Duration.ofSeconds(2));
-    c.dsl()
-        .execute(
-            "SELECT pg_sleep_until(?::timestamptz)", f.clock().instant().atOffset(ZoneOffset.UTC));
+    checkout.advanceToLaterProviderSecond(dispatch.requestId());
     checkout.status("succeeded");
     var signed = checkout.syntheticSignedSuccess();
     var verified = checkout.verifier().verify(signed.payload(), signed.signature());

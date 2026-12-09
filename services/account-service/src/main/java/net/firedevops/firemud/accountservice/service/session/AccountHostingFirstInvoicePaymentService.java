@@ -445,6 +445,11 @@ public final class AccountHostingFirstInvoicePaymentService {
     } catch (ClaimTransportBudgetRefused | ClaimBearerBudgetRefused exactRefusal) {
       throw exactRefusal;
     } catch (IllegalStateException | VerificationException authorizationRefusal) {
+      RuntimeException surfacedRefusal =
+          authorizationRefusal
+                  instanceof AccountControlUiActorService.OriginalAccountBearerTimeRefused
+              ? new VerificationException()
+              : authorizationRefusal;
       // The pre-send callback owns the consumed claim even if authentication refused before
       // entering the owner transaction. Only a matching retained claim and database cutoff can
       // produce a no-send observation. This read cannot authorize dispatch.
@@ -454,14 +459,14 @@ public final class AccountHostingFirstInvoicePaymentService {
             payments.requireClaimTransportAvailable(
                 dispatch, claim, dispatch.invoice().ownerAccountId(), transportBudget));
       } catch (ClaimTransportBudgetRefused exactRefusal) {
-        if (authorizationRefusal instanceof VerificationException bearerRefusal) {
+        if (surfacedRefusal instanceof VerificationException bearerRefusal) {
           concurrentBearerRefusal.set(bearerRefusal);
         }
         throw exactRefusal;
       } catch (RuntimeException unprovenExpiry) {
-        authorizationRefusal.addSuppressed(unprovenExpiry);
+        surfacedRefusal.addSuppressed(unprovenExpiry);
       }
-      throw authorizationRefusal;
+      throw surfacedRefusal;
     }
   }
 

@@ -123,7 +123,7 @@ public final class AccountControlUiActorService {
         null,
         current -> {
           fences.lockProducerSourcesNowait(current.source.sources());
-          requireCurrentOriginalToken(current.stored);
+          requireCurrentOriginalToken(current.stored.issuedAt, current.stored.expiresAt, true);
           return action.apply(current);
         });
   }
@@ -236,7 +236,10 @@ public final class AccountControlUiActorService {
         if (!sameCommittedOperation(stored, original)
             || !Arrays.equals(original.activeRegistry, exactRegistry)) throw denied();
       }
-      requireCurrentOriginalToken(stored);
+      requireCurrentOriginalToken(
+          stored.issuedAt,
+          stored.expiresAt,
+          scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT);
       return action.apply(new Current(stored, current));
     });
   }
@@ -410,20 +413,22 @@ public final class AccountControlUiActorService {
   record AcceptedSignerKey(String keyId, String fingerprint) {}
 
   private void requireCurrentOriginalToken(AccountControlUiIssuanceRepository.Stored original) {
-    requireCurrentOriginalToken(original.issuedAt, original.expiresAt);
+    requireCurrentOriginalToken(original.issuedAt, original.expiresAt, false);
   }
 
   /** Checks the original bearer after billing evidence has been bound under Account SQL locks. */
   void requireCurrentOriginalToken(AccountAuthenticatedActor original) {
-    requireCurrentOriginalToken(original.issuedAt, original.expiresAt);
+    requireCurrentOriginalToken(original.issuedAt, original.expiresAt, true);
   }
 
-  private void requireCurrentOriginalToken(Instant issuedAt, Instant expiresAt) {
+  private void requireCurrentOriginalToken(
+      Instant issuedAt, Instant expiresAt, boolean presentedAccountBearer) {
     var now = clock.instant();
-    if (issuedAt == null
-        || expiresAt == null
-        || now.isBefore(issuedAt)
-        || !now.isBefore(expiresAt)) {
+    if (issuedAt == null || expiresAt == null) {
+      throw denied();
+    }
+    if (now.isBefore(issuedAt) || !now.isBefore(expiresAt)) {
+      if (presentedAccountBearer) throw new OriginalAccountBearerTimeRefused();
       throw denied();
     }
   }
@@ -616,6 +621,12 @@ public final class AccountControlUiActorService {
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) {
       throw new IllegalStateException("Signature/registry/JWKS reads must precede owner SQL locks");
+    }
+  }
+
+  static final class OriginalAccountBearerTimeRefused extends IllegalStateException {
+    private OriginalAccountBearerTimeRefused() {
+      super("Exact current authenticated initial creator required");
     }
   }
 

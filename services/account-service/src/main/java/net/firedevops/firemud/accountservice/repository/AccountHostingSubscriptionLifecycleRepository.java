@@ -1893,7 +1893,7 @@ public final class AccountHostingSubscriptionLifecycleRepository {
         observed.cancelAtPeriodEnd(),
         observed.cancelAt().orElse(null),
         nullableInstant(receipt, "cutoff_at"),
-        evaluatedAt,
+        evaluatedAt.truncatedTo(ChronoUnit.MICROS),
         decision.status() == Status.CANCELED
             ? decision.validUntil()
             : earlier(instant(receipt, "valid_until"), decision.validUntil()));
