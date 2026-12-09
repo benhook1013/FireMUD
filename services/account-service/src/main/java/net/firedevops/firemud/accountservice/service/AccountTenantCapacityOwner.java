@@ -384,10 +384,12 @@ public final class AccountTenantCapacityOwner {
           boolean expired = lifetime.evaluationExpired();
           if ((delegationElapsed || lifetime.scopeElapsed()) && !expired) throw unavailable();
           if (expired) return refuseExpired(request);
-          requirePaidFreshnessAtCommit(evidence, paidCutoff);
           var reservation =
               capacity.createWithLockedUsageIfQuotaAvailable(request, usage, evidence.expiresAt());
-          if (reservation.isPresent()) return new CommitDecision(reservation.orElseThrow(), null);
+          if (reservation.isPresent()) {
+            requirePaidFreshnessAtCommit(evidence, paidCutoff);
+            return new CommitDecision(reservation.orElseThrow(), null);
+          }
           return new CommitDecision(
               null, originDecisions.refuse(request, Failure.CAPACITY_QUOTA_EXCEEDED));
         });
