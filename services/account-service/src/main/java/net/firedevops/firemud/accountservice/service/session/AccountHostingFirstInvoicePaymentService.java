@@ -400,6 +400,10 @@ public final class AccountHostingFirstInvoicePaymentService {
       }
       return handoff;
     } catch (BearerExpiredBeforePost expired) {
+      NoSendBeforePost billingNoSend = expired.billingNoSend();
+      if (billingNoSend != null) {
+        retainOriginalNoSendObservation(billingNoSend);
+      }
       throw new VerificationException();
     } catch (NoSendBeforePost observation) {
       boolean retained = retainOriginalNoSendObservation(observation);

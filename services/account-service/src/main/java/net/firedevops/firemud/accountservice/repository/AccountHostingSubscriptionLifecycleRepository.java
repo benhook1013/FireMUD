@@ -594,7 +594,8 @@ public final class AccountHostingSubscriptionLifecycleRepository {
       long expectedVersion,
       String providerId,
       UUID provisioningAttemptId) {
-    return prepare(requestId, creationId, expectedVersion, providerId, provisioningAttemptId, null);
+    return prepare(
+        requestId, creationId, expectedVersion, providerId, provisioningAttemptId, null, null);
   }
 
   /** Captures the exact unpaid checkout for a fresh terminal provider read without reserving it. */
@@ -689,6 +690,10 @@ public final class AccountHostingSubscriptionLifecycleRepository {
           captured.requestId, Outcome.RECONCILING, 0, "UNPAID_CANCELLATION_UNCONFIRMED");
     }
     requireObservedBinding(captured.binding(), observed);
+    Instant subscriptionCutoff = terminalSubscriptionCutoff(observed);
+    Instant unpaidCutoff = terminalUnpaidCutoff(unpaid);
+    Instant observationCutoff =
+        subscriptionCutoff.isBefore(unpaidCutoff) ? subscriptionCutoff : unpaidCutoff;
     var prepared =
         prepare(
             captured.requestId,
@@ -696,7 +701,8 @@ public final class AccountHostingSubscriptionLifecycleRepository {
             captured.expectedVersion,
             captured.binding().providerSubscriptionId(),
             null,
-            captured);
+            captured,
+            observationCutoff);
     if (prepared.outcome() == Outcome.COMMITTED) return prepared.result();
     if (prepared.outcome() == Outcome.RECONCILING) return prepared.result();
     if (prepared.outcome() != Outcome.READY) {
@@ -819,7 +825,8 @@ public final class AccountHostingSubscriptionLifecycleRepository {
       long expectedVersion,
       String providerId,
       UUID provisioningAttemptId,
-      UnpaidCancellationCapture cancellation) {
+      UnpaidCancellationCapture cancellation,
+      Instant terminalObservationCutoff) {
     requireTransaction();
     boolean unpaidCancellation = cancellation != null;
     byte[] input =
@@ -927,10 +934,14 @@ public final class AccountHostingSubscriptionLifecycleRepository {
               ? priorReceipt.get("grace_millis", Long.class)
               : policy.recoveryTiming().grace().toMillis();
       // An exact committed replay has already returned. Waiting for settlement ownership
-      // must not turn an elapsed original capture into a new lifecycle attempt.
-      if (unpaidCancellation && !now().isBefore(cancellation.capturedAt.plus(limits.lease()))) {
-        return new Preparation(
-            requestId, null, null, Outcome.RECONCILING, "UNPAID_CANCELLATION_UNCONFIRMED", 0);
+      // must not turn an elapsed capture or observation into a new lifecycle attempt.
+      if (unpaidCancellation) {
+        Instant settlementNow = now();
+        if (!settlementNow.isBefore(cancellation.capturedAt.plus(limits.lease()))
+            || !settlementNow.isBefore(terminalObservationCutoff)) {
+          return new Preparation(
+              requestId, null, null, Outcome.RECONCILING, "UNPAID_CANCELLATION_UNCONFIRMED", 0);
+        }
       }
       dsl.execute(
           "INSERT INTO subscription_lifecycle_operations (request_id, creation_request_id, subscription_id, tenant_id, "

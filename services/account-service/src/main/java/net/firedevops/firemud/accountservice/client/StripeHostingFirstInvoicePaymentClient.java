@@ -330,14 +330,18 @@ public final class StripeHostingFirstInvoicePaymentClient {
       }
       outsideSql();
       beforePost = clock.instant();
-      if (!beforePost.isBefore(bearerExpiresAt)) {
-        throw new BearerExpiredBeforePost();
-      }
+      NoSendBeforePost billingNoSend = null;
       if (!beforePost.isBefore(dispatch.validUntil())) {
-        throw new ExpiredBeforePost(dispatch.requestId(), beforePost);
+        billingNoSend = new ExpiredBeforePost(dispatch.requestId(), beforePost);
+      } else if (!claimWindowAvailable(beforePost, dispatch.validUntil())) {
+        billingNoSend = new TransportBudgetBeforePost(dispatch.requestId(), beforePost);
       }
-      if (!claimWindowAvailable(beforePost, dispatch.validUntil()))
-        throw new TransportBudgetBeforePost(dispatch.requestId(), beforePost);
+      if (!beforePost.isBefore(bearerExpiresAt)) {
+        throw new BearerExpiredBeforePost(billingNoSend);
+      }
+      if (billingNoSend != null) {
+        throw billingNoSend;
+      }
       if (!claimWindowAvailable(beforePost, bearerExpiresAt)) {
         return Handoff.authorizedNotConfirmed();
       }
@@ -588,12 +592,18 @@ public final class StripeHostingFirstInvoicePaymentClient {
     }
   }
 
-  /** A bearer expired before POST; this does not prove a billing deadline elapsed. */
+  /** A bearer expired before POST, with a billing witness only if independently refused. */
   public static final class BearerExpiredBeforePost extends IllegalStateException {
     private static final long serialVersionUID = 1L;
+    private final NoSendBeforePost billingNoSend;
 
-    private BearerExpiredBeforePost() {
+    private BearerExpiredBeforePost(NoSendBeforePost billingNoSend) {
       super("Original Account bearer expired before confirmation");
+      this.billingNoSend = billingNoSend;
+    }
+
+    public NoSendBeforePost billingNoSend() {
+      return billingNoSend;
     }
   }
 
