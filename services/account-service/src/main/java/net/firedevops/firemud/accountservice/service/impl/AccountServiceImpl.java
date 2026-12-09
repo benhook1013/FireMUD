@@ -1464,6 +1464,7 @@ public class AccountServiceImpl implements AccountService {
     }
     boolean challengeUnchanged = sameChallenge && verification.activeChallenge == currentlyActive;
     if (!challengeUnchanged && !verification.passwordAccepted) {
+      if (!verification.otpAccepted) throw invalidCredentials();
       throw new IllegalStateException("Account billing email challenge changed before retention");
     }
     if (verification.otpAccepted && challengeUnchanged) {

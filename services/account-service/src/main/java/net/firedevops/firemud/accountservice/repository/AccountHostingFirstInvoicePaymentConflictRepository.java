@@ -83,7 +83,7 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
     if (row == null) return null;
     requireExactEvent(verified, row);
     Instant consentedAt = row.get("consented_at", OffsetDateTime.class).toInstant();
-    if (verified.eventCreatedAtEpochSeconds() < consentedAt.getEpochSecond()
+    if (verified.eventCreatedAtEpochSeconds() <= consentedAt.getEpochSecond()
         || row.get("received_at", OffsetDateTime.class).toInstant().isBefore(consentedAt)) {
       // A historical link is not consent. Let the signed classifier retain this as read-only
       // reconciliation without provider I/O or fulfillment.

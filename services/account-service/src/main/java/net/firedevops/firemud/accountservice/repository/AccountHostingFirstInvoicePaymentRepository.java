@@ -1288,7 +1288,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     if (consent != null
         && firstReceivedAt != null
         && !firstReceivedAt.isBefore(consent)
-        && verified.eventCreatedAtEpochSeconds() >= consent.toEpochSecond()) {
+        && verified.eventCreatedAtEpochSeconds() > consent.toEpochSecond()) {
       requireSignedTuple(verified, invoice);
       return new SignedClassification(dispatch(row, invoice, false, false), false);
     }
@@ -1307,7 +1307,9 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     return hasSignedSuccessIntake(invoice, Objects.requireNonNull(confirmationRequestId), false);
   }
 
-  /** Exact held-checkout status only, including verified success that predates original consent. */
+  /**
+   * Exact held-checkout status only, including verified success without proven order after consent.
+   */
   public boolean hasReconciliationOnlySignedSuccessIntake(
       AccountHostingFirstInvoicePayment invoice) {
     return hasSignedSuccessIntake(invoice, null, true);
@@ -1329,12 +1331,12 @@ public final class AccountHostingFirstInvoicePaymentRepository {
                 AND work.phase = 'AWAITING_PAYMENT'
             )
             AND (consent.request_id IS NULL OR intake.received_at < consent.consented_at
-              OR intake.provider_created_at_epoch_seconds < floor(EXTRACT(EPOCH FROM consent.consented_at)))
+              OR intake.provider_created_at_epoch_seconds <= floor(EXTRACT(EPOCH FROM consent.consented_at)))
             """
             : """
             AND consent.request_id = ?
             AND intake.received_at >= consent.consented_at
-            AND intake.provider_created_at_epoch_seconds >= floor(EXTRACT(EPOCH FROM consent.consented_at))
+            AND intake.provider_created_at_epoch_seconds > floor(EXTRACT(EPOCH FROM consent.consented_at))
             """;
     Object[] args =
         reconciliationOnly
@@ -1454,7 +1456,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     var invoice = Objects.requireNonNull(find(subscriptionId));
     requireSignedTuple(verified, invoice);
     Instant consentedAt = instant(row, "consented_at");
-    if (verified.eventCreatedAtEpochSeconds() < consentedAt.getEpochSecond()) throw refused();
+    if (verified.eventCreatedAtEpochSeconds() <= consentedAt.getEpochSecond()) throw refused();
     if (!"succeeded".equals(observed.status())
         || !invoice.invoiceId().equals(observed.invoiceId())
         || !invoice.paymentIntentId().equals(observed.paymentIntentId())

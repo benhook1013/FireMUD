@@ -871,8 +871,21 @@ public final class AccountHostingSubscriptionLifecycleRepository {
       Record priorReceipt = receiptForCurrent(currentLinks);
       if (unpaidCancellation) {
         var invoice = requireUnpaidFirstInvoice(current, expected(original, providerId));
-        if (!invoice.digest().equals(cancellation.invoice.digest())
-            || !Objects.equals(cancellationClaim(current.subscriptionId()), cancellation.claim)) {
+        if (!invoice.digest().equals(cancellation.invoice.digest())) {
+          throw new FenceRejectedException("First-invoice cancellation evidence changed");
+        }
+        if (cancellation.claim == null) {
+          if (Boolean.TRUE.equals(
+              dsl.fetchSingle(
+                      "SELECT EXISTS(SELECT 1 FROM subscription_first_invoice_command_claims "
+                          + "WHERE subscription_id = ?)",
+                      current.subscriptionId())
+                  .get(0, Boolean.class))) {
+            return new Preparation(
+                requestId, null, null, Outcome.RECONCILING, "UNPAID_CANCELLATION_UNCONFIRMED", 0);
+          }
+        } else if (!Objects.equals(
+            cancellationClaim(current.subscriptionId()), cancellation.claim)) {
           throw new FenceRejectedException("First-invoice cancellation evidence changed");
         }
         if (Boolean.TRUE.equals(

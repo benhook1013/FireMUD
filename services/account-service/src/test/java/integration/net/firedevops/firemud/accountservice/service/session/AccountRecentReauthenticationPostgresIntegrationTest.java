@@ -1869,6 +1869,7 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
     installBillingPolicy(c);
     c.clock.set(BASE);
     Instant beforeIssuance = billingDatabaseTime(c);
+    Instant invoiceExpiry = beforeIssuance.plusSeconds(60);
     var primaryAuthentication =
         (AccountServiceImpl)
             org.springframework.test.util.ReflectionTestUtils.getField(
@@ -1898,9 +1899,11 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
     UUID secondOperationId = UUID.randomUUID();
     assertThat(firstRequestId).isNotEqualTo(secondRequestId);
     assertThat(firstOperationId).isNotEqualTo(secondOperationId);
-    var firstBinding = billingContext(account, subscriptionId, firstOperationId, firstOperationId);
+    var firstBinding =
+        billingContext(account, subscriptionId, firstOperationId, firstOperationId, invoiceExpiry);
     var secondBinding =
-        billingContext(account, subscriptionId, secondOperationId, secondOperationId);
+        billingContext(
+            account, subscriptionId, secondOperationId, secondOperationId, invoiceExpiry);
     var firstRequest = billingRequest(account, firstRequestId, firstOperationId, firstBinding);
     var secondRequest = billingRequest(account, secondRequestId, secondOperationId, secondBinding);
     var boundEvidence =
@@ -1943,6 +1946,7 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
       assertThat(winner.accountId()).isEqualTo(account.getAccountUuid());
       assertThat(winner.purpose()).isEqualTo(AccountRecentReauthenticationPolicy.BILLING_PURPOSE);
       assertThat(winner.issuedAt()).isBetween(beforeIssuance, billingDatabaseTime(c));
+      assertThat(winner.issuedAt()).isBefore(invoiceExpiry);
       assertThat(winner.billingContext()).isIn(firstBinding, secondBinding);
       UUID winningRequestId = winner.requestId();
       UUID losingRequestId =
@@ -2424,13 +2428,23 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
 
   private static AccountRecentReauthenticationEvidence.BillingContext billingContext(
       Account account, UUID subscriptionId, UUID originalRequestId, UUID authorizationRequestId) {
+    return billingContext(
+        account, subscriptionId, originalRequestId, authorizationRequestId, BASE.plusSeconds(60));
+  }
+
+  private static AccountRecentReauthenticationEvidence.BillingContext billingContext(
+      Account account,
+      UUID subscriptionId,
+      UUID originalRequestId,
+      UUID authorizationRequestId,
+      Instant invoiceExpiry) {
     return new AccountRecentReauthenticationEvidence.BillingContext(
         account.getAccountUuid(),
         subscriptionId,
         originalRequestId,
         "sha256:" + "d".repeat(64),
         1L,
-        BASE.plusSeconds(60),
+        invoiceExpiry,
         authorizationRequestId,
         0L,
         AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose.INITIAL_CONFIRMATION);

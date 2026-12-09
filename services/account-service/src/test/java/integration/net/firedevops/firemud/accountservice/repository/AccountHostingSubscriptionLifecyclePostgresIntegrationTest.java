@@ -620,6 +620,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     var authorized =
         checkout.prepareConfirmationNearDatabaseExpiry(
             CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    checkout.advanceToLaterProviderSecond(authorized.requestId());
     f.clock().advanceToAtLeast(databaseClock(c));
     assertThat(f.clock().instant()).isBefore(authorized.validUntil());
     assertThat(authorized.validUntil()).isBefore(checkout.invoice().expiresAt());
@@ -1416,9 +1417,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             .get(0, OffsetDateTime.class);
     var signed = checkout.signedSuccess();
     var verifiedSuccess = checkout.verifier().verify(signed.payload(), signed.signature());
-    // The original provider success may land in the consent second or the next one.
-    assertThat(verifiedSuccess.eventCreatedAtEpochSeconds())
-        .isGreaterThanOrEqualTo(consent.toEpochSecond());
+    // The controlled positive payment is in a later provider second.
+    assertThat(verifiedSuccess.eventCreatedAtEpochSeconds()).isGreaterThan(consent.toEpochSecond());
     var earlier =
         checkout.signWebhookPayload(
             signed
@@ -1438,7 +1438,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
         .isTrue();
     assertSqlState(
         "23514",
-        "First-invoice signed success requires a verified event at or after original consent",
+        "First-invoice signed success requires a verified event in a later second than consent",
         () ->
             c.setup()
                 .execute(
@@ -4028,6 +4028,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     assertThat(f.transport().reads).isEqualTo(providerReads);
     assertThat(firstInvoiceImage(c)).isEqualTo(canceledImage);
 
+    if (!noSendWitness) checkout.advanceToLaterProviderSecond(confirmationRequestId);
     checkout.status("succeeded");
     if (!noSendWitness) {
       var delayed = checkout.syntheticSignedSuccess();
@@ -4216,7 +4217,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
           .isBefore(consent.toInstant());
       assertSqlState(
           "23514",
-          "Late first-invoice payment event predates original consent",
+          "Late first-invoice payment does not prove original consent preceded it",
           () ->
               c.setup()
                   .execute(
@@ -4358,7 +4359,10 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             ? checkout.authorize(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD)
             : checkout.prepareConfirmationDispatch(
                 CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
-    if (!commandClaimed) checkout.status("succeeded");
+    if (!commandClaimed) {
+      checkout.advanceToLaterProviderSecond(paid.requestId());
+      checkout.status("succeeded");
+    }
     int expectedClaims = commandClaimed ? 1 : 0;
     assertThat(count(c, "subscription_first_invoice_command_claims")).isEqualTo(expectedClaims);
     f.transport().json =

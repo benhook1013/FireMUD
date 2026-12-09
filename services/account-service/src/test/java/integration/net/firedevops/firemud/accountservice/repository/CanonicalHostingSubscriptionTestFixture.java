@@ -766,6 +766,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     public AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch authorize(
         String password) {
       var dispatch = prepareConfirmationDispatch(password);
+      advanceToLaterProviderSecond(dispatch.requestId());
       try {
         assertThat(
                 provider
@@ -800,6 +801,21 @@ public final class CanonicalHostingSubscriptionTestFixture {
       } catch (StripeException failure) {
         throw new IllegalStateException("Controlled confirmation failed", failure);
       }
+    }
+
+    public void advanceToLaterProviderSecond(UUID confirmationRequestId) {
+      if (!(clock instanceof MutableClock mutableClock)) {
+        throw new IllegalStateException("Mutable test clock required");
+      }
+      OffsetDateTime consent =
+          dsl.fetchSingle(
+                  "SELECT consented_at FROM subscription_first_invoice_confirmations"
+                      + " WHERE request_id = ?",
+                  confirmationRequestId)
+              .get(0, OffsetDateTime.class);
+      Instant laterSecond = Instant.ofEpochSecond(consent.toEpochSecond() + 1);
+      dsl.fetchOne("SELECT pg_sleep_until(?::timestamptz)", laterSecond.atOffset(ZoneOffset.UTC));
+      mutableClock.advanceToAtLeast(laterSecond);
     }
 
     public AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch

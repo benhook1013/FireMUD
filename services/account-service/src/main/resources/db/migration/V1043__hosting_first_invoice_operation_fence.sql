@@ -830,7 +830,7 @@ BEGIN
             OR paid_payload->'data'->'object'->>'amount_received' IS DISTINCT FROM NEW.amount::TEXT
             OR paid_payload->'data'->'object'->>'currency' IS DISTINCT FROM NEW.currency
             OR paid_payload->'data'->'object'->>'livemode' IS DISTINCT FROM NEW.livemode::TEXT
-            OR inbox.provider_created_at_epoch_seconds < floor(EXTRACT(EPOCH FROM confirmation.consented_at))
+            OR inbox.provider_created_at_epoch_seconds <= floor(EXTRACT(EPOCH FROM confirmation.consented_at))
             OR NEW.observed_status <> 'succeeded'
             OR NEW.observation_read_started_at < inbox.received_at
             OR NEW.observation_observed_at < NEW.observation_read_started_at
@@ -1471,7 +1471,7 @@ CREATE TRIGGER account_first_invoice_late_paid_event_replay_no_truncate
 -- [jooq ignore stop]
 
 -- Unpaid release is vetoed by exact signed success even if it predates consent.
--- Paid fulfillment and new links to a retained late-payment conflict retain the consent floor.
+-- Paid fulfillment and new links to a retained late-payment conflict require a later provider second.
 -- [jooq ignore start]
 
 CREATE FUNCTION account_first_invoice_late_paid_replay_consent_floor()
@@ -1489,9 +1489,9 @@ BEGIN
     WHERE conflict.subscription_id = NEW.subscription_id;
 
     IF original_consent IS NULL
-        OR event_created < floor(EXTRACT(EPOCH FROM original_consent))
+        OR event_created <= floor(EXTRACT(EPOCH FROM original_consent))
         OR first_received_at < original_consent THEN
-        RAISE EXCEPTION 'Late first-invoice payment event predates original consent' USING ERRCODE = '23514';
+        RAISE EXCEPTION 'Late first-invoice payment does not prove original consent preceded it' USING ERRCODE = '23514';
     END IF;
     RETURN NEW;
 END;
@@ -1558,9 +1558,9 @@ BEGIN
     WHERE (consent.request_id, consent.subscription_id, consent.tuple_digest)
         = (NEW.request_id, NEW.subscription_id, NEW.tuple_digest);
     IF envelope->'created' IS DISTINCT FROM to_jsonb(intake.provider_created_at_epoch_seconds)
-        OR intake.provider_created_at_epoch_seconds < floor(EXTRACT(EPOCH FROM consented_at))
+        OR intake.provider_created_at_epoch_seconds <= floor(EXTRACT(EPOCH FROM consented_at))
         OR intake.received_at < consented_at THEN
-        RAISE EXCEPTION 'First-invoice signed success requires a verified event at or after original consent'
+        RAISE EXCEPTION 'First-invoice signed success requires a verified event in a later second than consent'
             USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_success_chronology';
     END IF;
     RETURN NEW;

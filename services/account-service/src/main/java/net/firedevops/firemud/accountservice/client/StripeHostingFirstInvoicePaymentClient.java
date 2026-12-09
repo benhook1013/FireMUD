@@ -595,15 +595,23 @@ public final class StripeHostingFirstInvoicePaymentClient {
   /** A bearer expired before POST, with a billing witness only if independently refused. */
   public static final class BearerExpiredBeforePost extends IllegalStateException {
     private static final long serialVersionUID = 1L;
-    private final NoSendBeforePost billingNoSend;
+    private final UUID billingRequestId;
+    private final Instant billingObservedAt;
+    private final boolean billingTransportBudgetExhausted;
 
     private BearerExpiredBeforePost(NoSendBeforePost billingNoSend) {
       super("Original Account bearer expired before confirmation");
-      this.billingNoSend = billingNoSend;
+      billingRequestId = billingNoSend == null ? null : billingNoSend.requestId();
+      billingObservedAt = billingNoSend == null ? null : billingNoSend.observedAt();
+      billingTransportBudgetExhausted =
+          billingNoSend != null && billingNoSend.transportBudgetExhausted();
     }
 
     public NoSendBeforePost billingNoSend() {
-      return billingNoSend;
+      if (billingRequestId == null) return null;
+      return billingTransportBudgetExhausted
+          ? new TransportBudgetBeforePost(billingRequestId, billingObservedAt)
+          : new ExpiredBeforePost(billingRequestId, billingObservedAt);
     }
   }
 
