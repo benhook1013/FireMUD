@@ -16,6 +16,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Reads one exact Stripe hosting subscription and returns immutable provider evidence only.
@@ -52,6 +53,7 @@ public final class StripeHostingSubscriptionObserver {
   private final com.stripe.StripeClient stripeClient;
   private final Clock clock;
   private final RequestOptions requestOptions;
+  private final StripeFirstInvoiceHttpClient boundedTransport;
 
   /**
    * Explicit transport limits are required; composition must keep them below the applicable
@@ -63,7 +65,32 @@ public final class StripeHostingSubscriptionObserver {
       Clock clock,
       Duration connectTimeout,
       Duration readTimeout) {
+    this(stripeClient, clock, connectTimeout, readTimeout, null);
+  }
+
+  /** Composes an observer whose transport enforces a full-exchange deadline. */
+  public StripeHostingSubscriptionObserver(
+      com.stripe.StripeClient.StripeClientBuilder builder,
+      StripeFirstInvoiceHttpClient transport,
+      Clock clock,
+      Duration connectTimeout,
+      Duration readTimeout) {
+    this(
+        builder.setHttpClient(Objects.requireNonNull(transport)).build(),
+        clock,
+        connectTimeout,
+        readTimeout,
+        transport);
+  }
+
+  private StripeHostingSubscriptionObserver(
+      com.stripe.StripeClient stripeClient,
+      Clock clock,
+      Duration connectTimeout,
+      Duration readTimeout,
+      StripeFirstInvoiceHttpClient boundedTransport) {
     this.stripeClient = Objects.requireNonNull(stripeClient, "stripe client is required");
+    this.boundedTransport = boundedTransport;
     this.clock = Objects.requireNonNull(clock, "clock is required");
     this.requestOptions =
         RequestOptions.builder()
@@ -107,6 +134,26 @@ public final class StripeHostingSubscriptionObserver {
       return new InvalidObservation(
           expected.providerSubscriptionId(), readStartedAt, observedAt, invalid.reason);
     }
+  }
+
+  /** Uses the caller's already-running monotonic deadline for this exact read. */
+  public Result observe(ExpectedBinding expected, long deadlineNanos) {
+    if (boundedTransport == null) {
+      throw new IllegalStateException("Bounded Stripe subscription transport is required");
+    }
+    long now = System.nanoTime();
+    long remaining = deadlineNanos - now;
+    if (remaining <= 0) {
+      throw new IllegalStateException("Stripe subscription observation deadline expired");
+    }
+    long exchangeDeadline =
+        now + Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(requestOptions.getReadTimeout()));
+    Result result =
+        boundedTransport.withinObservationDeadline(exchangeDeadline, () -> observe(expected));
+    if (exchangeDeadline - System.nanoTime() <= 0) {
+      throw new IllegalStateException("Stripe subscription observation deadline expired");
+    }
+    return result;
   }
 
   private static int timeoutMillis(Duration timeout) {

@@ -657,6 +657,10 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
             .orElseThrow();
     var waiterContext = fixtures.getFirst().context;
     var waiter = waiterContext.dsl;
+    var retainedReservations =
+        fixtures.stream()
+            .map(AccountTenantCreationCompletionPostgresIntegrationTest::capacityReservationImage)
+            .toList();
     assertThat(
             waiter
                 .fetchSingle(
@@ -673,6 +677,7 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
       String outcome = outcomes.get(index);
       boolean positive = outcome.equals("positive");
       var f = fixtures.get(index);
+      assertThat(capacityReservationImage(f)).isEqualTo(retainedReservations.get(index));
       var observed =
           f.context
               .dsl
@@ -811,6 +816,16 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
     }
   }
 
+  private static String capacityReservationImage(CapacityPersistenceFixture fixture) {
+    return fixture
+        .context
+        .dsl
+        .fetchSingle(
+            "SELECT jsonb_build_object('row', to_jsonb(reservation), 'xmin', reservation.xmin::text)::text AS image FROM account_tenant_capacity_reservations reservation WHERE reservation_id = ?",
+            fixture.initial.reservationId())
+        .get("image", String.class);
+  }
+
   /** Splits a proof of {@code <decimal length>:<bytes>} fields, failing on any trailing data. */
   private static List<byte[]> lengthPrefixedFields(byte[] proof) {
     var fields = new java.util.ArrayList<byte[]>();
@@ -843,53 +858,52 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
     var base =
         net.firedevops.firemud.common.account.capacity.CapacityAdmissionTestFixture.worldRequest(
             17L);
-    // The deferred guard checks PostgreSQL time, so the evaluation starts from a database sample.
-    var now =
-        c.dsl
-            .fetchSingle("SELECT clock_timestamp()")
-            .get(0, java.time.OffsetDateTime.class)
-            .toInstant();
-    String json =
-        new String(base.evidence().canonicalBytes(), java.nio.charset.StandardCharsets.UTF_8)
-            .replace(base.identity().tenantId().toString(), tenant.toString())
-            .replace(
-                net.firedevops.firemud.common.account.capacity.CapacityAdmissionTestFixture.NOW
-                    .toString(),
-                now.toString());
-    var evidence =
-        net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Evidence.parse(
-            json.getBytes(java.nio.charset.StandardCharsets.UTF_8),
-            net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Owner
-                .WORLD_MANAGEMENT);
-    var context =
-        (net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.WorldContext)
-            base.context();
-    var request =
-        new net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request(
-                new net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Identity(
-                    tenant, base.identity().requestId(), base.identity().admissionId()),
-                base.admissionAttemptId(),
-                base.capacityRearmFence(),
-                base.targetNamespace(),
-                new net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission
-                    .WorldContext(
-                    tenant,
-                    context.operationId(),
-                    context.lifecycleId(),
-                    context.gameInstanceId(),
-                    context.ownerId(),
-                    context.ownerFence()),
-                base.operation(),
-                base.priorShape(),
-                base.requestedShape(),
-                evidence,
-                base.capacityDelta(),
-                null)
-            .withDigest();
     var repository =
         new net.firedevops.firemud.accountservice.repository.AccountTenantCapacityRepository(c.dsl);
     var initial =
         c.transaction.execute(status -> {
+          var now =
+              net.firedevops.firemud.accountservice.repository.AccountTenantCapacityRepository
+                  .databaseNow(c.dsl);
+          String json =
+              new String(base.evidence().canonicalBytes(), java.nio.charset.StandardCharsets.UTF_8)
+                  .replace(base.identity().tenantId().toString(), tenant.toString())
+                  .replace(
+                      net.firedevops.firemud.common.account.capacity.CapacityAdmissionTestFixture
+                          .NOW
+                          .toString(),
+                      now.toString());
+          var evidence =
+              net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Evidence.parse(
+                  json.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                  net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Owner
+                      .WORLD_MANAGEMENT);
+          var context =
+              (net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.WorldContext)
+                  base.context();
+          var request =
+              new net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request(
+                      new net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission
+                          .Identity(
+                          tenant, base.identity().requestId(), base.identity().admissionId()),
+                      base.admissionAttemptId(),
+                      base.capacityRearmFence(),
+                      base.targetNamespace(),
+                      new net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission
+                          .WorldContext(
+                          tenant,
+                          context.operationId(),
+                          context.lifecycleId(),
+                          context.gameInstanceId(),
+                          context.ownerId(),
+                          context.ownerFence()),
+                      base.operation(),
+                      base.priorShape(),
+                      base.requestedShape(),
+                      evidence,
+                      base.capacityDelta(),
+                      null)
+                  .withDigest();
           // Controlled fixture evidence deliberately bypasses the absent World producer.
           // Production
           // has no route to perform this insertion and World admission remains unavailable.
@@ -905,10 +919,12 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
                   evidence.evaluatedAt()),
               net.firedevops.firemud.accountservice.repository.AccountTenantCapacityRepository.at(
                   evidence.expiresAt()));
-          return repository
-              .createWithLockedUsageIfQuotaAvailable(
-                  request, repository.usage(request), evidence.expiresAt())
-              .orElseThrow(() -> new AssertionError("Controlled fixture must have capacity"));
+          var reservation =
+              repository
+                  .createWithLockedUsageIfQuotaAvailable(
+                      request, repository.usage(request), evidence.expiresAt())
+                  .orElseThrow();
+          return Map.entry(request, reservation);
         });
     var owner =
         new net.firedevops.firemud.accountservice.service.AccountTenantCapacityOwner(
@@ -926,7 +942,8 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
             c.manager,
             java.time.Clock.systemUTC(),
             "prod");
-    return new CapacityPersistenceFixture(c, request, repository, owner, initial);
+    return new CapacityPersistenceFixture(
+        c, initial.getKey(), repository, owner, initial.getValue());
   }
 
   private static net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker

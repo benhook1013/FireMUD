@@ -14,6 +14,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 
 /** The held first-invoice composition uses one bounded transport for its small JSON replies. */
 public final class StripeFirstInvoiceHttpClient extends com.stripe.net.HttpClient {
@@ -22,6 +23,7 @@ public final class StripeFirstInvoiceHttpClient extends com.stripe.net.HttpClien
   private final HttpClient transport;
   private final Duration responseTimeout;
   private final LongSupplier monotonicTime;
+  private final ThreadLocal<Long> observationDeadline = new ThreadLocal<>();
 
   public StripeFirstInvoiceHttpClient(Duration connectTimeout, Duration responseTimeout) {
     this(
@@ -40,11 +42,25 @@ public final class StripeFirstInvoiceHttpClient extends com.stripe.net.HttpClien
     this.monotonicTime = monotonicTime;
   }
 
+  // Stripe invokes this HTTP adapter synchronously on the retrieval thread.
+  <T> T withinObservationDeadline(long deadlineNanos, Supplier<T> operation) {
+    Long previous = observationDeadline.get();
+    long now = monotonicTime.getAsLong();
+    if (previous != null && previous - now < deadlineNanos - now) deadlineNanos = previous;
+    observationDeadline.set(deadlineNanos);
+    try {
+      return operation.get();
+    } finally {
+      if (previous == null) observationDeadline.remove();
+      else observationDeadline.set(previous);
+    }
+  }
+
   @Override
   public StripeResponse request(StripeRequest request) throws ApiConnectionException {
     HttpRequest.Builder outbound;
     try {
-      outbound = HttpRequest.newBuilder(request.url().toURI()).timeout(responseTimeout);
+      outbound = HttpRequest.newBuilder(request.url().toURI());
     } catch (URISyntaxException invalid) {
       throw new ApiConnectionException("Invalid first-invoice provider endpoint", invalid);
     }
@@ -59,23 +75,33 @@ public final class StripeFirstInvoiceHttpClient extends com.stripe.net.HttpClien
         request.content() == null
             ? HttpRequest.BodyPublishers.noBody()
             : HttpRequest.BodyPublishers.ofByteArray(request.content().byteArrayContent());
-    var outboundRequest = outbound.method(request.method().name(), body).build();
     var handler =
         HttpResponse.BodyHandlers.limiting(
             HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8), MAX_RESPONSE_BYTES);
-    long deadline = monotonicTime.getAsLong() + responseTimeout.toNanos();
+    long start = monotonicTime.getAsLong();
+    long exchangeBudget = responseTimeout.toNanos();
+    Long scopedDeadline = observationDeadline.get();
+    if (scopedDeadline != null) {
+      exchangeBudget = Math.min(exchangeBudget, scopedDeadline - start);
+    }
+    if (exchangeBudget <= 0) throw deadlineExpired(new TimeoutException());
+    long deadline = start + exchangeBudget;
+    var outboundRequest =
+        outbound
+            .method(request.method().name(), body)
+            .timeout(Duration.ofNanos(exchangeBudget))
+            .build();
+    if (deadline - monotonicTime.getAsLong() <= 0) throw deadlineExpired(new TimeoutException());
     var exchange = transport.sendAsync(outboundRequest, handler);
     try {
-      long remaining = deadline - monotonicTime.getAsLong();
-      if (remaining <= 0) throw new TimeoutException();
-      var received = exchange.get(remaining, TimeUnit.NANOSECONDS);
-      // A completed future can return immediately even after the caller's deadline.
-      if (deadline - monotonicTime.getAsLong() <= 0) throw new TimeoutException();
+      var received = exchange.get(remainingNanos(deadline), TimeUnit.NANOSECONDS);
+      // Even a completed future is not a timely result after the shared cutoff.
+      remainingNanos(deadline);
       return new StripeResponse(
           received.statusCode(), HttpHeaders.of(received.headers().map()), received.body());
     } catch (TimeoutException timeout) {
       exchange.cancel(true);
-      throw new ApiConnectionException("First-invoice provider response deadline expired", timeout);
+      throw deadlineExpired(timeout);
     } catch (InterruptedException interrupted) {
       exchange.cancel(true);
       Thread.currentThread().interrupt();
@@ -84,5 +110,15 @@ public final class StripeFirstInvoiceHttpClient extends com.stripe.net.HttpClien
       throw new ApiConnectionException(
           "First-invoice provider transport failed", failed.getCause());
     }
+  }
+
+  private long remainingNanos(long deadline) throws TimeoutException {
+    long remaining = deadline - monotonicTime.getAsLong();
+    if (remaining <= 0) throw new TimeoutException();
+    return remaining;
+  }
+
+  private static ApiConnectionException deadlineExpired(TimeoutException failure) {
+    return new ApiConnectionException("First-invoice provider response deadline expired", failure);
   }
 }

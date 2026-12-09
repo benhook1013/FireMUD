@@ -3,7 +3,9 @@ package net.firedevops.firemud.accountservice.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -277,6 +279,35 @@ class AccountPublicBootstrapDemoWorldsOwnerPostgresIntegrationTest {
     assertThat(f.accounts.findByAccountUuid(f.account.getAccountUuid())).isPresent();
     f.assertNoAdmissionRowsOrPaidReads();
     verify(f.sessions, times(2)).isAccountSessionActive(f.account.getId(), f.token);
+  }
+
+  @Test
+  void registryLossDuringThePublicationSampleWithholdsTheCommittedScope() {
+    Fixture f = fixture();
+    DemoTenant tenant = f.demo("scope-publication-caller-loss", true);
+    f.targetReads(List.of(tenant.target()), List.of(tenant.target()));
+    AtomicInteger databaseSamples = new AtomicInteger();
+    doAnswer(
+            invocation -> {
+              Instant observedAt = (Instant) invocation.callRealMethod();
+              if (databaseSamples.incrementAndGet() == 2) {
+                assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+                f.sessionActive.set(false);
+              }
+              return observedAt;
+            })
+        .when(f.scopes)
+        .canonicalIssuanceTime();
+
+    assertCode(
+        "CONNECT_CONTEXT_INVALID",
+        () ->
+            f.realmScopes.listRealmScopes(
+                f.token, tenant.target().tenantSlug(), tenant.target().worldSlug()));
+
+    assertThat(databaseSamples).hasValue(2);
+    assertThat(f.dsl.fetchCount(DSL.table("account_connect_scope_records"))).isEqualTo(1);
+    f.assertNoMembershipPairJoinOrPaidReads();
   }
 
   @Test
@@ -675,7 +706,7 @@ class AccountPublicBootstrapDemoWorldsOwnerPostgresIntegrationTest {
               new ApprovedLegacyTenantAssociationRepository(
                   dsl, new LegacyTenantSourceEvidence(dsl), NAMESPACE),
               NAMESPACE);
-      scopes = new AccountConnectScopeRepository(dsl, retainedIdentities, tenants);
+      scopes = spy(new AccountConnectScopeRepository(dsl, retainedIdentities, tenants));
       scopeReader = new AccountCanonicalConnectScopeReader(jwt, scopes, transactions, clock);
       var tokenProperties = new AccountTokenProperties();
       tokenProperties.setConnectScopeExpirationMs(120000L);

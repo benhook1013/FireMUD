@@ -66,6 +66,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.postgresql.util.PSQLException;
+import org.postgresql.util.ServerErrorMessage;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -73,6 +76,7 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.SimpleTransactionStatus;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionSynchronizationUtils;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
@@ -82,6 +86,9 @@ import tools.jackson.databind.json.JsonMapper;
 class AccountTenantCapacityOwnerTest {
   @AfterEach
   void clear() {
+    if (TransactionSynchronizationManager.isSynchronizationActive()) {
+      TransactionSynchronizationManager.clearSynchronization();
+    }
     TransactionSynchronizationManager.setActualTransactionActive(false);
     TransactionSynchronizationManager.setCurrentTransactionReadOnly(false);
   }
@@ -697,24 +704,36 @@ class AccountTenantCapacityOwnerTest {
 
   @Test
   void paidPreCommitValidationSamplesBothClocksWhileFresh() throws Exception {
-    var f = new Fixture(false, qualifiedRequest(true));
     Instant cutoff = CapacityAdmissionTestFixture.NOW.plusSeconds(5);
-    when(f.clock.instant()).thenReturn(cutoff.minusNanos(1));
-    TransactionSynchronizationManager.setActualTransactionActive(true);
-    TransactionSynchronizationManager.initSynchronization();
-    try {
-      ReflectionTestUtils.invokeMethod(
-          f.owner, "requirePaidFreshnessAtCommit", f.request.evidence(), cutoff);
-      var synchronizations = TransactionSynchronizationManager.getSynchronizations();
-      assertThat(synchronizations).hasSize(1);
-      org.mockito.Mockito.clearInvocations(f.clock);
-      synchronizations.getFirst().beforeCommit(false);
-      verify(f.clock).instant();
-      verify(f.dsl).fetchOne(startsWith("SELECT observed < ?"), any(Object[].class));
-    } finally {
-      TransactionSynchronizationManager.clearSynchronization();
-      TransactionSynchronizationManager.setActualTransactionActive(false);
-    }
+    var f = new Fixture(false, qualifiedRequest(true, cutoff));
+    f.originalPaidCutoff = cutoff;
+    f.existing = false;
+    f.retained = true;
+    qualifySources(f);
+
+    Record usage = mock(Record.class);
+    when(usage.get("held_units", Long.class)).thenReturn(0L);
+    when(usage.get("used_units", Long.class)).thenReturn(0L);
+    when(usage.get("usage_revision", Long.class)).thenReturn(1L);
+    org.mockito.Mockito.doReturn(usage)
+        .when(f.dsl)
+        .fetchOne(startsWith("SELECT * FROM account_tenant_capacity_usage "), any(Object[].class));
+    retainOriginThen(f, f.request, "ACCEPTED", () -> {});
+    when(f.dsl.execute(startsWith("UPDATE account_tenant_capacity_usage "), any(Object[].class)))
+        .thenReturn(1);
+    when(f.dsl.execute(
+            startsWith("INSERT INTO account_tenant_capacity_reservations "), any(Object[].class)))
+        .thenAnswer(ignored -> {
+          f.pendingReservation = true;
+          return 1;
+        });
+    f.transactions.beforeCommit = () -> org.mockito.Mockito.clearInvocations(f.clock, f.dsl);
+
+    assertThat(f.owner.commit(f.request, f.request.evidence().callerWorkload()).reservationId())
+        .isEqualTo(f.reservation);
+    assertThat(f.originDecision).isNotNull();
+    verify(f.clock).instant();
+    verify(f.dsl).fetchOne(startsWith("SELECT observed < ?"), any(Object[].class));
   }
 
   @Test
@@ -761,6 +780,7 @@ class AccountTenantCapacityOwnerTest {
     EVALUATION_BEFORE_SOURCES,
     DELEGATION_WITH_EVALUATION_DURING_QUALIFICATION,
     CLAIM_AFTER_ACCEPTANCE,
+    PAID_RECEIPT_AFTER_ACCEPTANCE,
     CLAIM_DURING_HISTORY_INSERT
   }
 
@@ -771,7 +791,14 @@ class AccountTenantCapacityOwnerTest {
     boolean delegationExpires =
         expiry == RearmExpiry.DELEGATION_WITH_EVALUATION_DURING_QUALIFICATION;
     boolean stale = evaluationExpires || delegationExpires;
-    var f = new Fixture(false, qualifiedRequest(true));
+    boolean paidReceiptExpires = expiry == RearmExpiry.PAID_RECEIPT_AFTER_ACCEPTANCE;
+    Instant originalPaidCutoff = CapacityAdmissionTestFixture.NOW.plusSeconds(2);
+    var f =
+        new Fixture(
+            false,
+            qualifiedRequest(
+                true, paidReceiptExpires ? originalPaidCutoff.minusMillis(500) : null));
+    if (paidReceiptExpires) f.originalPaidCutoff = originalPaidCutoff;
     f.retained = true;
     var exactSources = qualifySources(f);
     var next =
@@ -795,7 +822,9 @@ class AccountTenantCapacityOwnerTest {
     var claimExpiry =
         stale
             ? sourceTokenExpiry(next).plusSeconds(1)
-            : next.evidence().expiresAt().minusSeconds(1);
+            : paidReceiptExpires
+                ? originalPaidCutoff.plusSeconds(10)
+                : next.evidence().expiresAt().minusSeconds(1);
     when(row.get("recovery_owner", UUID.class)).thenReturn(claimOwner);
     when(row.get("recovery_claim_fence", Long.class)).thenReturn(7L);
     when(row.get("recovery_claim_expires_at", java.time.OffsetDateTime.class))
@@ -826,6 +855,8 @@ class AccountTenantCapacityOwnerTest {
           () -> {
             if (expiry == RearmExpiry.CLAIM_AFTER_ACCEPTANCE) {
               when(f.clock.instant()).thenReturn(claimExpiry);
+            } else if (paidReceiptExpires) {
+              when(f.clock.instant()).thenReturn(originalPaidCutoff);
             }
           });
     }
@@ -849,8 +880,12 @@ class AccountTenantCapacityOwnerTest {
             failure ->
                 assertThat(failure.code())
                     .isEqualTo(
-                        stale ? Failure.CAPACITY_ADMISSION_STALE : Failure.IDEMPOTENCY_CONFLICT));
-    var lockOrder = org.mockito.Mockito.inOrder(f.dsl);
+                        stale
+                            ? Failure.CAPACITY_ADMISSION_STALE
+                            : paidReceiptExpires
+                                ? Failure.ENTITLEMENT_UNAVAILABLE
+                                : Failure.IDEMPOTENCY_CONFLICT));
+    var lockOrder = org.mockito.Mockito.inOrder(f.dsl, f.memberships);
     if (evaluationExpires) {
       verify(f.dsl, never()).fetchOne(startsWith(usageLock), any(Object[].class));
       verifyNoInteractions(f.memberships, f.issuances, f.scopes);
@@ -863,6 +898,8 @@ class AccountTenantCapacityOwnerTest {
           .execute(
               startsWith("INSERT INTO account_capacity_origin_decisions "), any(Object[].class));
     } else {
+      var player = (TenantCapacityAdmission.PlayerContext) next.context();
+      lockOrder.verify(f.memberships).readCurrent(player.accountId(), player.tenantId());
       lockOrder.verify(f.dsl).fetchOne(startsWith(usageLock), any(Object[].class));
       lockOrder
           .verify(f.dsl)
@@ -1515,6 +1552,438 @@ class AccountTenantCapacityOwnerTest {
         creating);
   }
 
+  @ParameterizedTest
+  @CsvSource({
+    "23514, account_tenant_capacity_attempt_freshness, true",
+    "23514, unrelated_constraint, false",
+    "23505, account_tenant_capacity_attempt_freshness, false"
+  })
+  void onlyTheNamedDeferredFreshnessViolationMapsToStaleAdmission(
+      String sqlState, String constraint, boolean stale) throws Exception {
+    var f = new Fixture(true);
+    var commitFailure =
+        new org.springframework.transaction.TransactionSystemException(
+            "Commit refused", postgresConstraintViolation(sqlState, constraint));
+    f.transactions.commitFailure = commitFailure;
+
+    var result =
+        assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()));
+    if (stale) {
+      result.isInstanceOfSatisfying(
+          AccountTenantCapacityRepository.CapacityException.class,
+          failure -> assertThat(failure.code()).isEqualTo(Failure.CAPACITY_ADMISSION_STALE));
+    } else {
+      result.isSameAs(commitFailure);
+    }
+  }
+
+  private static PSQLException postgresConstraintViolation(String sqlState, String constraint) {
+    var violation = mock(PSQLException.class);
+    var diagnostic = mock(ServerErrorMessage.class);
+    when(violation.getSQLState()).thenReturn(sqlState);
+    when(violation.getServerErrorMessage()).thenReturn(diagnostic);
+    when(diagnostic.getConstraint()).thenReturn(constraint);
+    return violation;
+  }
+
+  @Test
+  void applicationTimePastEvaluationExpiryDoesNotOverrideFreshPostgresEvaluation()
+      throws Exception {
+    var f = new Fixture(false, qualifiedRequest(false));
+    f.existing = false;
+    f.retained = true;
+    qualifySources(f);
+    when(f.clock.instant()).thenReturn(f.request.evidence().expiresAt());
+
+    assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()))
+        .isInstanceOfSatisfying(
+            AccountTenantCapacityRepository.CapacityException.class,
+            failure -> {
+              assertThat(failure.code()).isEqualTo(Failure.TENANT_BILLING_BLOCKED);
+              assertThat(failure.durableDenialId()).isNull();
+            });
+    verify(f.dsl, never()).execute(anyString(), any(Object[].class));
+    verify(f.scopes).findCanonicalEvidenceByTokenHash(verifiedScopeTokenHash(f.request));
+  }
+
+  @Test
+  void expiryDuringOriginRetentionRollsBackAcceptanceButPreservesNoSendDenial() throws Exception {
+    for (boolean quotaFull : new boolean[] {false, true}) {
+      var f = new Fixture(false, qualifiedRequest(true));
+      f.existing = false;
+      f.retained = true;
+      qualifySources(f);
+      Record usage = mock(Record.class);
+      when(usage.get("held_units", Long.class))
+          .thenReturn(quotaFull ? f.request.evidence().quota() : 0L);
+      when(usage.get("used_units", Long.class)).thenReturn(0L);
+      org.mockito.Mockito.doReturn(usage)
+          .when(f.dsl)
+          .fetchOne(
+              startsWith("SELECT * FROM account_tenant_capacity_usage "), any(Object[].class));
+      retainOriginThen(
+          f,
+          f.request,
+          quotaFull ? "NO_ACCEPT" : "ACCEPTED",
+          () -> f.databaseNow = f.request.evidence().expiresAt());
+
+      assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()))
+          .isInstanceOfSatisfying(
+              AccountTenantCapacityRepository.CapacityException.class,
+              failure -> {
+                if (quotaFull) {
+                  assertThat(failure.code()).isEqualTo(Failure.CAPACITY_QUOTA_EXCEEDED);
+                  assertThat(failure.durableDenialId()).isNotNull();
+                } else {
+                  assertThat(failure.code()).isEqualTo(Failure.CAPACITY_ADMISSION_STALE);
+                  assertThat(failure.durableDenialId()).isNull();
+                }
+              });
+      verify(f.dsl)
+          .execute(
+              startsWith("INSERT INTO account_capacity_origin_decisions "), any(Object[].class));
+      verify(f.dsl, never())
+          .execute(startsWith("UPDATE account_tenant_capacity_usage "), any(Object[].class));
+      verify(f.dsl, never())
+          .execute(
+              startsWith("INSERT INTO account_tenant_capacity_reservations "), any(Object[].class));
+      if (quotaFull) {
+        assertThat(f.originDecision).isNotNull();
+      } else {
+        assertThat(f.originDecision).isNull();
+      }
+      assertThat(f.pendingOriginDecision).isNull();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void databaseExpiryBeforeCommitRollsBackReservationButPreservesNoSendDenial(boolean quotaFull)
+      throws Exception {
+    var f = new Fixture(false, qualifiedRequest(true));
+    f.existing = false;
+    f.retained = true;
+    qualifySources(f);
+    Record usage = mock(Record.class);
+    when(usage.get("held_units", Long.class))
+        .thenReturn(quotaFull ? f.request.evidence().quota() : 0L);
+    when(usage.get("used_units", Long.class)).thenReturn(0L);
+    when(usage.get("usage_revision", Long.class)).thenReturn(1L);
+    org.mockito.Mockito.doReturn(usage)
+        .when(f.dsl)
+        .fetchOne(startsWith("SELECT * FROM account_tenant_capacity_usage "), any(Object[].class));
+    retainOriginThen(f, f.request, quotaFull ? "NO_ACCEPT" : "ACCEPTED", () -> {});
+    when(f.dsl.execute(startsWith("UPDATE account_tenant_capacity_usage "), any(Object[].class)))
+        .thenReturn(1);
+    when(f.dsl.execute(
+            startsWith("INSERT INTO account_tenant_capacity_reservations "), any(Object[].class)))
+        .thenAnswer(ignored -> {
+          f.pendingReservation = true;
+          return 1;
+        });
+    f.transactions.beforeCommit = () -> f.databaseNow = f.request.evidence().expiresAt();
+
+    assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()))
+        .isInstanceOfSatisfying(
+            AccountTenantCapacityRepository.CapacityException.class,
+            failure -> {
+              assertThat(failure.code())
+                  .isEqualTo(
+                      quotaFull
+                          ? Failure.CAPACITY_QUOTA_EXCEEDED
+                          : Failure.CAPACITY_ADMISSION_STALE);
+              if (quotaFull) assertThat(failure.durableDenialId()).isNotNull();
+            });
+    if (quotaFull) {
+      assertThat(f.transactionEvents).containsExactly("begin");
+    } else {
+      assertThat(f.transactionEvents).containsExactly("begin", "rollback");
+    }
+    if (quotaFull) {
+      assertThat(f.originDecision).isNotNull();
+    } else {
+      assertThat(f.originDecision).isNull();
+    }
+    assertThat(f.pendingOriginDecision).isNull();
+    assertThat(f.existing).isFalse();
+    assertThat(f.pendingReservation).isFalse();
+    verify(f.dsl, times(quotaFull ? 0 : 1))
+        .execute(
+            startsWith("INSERT INTO account_tenant_capacity_reservations "), any(Object[].class));
+  }
+
+  @Test
+  void applicationExpiryBeforeCommitRollsBackRearm() throws Exception {
+    var f = new Fixture(false, qualifiedRequest(true));
+    f.retained = true;
+    qualifySources(f);
+    org.mockito.Mockito.doReturn(mock(Record.class))
+        .when(f.dsl)
+        .fetchOne(startsWith("SELECT * FROM account_tenant_capacity_usage "), any(Object[].class));
+    var cutoff = sourceTokenExpiry(f.request);
+    var next =
+        new Request(
+                f.request.identity(),
+                UUID.randomUUID(),
+                2,
+                f.request.targetNamespace(),
+                f.request.context(),
+                f.request.operation(),
+                f.request.priorShape(),
+                f.request.requestedShape(),
+                f.request.evidence(),
+                f.request.capacityDelta(),
+                null)
+            .withDigest();
+    Record row =
+        java.util.Objects.requireNonNull(
+            f.dsl.fetchOne("SELECT * FROM account_tenant_capacity_reservations ", new Object[0]));
+    UUID claimOwner = UUID.randomUUID();
+    when(row.get("recovery_owner", UUID.class)).thenReturn(claimOwner);
+    when(row.get("recovery_claim_fence", Long.class)).thenReturn(7L);
+    when(row.get("recovery_claim_expires_at", java.time.OffsetDateTime.class))
+        .thenReturn(AccountTenantCapacityRepository.at(cutoff.plusSeconds(10)));
+    when(row.get("execution_status", String.class)).thenReturn("NOT_EXECUTED_AFTER_AUTHORIZATION");
+    when(row.get("owner_readback", byte[].class)).thenReturn(new byte[] {1});
+    retainOriginThen(f, next, "ACCEPTED", () -> {});
+    when(f.dsl.execute(
+            startsWith("INSERT INTO account_tenant_capacity_attempt_history "),
+            any(Object[].class)))
+        .thenReturn(1);
+    when(f.dsl.execute(
+            startsWith("UPDATE account_tenant_capacity_reservations "), any(Object[].class)))
+        .thenAnswer(ignored -> {
+          var staged = mock(Record.class, org.mockito.AdditionalAnswers.delegatesTo(row));
+          org.mockito.Mockito.doReturn(next.admissionAttemptId())
+              .when(staged)
+              .get("admission_attempt_id", UUID.class);
+          org.mockito.Mockito.doReturn(next.capacityRearmFence())
+              .when(staged)
+              .get("capacity_rearm_fence", Long.class);
+          org.mockito.Mockito.doReturn(2L).when(staged).get("reservation_fence", Long.class);
+          org.mockito.Mockito.doReturn(next.mutationDigest())
+              .when(staged)
+              .get("mutation_digest", String.class);
+          org.mockito.Mockito.doReturn(CapacityAdmissionDigest.preimage(next))
+              .when(staged)
+              .get("canonical_payload", byte[].class);
+          f.pendingRearm = staged;
+          return 1;
+        });
+    f.transactions.beforeCommit = () -> when(f.clock.instant()).thenReturn(cutoff);
+
+    var rearm =
+        AccountTenantCapacityOwner.class.getDeclaredMethod(
+            "rearm", Request.class, Request.class, UUID.class, long.class);
+    rearm.setAccessible(true);
+    assertThatThrownBy(() -> rearm.invoke(f.owner, f.request, next, claimOwner, 7L))
+        .hasCauseInstanceOf(AccountTenantCapacityRepository.CapacityException.class)
+        .hasRootCauseMessage("ENTITLEMENT_UNAVAILABLE");
+    assertThat(f.transactionEvents).containsExactly("begin", "rollback");
+    assertThat(f.originDecision).isNull();
+    assertThat(f.pendingOriginDecision).isNull();
+    verify(f.dsl)
+        .execute(startsWith("UPDATE account_tenant_capacity_reservations "), any(Object[].class));
+    assertThat(f.pendingRearm).isNull();
+    var retained =
+        f.dsl.fetchOne("SELECT * FROM account_tenant_capacity_reservations ", new Object[0]);
+    assertThat(retained).isSameAs(row);
+    assertThat(retained.get("admission_attempt_id", UUID.class))
+        .isEqualTo(f.request.admissionAttemptId());
+    assertThat(retained.get("capacity_rearm_fence", Long.class))
+        .isEqualTo(f.request.capacityRearmFence());
+    assertThat(retained.get("reservation_fence", Long.class)).isEqualTo(1L);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void databaseExpiryDuringSourceQualificationCannotBecomeBillingRefusal(boolean paid)
+      throws Exception {
+    Instant paidDatabaseCutoff = CapacityAdmissionTestFixture.NOW.plusSeconds(3);
+    var f = new Fixture(false, qualifiedRequest(false, paid ? paidDatabaseCutoff : null));
+    f.existing = false;
+    f.retained = true;
+    if (paid) f.originalPaidCutoff = paidDatabaseCutoff.plusSeconds(5);
+    var scope = qualifySources(f).scope();
+    var scopeTokenHash = verifiedScopeTokenHash(f.request);
+    when(f.scopes.findCanonicalEvidenceByTokenHash(scopeTokenHash))
+        .thenAnswer(ignored -> {
+          f.databaseNow = f.request.evidence().expiresAt();
+          return Optional.of(scope);
+        });
+    assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()))
+        .isInstanceOfSatisfying(
+            AccountTenantCapacityRepository.CapacityException.class,
+            failure -> assertThat(failure.code()).isEqualTo(Failure.CAPACITY_ADMISSION_STALE));
+    verify(f.issuances)
+        .readCurrentCommittedCandidateByJti(CapacityAdmissionTestFixture.DELEGATION_JTI);
+    verify(f.scopes).findCanonicalEvidenceByTokenHash(scopeTokenHash);
+    verify(f.dsl, never()).execute(anyString(), any(Object[].class));
+  }
+
+  @Test
+  void applicationCutoffDuringSourceQualificationRefusesBeforeFreshCapacityDecision()
+      throws Exception {
+    var expiresAt = CapacityAdmissionTestFixture.NOW.plusSeconds(2);
+    var f = new Fixture(false, qualifiedRequest(true, expiresAt.minusMillis(500)));
+    f.existing = false;
+    f.retained = true;
+    var scope = qualifySources(f).scope();
+    var applicationTime = new AtomicReference<>(expiresAt.minusSeconds(1));
+    when(f.clock.instant()).thenAnswer(ignored -> applicationTime.get());
+    f.originalPaidCutoff = expiresAt;
+    var scopeTokenHash = verifiedScopeTokenHash(f.request);
+    when(f.scopes.findCanonicalEvidenceByTokenHash(scopeTokenHash))
+        .thenAnswer(ignored -> {
+          applicationTime.set(expiresAt);
+          return Optional.of(scope);
+        });
+
+    org.mockito.Mockito.doReturn(mock(Record.class))
+        .when(f.dsl)
+        .fetchOne(startsWith("SELECT * FROM account_tenant_capacity_usage "), any(Object[].class));
+
+    assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()))
+        .isInstanceOfSatisfying(
+            AccountTenantCapacityRepository.CapacityException.class,
+            failure -> assertThat(failure.code()).isEqualTo(Failure.ENTITLEMENT_UNAVAILABLE));
+    verify(f.scopes).findCanonicalEvidenceByTokenHash(scopeTokenHash);
+    verify(f.dsl, never()).execute(anyString(), any(Object[].class));
+  }
+
+  @Test
+  void applicationCutoffWhileRetainingQuotaDenialPreservesNoSendDenial() throws Exception {
+    var expiresAt = CapacityAdmissionTestFixture.NOW.plusSeconds(2);
+    var f = new Fixture(false, qualifiedRequest(true, expiresAt.minusMillis(500)));
+    f.existing = false;
+    f.retained = true;
+    qualifySources(f);
+    var applicationTime = new AtomicReference<>(expiresAt.minusSeconds(1));
+    when(f.clock.instant()).thenAnswer(ignored -> applicationTime.get());
+    f.originalPaidCutoff = expiresAt;
+    var usage = mock(Record.class);
+    when(usage.get("held_units", Long.class)).thenReturn(f.request.evidence().quota());
+    when(usage.get("used_units", Long.class)).thenReturn(0L);
+    org.mockito.Mockito.doReturn(usage)
+        .when(f.dsl)
+        .fetchOne(startsWith("SELECT * FROM account_tenant_capacity_usage "), any(Object[].class));
+    retainOriginThen(f, f.request, "NO_ACCEPT", () -> applicationTime.set(expiresAt));
+
+    assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()))
+        .isInstanceOfSatisfying(
+            AccountTenantCapacityRepository.CapacityException.class,
+            failure -> {
+              assertThat(failure.code()).isEqualTo(Failure.CAPACITY_QUOTA_EXCEEDED);
+              assertThat(failure.durableDenialId()).isNotNull();
+            });
+    verify(f.dsl)
+        .execute(
+            startsWith("INSERT INTO account_capacity_origin_decisions "),
+            eq(f.request.identity().tenantId()),
+            eq(f.request.identity().requestId()),
+            eq(f.request.identity().admissionId()),
+            eq(f.request.capacityRearmFence()),
+            eq(f.request.admissionAttemptId()),
+            eq(f.request.mutationDigest()),
+            any(byte[].class),
+            eq("NO_ACCEPT"),
+            any(UUID.class),
+            eq("CAPACITY_QUOTA_EXCEEDED"),
+            org.mockito.ArgumentMatchers.isNull());
+    assertThat(applicationTime.get()).isEqualTo(expiresAt);
+    assertThat(f.originDecision).isNotNull();
+    assertThat(f.pendingOriginDecision).isNull();
+  }
+
+  @Test
+  void paidEvaluationWithoutOriginalCutoffDoesNotCreateAndAllowsExactReplay() throws Exception {
+    var explicitDatabaseCutoff = CapacityAdmissionTestFixture.NOW.plusSeconds(4);
+    var f = new Fixture(false, qualifiedRequest(true, explicitDatabaseCutoff));
+    f.retained = true;
+    f.existing = false;
+    qualifySources(f);
+
+    assertThatThrownBy(() -> f.owner.commit(f.request, f.request.evidence().callerWorkload()))
+        .isInstanceOfSatisfying(
+            AccountTenantCapacityRepository.CapacityException.class,
+            failure -> assertThat(failure.code()).isEqualTo(Failure.CAPACITY_ADMISSION_STALE));
+    verify(f.dsl, never()).execute(anyString(), any(Object[].class));
+
+    org.mockito.Mockito.clearInvocations(f.memberships, f.issuances, f.scopes);
+    f.existing = true;
+    assertThat(f.owner.commit(f.request, f.request.evidence().callerWorkload()).reservationId())
+        .isEqualTo(f.reservation);
+    verifyNoInteractions(f.memberships, f.issuances, f.scopes);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Request qualifiedRequest(boolean creating, Instant databasePaidCutoff) {
+    var original = CapacityAdmissionTestFixture.playerRequest();
+    var player = (TenantCapacityAdmission.PlayerContext) original.context();
+    var target = (Map<String, Object>) original.evidence().fields().get("target");
+    var admitted =
+        CapacityAdmissionTestFixture.playerRequestFor(
+            player,
+            original.identity().admissionId(),
+            original.admissionAttemptId(),
+            "prod",
+            target,
+            CapacityAdmissionTestFixture.NOW);
+    if (creating && databasePaidCutoff == null) return admitted;
+    var fields = admitted.evidence().fields();
+    var parsed =
+        net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence
+            .parseCanonical(admitted.evidence().canonicalBytes());
+    Map<String, Object> facts = new java.util.LinkedHashMap<>();
+    for (String key :
+        java.util.List.of(
+            "sourceKind",
+            "subscriptionStatus",
+            "provisioningStatus",
+            "gameplayAvailable",
+            "allowPublicJoin",
+            "allowNewGameplayBindings",
+            "allowNewInstanceStarts",
+            "quotas",
+            "entitlementVersion",
+            "tenantBillingSequence",
+            "tenantAuthorityGeneration")) {
+      facts.put(key, fields.get(key));
+    }
+    facts.put("allowNewGameplayBindings", creating);
+    var sources =
+        new java.util.LinkedHashMap<>((Map<String, Object>) fields.get("sourceReferences"));
+    if (databasePaidCutoff != null) {
+      facts.put("sourceKind", "PAID_HOSTING");
+      facts.put("subscriptionStatus", "active");
+      sources.put("paidReceiptValidUntil", databasePaidCutoff.toString());
+    }
+    var evidence =
+        net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence
+            .fromOwnerEvaluation(
+                player.requestId(),
+                admitted.evidence().callerWorkload(),
+                parsed.verifiedConnectScopeTokenHash(),
+                parsed.membershipSource(),
+                target,
+                facts,
+                sources,
+                CapacityAdmissionTestFixture.NOW);
+    return new Request(
+            admitted.identity(),
+            admitted.admissionAttemptId(),
+            1,
+            admitted.targetNamespace(),
+            admitted.context(),
+            admitted.operation(),
+            admitted.priorShape(),
+            admitted.requestedShape(),
+            TenantCapacityAdmission.Evidence.player(evidence),
+            1L,
+            null)
+        .withDigest();
+  }
+
   private static Request requestWithCapacityRearmFence(Request request, long fence) {
     return new Request(
             request.identity(),
@@ -1634,6 +2103,8 @@ class AccountTenantCapacityOwnerTest {
     private final Request request;
     private final UUID reservation = UUID.randomUUID();
     private final AccountTenantCapacityOwner owner;
+    private final ControlledTransactions transactions = new ControlledTransactions(this);
+    private Instant originalPaidCutoff;
     private boolean existing = true;
     private boolean retained;
     private boolean databaseEarly;
@@ -1642,6 +2113,8 @@ class AccountTenantCapacityOwnerTest {
     private boolean databaseExpired;
     private boolean databaseRejectsDeferredCommit;
     private boolean pendingReservation;
+    private Record pendingRearm;
+    private Record committedRearm;
     private long retainedReservationFence = 1;
     private boolean readOnlyTransaction;
     private boolean readOnlyConnection;
@@ -1737,11 +2210,19 @@ class AccountTenantCapacityOwnerTest {
       when(queryConfiguration.deriveAppending(any(org.jooq.ExecuteListener.class)))
           .thenReturn(queryConfiguration);
       when(queryConfiguration.dsl()).thenReturn(dsl);
+      when(evaluation.get("original_paid_cutoff", java.time.OffsetDateTime.class))
+          .thenAnswer(ignored ->
+              originalPaidCutoff == null
+                  ? null
+                  : AccountTenantCapacityRepository.at(originalPaidCutoff));
       when(dsl.fetchOne(anyString(), any(Object[].class)))
           .thenAnswer(invocation -> {
             String sql = invocation.getArgument(0, String.class);
-            if (sql.startsWith("SELECT * FROM account_tenant_capacity_reservations "))
+            if (sql.startsWith("SELECT * FROM account_tenant_capacity_reservations ")) {
+              if (pendingRearm != null) return pendingRearm;
+              if (committedRearm != null) return committedRearm;
               return existing || pendingReservation ? row : null;
+            }
             if (sql.startsWith("SELECT 1 FROM (SELECT tenant_uuid")) return null;
             if (sql.startsWith("SELECT * FROM account_capacity_origin_decisions "))
               return pendingOriginDecision != null ? pendingOriginDecision : originDecision;
@@ -1783,19 +2264,14 @@ class AccountTenantCapacityOwnerTest {
           });
       owner =
           new AccountTenantCapacityOwner(
-              dsl,
-              accounts,
-              memberships,
-              issuances,
-              scopes,
-              new ControlledTransactions(this),
-              clock,
-              namespace);
+              dsl, accounts, memberships, issuances, scopes, transactions, clock, namespace);
     }
   }
 
   private static final class ControlledTransactions implements PlatformTransactionManager {
     private final Fixture fixture;
+    private Runnable beforeCommit = () -> {};
+    private RuntimeException commitFailure;
 
     private ControlledTransactions(Fixture fixture) {
       this.fixture = fixture;
@@ -1819,22 +2295,38 @@ class AccountTenantCapacityOwnerTest {
       fixture.onTransactionStart.run();
       fixture.pendingOriginDecision = null;
       TransactionSynchronizationManager.setActualTransactionActive(true);
+      TransactionSynchronizationManager.initSynchronization();
       TransactionSynchronizationManager.setCurrentTransactionReadOnly(fixture.readOnlyTransaction);
       return new SimpleTransactionStatus();
     }
 
     @Override
     public void commit(TransactionStatus status) {
+      try {
+        beforeCommit.run();
+        TransactionSynchronizationUtils.triggerBeforeCommit(
+            TransactionSynchronizationManager.isCurrentTransactionReadOnly());
+      } catch (RuntimeException | Error refusal) {
+        rollback(status);
+        throw refusal;
+      }
+      if (commitFailure != null) {
+        rollback(status);
+        throw commitFailure;
+      }
       if (fixture.databaseRejectsDeferredCommit) {
         fixture.transactionEvents.add("deferred-commit");
         rollback(status);
         throw new org.springframework.transaction.TransactionSystemException(
             "Deferred transaction validation failed",
-            new SQLException("Evaluation expired", "P1040"));
+            postgresConstraintViolation("23514", "account_tenant_capacity_attempt_freshness"));
       }
       if (fixture.pendingOriginDecision != null)
         fixture.originDecision = fixture.pendingOriginDecision;
       fixture.pendingOriginDecision = null;
+      if (fixture.pendingRearm != null) fixture.committedRearm = fixture.pendingRearm;
+      fixture.pendingRearm = null;
+      TransactionSynchronizationManager.clearSynchronization();
       TransactionSynchronizationManager.setActualTransactionActive(false);
       TransactionSynchronizationManager.setCurrentTransactionReadOnly(false);
     }
@@ -1843,7 +2335,9 @@ class AccountTenantCapacityOwnerTest {
     public void rollback(TransactionStatus status) {
       fixture.transactionEvents.add("rollback");
       fixture.pendingReservation = false;
+      fixture.pendingRearm = null;
       fixture.pendingOriginDecision = null;
+      TransactionSynchronizationManager.clearSynchronization();
       TransactionSynchronizationManager.setActualTransactionActive(false);
       TransactionSynchronizationManager.setCurrentTransactionReadOnly(false);
     }

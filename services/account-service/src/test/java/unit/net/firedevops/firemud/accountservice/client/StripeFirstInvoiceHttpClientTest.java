@@ -2,6 +2,7 @@ package net.firedevops.firemud.accountservice.client;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -36,6 +37,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.test.util.ReflectionTestUtils;
 
 class StripeFirstInvoiceHttpClientTest {
@@ -142,11 +145,7 @@ class StripeFirstInvoiceHttpClientTest {
       try {
         assertTimeoutPreemptively(
             loopbackSetupTimeout.plus(bodyTimeout).plusSeconds(2),
-            () ->
-                assertThatThrownBy(() -> stripe.invoices().retrieve("in_exact"))
-                    .isInstanceOf(ApiConnectionException.class)
-                    .hasMessageContaining("First-invoice provider response deadline expired")
-                    .hasCauseInstanceOf(TimeoutException.class));
+            () -> assertBodyDeadline(stripe));
         assertThat(peerClosed.get(5, TimeUnit.SECONDS))
             .as("the real client closed the peer connection after receiving body bytes")
             .isTrue();
@@ -168,6 +167,13 @@ class StripeFirstInvoiceHttpClientTest {
         stopPeer.set(true);
       }
     }
+  }
+
+  private static void assertBodyDeadline(com.stripe.StripeClient stripe) {
+    assertThatThrownBy(() -> stripe.invoices().retrieve("in_exact"))
+        .isInstanceOf(ApiConnectionException.class)
+        .hasMessageContaining("First-invoice provider response deadline expired")
+        .hasCauseInstanceOf(TimeoutException.class);
   }
 
   @Test
@@ -241,9 +247,13 @@ class StripeFirstInvoiceHttpClientTest {
     assertThat(lateResponseAccepted).isCompletedWithValue(false);
   }
 
-  @Test
-  void timelyProviderResponseUsesOnlyTheBudgetRemainingAfterDispatch() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void timelyProviderResponseUsesOnlyTheBudgetRemainingAfterDispatch(boolean scopedObservation)
+      throws Exception {
     var responseTimeout = Duration.ofSeconds(5);
+    var callerBudget = Duration.ofSeconds(2);
+    var effectiveBudget = scopedObservation ? callerBudget : responseTimeout;
     var dispatchElapsed = Duration.ofSeconds(1);
     var time = new AtomicLong();
     var transport = mock(HttpClient.class);
@@ -256,20 +266,29 @@ class StripeFirstInvoiceHttpClientTest {
     when(transport.sendAsync(
             any(HttpRequest.class),
             org.mockito.ArgumentMatchers.<HttpResponse.BodyHandler<String>>any()))
-        .thenAnswer(ignored -> {
+        .thenAnswer(invocation -> {
+          HttpRequest request = invocation.getArgument(0);
+          assertThat(request.timeout().orElseThrow()).isEqualTo(effectiveBudget);
           time.addAndGet(dispatchElapsed.toNanos());
           return exchange;
         });
+    var client = new StripeFirstInvoiceHttpClient(transport, responseTimeout, time::get);
     var stripe =
         com.stripe.StripeClient.builder()
             .setApiKey("sk_test_controlled")
             .setApiBase("http://stripe.invalid")
             .setMaxNetworkRetries(0)
-            .setHttpClient(new StripeFirstInvoiceHttpClient(transport, responseTimeout, time::get))
+            .setHttpClient(client)
             .build();
 
-    assertThat(stripe.invoices().retrieve("in_exact").getId()).isEqualTo("in_exact");
-    verify(exchange).get(responseTimeout.minus(dispatchElapsed).toNanos(), TimeUnit.NANOSECONDS);
+    var result =
+        scopedObservation
+            ? client.withinObservationDeadline(
+                time.get() + callerBudget.toNanos(),
+                () -> assertDoesNotThrow(() -> stripe.invoices().retrieve("in_exact")))
+            : stripe.invoices().retrieve("in_exact");
+    assertThat(result.getId()).isEqualTo("in_exact");
+    verify(exchange).get(effectiveBudget.minus(dispatchElapsed).toNanos(), TimeUnit.NANOSECONDS);
   }
 
   @Test

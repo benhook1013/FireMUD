@@ -223,7 +223,11 @@ class AccountPlayerAdmissionEntitlementClientMtlsTest {
             context.resolvedTarget(),
             Instant.ofEpochMilli(context.claims().expiresAtMillis()),
             login.evidence(),
-            (target, sources) -> sources.put("paidReceiptValidUntil", receiptExpiry.toString()),
+            (target, sources) -> {
+              sources.put("paidReceiptValidUntil", receiptExpiry.toString());
+              sources.put(
+                  "paidReceiptDatabaseValidUntil", receiptExpiry.minusMillis(500).toString());
+            },
             () -> {});
     try (var client =
         client(server, Clock.fixed(receiptExpiry.plusMillis(offsetMillis), ZoneOffset.UTC))) {

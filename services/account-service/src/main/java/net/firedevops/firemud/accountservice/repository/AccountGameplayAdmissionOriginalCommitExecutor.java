@@ -10,6 +10,7 @@ import java.util.Objects;
 import java.util.UUID;
 import javax.sql.DataSource;
 import net.firedevops.firemud.accountservice.dto.AccountGameplayAdmissionLeaseOperation.State;
+import net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionPaidSource.CommitDeadline;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuanceRepository.CommittedCandidateVerificationData;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
 import org.jooq.SQLDialect;
@@ -26,11 +27,12 @@ import org.springframework.transaction.support.TransactionTemplate;
  * Unregistered original storage-COMMIT executor; supplies no authentication or admission authority.
  *
  * <p>The opaque acknowledgement binds successful synchronous COMMIT of this fresh transition to a
- * subsequent database-clock upper bound strictly before unchanged expiry, on the same connection.
- * It is not a persisted temporal confirmation or durable receipt. The protected owner must
- * separately persist its exact confirmation and prove the receipt's own durability. Lost
- * acknowledgement or unavailable/late clock evidence cannot be reconstructed by retrying this
- * executor: a retained COMMITTED operation is rejected.
+ * subsequent database-clock upper bound strictly before unchanged expiry, on the same connection. A
+ * paid source also requires its original lease cap and exact paid deadline to remain current on its
+ * own clock across the commit and database sample. It is not a persisted temporal confirmation or
+ * durable receipt. The protected owner must separately persist its exact confirmation and prove the
+ * receipt's own durability. Lost acknowledgement or unavailable/late clock evidence cannot be
+ * reconstructed by retrying this executor: a retained COMMITTED operation is rejected.
  */
 final class AccountGameplayAdmissionOriginalCommitExecutor {
   private final DataSource dataSource;
@@ -54,6 +56,16 @@ final class AccountGameplayAdmissionOriginalCommitExecutor {
       UUID decisionId,
       String configuredNamespace,
       CommittedCandidateVerificationData authenticatedCandidate) {
+    return executeWithCurrentSources(
+        evidence, decisionId, configuredNamespace, authenticatedCandidate, null);
+  }
+
+  OriginalCommitAcknowledgement executeWithCurrentSources(
+      AccountGameplayAdmissionLeaseEvidence evidence,
+      UUID decisionId,
+      String configuredNamespace,
+      CommittedCandidateVerificationData authenticatedCandidate,
+      AccountGameplayAdmissionCurrentSources.Observed observed) {
     Objects.requireNonNull(evidence);
     if (evidence.leaseKind() != AccountGameplayAdmissionLeaseEvidence.LeaseKind.NEW_BINDING
         || evidence.carrier().containsKey("expectedOldBindingGeneration")) {
@@ -64,7 +76,8 @@ final class AccountGameplayAdmissionOriginalCommitExecutor {
         decisionId,
         new CurrentSourceScope(
             Objects.requireNonNull(configuredNamespace),
-            Objects.requireNonNull(authenticatedCandidate)));
+            Objects.requireNonNull(authenticatedCandidate),
+            observed));
   }
 
   private OriginalCommitAcknowledgement execute(
@@ -92,6 +105,7 @@ final class AccountGameplayAdmissionOriginalCommitExecutor {
       // source graph locks Account first, before authority, token and lease-operation rows, and
       // retains those locks through the original physical COMMIT below.
       var exactDsl = DSL.using(connection, SQLDialect.POSTGRES);
+      CommitDeadline paidCommitDeadline = null;
       if (currentSources != null) {
         var scope = (java.util.Map<?, ?>) evidence.carrier().get("bindingScope");
         var token = (java.util.Map<?, ?>) evidence.carrier().get("tokenIdentityEvidence");
@@ -101,8 +115,10 @@ final class AccountGameplayAdmissionOriginalCommitExecutor {
                 .readCurrentPublicProductionNew(
                     UUID.fromString((String) scope.get("tenantId")),
                     UUID.fromString((String) token.get("tokenJti")),
-                    currentSources.authenticatedCandidate());
+                    currentSources.authenticatedCandidate(),
+                    currentSources.observed());
         current.requireMatchesOriginalLease(evidence);
+        paidCommitDeadline = current.paidCommitDeadline();
       }
       var repository = new AccountGameplayAdmissionLeaseRepository(exactDsl);
       var prior =
@@ -115,7 +131,7 @@ final class AccountGameplayAdmissionOriginalCommitExecutor {
           || !decisionId.equals(committed.bindingDecisionId())
           || !evidence.canonicalJson().equals(committed.evidence().canonicalJson())
           || !evidence.sha256().equals(committed.evidence().sha256())) throw denied();
-      manager.bindOriginal(connection, evidence, decisionId);
+      manager.bindOriginal(connection, evidence, decisionId, paidCommitDeadline);
     });
     return Objects.requireNonNull(manager.acknowledgement);
   }
@@ -166,10 +182,23 @@ final class AccountGameplayAdmissionOriginalCommitExecutor {
   }
 
   private record CurrentSourceScope(
-      String configuredNamespace, CommittedCandidateVerificationData authenticatedCandidate) {}
+      String configuredNamespace,
+      CommittedCandidateVerificationData authenticatedCandidate,
+      AccountGameplayAdmissionCurrentSources.Observed observed) {}
 
   private record OriginalBinding(
-      AccountGameplayAdmissionLeaseEvidence evidence, UUID decisionId, String finalizationXid) {}
+      AccountGameplayAdmissionLeaseEvidence evidence,
+      UUID decisionId,
+      String finalizationXid,
+      CommitDeadline paidCommitDeadline) {
+
+    private void requireCurrentPaidSource() {
+      if (paidCommitDeadline != null) {
+        paidCommitDeadline.requireStillCurrent(
+            Long.parseLong((String) evidence.carrier().get("expiresAt")));
+      }
+    }
+  }
 
   private static final class OriginalCommitTransactionManager extends DataSourceTransactionManager {
     private static final long serialVersionUID = 1L;
@@ -194,7 +223,10 @@ final class AccountGameplayAdmissionOriginalCommitExecutor {
     }
 
     private void bindOriginal(
-        Connection connection, AccountGameplayAdmissionLeaseEvidence evidence, UUID decisionId) {
+        Connection connection,
+        AccountGameplayAdmissionLeaseEvidence evidence,
+        UUID decisionId,
+        CommitDeadline paidCommitDeadline) {
       if (originalConnection != null || binding != null || connection != enlistedConnection())
         throw denied();
       String sql =
@@ -215,7 +247,7 @@ final class AccountGameplayAdmissionOriginalCommitExecutor {
               || !finalizationXid.equals(row.getString(2))
               || row.next()) throw denied();
           originalConnection = connection;
-          binding = new OriginalBinding(evidence, decisionId, finalizationXid);
+          binding = new OriginalBinding(evidence, decisionId, finalizationXid, paidCommitDeadline);
         }
       } catch (SQLException failure) {
         throw new TransactionSystemException(
@@ -257,8 +289,10 @@ final class AccountGameplayAdmissionOriginalCommitExecutor {
           }
         }
         // No callback or caller flag can mint this capability. An ambiguous JDBC outcome throws.
+        binding.requireCurrentPaidSource();
         connection.commit();
         long committedBeforeMs = observeCommitBound(connection, binding.evidence());
+        binding.requireCurrentPaidSource();
         acknowledgement =
             new OriginalCommitAcknowledgement(originatingSource, binding, committedBeforeMs);
       } catch (SQLException failure) {

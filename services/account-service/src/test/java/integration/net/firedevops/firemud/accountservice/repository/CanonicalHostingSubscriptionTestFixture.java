@@ -3,15 +3,20 @@ package integration.net.firedevops.firemud.accountservice.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
+import com.stripe.exception.ApiConnectionException;
 import com.stripe.exception.StripeException;
 import com.stripe.model.StripeObject;
 import com.stripe.net.ApiMode;
 import com.stripe.net.ApiResource.RequestMethod;
 import com.stripe.net.BaseAddress;
+import com.stripe.net.HttpHeaders;
 import com.stripe.net.RequestOptions;
+import com.stripe.net.StripeResponse;
 import com.stripe.net.StripeResponseGetter;
 import de.mkammerer.argon2.Argon2Factory;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
@@ -44,6 +49,7 @@ import java.util.function.Supplier;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import javax.sql.DataSource;
+import net.firedevops.firemud.accountservice.client.StripeFirstInvoiceHttpClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver;
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier;
@@ -57,6 +63,7 @@ import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEv
 import net.firedevops.firemud.accountservice.repository.AccountBillingCustomerRecord;
 import net.firedevops.firemud.accountservice.repository.AccountBillingCustomerRepository;
 import net.firedevops.firemud.accountservice.repository.AccountEmailLoginChallengeRepository;
+import net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionPaidSource;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingPlanCatalog;
@@ -123,22 +130,36 @@ public final class CanonicalHostingSubscriptionTestFixture {
   private CanonicalHostingSubscriptionTestFixture() {}
 
   public static Fixture create(DataSource source) {
-    return createInternal(source, null, "prod");
+    return createInternal(source, null, "prod", null);
   }
 
   /** Uses the caller's explicit workload namespace without changing controlled source custody. */
   public static Fixture create(DataSource source, String namespace) {
-    return createInternal(source, null, namespace);
+    return createInternal(source, null, namespace, null);
   }
 
   /** Reuses the exact persisted Account of a genuine actor/authentication composition. */
   public static Fixture create(DataSource source, Account account) {
     return createInternal(
-        source, Objects.requireNonNull(account, "persisted Account required"), "prod");
+        source, Objects.requireNonNull(account, "persisted Account required"), "prod", null);
+  }
+
+  /** Seeds paid receipt state for the exact tenant carried by a separate test composition. */
+  public static Fixture createForExistingTenant(
+      DataSource source, Account account, FreshTenantCreationEvidence tenantSource) {
+    Objects.requireNonNull(tenantSource, "exact fixture tenant evidence required");
+    return createInternal(
+        source,
+        Objects.requireNonNull(account, "persisted Account required"),
+        tenantSource.targetNamespace(),
+        tenantSource);
   }
 
   private static Fixture createInternal(
-      DataSource source, Account existingAccount, String namespace) {
+      DataSource source,
+      Account existingAccount,
+      String namespace,
+      FreshTenantCreationEvidence existingTenantSource) {
     Objects.requireNonNull(source, "migrated Account datasource is required");
     JdbcTemplate jdbc = new JdbcTemplate(source);
     DSLContext dsl = DSL.using(new TransactionAwareDataSourceProxy(source), SQLDialect.POSTGRES);
@@ -164,33 +185,9 @@ public final class CanonicalHostingSubscriptionTestFixture {
     long accountId = accountRow.get("id", Long.class);
     UUID accountUuid = accountRow.get("account_uuid", UUID.class);
 
-    UUID tenantId = UUID.randomUUID();
-    UUID tenantCreateRequest = UUID.randomUUID();
-    UUID tenantCreateOperation = UUID.randomUUID();
-    String tenantKey = "hosting-fixture-game-" + row;
-    String tenantRequestDigest =
-        GameTenantCreationDigest.requestDigest(
-            namespace, tenantCreateRequest, tenantKey, "Controlled hosting", "Storage only");
     var tenantSource =
-        new FreshTenantCreationEvidence(
-            1,
-            namespace,
-            tenantCreateRequest,
-            tenantCreateOperation,
-            tenantRequestDigest,
-            tenantId,
-            row,
-            tenantKey,
-            "NEW_GAME_ROW",
-            GameTenantCreationDigest.evidenceDigest(
-                namespace,
-                tenantCreateRequest,
-                tenantCreateOperation,
-                tenantRequestDigest,
-                tenantId,
-                row,
-                tenantKey,
-                "NEW_GAME_ROW"));
+        existingTenantSource == null ? freshTenantSource(namespace, row) : existingTenantSource;
+    UUID tenantId = tenantSource.canonicalTenantId();
     in(
         transaction,
         () -> {
@@ -333,12 +330,50 @@ public final class CanonicalHostingSubscriptionTestFixture {
             lifecycleRepository,
             checkoutLifecycleRepository,
             observer,
+            new AccountGameplayAdmissionPaidSource(
+                catalog,
+                clock,
+                Duration.ofSeconds(1),
+                limits,
+                policy,
+                transport.boundedObserver(clock),
+                namespace,
+                false),
             source);
     fixture.providerStatus("active");
     return fixture;
   }
 
   /** Separate factory for protected HTTPS owner tests that supply their own genuine actor. */
+  private static FreshTenantCreationEvidence freshTenantSource(String namespace, long row) {
+    UUID tenantId = UUID.randomUUID();
+    UUID tenantCreateRequest = UUID.randomUUID();
+    UUID tenantCreateOperation = UUID.randomUUID();
+    String tenantKey = "hosting-fixture-game-" + row;
+    String tenantRequestDigest =
+        GameTenantCreationDigest.requestDigest(
+            namespace, tenantCreateRequest, tenantKey, "Controlled hosting", "Storage only");
+    return new FreshTenantCreationEvidence(
+        1,
+        namespace,
+        tenantCreateRequest,
+        tenantCreateOperation,
+        tenantRequestDigest,
+        tenantId,
+        row,
+        tenantKey,
+        "NEW_GAME_ROW",
+        GameTenantCreationDigest.evidenceDigest(
+            namespace,
+            tenantCreateRequest,
+            tenantCreateOperation,
+            tenantRequestDigest,
+            tenantId,
+            row,
+            tenantKey,
+            "NEW_GAME_ROW"));
+  }
+
   public static Fixture createAwaitingPayment(
       DataSource source, Account account, Path checkoutDirectory) {
     var fixture = create(source, account);
@@ -1409,6 +1444,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     private final AccountHostingSubscriptionLifecycleRepository lifecycleRepository;
     private final AccountHostingSubscriptionLifecycleRepository checkoutLifecycleRepository;
     private final StripeHostingSubscriptionObserver observer;
+    private final AccountGameplayAdmissionPaidSource admissionPaidSource;
     private final DataSource source;
     private FirstInvoiceCheckout checkout;
     private Path checkoutDirectory;
@@ -1431,6 +1467,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
         AccountHostingSubscriptionLifecycleRepository lifecycleRepository,
         AccountHostingSubscriptionLifecycleRepository checkoutLifecycleRepository,
         StripeHostingSubscriptionObserver observer,
+        AccountGameplayAdmissionPaidSource admissionPaidSource,
         DataSource source) {
       this.jdbc = jdbc;
       this.dsl = dsl;
@@ -1449,6 +1486,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
       this.lifecycleRepository = lifecycleRepository;
       this.checkoutLifecycleRepository = checkoutLifecycleRepository;
       this.observer = observer;
+      this.admissionPaidSource = admissionPaidSource;
       this.source = source;
     }
 
@@ -1531,6 +1569,10 @@ public final class CanonicalHostingSubscriptionTestFixture {
 
     public StripeHostingSubscriptionObserver observer() {
       return observer;
+    }
+
+    public AccountGameplayAdmissionPaidSource admissionPaidSource() {
+      return admissionPaidSource;
     }
 
     /** Uses a JUnit-owned directory for both successful and partially constructed checkouts. */
@@ -1714,6 +1756,31 @@ public final class CanonicalHostingSubscriptionTestFixture {
       duringRead = Objects.requireNonNull(action);
     }
 
+    private StripeHostingSubscriptionObserver boundedObserver(Clock clock) {
+      var http =
+          spy(new StripeFirstInvoiceHttpClient(Duration.ofMillis(250), Duration.ofSeconds(1)));
+      try {
+        doAnswer(
+                invocation -> {
+                  com.stripe.net.StripeRequest request = invocation.getArgument(0);
+                  return new StripeResponse(
+                      200,
+                      HttpHeaders.of(Map.of()),
+                      subscriptionResponse(request.method(), request.url().getPath()));
+                })
+            .when(http)
+            .request(any());
+      } catch (ApiConnectionException failure) {
+        throw new AssertionError("Controlled Stripe response setup failed", failure);
+      }
+      return new StripeHostingSubscriptionObserver(
+          com.stripe.StripeClient.builder().setApiKey("sk_test_controlled"),
+          http,
+          clock,
+          Duration.ofMillis(250),
+          Duration.ofSeconds(1));
+    }
+
     @Override
     @SuppressWarnings("unchecked")
     public <T extends StripeObject> T request(
@@ -1725,6 +1792,10 @@ public final class CanonicalHostingSubscriptionTestFixture {
         RequestOptions options,
         ApiMode mode)
         throws StripeException {
+      return (T) com.stripe.net.ApiResource.GSON.fromJson(subscriptionResponse(method, path), type);
+    }
+
+    private String subscriptionResponse(RequestMethod method, String path) {
       assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
       assertThat(method).isEqualTo(RequestMethod.GET);
       assertThat(path).startsWith("/v1/subscriptions/");
@@ -1732,7 +1803,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
       Runnable action = duringRead;
       duringRead = null;
       if (action != null) action.run();
-      return (T) com.stripe.net.ApiResource.GSON.fromJson(json, type);
+      return json;
     }
 
     @Override

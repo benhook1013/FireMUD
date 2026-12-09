@@ -15,6 +15,7 @@ import net.firedevops.firemud.common.account.authority.MembershipAuthorityEventV
 import net.firedevops.firemud.common.account.authority.RuntimeMembershipAuthorityEvidenceValidator.Checkpoint;
 import net.firedevops.firemud.common.account.authority.RuntimeMembershipAuthorityEvidenceValidator.Snapshot;
 import net.firedevops.firemud.common.account.authority.RuntimeMembershipAuthorityEvidenceValidator.SourceEvidence;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Evidence;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
 import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
@@ -239,6 +240,42 @@ class RuntimePlayerAdmissionEntitlementEvidenceTest {
         .isInstanceOf(IllegalArgumentException.class);
     source.put("paidReceiptValidUntil", null);
     assertThatThrownBy(() -> capture(target(), paid, source, NOW))
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  void paidConsumerAndAccountRetentionUseSeparateCutoffs() {
+    var source = sources();
+    var paid = facts();
+    paid.put("sourceKind", "PAID_HOSTING");
+    paid.put("subscriptionStatus", "active");
+    Instant cutoff = NOW.plusSeconds(8);
+    Instant databaseCutoff = NOW.plusSeconds(3);
+    source.put("paidReceiptValidUntil", cutoff.toString());
+    var legacy = capture(target(), paid, source, NOW);
+    assertThat(Evidence.player(legacy).expiresAt()).isEqualTo(cutoff);
+    assertThat(Evidence.player(legacy).applicationExpiresAt()).isEqualTo(cutoff);
+    assertThat(RuntimePlayerAdmissionEntitlementEvidence.parseCanonical(legacy.canonicalBytes()))
+        .isEqualTo(legacy);
+
+    source.put("paidReceiptDatabaseValidUntil", databaseCutoff.toString());
+    var separated = capture(target(), paid, source, NOW);
+    var capacity = Evidence.player(separated);
+    assertThat(separated.validUntil()).isEqualTo(cutoff);
+    separated.requireCurrentAt(NOW.plusSeconds(5));
+    assertThat(capacity.originalPaidReceiptDeadline()).isEqualTo(cutoff);
+    assertThat(capacity.applicationExpiresAt()).isEqualTo(cutoff);
+    assertThat(capacity.expiresAt()).isEqualTo(databaseCutoff);
+    assertThatThrownBy(() -> capacity.requireCurrent(databaseCutoff))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThat(RuntimePlayerAdmissionEntitlementEvidence.parseCanonical(separated.canonicalBytes()))
+        .isEqualTo(separated);
+
+    source.put("paidReceiptDatabaseValidUntil", cutoff.plusNanos(1).toString());
+    assertThatThrownBy(() -> capture(target(), paid, source, NOW))
+        .isInstanceOf(IllegalArgumentException.class);
+    source.put("paidReceiptValidUntil", null);
+    assertThatThrownBy(() -> capture(target(), facts(), source, NOW))
         .isInstanceOf(IllegalArgumentException.class);
   }
 

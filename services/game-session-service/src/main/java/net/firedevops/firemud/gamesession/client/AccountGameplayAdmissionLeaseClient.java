@@ -264,15 +264,9 @@ public final class AccountGameplayAdmissionLeaseClient
               expected,
               withPublishedInitializedStub(
                   "Account lease service is not initialized",
-                  stub -> {
-                    var bounded =
-                        operationDeadline == null
-                            ? stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
-                            : stub.withDeadline(
-                                operationDeadline.minimum(
-                                    Deadline.after(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)));
-                    return bounded.issueOriginalNewGameplayCredential(wireRequest);
-                  }));
+                  stub ->
+                      stub.withDeadline(boundedAdmissionDeadline(operationDeadline))
+                          .issueOriginalNewGameplayCredential(wireRequest)));
       if (!credential
               .originalLeaseId()
               .equals(
@@ -327,15 +321,9 @@ public final class AccountGameplayAdmissionLeaseClient
               expected,
               withPublishedInitializedStub(
                   "Account lease service is not initialized",
-                  stub -> {
-                    var bounded =
-                        operationDeadline == null
-                            ? stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
-                            : stub.withDeadline(
-                                operationDeadline.minimum(
-                                    Deadline.after(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)));
-                    return bounded.confirmOriginalNewGameplayAdmission(wireRequest);
-                  }));
+                  stub ->
+                      stub.withDeadline(boundedAdmissionDeadline(operationDeadline))
+                          .confirmOriginalNewGameplayAdmission(wireRequest)));
     } catch (StatusRuntimeException failure) {
       throw statusFailure("Account original-new admission confirmation failed", failure);
     } catch (IllegalArgumentException malformed) {
@@ -353,6 +341,11 @@ public final class AccountGameplayAdmissionLeaseClient
       throw new IllegalArgumentException(
           "Account lease scope does not correlate to this Game Session workload");
     }
+  }
+
+  private static Deadline boundedAdmissionDeadline(Deadline operationDeadline) {
+    Deadline rpcDeadline = Deadline.after(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS);
+    return operationDeadline == null ? rpcDeadline : operationDeadline.minimum(rpcDeadline);
   }
 
   private static IllegalStateException statusFailure(
