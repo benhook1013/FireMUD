@@ -368,7 +368,7 @@ public final class AccountHostingSubscriptionLifecycleRepository {
     return resumeProvisioningCancellation(claim, operation);
   }
 
-  /** Recovers the pending cancellation that won the fence for this exact provisioning claim. */
+  /** Recovers the pending or terminal cancellation linked to this exact provisioning claim. */
   public Preparation resumePendingProvisioningCancellation(ProvisioningClaim claim) {
     requireTransaction();
     Objects.requireNonNull(claim);
@@ -379,11 +379,23 @@ public final class AccountHostingSubscriptionLifecycleRepository {
             JOIN subscription s ON s.subscription_id = l.subscription_id
               AND s.lifecycle_inflight_request_id = l.request_id
             WHERE l.creation_request_id = ? AND l.provisioning_attempt_id = ?
-              AND l.state = 'PENDING' AND s.superseded_at IS NULL
+              AND l.state IN ('PENDING', 'BILLING_RECONCILIATION_TERMINAL_FAILURE')
+              AND s.superseded_at IS NULL
             """,
             claim.creation().requestId(),
             claim.attemptId());
-    return operation == null ? null : resumeProvisioningCancellation(claim, operation);
+    if (operation == null) return null;
+    var prepared = resumeProvisioningCancellation(claim, operation);
+    if (prepared.outcome() == Outcome.TERMINAL_FAILURE
+        && dsl.fetchOne(
+                "SELECT subscription_id FROM subscription WHERE subscription_id = ? "
+                    + "AND lifecycle_inflight_request_id = ? AND superseded_at IS NULL",
+                claim.creation().subscriptionId(),
+                prepared.requestId())
+            == null) {
+      return null;
+    }
+    return prepared;
   }
 
   /** Recovers the exact linked pending cancellation or terminal failure after worker restart. */

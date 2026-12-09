@@ -179,17 +179,23 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     verify(firstInvoices, never()).retainAwaitingPayment(any(), any(), any());
   }
 
-  @Test
-  void refusedDispatchCanRecoverTheSameClaimsLiveCancellation() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void refusedDispatchCanRecoverTheSameClaimsLinkedCancellation(boolean terminal) {
     when(repository.prepareProviderDispatch(any(), any()))
         .thenThrow(new FenceRejectedException("dispatch refused"));
     when(repository.deferUnresolved(claim))
         .thenThrow(new FenceRejectedException("cancellation won the fence"));
     UUID exactLifecycleId = UUID.randomUUID();
     var preparation = mock(Preparation.class);
+    var outcome = terminal ? Outcome.TERMINAL_FAILURE : Outcome.RECONCILING;
     var expected =
-        new TransitionResult(exactLifecycleId, Outcome.RECONCILING, 0, "BACKOFF_OR_INFLIGHT");
-    when(preparation.outcome()).thenReturn(Outcome.RECONCILING);
+        new TransitionResult(
+            exactLifecycleId,
+            outcome,
+            0,
+            terminal ? "ATTEMPT_OR_STALL_BUDGET" : "BACKOFF_OR_INFLIGHT");
+    when(preparation.outcome()).thenReturn(outcome);
     when(preparation.result()).thenReturn(expected);
     when(repository.resumePendingProvisioningCancellation(claim)).thenReturn(preparation);
 

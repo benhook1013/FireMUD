@@ -489,7 +489,12 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   void freshBillingReauthenticationRechecksDeadlineAtProofIssuance(boolean expiresDuringPrimary)
       throws com.stripe.exception.StripeException {
     var invoice = signedCandidate().invoice();
-    var liveService = serviceAt(invoice.expiresAt().minusSeconds(60));
+    // Availability and proof issuance are decided by the database, not clock skew.
+    var liveService =
+        serviceAt(
+            expiresDuringPrimary
+                ? invoice.expiresAt().minusSeconds(60)
+                : invoice.expiresAt().plusMillis(250));
     var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
     when(actor.accountId()).thenReturn(invoice.ownerAccountId());
     when(actors.withCurrentAccount(eq("bearer"), any()))

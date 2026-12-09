@@ -566,6 +566,21 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     Fixture f = fixture(null);
     var provisioning = service(f);
     var claim = claim(f, 1);
+    // Give this controlled transport's original invoice a short remaining lifetime
+    // without advancing the application clock or changing the production expiry rule.
+    f.transport().duringCreate =
+        () -> {
+          Instant databaseNow =
+              f.dsl()
+                  .fetchSingle("SELECT clock_timestamp()")
+                  .get(0, OffsetDateTime.class)
+                  .toInstant();
+          f.transport().providerCreatedAt =
+              databaseNow
+                  .plusSeconds(8)
+                  .minus(Duration.ofHours(23))
+                  .truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        };
     UUID dispatchId = UUID.randomUUID();
     UUID lifecycleId = UUID.randomUUID();
     var awaiting =
@@ -576,11 +591,10 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     var firstInvoices =
         new AccountHostingFirstInvoicePaymentRepository(f.dsl(), f.intents(), f.clock());
 
-    f.clock().now = invoice.expiresAt().minusSeconds(1);
     assertThat(provisioning.provision(claim, dispatchId, lifecycleId)).isEqualTo(awaiting);
 
-    for (Instant now : List.of(invoice.expiresAt(), invoice.expiresAt().plusSeconds(1))) {
-      f.clock().now = now;
+    awaitDatabaseTime(f, invoice.expiresAt());
+    for (int replay = 0; replay < 2; replay++) {
       assertThat(provisioning.provision(claim, dispatchId, lifecycleId))
           .isInstanceOfSatisfying(
               AccountHostingSubscriptionProvisioningService.Pending.class,

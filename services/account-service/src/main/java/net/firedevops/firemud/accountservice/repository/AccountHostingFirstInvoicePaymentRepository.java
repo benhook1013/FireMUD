@@ -323,7 +323,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     var retained = requireOwner(invoice.subscriptionId(), actor);
     if (!retained.equals(invoice)) throw refused();
     requireCurrentReservedInstrument(retained);
-    requireCheckoutCurrent(retained);
+    requireCurrentCheckoutPolicy(retained);
     Record row =
         dsl.fetchOne(AWAITING_PAYMENT_SQL, retained.subscriptionId(), retained.creationRequestId());
     if (row == null
@@ -332,6 +332,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || !retained
             .providerSubscriptionId()
             .equals(row.get("provider_subscription_id", String.class))) throw refused();
+    if (!databaseWallTime().isBefore(retained.expiresAt())) throw refused();
   }
 
   public long ownerRowVersion(UUID subscriptionId, UUID actor) {
@@ -821,9 +822,13 @@ public final class AccountHostingFirstInvoicePaymentRepository {
   }
 
   private void requireCheckoutCurrent(AccountHostingFirstInvoicePayment invoice) {
+    requireCurrentCheckoutPolicy(invoice);
+    if (!now().isBefore(invoice.expiresAt())) throw refused();
+  }
+
+  private void requireCurrentCheckoutPolicy(AccountHostingFirstInvoicePayment invoice) {
     policies.requireUnchanged(
         invoice, intents.findCreation(invoice.creationRequestId()).orElseThrow().planQuote());
-    if (!now().isBefore(invoice.expiresAt())) throw refused();
   }
 
   public Optional<ConfirmationDispatch> candidateForSignedEvent(VerifiedEvent verified) {

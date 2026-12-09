@@ -53,6 +53,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import tools.jackson.databind.json.JsonMapper;
 
 /**
  * Physical Account transaction and real SDK decoding against a controlled local Stripe transport.
@@ -62,6 +63,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 class AccountPaidCanonicalFirstJoinPostgresIntegrationTest {
   private static final String PREFIX = "paid_first_join_";
   private static final String CALLER = "controlled-paid-join-caller";
+  private static final JsonMapper JSON = JsonMapper.builder().build();
   private static final AccountPostgresIntegrationFixture POSTGRES =
       new AccountPostgresIntegrationFixture();
   private final Set<String> schemas = ConcurrentHashMap.newKeySet();
@@ -411,6 +413,8 @@ class AccountPaidCanonicalFirstJoinPostgresIntegrationTest {
       assertThat(joined.auditEventId()).isEqualTo(proof.auditEventId());
       assertThat(joined.eventType()).isEqualTo("ACCOUNT_JOINED_PUBLIC_PRODUCTION");
       assertThat(joined.tenantUuid()).isEqualTo(scope.tenantId());
+      assertThat(JSON.readTree(joined.payload()).path("accountId").asText())
+          .isEqualTo(scope.accountId().toString());
       assertThat(joined.payloadDigest()).isEqualTo(proof.auditPayloadDigest());
       assertThat(joined.occurredAt()).isEqualTo(proof.auditOccurredAt());
     }

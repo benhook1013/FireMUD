@@ -440,21 +440,24 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
       Fixture f = fixture(c);
       f.transport().json = response(f, status);
       var claim = claim(f);
-      assertThatThrownBy(() ->
-              f.service()
-                  .reconcile(
-                      UUID.randomUUID(),
-                      f.creation().requestId(),
-                      claim.subscriptionRowVersion(),
-                      f.providerId(),
-                      claim.attemptId()))
-          .isInstanceOf(AccountSubscriptionIntentRepository.FenceRejectedException.class)
-          .hasMessageContaining("first-invoice");
+      var result =
+          f.service()
+              .reconcile(
+                  UUID.randomUUID(),
+                  f.creation().requestId(),
+                  claim.subscriptionRowVersion(),
+                  f.providerId(),
+                  claim.attemptId());
+      assertThat(result.outcome()).as(status).isEqualTo(Outcome.RECONCILING);
+      assertThat(result.reason()).isEqualTo("TERMINAL_CANCELLATION_UNCONFIRMED");
+      assertThat(result.committedRowVersion()).isZero();
       for (String table :
           List.of(
+              "subscription_provider_history",
               "subscription_first_invoices",
               "subscription_first_invoice_confirmations",
               "subscription_first_invoice_dispatches",
+              "subscription_first_invoice_success_evidence",
               "subscription_first_invoice_completions",
               "subscription_lifecycle_receipts",
               "account_tenant_entitlement_outbox_events")) {
@@ -741,8 +744,10 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             custodyRoot);
     var dispatch =
         checkout.prepareConsent(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    // The claim accepts whole milliseconds; retain the refusal margin after conversion.
     Duration authorizationWindow =
-        Duration.between(f.clock().instant(), dispatch.validUntil()).plusSeconds(1);
+        Duration.ofMillis(Duration.between(f.clock().instant(), dispatch.validUntil()).toMillis())
+            .plusSeconds(1);
     var refused =
         c.tx()
             .execute(ignored ->

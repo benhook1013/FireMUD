@@ -144,7 +144,6 @@ public final class AccountHostingFirstInvoicePaymentService {
             policy -> {
               // The owner invokes this callback only for a new proof; exact request replay
               // returns its retained evidence before the fresh-state check.
-              requireReauthenticationBefore(invoice, clock.instant());
               requireCompatibleBillingWindow(
                   policy.recentAgeSeconds(), policy.maxClockSkewSeconds());
               payments.requireReauthenticationEligible(invoice, invoice.ownerAccountId());

@@ -576,6 +576,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
             f.invoice.creationRequestId());
 
     f.repository.requireReauthenticationEligible(f.invoice, f.invoice.ownerAccountId());
+    verify(f.dsl).fetchSingle("SELECT clock_timestamp()");
 
     f.reservedInstrumentCurrent = false;
     assertThatThrownBy(() ->
