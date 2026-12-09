@@ -54,6 +54,14 @@ public final class AccountHostingSubscriptionLifecyclePolicy {
     return evaluate(observed, evaluatedAt, null, expired);
   }
 
+  public Decision evaluateIncompleteExpiredFirstInvoiceCancellation(
+      ObservedSubscription observed, Instant evaluatedAt, Instant invoiceExpiry) {
+    if (!isNaturalUnpaidExpiry(observed, invoiceExpiry)) {
+      return unavailable(Reason.PROVIDER_UNRESOLVED);
+    }
+    return evaluate(observed, evaluatedAt, null, true);
+  }
+
   static boolean isNaturalUnpaidExpiry(ObservedSubscription observed, Instant invoiceExpiry) {
     return invoiceExpiry != null
         && "incomplete_expired".equals(observed.providerStatus())
@@ -84,20 +92,11 @@ public final class AccountHostingSubscriptionLifecyclePolicy {
       return unavailable(Reason.OBSERVATION_EXPIRED);
     }
     if (observed.providerStatusIsCanceled() || naturalUnpaidExpiry) {
-      // canceled_at is the cancellation-request time for period-end cancellation, NOT paid-through.
-      Instant endedAt =
-          observed
-              .endedAt()
-              .orElse(observed.observedAt().truncatedTo(java.time.temporal.ChronoUnit.MICROS));
-      if (endedAt.isAfter(evaluatedAt)) {
-        return unavailable(Reason.CONTRADICTORY_PROVIDER_FACTS);
-      }
-      return new Decision(
-          Status.CANCELED,
-          Reason.PROVIDER_CONFIRMED,
-          observationDeadline,
-          observationDeadline,
-          endedAt);
+      return terminalCancellation(observed, evaluatedAt, observationDeadline);
+    }
+    // Natural expiry is only authoritative on the exact unpaid checkout path.
+    if (observed.providerStatusIsIncompleteExpired()) {
+      return unavailable(Reason.UNMAPPED_PROVIDER_STATUS);
     }
 
     Instant start = observed.currentPeriodStart().orElse(null);
@@ -141,6 +140,24 @@ public final class AccountHostingSubscriptionLifecyclePolicy {
       // paused subscription. Automatic suspension is driven by the configured past_due episode.
       default -> unavailable(Reason.UNMAPPED_PROVIDER_STATUS);
     };
+  }
+
+  private Decision terminalCancellation(
+      ObservedSubscription observed, Instant evaluatedAt, Instant observationDeadline) {
+    // canceled_at is the cancellation-request time for period-end cancellation, NOT paid-through.
+    Instant endedAt =
+        observed
+            .endedAt()
+            .orElse(observed.observedAt().truncatedTo(java.time.temporal.ChronoUnit.MICROS));
+    if (endedAt.isAfter(evaluatedAt)) {
+      return unavailable(Reason.CONTRADICTORY_PROVIDER_FACTS);
+    }
+    return new Decision(
+        Status.CANCELED,
+        Reason.PROVIDER_CONFIRMED,
+        observationDeadline,
+        observationDeadline,
+        endedAt);
   }
 
   private Decision pastDue(

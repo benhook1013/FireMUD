@@ -108,7 +108,7 @@ public final class AccountHostingSubscriptionLifecycleService {
                     requestId, creationRequestId, expectedRowVersion, providerSubscriptionId)));
     if (captured.replayResult() != null) return captured.replayResult();
     var observed = observer.observe(captured.binding());
-    var invoice = captured.invoiceRequiringTerminalRead();
+    var invoice = captured.invoice();
     TerminalUnpaidObservation unpaid = null;
     if (invoice != null
         && firstInvoice != null

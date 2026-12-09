@@ -33,11 +33,13 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
  * admission.
  *
  * <p>The caller enlists the exact supplied DSLContext in its writable SERIALIZABLE transaction.
- * This component creates no transaction, performs no writes, and owns no lease. Its SQL phases read
- * current Account membership, tenant entitlement, and the active SQL token fence under the
- * canonical Account-first lock order; its prepared handle observes the provider only outside SQL.
- * The caller verifier remains responsible for JWT/JWKS and exact Redis currentness outside SQL;
- * this source cannot re-prove either remote registry state or a published gameplay target.
+ * This component creates no transaction and owns no lease. Its SQL phases inspect current Account
+ * membership, tenant entitlement, and the active SQL token fence under the canonical Account-first
+ * lock order. Preparation and finalization only read these sources; paid acquisition can requalify
+ * the exact membership checkpoint in the caller's transaction. Its prepared handle observes the
+ * provider only outside SQL. The caller verifier remains responsible for JWT/JWKS and exact Redis
+ * currentness outside SQL; this source cannot re-prove either remote registry state or a published
+ * gameplay target.
  *
  * <p>The returned membership snapshot is complete current Account evidence. The Current result can
  * produce the five unchanged Account source subtrees for a lease and compare them against an
@@ -158,26 +160,46 @@ public final class AccountGameplayAdmissionCurrentSources {
       CommittedCandidateVerificationData candidate,
       AccountGameplayAdmissionPaidSource paidSource,
       Supplier<AccountGameplayAdmissionPaidSource.ObservationBudget> budget) {
+    return prepareCurrentPublicProductionNew(
+        tenantId, originalTokenJti, candidate, paidSource, budget, false);
+  }
+
+  Prepared prepareCurrentPublicProductionNew(
+      UUID tenantId,
+      UUID originalTokenJti,
+      CommittedCandidateVerificationData candidate,
+      AccountGameplayAdmissionPaidSource paidSource,
+      Supplier<AccountGameplayAdmissionPaidSource.ObservationBudget> budget,
+      boolean requalifyPaidMembership) {
     UUID accountId = verifiedCallerAccountId(tenantId, originalTokenJti, candidate);
     requireWritableSerializableAccountTransaction();
 
     // The hosting lifecycle's lock order is Account -> customer -> instrument -> tenant owner ->
     // subscription -> tenant generation. Complete its SQL preparation before membership/source
     // reads lock tenant generations, avoiding a reverse edge when a joiner differs from the payer.
-    AccountGameplayAdmissionPaidSource.Preparation paidPreparation = null;
-    if (paidSource != null
-        && paidSource.hasCurrentPaidSourceCandidate(dsl, workloadNamespace, tenantId)) {
+    boolean hasPaidCandidate =
+        paidSource != null
+            && paidSource.hasCurrentPaidSourceCandidate(dsl, workloadNamespace, tenantId);
+    if (hasPaidCandidate) {
       lockRequiredAccountsBeforeTenantSources(dsl, tenantId, accountId);
-      paidPreparation = paidSource.prepare(dsl, workloadNamespace, tenantId, budget.get());
     } else {
       lockExactAccountFirst(accountId);
     }
-    CallerSources caller = readCallerSources(tenantId, originalTokenJti, candidate, accountId);
-    SourceSelection selected = caller.selection();
-    if (selected.kind() == SourceKind.PAID_HOSTING) {
-      if (paidPreparation == null) throw unavailable();
+    var paidPreparation =
+        hasPaidCandidate
+            ? paidSource.prepare(dsl, workloadNamespace, tenantId, budget.get())
+            : null;
+    CallerSources caller = null;
+    SourceSelection selected;
+    if (!hasPaidCandidate || !requalifyPaidMembership) {
+      caller = readCallerSources(tenantId, originalTokenJti, candidate, accountId);
+      selected = caller.selection();
     } else {
-      if (paidPreparation != null) throw unavailable();
+      readCommittedCandidate(originalTokenJti, candidate);
+      selected = tenantAuthorityEvents.readCurrentSourceSelection(tenantId);
+    }
+    if (hasPaidCandidate != (selected.kind() == SourceKind.PAID_HOSTING)) throw unavailable();
+    if (caller != null && !hasPaidCandidate) {
       requireCurrentDemo(caller.snapshot(), tenantId, selected.checkpoint());
     }
     return new Prepared(selected, paidSource, paidPreparation);
@@ -203,6 +225,16 @@ public final class AccountGameplayAdmissionCurrentSources {
       UUID expectedOriginalTokenJti,
       CommittedCandidateVerificationData expectedCommittedCandidate,
       Observed observed) {
+    return readCurrentPublicProductionNew(
+        targetTenantId, expectedOriginalTokenJti, expectedCommittedCandidate, observed, false);
+  }
+
+  Current readCurrentPublicProductionNew(
+      UUID targetTenantId,
+      UUID expectedOriginalTokenJti,
+      CommittedCandidateVerificationData expectedCommittedCandidate,
+      Observed observed,
+      boolean requalifyPaidMembership) {
     UUID accountId =
         verifiedCallerAccountId(
             targetTenantId, expectedOriginalTokenJti, expectedCommittedCandidate);
@@ -211,22 +243,41 @@ public final class AccountGameplayAdmissionCurrentSources {
     // Reacquire the complete hosting lifecycle lock set before taking membership/tenant source
     // generations. The post-lock source selector below still verifies that this receipt is the
     // exact current paid source for the requested tenant.
-    AccountHostingSubscriptionCurrentReceipt paidReceipt = null;
-    if (observed != null && observed.paidSource != null && observed.paidObservation != null) {
+    boolean hasPaidObservation =
+        observed != null && observed.paidSource != null && observed.paidObservation != null;
+    if (hasPaidObservation) {
       lockRequiredAccountsBeforeTenantSources(dsl, targetTenantId, accountId);
-      paidReceipt =
-          observed.paidSource.readCurrent(dsl, workloadNamespace, observed.paidObservation);
     } else {
       lockExactAccountFirst(accountId);
     }
-    CallerSources caller =
-        readCallerSources(
-            targetTenantId, expectedOriginalTokenJti, expectedCommittedCandidate, accountId);
-    SourceSelection selected = caller.selection();
+    AccountHostingSubscriptionCurrentReceipt paidReceipt = null;
+    if (hasPaidObservation) {
+      paidReceipt =
+          observed.paidSource.readCurrent(dsl, workloadNamespace, observed.paidObservation);
+    }
+    CallerSources caller = null;
+    CommittedCandidateVerificationData candidate;
+    SourceSelection selected;
+    Snapshot snapshot = null;
+    if (hasPaidObservation && requalifyPaidMembership) {
+      // A paid acquisition may repair the exact retained membership checkpoint from its current
+      // verified paid receipt. The candidate and source are still independently read and checked
+      // after that repair, inside this same Account transaction.
+      candidate = readCommittedCandidate(expectedOriginalTokenJti, expectedCommittedCandidate);
+      selected = tenantAuthorityEvents.readCurrentSourceSelection(targetTenantId);
+    } else {
+      caller =
+          readCallerSources(
+              targetTenantId, expectedOriginalTokenJti, expectedCommittedCandidate, accountId);
+      candidate = caller.candidate();
+      selected = caller.selection();
+      snapshot = caller.snapshot();
+    }
     if (observed != null
         && (selected.kind() != observed.selected.kind()
             || !observed.selected.matches(selected.checkpoint()))) throw unavailable();
     CommitDeadline paidCommitDeadline = null;
+    DemoTenantEntitlementEventV1Codec.Event typedTenantEvent = null;
     if (selected.kind() == SourceKind.PAID_HOSTING) {
       if (paidReceipt == null) throw unavailable();
       var receipt = paidReceipt;
@@ -241,23 +292,45 @@ public final class AccountGameplayAdmissionCurrentSources {
           || !receipt.allowNewGameplayBindings()) {
         throw unavailable();
       }
+      snapshot =
+          requalifyPaidMembership
+              ? membershipSnapshots.requalifyPaidAcquisition(accountId, targetTenantId, receipt)
+              : Objects.requireNonNull(snapshot);
       requireSupportedPublicTenantTuple(
-          caller.snapshot(), targetTenantId, event, receipt.tenantBillingSequence());
+          snapshot, targetTenantId, event, receipt.tenantBillingSequence());
       paidCommitDeadline = observed.paidSource.requireReceiptStillCurrent(receipt);
     } else {
       if (paidReceipt != null) throw unavailable();
-      requireCurrentDemo(caller.snapshot(), targetTenantId, selected.checkpoint());
+      if (snapshot == null) snapshot = membershipSnapshots.readCurrent(accountId, targetTenantId);
+      typedTenantEvent = requireCurrentDemo(snapshot, targetTenantId, selected.checkpoint());
     }
-    return new Current(caller.snapshot(), caller.candidate(), paidCommitDeadline);
+    requireCurrentActiveMembership(snapshot, accountId, targetTenantId);
+    requireCandidateAuthorityMatchesSnapshot(candidate, snapshot, accountId);
+    return new Current(snapshot, typedTenantEvent, candidate, paidCommitDeadline);
   }
 
-  private void requireCurrentDemo(
+  private DemoTenantEntitlementEventV1Codec.Event requireCurrentDemo(
       Snapshot snapshot, UUID tenantId, TenantAuthorityEventV1Codec.Event authorityEvent) {
     DemoTenantEntitlementEventV1Codec.Event event =
         readExactCurrentTenantEntitlement(tenantId, authorityEvent);
     requireSupportedPublicTenantTuple(
         snapshot, tenantId, authorityEvent, event.tenantBillingSequence());
     if (!event.gameplayAvailable() || !event.allowNewGameplayBindings()) throw unavailable();
+    return event;
+  }
+
+  private CommittedCandidateVerificationData readCommittedCandidate(
+      UUID expectedOriginalTokenJti,
+      CommittedCandidateVerificationData expectedCommittedCandidate) {
+    CommittedCandidateVerificationData currentCommittedCandidate =
+        issuance
+            .readCurrentCommittedCandidateByJti(expectedOriginalTokenJti)
+            .orElseThrow(AccountGameplayAdmissionCurrentSources::unavailable);
+    if (!CommittedCandidateVerificationData.hasSameOwnerEvidence(
+        expectedCommittedCandidate, currentCommittedCandidate)) {
+      throw unavailable();
+    }
+    return currentCommittedCandidate;
   }
 
   private CallerSources readCallerSources(
@@ -268,15 +341,8 @@ public final class AccountGameplayAdmissionCurrentSources {
     Snapshot snapshot = membershipSnapshots.readCurrent(accountId, targetTenantId);
     var selected = tenantAuthorityEvents.readCurrentSourceSelection(targetTenantId);
     requireCurrentActiveMembership(snapshot, accountId, targetTenantId);
-
     CommittedCandidateVerificationData currentCommittedCandidate =
-        issuance
-            .readCurrentCommittedCandidateByJti(expectedOriginalTokenJti)
-            .orElseThrow(AccountGameplayAdmissionCurrentSources::unavailable);
-    if (!CommittedCandidateVerificationData.hasSameOwnerEvidence(
-        expectedCommittedCandidate, currentCommittedCandidate)) {
-      throw unavailable();
-    }
+        readCommittedCandidate(expectedOriginalTokenJti, expectedCommittedCandidate);
     requireCandidateAuthorityMatchesSnapshot(currentCommittedCandidate, snapshot, accountId);
 
     return new CallerSources(snapshot, selected, currentCommittedCandidate);
@@ -427,7 +493,7 @@ public final class AccountGameplayAdmissionCurrentSources {
         "tokenIdentityEvidence", currentTokenIdentityEvidence(snapshot, currentCommittedCandidate));
   }
 
-  private static Map<String, Object> currentAuthorityTuple(Snapshot snapshot) {
+  static Map<String, Object> currentAuthorityTuple(Snapshot snapshot) {
     AuthorityTuple current = snapshot.authorityTuple();
     Optional<AccountSecurityCutoff> accountCutoff =
         current
@@ -627,11 +693,14 @@ public final class AccountGameplayAdmissionCurrentSources {
   /** Complete, immutable source result; it contains neither a JWT nor registry bytes. */
   record Current(
       Snapshot snapshot,
+      DemoTenantEntitlementEventV1Codec.Event typedTenantEvent,
       CommittedCandidateVerificationData currentCommittedCandidate,
       CommitDeadline paidCommitDeadline) {
     Current {
       Objects.requireNonNull(snapshot);
       Objects.requireNonNull(currentCommittedCandidate);
+      // DEMO retains its typed event; PAID_HOSTING retains its observed source-expiry fence.
+      if ((typedTenantEvent == null) == (paidCommitDeadline == null)) throw unavailable();
       if (paidCommitDeadline != null && paidCommitDeadline.toEpochMilli() <= 0L)
         throw unavailable();
     }

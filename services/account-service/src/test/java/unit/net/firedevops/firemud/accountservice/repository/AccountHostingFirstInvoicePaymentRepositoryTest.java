@@ -260,6 +260,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                   true,
                   "valid_until",
                   OffsetDateTime.parse("2026-11-07T00:02:00Z")));
+          result.put("original_captured_at", invoice.capturedAt().atOffset(ZoneOffset.UTC));
           result.put("first_received_at", firstReceivedAt);
           if ("evt_063".equals(values[0])) result.put("consented_at", null);
           return row(result);

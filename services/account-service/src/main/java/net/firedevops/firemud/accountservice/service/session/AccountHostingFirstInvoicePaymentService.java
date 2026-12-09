@@ -130,7 +130,8 @@ public final class AccountHostingFirstInvoicePaymentService {
           if (completed) {
             state = "COMMITTED";
           } else if (canceled
-              && payments.hasRetainedLatePaidConflict(invoice, confirmationRequestId)) {
+              ? payments.hasRetainedLatePaidConflict(invoice, confirmationRequestId)
+              : payments.hasRetainedUnconsentedPaidOwnerConflict(invoice)) {
             state = "OPERATOR_RECONCILIATION_REQUIRED";
           } else {
             state = uncompletedOwnerState(invoice, confirmationRequestId, canceled);
@@ -556,7 +557,33 @@ public final class AccountHostingFirstInvoicePaymentService {
         Objects.requireNonNull(transaction.execute(status -> payments.classifySignedEvent(event)));
     var candidate = classification.candidate();
     if (candidate == null) {
-      return new Completion(classification.reconciliationOnly() ? "RECONCILING" : "IGNORED", null);
+      if (!classification.reconciliationOnly()) return new Completion("IGNORED", null);
+      boolean preConsentReplay =
+          Boolean.TRUE.equals(
+              transaction.execute(status -> payments.hasPreConsentLatePaidReplay(event)));
+      if (preConsentReplay) return new Completion("RECONCILING", null);
+      UUID unconsented =
+          transaction.execute(status -> payments.retainUnconsentedSignedSuccess(event));
+      if (unconsented != null) {
+        return new Completion("OPERATOR_RECONCILIATION_REQUIRED", unconsented);
+      }
+      var invoice = transaction.execute(status -> payments.unconsentedCanceledInvoice(event));
+      if (invoice == null) {
+        boolean linked =
+            Boolean.TRUE.equals(
+                transaction.execute(status -> payments.hasSignedFirstInvoiceLinkage(event)));
+        return new Completion(linked ? "RECONCILING" : "IGNORED", null);
+      }
+      SignedPaymentRead read = provider.observeSignedPayment(invoice);
+      if (read == SignedPaymentRead.Pending.OPEN_INVOICE) {
+        return new Completion("RECONCILING", null, "FIRST_INVOICE_STILL_OPEN");
+      }
+      var paid = (SignedPaymentRead.Paid) read;
+      var outcome = retainOriginalSignedObservation(event, paid.observation());
+      if (!outcome.latePaidConflict()) {
+        throw new IllegalStateException("Exact late-payment operator conflict is required");
+      }
+      return new Completion("OPERATOR_RECONCILIATION_REQUIRED", outcome.conflictRequestId());
     }
     UUID subscriptionId = candidate.invoice().subscriptionId();
     UUID lifecycleRequestId = candidate.lifecycleRequestId();
@@ -596,7 +623,7 @@ public final class AccountHostingFirstInvoicePaymentService {
         var paid = (SignedPaymentRead.Paid) read;
         var signed = retainOriginalSignedObservation(event, paid.observation());
         if (signed.latePaidConflict()) {
-          return new Completion("OPERATOR_RECONCILIATION_REQUIRED", candidate.requestId());
+          return new Completion("OPERATOR_RECONCILIATION_REQUIRED", signed.conflictRequestId());
         }
       }
       var transition =

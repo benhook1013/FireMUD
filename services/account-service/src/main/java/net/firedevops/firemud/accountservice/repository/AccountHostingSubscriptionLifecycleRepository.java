@@ -35,6 +35,9 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
  * or runtime route is registered. Stored status rows alone are never a positive internal read.
  */
 public final class AccountHostingSubscriptionLifecycleRepository {
+  private static final String UNPAID_FIRST_INVOICE_CANCELLATION_SCHEMA =
+      "account-hosting-unpaid-first-invoice-cancellation/v1";
+
   public static final String PAID_FIRST_INVOICE_PROVIDER_CANCELED =
       "PAID_FIRST_INVOICE_PROVIDER_CANCELED";
   private final DSLContext dsl;
@@ -797,7 +800,7 @@ public final class AccountHostingSubscriptionLifecycleRepository {
         Map.of(
             "schemaVersion",
             unpaidCancellation
-                ? "account-hosting-unpaid-first-invoice-cancellation/v1"
+                ? UNPAID_FIRST_INVOICE_CANCELLATION_SCHEMA
                 : "account-hosting-reconciliation-request/v1",
             "requestId",
             requestId.toString(),
@@ -1473,6 +1476,55 @@ public final class AccountHostingSubscriptionLifecycleRepository {
         != null;
   }
 
+  private boolean retainedIncompleteExpiredCancellation(
+      AccountSubscriptionCurrentRecord current,
+      AccountSubscriptionCreationRecord original,
+      Record receipt,
+      Record operation,
+      Record observation,
+      ObservedSubscription observed) {
+    if (!Status.CANCELED.storageValue().equals(current.status())
+        || !observed.providerStatusIsIncompleteExpired()
+        || !"incomplete_expired".equals(observation.get("raw_status", String.class))
+        || !"COMMITTED".equals(operation.get("state", String.class))
+        || !operation.get("request_id", UUID.class).equals(receipt.get("request_id", UUID.class))
+        || !Status.CANCELED.storageValue().equals(receipt.get("status", String.class))
+        || operation.get("provisioning_attempt_id", UUID.class) != null
+        || !original.requestId().equals(operation.get("creation_request_id", UUID.class))
+        || !current
+            .providerSubscriptionId()
+            .equals(operation.get("provider_subscription_id", String.class))
+        || !hasUnpaidFirstInvoiceCancellationSchema(operation)
+        || current.terminalResolutionId() == null) {
+      return false;
+    }
+    Record terminal =
+        dsl.fetchOne(
+            "SELECT request_id, subscription_id, provider_subscription_id, outcome, evidence_digest "
+                + "FROM subscription_provider_terminal_resolutions WHERE resolution_id = ?",
+            current.terminalResolutionId());
+    return terminal != null
+        && original.requestId().equals(terminal.get("request_id", UUID.class))
+        && current.subscriptionId().equals(terminal.get("subscription_id", UUID.class))
+        && current
+            .providerSubscriptionId()
+            .equals(terminal.get("provider_subscription_id", String.class))
+        && "CANCELED".equals(terminal.get("outcome", String.class))
+        && receipt
+            .get("observation_digest", String.class)
+            .equals(terminal.get("evidence_digest", String.class));
+  }
+
+  private boolean hasUnpaidFirstInvoiceCancellationSchema(Record operation) {
+    Record schema =
+        dsl.fetchOne(
+            "SELECT convert_from(?::bytea, 'UTF8')::jsonb ->> 'schemaVersion' AS schema_version",
+            operation.get("request_payload", byte[].class));
+    return schema != null
+        && UNPAID_FIRST_INVOICE_CANCELLATION_SCHEMA.equals(
+            schema.get("schema_version", String.class));
+  }
+
   private CancellationClaim cancellationClaim(UUID subscriptionId) {
     Record claim =
         dsl.fetchOne(
@@ -1825,8 +1877,8 @@ public final class AccountHostingSubscriptionLifecycleRepository {
     Instant evaluatedAt = preciseEvaluatedAt.truncatedTo(ChronoUnit.MICROS);
     var operationPolicy = retainedPolicy(operation);
     var decision =
-        "canceled".equals(current.status())
-                && "incomplete_expired".equals(observed.providerStatus())
+        retainedIncompleteExpiredCancellation(
+                current, original, receipt, operation, observation, observed)
             ? operationPolicy.evaluateUnpaidCancellation(
                 observed,
                 preciseEvaluatedAt,
@@ -2087,7 +2139,7 @@ public final class AccountHostingSubscriptionLifecycleRepository {
       return replay;
     }
 
-    public AccountHostingFirstInvoicePayment invoiceRequiringTerminalRead() {
+    public AccountHostingFirstInvoicePayment invoice() {
       return invoice;
     }
 
