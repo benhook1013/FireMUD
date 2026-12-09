@@ -12,8 +12,11 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.entity.Account;
@@ -40,9 +43,27 @@ class AccountRecentReauthenticationReplayTest {
       String purpose) {
     var f = new Fixture(purpose);
     var transientRequests = new ArrayList<byte[]>();
+    byte[] identity =
+        AccountRecentReauthenticationRepository.requestPayload(
+            f.requestId, f.account, f.purpose, f.operation);
+    byte[] email = "person@example.test".getBytes(StandardCharsets.UTF_8);
+    byte[] syntheticSecret = "test-only-secret".getBytes(StandardCharsets.UTF_8);
+    byte[] expectedRequest =
+        ByteBuffer.allocate(12 + identity.length + email.length + syntheticSecret.length)
+            .putInt(identity.length)
+            .put(identity)
+            .putInt(email.length)
+            .put(email)
+            .putInt(syntheticSecret.length)
+            .put(syntheticSecret)
+            .array();
     when(f.crypto.recentReauthenticationRequestMac(eq("prior-key"), any()))
         .thenAnswer(invocation -> {
-          transientRequests.add(invocation.getArgument(1));
+          byte[] request = invocation.getArgument(1);
+          assertThat(Arrays.equals(request, expectedRequest))
+              .as("Each MAC is calculated over the intact synthetic request")
+              .isTrue();
+          transientRequests.add(request);
           return "a".repeat(64);
         });
     AccountRecentReauthenticationEvidence replayed =

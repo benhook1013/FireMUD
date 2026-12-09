@@ -450,7 +450,13 @@ public final class AccountHostingSubscriptionLifecycleRepository {
             original.requestId(),
             original.subscriptionId(),
             original.tenantId());
-    if (operation == null) return null;
+    return operation == null
+        ? null
+        : verifyCommittedProvisioningCancellationReceipt(original, operation);
+  }
+
+  private Preparation verifyCommittedProvisioningCancellationReceipt(
+      AccountSubscriptionCreationRecord original, Record operation) {
     if (operation.get("last_attempt_id", UUID.class) == null
         || operation.get("provider_subscription_id", String.class) == null) {
       throw new FenceRejectedException("Committed provisioning cancellation binding is incomplete");
@@ -505,12 +511,26 @@ public final class AccountHostingSubscriptionLifecycleRepository {
       throw new FenceRejectedException("Exact retained provisioning cancellation differs");
     }
     requireRetainedProvisioningClaim(claim);
-    return prepare(
-        operation.get("request_id", UUID.class),
-        creation.requestId(),
-        claim.subscriptionRowVersion(),
-        operation.get("provider_subscription_id", String.class),
-        claim.attemptId());
+    UUID requestId = operation.get("request_id", UUID.class);
+    var prepared =
+        prepare(
+            requestId,
+            creation.requestId(),
+            claim.subscriptionRowVersion(),
+            operation.get("provider_subscription_id", String.class),
+            claim.attemptId());
+    if (prepared.outcome() != Outcome.COMMITTED) return prepared;
+    // prepare holds the original wallet fence; use the now-current committed operation rather
+    // than the earlier resume observation, which may have preceded another owner's completion.
+    Record committed =
+        dsl.fetchOne(
+            "SELECT * FROM subscription_lifecycle_operations WHERE request_id = ?"
+                + " AND state = 'COMMITTED'",
+            requestId);
+    if (committed == null) {
+      throw new FenceRejectedException("Committed provisioning cancellation operation is absent");
+    }
+    return verifyCommittedProvisioningCancellationReceipt(creation, committed);
   }
 
   /**

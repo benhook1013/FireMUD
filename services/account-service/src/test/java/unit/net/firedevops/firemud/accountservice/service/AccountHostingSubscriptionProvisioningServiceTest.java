@@ -294,6 +294,13 @@ class AccountHostingSubscriptionProvisioningServiceTest {
           transactions.commitRefusal = claimExpiredAtCommit;
           return retained;
         });
+    when(firstInvoices.findPayableAwaitingPayment(claim))
+        .thenReturn(null)
+        .thenAnswer(call -> {
+          assertThat(transactions.rollbacks).isOne();
+          assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+          return null;
+        });
     when(repository.deferUnresolved(claim))
         .thenAnswer(call -> {
           assertThat(transactions.rollbacks).isOne();

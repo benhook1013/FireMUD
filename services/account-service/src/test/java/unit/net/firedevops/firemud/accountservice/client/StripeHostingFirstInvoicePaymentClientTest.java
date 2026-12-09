@@ -195,14 +195,18 @@ class StripeHostingFirstInvoicePaymentClientTest {
   void recoveryOfAlreadyDispatchedIntentNeverConfirmsOrCreatesAnother(String status)
       throws Exception {
     var transport = new Transport(invoice(status), intent(status));
+    var recovery = dispatch();
+    when(recovery.takeInitialCommandPermission()).thenReturn(false);
     var handoff =
         client(transport)
             .confirm(
-                dispatch(),
+                recovery,
                 () -> {
                   throw new AssertionError("Provider recovery must not claim the command");
                 },
-                claim -> BEARER_EXPIRES_AT);
+                claim -> {
+                  throw new AssertionError("Provider recovery must not authorize dispatch");
+                });
     assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
     assertThat(handoff.status()).isEqualTo(status);
     assertThat(handoff.clientSecret())

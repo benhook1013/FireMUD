@@ -334,14 +334,16 @@ class AccountHostingSubscriptionTerminalResolutionCompositionPostgresIntegration
     var hosting =
         CanonicalHostingSubscriptionTestFixture.create(
             Objects.requireNonNull(issued.sources().manager.getDataSource()), issued.account());
+    var lifecycle = hosting.longClaimLifecycleRepository();
     var workerClaim =
         Objects.requireNonNull(
-            hosting
-                .service()
-                .claimProvisioning(hosting.creation().requestId(), 1, UUID.randomUUID())
+            Objects.requireNonNull(
+                    hosting
+                        .transaction()
+                        .execute(status ->
+                            lifecycle.claim(hosting.creation().requestId(), 1, UUID.randomUUID())))
                 .claim());
     // Retain the original dispatch before observing the controlled provider subscription.
-    var lifecycle = hosting.lifecycleRepository();
     var prepared =
         hosting
             .transaction()

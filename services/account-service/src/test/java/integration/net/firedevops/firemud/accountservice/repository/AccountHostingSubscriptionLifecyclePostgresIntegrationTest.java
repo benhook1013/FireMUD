@@ -647,10 +647,18 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                     .payments()
                     .completed(f.creation().subscriptionId(), retained.lifecycleRequestId()));
     assertThat(independentlyCompleted).isTrue();
+    refresh(f);
+    assertThat(f.service().readCurrent(f.creation().tenantId()).receiptRequestId())
+        .isNotNull()
+        .isNotEqualTo(retained.lifecycleRequestId());
+    int subscriptionReadsBeforeReplay = f.transport().reads;
+    int invoiceReadsBeforeReplay = checkout.invoiceReads();
     assertThat(
             owner.completeSigned(
                 redeliveredSuccessEvent.payload(), redeliveredSuccessEvent.signature()))
         .isEqualTo(completion);
+    assertThat(f.transport().reads).isEqualTo(subscriptionReadsBeforeReplay);
+    assertThat(checkout.invoiceReads()).isEqualTo(invoiceReadsBeforeReplay);
     assertThat(checkout.confirmations()).isOne();
     assertThatThrownBy(() ->
             checkout
@@ -2881,10 +2889,14 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
 
   private static AccountHostingSubscriptionLifecycleRepository.ProviderDispatch
       committedProviderDispatch(Fixture f) {
-    var claim = claim(f);
+    var lifecycle = owner(f.context(), f.clock(), f.context().intents(), Duration.ofMinutes(1));
+    var claim =
+        Objects.requireNonNull(
+            in(f.context(), () -> lifecycle.claim(f.creation().requestId(), 1, UUID.randomUUID()))
+                .claim());
     var prepared =
-        in(f.context(), () -> f.owner().prepareProviderDispatch(claim, UUID.randomUUID()));
-    var dispatch = in(f.context(), () -> f.owner().readProviderDispatch(prepared));
+        in(f.context(), () -> lifecycle.prepareProviderDispatch(claim, UUID.randomUUID()));
+    var dispatch = in(f.context(), () -> lifecycle.readProviderDispatch(prepared));
     assertThat(dispatch.initialCallAllowed()).isTrue();
     return dispatch;
   }
@@ -2901,6 +2913,13 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                 f.providerId(),
                 dispatch.claim().attemptId());
     assertThat(result.outcome()).isEqualTo(Outcome.COMMITTED);
+    int reads = f.transport().reads;
+    var replay =
+        in(
+            f.context(),
+            () -> f.owner().resumeProvisioningCancellation(dispatch.claim(), result.requestId()));
+    assertThat(replay.result()).isEqualTo(result);
+    assertThat(f.transport().reads).isEqualTo(reads);
     return result;
   }
 

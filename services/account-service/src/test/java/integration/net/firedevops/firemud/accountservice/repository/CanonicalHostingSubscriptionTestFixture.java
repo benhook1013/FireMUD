@@ -1054,6 +1054,10 @@ public final class CanonicalHostingSubscriptionTestFixture {
       return lifecycleRepository;
     }
 
+    public AccountHostingSubscriptionLifecycleRepository longClaimLifecycleRepository() {
+      return checkoutLifecycleRepository;
+    }
+
     public StripeHostingSubscriptionObserver observer() {
       return observer;
     }

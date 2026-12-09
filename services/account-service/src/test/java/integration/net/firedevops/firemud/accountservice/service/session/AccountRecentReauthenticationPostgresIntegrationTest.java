@@ -1553,6 +1553,7 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
             .get(0, java.time.OffsetDateTime.class)
             .toInstant();
     Instant invoiceExpiry = beforeIssuance.plusSeconds(600);
+    var freshIssuanceChecks = new AtomicInteger();
     java.util.concurrent.Callable<AccountRecentReauthenticationEvidence> reauthenticate =
         () ->
             c.service.reauthenticate(
@@ -1561,9 +1562,12 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
                   assertThat(policy.recentAgeSeconds()).isEqualTo(300L);
                   assertThat(policy.maxClockSkewSeconds()).isEqualTo(30L);
                 },
-                issuedAt ->
-                    assertThat(issuedAt).isAfterOrEqualTo(beforeIssuance).isBefore(invoiceExpiry));
+                issuedAt -> {
+                  freshIssuanceChecks.incrementAndGet();
+                  assertThat(issuedAt).isAfterOrEqualTo(beforeIssuance).isBefore(invoiceExpiry);
+                });
     var original = reauthenticate.call();
+    assertThat(freshIssuanceChecks.get()).isOne();
     java.util.concurrent.Callable<AccountRecentReauthenticationEvidence> replay =
         () ->
             c.service.reauthenticate(

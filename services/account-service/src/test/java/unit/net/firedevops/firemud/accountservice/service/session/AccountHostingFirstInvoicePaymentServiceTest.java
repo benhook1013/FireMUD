@@ -705,6 +705,58 @@ class AccountHostingFirstInvoicePaymentServiceTest {
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
+  void consentDoesNotReturnFromTheOwnerCallbackAtItsDeadline(boolean renewal) throws Exception {
+    UUID account = UUID.randomUUID(),
+        subscription = UUID.randomUUID(),
+        requestId = UUID.randomUUID(),
+        authorization = renewal ? UUID.randomUUID() : requestId,
+        evidenceId = UUID.randomUUID();
+    Instant expiresAt = Instant.parse("2026-11-10T00:00:00Z");
+    var liveService = serviceAt(expiresAt);
+    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+    when(actor.accountId()).thenReturn(account);
+    when(actor.expiresAt()).thenReturn(expiresAt);
+    var proof = mock(AccountRecentReauthenticationEvidence.class);
+    when(proof.recentAgeSeconds()).thenReturn(8L);
+    when(provider.confirmationTransportBudget()).thenReturn(Duration.ofSeconds(2));
+    when(reauthentication.requireCurrentBillingEvidenceLocked(evidenceId, account, authorization))
+        .thenReturn(proof);
+    var callbackReturned = new AtomicBoolean();
+    when(actors.withCurrentAccount(eq("bearer"), any()))
+        .thenAnswer(call -> {
+          java.util.function.Function<
+                  AccountControlUiActorService.AccountAuthenticatedActor, Object>
+              action = call.getArgument(1);
+          Object result = action.apply(actor);
+          callbackReturned.set(true);
+          return result;
+        });
+
+    assertThatThrownBy(
+            () -> {
+              if (renewal) {
+                liveService.renew(
+                    "bearer", subscription, requestId, authorization, 4, 1, evidenceId, "tuple");
+              } else {
+                liveService.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple");
+              }
+            })
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("expired during first-invoice consent");
+    assertThat(callbackReturned.get()).isFalse();
+    if (renewal) {
+      verify(payments)
+          .renewAuthorization(
+              account, requestId, authorization, subscription, 4, 1, "tuple", proof);
+    } else {
+      verify(payments).prepareConfirmation(account, requestId, subscription, 4, "tuple", proof);
+    }
+    verify(payments, never()).readDispatch(any(), any());
+    verify(provider, never()).confirm(any(), any(), any());
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
   void renewedProofIsConsumedForItsOwnIdentityAndClaimRechecksCurrentOwnerAfterProviderReads(
       boolean bearerExpiresDuringProviderRead) throws Exception {
     UUID account = UUID.randomUUID(),
@@ -806,8 +858,9 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         });
     var proof = mock(AccountRecentReauthenticationEvidence.class);
     when(proof.recentAgeSeconds()).thenReturn(8L);
+    var finalProof = mock(AccountRecentReauthenticationEvidence.class);
     when(reauthentication.requireCurrentBillingEvidenceLocked(evidenceId, account, requestId))
-        .thenReturn(proof);
+        .thenReturn(proof, proof, proof, finalProof);
     var prepared = mock(ConfirmationDispatch.class);
     when(prepared.reauthenticationEvidenceId()).thenReturn(evidenceId);
     when(prepared.authorizationRequestId()).thenReturn(requestId);
@@ -833,7 +886,8 @@ class AccountHostingFirstInvoicePaymentServiceTest {
               : refusal;
       org.mockito.Mockito.doThrow(failure)
           .when(payments)
-          .authorizeClaimedDispatch(dispatch, claim, account, proof, transportBudget, bearerExpiry);
+          .authorizeClaimedDispatch(
+              dispatch, claim, account, finalProof, transportBudget, bearerExpiry);
     }
     var handoff = mock(StripeHostingFirstInvoicePaymentClient.Handoff.class);
     when(provider.confirm(eq(dispatch), any(), any()))
@@ -883,9 +937,15 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     verify(payments)
         .prepareConfirmation(
             account, requestId, subscription, expectedRowVersion, acceptedTupleDigest, proof);
-    verify(payments).claimCommand(dispatch, account, transportBudget, bearerExpiry);
-    verify(payments)
-        .authorizeClaimedDispatch(dispatch, claim, account, proof, transportBudget, bearerExpiry);
+    var dispatchOrder = inOrder(payments, reauthentication);
+    dispatchOrder.verify(payments).claimCommand(dispatch, account, transportBudget, bearerExpiry);
+    dispatchOrder
+        .verify(reauthentication)
+        .requireCurrentBillingEvidenceLocked(evidenceId, account, requestId);
+    dispatchOrder
+        .verify(payments)
+        .authorizeClaimedDispatch(
+            dispatch, claim, account, finalProof, transportBudget, bearerExpiry);
     verify(payments, never()).validateHandoffAuthorization(dispatch, account, proof);
     verifyNoInteractions(inbox, lifecycle, verifier);
   }
