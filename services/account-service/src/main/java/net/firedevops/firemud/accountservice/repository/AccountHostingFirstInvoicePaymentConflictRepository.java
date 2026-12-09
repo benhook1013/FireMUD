@@ -207,6 +207,24 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
         verified.providerEventId());
   }
 
+  /** Checks an exact retained cancellation result while the caller holds the subscription lock. */
+  UUID retainedConflictForInvoice(
+      VerifiedEvent verified,
+      AccountHostingFirstInvoicePayment invoice,
+      ConfirmationDispatch candidate) {
+    requireWritableTransaction();
+    UUID replayRequestId = retainedConflictRequestId(verified);
+    if (replayRequestId != null) {
+      if (!retainedEventBelongsToInvoice(verified.providerEventId(), invoice.subscriptionId())
+          || (candidate != null
+              && (!candidate.requestId().equals(replayRequestId)
+                  || !candidate.invoice().subscriptionId().equals(invoice.subscriptionId())
+                  || !candidate.invoice().digest().equals(invoice.digest())))) throw refused();
+      return replayRequestId;
+    }
+    return null;
+  }
+
   /**
    * Retains a paid conflict only when the same Account subscription is already canceled by its
    * exact committed unpaid-first-invoice receipt. The payment owner has already verified the signed
@@ -222,15 +240,6 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
     Objects.requireNonNull(verified, "verified Stripe event is required");
     Objects.requireNonNull(invoice, "retained first invoice is required");
 
-    UUID replayRequestId = retainedConflictRequestId(verified);
-    if (replayRequestId != null) {
-      if (!retainedEventBelongsToInvoice(verified.providerEventId(), invoice.subscriptionId())
-          || (candidate != null
-              && (!candidate.requestId().equals(replayRequestId)
-                  || !candidate.invoice().subscriptionId().equals(invoice.subscriptionId())
-                  || !candidate.invoice().digest().equals(invoice.digest())))) throw refused();
-      return replayRequestId;
-    }
     Record current =
         dsl.fetchOne(
             "SELECT status, provider_subscription_id, current_receipt_request_id, "

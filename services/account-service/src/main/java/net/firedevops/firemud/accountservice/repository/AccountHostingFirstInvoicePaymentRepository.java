@@ -1502,18 +1502,20 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     if (payment == null || payment.id() == null) return null;
     Record row =
         dsl.fetchOne(
-            "SELECT i.subscription_id, i.captured_at FROM subscription_first_invoices i "
+            "SELECT i.subscription_id FROM subscription_first_invoices i "
                 + "JOIN subscription s USING (subscription_id) "
+                + "JOIN stripe_event_inbox intake ON intake.provider_event_id = ? "
                 + "WHERE i.payment_intent_id = ? AND s.status = 'canceled' "
+                + "AND intake.received_at >= i.captured_at "
                 + "AND NOT EXISTS (SELECT 1 FROM subscription_first_invoice_confirmations c "
                 + "WHERE c.subscription_id = i.subscription_id)",
+            verified.providerEventId(),
             payment.id());
     if (row == null) return null;
     var invoice = Objects.requireNonNull(find(row.get("subscription_id", UUID.class)));
-    if (verified.eventCreatedAtEpochSeconds() < instant(row, "captured_at").getEpochSecond()) {
-      return null;
-    }
-    requireSignedTuple(verified, instant(row, "captured_at"), invoice);
+    // Provider success may predate local capture; exact paid readback and the committed
+    // cancellation are still required before operator custody is written.
+    requireSignedTuple(verified, invoice);
     return invoice;
   }
 
@@ -1603,12 +1605,15 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || invoice.providerQuantity() != observed.providerQuantity()
         || invoice.amount() != observed.amount()
         || !invoice.currency().equals(observed.currency())
-        || observed.readStartedAt().isBefore(verified.receivedAt())
-        || !isFreshObservation(observed, clock.instant())) throw refused();
+        || observed.readStartedAt().isBefore(verified.receivedAt())) throw refused();
     var dispatch = row == null ? null : dispatch(row, invoice, true, false);
-    UUID conflict =
-        new AccountHostingFirstInvoicePaymentConflictRepository(dsl)
-            .retainIfCanceled(verified, invoice, dispatch, observed, consentedAt);
+    var conflicts = new AccountHostingFirstInvoicePaymentConflictRepository(dsl);
+    // The subscription lock also serializes exact conflict retention. A winner's durable
+    // result needs no fresh observation, but a new conflict or related link still does.
+    UUID replay = conflicts.retainedConflictForInvoice(verified, invoice, dispatch);
+    if (replay != null) return new SignedOutcome(dispatch, replay);
+    if (!isFreshObservation(observed, clock.instant())) throw refused();
+    UUID conflict = conflicts.retainIfCanceled(verified, invoice, dispatch, observed, consentedAt);
     if (conflict != null) {
       return new SignedOutcome(dispatch, conflict);
     }

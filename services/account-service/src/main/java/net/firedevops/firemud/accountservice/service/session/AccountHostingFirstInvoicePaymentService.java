@@ -574,7 +574,14 @@ public final class AccountHostingFirstInvoicePaymentService {
                 transaction.execute(status -> payments.hasSignedFirstInvoiceLinkage(event)));
         return new Completion(linked ? "RECONCILING" : "IGNORED", null);
       }
-      SignedPaymentRead read = provider.observeSignedPayment(invoice);
+      SignedPaymentRead read;
+      try {
+        read = provider.observeSignedPayment(invoice);
+      } catch (StripeException | ProviderEvidenceRefused readFailure) {
+        var recovered = recoverSignedConflictAfterReadFailure(event, readFailure);
+        if (recovered != null) return recovered;
+        throw readFailure;
+      }
       if (read == SignedPaymentRead.Pending.OPEN_INVOICE) {
         return new Completion("RECONCILING", null, "FIRST_INVOICE_STILL_OPEN");
       }
@@ -604,17 +611,8 @@ public final class AccountHostingFirstInvoicePaymentService {
         try {
           read = provider.observeSignedPayment(candidate.invoice());
         } catch (StripeException | ProviderEvidenceRefused readFailure) {
-          UUID concurrentlyRetainedConflict;
-          try {
-            concurrentlyRetainedConflict =
-                transaction.execute(status -> payments.retainedSignedConflictRequestId(event));
-          } catch (RuntimeException recoveryFailure) {
-            readFailure.addSuppressed(recoveryFailure);
-            throw readFailure;
-          }
-          if (concurrentlyRetainedConflict != null) {
-            return new Completion("OPERATOR_RECONCILIATION_REQUIRED", concurrentlyRetainedConflict);
-          }
+          var recovered = recoverSignedConflictAfterReadFailure(event, readFailure);
+          if (recovered != null) return recovered;
           throw readFailure;
         }
         if (read == SignedPaymentRead.Pending.OPEN_INVOICE) {
@@ -653,6 +651,18 @@ public final class AccountHostingFirstInvoicePaymentService {
       throw new IllegalStateException("Independent first-invoice fulfillment readback refused");
     }
     return new Completion("COMMITTED", candidate.requestId());
+  }
+
+  private Completion recoverSignedConflictAfterReadFailure(
+      StripeHostingWebhookVerifier.VerifiedEvent event, Throwable readFailure) {
+    UUID retained;
+    try {
+      retained = transaction.execute(status -> payments.retainedSignedConflictRequestId(event));
+    } catch (RuntimeException recoveryFailure) {
+      readFailure.addSuppressed(recoveryFailure);
+      return null;
+    }
+    return retained == null ? null : new Completion("OPERATOR_RECONCILIATION_REQUIRED", retained);
   }
 
   private AccountHostingFirstInvoicePaymentRepository.SignedOutcome retainOriginalSignedObservation(

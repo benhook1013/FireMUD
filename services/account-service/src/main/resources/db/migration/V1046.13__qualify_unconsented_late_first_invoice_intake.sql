@@ -1,4 +1,4 @@
--- Preserve the first signed receipt floor for both types of late-paid operator work.
+-- Preserve the first signed receipt floor without comparing unconsented provider time to local capture.
 -- [jooq ignore start]
 CREATE OR REPLACE FUNCTION account_first_invoice_late_paid_conflict_intake_floor()
 RETURNS TRIGGER LANGUAGE plpgsql AS $$
@@ -28,8 +28,7 @@ BEGIN
                 OR (retained_conflict.request_id IS NULL
                     AND retained_conflict.lifecycle_request_id IS NULL
                     AND consent.request_id IS NULL
-                    AND inbox.received_at >= invoice.captured_at
-                    AND inbox.provider_created_at_epoch_seconds >= floor(EXTRACT(EPOCH FROM invoice.captured_at)))
+                    AND inbox.received_at >= invoice.captured_at)
             )
     ) THEN
         RAISE EXCEPTION 'Late first-invoice payment intake predates its original capture or consent'

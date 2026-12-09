@@ -154,7 +154,7 @@ class AccountHostingSubscriptionLifecyclePolicyTest {
     assertThat(
             policy()
                 .evaluateIncompleteExpiredFirstInvoiceCancellation(
-                    (ObservedSubscription) futureEndedObservation, NOW, NOW)
+                    (ObservedSubscription) futureEndedObservation, NOW.plusSeconds(2), NOW)
                 .reason())
         .isEqualTo(Reason.CONTRADICTORY_PROVIDER_FACTS);
 

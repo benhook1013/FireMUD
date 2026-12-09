@@ -333,4 +333,35 @@ CREATE CONSTRAINT TRIGGER account_paid_membership_checkpoint_consistency
     AFTER INSERT ON account_authority_outbox_events
     DEFERRABLE INITIALLY DEFERRED
     FOR EACH ROW EXECUTE FUNCTION account_paid_membership_checkpoint_consistency();
+
+-- The existing INSERT guard checks freshness before insertion. Recheck at transaction end:
+-- paid NEW creation already bounds expires_at_ms by the exact observation cutoff. Use the
+-- retained billing event to distinguish paid hosting from a protected demo entitlement.
+CREATE FUNCTION account_paid_new_lease_deadline_guard()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE
+    evidence JSONB := NEW.evidence_json::jsonb;
+    tenant_key TEXT := evidence #>> '{bindingScope,tenantId}';
+BEGIN
+    IF evidence->>'leaseKind' = 'NEW_BINDING'
+        AND NEW.expires_at_ms <= floor(extract(epoch FROM clock_timestamp()) * 1000)
+        AND EXISTS (
+            SELECT 1 FROM account_tenant_entitlement_outbox_events billing_event
+            WHERE billing_event.tenant_uuid = tenant_key::UUID
+                AND billing_event.tenant_billing_sequence =
+                    (evidence #>> ARRAY['authorityTuple', 'tenantBillingCutoff', tenant_key, 'tenantBillingSequence'])::BIGINT
+                AND convert_from(billing_event.payload, 'UTF8')::jsonb->>'schemaVersion' =
+                    'account-hosting-subscription-event/v1'
+        ) THEN
+        RAISE EXCEPTION 'Original paid NEW lease deadline expired before commit'
+            USING ERRCODE = '23514', CONSTRAINT = 'account_paid_new_lease_deadline';
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+CREATE CONSTRAINT TRIGGER account_paid_new_lease_deadline
+    AFTER INSERT ON account_gameplay_admission_lease_operations
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION account_paid_new_lease_deadline_guard();
 -- [jooq ignore stop]

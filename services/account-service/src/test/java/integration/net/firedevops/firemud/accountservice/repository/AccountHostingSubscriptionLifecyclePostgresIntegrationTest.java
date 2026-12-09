@@ -30,6 +30,7 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -3038,7 +3039,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             c,
             """
             SELECT o.raw_status, convert_from(o.payload, 'UTF8')::jsonb->>'providerStatus' AS payload_status,
-                o.read_started_at, o.evidence_digest, s.status, w.phase, t.outcome, r.released_at
+                o.period_start, o.period_end, o.read_started_at, o.evidence_digest, s.status, w.phase, t.outcome, r.released_at
             FROM subscription_lifecycle_receipts receipt
             JOIN subscription_lifecycle_observations o ON o.attempt_id = receipt.attempt_id
                 AND o.request_id = receipt.request_id AND o.evidence_digest = receipt.observation_digest
@@ -3054,6 +3055,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             cancellationId);
     assertThat(retained.get("raw_status", String.class)).isEqualTo("incomplete_expired");
     assertThat(retained.get("payload_status", String.class)).isEqualTo("incomplete_expired");
+    assertThat(retained.get("period_start")).isNull();
+    assertThat(retained.get("period_end")).isNull();
     assertThat(retained.get("read_started_at", OffsetDateTime.class).toInstant())
         .isAfterOrEqualTo(invoice.expiresAt());
     assertThat(retained.get("status", String.class)).isEqualTo("canceled");
@@ -3429,10 +3432,17 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   @ParameterizedTest
   @ValueSource(strings = {"canceled", "incomplete_expired"})
   void nonExactTerminalInvoiceOrIntentEvidenceRetainsHoldAndNeverPosts(String providerStatus) {
+    boolean naturalExpiry = providerStatus.equals("incomplete_expired");
+    record TerminalEvidenceCase(
+        String failure,
+        Context context,
+        Fixture fixture,
+        AccountHostingFirstInvoicePayment invoice,
+        long version) {}
+    var cases = new ArrayList<TerminalEvidenceCase>();
     for (String failure : List.of("nonvoid-invoice", "live-intent", "wrong-intent", "received")) {
       Context c = context("latest");
       Fixture f = fixture(c);
-      boolean naturalExpiry = providerStatus.equals("incomplete_expired");
       Instant providerCreatedAt =
           naturalExpiry
               ? databaseClock(c).minus(Duration.ofHours(23)).plusSeconds(25)
@@ -3469,10 +3479,23 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                       .payments()
                       .ownerRowVersion(
                           f.creation().subscriptionId(), checkout.invoice().ownerAccountId()));
+      cases.add(new TerminalEvidenceCase(failure, c, f, checkout.invoice(), version));
+    }
+    if (naturalExpiry) {
+      var latest =
+          cases.stream().max(Comparator.comparing(c -> c.invoice().expiresAt())).orElseThrow();
+      awaitNaturalExpiry(latest.context(), latest.fixture(), latest.invoice());
+    }
+    for (var scenario : cases) {
+      String failure = scenario.failure();
+      Context c = scenario.context();
+      Fixture f = scenario.fixture();
       UUID cancellationId = UUID.randomUUID();
       if (naturalExpiry) {
-        awaitNaturalExpiry(c, f, checkout.invoice());
-        f.transport().json = naturalExpiryResponse(f, checkout.invoice());
+        Instant afterExpiry = databaseClock(c);
+        assertThat(afterExpiry).isAfter(scenario.invoice().expiresAt());
+        f.clock().advanceToAtLeast(afterExpiry);
+        f.transport().json = naturalExpiryResponse(f, scenario.invoice());
       } else {
         f.transport().json = response(f, providerStatus);
       }
@@ -3489,7 +3512,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
       assertThat(
               f.service()
                   .reconcileUnpaidFirstInvoiceCancellation(
-                      cancellationId, f.creation().requestId(), version, f.providerId())
+                      cancellationId, f.creation().requestId(), scenario.version(), f.providerId())
                   .outcome())
           .isEqualTo(Outcome.RECONCILING);
       assertThat(count(c, "subscription_lifecycle_operations")).isZero();
@@ -3498,7 +3521,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
       assertThat(
               one(
                       c,
-                      "SELECT released_at FROM subscription_instrument_reservations WHERE request_id = ?",
+                      "SELECT released_at FROM subscription_instrument_reservations WHERE"
+                          + " request_id = ?",
                       f.creation().requestId())
                   .get("released_at"))
           .isNull();
@@ -6132,6 +6156,12 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   private static String naturalExpiryResponse(
       Fixture f, AccountHostingFirstInvoicePayment invoice) {
     return response(f, "incomplete_expired")
+        .replace(
+            "\"current_period_start\":" + f.creation().createdAt().getEpochSecond(),
+            "\"current_period_start\":null")
+        .replace(
+            "\"current_period_end\":" + (f.creation().createdAt().getEpochSecond() + 3600),
+            "\"current_period_end\":null")
         .replace(
             "\"cancel_at_period_end\":false",
             "\"latest_invoice\":\""

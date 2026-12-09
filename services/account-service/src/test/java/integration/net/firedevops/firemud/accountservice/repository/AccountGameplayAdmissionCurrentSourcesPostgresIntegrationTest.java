@@ -1011,15 +1011,51 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessageContaining("tenantAuthorityGeneration current equality");
 
+      Fixture caller = paid.caller();
+      var identity = caller.committedCandidate.identity();
+      var recovered =
+          caller.responseRecoveryOwner.recoverInitialLoginResponse(
+              identity.requestId(),
+              identity.accountId(),
+              new CallerIdentity(identity.callerWorkload(), identity.callerContextId()));
+      String jwt = new String(recovered.compactJwtBytes(), StandardCharsets.US_ASCII);
+      Candidate candidate =
+          candidateWithTenant(admissionCandidate(caller), paid.hosting().tenantId());
+      UUID requestId = UUID.randomUUID();
+      Target target = admissionTarget(candidate, UUID.randomUUID());
+      var decisions = controlledPublishedTargetClient(candidate, target, requestId);
+      controlProvisionalDecisionRead(decisions, candidate, target);
+      var verifier =
+          new AccountGameplayAdmissionCallerVerifier(
+              caller.signerFixture.trustedJwksSource(),
+              caller.committedIssuanceOwner,
+              Clock.systemUTC());
+      var owner =
+          new AccountGameplayAdmissionLeaseOwner(
+              verifier,
+              decisions,
+              TEST_NAMESPACE,
+              caller.dataSource,
+              paid.hosting().admissionPaidSource());
+      var peer = GrpcPeerIdentity.parseUri(CALLER_WORKLOAD).orElseThrow();
+      var request =
+          AccountGameplayAdmissionLeaseGrpcCodec.toAcquireRequest(
+              requestId, jwt, candidate, target, BigInteger.ONE);
+      var response = new AtomicReference<AccountGameplayAdmissionLeaseResponse>();
+      withPeer(peer, () -> response.set(owner.acquire(request)));
+      var newLease =
+          AccountGameplayAdmissionLeaseGrpcCodec.parseAcquireResponse(
+                  AccountGameplayAdmissionLeaseGrpcCodec.parseAcquireRequest(request),
+                  response.get())
+              .originalLeaseEvidence();
+      var checkpoint = outbox.readCheckpoint(stream).orElseThrow();
+      assertThat(checkpoint.outboxSequence()).isEqualTo(2L);
       var fresh = paid.readFreshAcquisition(paid.prepareFreshAcquisition().observeOutsideSql());
       assertThatThrownBy(() -> fresh.requireMatchesOriginalLease(lease))
           .isInstanceOf(IllegalStateException.class);
-      var newLease = paid.caller().beginPendingAdmissionLease(fresh);
       fresh.requireMatchesOriginalLease(newLease);
       assertThat(paid.caller().readLeaseOperation(lease).evidence().canonicalJson())
           .isEqualTo(lease.canonicalJson());
-      var checkpoint = outbox.readCheckpoint(stream).orElseThrow();
-      assertThat(checkpoint.outboxSequence()).isEqualTo(2L);
       assertThat(outbox.findEvent(stream, 1L)).contains(firstJoin);
       var checkpointRow = outbox.findEvent(stream, 2L).orElseThrow();
       var checkpointEvent =

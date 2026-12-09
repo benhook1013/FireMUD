@@ -92,7 +92,7 @@ public final class AccountHostingSubscriptionLifecyclePolicy {
       return unavailable(Reason.OBSERVATION_EXPIRED);
     }
     if (observed.providerStatusIsCanceled() || naturalUnpaidExpiry) {
-      return terminalCancellation(observed, evaluatedAt, observationDeadline);
+      return terminalCancellation(observed, observationDeadline);
     }
     // Natural expiry is only authoritative on the exact unpaid checkout path.
     if (observed.providerStatusIsIncompleteExpired()) {
@@ -143,13 +143,13 @@ public final class AccountHostingSubscriptionLifecyclePolicy {
   }
 
   private Decision terminalCancellation(
-      ObservedSubscription observed, Instant evaluatedAt, Instant observationDeadline) {
+      ObservedSubscription observed, Instant observationDeadline) {
     // canceled_at is the cancellation-request time for period-end cancellation, NOT paid-through.
     Instant endedAt =
         observed
             .endedAt()
             .orElse(observed.observedAt().truncatedTo(java.time.temporal.ChronoUnit.MICROS));
-    if (endedAt.isAfter(evaluatedAt)) {
+    if (endedAt.isAfter(observed.observedAt())) {
       return unavailable(Reason.CONTRADICTORY_PROVIDER_FACTS);
     }
     return new Decision(

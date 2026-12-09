@@ -56,10 +56,8 @@ $next$;
 
     previous_clause := 'inbox.provider_created_at_epoch_seconds <= floor(EXTRACT(EPOCH FROM confirmation.consented_at))';
     next_clause := $next$
-                ((NEW.request_id IS NOT NULL
+                (NEW.request_id IS NOT NULL
                     AND inbox.provider_created_at_epoch_seconds <= floor(EXTRACT(EPOCH FROM confirmation.consented_at)))
-                OR (NEW.request_id IS NULL
-                    AND inbox.provider_created_at_epoch_seconds < floor(EXTRACT(EPOCH FROM first_invoice.captured_at))))
 $next$;
     IF length(definition) - length(replace(definition, previous_clause, '')) <> length(previous_clause) THEN
         RAISE EXCEPTION 'Expected one late-payment chronology guard';
