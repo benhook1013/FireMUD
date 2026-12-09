@@ -13,6 +13,7 @@ import java.time.Duration;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.LongSupplier;
 
 /** The held first-invoice composition uses one bounded transport for its small JSON replies. */
 public final class StripeFirstInvoiceHttpClient extends com.stripe.net.HttpClient {
@@ -20,13 +21,23 @@ public final class StripeFirstInvoiceHttpClient extends com.stripe.net.HttpClien
 
   private final HttpClient transport;
   private final Duration responseTimeout;
+  private final LongSupplier monotonicTime;
 
   public StripeFirstInvoiceHttpClient(Duration connectTimeout, Duration responseTimeout) {
+    this(
+        HttpClient.newBuilder().connectTimeout(connectTimeout).build(),
+        responseTimeout,
+        System::nanoTime);
+  }
+
+  StripeFirstInvoiceHttpClient(
+      HttpClient transport, Duration responseTimeout, LongSupplier monotonicTime) {
     if (responseTimeout == null || responseTimeout.isNegative() || responseTimeout.isZero()) {
       throw new IllegalArgumentException("A positive provider response timeout is required");
     }
+    this.transport = transport;
     this.responseTimeout = responseTimeout;
-    transport = HttpClient.newBuilder().connectTimeout(connectTimeout).build();
+    this.monotonicTime = monotonicTime;
   }
 
   @Override
@@ -48,13 +59,18 @@ public final class StripeFirstInvoiceHttpClient extends com.stripe.net.HttpClien
         request.content() == null
             ? HttpRequest.BodyPublishers.noBody()
             : HttpRequest.BodyPublishers.ofByteArray(request.content().byteArrayContent());
-    var exchange =
-        transport.sendAsync(
-            outbound.method(request.method().name(), body).build(),
-            HttpResponse.BodyHandlers.limiting(
-                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8), MAX_RESPONSE_BYTES));
+    var outboundRequest = outbound.method(request.method().name(), body).build();
+    var handler =
+        HttpResponse.BodyHandlers.limiting(
+            HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8), MAX_RESPONSE_BYTES);
+    long deadline = monotonicTime.getAsLong() + responseTimeout.toNanos();
+    var exchange = transport.sendAsync(outboundRequest, handler);
     try {
-      var received = exchange.get(responseTimeout.toNanos(), TimeUnit.NANOSECONDS);
+      long remaining = deadline - monotonicTime.getAsLong();
+      if (remaining <= 0) throw new TimeoutException();
+      var received = exchange.get(remaining, TimeUnit.NANOSECONDS);
+      // A completed future can return immediately even after the caller's deadline.
+      if (deadline - monotonicTime.getAsLong() <= 0) throw new TimeoutException();
       return new StripeResponse(
           received.statusCode(), HttpHeaders.of(received.headers().map()), received.body());
     } catch (TimeoutException timeout) {

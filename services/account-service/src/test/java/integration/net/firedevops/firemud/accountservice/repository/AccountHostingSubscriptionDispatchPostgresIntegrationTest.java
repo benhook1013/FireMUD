@@ -563,24 +563,25 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
 
   @Test
   void originalInvoiceExpiryStopsPayableReadbackWhileRetainingExactCustody() {
-    Fixture f = fixture(null);
-    var provisioning = service(f);
+    Fixture f = fixture(null, Duration.ofHours(1), Duration.ofMinutes(1));
+    seedBillingPolicy(f.dsl(), f.creation().planQuote());
+    var payableClock = new java.util.concurrent.atomic.AtomicReference<Instant>();
+    DSLContext payableReads =
+        mock(DSLContext.class, org.mockito.AdditionalAnswers.delegatesTo(f.dsl()));
+    org.mockito.Mockito.doAnswer(
+            call -> {
+              Instant observed = payableClock.get();
+              if (observed == null) return f.dsl().fetchSingle("SELECT clock_timestamp()");
+              return f.dsl()
+                  .fetchSingle("SELECT ?::timestamptz", observed.atOffset(ZoneOffset.UTC));
+            })
+        .when(payableReads)
+        .fetchSingle("SELECT clock_timestamp()");
+    var provisioning =
+        composeProvisioning(
+            f,
+            new AccountHostingFirstInvoicePaymentRepository(payableReads, f.intents(), f.clock()));
     var claim = claim(f, 1);
-    // Give this controlled transport's original invoice a short remaining lifetime
-    // without advancing the application clock or changing the production expiry rule.
-    f.transport().duringCreate =
-        () -> {
-          Instant databaseNow =
-              f.dsl()
-                  .fetchSingle("SELECT clock_timestamp()")
-                  .get(0, OffsetDateTime.class)
-                  .toInstant();
-          f.transport().providerCreatedAt =
-              databaseNow
-                  .plusSeconds(8)
-                  .minus(Duration.ofHours(23))
-                  .truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
-        };
     UUID dispatchId = UUID.randomUUID();
     UUID lifecycleId = UUID.randomUUID();
     var awaiting =
@@ -595,7 +596,9 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
 
     Instant applicationTime = f.clock().instant();
     assertThat(applicationTime).isBefore(invoice.expiresAt());
-    waitForDatabaseTime(f.dsl(), invoice.expiresAt());
+    // Keep physical custody writes and trigger checks on PostgreSQL time. Advance only the
+    // payable read's clock sample after the ordinary committed setup, so the test needn't sleep.
+    payableClock.set(invoice.expiresAt());
     for (int replay = 0; replay < 2; replay++) {
       assertThat(provisioning.provision(claim, dispatchId, lifecycleId))
           .isInstanceOfSatisfying(
@@ -1383,6 +1386,12 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   }
 
   private static AccountHostingSubscriptionProvisioningService composeProvisioning(Fixture f) {
+    return composeProvisioning(
+        f, new AccountHostingFirstInvoicePaymentRepository(f.dsl(), f.intents(), f.clock()));
+  }
+
+  private static AccountHostingSubscriptionProvisioningService composeProvisioning(
+      Fixture f, AccountHostingFirstInvoicePaymentRepository firstInvoices) {
     var stripe = new com.stripe.StripeClient(f.transport());
     return new AccountHostingSubscriptionProvisioningService(
         f.owner(),
@@ -1390,8 +1399,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
             stripe, f.clock(), false, Duration.ofMillis(250), Duration.ofSeconds(1)),
         new net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient(
             stripe, f.clock(), Duration.ofMillis(250), Duration.ofSeconds(1)),
-        new net.firedevops.firemud.accountservice.repository
-            .AccountHostingFirstInvoicePaymentRepository(f.dsl(), f.intents(), f.clock()),
+        firstInvoices,
         new DataSourceTransactionManager(f.source()));
   }
 
@@ -1400,6 +1408,15 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   }
 
   private static Fixture fixture(String target, Duration absoluteTimeout) {
+    return fixture(
+        target,
+        absoluteTimeout,
+        absoluteTimeout.compareTo(Duration.ofSeconds(10)) < 0
+            ? absoluteTimeout
+            : Duration.ofSeconds(10));
+  }
+
+  private static Fixture fixture(String target, Duration absoluteTimeout, Duration claimLease) {
     String schema = "hosting_dispatch_" + UUID.randomUUID().toString().replace("-", "");
     var source =
         new DriverManagerDataSource(
@@ -1529,13 +1546,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
             intents,
             clock,
             new AccountHostingSubscriptionLifecycleRepository.ReconciliationLimits(
-                4,
-                3,
-                absoluteTimeout.compareTo(Duration.ofSeconds(10)) < 0
-                    ? absoluteTimeout
-                    : Duration.ofSeconds(10),
-                Duration.ofSeconds(1),
-                absoluteTimeout),
+                4, 3, claimLease, Duration.ofSeconds(1), absoluteTimeout),
             new AccountHostingSubscriptionLifecyclePolicy(
                 Duration.ofSeconds(15),
                 new AccountHostingSubscriptionLifecyclePolicy.RecoveryTiming(

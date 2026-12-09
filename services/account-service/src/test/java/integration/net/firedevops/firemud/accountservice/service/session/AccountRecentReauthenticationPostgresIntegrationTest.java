@@ -1526,7 +1526,7 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
 
   @Test
   void concurrentExactBillingReplaysReturnTheSingleOriginalEvidence() throws Exception {
-    Context c = context();
+    Context c = contextAtVersion(true, MigrationVersion.LATEST, true);
     Account account = c.account("EMAIL_OTP");
     c.challenge(account);
     c.tx(() -> {
@@ -1624,6 +1624,8 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
       executor.shutdownNow();
       assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
     }
+    org.mockito.Mockito.verify(c.policies(), org.mockito.Mockito.times(1))
+        .resolveCurrentForPurpose(AccountRecentReauthenticationPolicy.BILLING_PURPOSE);
     assertThat(c.evidenceRow(original.evidenceId())).isEqualTo(retained);
     assertThat(c.challenges.findByAccountId(account.getId())).isEmpty();
     assertThat(
@@ -1916,6 +1918,13 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
 
   private static Context contextAtVersion(
       boolean installApprovedPolicySources, MigrationVersion migrationTarget) {
+    return contextAtVersion(installApprovedPolicySources, migrationTarget, false);
+  }
+
+  private static Context contextAtVersion(
+      boolean installApprovedPolicySources,
+      MigrationVersion migrationTarget,
+      boolean spyPolicyResolver) {
     String schema = "recent_reauth_" + UUID.randomUUID().toString().replace("-", "");
     var source =
         new DriverManagerDataSource(
@@ -1982,7 +1991,8 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
             null,
             manager);
     var evidence = new AccountRecentReauthenticationRepository(dsl);
-    var policies = new AccountRecentReauthenticationPolicyRepository(dsl);
+    var policyRepository = new AccountRecentReauthenticationPolicyRepository(dsl);
+    var policies = spyPolicyResolver ? org.mockito.Mockito.spy(policyRepository) : policyRepository;
     var clock = new MutableClock(BASE);
     Path custody = keyRoot.resolve(UUID.randomUUID().toString());
     writeCustody(custody.resolve("encryption"), "active enc1 " + encodedKey(11));
@@ -1998,6 +2008,7 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
         challenges,
         generations,
         evidence,
+        policies,
         service,
         transaction,
         clock,
@@ -2122,6 +2133,7 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
       AccountEmailLoginChallengeRepository challenges,
       AccountAuthorityGenerationRepository generations,
       AccountRecentReauthenticationRepository evidenceRepository,
+      AccountRecentReauthenticationPolicyRepository policies,
       AccountRecentReauthenticationService service,
       TransactionTemplate transaction,
       MutableClock clock,

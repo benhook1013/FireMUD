@@ -114,16 +114,25 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
         .isEqualTo(AccountHostingSubscriptionLifecycleRepository.Disposition.WAITING);
     assertThat(before.claim()).isNull();
 
-    in(
-        c,
-        () ->
-            f.owner()
-                .prepare(
-                    confirmation.lifecycleRequestId(),
-                    creationId,
-                    confirmation.expectedRowVersion(),
-                    f.providerId(),
-                    null));
+    var prepared =
+        in(
+            c,
+            () ->
+                f.owner()
+                    .prepare(
+                        confirmation.lifecycleRequestId(),
+                        creationId,
+                        confirmation.expectedRowVersion(),
+                        f.providerId(),
+                        null));
+    assertThat(prepared.outcome()).isEqualTo(Outcome.READY);
+    assertThat(
+            one(
+                    c,
+                    "SELECT lifecycle_inflight_request_id FROM subscription WHERE subscription_id = ?",
+                    f.creation().subscriptionId())
+                .get("lifecycle_inflight_request_id", UUID.class))
+        .isEqualTo(confirmation.lifecycleRequestId());
 
     var replay = f.service().claimProvisioning(creationId, 1L, attemptId);
     assertThat(replay).isEqualTo(before);

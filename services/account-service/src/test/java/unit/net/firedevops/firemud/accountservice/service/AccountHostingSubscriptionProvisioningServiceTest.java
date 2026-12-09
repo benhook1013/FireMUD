@@ -325,6 +325,42 @@ class AccountHostingSubscriptionProvisioningServiceTest {
   }
 
   @Test
+  void otherCheckoutCommitConstraintPropagatesWithoutDeferring()
+      throws com.stripe.exception.StripeException {
+    ProviderDispatch dispatch = mock(ProviderDispatch.class);
+    when(dispatch.claim()).thenReturn(claim);
+    when(repository.prepareProviderDispatch(any(), any())).thenReturn(dispatch);
+    when(repository.readProviderDispatch(dispatch)).thenReturn(dispatch);
+    var located = mock(StripeHostingSubscriptionProvisioner.Located.class);
+    when(located.providerSubscriptionId()).thenReturn("sub_exact");
+    when(located.observation()).thenReturn(mock(ObservedSubscription.class));
+    when(provider.provision(dispatch)).thenReturn(located);
+    var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
+    when(firstInvoiceProvider.capture(dispatch, "sub_exact")).thenReturn(observed);
+    var postgresFailure = mock(PSQLException.class);
+    var serverError = mock(ServerErrorMessage.class);
+    when(postgresFailure.getSQLState()).thenReturn("23514");
+    when(postgresFailure.getServerErrorMessage()).thenReturn(serverError);
+    when(serverError.getConstraint()).thenReturn("first_invoice_provider_link_custody");
+    var refusal =
+        new org.springframework.dao.DataIntegrityViolationException(
+            "deferred provider link custody guard", postgresFailure);
+    var retained = mock(AccountHostingFirstInvoicePayment.class);
+    when(firstInvoices.retainAwaitingPayment(dispatch, "sub_exact", observed))
+        .thenAnswer(call -> {
+          transactions.commitRefusal = refusal;
+          return retained;
+        });
+
+    assertThatThrownBy(() -> service.provision(claim, UUID.randomUUID(), UUID.randomUUID()))
+        .isSameAs(refusal);
+    assertThat(transactions.rollbacks).isOne();
+    verify(firstInvoices).findPayableAwaitingPayment(claim);
+    verify(repository, never()).deferUnresolved(any());
+    verify(provider).provision(dispatch);
+  }
+
+  @Test
   void creationRecoveryReplaysCommittedCancellationWithoutFreshProviderWork() {
     UUID creationId = UUID.randomUUID();
     UUID cancellationId = UUID.randomUUID();
@@ -430,6 +466,7 @@ class AccountHostingSubscriptionProvisioningServiceTest {
     "true, true, 2500, usd, 2500, usd, 2500, usd",
     "true, true, 2500, usd, 2400, usd, 2500, usd",
     "true, true, 2500, usd, 2500, usd, 2400, usd",
+    "true, true, 2500, usd, 2400, usd, 2400, usd",
     "true, true, 2500, usd, 2500, eur, 2500, usd",
     "false, true, 2400, eur, 2400, eur, 2400, eur"
   })

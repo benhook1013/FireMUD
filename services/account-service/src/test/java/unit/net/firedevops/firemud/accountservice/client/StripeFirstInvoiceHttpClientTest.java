@@ -33,6 +33,7 @@ import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -198,7 +199,7 @@ class StripeFirstInvoiceHttpClientTest {
     // Deliver more bytes within the single bounded wait, then expire it before the body completes.
     doAnswer(
             invocation -> {
-              assertThat(invocation.<Long>getArgument(0)).isEqualTo(responseTimeout.toNanos());
+              assertThat(invocation.<Long>getArgument(0)).isBetween(1L, responseTimeout.toNanos());
               assertThat(invocation.<TimeUnit>getArgument(1)).isEqualTo(TimeUnit.NANOSECONDS);
               responseBody
                   .get()
@@ -238,6 +239,37 @@ class StripeFirstInvoiceHttpClientTest {
     assertThat(subscriber.getBody().toCompletableFuture())
         .isCompletedWithValue("{ \"object\":\"invoice\",\"id\":\"in_exact\"}");
     assertThat(lateResponseAccepted).isCompletedWithValue(false);
+  }
+
+  @Test
+  void timelyProviderResponseUsesOnlyTheBudgetRemainingAfterDispatch() throws Exception {
+    var responseTimeout = Duration.ofSeconds(5);
+    var dispatchElapsed = Duration.ofSeconds(1);
+    var time = new AtomicLong();
+    var transport = mock(HttpClient.class);
+    HttpResponse<String> response = mock();
+    when(response.statusCode()).thenReturn(200);
+    when(response.headers())
+        .thenReturn(java.net.http.HttpHeaders.of(java.util.Map.of(), (key, value) -> true));
+    when(response.body()).thenReturn("{\"object\":\"invoice\",\"id\":\"in_exact\"}");
+    var exchange = spy(CompletableFuture.completedFuture(response));
+    when(transport.sendAsync(
+            any(HttpRequest.class),
+            org.mockito.ArgumentMatchers.<HttpResponse.BodyHandler<String>>any()))
+        .thenAnswer(ignored -> {
+          time.addAndGet(dispatchElapsed.toNanos());
+          return exchange;
+        });
+    var stripe =
+        com.stripe.StripeClient.builder()
+            .setApiKey("sk_test_controlled")
+            .setApiBase("http://stripe.invalid")
+            .setMaxNetworkRetries(0)
+            .setHttpClient(new StripeFirstInvoiceHttpClient(transport, responseTimeout, time::get))
+            .build();
+
+    assertThat(stripe.invoices().retrieve("in_exact").getId()).isEqualTo("in_exact");
+    verify(exchange).get(responseTimeout.minus(dispatchElapsed).toNanos(), TimeUnit.NANOSECONDS);
   }
 
   @Test
