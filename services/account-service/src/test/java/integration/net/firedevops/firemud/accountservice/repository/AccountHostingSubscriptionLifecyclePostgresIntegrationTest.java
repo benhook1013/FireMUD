@@ -4349,7 +4349,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
         .advanceToAtLeast(
             one(c, "SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant());
     checkout.status("succeeded");
-    var signed = checkout.signedSuccess();
+    var signed = checkout.syntheticSignedSuccessAt(checkout.invoice().capturedAt().minusSeconds(1));
     var owner =
         new net.firedevops.firemud.accountservice.service.session
             .AccountHostingFirstInvoicePaymentService(

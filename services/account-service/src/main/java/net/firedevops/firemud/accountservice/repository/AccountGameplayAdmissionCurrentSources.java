@@ -1,6 +1,7 @@
 package net.firedevops.firemud.accountservice.repository;
 
 import java.sql.Connection;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -307,6 +308,14 @@ public final class AccountGameplayAdmissionCurrentSources {
     }
     requireCurrentActiveMembership(snapshot, accountId, targetTenantId);
     requireCandidateAuthorityMatchesSnapshot(candidate, snapshot, accountId);
+    // Paid acquisition reads the committed candidate before tenant-source qualification. Use the
+    // same application UTC clock as the bound issuance reader so even an exact terminal replay
+    // cannot disclose its retained result with a token that expired during that work.
+    if (hasPaidObservation
+        && requalifyPaidMembership
+        && candidate.identity().expiresAtEpochSecond() <= Instant.now().getEpochSecond()) {
+      throw unavailable();
+    }
     return new Current(snapshot, typedTenantEvent, candidate, paidCommitDeadline);
   }
 

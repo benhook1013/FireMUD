@@ -578,7 +578,7 @@ public final class AccountHostingFirstInvoicePaymentService {
       try {
         read = provider.observeSignedPayment(invoice);
       } catch (StripeException | ProviderEvidenceRefused readFailure) {
-        var recovered = recoverSignedConflictAfterReadFailure(event, readFailure);
+        var recovered = recoverSignedConflictAfterFailure(event, readFailure);
         if (recovered != null) return recovered;
         throw readFailure;
       }
@@ -611,7 +611,7 @@ public final class AccountHostingFirstInvoicePaymentService {
         try {
           read = provider.observeSignedPayment(candidate.invoice());
         } catch (StripeException | ProviderEvidenceRefused readFailure) {
-          var recovered = recoverSignedConflictAfterReadFailure(event, readFailure);
+          var recovered = recoverSignedConflictAfterFailure(event, readFailure);
           if (recovered != null) return recovered;
           throw readFailure;
         }
@@ -653,13 +653,13 @@ public final class AccountHostingFirstInvoicePaymentService {
     return new Completion("COMMITTED", candidate.requestId());
   }
 
-  private Completion recoverSignedConflictAfterReadFailure(
-      StripeHostingWebhookVerifier.VerifiedEvent event, Throwable readFailure) {
+  private Completion recoverSignedConflictAfterFailure(
+      StripeHostingWebhookVerifier.VerifiedEvent event, Throwable failure) {
     UUID retained;
     try {
       retained = transaction.execute(status -> payments.retainedSignedConflictRequestId(event));
     } catch (RuntimeException recoveryFailure) {
-      readFailure.addSuppressed(recoveryFailure);
+      failure.addSuppressed(recoveryFailure);
       return null;
     }
     return retained == null ? null : new Completion("OPERATOR_RECONCILIATION_REQUIRED", retained);
@@ -667,6 +667,25 @@ public final class AccountHostingFirstInvoicePaymentService {
 
   private AccountHostingFirstInvoicePaymentRepository.SignedOutcome retainOriginalSignedObservation(
       StripeHostingWebhookVerifier.VerifiedEvent event,
+      StripeHostingFirstInvoicePaymentClient.Observation observed) {
+    try {
+      waitForSignedObservationClock(observed);
+    } catch (RuntimeException waitFailure) {
+      boolean interrupted = Thread.currentThread().isInterrupted();
+      try {
+        var recovered = recoverSignedConflictAfterFailure(event, waitFailure);
+        if (recovered == null) throw waitFailure;
+        return new AccountHostingFirstInvoicePaymentRepository.SignedOutcome(
+            null, recovered.requestId());
+      } finally {
+        if (interrupted) Thread.currentThread().interrupt();
+      }
+    }
+    return Objects.requireNonNull(
+        transaction.execute(status -> payments.retainSignedOutcome(event, observed)));
+  }
+
+  private void waitForSignedObservationClock(
       StripeHostingFirstInvoicePaymentClient.Observation observed) {
     long startedAt = monotonicTime.getAsLong();
     var delay =
@@ -691,8 +710,6 @@ public final class AccountHostingFirstInvoicePaymentService {
         throw new IllegalStateException("Signed observation clock wait expired");
       }
     }
-    return Objects.requireNonNull(
-        transaction.execute(status -> payments.retainSignedOutcome(event, observed)));
   }
 
   private Duration boundedObservationClockDelay(

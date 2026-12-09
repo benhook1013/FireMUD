@@ -808,7 +808,8 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
                     paid.prepare().observeOutsideSql()))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessage(
-            "membership source tenantAuthorityGeneration current equality does not match its bound evidence");
+            "membership source tenantAuthorityGeneration current equality does not match its bound"
+                + " evidence");
     assertThat(paid.caller().readLeaseOperation(lease).evidence().canonicalJson())
         .isEqualTo(lease.canonicalJson());
     assertThat(paid.caller().readLeaseOperation(lease).state())
@@ -836,7 +837,10 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
       var generation = caller.generations.read(scope);
       assertThat(
               caller.dsl.execute(
-                  "UPDATE account_authority_generations SET generation=generation+1, source_version=source_version+1, updated_at=CURRENT_TIMESTAMP WHERE scope_kind='MEMBERSHIP' AND account_uuid=? AND tenant_uuid=? AND generation=? AND source_version=?",
+                  "UPDATE account_authority_generations SET generation=generation+1,"
+                      + " source_version=source_version+1, updated_at=CURRENT_TIMESTAMP WHERE"
+                      + " scope_kind='MEMBERSHIP' AND account_uuid=? AND tenant_uuid=? AND"
+                      + " generation=? AND source_version=?",
                   accountId,
                   tenantId,
                   generation.generation(),
@@ -895,7 +899,8 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
               });
       assertThat(
               caller.dsl.execute(
-                  "UPDATE account_tenant_membership SET membership_version=?, membership_authority_generation=? WHERE id=?",
+                  "UPDATE account_tenant_membership SET membership_version=?,"
+                      + " membership_authority_generation=? WHERE id=?",
                   nextVersion,
                   nextGeneration,
                   member.getId()))
@@ -906,7 +911,10 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
           updated, accountId, tenantId, pair.provenance(), nextVersion, event.roles());
       assertThat(
               caller.dsl.execute(
-                  "UPDATE account_membership_pair_authority SET membership_version=?, membership_authority_generation=?, last_event_sequence=?, last_event_id=?, last_event_digest=?, last_transition_invalidated=TRUE WHERE account_uuid=? AND tenant_uuid=?",
+                  "UPDATE account_membership_pair_authority SET membership_version=?,"
+                      + " membership_authority_generation=?, last_event_sequence=?,"
+                      + " last_event_id=?, last_event_digest=?, last_transition_invalidated=TRUE"
+                      + " WHERE account_uuid=? AND tenant_uuid=?",
                   nextVersion,
                   nextGeneration,
                   appended.outboxSequence(),
@@ -981,9 +989,47 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
               paid.hosting().tenantId());
       assertThat(projectedJoin.sequence()).isEqualTo(BigInteger.ONE);
 
+      Fixture caller = paid.caller();
+      var identity = caller.committedCandidate.identity();
+      var recovered =
+          caller.responseRecoveryOwner.recoverInitialLoginResponse(
+              identity.requestId(),
+              identity.accountId(),
+              new CallerIdentity(identity.callerWorkload(), identity.callerContextId()));
+      String jwt = new String(recovered.compactJwtBytes(), StandardCharsets.US_ASCII);
+      Candidate candidate =
+          candidateWithTenant(admissionCandidate(caller), paid.hosting().tenantId());
+      Target target = admissionTarget(candidate, UUID.randomUUID());
+      var verifier =
+          new AccountGameplayAdmissionCallerVerifier(
+              caller.signerFixture.trustedJwksSource(),
+              caller.committedIssuanceOwner,
+              Clock.systemUTC());
+      var peer = GrpcPeerIdentity.parseUri(CALLER_WORKLOAD).orElseThrow();
+      var response = new AtomicReference<AccountGameplayAdmissionLeaseResponse>();
+      UUID originalRequestId = UUID.randomUUID();
+      var originalDecisions = controlledPublishedTargetClient(candidate, target, originalRequestId);
+      controlProvisionalDecisionRead(originalDecisions, candidate, target);
+      var originalOwner =
+          new AccountGameplayAdmissionLeaseOwner(
+              verifier,
+              originalDecisions,
+              TEST_NAMESPACE,
+              caller.dataSource,
+              paid.hosting().admissionPaidSource());
+      var originalRequest =
+          AccountGameplayAdmissionLeaseGrpcCodec.toAcquireRequest(
+              originalRequestId, jwt, candidate, target, BigInteger.ONE);
       paid.alignClockToDatabase();
-      var original = paid.read(paid.prepare().observeOutsideSql());
-      var lease = paid.caller().beginPendingAdmissionLease(original);
+      withPeer(peer, () -> response.set(originalOwner.acquire(originalRequest)));
+      var lease =
+          AccountGameplayAdmissionLeaseGrpcCodec.parseAcquireResponse(
+                  AccountGameplayAdmissionLeaseGrpcCodec.parseAcquireRequest(originalRequest),
+                  response.get())
+              .originalLeaseEvidence();
+      var originalOperation = caller.readLeaseOperation(lease);
+      assertThat(originalOperation.state())
+          .isEqualTo(AccountGameplayAdmissionLeaseOperation.State.PENDING);
       String stream =
           "account:auth-authority:v1:membership/"
               + paid.caller().account.getAccountUuid()
@@ -1011,25 +1057,9 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessageContaining("tenantAuthorityGeneration current equality");
 
-      Fixture caller = paid.caller();
-      var identity = caller.committedCandidate.identity();
-      var recovered =
-          caller.responseRecoveryOwner.recoverInitialLoginResponse(
-              identity.requestId(),
-              identity.accountId(),
-              new CallerIdentity(identity.callerWorkload(), identity.callerContextId()));
-      String jwt = new String(recovered.compactJwtBytes(), StandardCharsets.US_ASCII);
-      Candidate candidate =
-          candidateWithTenant(admissionCandidate(caller), paid.hosting().tenantId());
       UUID requestId = UUID.randomUUID();
-      Target target = admissionTarget(candidate, UUID.randomUUID());
       var decisions = controlledPublishedTargetClient(candidate, target, requestId);
       controlProvisionalDecisionRead(decisions, candidate, target);
-      var verifier =
-          new AccountGameplayAdmissionCallerVerifier(
-              caller.signerFixture.trustedJwksSource(),
-              caller.committedIssuanceOwner,
-              Clock.systemUTC());
       var owner =
           new AccountGameplayAdmissionLeaseOwner(
               verifier,
@@ -1037,11 +1067,9 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
               TEST_NAMESPACE,
               caller.dataSource,
               paid.hosting().admissionPaidSource());
-      var peer = GrpcPeerIdentity.parseUri(CALLER_WORKLOAD).orElseThrow();
       var request =
           AccountGameplayAdmissionLeaseGrpcCodec.toAcquireRequest(
               requestId, jwt, candidate, target, BigInteger.ONE);
-      var response = new AtomicReference<AccountGameplayAdmissionLeaseResponse>();
       withPeer(peer, () -> response.set(owner.acquire(request)));
       var newLease =
           AccountGameplayAdmissionLeaseGrpcCodec.parseAcquireResponse(
@@ -1054,6 +1082,19 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
       assertThatThrownBy(() -> fresh.requireMatchesOriginalLease(lease))
           .isInstanceOf(IllegalStateException.class);
       fresh.requireMatchesOriginalLease(newLease);
+
+      UUID originalDecisionId = UUID.randomUUID();
+      var finalizeOriginal =
+          AccountGameplayAdmissionLeaseGrpcCodec.toFinalizeRequest(
+              jwt, lease.canonicalJson().getBytes(StandardCharsets.UTF_8), originalDecisionId);
+      assertThatThrownBy(() -> withPeer(peer, () -> originalOwner.finalizeLease(finalizeOriginal)))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE));
+      org.mockito.Mockito.verify(originalDecisions).read(originalDecisionId, lease);
+      assertThat(caller.readLeaseOperation(lease)).isEqualTo(originalOperation);
+      assertThat(caller.originalAckReceiptImage(originalRequestId)).isEmpty();
 
       UUID decisionId = UUID.randomUUID();
       var finalize =
@@ -1075,8 +1116,8 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
                   .originalAckReceipt())
           .isEqualTo(committed.originalAckReceipt());
 
-      assertThat(paid.caller().readLeaseOperation(lease).evidence().canonicalJson())
-          .isEqualTo(lease.canonicalJson());
+      assertThat(caller.readLeaseOperation(lease)).isEqualTo(originalOperation);
+      assertThat(caller.originalAckReceiptImage(originalRequestId)).isEmpty();
       assertThat(outbox.findEvent(stream, 1L)).contains(firstJoin);
       var checkpointRow = outbox.findEvent(stream, 2L).orElseThrow();
       var checkpointEvent =
@@ -1332,7 +1373,8 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
               paid.read(paid.prepare().observeOutsideSql()).requireMatchesOriginalLease(lease))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessage(
-              "membership source tenantAuthorityGeneration current equality does not match its bound evidence");
+              "membership source tenantAuthorityGeneration current equality does not match its"
+                  + " bound evidence");
     } finally {
       release.countDown();
       executor.shutdown();
@@ -2244,7 +2286,8 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
           fixture.dsl.fetch("SELECT * FROM account_gameplay_admission_lease_operations");
       var originalHistory =
           fixture.dsl.fetch(
-              "SELECT installed_rank, version, checksum FROM flyway_schema_history ORDER BY installed_rank");
+              "SELECT installed_rank, version, checksum FROM flyway_schema_history ORDER BY"
+                  + " installed_rank");
       int predecessorInstalledRank =
           fixture
               .dsl

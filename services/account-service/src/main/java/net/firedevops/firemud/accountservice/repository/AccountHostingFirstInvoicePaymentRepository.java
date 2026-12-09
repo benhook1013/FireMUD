@@ -1293,11 +1293,13 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     Record row =
         dsl.fetchOne(
             "SELECT c.*, i.subscription_id AS original_subscription_id, "
-                + "i.captured_at AS original_captured_at, intake.received_at AS first_received_at, "
-                + "(s.status = 'canceled' OR "
+                + "intake.received_at AS first_received_at, "
+                + "((s.status = 'canceled' OR "
                 + "(s.status = 'provisioning' AND EXISTS (SELECT 1 FROM subscription_provisioning_work w "
                 + "WHERE w.subscription_id = i.subscription_id AND w.request_id = i.creation_request_id "
-                + "AND w.phase = 'AWAITING_PAYMENT'))) AS original_checkout_held "
+                + "AND w.phase = 'AWAITING_PAYMENT'))) "
+                + "AND NOT EXISTS (SELECT 1 FROM subscription_first_invoice_completions completed "
+                + "WHERE completed.subscription_id = i.subscription_id)) AS original_checkout_held "
                 + "FROM subscription_first_invoices i JOIN subscription s USING (subscription_id) "
                 + "LEFT JOIN subscription_first_invoice_confirmations c USING (subscription_id) "
                 + "LEFT JOIN stripe_event_inbox intake ON intake.provider_event_id = ? "
@@ -1306,7 +1308,6 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             payment.id());
     if (row == null) return new SignedClassification(null, false);
     var invoice = Objects.requireNonNull(find(row.get("original_subscription_id", UUID.class)));
-    var capturedAt = row.get("original_captured_at", OffsetDateTime.class).toInstant();
     var consent = row.get("consented_at", OffsetDateTime.class);
     var firstReceivedAt = row.get("first_received_at", OffsetDateTime.class);
     if (consent != null
@@ -1316,14 +1317,10 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       requireSignedTuple(verified, invoice);
       return new SignedClassification(dispatch(row, invoice, false, false), false);
     }
-    if (verified.eventCreatedAtEpochSeconds() < capturedAt.getEpochSecond()) {
-      // An event predating capture without qualifying consent remains reconciliation evidence.
-      requireSignedTuple(verified, invoice);
-      return new SignedClassification(null, true);
-    }
     if (!Boolean.TRUE.equals(row.get("original_checkout_held", Boolean.class)))
       return new SignedClassification(null, false);
-    // Local capture time does not change the identity of an already-existing provider intent.
+    // Held and canceled invoices can still require reconciliation even when provider
+    // success predates local capture. A completed checkout cannot reenter that path.
     requireSignedTuple(verified, invoice);
     return new SignedClassification(null, true);
   }

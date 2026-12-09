@@ -56,6 +56,11 @@ $$;
 CREATE TRIGGER first_invoice_unconsented_paid_guard
     BEFORE INSERT OR UPDATE OR DELETE ON subscription_first_invoice_unconsented_paid_events
     FOR EACH ROW EXECUTE FUNCTION account_first_invoice_unconsented_paid_guard();
+-- Bind the retained amount token form as well as the numeric tuple. This obligation
+-- must be replayable by the same exact-event reader as a late-paid conflict.
+CREATE TRIGGER first_invoice_unconsented_paid_integral_amounts
+    AFTER INSERT ON subscription_first_invoice_unconsented_paid_events
+    FOR EACH ROW EXECUTE FUNCTION account_first_invoice_late_paid_integral_amounts();
 CREATE TRIGGER first_invoice_unconsented_paid_no_truncate
     BEFORE TRUNCATE ON subscription_first_invoice_unconsented_paid_events
     FOR EACH STATEMENT EXECUTE FUNCTION account_first_invoice_unconsented_paid_guard();

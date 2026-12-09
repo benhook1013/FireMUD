@@ -334,8 +334,10 @@ CREATE CONSTRAINT TRIGGER account_paid_membership_checkpoint_consistency
     DEFERRABLE INITIALLY DEFERRED
     FOR EACH ROW EXECUTE FUNCTION account_paid_membership_checkpoint_consistency();
 
--- The existing INSERT guard checks freshness before insertion. Recheck at transaction end:
--- paid NEW creation already bounds expires_at_ms by the exact observation cutoff. Use the
+-- The existing INSERT guard checks freshness before insertion. Recheck when this deferred
+-- trigger executes; forcing it immediate does not prove freshness at physical COMMIT. Paid NEW
+-- creation bounds expires_at_ms by the exact observation cutoff, and the owner independently
+-- checks the original deadline before returning a pending lease or first-finalizing it. Use the
 -- retained billing event to distinguish paid hosting from a protected demo entitlement.
 CREATE FUNCTION account_paid_new_lease_deadline_guard()
 RETURNS TRIGGER LANGUAGE plpgsql AS $$
