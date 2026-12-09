@@ -289,6 +289,18 @@ public final class CanonicalHostingSubscriptionTestFixture {
     var lifecycleRepository =
         new AccountHostingSubscriptionLifecycleRepository(
             dsl, intents, clock, limits, policy, namespace, false);
+    // Checkout setup is not a provisioning-expiry test. Keep the ordinary lifecycle
+    // repository's short lease for tests that explicitly exercise it.
+    var checkoutLifecycleRepository =
+        new AccountHostingSubscriptionLifecycleRepository(
+            dsl,
+            intents,
+            clock,
+            new ReconciliationLimits(
+                4, 3, Duration.ofMinutes(1), Duration.ofSeconds(1), Duration.ofHours(1)),
+            policy,
+            namespace,
+            false);
     var observer =
         new StripeHostingSubscriptionObserver(
             new com.stripe.StripeClient(transport),
@@ -314,6 +326,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
             transport,
             service,
             lifecycleRepository,
+            checkoutLifecycleRepository,
             observer,
             source);
     fixture.providerStatus("active");
@@ -929,6 +942,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     private final ControlledStripeTransport transport;
     private final AccountHostingSubscriptionLifecycleService service;
     private final AccountHostingSubscriptionLifecycleRepository lifecycleRepository;
+    private final AccountHostingSubscriptionLifecycleRepository checkoutLifecycleRepository;
     private final StripeHostingSubscriptionObserver observer;
     private final DataSource source;
     private Path custodyRoot;
@@ -949,6 +963,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
         ControlledStripeTransport transport,
         AccountHostingSubscriptionLifecycleService service,
         AccountHostingSubscriptionLifecycleRepository lifecycleRepository,
+        AccountHostingSubscriptionLifecycleRepository checkoutLifecycleRepository,
         StripeHostingSubscriptionObserver observer,
         DataSource source) {
       this.jdbc = jdbc;
@@ -965,6 +980,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
       this.transport = transport;
       this.service = service;
       this.lifecycleRepository = lifecycleRepository;
+      this.checkoutLifecycleRepository = checkoutLifecycleRepository;
       this.observer = observer;
       this.source = source;
     }
@@ -1054,7 +1070,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
                 instrument,
                 providerId,
                 clock,
-                lifecycleRepository,
+                checkoutLifecycleRepository,
                 Objects.requireNonNull(custodyRoot, "JUnit-owned custody root"));
         providerStatus("incomplete");
       }

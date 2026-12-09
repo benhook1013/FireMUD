@@ -322,6 +322,17 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     Objects.requireNonNull(invoice);
     var retained = requireOwner(invoice.subscriptionId(), actor);
     if (!retained.equals(invoice)) throw refused();
+    // Owner binding already locks the subscription, fencing a first confirmation insert.
+    // An existing confirmation uses the same row lock as signed-success retention.
+    var confirmation =
+        dsl.fetchOne(
+            "SELECT request_id FROM subscription_first_invoice_confirmations WHERE subscription_id"
+                + " = ? FOR UPDATE",
+            retained.subscriptionId());
+    // Read success only after acquiring its writer's lock. Under READ COMMITTED this
+    // subsequent statement can see the success committed by a writer we waited for.
+    if (confirmation != null && retainedSuccess(retained.subscriptionId()).isPresent())
+      throw refused();
     requireCurrentReservedInstrument(retained);
     requireCurrentCheckoutPolicy(retained);
     Record row =
@@ -719,25 +730,25 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             .equals(auth.get("reauthentication_evidence_id", UUID.class))
         || dispatch.authorizationVersion() != auth.get("authorization_version", Long.class)
         || dispatch.authorizationVersion() != authorizationVersion(invoice.subscriptionId())
-        || !dispatch.validUntil().equals(validUntil)
-        || !now().isBefore(validUntil)) throw refused();
-    // Preserve the consent clock for the journal and enforce the transport budget with database
-    // wall time. A claim requires the same headroom under the original bearer before spending the
-    // only command permission. Fresh authorization is still required at the final dispatch guard.
+        || !dispatch.validUntil().equals(validUntil)) throw refused();
+    // Sample database wall time once under the owner fence. Use that exact instant for
+    // both the claim journal and the authorization/bearer transport budget.
+    // Fresh authorization is still required at the final dispatch guard.
     int inserted =
         dsl.execute(
             """
+            WITH claim_time AS MATERIALIZED (SELECT clock_timestamp() AS claimed_at)
             INSERT INTO subscription_first_invoice_command_claims
                 (request_id, subscription_id, authorization_request_id, claimed_at)
-            SELECT ?, ?, ?, ?::timestamptz
-            WHERE clock_timestamp() + (?::bigint * interval '1 millisecond')
+            SELECT ?, ?, ?, claim_time.claimed_at
+            FROM claim_time
+            WHERE claim_time.claimed_at + (?::bigint * interval '1 millisecond')
                 < LEAST(?::timestamptz, ?::timestamptz)
             ON CONFLICT (request_id) DO NOTHING
             """,
             dispatch.requestId(),
             invoice.subscriptionId(),
             dispatch.authorizationRequestId(),
-            utc(now()),
             budgetMillis,
             utc(validUntil),
             utc(Objects.requireNonNull(bearerExpiresAt)));

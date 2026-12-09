@@ -143,7 +143,8 @@ public final class AccountHostingFirstInvoicePaymentService {
                 secret),
             policy -> {
               // The owner invokes this callback only for a new proof; exact request replay
-              // returns its retained evidence before the fresh-state check.
+              // returns its retained evidence before the fresh-state check. The eligibility check
+              // fences signed-success retention through the fresh proof transaction.
               requireCompatibleBillingWindow(
                   policy.recentAgeSeconds(), policy.maxClockSkewSeconds());
               payments.requireReauthenticationEligible(invoice, invoice.ownerAccountId());

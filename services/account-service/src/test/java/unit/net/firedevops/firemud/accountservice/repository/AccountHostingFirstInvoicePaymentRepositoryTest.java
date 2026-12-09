@@ -1013,6 +1013,11 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
               return reservedInstrumentCurrent ? instrument : null;
             }
             if (sql.contains("account_hosting_billing_policy_current")) return commercial;
+            // A normal pending checkout has a confirmation, but no signed success.
+            if (sql.contains("JOIN subscription_first_invoice_success_evidence")) {
+              assertThat(values).containsExactly(invoice.subscriptionId());
+              return null;
+            }
             if (sql.contains("FROM subscription_first_invoice_confirmations"))
               return originalConfirmationPresent ? original : null;
             if (sql.contains("FROM subscription_first_invoice_command_claims")) {
@@ -1077,17 +1082,20 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                 if (sql.contains("INSERT INTO subscription_first_invoice_command_claims")) {
                   assertThat(sql)
                       .contains(
-                          "clock_timestamp() + (?::bigint * interval '1 millisecond')",
+                          "WITH claim_time AS MATERIALIZED (SELECT clock_timestamp() AS claimed_at)",
+                          "SELECT ?, ?, ?, claim_time.claimed_at",
+                          "FROM claim_time",
+                          "claim_time.claimed_at + (?::bigint * interval '1 millisecond')",
                           "< LEAST(?::timestamptz, ?::timestamptz)",
                           "ON CONFLICT (request_id) DO NOTHING");
                   assertThat(values[0]).isEqualTo(originalId);
                   assertThat(values[1]).isEqualTo(invoice.subscriptionId());
                   assertThat(values[2]).isEqualTo(authorizationId);
-                  Instant validUntil = ((OffsetDateTime) values[5]).toInstant();
-                  Instant bearerExpiry = ((OffsetDateTime) values[6]).toInstant();
+                  Instant validUntil = ((OffsetDateTime) values[4]).toInstant();
+                  Instant bearerExpiry = ((OffsetDateTime) values[5]).toInstant();
                   Instant earliest = validUntil.isBefore(bearerExpiry) ? validUntil : bearerExpiry;
                   if (commandClaimed
-                      || !databaseClaimTime.plusMillis((Long) values[4]).isBefore(earliest))
+                      || !databaseClaimTime.plusMillis((Long) values[3]).isBefore(earliest))
                     return 0;
                   commandClaimed = true;
                   return 1;

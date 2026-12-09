@@ -259,10 +259,12 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
             BEGIN
                 SELECT expires_at INTO STRICT invoice_expiry
                     FROM subscription_first_invoices WHERE subscription_id = NEW.subscription_id;
-                IF invoice_expiry <= clock_timestamp() OR invoice_expiry >= OLD.lease_expires_at THEN
-                    RAISE EXCEPTION 'Fixture requires a live invoice expiring before its live claim';
+                IF invoice_expiry >= OLD.lease_expires_at THEN
+                    RAISE EXCEPTION 'Fixture requires the invoice to expire before its claim';
                 END IF;
-                PERFORM pg_sleep_until(invoice_expiry);
+                IF invoice_expiry > clock_timestamp() THEN
+                    PERFORM pg_sleep_until(invoice_expiry);
+                END IF;
                 IF OLD.lease_expires_at <= clock_timestamp() THEN
                     RAISE EXCEPTION 'Fixture let the provisioning claim expire';
                 END IF;
@@ -328,7 +330,8 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
           if (retained == null) {
             OffsetDateTime checkoutTime =
                 fixture.jdbc().queryForObject("SELECT clock_timestamp()", OffsetDateTime.class);
-            // Leave time for the remaining owner writes before the database wait.
+            // The expiry is live at the sampled DB instant. Do not resample here:
+            // a delayed worker should still reach the deferred production check.
             retained = java.util.Objects.requireNonNull(checkoutTime).toInstant().plusSeconds(8);
             invoiceExpiry.set(retained);
           }
