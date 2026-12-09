@@ -597,3 +597,7 @@ Call the gRPC method with:
 ```bash
 grpcurl -plaintext localhost:6565 account.v1.AccountService/Ping
 ```
+
+### Hosting First-Invoice Checkout
+
+The [first-invoice owner](./stripe-integration.md#first-invoice-confirmation-and-completion) prepares the Account-scoped billing operations behind the planned `/api/account/billing/hosting/subscriptions/{subscriptionId}/first-invoice` HTTPS surface. The checkout endpoint and browser handoff are owned by the [transport receiver](../../../project-management/implementation-tracking/player-access-and-session.md#canonical-billing-and-retention-receiving) and remain unregistered in this owner composition. The caller must be the exact current billing owner. Explicit consent applies to the retained invoice tuple and existing PaymentIntent, and expiry or uncertainty keeps recovery on that original operation.

@@ -7,12 +7,14 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Clock;
+import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Consumer;
 import net.firedevops.firemud.accountservice.entity.Account;
 import net.firedevops.firemud.accountservice.entity.AccountIdentityProvenance;
 import net.firedevops.firemud.accountservice.entity.AccountLifecycleState;
@@ -35,7 +37,6 @@ import org.springframework.transaction.support.TransactionTemplate;
  * Account's existing real primary-authentication producer and creates no token, route or session.
  */
 public final class AccountRecentReauthenticationService {
-  private static final String PURPOSE = AccountRecentReauthenticationPolicy.PURPOSE;
   private final AccountServiceImpl primaryAuthentication;
   private final AccountRepository accounts;
   private final AccountAuthorityGenerationRepository generations;
@@ -76,6 +77,15 @@ public final class AccountRecentReauthenticationService {
    */
   public AccountRecentReauthenticationEvidence reauthenticate(Request request) {
     Objects.requireNonNull(request, "Account reauthentication request is required");
+    if (!AccountRecentReauthenticationPolicy.PURPOSE.equals(request.purpose)) throw conflict();
+    return reauthenticate(request, policy -> {}, issuedAt -> {});
+  }
+
+  AccountRecentReauthenticationEvidence reauthenticate(
+      Request request,
+      Consumer<AccountRecentReauthenticationPolicy.Effective> validatePolicy,
+      Consumer<Instant> validateNewProofTime) {
+    Objects.requireNonNull(request, "Account reauthentication request is required");
     if (TransactionSynchronizationManager.isActualTransactionActive()) {
       throw new IllegalStateException("Recent reauthentication must own its Account transaction");
     }
@@ -108,7 +118,7 @@ public final class AccountRecentReauthenticationService {
               requireExactRequest(existing, request);
               return replayAttempt(existing, credentialRequest);
             }
-            if (!PURPOSE.equals(request.purpose)) {
+            if (!AccountRecentReauthenticationPolicy.supportedPurpose(request.purpose)) {
               throw conflict();
             }
 
@@ -119,11 +129,13 @@ public final class AccountRecentReauthenticationService {
               throw conflict();
             }
 
+            // Match confirmation's Account-before-wallet order for a fresh billing proof.
+            Account account = requireCurrentAccount(request.accountId);
             // Resolve and lock the current policy before primary authentication. Missing policy
             // therefore cannot consume an OTP or commit a new authentication grant.
             AccountRecentReauthenticationPolicy.Effective policy =
-                policyRepository.resolveCurrentForGameCreation();
-            Account account = requireCurrentAccount(request.accountId);
+                policyRepository.resolveCurrentForPurpose(request.purpose);
+            validatePolicy.accept(policy);
             String email = EmailCanonicalization.normalize(request.email);
             if (!email.equals(EmailCanonicalization.normalize(account.getEmail()))) {
               throw conflict();
@@ -146,7 +158,13 @@ public final class AccountRecentReauthenticationService {
             ScopeState authority = generations.read(AuthorityScope.account(request.accountId));
             requireAccountAuthority(request.accountId, authority);
             IssuanceFence fence = Objects.requireNonNull(authority.issuanceFence());
-            var issuedAt = clock.instant().truncatedTo(ChronoUnit.MICROS);
+            var issuedAt =
+                AccountRecentReauthenticationPolicy.BILLING_PURPOSE.equals(request.purpose)
+                    ? evidenceRepository.billingWallClock()
+                    : clock.instant().truncatedTo(ChronoUnit.MICROS);
+            // A fresh proof must still qualify after primary authentication.
+            // A refusal here rolls back successful OTP consumption with issuance.
+            validateNewProofTime.accept(issuedAt);
             byte[] requestPayload =
                 AccountRecentReauthenticationRepository.requestPayload(
                     request.requestId,
@@ -295,8 +313,8 @@ public final class AccountRecentReauthenticationService {
       return new Validation(Disposition.EXACT_REPLAY, evidence);
     }
 
-    requireCurrentEvidence(evidence);
-    evidenceRepository.insertConsumption(evidence, clock.instant());
+    Instant consumedAt = requireCurrentEvidence(evidence);
+    evidenceRepository.insertConsumption(evidence, consumedAt);
     return new Validation(Disposition.CONSUMED, evidence);
   }
 
@@ -332,7 +350,7 @@ public final class AccountRecentReauthenticationService {
     Objects.requireNonNull(presented, "Typed Account reauthentication evidence is required");
     requireNonNilUuid(expectedAccountId, "expected Account identity");
     requireNonNilUuid(expectedCreationOperationId, "expected creation operation ID");
-    if (!PURPOSE.equals(expectedPurpose)) {
+    if (!AccountRecentReauthenticationPolicy.supportedPurpose(expectedPurpose)) {
       throw conflict();
     }
 
@@ -345,7 +363,23 @@ public final class AccountRecentReauthenticationService {
     return evidence;
   }
 
-  private void requireCurrentEvidence(AccountRecentReauthenticationEvidence evidence) {
+  /**
+   * Current billing proof, including a previous exact one-time consumption, never game creation.
+   */
+  public AccountRecentReauthenticationEvidence requireCurrentBillingEvidenceLocked(
+      UUID evidenceId, UUID accountId, UUID operationId) {
+    var retained =
+        evidenceRepository
+            .findByEvidenceId(evidenceId)
+            .orElseThrow(AccountRecentReauthenticationService::unavailable);
+    var exact =
+        lockExactBinding(
+            retained, accountId, AccountRecentReauthenticationPolicy.BILLING_PURPOSE, operationId);
+    requireCurrentEvidence(exact);
+    return exact;
+  }
+
+  private Instant requireCurrentEvidence(AccountRecentReauthenticationEvidence evidence) {
     Account account = requireCurrentAccount(evidence.accountId());
     if (account.getAccountUuidProvenance() != evidence.identityProvenance()
         || !Objects.equals(
@@ -365,15 +399,20 @@ public final class AccountRecentReauthenticationService {
     }
 
     AccountRecentReauthenticationPolicy.Effective policy =
-        policyRepository.resolveCurrentForGameCreation();
+        policyRepository.resolveCurrentForPurpose(evidence.purpose());
+    Instant observed =
+        AccountRecentReauthenticationPolicy.BILLING_PURPOSE.equals(evidence.purpose())
+            ? evidenceRepository.billingWallClock()
+            : clock.instant();
     if (policy.platformVersion() != evidence.platformPolicyVersion()
         || policy.deploymentVersion() != evidence.deploymentPolicyVersion()
         || !policy.effectivePolicyVersion().equals(evidence.effectivePolicyVersion())
         || policy.recentAgeSeconds() != evidence.recentAgeSeconds()
         || policy.maxClockSkewSeconds() != evidence.maxClockSkewSeconds()
-        || !policy.isRecent(evidence.issuedAt(), clock.instant())) {
+        || !policy.isRecent(evidence.issuedAt(), observed)) {
       throw unavailable();
     }
+    return observed;
   }
 
   private Account requireCurrentAccount(UUID accountId) {

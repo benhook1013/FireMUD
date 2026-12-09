@@ -1525,6 +1525,149 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
   }
 
   @Test
+  void concurrentExactBillingReplaysReturnTheSingleOriginalEvidence() throws Exception {
+    Context c = contextAtVersion(true, MigrationVersion.LATEST, true);
+    Account account = c.account("EMAIL_OTP");
+    c.challenge(account);
+    c.tx(() -> {
+      c.dsl.execute(
+          "INSERT INTO account_billing_reauthentication_policy_values"
+              + " (policy_scope, policy_version, recent_age_seconds, max_clock_skew_seconds)"
+              + " VALUES ('PLATFORM', 1, 300, 30), ('DEPLOYMENT', 1, 300, 30)");
+      c.dsl.execute(
+          "INSERT INTO account_billing_reauthentication_policy_current"
+              + " (policy_scope, policy_version) VALUES ('PLATFORM', 1), ('DEPLOYMENT', 1)");
+      return null;
+    });
+    var request =
+        new AccountRecentReauthenticationService.Request(
+            UUID.randomUUID(),
+            account.getAccountUuid(),
+            AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
+            UUID.randomUUID(),
+            account.getEmail(),
+            OTP);
+    Instant beforeIssuance =
+        c.dsl
+            .fetchSingle("SELECT clock_timestamp()")
+            .get(0, java.time.OffsetDateTime.class)
+            .toInstant();
+    Instant invoiceExpiry = beforeIssuance.plusSeconds(600);
+    var freshIssuanceChecks = new AtomicInteger();
+    java.util.concurrent.Callable<AccountRecentReauthenticationEvidence> reauthenticate =
+        () ->
+            c.service.reauthenticate(
+                request,
+                policy -> {
+                  assertThat(policy.recentAgeSeconds()).isEqualTo(300L);
+                  assertThat(policy.maxClockSkewSeconds()).isEqualTo(30L);
+                },
+                issuedAt -> {
+                  freshIssuanceChecks.incrementAndGet();
+                  assertThat(issuedAt).isAfterOrEqualTo(beforeIssuance).isBefore(invoiceExpiry);
+                });
+    var original = reauthenticate.call();
+    assertThat(freshIssuanceChecks.get()).isOne();
+    java.util.concurrent.Callable<AccountRecentReauthenticationEvidence> replay =
+        () ->
+            c.service.reauthenticate(
+                request,
+                policy -> {
+                  throw new AssertionError("Exact replay resolved fresh policy");
+                },
+                issuedAt -> {
+                  throw new AssertionError("Exact replay checked fresh issuance time");
+                });
+    assertThat(c.challenges.findByAccountId(account.getId())).isEmpty();
+    Record retained = c.evidenceRow(original.evidenceId());
+    // The row's creation transaction proves it was not rewritten, without
+    // exposing the replay credential material in assertion output.
+    String replayCredentialVersionQuery =
+        "SELECT xmin::text FROM account_recent_reauthentication_replay_credentials"
+            + " WHERE evidence_id = ?";
+    String credentialVersion =
+        c.dsl.fetchSingle(replayCredentialVersionQuery, original.evidenceId()).get(0, String.class);
+    var executor = Executors.newFixedThreadPool(2);
+    try {
+      var replays =
+          c.tx(() -> {
+            // The public method must start its own transaction. Hold its real request lock in a
+            // separate fixture transaction until both callers are waiting on that exact lock.
+            c.evidenceRepository.lockRequest(original.requestId());
+            var first = executor.submit(replay);
+            var second = executor.submit(replay);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            long waiting = 0;
+            while (waiting < 2 && System.nanoTime() < deadline) {
+              waiting =
+                  c.dsl
+                      .fetchSingle(
+                          """
+                          SELECT count(*)
+                          FROM pg_locks held
+                          JOIN pg_locks waiter USING (locktype, database, classid, objid, objsubid)
+                          WHERE held.pid = pg_backend_pid() AND held.locktype = 'advisory'
+                            AND held.granted AND NOT waiter.granted
+                          """)
+                      .get(0, Long.class);
+              if (waiting < 2) {
+                java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+              }
+            }
+            assertThat(waiting).as("replays waiting on the original request lock").isEqualTo(2L);
+            return List.of(first, second);
+          });
+      for (var future : replays) {
+        assertThat(future.get(10, TimeUnit.SECONDS)).usingRecursiveComparison().isEqualTo(original);
+      }
+    } finally {
+      executor.shutdownNow();
+      assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+    }
+    org.mockito.Mockito.verify(c.policies(), org.mockito.Mockito.times(1))
+        .resolveCurrentForPurpose(AccountRecentReauthenticationPolicy.BILLING_PURPOSE);
+    assertThat(c.evidenceRow(original.evidenceId())).isEqualTo(retained);
+    assertThat(c.challenges.findByAccountId(account.getId())).isEmpty();
+    assertThat(
+            c.dsl
+                .fetchSingle(replayCredentialVersionQuery, original.evidenceId())
+                .get(0, String.class))
+        .isEqualTo(credentialVersion);
+    assertThat(
+            c.count(
+                "SELECT count(*) FROM account_recent_reauthentication_consumptions"
+                    + " WHERE evidence_id = ?",
+                original.evidenceId()))
+        .isZero();
+    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_evidence"))
+        .isEqualTo(1L);
+    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_replay_failures"))
+        .isZero();
+  }
+
+  @Test
+  void billingEvidenceBoundaryRejectsGameCreationPurposeWithoutConsumption() {
+    Context c = context();
+    Account account = c.account("PASSWORD");
+    UUID operationId = UUID.randomUUID();
+    var gameCreationEvidence =
+        c.service.reauthenticate(c.request(account, UUID.randomUUID(), operationId, PASSWORD));
+    Record original = c.evidenceRow(gameCreationEvidence.evidenceId());
+
+    assertThat(gameCreationEvidence.purpose())
+        .isEqualTo(AccountRecentReauthenticationPolicy.PURPOSE);
+    assertThatThrownBy(() ->
+            c.tx(() ->
+                c.service.requireCurrentBillingEvidenceLocked(
+                    gameCreationEvidence.evidenceId(), account.getAccountUuid(), operationId)))
+        .isInstanceOf(AccountRecentReauthenticationService.IdempotencyConflictException.class);
+
+    assertThat(c.evidenceRow(gameCreationEvidence.evidenceId())).isEqualTo(original);
+    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_consumptions"))
+        .isZero();
+  }
+
+  @Test
   void pendingCreationRechecksActualAccountAuthorityAfterEarlierSuccessfulValidation() {
     Context c = context();
     Account account = c.account("PASSWORD");
@@ -1775,6 +1918,13 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
 
   private static Context contextAtVersion(
       boolean installApprovedPolicySources, MigrationVersion migrationTarget) {
+    return contextAtVersion(installApprovedPolicySources, migrationTarget, false);
+  }
+
+  private static Context contextAtVersion(
+      boolean installApprovedPolicySources,
+      MigrationVersion migrationTarget,
+      boolean spyPolicyResolver) {
     String schema = "recent_reauth_" + UUID.randomUUID().toString().replace("-", "");
     var source =
         new DriverManagerDataSource(
@@ -1841,7 +1991,8 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
             null,
             manager);
     var evidence = new AccountRecentReauthenticationRepository(dsl);
-    var policies = new AccountRecentReauthenticationPolicyRepository(dsl);
+    var policyRepository = new AccountRecentReauthenticationPolicyRepository(dsl);
+    var policies = spyPolicyResolver ? org.mockito.Mockito.spy(policyRepository) : policyRepository;
     var clock = new MutableClock(BASE);
     Path custody = keyRoot.resolve(UUID.randomUUID().toString());
     writeCustody(custody.resolve("encryption"), "active enc1 " + encodedKey(11));
@@ -1857,6 +2008,7 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
         challenges,
         generations,
         evidence,
+        policies,
         service,
         transaction,
         clock,
@@ -1981,6 +2133,7 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
       AccountEmailLoginChallengeRepository challenges,
       AccountAuthorityGenerationRepository generations,
       AccountRecentReauthenticationRepository evidenceRepository,
+      AccountRecentReauthenticationPolicyRepository policies,
       AccountRecentReauthenticationService service,
       TransactionTemplate transaction,
       MutableClock clock,

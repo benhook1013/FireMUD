@@ -231,6 +231,15 @@ public final class StripeHostingSubscriptionObserver {
     return item;
   }
 
+  static boolean hasExactCorrelation(Subscription subscription, ExpectedBinding expected) {
+    try {
+      parseCorrelation(subscription.getMetadata(), expected);
+      return true;
+    } catch (InvalidEvidence refused) {
+      return false;
+    }
+  }
+
   private static SubscriptionCorrelation parseCorrelation(
       Map<String, String> metadata, ExpectedBinding expected) {
     require(metadata != null, InvalidReason.METADATA_MISSING);
