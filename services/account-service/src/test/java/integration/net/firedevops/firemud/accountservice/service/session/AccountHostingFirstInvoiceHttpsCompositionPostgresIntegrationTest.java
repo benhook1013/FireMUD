@@ -671,6 +671,8 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
         assertThat(renewed.statusCode()).isEqualTo(200);
         assertThat(JSON.readTree(renewed.body()).path("status").asText())
             .isEqualTo("requires_action");
+        assertThat(JSON.readTree(renewed.body()).path("clientSecret").asText())
+            .isEqualTo(hosting.firstInvoice().paymentIntentId() + "_secret_testOnly");
         assertThat(renewed.headers().firstValue("cache-control")).contains("no-store");
         assertThat(https.request("POST", path + "/renew", issued.compact(), renewal).statusCode())
             .isEqualTo(200);
@@ -695,8 +697,8 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                     .path("state")
                     .asText())
             .isEqualTo("AWAITING_PAYMENT");
-        // Only the disclosure check uses the advanced clock. A paid provider readback
-        // later in this test must use the real database clock.
+        // An already-expired renewal refuses disclosure. Restore the clock for
+        // the later paid provider readback.
         var beforeExpiryCheck = hosting.clock().instant();
         try {
           hosting.clock().advance(Duration.ofMinutes(6));
@@ -1103,6 +1105,7 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
         JsonNode whileDelayed =
             JSON.readTree(https.request("GET", path, issued.compact(), null).body());
         assertThat(whileDelayed.path("confirmationRequestId").isNull()).isTrue();
+        assertThat(whileDelayed.path("authorizationVersion").isIntegralNumber()).isTrue();
         assertThat(whileDelayed.path("authorizationVersion").asLong()).isZero();
         UUID recoveredOriginalRequestId =
             UUID.fromString(whileDelayed.path("preRowOriginalRequestId").asText());
@@ -1237,6 +1240,8 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
         assertThat(afterRenewal.path("preRowOriginalRequestId").isNull()).isTrue();
         assertThat(JSON.readTree(renewalWinner.body()).path("status").asText())
             .isEqualTo("requires_action");
+        assertThat(JSON.readTree(renewalWinner.body()).path("clientSecret").asText())
+            .isEqualTo(hosting.firstInvoice().paymentIntentId() + "_secret_testOnly");
         assertThat(hosting.firstInvoiceConfirmations()).isEqualTo(1);
         assertThat(count(hosting, "SELECT count(*) FROM subscription_first_invoice_authorizations"))
             .isOne();

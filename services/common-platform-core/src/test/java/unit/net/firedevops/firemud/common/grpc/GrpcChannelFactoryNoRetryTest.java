@@ -43,6 +43,7 @@ class GrpcChannelFactoryNoRetryTest {
     try {
       var order = inOrder(builder);
       order.verify(builder).disableRetry();
+      order.verify(builder).disableServiceConfigLookUp();
       order.verify(builder).build();
     } finally {
       channel.shutdownNow();
@@ -88,6 +89,7 @@ class GrpcChannelFactoryNoRetryTest {
     assertThat(built).isSameAs(channel);
     var order = inOrder(builder);
     order.verify(builder).disableRetry();
+    order.verify(builder).disableServiceConfigLookUp();
     order.verify(builder).build();
   }
 
