@@ -4,6 +4,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.util.Objects;
 import java.util.Set;
+import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountAuthorityUnavailable;
 import net.firedevops.firemud.accountservice.controller.AccountHostingFirstInvoiceController;
 import net.firedevops.firemud.accountservice.controller.AccountHostingFirstInvoiceWebhookController;
 import net.firedevops.firemud.accountservice.controller.AuthController;
@@ -69,6 +70,7 @@ public final class AccountCheckoutHttpAuthInterceptor extends HttpJwtAuthInterce
           // Every owner mutation repeats currentness inside its actual owner transaction.
           return true;
         } catch (org.springframework.dao.DataAccessException
+            | AccountAuthorityUnavailable
             | RestrictionProjectionUnavailableException
             | org.springframework.transaction.TransactionException
             | io.lettuce.core.RedisException

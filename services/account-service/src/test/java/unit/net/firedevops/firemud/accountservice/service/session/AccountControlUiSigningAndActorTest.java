@@ -460,6 +460,40 @@ class AccountControlUiSigningAndActorTest {
   }
 
   @Test
+  void accountOwnerReadClassifiesDurableRevocationAsPermanentRefusal() throws Exception {
+    for (String status : List.of("REVOKING", "REVOKED")) {
+      Fixture f = new Fixture(true);
+      String compact = f.sign(f.claims);
+      f.owner(compact, status);
+
+      assertThatThrownBy(() -> f.actors.authenticateAccount(compact))
+          .isInstanceOf(AccountControlUiActorService.AccountBearerCurrentnessRefused.class);
+      verify(f.authority, never()).captureAccount(any());
+      verify(f.fences, never()).lockProducerSourcesNowait(any());
+    }
+  }
+
+  @Test
+  void accountOwnerLockRefusalRequiresMatchingDurableRevocationEvidence() throws Exception {
+    Fixture f = new Fixture(true);
+    String compact = f.sign(f.claims);
+    f.owner(compact);
+    var committed = f.stored;
+    f.owner(compact, "REVOKING");
+    var revoking = f.stored;
+    when(f.operations.findToken(committed.tokenHash)).thenReturn(committed, revoking);
+    when(f.operations.requireCommitted(committed))
+        .thenThrow(new IllegalStateException("test-only durable owner refusal"));
+    assertThatThrownBy(() -> f.actors.authenticateAccount(compact))
+        .isInstanceOf(AccountControlUiActorService.AccountBearerCurrentnessRefused.class);
+
+    when(f.operations.findToken(committed.tokenHash)).thenReturn(committed);
+    assertThatThrownBy(() -> f.actors.authenticateAccount(compact))
+        .isInstanceOf(IllegalStateException.class)
+        .isNotInstanceOf(AccountControlUiActorService.AccountBearerCurrentnessRefused.class);
+  }
+
+  @Test
   void accountSourceCallbacksUseExactOriginalInsideTransactionAndProducerLocks() throws Exception {
     Fixture f = new Fixture(true);
     String compact = f.sign(f.claims);
@@ -812,6 +846,10 @@ class AccountControlUiSigningAndActorTest {
     }
 
     void owner(String compact) {
+      owner(compact, "COMMITTED");
+    }
+
+    void owner(String compact, String status) {
       String hash =
           AccountControlUiIssuanceRepository.hash(compact.getBytes(StandardCharsets.US_ASCII));
       Map<String, Object> values = new HashMap<>();
@@ -825,7 +863,7 @@ class AccountControlUiSigningAndActorTest {
       values.put("caller_workload", "test-only-peer");
       values.put("request_mac_key_id", "test-only-mac");
       values.put("request_digest", "a".repeat(64));
-      values.put("status", "COMMITTED");
+      values.put("status", status);
       values.put("token_hash", hash);
       values.put("claims_payload", AccountControlUiAuthority.canonical(claims));
       values.put("source_payload", new byte[] {7});

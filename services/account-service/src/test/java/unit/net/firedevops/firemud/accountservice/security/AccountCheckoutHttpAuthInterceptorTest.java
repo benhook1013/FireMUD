@@ -3,8 +3,11 @@ package net.firedevops.firemud.accountservice.security;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.*;
 
+import io.jsonwebtoken.MalformedJwtException;
 import java.util.UUID;
 import java.util.stream.Stream;
+import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountAuthorityUnavailable;
+import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountRestrictionRefused;
 import net.firedevops.firemud.accountservice.controller.AccountHostingFirstInvoiceController;
 import net.firedevops.firemud.accountservice.controller.AccountHostingFirstInvoiceWebhookController;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService;
@@ -68,7 +71,7 @@ class AccountCheckoutHttpAuthInterceptorTest {
     assertThat(response.getStatus()).isEqualTo(401);
     verifyNoInteractions(actors);
     request.setSecure(true);
-    doThrow(new IllegalStateException("denied")).when(actors).authenticateAccount("rejected");
+    doThrow(mock(AccountRestrictionRefused.class)).when(actors).authenticateAccount("rejected");
     var secureResponse = new MockHttpServletResponse();
     assertThat(interceptor.preHandle(request, secureResponse, handler)).isFalse();
     assertThat(secureResponse.getStatus()).isEqualTo(401);
@@ -107,6 +110,7 @@ class AccountCheckoutHttpAuthInterceptorTest {
 
   static Stream<RuntimeException> unavailableAuthorities() {
     return Stream.of(
+        mock(AccountAuthorityUnavailable.class),
         new net.firedevops.firemud.accountservice.repository
             .AccountPlatformRestrictionOperationRepository
             .RestrictionProjectionUnavailableException(),
@@ -143,16 +147,28 @@ class AccountCheckoutHttpAuthInterceptorTest {
   @Test
   void unrelatedBillingHandlerDoesNotInheritTheExactOwnerException() throws Exception {
     var actors = mock(AccountControlUiActorService.class);
+    var legacy = mock(JwtUtil.class);
     var interceptor =
-        new AccountCheckoutHttpAuthInterceptor(
-            mock(JwtUtil.class), new HttpAuthProperties(), actors);
+        new AccountCheckoutHttpAuthInterceptor(legacy, new HttpAuthProperties(), actors);
+    when(legacy.parseToken("ordinary-billing-request"))
+        .thenThrow(new MalformedJwtException("controlled invalid token"));
+    var request = new MockHttpServletRequest("GET", "/billing/arbitrary");
+    request.setSecure(true);
+    request.addHeader("Authorization", "Bearer ordinary-billing-request");
+    var handler =
+        new HandlerMethod(
+            new UnrelatedBillingHandler(), UnrelatedBillingHandler.class.getMethod("read"));
     var response = new MockHttpServletResponse();
-    assertThat(
-            interceptor.preHandle(
-                new MockHttpServletRequest("POST", "/billing/arbitrary"), response, new Object()))
-        .isFalse();
+    assertThat(interceptor.preHandle(request, response, handler)).isFalse();
     assertThat(response.getStatus()).isEqualTo(401);
+    verify(legacy).parseToken("ordinary-billing-request");
     verifyNoInteractions(actors);
+  }
+
+  static final class UnrelatedBillingHandler {
+    public String read() {
+      return "ordinary billing view";
+    }
   }
 
   @Test

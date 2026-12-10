@@ -2,7 +2,10 @@ package net.firedevops.firemud.accountservice.authordraft;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 import net.firedevops.firemud.accountservice.entity.AccountLifecycleState;
 import org.junit.jupiter.api.Test;
@@ -41,8 +44,23 @@ class AccountControlUiAccountAuthorityTest {
 
       f.account.setAccountUuidSourceNumericId(99L);
       assertThatThrownBy(() -> source.captureAccount(f.id))
-          .isExactlyInstanceOf(IllegalStateException.class);
+          .isExactlyInstanceOf(AccountControlUiAccountAuthority.AccountAuthorityUnavailable.class);
       verifyNoInteractions(f.upstream, f.restrictions);
+    } finally {
+      TransactionSynchronizationManager.clear();
+    }
+  }
+
+  @Test
+  void missingCurrentRoleReadbackIsAnAvailabilityFailure() throws Exception {
+    var f = new AccountControlUiAuthorityTest.AccountCaptureContext();
+    var source =
+        new AccountControlUiAccountAuthority(f.accounts, f.upstream, f.restrictions, f.dsl);
+    when(f.dsl.fetchOne(anyString(), eq(f.id))).thenReturn(null);
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    try {
+      assertThatThrownBy(() -> source.captureAccount(f.id))
+          .isExactlyInstanceOf(AccountControlUiAccountAuthority.AccountAuthorityUnavailable.class);
     } finally {
       TransactionSynchronizationManager.clear();
     }
