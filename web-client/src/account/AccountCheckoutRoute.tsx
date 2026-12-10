@@ -39,8 +39,11 @@ const subscriptionRoute =
 const publishableKeyPattern = /^pk_(test|live)_[A-Za-z0-9]+$/;
 const retrySignInInstruction =
   'Account sign-in could not be confirmed. To retry now, re-enter the same secret and select Sign in.';
+const freshEmailCodeHint =
+  'If you use email codes, request a fresh code in a connected text game client with a public world available: use WORLDS, then LOGIN <email>.';
 const expiredSignInInstruction =
-  'The sign-in recovery window expired. Start a new sign-in. If you use email codes, request a fresh code before entering it.';
+  'The sign-in recovery window expired. Start a new sign-in. ' +
+  freshEmailCodeHint;
 
 export interface AccountCheckoutRouteProps {
   pathname: string;
@@ -346,13 +349,20 @@ function AccountLoginForm({
     () => sessionStore.hasExpiredLoginRecovery(email.trim()),
     () => false
   );
+  const loginPending = useSyncExternalStore(
+    sessionStore.subscribe,
+    sessionStore.isLoginPending,
+    () => false
+  );
   const recoveryPending = useSyncExternalStore(
     sessionStore.subscribe,
     sessionStore.isLoginRecoveryPending,
     () => false
   );
-  const visibleMessage = recoveryPending
-    ? 'Recovering the original sign-in. You can wait or start over.'
+  const visibleMessage = loginPending
+    ? recoveryPending
+      ? 'Recovering the original sign-in. You can wait or start over.'
+      : 'Signing in to Account. You can wait or start over.'
     : canRetrySignIn || (!email.trim() && hasLoginRecovery)
       ? retrySignInInstruction
       : sameRequestRecovery || hasExpiredLoginRecovery
@@ -364,7 +374,7 @@ function AccountLoginForm({
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (locked.current || busy || sessionStore.isLoginRecoveryPending()) return;
+    if (locked.current || busy || sessionStore.isLoginPending()) return;
     if (
       recoverySecretRequestId.current !== null &&
       !sessionStore.canRetrySignIn(email.trim())
@@ -412,8 +422,7 @@ function AccountLoginForm({
           'Account sign-in is temporarily unavailable. Try again later.'
         );
       } else if (!(
-        error instanceof ControlUiSessionError &&
-        error.code === 'LOGIN_RECOVERY_PENDING'
+        error instanceof ControlUiSessionError && error.code === 'LOGIN_PENDING'
       )) {
         setDefinitiveDenial(true);
         setMessage(
@@ -449,7 +458,7 @@ function AccountLoginForm({
           type="text"
           autoComplete="username"
           value={email}
-          disabled={busy || recoveryPending}
+          disabled={busy || loginPending}
           onChange={(event) => {
             if (definitiveDenial) {
               setDefinitiveDenial(false);
@@ -486,7 +495,7 @@ function AccountLoginForm({
           type="password"
           autoComplete="current-password"
           value={secret}
-          disabled={busy || recoveryPending}
+          disabled={busy || loginPending}
           onChange={(event) => {
             if (definitiveDenial) {
               setDefinitiveDenial(false);
@@ -505,16 +514,16 @@ function AccountLoginForm({
         <Button
           type="submit"
           variant="contained"
-          disabled={busy || recoveryPending || !email.trim() || !secret}
+          disabled={busy || loginPending || !email.trim() || !secret}
         >
-          {busy ? 'Signing in' : 'Sign in'}
+          {busy || loginPending ? 'Signing in' : 'Sign in'}
         </Button>
-        {(hasLoginRecovery || recoveryPending) && (
+        {(hasLoginRecovery || loginPending) && (
           <Button
             type="button"
-            disabled={busy && !recoveryPending}
+            disabled={busy && !loginPending}
             onClick={() => {
-              if ((locked.current || busy) && !recoveryPending) return;
+              if ((locked.current || busy) && !loginPending) return;
               submissionGeneration.current += 1;
               locked.current = false;
               setBusy(false);
@@ -522,9 +531,7 @@ function AccountLoginForm({
               setSameRequestRecovery(false);
               recoverySecretRequestId.current = null;
               setSecret('');
-              setMessage(
-                'Start a new sign-in. If you use email codes, request a fresh code before entering it.'
-              );
+              setMessage('Start a new sign-in. ' + freshEmailCodeHint);
             }}
           >
             Start over

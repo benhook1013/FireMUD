@@ -258,6 +258,12 @@ describe('App-owned first-invoice route', () => {
     expect(
       screen.getByText('Loading secure payment authentication.')
     ).toBeTruthy();
+    expect(
+      screen.queryByText(/Stripe authentication is unavailable/)
+    ).toBeNull();
+    expect(
+      screen.queryByRole('button', { name: 'Authorize first-invoice charge' })
+    ).toBeNull();
     fireEvent.click(
       screen.getByRole('button', { name: 'Check Account status' })
     );
@@ -505,6 +511,56 @@ describe('App-owned first-invoice route', () => {
     expect(login.mock.calls[1][0].email).toBe('josé@example.com');
   });
 
+  it('shows the first pending sign-in across route remount and recovers its original IDs', async () => {
+    const { api } = setupApp();
+    const login = vi.mocked(api.login);
+    let loseFirstReply!: () => void;
+    login.mockReturnValueOnce(
+      new Promise((_, reject) => {
+        loseFirstReply = () => reject(new AccountControlUiApiError(0));
+      })
+    );
+    const fillSignIn = () => {
+      fireEvent.change(screen.getByLabelText('Account email'), {
+        target: { value: 'owner@example.com' },
+      });
+      fireEvent.change(screen.getByLabelText('Primary authentication secret'), {
+        target: { value: 'fixture' },
+      });
+    };
+    window.history.replaceState({}, '', '/');
+    window.history.pushState({}, '', checkoutPath);
+    fillSignIn();
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await screen.findByText(/Signing in to Account. You can wait/);
+    window.history.back();
+    await waitFor(() =>
+      expect(screen.queryByLabelText('Account email')).toBeNull()
+    );
+    window.history.forward();
+    await screen.findByText(/Signing in to Account. You can wait/);
+    const pending = screen.getByRole<HTMLButtonElement>('button', {
+      name: 'Signing in',
+    });
+    expect(pending.disabled).toBe(true);
+    fireEvent.click(pending);
+    expect(login).toHaveBeenCalledOnce();
+
+    await act(async () => {
+      loseFirstReply();
+    });
+    await screen.findByText(/re-enter the same secret and select Sign in/);
+    fillSignIn();
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await screen.findByText('in_existing');
+    expect(login.mock.calls[1][0].requestId).toBe(
+      login.mock.calls[0][0].requestId
+    );
+    expect(login.mock.calls[1][0].callerContextId).toBe(
+      login.mock.calls[0][0].callerContextId
+    );
+  });
+
   it('keeps the fresh-code instruction when Start over cancels a pending recovery', async () => {
     const { api } = setupApp();
     const login = vi.mocked(api.login);
@@ -573,7 +629,7 @@ describe('App-owned first-invoice route', () => {
 
       expect(secret.value).toBe('');
       expect(screen.getByRole('status').textContent).toBe(
-        'The sign-in recovery window expired. Start a new sign-in. If you use email codes, request a fresh code before entering it.'
+        'The sign-in recovery window expired. Start a new sign-in. If you use email codes, request a fresh code in a connected text game client with a public world available: use WORLDS, then LOGIN <email>.'
       );
       expect(login).toHaveBeenCalledOnce();
       expect(login.mock.calls[0][0]).toMatchObject({
