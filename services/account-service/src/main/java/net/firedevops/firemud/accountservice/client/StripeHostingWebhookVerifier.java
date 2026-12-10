@@ -75,7 +75,7 @@ public final class StripeHostingWebhookVerifier {
     } catch (NumberFormatException | ArrayIndexOutOfBoundsException malformedHeader) {
       throw new SignatureVerificationException(
           "Malformed Stripe signature header", signatureHeader);
-    } catch (JsonParseException | UnsupportedOperationException malformed) {
+    } catch (JsonParseException | UnsupportedOperationException | IllegalStateException malformed) {
       throw new IllegalArgumentException("Verified Stripe event must be valid JSON");
     } catch (NullPointerException malformed) {
       // Gson represents a signed JSON null as Java null in the SDK's exact v1 parser.
