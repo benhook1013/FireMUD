@@ -335,7 +335,16 @@ public final class AccountControlUiIssuanceService {
         throw denied();
       }
       if ("REVOKING".equals(failed.status)) {
-        finishRevocation(failed, false);
+        try {
+          if (clock.millis() < failed.expiryMillis()) {
+            finishRevocation(failed, false);
+          }
+        } catch (RuntimeException cleanupFailure) {
+          // SQL already committed denial. Missing cleanup proof keeps the durable intent pending.
+          LOGGER.debug(
+              "Account control-ui revocation remains pending ({})",
+              cleanupFailure.getClass().getSimpleName());
+        }
       } else if (!java.util.List.of("FAILED", "REVOKED").contains(failed.status)) {
         throw denied();
       }

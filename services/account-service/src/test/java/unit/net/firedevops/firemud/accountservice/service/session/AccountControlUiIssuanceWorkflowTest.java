@@ -582,7 +582,7 @@ class AccountControlUiIssuanceWorkflowTest {
                   .issue(
                       fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
                       fixture.environment))
-          .isInstanceOf(IllegalStateException.class);
+          .isExactlyInstanceOf(AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
     }
 
     ArgumentCaptor<AccountControlUiIssuanceRepository.Stored> originalCaptor =
@@ -614,7 +614,7 @@ class AccountControlUiIssuanceWorkflowTest {
                   .issue(
                       fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
                       fixture.environment))
-          .isInstanceOf(IllegalStateException.class);
+          .isExactlyInstanceOf(AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
     }
 
     verify(fixture.operations).beginRecoveryFailure(original);
@@ -628,7 +628,28 @@ class AccountControlUiIssuanceWorkflowTest {
   }
 
   @Test
-  void expiredOriginalReturnsPermanentDenialOnlyAfterRevocationIsRetained() {
+  void expiredCleanupWindowDoesNotRecontactRegistryForDurablyDeniedRecovery() {
+    Fixture fixture = new Fixture(NOW.minusSeconds(1));
+    var original = fixture.existing();
+    var revoking = fixture.stored("REVOKING", original.recoveryExpiry, original.tokenHash);
+    when(fixture.operations.beginRecoveryFailure(original)).thenReturn(revoking);
+    var service = fixture.serviceAt(Instant.ofEpochMilli(revoking.expiryMillis()));
+
+    try (var ignored = fixture.withPeer(ISSUER)) {
+      assertThatThrownBy(() ->
+              service.issue(
+                  fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
+                  fixture.environment))
+          .isExactlyInstanceOf(AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
+    }
+
+    verify(fixture.operations).beginRecoveryFailure(original);
+    verify(fixture.operations, never()).finishRecoveryFailure(any(), any());
+    verifyNoInteractions(fixture.registry, fixture.primary, fixture.signers);
+  }
+
+  @Test
+  void expiredOriginalRetainsExactRevocationReceiptWhenAvailable() {
     Fixture fixture = new Fixture(NOW.minusSeconds(1));
     var original = fixture.existing();
     var revoking = fixture.stored("REVOKING", original.recoveryExpiry, original.tokenHash);
@@ -815,6 +836,10 @@ class AccountControlUiIssuanceWorkflowTest {
     }
 
     AccountControlUiIssuanceService service() {
+      return serviceAt(NOW);
+    }
+
+    AccountControlUiIssuanceService serviceAt(Instant now) {
       if (service == null) {
         service =
             new AccountControlUiIssuanceService(
@@ -827,7 +852,7 @@ class AccountControlUiIssuanceWorkflowTest {
                 registry,
                 actors,
                 transactions,
-                Clock.fixed(NOW, ZoneOffset.UTC),
+                Clock.fixed(now, ZoneOffset.UTC),
                 300_000L,
                 ISSUER);
       }

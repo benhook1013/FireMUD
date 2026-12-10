@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.verifyNoInteractions;
 
+import net.firedevops.firemud.accountservice.entity.AccountLifecycleState;
 import org.junit.jupiter.api.Test;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -22,6 +23,26 @@ class AccountControlUiAccountAuthorityTest {
       assertThat(actual.scopedRoles()).isEmpty();
       assertThat(source).isNotInstanceOf(AccountControlUiAuthority.class);
       verifyNoInteractions(f.drafts);
+    } finally {
+      TransactionSynchronizationManager.clear();
+    }
+  }
+
+  @Test
+  void knownInactiveAccountIsDeniedButInconsistentOwnerEvidenceIsUnavailable() throws Exception {
+    var f = new AccountControlUiAuthorityTest.AccountCaptureContext();
+    var source =
+        new AccountControlUiAccountAuthority(f.accounts, f.upstream, f.restrictions, f.dsl);
+    f.account.setLifecycleState(AccountLifecycleState.SECURITY_LOCKED);
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    try {
+      assertThatThrownBy(() -> source.captureAccount(f.id))
+          .isExactlyInstanceOf(AccountControlUiAccountAuthority.AccountRestrictionRefused.class);
+
+      f.account.setAccountUuidSourceNumericId(99L);
+      assertThatThrownBy(() -> source.captureAccount(f.id))
+          .isExactlyInstanceOf(IllegalStateException.class);
+      verifyNoInteractions(f.upstream, f.restrictions);
     } finally {
       TransactionSynchronizationManager.clear();
     }

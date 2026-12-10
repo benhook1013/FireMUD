@@ -70,8 +70,12 @@ public sealed class AccountControlUiAccountAuthority permits AccountControlUiAut
         || !authenticatedAccountId.equals(account.getAccountUuid())
         || !account.getId().equals(account.getAccountUuidSourceNumericId())
         || !AccountIdentityProvenance.isAccepted(account.getAccountUuidProvenance())
-        || account.getLifecycleState() != AccountLifecycleState.ACTIVE) {
+        || account.getLifecycleState() == null) {
       throw unavailable();
+    }
+    // A known lifecycle refusal follows the same owner-denial path as an access restriction.
+    if (account.getLifecycleState() != AccountLifecycleState.ACTIVE) {
+      throw new AccountRestrictionRefused();
     }
     var current =
         upstream.readCurrentIssuerAccountSources("firemud-account-service", authenticatedAccountId);
@@ -273,7 +277,7 @@ public sealed class AccountControlUiAccountAuthority permits AccountControlUiAut
     private static final long serialVersionUID = 1L;
 
     private AccountRestrictionRefused() {
-      super("Current Account access restriction refuses this credential");
+      super("Current Account authority refuses this credential");
     }
   }
 
