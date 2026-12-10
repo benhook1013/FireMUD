@@ -24,6 +24,7 @@ import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerati
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository.AuthorityScope;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository.IssuanceFence;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository.ScopeState;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
@@ -124,7 +125,13 @@ public final class AccountRecentReauthenticationService {
                             attempt.evidence.evidenceId(),
                             actor.accountId(),
                             request.creationOperationId);
-                    bind.accept(evidence);
+                    try {
+                      bind.accept(evidence);
+                    } catch (SignedSuccessAlreadyRetained refused) {
+                      // Waiting for signed intake must not disguise expiry as billing conflict.
+                      actors.requireCurrentOriginalToken(actor);
+                      throw refused;
+                    }
                     Instant validatedAt = requireCurrentEvidence(evidence);
                     if (!validatedAt.isBefore(evidence.billingContext().invoiceExpiresAt())) {
                       throw unavailable();

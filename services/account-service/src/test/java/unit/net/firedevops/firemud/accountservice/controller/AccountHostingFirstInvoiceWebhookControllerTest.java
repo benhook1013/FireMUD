@@ -65,16 +65,18 @@ class AccountHostingFirstInvoiceWebhookControllerTest {
     verify(payments).completeSigned("{}", "t=1,v1=controlled");
   }
 
-  @Test
-  void unresolvedCompletionWithoutLocalRequestIdIsNotAcknowledgedAsProcessed() throws Exception {
+  @ParameterizedTest
+  @ValueSource(strings = {"RECONCILING", "UNRECOGNIZED_OWNER_STATE"})
+  void unresolvedCompletionWithoutLocalRequestIdIsNotAcknowledgedAsProcessed(String state)
+      throws Exception {
     var payments = mock(AccountHostingFirstInvoicePaymentService.class);
     when(payments.completeSigned("{}", "t=1,v1=controlled"))
-        .thenReturn(new AccountHostingFirstInvoicePaymentService.Completion("RECONCILING", null));
+        .thenReturn(new AccountHostingFirstInvoicePaymentService.Completion(state, null));
     var result =
         new AccountHostingFirstInvoiceWebhookController(payments)
             .receive(request("{}".getBytes(StandardCharsets.UTF_8)));
     assertThat(result.getStatusCode().value()).isEqualTo(503);
-    assertThat(result.getBody().state()).isEqualTo("RECONCILING");
+    assertThat(result.getBody().state()).isEqualTo(state);
     assertThat(result.getHeaders().getCacheControl()).isEqualTo("no-store");
   }
 

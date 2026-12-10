@@ -568,6 +568,21 @@ class AccountRecentReauthenticationReplayTest {
         .isInstanceOf(AccountRecentReauthenticationService.IdempotencyConflictException.class);
     verify(bind, times(1)).accept(any());
     verifyNoInteractions(bound.primary);
+
+    var signedIntake =
+        new net.firedevops.firemud.accountservice.repository
+            .AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained();
+    org.mockito.Mockito.doThrow(signedIntake).when(bind).accept(bound.evidence);
+    assertThatThrownBy(() ->
+            bound.service.reauthenticateAndBindBilling(
+                exactRequest, actors, "controlled-bearer", effective -> {}, bind))
+        .isSameAs(signedIntake);
+    var expired = mock(AccountControlUiActorService.OriginalAccountBearerTimeRefused.class);
+    org.mockito.Mockito.doThrow(expired).when(actors).requireCurrentOriginalToken(actor);
+    assertThatThrownBy(() ->
+            bound.service.reauthenticateAndBindBilling(
+                exactRequest, actors, "controlled-bearer", effective -> {}, bind))
+        .isSameAs(expired);
   }
 
   private static byte[] credentialFrame(byte[] payload) {

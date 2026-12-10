@@ -1662,8 +1662,13 @@ public final class CanonicalHostingSubscriptionTestFixture {
                 RequestOptions options,
                 ApiMode mode)
                 throws StripeException {
-              StripeResponseGetter selected =
-                  path.startsWith("/v1/subscriptions/") ? transport : checkoutTransport;
+              StripeResponseGetter selected = checkoutTransport;
+              if (path.startsWith("/v1/subscriptions/")) {
+                if (!path.equals("/v1/subscriptions/" + providerId)) {
+                  throw new AssertionError("Unexpected subscription path in isolated receiving");
+                }
+                selected = transport;
+              }
               return selected.request(address, method, path, params, type, options, mode);
             }
 

@@ -41,6 +41,7 @@ import org.jooq.Record;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
@@ -458,10 +459,14 @@ class AccountControlUiIssuanceWorkflowTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void candidateBindingPreservesCurrentnessDenialWithoutMaskingSignerFailure(
-      boolean failAfterCallback) throws Exception {
+  @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+  void candidateBindingPreservesTypedDenialWithoutMaskingSignerFailure(
+      boolean expireAfterSealing, boolean failAfterCallback) throws Exception {
     Fixture fixture = new Fixture(NOW.plusSeconds(60));
+    var now = new AtomicReference<>(NOW);
+    var clock = mock(Clock.class);
+    when(clock.instant()).thenAnswer(call -> now.get());
+    fixture.serviceAt(clock);
     var source = fixture.accountSource();
     var changedSource = fixture.accountSource();
     when(changedSource.evidence()).thenReturn(new byte[] {2});
@@ -491,7 +496,14 @@ class AccountControlUiIssuanceWorkflowTest {
     when(fixture.cryptography.requestDigest(anyString(), any(byte[].class)))
         .thenReturn("account-request-digest");
     when(fixture.cryptography.seal(any(byte[].class), any(byte[].class), any(Instant.class)))
-        .thenReturn(new byte[] {8});
+        .thenAnswer(call -> {
+          if (expireAfterSealing) now.set(fixture.recoveryExpiry);
+          return new byte[] {8};
+        });
+    if (expireAfterSealing && !failAfterCallback) {
+      var failed = fixture.storedAccount("FAILED", fixture.recoveryExpiry, null);
+      when(fixture.operations.beginRecoveryFailure(prepared)).thenReturn(failed);
+    }
     var authenticated = mock(AccountServiceImpl.ControlUiPrimaryIdentity.class);
     when(authenticated.accountId()).thenReturn(fixture.account);
     when(fixture.primary.authenticateControlUiPrimaryIdentity(
@@ -528,7 +540,11 @@ class AccountControlUiIssuanceWorkflowTest {
       }
     }
     verify(fixture.operations, never()).bindCandidate(any(), anyString(), any(), any(), any());
-    verify(fixture.operations, never()).beginRecoveryFailure(any());
+    if (expireAfterSealing && !failAfterCallback) {
+      verify(fixture.operations).beginRecoveryFailure(prepared);
+    } else {
+      verify(fixture.operations, never()).beginRecoveryFailure(any());
+    }
     verifyNoInteractions(fixture.registry);
   }
 
@@ -1099,6 +1115,10 @@ class AccountControlUiIssuanceWorkflowTest {
     }
 
     AccountControlUiIssuanceService serviceAt(Instant now) {
+      return serviceAt(Clock.fixed(now, ZoneOffset.UTC));
+    }
+
+    AccountControlUiIssuanceService serviceAt(Clock clock) {
       if (service == null) {
         service =
             new AccountControlUiIssuanceService(
@@ -1112,7 +1132,7 @@ class AccountControlUiIssuanceWorkflowTest {
                 registry,
                 actors,
                 transactions,
-                Clock.fixed(now, ZoneOffset.UTC),
+                clock,
                 300_000L,
                 ISSUER);
       }

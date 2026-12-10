@@ -8,7 +8,7 @@ import java.util.Arrays;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAuthority;
 import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository;
@@ -259,7 +259,7 @@ public final class AccountControlUiIssuanceService {
         if (!Arrays.equals(original.claims, AccountControlUiAuthority.canonical(spec.claims()))) {
           throw denied();
         }
-        var bindingDenied = new AtomicBoolean();
+        var bindingDenied = new AtomicReference<RuntimeException>();
         signers.sign(
             preparation.signer,
             spec,
@@ -280,15 +280,14 @@ public final class AccountControlUiIssuanceService {
                       stillCurrent.stored, tokenHash, encrypted, binding, stillCurrent.signer);
                   return null;
                 });
-              } catch (PermanentRecoveryDenialException denial) {
+              } catch (PermanentRecoveryDenialException | RecoveryLost denial) {
                 // The transaction has rolled back. Carry only the typed result out of the
                 // signer callback; the signer's own failures must still propagate unchanged.
-                bindingDenied.set(true);
+                bindingDenied.set(denial);
               }
             });
-        if (bindingDenied.get()) {
-          throw new PermanentRecoveryDenialException();
-        }
+        var denial = bindingDenied.get();
+        if (denial != null) throw denial;
       }
       var candidate = transaction.execute(ignored -> current(original, environment).stored);
       if (candidate == null) {

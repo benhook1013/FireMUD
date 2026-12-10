@@ -37,7 +37,8 @@ class AccountCheckoutHttpClientTlsTest {
       "/billing/hosting/subscriptions/" + SUBSCRIPTION_ID + "/first-invoice";
   private static final String WEBHOOK_PATH = "/billing/hosting/webhook";
   private static final byte[] JSON_RESPONSE =
-      "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+      ("{\"subscriptionId\":\"" + SUBSCRIPTION_ID + "\",\"state\":\"AWAITING_PAYMENT\"}")
+          .getBytes(StandardCharsets.UTF_8);
 
   @TempDir static Path temporaryDirectory;
   private static LoopbackMtlsTestPki.Pki pki;
@@ -403,36 +404,66 @@ class AccountCheckoutHttpClientTlsTest {
   }
 
   @ParameterizedTest
-  @MethodSource("successfulResponsesMissingOwnerResult")
-  void reportsMissingConfirmationResultAsUncertainWithoutRetry(int status, String rawBody)
+  @MethodSource("ownerResultResponses")
+  void checksExactOwnerResultWithoutRetry(
+      HttpMethod method, String suffix, int upstreamStatus, String rawBody, int expectedStatus)
       throws Exception {
     var captured = new AtomicReference<CapturedRequest>();
-    AtomicInteger requests =
-        startServer(status, rawBody.getBytes(StandardCharsets.UTF_8), captured);
+    byte[] body = rawBody.getBytes(StandardCharsets.UTF_8);
+    AtomicInteger requests = startServer(upstreamStatus, body, captured);
     client = newClient(pki.caCertificate(), server.port());
     HttpHeaders headers = authorizationHeaders();
     headers.setContentType(MediaType.APPLICATION_JSON);
     var response =
         client
             .forward(
-                HttpMethod.POST,
-                SUBSCRIPTION_PATH + "/confirm",
+                method,
+                SUBSCRIPTION_PATH + suffix,
                 headers,
-                "{}".getBytes(StandardCharsets.UTF_8))
+                method == HttpMethod.GET ? new byte[0] : "{}".getBytes(StandardCharsets.UTF_8))
             .block(Duration.ofSeconds(8));
     assertThat(response).isNotNull();
-    assertThat(response.status()).isEqualTo(HttpStatus.BAD_GATEWAY);
-    assertThat(response.body()).isEmpty();
+    assertThat(response.status().value()).isEqualTo(expectedStatus);
+    assertThat(response.body()).isEqualTo(expectedStatus == 200 ? body : new byte[0]);
     assertThat(requests).hasValue(1);
   }
 
-  private static Stream<Arguments> successfulResponsesMissingOwnerResult() {
+  private static Stream<Arguments> ownerResultResponses() {
     return Stream.of(
-        Arguments.of(200, ""),
-        Arguments.of(200, " "),
-        Arguments.of(200, "{}"),
-        Arguments.of(204, ""),
-        Arguments.of(205, ""));
+        Arguments.of(HttpMethod.POST, "/confirm", 200, "", 502),
+        Arguments.of(HttpMethod.POST, "/confirm", 200, " ", 502),
+        Arguments.of(HttpMethod.POST, "/confirm", 200, "{}", 502),
+        Arguments.of(HttpMethod.POST, "/confirm", 204, "", 502),
+        Arguments.of(HttpMethod.POST, "/confirm", 205, "", 502),
+        Arguments.of(HttpMethod.POST, "/confirm", 200, "{\"clientSecret\":null}", 502),
+        Arguments.of(HttpMethod.POST, "/confirm", 200, "{\"status\":\"requires_action\"}", 502),
+        Arguments.of(
+            HttpMethod.POST,
+            "/renew",
+            200,
+            "{\"status\":\"AUTHORIZED_NOT_CONFIRMED\",\"clientSecret\":\"unusable fixture\"}",
+            502),
+        Arguments.of(
+            HttpMethod.POST,
+            "/renew",
+            200,
+            "{\"status\":\"AUTHORIZED_NOT_CONFIRMED\",\"clientSecret\":null}",
+            200),
+        Arguments.of(
+            HttpMethod.POST,
+            "/confirm",
+            200,
+            "{\"status\":\"requires_action\",\"clientSecret\":\"fixture browser handoff\"}",
+            200),
+        Arguments.of(HttpMethod.POST, "/reauthenticate", 200, "{\"evidenceId\":null}", 502),
+        Arguments.of(
+            HttpMethod.POST,
+            "/reauthenticate",
+            200,
+            "{\"evidenceId\":\"e40c6b26-93d2-4e8a-94f5-5f243717720a\"}",
+            200),
+        Arguments.of(
+            HttpMethod.GET, "", 200, "{\"subscriptionId\":\"" + SUBSCRIPTION_ID + "\"}", 502));
   }
 
   @ParameterizedTest

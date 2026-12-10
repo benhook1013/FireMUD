@@ -348,11 +348,13 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         String authorizationPath = path + "/confirm";
         Map<String, Object> authorization = consent;
         if (preRowRenewal) {
-          assertThat(
-                  JSON.readTree(receiving.request("GET", path, bearer, null).body())
-                      .path("confirmationRequestId")
-                      .isNull())
-              .isTrue();
+          var recoveredResponse = receiving.request("GET", path, bearer, null);
+          assertThat(recoveredResponse.statusCode()).isEqualTo(200);
+          JsonNode recovered = JSON.readTree(recoveredResponse.body());
+          assertThat(recovered.path("confirmationRequestId").isNull()).isTrue();
+          UUID recoveredOriginal =
+              UUID.fromString(recovered.path("preRowOriginalRequestId").asText());
+          assertThat(recoveredOriginal).isEqualTo(confirmation);
           UUID renewal = UUID.randomUUID();
           var renewalProof =
               receiving.request(
@@ -360,10 +362,11 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
                   path + "/reauthenticate",
                   bearer,
                   billingReauthentication(
-                      tuple, confirmation, renewal, "PRE_ROW_RENEWAL", account.getEmail()));
+                      tuple, recoveredOriginal, renewal, "PRE_ROW_RENEWAL", account.getEmail()));
           assertThat(renewalProof.statusCode()).isEqualTo(200);
           authorizationPath = path + "/renew";
           authorization = new HashMap<>(consent);
+          authorization.put("requestId", recoveredOriginal);
           authorization.put("authorizationRequestId", renewal);
           authorization.put("expectedAuthorizationVersion", 0L);
           authorization.put(
@@ -436,8 +439,19 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
                     .path("state")
                     .asText())
             .isEqualTo("COMMITTED");
-        assertThat(receiving.rawWebhook(success.payload(), success.signature()).statusCode())
-            .isEqualTo(200);
+        // Gateway intentionally returns only terminal state, never the internal request ID.
+        String receiptSql =
+            "SELECT request_id, xmin::text AS row_xmin FROM subscription_first_invoice_completions"
+                + " WHERE subscription_id = ?";
+        var exactCompletion =
+            source.dsl.fetchSingle(receiptSql, hosting.creation().subscriptionId());
+        assertThat(exactCompletion.get("request_id", UUID.class)).isEqualTo(confirmation);
+        var replayCompletion = receiving.rawWebhook(success.payload(), success.signature());
+        assertThat(replayCompletion.statusCode()).isEqualTo(200);
+        assertThat(JSON.readTree(replayCompletion.body()))
+            .isEqualTo(JSON.readTree("{\"state\":\"COMMITTED\"}"));
+        assertThat(source.dsl.fetchSingle(receiptSql, hosting.creation().subscriptionId()))
+            .isEqualTo(exactCompletion);
         assertThat(
                 source
                     .dsl
@@ -838,15 +852,27 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
       if (browser != null) browser.close();
       if (gatewayHttps != null) gatewayHttps.disposeNow();
       if (gateway != null) gateway.close();
-      if (grpc != null) {
-        grpc.shutdownNow();
-        grpc.awaitTermination(5, TimeUnit.SECONDS);
+      // Attempt the remaining cleanup after gRPC, suppressing any secondary cleanup failure.
+      try (AutoCloseable closeAccount =
+              () -> {
+                if (account != null) account.close();
+              };
+          AutoCloseable destroyTomcat =
+              () -> {
+                if (tomcat != null) tomcat.destroy();
+              };
+          AutoCloseable stopTomcat =
+              () -> {
+                if (tomcat != null) tomcat.stop();
+              }) {
+        if (grpc != null) {
+          grpc.shutdownNow();
+          grpc.awaitTermination(5, TimeUnit.SECONDS);
+        }
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        throw interrupted;
       }
-      if (tomcat != null) {
-        tomcat.stop();
-        tomcat.destroy();
-      }
-      if (account != null) account.close();
     }
   }
 

@@ -197,10 +197,11 @@ public final class AccountCheckoutGatewayController {
     if (!HttpMethod.GET.equals(exchange.getRequest().getMethod())) {
       return Mono.just(jsonResponse(HttpStatus.METHOD_NOT_ALLOWED, errorJson("ERROR")));
     }
-    if (!isSecureRequest(exchange) || hasQuery(exchange) || !canonicalUuid(subscriptionId)) {
+    UUID subscription = fullUuidOrNull(subscriptionId);
+    if (!isSecureRequest(exchange) || hasQuery(exchange) || subscription == null) {
       return Mono.just(jsonResponse(HttpStatus.BAD_REQUEST, errorJson("ERROR")));
     }
-    return forward(exchange, HttpMethod.GET, firstInvoicePath(subscriptionId));
+    return forward(exchange, HttpMethod.GET, firstInvoicePath(subscription));
   }
 
   @PostMapping("/billing/hosting/subscriptions/{subscriptionId}/first-invoice/reauthenticate")
@@ -243,14 +244,15 @@ public final class AccountCheckoutGatewayController {
 
   private Mono<ResponseEntity<byte[]>> postSubscriptionAction(
       String subscriptionId, ServerWebExchange exchange, String action) {
-    if (!isSecureRequest(exchange) || hasQuery(exchange) || !canonicalUuid(subscriptionId)) {
+    UUID subscription = fullUuidOrNull(subscriptionId);
+    if (!isSecureRequest(exchange) || hasQuery(exchange) || subscription == null) {
       return Mono.just(jsonResponse(HttpStatus.BAD_REQUEST, errorJson("ERROR")));
     }
     String contentType = oneHeader(exchange.getRequest().getHeaders(), HttpHeaders.CONTENT_TYPE);
     if (!isJsonContentType(contentType)) {
       return Mono.just(jsonResponse(HttpStatus.UNSUPPORTED_MEDIA_TYPE, errorJson("ERROR")));
     }
-    String path = firstInvoicePath(subscriptionId) + "/" + action;
+    String path = firstInvoicePath(subscription) + "/" + action;
     return forward(exchange, HttpMethod.POST, path);
   }
 
@@ -333,21 +335,25 @@ public final class AccountCheckoutGatewayController {
   }
 
   private static UUID parseUuid(String value) {
-    if (!canonicalUuid(value)) throw new IllegalArgumentException("Canonical UUID required");
-    return UUID.fromString(value);
+    UUID parsed = fullUuidOrNull(value);
+    if (parsed == null) throw new IllegalArgumentException("Full non-nil UUID required");
+    return parsed;
   }
 
-  private static boolean canonicalUuid(String value) {
-    if (value == null) return false;
+  private static UUID fullUuidOrNull(String value) {
+    if (value == null) return null;
     try {
       UUID parsed = UUID.fromString(value);
-      return !parsed.equals(new UUID(0L, 0L)) && parsed.toString().equals(value);
+      // UUID.fromString also normalizes shortened groups, which are not a public spelling.
+      return !parsed.equals(new UUID(0L, 0L)) && parsed.toString().equalsIgnoreCase(value)
+          ? parsed
+          : null;
     } catch (IllegalArgumentException malformed) {
-      return false;
+      return null;
     }
   }
 
-  private static String firstInvoicePath(String subscriptionId) {
+  private static String firstInvoicePath(UUID subscriptionId) {
     return "/billing/hosting/subscriptions/" + subscriptionId + "/first-invoice";
   }
 

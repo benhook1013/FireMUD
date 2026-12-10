@@ -8,6 +8,8 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
 import java.util.regex.Pattern;
 import javax.net.ssl.SSLParameters;
 import net.firedevops.firemud.springcloudgateway.config.AccountCheckoutReceivingProperties;
@@ -37,6 +39,20 @@ public final class AccountCheckoutHttpClient {
               + "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
               + "/first-invoice(?:/(?:reauthenticate|confirm|renew))?");
   private static final int MAX_ERROR_RESPONSE_BYTES = 1024;
+  private static final Set<String> OWNER_STATES =
+      Set.of(
+          "AWAITING_PAYMENT",
+          "COMMITTED",
+          "CANCELED",
+          "RECONCILING",
+          "OPERATOR_RECONCILIATION_REQUIRED");
+  private static final Set<String> NON_SCA_HANDOFF_STATES =
+      Set.of(
+          "processing",
+          "succeeded",
+          "requires_confirmation",
+          "requires_payment_method",
+          "AUTHORIZED_NOT_CONFIRMED");
   private static final JsonMapper ERROR_JSON =
       JsonMapper.builder()
           .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
@@ -196,19 +212,45 @@ public final class AccountCheckoutHttpClient {
     }
     return responseBody
         .map(body ->
-            ownerResult(body)
+            ownerResult(method, path, body)
                 ? new ForwardedResponse(status, contentType, body)
                 : ForwardedResponse.gatewayError())
         .defaultIfEmpty(ForwardedResponse.gatewayError());
   }
 
-  // Owner success requires a result object. Never retry an operation whose
-  // upstream action might have completed before its result was lost.
-  private static boolean ownerResult(byte[] body) {
+  // Confirm the route's result discriminator and handoff boundary; Account
+  // still owns payment, expiry and reconciliation decisions. No retry can
+  // follow a missing result because the upstream operation may have committed.
+  private static boolean ownerResult(HttpMethod method, String path, byte[] body) {
     if (body.length == 0) return false;
     try {
       JsonNode result = ERROR_JSON.readTree(body);
-      return result != null && result.isObject() && !result.isEmpty();
+      if (result == null || !result.isObject()) return false;
+      if (HttpMethod.GET.equals(method)) {
+        String state = result.path("state").textValue();
+        String subscription = result.path("subscriptionId").textValue();
+        return state != null
+            && OWNER_STATES.contains(state)
+            && subscription != null
+            && path.equals("/billing/hosting/subscriptions/" + subscription + "/first-invoice")
+            && !result.has("clientSecret");
+      }
+      if (path.endsWith("/reauthenticate")) {
+        String evidence = result.path("evidenceId").textValue();
+        if (result.size() != 1 || evidence == null) return false;
+        UUID id = UUID.fromString(evidence);
+        return !id.equals(new UUID(0L, 0L)) && id.toString().equalsIgnoreCase(evidence);
+      }
+      String status = result.path("status").textValue();
+      JsonNode clientSecret = result.get("clientSecret");
+      if (result.size() != (clientSecret == null ? 1 : 2) || status == null) return false;
+      if ("requires_action".equals(status)) {
+        return clientSecret != null
+            && clientSecret.isTextual()
+            && !clientSecret.textValue().isBlank();
+      }
+      return NON_SCA_HANDOFF_STATES.contains(status)
+          && (clientSecret == null || clientSecret.isNull());
     } catch (RuntimeException invalid) {
       return false;
     }
