@@ -14,11 +14,13 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.sql.DataSource;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.Observation;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecyclePolicy;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecyclePolicy.RecoveryTiming;
@@ -27,6 +29,7 @@ import net.firedevops.firemud.accountservice.repository.AccountHostingSubscripti
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProvisioningClaim;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ReconciliationLimits;
 import net.firedevops.firemud.accountservice.repository.AccountSubscriptionIntentRepository.FenceRejectedException;
+import net.firedevops.firemud.accountservice.repository.StripeEventInboxRecord;
 import net.firedevops.firemud.accountservice.repository.StripeEventInboxRepository;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterAll;
@@ -1019,6 +1022,126 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
                     "SELECT count(*) FROM subscription_first_invoice_success_evidence",
                     Integer.class))
         .isEqualTo(1);
+  }
+
+  @Test
+  void operatorRecoveryFindsRetainedIntakeOnlyAfterExactInvoiceMapping(@TempDir Path custodyRoot)
+      throws com.stripe.exception.SignatureVerificationException {
+    var fixture = fixture(custodyRoot);
+    var early =
+        CanonicalHostingSubscriptionTestFixture.verifiedFirstInvoiceSuccessBeforeCapture(
+            fixture, true);
+    var unrelated =
+        CanonicalHostingSubscriptionTestFixture.verifiedFirstInvoiceSuccessBeforeCapture(
+            fixture, false);
+    var inbox = new StripeEventInboxRepository(fixture.dsl());
+    var original = fixture.transaction().execute(status -> inbox.retainOrReplay(early));
+    fixture.transaction().executeWithoutResult(status -> inbox.retainOrReplay(unrelated));
+
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject(
+                    """
+                    SELECT count(*)
+                    FROM pg_proc p
+                    CROSS JOIN LATERAL aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+                    WHERE p.oid = 'account_first_invoice_operator_recovery(text,integer)'::regprocedure
+                      AND a.grantee = 0 AND a.privilege_type = 'EXECUTE'
+                    """,
+                    Integer.class))
+        .isZero();
+    assertThatThrownBy(() -> operatorRecoveryEventIds(fixture, null, 65))
+        .rootCause()
+        .isInstanceOfSatisfying(
+            PSQLException.class, failure -> assertThat(failure.getSQLState()).isEqualTo("22023"));
+    assertThat(operatorRecoveryEventIds(fixture, null, 2)).isEmpty();
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject(
+                    "SELECT next_event_id FROM account_first_invoice_operator_recovery(NULL, 1)",
+                    String.class))
+        .isEqualTo(early.providerEventId());
+
+    var invoice = fixture.awaitFirstInvoice().invoice();
+    fixture.transaction().executeWithoutResult(status -> inbox.retainOrReplay(early));
+    assertThat(operatorRecoveryEventIds(fixture, null, 2)).containsExactly(early.providerEventId());
+    assertThat(operatorRecoveryEventIds(fixture, early.providerEventId(), 1)).isEmpty();
+    assertOperatorRecoveryBinding(fixture, invoice, original);
+  }
+
+  @Test
+  void operatorRecoveryPreservesFirstReceiptThatPredatesConsent(@TempDir Path custodyRoot)
+      throws com.stripe.exception.SignatureVerificationException {
+    var fixture = fixture(custodyRoot);
+    var checkout = fixture.awaitFirstInvoice();
+    fixture.clock().advance(Duration.ofSeconds(-30));
+    var early = checkout.unconfirmedSignedSuccess();
+    var first = checkout.verifier().verify(early.payload(), early.signature());
+    fixture.clock().advance(Duration.ofSeconds(30));
+    checkout.authorize(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+
+    var inbox = new StripeEventInboxRepository(fixture.dsl());
+    var retained = fixture.transaction().execute(status -> inbox.retainOrReplay(first));
+    var redelivery = checkout.signWebhookPayload(early.payload());
+    var verifiedAgain = checkout.verifier().verify(redelivery.payload(), redelivery.signature());
+    assertThat(verifiedAgain.receivedAt()).isAfter(first.receivedAt());
+    fixture.transaction().executeWithoutResult(status -> inbox.retainOrReplay(verifiedAgain));
+
+    assertThat(operatorRecoveryEventIds(fixture, null, 2)).containsExactly(first.providerEventId());
+    assertOperatorRecoveryBinding(fixture, checkout.invoice(), retained);
+  }
+
+  private static List<String> operatorRecoveryEventIds(
+      CanonicalHostingSubscriptionTestFixture.Fixture fixture, String after, int pageSize) {
+    return fixture
+        .jdbc()
+        .queryForList(
+            """
+            SELECT item->>'providerEventId'
+            FROM account_first_invoice_operator_recovery(?, ?) page
+            CROSS JOIN LATERAL jsonb_array_elements(page.items) item
+            """,
+            String.class,
+            after,
+            pageSize);
+  }
+
+  private static void assertOperatorRecoveryBinding(
+      CanonicalHostingSubscriptionTestFixture.Fixture fixture,
+      AccountHostingFirstInvoicePayment invoice,
+      StripeEventInboxRecord original) {
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject(
+                    """
+                    SELECT item->>'eventPayloadDigest' = ?
+                        AND (item->>'receivedAt')::timestamptz = ?
+                        AND (item->>'subscriptionId')::uuid = ?
+                        AND (item->>'creationRequestId')::uuid = ?
+                        AND item->>'tupleDigest' = ?
+                        AND item->>'disposition' = 'RECONCILIATION_REQUIRED'
+                    FROM account_first_invoice_operator_recovery(NULL, 64) page
+                    CROSS JOIN LATERAL jsonb_array_elements(page.items) item
+                    WHERE item->>'providerEventId' = ?
+                    """,
+                    Boolean.class,
+                    original.payloadSha256(),
+                    OffsetDateTime.ofInstant(original.receivedAt(), ZoneOffset.UTC),
+                    invoice.subscriptionId(),
+                    invoice.creationRequestId(),
+                    invoice.digest(),
+                    original.providerEventId()))
+        .isTrue();
+    assertThat(
+            fixture
+                .jdbc()
+                .queryForObject(
+                    "SELECT count(*) FROM subscription_first_invoice_success_evidence",
+                    Integer.class))
+        .isZero();
   }
 
   private static void assertClaimedWithoutInvoice(
