@@ -6,6 +6,7 @@ import {
   useState,
   useSyncExternalStore,
   type FormEvent,
+  type Ref,
 } from 'react';
 import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
@@ -131,15 +132,19 @@ function ActiveAccountCheckoutRoute({
     () => null
   );
   const previousIdentity = useRef<string | null>(session?.identity ?? null);
+  const heading = useRef<HTMLHeadingElement>(null);
   const [signoutNotice, setSignoutNotice] = useState('');
 
   useLayoutEffect(() => {
     const nextIdentity = session?.identity ?? null;
     if (previousIdentity.current !== nextIdentity) {
+      const changedView =
+        (previousIdentity.current === null) !== (nextIdentity === null);
       // A cache belongs to one memory-only authority identity. Clear it before
       // the next route's passive query effects can run.
       queryClient.clear();
       previousIdentity.current = nextIdentity;
+      if (changedView) heading.current?.focus();
     }
   }, [queryClient, session?.identity]);
 
@@ -149,6 +154,7 @@ function ActiveAccountCheckoutRoute({
         api={api}
         sessionStore={sessionStore}
         notice={signoutNotice}
+        headingRef={heading}
         onSignedIn={() => setSignoutNotice('')}
       />
     );
@@ -163,7 +169,7 @@ function ActiveAccountCheckoutRoute({
           sx={{ alignItems: 'center', justifyContent: 'space-between' }}
         >
           <Box>
-            <Typography variant="h4" component="h1">
+            <Typography variant="h4" component="h1" tabIndex={-1} ref={heading}>
               Hosting checkout
             </Typography>
             <Typography variant="body2" color="text.secondary">
@@ -319,6 +325,7 @@ interface LoginFormProps {
   api: AccountControlUiApi;
   sessionStore: ControlUiSessionStore;
   notice: string;
+  headingRef: Ref<HTMLHeadingElement>;
   onSignedIn: () => void;
 }
 
@@ -326,6 +333,7 @@ function AccountLoginForm({
   api,
   sessionStore,
   notice,
+  headingRef,
   onSignedIn,
 }: LoginFormProps) {
   const [email, setEmail] = useState('');
@@ -334,6 +342,9 @@ function AccountLoginForm({
   const [message, setMessage] = useState('');
   const [definitiveDenial, setDefinitiveDenial] = useState(false);
   const [sameRequestRecovery, setSameRequestRecovery] = useState(false);
+  const [rateLimitedRecoveryId, setRateLimitedRecoveryId] = useState<
+    string | null
+  >(null);
   const canRetrySignIn = useSyncExternalStore(
     sessionStore.subscribe,
     () => sessionStore.canRetrySignIn(email.trim()),
@@ -359,15 +370,21 @@ function AccountLoginForm({
     sessionStore.isLoginRecoveryPending,
     () => false
   );
+  const rateLimitedRecovery =
+    rateLimitedRecoveryId !== null &&
+    rateLimitedRecoveryId ===
+      sessionStore.getLoginRecoveryRequestId(email.trim());
   const visibleMessage = loginPending
     ? recoveryPending
       ? 'Recovering the original sign-in. You can wait or start over.'
       : 'Signing in to Account. You can wait or start over.'
-    : canRetrySignIn || (!email.trim() && hasLoginRecovery)
-      ? retrySignInInstruction
-      : sameRequestRecovery || hasExpiredLoginRecovery
-        ? expiredSignInInstruction
-        : message;
+    : rateLimitedRecovery
+      ? 'Account rate-limited this sign-in. Wait and re-enter the same secret or code before the recovery window expires.'
+      : canRetrySignIn || (!email.trim() && hasLoginRecovery)
+        ? retrySignInInstruction
+        : sameRequestRecovery || hasExpiredLoginRecovery
+          ? expiredSignInInstruction
+          : message;
   const locked = useRef(false);
   const submissionGeneration = useRef(0);
   const recoverySecretRequestId = useRef<string | null>(null);
@@ -391,6 +408,7 @@ function AccountLoginForm({
     setBusy(true);
     setMessage('');
     setDefinitiveDenial(false);
+    setRateLimitedRecoveryId(null);
     setSameRequestRecovery(false);
     const credentials: ControlUiCredentials = {
       email: email.trim(),
@@ -403,7 +421,17 @@ function AccountLoginForm({
       if (generation === submissionGeneration.current) onSignedIn();
     } catch (error) {
       if (generation !== submissionGeneration.current) return;
+      const currentRecoveryId = sessionStore.getLoginRecoveryRequestId(
+        credentials.email
+      );
       if (
+        error instanceof AccountControlUiApiError &&
+        error.status === 429 &&
+        currentRecoveryId !== null
+      ) {
+        setRateLimitedRecoveryId(currentRecoveryId);
+        setSameRequestRecovery(true);
+      } else if (
         error instanceof ControlUiSessionError &&
         error.code === 'SESSION_REPLACED'
       ) {
@@ -445,7 +473,7 @@ function AccountLoginForm({
         spacing={2}
         onSubmit={(event) => void submit(event)}
       >
-        <Typography variant="h4" component="h1">
+        <Typography variant="h4" component="h1" tabIndex={-1} ref={headingRef}>
           Sign in to Account
         </Typography>
         <Typography>
@@ -529,6 +557,7 @@ function AccountLoginForm({
               setBusy(false);
               sessionStore.discardLoginRecovery();
               setSameRequestRecovery(false);
+              setRateLimitedRecoveryId(null);
               recoverySecretRequestId.current = null;
               setSecret('');
               setMessage('Start a new sign-in. ' + freshEmailCodeHint);
