@@ -349,11 +349,12 @@ public final class AccountControlUiIssuanceService {
   @Scheduled(
       fixedDelayString = "${firemud.account.checkout-receiving.revocation-retry-interval-ms:5000}")
   public synchronized void retryDurableRevocation() {
+    UUID after = revocationCursor;
     try {
       var pending =
           transaction.execute(ignored -> {
             operations.boundRevocationMaintenanceQueries();
-            return operations.nextDurableRevocation(revocationCursor, clock.millis());
+            return operations.nextDurableRevocation(after, clock.millis());
           });
       if (pending == null) {
         revocationCursor = null;
