@@ -135,6 +135,8 @@ describe('owner first-invoice checkout', () => {
   it.each([false, true])(
     'retains a payment-method refusal without retrying (closed: %s)',
     async (closed) => {
+      // Only the manual check can add a read after the refusal refresh.
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
       const { client, stripe, setCurrent } = setup();
       const reply = deferred<{ status: string; clientSecret: string | null }>();
       client.confirm.mockReturnValue(reply.promise);
@@ -176,11 +178,15 @@ describe('owner first-invoice checkout', () => {
           name: /Resume exact confirmation|Authorize first-invoice charge/,
         })
       ).toBeNull();
-      fireEvent.click(
-        screen.getByRole('button', { name: 'Check Account status' })
-      );
+      const statusButton = screen.getByRole<HTMLButtonElement>('button', {
+        name: 'Check Account status',
+      });
+      await waitFor(() => expect(client.read).toHaveBeenCalledTimes(3));
+      await waitFor(() => expect(statusButton.disabled).toBe(false));
+      const readsBeforeClick = client.read.mock.calls.length;
+      fireEvent.click(statusButton);
       await waitFor(() =>
-        expect(client.read.mock.calls.length).toBeGreaterThan(2)
+        expect(client.read).toHaveBeenCalledTimes(readsBeforeClick + 1)
       );
       expect(client.confirm).toHaveBeenCalledOnce();
     }
@@ -210,6 +216,62 @@ describe('owner first-invoice checkout', () => {
     );
     expect(client.renew.mock.calls[0][2].requestId).toBe(original);
     expect(client.confirm).not.toHaveBeenCalled();
+  });
+
+  it('keeps an unresolved exact reauthentication recoverable after matching Account status', async () => {
+    const { client, setCurrent } = setup();
+    client.reauthenticate.mockRejectedValueOnce(new FirstInvoiceError(0));
+    fireEvent.click(await consent());
+    await screen.findByText(
+      /Account may have saved your primary authentication/
+    );
+    const first = client.reauthenticate.mock.calls[0][1];
+    setCurrent({
+      ...initial,
+      preRowOriginalRequestId: first.confirmationRequestId,
+    });
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Check Account status' })
+    );
+    const retry = await screen.findByRole('button', {
+      name: 'Resume exact confirmation',
+    });
+    expect((retry as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText('Primary authentication secret'), {
+      target: { value: 'primary-secret' },
+    });
+    fireEvent.click(retry);
+    await waitFor(() => expect(client.confirm).toHaveBeenCalledOnce());
+    expect(client.reauthenticate.mock.calls[1][1]).toEqual(first);
+    expect(client.confirm.mock.calls[0][2].requestId).toBe(
+      first.confirmationRequestId
+    );
+    expect(client.renew).not.toHaveBeenCalled();
+  });
+
+  it('does not start older Stripe handoff after newer operator reconciliation status', async () => {
+    const { client, stripe, setCurrent } = setup();
+    const reply = deferred<{ status: string; clientSecret: string }>();
+    client.confirm.mockReturnValue(reply.promise);
+    fireEvent.click(await consent());
+    await waitFor(() => expect(client.confirm).toHaveBeenCalledOnce());
+    setCurrent({
+      ...initial,
+      state: 'OPERATOR_RECONCILIATION_REQUIRED',
+      confirmationRequestId: client.confirm.mock.calls[0][2].requestId,
+      authorizationVersion: 1,
+    });
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Check Account status' })
+    );
+    await screen.findByText(/This payment requires operator reconciliation/);
+    await act(async () => {
+      reply.resolve({ status: 'requires_action', clientSecret: 'fixture' });
+      await reply.promise;
+    });
+    expect(stripe.handleNextAction).not.toHaveBeenCalled();
+    expect(client.confirm).toHaveBeenCalledOnce();
+    expect(client.renew).not.toHaveBeenCalled();
   });
 
   it('keeps Account status recovery read-only without Stripe', async () => {
@@ -591,7 +653,11 @@ describe('owner first-invoice checkout', () => {
       );
 
       // A different invoice tuple cannot borrow the original operation's authority.
-      setCurrent({ ...initial, paymentIntentId: 'pi_changed' });
+      setCurrent({
+        ...initial,
+        paymentIntentId: 'pi_changed',
+        preRowOriginalRequestId: original.requestId,
+      });
       fireEvent.click(
         screen.getByRole('button', { name: 'Check Account status' })
       );

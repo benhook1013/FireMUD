@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
@@ -46,6 +46,8 @@ export default function HostingFirstInvoiceCheckout({
   stripe,
 }: Props) {
   const queryId = useId();
+  const queryClient = useQueryClient();
+  const queryKey = ['hosting-first-invoice', queryId, subscriptionId] as const;
   const [accepted, setAccepted] = useState<FirstInvoice | null>(null);
   const [email, setEmail] = useState('');
   const [secret, setSecret] = useState('');
@@ -57,6 +59,8 @@ export default function HostingFirstInvoiceCheckout({
     'invoice' | 'requestId'
   > | null>(null);
   const [evidenceReady, setEvidenceReady] = useState(false);
+  const [unresolvedReauthentication, setUnresolvedReauthentication] =
+    useState<Pick<Attempt, 'invoice' | 'requestId'> | null>(null);
   const [held, setHeld] = useState(false);
   const [statusOnly, setStatusOnly] = useState(false);
   const [renewing, setRenewing] = useState(false);
@@ -98,7 +102,7 @@ export default function HostingFirstInvoiceCheckout({
 
   const query = useQuery({
     // Per-mount cache scope prevents another session's owner projection reuse.
-    queryKey: ['hosting-first-invoice', queryId, subscriptionId],
+    queryKey,
     queryFn: ({ signal }) => client.read(subscriptionId, signal),
     staleTime: 0,
     gcTime: 0,
@@ -123,6 +127,9 @@ export default function HostingFirstInvoiceCheckout({
   const reconciling = invoice?.state === 'RECONCILING';
   const operatorReconciliation =
     invoice?.state === 'OPERATOR_RECONCILIATION_REQUIRED';
+  useLayoutEffect(() => {
+    if (operatorReconciliation) operation.current += 1;
+  }, [operatorReconciliation]);
   const paymentAvailable = stripe !== null;
   const expired = invoice ? now >= Date.parse(invoice.expiresAt) : true;
   const consented = Boolean(
@@ -141,12 +148,21 @@ export default function HostingFirstInvoiceCheckout({
       ? { invoice, requestId: invoice.preRowOriginalRequestId }
       : null;
 
+  const canRetryExactReauthentication = Boolean(
+    !statusOnly &&
+    preRowOriginal &&
+    unresolvedReauthentication &&
+    preRowOriginal.requestId === unresolvedReauthentication.requestId &&
+    sameCharge(preRowOriginal.invoice, unresolvedReauthentication.invoice)
+  );
+
   // Reload never authorizes provider work. Renewal requires a separate explicit owner action.
   const readOnlyRecovery =
     held ||
     Boolean(
       (invoice?.confirmationRequestId || preRowOriginal) &&
       !evidenceReady &&
+      !canRetryExactReauthentication &&
       !renewing
     );
   const retainedOperationMatchesAttempt = Boolean(
@@ -171,6 +187,7 @@ export default function HostingFirstInvoiceCheckout({
     const requestId =
       preRowOriginal?.requestId ?? invoice?.confirmationRequestId;
     if (!invoice || !requestId) return;
+    setUnresolvedReauthentication(null);
     attempt.current = {
       invoice,
       requestId,
@@ -364,6 +381,7 @@ export default function HostingFirstInvoiceCheckout({
         retained = { ...retained, evidenceId: proof.evidenceId };
         attempt.current = retained;
         setEvidenceReady(true);
+        setUnresolvedReauthentication(null);
         if (!active()) return;
       }
       if (Date.now() >= Date.parse(latest.expiresAt)) {
@@ -432,6 +450,13 @@ export default function HostingFirstInvoiceCheckout({
           'The payment method was refused. Check Account status for this same invoice. No replacement payment or charge was requested.'
         );
       } else if (handoff.status === 'requires_action' && handoff.clientSecret) {
+        // The query cache may already hold the newer result before React
+        // commits the matching read-only state and invalidates this operation.
+        if (
+          queryClient.getQueryData<FirstInvoice>(queryKey)?.state ===
+          'OPERATOR_RECONCILIATION_REQUIRED'
+        )
+          return;
         // The original deadline still applies if Account responded before it.
         if (Date.now() >= Date.parse(retained.invoice.expiresAt)) {
           setStatusOnly(true);
@@ -493,6 +518,7 @@ export default function HostingFirstInvoiceCheckout({
             'Account refused the primary authentication secret. Check the email and secret, then review and authorize this exact charge again.'
           );
         } else if (error.code === 'INVALID_CREDENTIALS') {
+          setUnresolvedReauthentication(null);
           if (!attempt.current?.dispatched) {
             attempt.current = null;
             setHeld(true);
@@ -535,6 +561,13 @@ export default function HostingFirstInvoiceCheckout({
         );
         await query.refetch();
       } else {
+        const unresolved = attempt.current;
+        if (awaitingReauthentication && unresolved && !unresolved.dispatched) {
+          setUnresolvedReauthentication({
+            invoice: unresolved.invoice,
+            requestId: unresolved.requestId,
+          });
+        }
         setMessage(
           awaitingReauthentication
             ? 'Account may have saved your primary authentication. To retry, re-enter the same secret or code. If you no longer have it, check Account status and explicitly renew the original operation if available.'
@@ -750,7 +783,7 @@ export default function HostingFirstInvoiceCheckout({
           <Typography role="status">{message}</Typography>
         )}
         <Stack direction="row" spacing={1}>
-          {readOnlyRecovery &&
+          {(readOnlyRecovery || canRetryExactReauthentication) &&
             !committed &&
             !canceled &&
             !expired &&
