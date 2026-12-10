@@ -260,6 +260,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                   true,
                   "valid_until",
                   OffsetDateTime.parse("2026-11-07T00:02:00Z")));
+          result.put("original_captured_at", invoice.capturedAt().atOffset(ZoneOffset.UTC));
           result.put("first_received_at", firstReceivedAt);
           if ("evt_063".equals(values[0])) result.put("consented_at", null);
           return row(result);
@@ -1267,7 +1268,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                   return 1;
                 }
                 if (sql.contains("INSERT INTO subscription_first_invoice_command_claims")) {
-                  assertThat(sql)
+                  assertThat(sql.replaceAll("\\s+", " "))
                       .contains(
                           "claimed_at, transport_budget_millis",
                           "WITH claim_time AS MATERIALIZED (SELECT clock_timestamp() AS claimed_at)",

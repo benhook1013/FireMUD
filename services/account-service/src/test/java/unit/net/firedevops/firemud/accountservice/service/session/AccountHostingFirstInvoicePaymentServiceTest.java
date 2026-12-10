@@ -7,6 +7,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -34,6 +35,7 @@ import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoi
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimTransportBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.LatePaidReplayObservationUnavailable;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.RetainedSuccess;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.TransitionResult;
@@ -46,6 +48,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.postgresql.util.PSQLException;
+import org.postgresql.util.ServerErrorMessage;
 import org.springframework.dao.TransientDataAccessResourceException;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.AbstractPlatformTransactionManager;
@@ -121,8 +125,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
       when(payments.signedSuccessObservationClockDelay(observed)).thenReturn(Duration.ZERO);
     }
     when(payments.retainSignedOutcome(event, observed))
-        .thenReturn(
-            new AccountHostingFirstInvoicePaymentRepository.SignedOutcome(candidate, false));
+        .thenReturn(new AccountHostingFirstInvoicePaymentRepository.SignedOutcome(candidate, null));
     var committed = new TransitionResult(lifecycleRequestId, Outcome.COMMITTED, 5, null);
     when(lifecycle.reconcile(
             lifecycleRequestId,
@@ -182,8 +185,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(provider.observeSignedPayment(invoice)).thenReturn(new SignedPaymentRead.Paid(observed));
     when(payments.signedSuccessObservationClockDelay(observed)).thenReturn(Duration.ZERO);
     when(payments.retainSignedOutcome(event, observed))
-        .thenReturn(
-            new AccountHostingFirstInvoicePaymentRepository.SignedOutcome(candidate, false));
+        .thenReturn(new AccountHostingFirstInvoicePaymentRepository.SignedOutcome(candidate, null));
     var committed = new TransitionResult(lifecycleRequestId, Outcome.COMMITTED, 5, null);
     when(lifecycle.reconcile(
             lifecycleRequestId,
@@ -230,7 +232,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @Test
-  void exactOpenInvoiceKeepsSignedSuccessPendingUntilTheSameDeliveryFindsItPaid() throws Exception {
+  void openInvoiceAndExpiredObservationKeepTheSameSignedDeliveryRetryable() throws Exception {
     var candidate = signedCandidate();
     var invoice = candidate.invoice();
     UUID lifecycleRequestId = candidate.lifecycleRequestId();
@@ -242,13 +244,16 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         .thenReturn(
             new AccountHostingFirstInvoicePaymentRepository.SignedClassification(candidate, false));
     when(payments.completed(invoice.subscriptionId(), lifecycleRequestId))
-        .thenReturn(false, false, true);
+        .thenReturn(false, false, false, true);
     when(provider.observeSignedPayment(invoice))
-        .thenReturn(SignedPaymentRead.Pending.OPEN_INVOICE, new SignedPaymentRead.Paid(paid));
+        .thenReturn(
+            SignedPaymentRead.Pending.OPEN_INVOICE,
+            new SignedPaymentRead.Paid(paid),
+            new SignedPaymentRead.Paid(paid));
     when(payments.signedSuccessObservationClockDelay(paid)).thenReturn(Duration.ZERO);
     when(payments.retainSignedOutcome(event, paid))
-        .thenReturn(
-            new AccountHostingFirstInvoicePaymentRepository.SignedOutcome(candidate, false));
+        .thenThrow(LatePaidReplayObservationUnavailable.class)
+        .thenReturn(new AccountHostingFirstInvoicePaymentRepository.SignedOutcome(candidate, null));
     when(lifecycle.reconcile(
             lifecycleRequestId,
             invoice.creationRequestId(),
@@ -267,11 +272,17 @@ class AccountHostingFirstInvoicePaymentServiceTest {
 
     assertThat(service.completeSigned("signed", "header"))
         .isEqualTo(
+            new AccountHostingFirstInvoicePaymentService.Completion(
+                "RECONCILING", confirmationId, "FIRST_INVOICE_OBSERVATION_EXPIRED"));
+    verifyNoInteractions(lifecycle);
+
+    assertThat(service.completeSigned("signed", "header"))
+        .isEqualTo(
             new AccountHostingFirstInvoicePaymentService.Completion("COMMITTED", confirmationId));
-    verify(inbox, times(2)).retainOrReplay(event);
-    verify(provider, times(2)).observeSignedPayment(invoice);
+    verify(inbox, times(3)).retainOrReplay(event);
+    verify(provider, times(3)).observeSignedPayment(invoice);
     verify(provider, never()).confirm(any(), any(), any());
-    verify(payments).retainSignedOutcome(event, paid);
+    verify(payments, times(2)).retainSignedOutcome(event, paid);
     verify(lifecycle)
         .reconcile(
             lifecycleRequestId,
@@ -304,7 +315,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         .thenAnswer(call -> {
           assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
           transactions.signedSuccessPending = true;
-          return new AccountHostingFirstInvoicePaymentRepository.SignedOutcome(candidate, false);
+          return new AccountHostingFirstInvoicePaymentRepository.SignedOutcome(candidate, null);
         });
     var lifecycleCommitted = new AtomicBoolean();
     when(payments.completed(subscriptionId, lifecycleRequestId))
@@ -428,8 +439,13 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void ownerReadsHeldSignedSuccessAsReconciliationOnly(boolean consentNowExists) {
+  @CsvSource({
+    "false,false,RECONCILING",
+    "true,false,RECONCILING",
+    "false,true,OPERATOR_RECONCILIATION_REQUIRED"
+  })
+  void ownerDistinguishesHeldSignedIntakeFromRetainedOperatorObligation(
+      boolean consentNowExists, boolean hasOperatorObligation, String expectedState) {
     var candidate = signedCandidate();
     var invoice = candidate.invoice();
     var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
@@ -445,11 +461,18 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     UUID confirmationRequestId = consentNowExists ? candidate.requestId() : null;
     when(payments.confirmationRequestId(invoice.subscriptionId()))
         .thenReturn(confirmationRequestId);
-    when(payments.hasReconciliationOnlySignedSuccessIntake(invoice)).thenReturn(true);
+    when(payments.hasRetainedUnconsentedPaidOwnerConflict(invoice))
+        .thenReturn(hasOperatorObligation);
+    if (!hasOperatorObligation) {
+      when(payments.hasReconciliationOnlySignedSuccessIntake(invoice)).thenReturn(true);
+    }
 
     var status = service.describeOwner("bearer", invoice.subscriptionId());
 
-    assertThat(status.state()).isEqualTo("RECONCILING");
+    assertThat(status.state()).isEqualTo(expectedState);
+    if (hasOperatorObligation) {
+      verify(payments, never()).hasReconciliationOnlySignedSuccessIntake(invoice);
+    }
     assertThat(status.confirmationRequestId()).isEqualTo(confirmationRequestId);
     assertThat(status.openingRequestId()).isNull();
     verifyNoInteractions(inbox, reauthentication, provider, lifecycle);
@@ -507,7 +530,15 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     assertThat(canceled.openingRequestId()).isNull();
 
     when(payments.retainedSuccess(subscriptionId)).thenReturn(Optional.empty());
+    lenient().when(payments.hasReconciliationOnlySignedSuccessIntake(invoice)).thenReturn(true);
     assertThat(service.describeOwner("bearer", subscriptionId).state()).isEqualTo("CANCELED");
+    when(payments.confirmationRequestId(subscriptionId)).thenReturn(null);
+    var canceledWithoutConsent = service.describeOwner("bearer", subscriptionId);
+    assertThat(canceledWithoutConsent.state()).isEqualTo("RECONCILING");
+    assertThat(canceledWithoutConsent.openingRequestId()).isNull();
+    when(payments.confirmationRequestId(subscriptionId)).thenReturn(confirmationId);
+    when(payments.hasQualifyingSignedSuccessIntake(invoice, confirmationId)).thenReturn(true);
+    assertThat(service.describeOwner("bearer", subscriptionId).state()).isEqualTo("RECONCILING");
     when(payments.hasRetainedLatePaidConflict(invoice, confirmationId)).thenReturn(true);
     var latePaidConflict = service.describeOwner("bearer", subscriptionId);
     assertThat(latePaidConflict.state()).isEqualTo("OPERATOR_RECONCILIATION_REQUIRED");
@@ -536,8 +567,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(provider.observeSignedPayment(invoice)).thenReturn(new SignedPaymentRead.Paid(observed));
     when(payments.signedSuccessObservationClockDelay(observed)).thenReturn(Duration.ZERO);
     when(payments.retainSignedOutcome(event, observed))
-        .thenReturn(
-            new AccountHostingFirstInvoicePaymentRepository.SignedOutcome(candidate, false));
+        .thenReturn(new AccountHostingFirstInvoicePaymentRepository.SignedOutcome(candidate, null));
     when(lifecycle.reconcile(
             lifecycleRequestId,
             invoice.creationRequestId(),
@@ -625,18 +655,96 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @Test
-  void exactPreConsentPaymentRemainsPendingWithoutProviderOrFulfillment() throws Exception {
+  void unrelatedSignedEventIsRetainedWithoutDispatchOrLifecycleWork() throws Exception {
     var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
+    when(verifier.verify("signed", "header")).thenReturn(event);
+
+    when(payments.classifySignedEvent(event))
+        .thenReturn(
+            new AccountHostingFirstInvoicePaymentRepository.SignedClassification(null, false));
+
+    assertThat(service.completeSigned("signed", "header"))
+        .isEqualTo(new AccountHostingFirstInvoicePaymentService.Completion("IGNORED", null));
+
+    verify(inbox).retainOrReplay(event);
+    verify(payments).classifySignedEvent(event);
+    verifyNoInteractions(provider, lifecycle, actors, reauthentication);
+  }
+
+  @Test
+  void verifiedUnconsentedPaymentBeforeCancellationReturnsOperatorWithoutProviderWork()
+      throws Exception {
+    var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
+    UUID operator = UUID.randomUUID();
     when(verifier.verify("signed", "header")).thenReturn(event);
     when(payments.classifySignedEvent(event))
         .thenReturn(
             new AccountHostingFirstInvoicePaymentRepository.SignedClassification(null, true));
-
+    when(payments.retainUnconsentedSignedSuccess(event)).thenReturn(operator);
     assertThat(service.completeSigned("signed", "header"))
-        .isEqualTo(new AccountHostingFirstInvoicePaymentService.Completion("RECONCILING", null));
-
+        .isEqualTo(
+            new AccountHostingFirstInvoicePaymentService.Completion(
+                "OPERATOR_RECONCILIATION_REQUIRED", operator));
     verify(inbox).retainOrReplay(event);
     verifyNoInteractions(provider, lifecycle, actors, reauthentication);
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "",
+        "first_invoice_primary_paid_observation_expired",
+        "first_invoice_related_paid_observation_expired",
+        "unrelated_constraint"
+      })
+  void verifiedUnconsentedLatePaymentRecordsOnlyOperatorConflict(String firstFailureConstraint)
+      throws Exception {
+    var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
+    var invoice = mock(AccountHostingFirstInvoicePayment.class);
+    var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
+    UUID cancellationId = UUID.randomUUID();
+    when(verifier.verify("signed", "header")).thenReturn(event);
+    when(payments.classifySignedEvent(event))
+        .thenReturn(
+            new AccountHostingFirstInvoicePaymentRepository.SignedClassification(null, true));
+    when(payments.unconsentedCanceledInvoice(event)).thenReturn(invoice);
+    when(provider.observeSignedPayment(invoice)).thenReturn(new SignedPaymentRead.Paid(observed));
+    when(payments.signedSuccessObservationClockDelay(observed)).thenReturn(Duration.ZERO);
+    var retained =
+        new AccountHostingFirstInvoicePaymentRepository.SignedOutcome(null, cancellationId);
+    if (firstFailureConstraint.isEmpty()) {
+      when(payments.retainSignedOutcome(event, observed)).thenReturn(retained);
+    } else {
+      var postgres = mock(PSQLException.class);
+      var detail = mock(ServerErrorMessage.class);
+      when(postgres.getSQLState()).thenReturn("23514");
+      when(postgres.getServerErrorMessage()).thenReturn(detail);
+      when(detail.getConstraint()).thenReturn(firstFailureConstraint);
+      var wrapped = new IllegalStateException(postgres);
+      when(payments.retainSignedOutcome(event, observed)).thenThrow(wrapped).thenReturn(retained);
+      if ("unrelated_constraint".equals(firstFailureConstraint)) {
+        assertThatThrownBy(() -> service.completeSigned("signed", "header")).isSameAs(wrapped);
+        verify(inbox).retainOrReplay(event);
+        verify(provider, never()).confirm(any(), any(), any());
+        verifyNoInteractions(lifecycle, actors, reauthentication);
+        return;
+      }
+      assertThat(service.completeSigned("signed", "header"))
+          .isEqualTo(
+              new AccountHostingFirstInvoicePaymentService.Completion(
+                  "RECONCILING", null, "FIRST_INVOICE_OBSERVATION_EXPIRED"));
+    }
+
+    assertThat(service.completeSigned("signed", "header"))
+        .isEqualTo(
+            new AccountHostingFirstInvoicePaymentService.Completion(
+                "OPERATOR_RECONCILIATION_REQUIRED", cancellationId));
+
+    int attempts = firstFailureConstraint.isEmpty() ? 1 : 2;
+    verify(inbox, times(attempts)).retainOrReplay(event);
+    verify(provider, times(attempts)).observeSignedPayment(invoice);
+    verify(provider, times(0)).confirm(any(), any(), any());
+    verifyNoInteractions(lifecycle, actors, reauthentication);
   }
 
   @Test

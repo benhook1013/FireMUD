@@ -23,6 +23,8 @@ import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoi
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimBearerBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimTransportBudgetRefused;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.LatePaidReplayObservationUnavailable;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.UnconsentedObservationExpired;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
 import net.firedevops.firemud.accountservice.repository.StripeEventInboxRepository;
 import net.firedevops.firemud.accountservice.service.AccountHostingSubscriptionLifecycleService;
@@ -130,7 +132,8 @@ public final class AccountHostingFirstInvoicePaymentService {
           if (completed) {
             state = "COMMITTED";
           } else if (canceled
-              && payments.hasRetainedLatePaidConflict(invoice, confirmationRequestId)) {
+              ? payments.hasRetainedLatePaidConflict(invoice, confirmationRequestId)
+              : payments.hasRetainedUnconsentedPaidOwnerConflict(invoice)) {
             state = "OPERATOR_RECONCILIATION_REQUIRED";
           } else {
             state = uncompletedOwnerState(invoice, confirmationRequestId, canceled);
@@ -168,13 +171,15 @@ public final class AccountHostingFirstInvoicePaymentService {
           return "OPERATOR_RECONCILIATION_REQUIRED";
         })
         .orElseGet(() -> {
-          if (canceled) return "CANCELED";
+          // A canceled invoice can receive a later exact paid event while its operator record
+          // is still being reconciled. An unproven pre-consent replay is not such an event.
           if ((confirmationRequestId != null
                   && payments.hasQualifyingSignedSuccessIntake(invoice, confirmationRequestId))
-              || payments.hasReconciliationOnlySignedSuccessIntake(invoice)) {
+              || ((!canceled || confirmationRequestId == null)
+                  && payments.hasReconciliationOnlySignedSuccessIntake(invoice))) {
             return "RECONCILING";
           }
-          return "AWAITING_PAYMENT";
+          return canceled ? "CANCELED" : "AWAITING_PAYMENT";
         });
   }
 
@@ -338,7 +343,8 @@ public final class AccountHostingFirstInvoicePaymentService {
     Duration billingWindow = Duration.ofSeconds(recentAgeSeconds - maxClockSkewSeconds);
     if (billingWindow.compareTo(provider.confirmationTransportBudget()) <= 0) {
       throw new IllegalStateException(
-          "Effective billing reauthentication window must exceed the confirmation transport budget");
+          "Effective billing reauthentication window must exceed the confirmation transport"
+              + " budget");
     }
   }
 
@@ -513,6 +519,20 @@ public final class AccountHostingFirstInvoicePaymentService {
     return false;
   }
 
+  private static boolean isLatePaidObservationExpired(Throwable failure) {
+    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      if (cause instanceof PSQLException postgresFailure
+          && "23514".equals(postgresFailure.getSQLState())) {
+        var serverError = postgresFailure.getServerErrorMessage();
+        return serverError != null
+            && ("first_invoice_primary_paid_observation_expired".equals(serverError.getConstraint())
+                || "first_invoice_related_paid_observation_expired"
+                    .equals(serverError.getConstraint()));
+      }
+    }
+    return false;
+  }
+
   private static boolean isTransientNoSendRetentionFailure(Throwable failure) {
     for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
       if (cause instanceof PSQLException postgresFailure
@@ -556,7 +576,47 @@ public final class AccountHostingFirstInvoicePaymentService {
         Objects.requireNonNull(transaction.execute(status -> payments.classifySignedEvent(event)));
     var candidate = classification.candidate();
     if (candidate == null) {
-      return new Completion(classification.reconciliationOnly() ? "RECONCILING" : "IGNORED", null);
+      if (!classification.reconciliationOnly()) return new Completion("IGNORED", null);
+      boolean preConsentReplay =
+          Boolean.TRUE.equals(
+              transaction.execute(status -> payments.hasPreConsentLatePaidReplay(event)));
+      if (preConsentReplay) return new Completion("RECONCILING", null);
+      UUID unconsented =
+          transaction.execute(status -> payments.retainUnconsentedSignedSuccess(event));
+      if (unconsented != null) {
+        return new Completion("OPERATOR_RECONCILIATION_REQUIRED", unconsented);
+      }
+      var invoice = transaction.execute(status -> payments.unconsentedCanceledInvoice(event));
+      if (invoice == null) {
+        boolean linked =
+            Boolean.TRUE.equals(
+                transaction.execute(status -> payments.hasSignedFirstInvoiceLinkage(event)));
+        return new Completion(linked ? "RECONCILING" : "IGNORED", null);
+      }
+      SignedPaymentRead read;
+      try {
+        read = provider.observeSignedPayment(invoice);
+      } catch (StripeException | ProviderEvidenceRefused readFailure) {
+        var recovered = recoverSignedConflictAfterFailure(event, readFailure);
+        if (recovered != null) return recovered;
+        throw readFailure;
+      }
+      if (read == SignedPaymentRead.Pending.OPEN_INVOICE) {
+        return new Completion("RECONCILING", null, "FIRST_INVOICE_STILL_OPEN");
+      }
+      var paid = (SignedPaymentRead.Paid) read;
+      AccountHostingFirstInvoicePaymentRepository.SignedOutcome outcome;
+      try {
+        outcome = retainOriginalSignedObservation(event, paid.observation());
+      } catch (RuntimeException failure) {
+        if (!(failure instanceof UnconsentedObservationExpired)
+            && !isLatePaidObservationExpired(failure)) throw failure;
+        return new Completion("RECONCILING", null, "FIRST_INVOICE_OBSERVATION_EXPIRED");
+      }
+      if (!outcome.latePaidConflict()) {
+        throw new IllegalStateException("Exact late-payment operator conflict is required");
+      }
+      return new Completion("OPERATOR_RECONCILIATION_REQUIRED", outcome.conflictRequestId());
     }
     UUID subscriptionId = candidate.invoice().subscriptionId();
     UUID lifecycleRequestId = candidate.lifecycleRequestId();
@@ -577,26 +637,25 @@ public final class AccountHostingFirstInvoicePaymentService {
         try {
           read = provider.observeSignedPayment(candidate.invoice());
         } catch (StripeException | ProviderEvidenceRefused readFailure) {
-          UUID concurrentlyRetainedConflict;
-          try {
-            concurrentlyRetainedConflict =
-                transaction.execute(status -> payments.retainedSignedConflictRequestId(event));
-          } catch (RuntimeException recoveryFailure) {
-            readFailure.addSuppressed(recoveryFailure);
-            throw readFailure;
-          }
-          if (concurrentlyRetainedConflict != null) {
-            return new Completion("OPERATOR_RECONCILIATION_REQUIRED", concurrentlyRetainedConflict);
-          }
+          var recovered = recoverSignedConflictAfterFailure(event, readFailure);
+          if (recovered != null) return recovered;
           throw readFailure;
         }
         if (read == SignedPaymentRead.Pending.OPEN_INVOICE) {
           return new Completion("RECONCILING", candidate.requestId(), "FIRST_INVOICE_STILL_OPEN");
         }
         var paid = (SignedPaymentRead.Paid) read;
-        var signed = retainOriginalSignedObservation(event, paid.observation());
+        AccountHostingFirstInvoicePaymentRepository.SignedOutcome signed;
+        try {
+          signed = retainOriginalSignedObservation(event, paid.observation());
+        } catch (RuntimeException unavailable) {
+          if (!(unavailable instanceof LatePaidReplayObservationUnavailable)
+              && !isLatePaidObservationExpired(unavailable)) throw unavailable;
+          return new Completion(
+              "RECONCILING", candidate.requestId(), "FIRST_INVOICE_OBSERVATION_EXPIRED");
+        }
         if (signed.latePaidConflict()) {
-          return new Completion("OPERATOR_RECONCILIATION_REQUIRED", candidate.requestId());
+          return new Completion("OPERATOR_RECONCILIATION_REQUIRED", signed.conflictRequestId());
         }
       }
       var transition =
@@ -628,8 +687,39 @@ public final class AccountHostingFirstInvoicePaymentService {
     return new Completion("COMMITTED", candidate.requestId());
   }
 
+  private Completion recoverSignedConflictAfterFailure(
+      StripeHostingWebhookVerifier.VerifiedEvent event, Throwable failure) {
+    UUID retained;
+    try {
+      retained = transaction.execute(status -> payments.retainedSignedConflictRequestId(event));
+    } catch (RuntimeException recoveryFailure) {
+      failure.addSuppressed(recoveryFailure);
+      return null;
+    }
+    return retained == null ? null : new Completion("OPERATOR_RECONCILIATION_REQUIRED", retained);
+  }
+
   private AccountHostingFirstInvoicePaymentRepository.SignedOutcome retainOriginalSignedObservation(
       StripeHostingWebhookVerifier.VerifiedEvent event,
+      StripeHostingFirstInvoicePaymentClient.Observation observed) {
+    try {
+      waitForSignedObservationClock(observed);
+    } catch (RuntimeException waitFailure) {
+      boolean interrupted = Thread.interrupted();
+      try {
+        var recovered = recoverSignedConflictAfterFailure(event, waitFailure);
+        if (recovered == null) throw waitFailure;
+        return new AccountHostingFirstInvoicePaymentRepository.SignedOutcome(
+            null, recovered.requestId());
+      } finally {
+        if (interrupted) Thread.currentThread().interrupt();
+      }
+    }
+    return Objects.requireNonNull(
+        transaction.execute(status -> payments.retainSignedOutcome(event, observed)));
+  }
+
+  private void waitForSignedObservationClock(
       StripeHostingFirstInvoicePaymentClient.Observation observed) {
     long startedAt = monotonicTime.getAsLong();
     var delay =
@@ -654,8 +744,6 @@ public final class AccountHostingFirstInvoicePaymentService {
         throw new IllegalStateException("Signed observation clock wait expired");
       }
     }
-    return Objects.requireNonNull(
-        transaction.execute(status -> payments.retainSignedOutcome(event, observed)));
   }
 
   private Duration boundedObservationClockDelay(

@@ -398,9 +398,31 @@ public final class AccountHostingFirstInvoicePaymentRepository {
   public boolean hasRetainedLatePaidConflict(
       AccountHostingFirstInvoicePayment invoice, UUID confirmationRequestId) {
     transaction();
-    return confirmationRequestId != null
-        && new AccountHostingFirstInvoicePaymentConflictRepository(dsl)
-            .hasOwnerConflict(invoice, confirmationRequestId);
+    return new AccountHostingFirstInvoicePaymentConflictRepository(dsl)
+        .hasOwnerConflict(invoice, confirmationRequestId);
+  }
+
+  /** Read-only owner view of an exact retained operator obligation, not inbox intake alone. */
+  public boolean hasRetainedUnconsentedPaidOwnerConflict(
+      AccountHostingFirstInvoicePayment invoice) {
+    transaction();
+    return dsl.fetchOne(
+            """
+            SELECT 1 FROM subscription_first_invoice_unconsented_paid_events obligation
+            JOIN subscription s ON s.subscription_id = obligation.subscription_id
+            JOIN stripe_event_inbox inbox ON inbox.provider_event_id = obligation.provider_event_id
+              AND inbox.payload_sha256 = obligation.event_payload_digest
+            WHERE s.subscription_id = ? AND s.account_uuid = ? AND s.superseded_at IS NULL
+              AND s.status <> 'canceled'
+              AND obligation.creation_request_id = ? AND obligation.tuple_digest = ?
+              AND inbox.event_type = 'payment_intent.succeeded'
+            LIMIT 1
+            """,
+            invoice.subscriptionId(),
+            invoice.ownerAccountId(),
+            invoice.creationRequestId(),
+            invoice.digest())
+        != null;
   }
 
   public UUID confirmationRequestId(UUID subscriptionId) {
@@ -1270,11 +1292,14 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     if (payment == null || payment.id() == null) return new SignedClassification(null, false);
     Record row =
         dsl.fetchOne(
-            "SELECT c.*, i.subscription_id AS original_subscription_id, intake.received_at AS first_received_at, "
-                + "(s.status = 'canceled' OR "
+            "SELECT c.*, i.subscription_id AS original_subscription_id, "
+                + "intake.received_at AS first_received_at, "
+                + "((s.status = 'canceled' OR "
                 + "(s.status = 'provisioning' AND EXISTS (SELECT 1 FROM subscription_provisioning_work w "
                 + "WHERE w.subscription_id = i.subscription_id AND w.request_id = i.creation_request_id "
-                + "AND w.phase = 'AWAITING_PAYMENT'))) AS original_checkout_held "
+                + "AND w.phase = 'AWAITING_PAYMENT'))) "
+                + "AND NOT EXISTS (SELECT 1 FROM subscription_first_invoice_completions completed "
+                + "WHERE completed.subscription_id = i.subscription_id)) AS original_checkout_held "
                 + "FROM subscription_first_invoices i JOIN subscription s USING (subscription_id) "
                 + "LEFT JOIN subscription_first_invoice_confirmations c USING (subscription_id) "
                 + "LEFT JOIN stripe_event_inbox intake ON intake.provider_event_id = ? "
@@ -1294,9 +1319,28 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     }
     if (!Boolean.TRUE.equals(row.get("original_checkout_held", Boolean.class)))
       return new SignedClassification(null, false);
-    // Local capture time does not change the identity of an already-existing provider intent.
+    // Held and canceled invoices can still require reconciliation even when provider
+    // success predates local capture. A completed checkout cannot reenter that path.
     requireSignedTuple(verified, invoice);
     return new SignedClassification(null, true);
+  }
+
+  public boolean hasSignedFirstInvoiceLinkage(VerifiedEvent verified) {
+    transaction();
+    if (!"payment_intent.succeeded".equals(verified.eventType())) return false;
+    String intent =
+        verified.successfulPaymentIntent() == null ? null : verified.successfulPaymentIntent().id();
+    if (intent == null) return false;
+    Record row =
+        dsl.fetchOne(
+            "SELECT subscription_id, captured_at FROM subscription_first_invoices WHERE payment_intent_id = ?",
+            intent);
+    if (row == null) return false;
+    var invoice = Objects.requireNonNull(find(row.get("subscription_id", UUID.class)));
+    if (verified.eventCreatedAtEpochSeconds() >= instant(row, "captured_at").getEpochSecond()) {
+      requireSignedTuple(verified, instant(row, "captured_at"), invoice);
+    }
+    return true;
   }
 
   public record SignedClassification(ConfirmationDispatch candidate, boolean reconciliationOnly) {}
@@ -1323,13 +1367,19 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     String classification =
         reconciliationOnly
             ? """
-            AND subscription.status = 'provisioning'
-            AND EXISTS (
-              SELECT 1 FROM subscription_provisioning_work work
-              WHERE work.subscription_id = invoice.subscription_id
-                AND work.request_id = invoice.creation_request_id
-                AND work.phase = 'AWAITING_PAYMENT'
+            AND (subscription.status = 'canceled' OR
+              (subscription.status = 'provisioning' AND EXISTS (
+                SELECT 1 FROM subscription_provisioning_work work
+                WHERE work.subscription_id = invoice.subscription_id
+                  AND work.request_id = invoice.creation_request_id
+                  AND work.phase = 'AWAITING_PAYMENT'
+              )))
+            AND NOT EXISTS (
+              SELECT 1 FROM subscription_first_invoice_completions completed
+              WHERE completed.subscription_id = invoice.subscription_id
             )
+            AND (subscription.status <> 'canceled' OR
+              (consent.request_id IS NULL AND intake.received_at >= invoice.captured_at))
             AND (consent.request_id IS NULL OR intake.received_at < consent.consented_at
               OR intake.provider_created_at_epoch_seconds <= floor(EXTRACT(EPOCH FROM consent.consented_at)))
             """
@@ -1385,6 +1435,90 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     transaction();
     return new AccountHostingFirstInvoicePaymentConflictRepository(dsl)
         .retainedConflictRequestId(verified);
+  }
+
+  /**
+   * Identifies an exact historical replay that predates the retained confirmation. These rows
+   * remain read-only compatibility evidence and must not be converted into a new operator claim.
+   */
+  public boolean hasPreConsentLatePaidReplay(VerifiedEvent verified) {
+    transaction();
+    return new AccountHostingFirstInvoicePaymentConflictRepository(dsl)
+        .hasPreConsentReplay(verified);
+  }
+
+  /** Routes exact signed success before consent to durable operator work, never fulfillment. */
+  public UUID retainUnconsentedSignedSuccess(VerifiedEvent verified) {
+    transaction();
+    UUID replay = retainedSignedConflictRequestId(verified);
+    if (replay != null) return replay;
+    if (!"payment_intent.succeeded".equals(verified.eventType())) return null;
+    var payment = verified.successfulPaymentIntent();
+    if (payment == null || payment.id() == null) return null;
+    Record row =
+        dsl.fetchOne(
+            "SELECT i.subscription_id, i.captured_at FROM subscription_first_invoices i "
+                + "JOIN subscription s USING (subscription_id) "
+                + "WHERE i.payment_intent_id = ? AND s.status <> 'canceled' "
+                + "AND NOT EXISTS (SELECT 1 FROM subscription_first_invoice_confirmations c "
+                + "WHERE c.subscription_id = i.subscription_id) "
+                + "AND NOT EXISTS (SELECT 1 FROM subscription_first_invoice_completions c "
+                + "WHERE c.subscription_id = i.subscription_id) FOR UPDATE OF s",
+            payment.id());
+    if (row == null) return null;
+    UUID subscriptionId = row.get("subscription_id", UUID.class);
+    // Check again in a fresh statement after acquiring the subscription lock.
+    if (dsl.fetchOne(
+            "SELECT 1 FROM subscription_first_invoice_confirmations WHERE subscription_id = ? "
+                + "UNION ALL SELECT 1 FROM subscription_first_invoice_completions "
+                + "WHERE subscription_id = ? LIMIT 1",
+            subscriptionId,
+            subscriptionId)
+        != null) {
+      return null;
+    }
+    var invoice = Objects.requireNonNull(find(subscriptionId));
+    requireSignedTuple(verified, invoice);
+    var intake = new StripeEventInboxRepository(dsl).retainOrReplay(verified);
+    // Operator-only custody uses the local inbox clock, not the provider event clock.
+    if (intake.receivedAt().isBefore(instant(row, "captured_at"))) return null;
+    dsl.execute(
+        "INSERT INTO subscription_first_invoice_unconsented_paid_events "
+            + "(provider_event_id, subscription_id, creation_request_id, tuple_digest, event_payload_digest) "
+            + "VALUES (?, ?, ?, ?, ?) ON CONFLICT (provider_event_id) DO NOTHING",
+        verified.providerEventId(),
+        invoice.subscriptionId(),
+        invoice.creationRequestId(),
+        invoice.digest(),
+        intake.payloadSha256());
+    UUID retained = retainedSignedConflictRequestId(verified);
+    if (!invoice.creationRequestId().equals(retained)) throw refused();
+    return retained;
+  }
+
+  /** Selects operator-only work for an exact canceled invoice with no local confirmation. */
+  public AccountHostingFirstInvoicePayment unconsentedCanceledInvoice(VerifiedEvent verified) {
+    transaction();
+    if (!"payment_intent.succeeded".equals(verified.eventType())) return null;
+    var payment = verified.successfulPaymentIntent();
+    if (payment == null || payment.id() == null) return null;
+    Record row =
+        dsl.fetchOne(
+            "SELECT i.subscription_id FROM subscription_first_invoices i "
+                + "JOIN subscription s USING (subscription_id) "
+                + "JOIN stripe_event_inbox intake ON intake.provider_event_id = ? "
+                + "WHERE i.payment_intent_id = ? AND s.status = 'canceled' "
+                + "AND intake.received_at >= i.captured_at "
+                + "AND NOT EXISTS (SELECT 1 FROM subscription_first_invoice_confirmations c "
+                + "WHERE c.subscription_id = i.subscription_id)",
+            verified.providerEventId(),
+            payment.id());
+    if (row == null) return null;
+    var invoice = Objects.requireNonNull(find(row.get("subscription_id", UUID.class)));
+    // Provider success may predate local capture; exact paid readback and the committed
+    // cancellation are still required before operator custody is written.
+    requireSignedTuple(verified, invoice);
+    return invoice;
   }
 
   public boolean completed(UUID subscriptionId, UUID lifecycleRequestId) {
@@ -1452,11 +1586,16 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         dsl.fetchOne(
             "SELECT * FROM subscription_first_invoice_confirmations WHERE subscription_id = ? FOR UPDATE",
             subscriptionId);
-    if (row == null) throw refused();
     var invoice = Objects.requireNonNull(find(subscriptionId));
-    requireSignedTuple(verified, invoice);
-    Instant consentedAt = instant(row, "consented_at");
-    if (verified.eventCreatedAtEpochSeconds() <= consentedAt.getEpochSecond()) throw refused();
+    Instant consentedAt = null;
+    if (row == null) {
+      var canceled = unconsentedCanceledInvoice(verified);
+      if (!invoice.equals(canceled)) throw refused();
+    } else {
+      requireSignedTuple(verified, row, invoice);
+      consentedAt = instant(row, "consented_at");
+      if (verified.eventCreatedAtEpochSeconds() <= consentedAt.getEpochSecond()) throw refused();
+    }
     if (!"succeeded".equals(observed.status())
         || !invoice.invoiceId().equals(observed.invoiceId())
         || !invoice.paymentIntentId().equals(observed.paymentIntentId())
@@ -1468,15 +1607,25 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || invoice.providerQuantity() != observed.providerQuantity()
         || invoice.amount() != observed.amount()
         || !invoice.currency().equals(observed.currency())
-        || observed.readStartedAt().isBefore(verified.receivedAt())
-        || !isFreshObservation(observed, clock.instant())) throw refused();
-    var dispatch = dispatch(row, invoice, true, false);
-    if (new AccountHostingFirstInvoicePaymentConflictRepository(dsl)
-        .retainIfCanceled(verified, dispatch, observed, consentedAt)) {
-      return new SignedOutcome(dispatch, true);
+        || observed.readStartedAt().isBefore(verified.receivedAt())) throw refused();
+    var dispatch = row == null ? null : dispatch(row, invoice, true, false);
+    var conflicts = new AccountHostingFirstInvoicePaymentConflictRepository(dsl);
+    // The subscription lock also serializes exact conflict retention. A winner's durable
+    // result needs no fresh observation, but a new conflict or related link still does.
+    UUID replay = conflicts.retainedConflictForInvoice(verified, invoice, dispatch);
+    if (replay != null) return new SignedOutcome(dispatch, replay);
+    boolean observationFresh = isFreshObservation(observed, clock.instant());
+    if (!observationFresh && dispatch == null) throw new UnconsentedObservationExpired();
+    UUID conflict =
+        conflicts.retainIfCanceled(
+            verified, invoice, dispatch, observed, consentedAt, observationFresh);
+    if (conflict != null) {
+      return new SignedOutcome(dispatch, conflict);
     }
+    if (dispatch == null || !observationFresh) throw refused();
     var intake = new StripeEventInboxRepository(dsl).retainOrReplay(verified);
-    if (intake.receivedAt().isBefore(consentedAt)
+    if (consentedAt == null
+        || intake.receivedAt().isBefore(consentedAt)
         || !payment.equals(intake.successfulPaymentIntent())
         || !isFreshObservation(observed, clock.instant())) throw refused();
     dsl.execute(
@@ -1489,7 +1638,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         intake.payloadSha256(),
         invoice.digest(),
         utc(observed.observedAt().truncatedTo(ChronoUnit.MICROS)));
-    return new SignedOutcome(dispatch, false);
+    return new SignedOutcome(dispatch, null);
   }
 
   private record CurrentDispatch(
@@ -1498,7 +1647,29 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       AccountHostingFirstInvoicePayment invoice,
       AccountSubscriptionCreationRecord creation) {}
 
-  public record SignedOutcome(ConfirmationDispatch dispatch, boolean latePaidConflict) {}
+  public static final class LatePaidReplayObservationUnavailable extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    LatePaidReplayObservationUnavailable() {
+      super("The original signed observation is outside the late-payment replay link window");
+    }
+  }
+
+  public static final class UnconsentedObservationExpired extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    private UnconsentedObservationExpired() {
+      super(
+          "The original signed paid observation expired before operator evidence could be"
+              + " recorded");
+    }
+  }
+
+  public record SignedOutcome(ConfirmationDispatch dispatch, UUID conflictRequestId) {
+    public boolean latePaidConflict() {
+      return conflictRequestId != null;
+    }
+  }
 
   private static void requireSignedTuple(
       VerifiedEvent verified, AccountHostingFirstInvoicePayment invoice) {
@@ -1515,6 +1686,23 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || !invoice.currency().equals(payment.currency())
         || !Objects.equals(invoice.livemode(), payment.livemode())
         || invoice.livemode() != verified.livemode()) throw refused();
+  }
+
+  private static void requireSignedTuple(
+      VerifiedEvent verified, Instant capturedAt, AccountHostingFirstInvoicePayment invoice) {
+    Objects.requireNonNull(capturedAt, "original invoice capture time is required");
+    if (verified.eventCreatedAtEpochSeconds() < capturedAt.getEpochSecond()) throw refused();
+    requireSignedTuple(verified, invoice);
+  }
+
+  private static void requireSignedTuple(
+      VerifiedEvent verified, Record confirmation, AccountHostingFirstInvoicePayment invoice) {
+    if (!invoice.subscriptionId().equals(confirmation.get("subscription_id", UUID.class))
+        || !invoice.digest().equals(confirmation.get("tuple_digest", String.class)))
+      throw refused();
+    OffsetDateTime consentedAt = confirmation.get("consented_at", OffsetDateTime.class);
+    if (consentedAt == null) throw refused();
+    requireSignedTuple(verified, consentedAt.toInstant(), invoice);
   }
 
   public AccountHostingFirstInvoicePayment find(UUID subscriptionId) {
