@@ -85,10 +85,12 @@ class HeaderTrustFilterTest {
     var original = MockServerWebExchange.from(request);
     AtomicReference<ServerWebExchange> delegated = new AtomicReference<>();
     isolatedLoginFilter(properties)
-        .filter(original, candidate -> {
-          delegated.set(candidate);
-          return Mono.empty();
-        })
+        .filter(
+            original,
+            candidate -> {
+              delegated.set(candidate);
+              return Mono.empty();
+            })
         .block();
     assertThat(delegated.get()).isNull();
     assertThat(original.getResponse().getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
@@ -1054,8 +1056,7 @@ class HeaderTrustFilterTest {
     return legacyFilter(properties);
   }
 
-  private static HeaderTrustFilter isolatedLoginFilter(
-      GatewayHeaderTrustProperties properties) {
+  private static HeaderTrustFilter isolatedLoginFilter(GatewayHeaderTrustProperties properties) {
     var environment =
         new org.springframework.mock.env.MockEnvironment()
             .withProperty("firemud.account.checkout-receiving.enabled", "true");
