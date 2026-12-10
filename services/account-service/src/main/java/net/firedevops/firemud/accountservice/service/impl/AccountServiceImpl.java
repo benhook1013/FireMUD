@@ -1414,15 +1414,24 @@ public class AccountServiceImpl implements AccountService {
       noRollbackFor = AuthenticationException.class)
   public ControlUiPrimaryIdentity authenticateControlUiPrimaryIdentity(
       String email, String secret) {
-    return authenticateControlUiPrimaryIdentity(email, secret, () -> {});
+    return authenticateControlUiPrimaryIdentity(email, secret, () -> {}, false);
   }
 
-  /** Runs a local admission check after the Account and OTP locks. */
+  /** Uses the canonical email namespace of Account-global admission and rechecks under locks. */
   @Transactional(
       propagation = org.springframework.transaction.annotation.Propagation.MANDATORY,
       noRollbackFor = AuthenticationException.class)
   public ControlUiPrimaryIdentity authenticateControlUiPrimaryIdentity(
       String email, String secret, Runnable beforePrimaryCredentialVerification) {
+    return authenticateControlUiPrimaryIdentity(
+        email, secret, beforePrimaryCredentialVerification, true);
+  }
+
+  private ControlUiPrimaryIdentity authenticateControlUiPrimaryIdentity(
+      String selector,
+      String secret,
+      Runnable beforePrimaryCredentialVerification,
+      boolean emailOnly) {
     if (!TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
       throw new IllegalStateException("Writable Account issuance transaction required");
@@ -1430,7 +1439,7 @@ public class AccountServiceImpl implements AccountService {
     Objects.requireNonNull(beforePrimaryCredentialVerification);
     Account account;
     try {
-      account = lockSelectedAccountForPrimaryAuthentication(email);
+      account = lockSelectedAccountForPrimaryAuthentication(selector, emailOnly);
     } catch (AuthenticationException denial) {
       if (AuthenticationErrorCodes.INVALID_CREDENTIALS.equals(denial.getCode())) {
         beforePrimaryCredentialVerification.run();
@@ -1577,17 +1586,20 @@ public class AccountServiceImpl implements AccountService {
     }
   }
 
-  private Account lockSelectedAccountForPrimaryAuthentication(String selector) {
+  private Account lockSelectedAccountForPrimaryAuthentication(String selector, boolean emailOnly) {
     String normalizedSelector = EmailCanonicalization.normalize(selector);
     Account selectedAccount =
-        findAccountForAuthentication(selector).orElseThrow(this::invalidCredentials);
+        (emailOnly
+                ? accountRepository.findByEmail(normalizedSelector)
+                : findAccountForAuthentication(selector))
+            .orElseThrow(this::invalidCredentials);
     if (selectedAccount.getId() == null || selectedAccount.getId() <= 0L) {
       throw invalidCredentials();
     }
     boolean selectedByEmail =
         normalizedSelector.equals(EmailCanonicalization.normalize(selectedAccount.getEmail()));
     boolean selectedByUsername =
-        !selectedByEmail && Objects.equals(selector, selectedAccount.getUsername());
+        !emailOnly && !selectedByEmail && Objects.equals(selector, selectedAccount.getUsername());
     if (!selectedByEmail && !selectedByUsername) {
       throw invalidCredentials();
     }
