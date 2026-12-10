@@ -432,9 +432,9 @@ public final class AccountHostingFirstInvoicePaymentService {
                           dispatch.reauthenticationEvidenceId(),
                           actor.accountId(),
                           dispatch.authorizationRequestId());
-                  payments.validateHandoffAuthorization(dispatch, actor.accountId(), evidence);
-                  actors.requireCurrentOriginalToken(actor);
                   try {
+                    payments.validateHandoffAuthorization(dispatch, actor.accountId(), evidence);
+                    actors.requireCurrentOriginalToken(actor);
                     payments.requireUnexpiredHandoff(dispatch);
                   } catch (AccountHostingFirstInvoicePaymentRepository.HandoffExpired expired) {
                     // Prefer the reauthentication response when both final clocks elapsed.
