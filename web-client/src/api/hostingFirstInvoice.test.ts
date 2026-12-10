@@ -220,7 +220,7 @@ describe('first-invoice owner API', () => {
     ).rejects.toEqual(new FirstInvoiceError(401, 'AUTH_INVALID_CREDENTIALS'));
   });
 
-  it('refuses another intent secret, secret on non-action status, and unknown status', async () => {
+  it('refuses missing or mismatched action secrets, secrets on non-action statuses, and unknown statuses', async () => {
     const authenticated = vi.fn();
     const client = createFirstInvoiceClient(
       'https://game.example',
@@ -228,6 +228,7 @@ describe('first-invoice owner API', () => {
     );
     for (const handoff of [
       { status: 'requires_action' },
+      { status: 'requires_action', clientSecret: 'pi_existing_secret_' },
       { status: 'requires_action', clientSecret: 'pi_other_secret_private' },
       { status: 'succeeded', clientSecret: 'pi_existing_secret_private' },
       { status: 'canceled', clientSecret: null },

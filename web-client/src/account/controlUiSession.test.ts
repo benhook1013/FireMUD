@@ -648,6 +648,52 @@ describe('memory-only control-ui session owner', () => {
     expect(store.getSession()).toEqual(session);
   });
 
+  it.each([false, true])(
+    'rechecks session expiry on an owner body read failure (expired: %s)',
+    async (expired) => {
+      const now = Date.now();
+      let observed = now;
+      const reader = deferred<ReadableStreamDefaultController>();
+      const response = new Response(
+        new ReadableStream({
+          start(controller) {
+            reader.resolve(controller);
+          },
+        }),
+        { status: 200 }
+      );
+      const store = makeStore({
+        fetchImpl: vi.fn<typeof fetch>().mockResolvedValue(response),
+        now: () => observed,
+      });
+      const session = await store.signIn(
+        loginApi(successfulLogin(new Date(now + 60_000).toISOString())),
+        {
+          email: 'owner@example.com',
+          secret: 'fixture',
+        }
+      );
+      const changed = vi.fn();
+      const unsubscribe = store.subscribe(changed);
+      try {
+        const { url, init } = getRequest();
+        const request = store.authenticatedRequest(url, init);
+        const failure = expect(request).rejects.toMatchObject({
+          // Expiry clears the session and aborts this in-flight owner request.
+          code: expired ? 'SESSION_REPLACED' : 'REQUEST_FAILED',
+        });
+        await vi.waitFor(() => expect(response.body?.locked).toBe(true));
+        if (expired) observed += 60_000;
+        (await reader.promise).error(new Error('synthetic body read failure'));
+        await failure;
+        expect(changed).toHaveBeenCalledTimes(expired ? 1 : 0);
+        expect(store.getSession()).toEqual(expired ? null : session);
+      } finally {
+        unsubscribe();
+      }
+    }
+  );
+
   it('does not retry a timed-out payment write or deliver its late success', async () => {
     vi.useFakeTimers();
     const pending = deferred<Response>();

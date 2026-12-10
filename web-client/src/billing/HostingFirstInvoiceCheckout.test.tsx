@@ -226,6 +226,50 @@ describe('owner first-invoice checkout', () => {
     expect(client.confirm).not.toHaveBeenCalled();
   });
 
+  it('moves keyboard focus to the new checkout heading on close and reopen', async () => {
+    setup();
+    await screen.findByText('in_existing');
+    const close = screen.getByRole('button', { name: 'Close checkout' });
+    close.focus();
+    fireEvent.click(close);
+    expect(document.activeElement).toBe(
+      screen.getByRole('heading', { name: /Checkout closed/ })
+    );
+    const reopen = screen.getByRole('button', { name: 'Resume checkout' });
+    reopen.focus();
+    fireEvent.click(reopen);
+    expect(document.activeElement).toBe(
+      screen.getByRole('heading', { name: 'Hosting first invoice' })
+    );
+  });
+
+  it('does not request old credentials if preflight finds a different confirmation', async () => {
+    const { client, setCurrent } = setup();
+    client.reauthenticate.mockRejectedValueOnce(new FirstInvoiceError(0));
+    fireEvent.click(await consent());
+    await screen.findByText(
+      /Account may have saved your primary authentication/
+    );
+    setCurrent({
+      ...initial,
+      confirmationRequestId: '44444444-4444-4444-8444-444444444444',
+      authorizationVersion: 1,
+    });
+    fireEvent.change(screen.getByLabelText('Primary authentication secret'), {
+      target: { value: 'primary-secret' },
+    });
+    fireEvent.click(
+      screen.getByRole('button', { name: /Authorize first-invoice charge/ })
+    );
+    await screen.findByText(/Account retained a different original operation/);
+    expect(client.reauthenticate).toHaveBeenCalledOnce();
+    expect(client.confirm).not.toHaveBeenCalled();
+    expect(client.renew).not.toHaveBeenCalled();
+    expect(
+      screen.getByRole('button', { name: 'Renew exact authorization' })
+    ).toBeTruthy();
+  });
+
   it('keeps an unresolved exact reauthentication recoverable after matching Account status', async () => {
     const { client, setCurrent } = setup();
     client.reauthenticate.mockRejectedValueOnce(new FirstInvoiceError(0));
@@ -433,61 +477,82 @@ describe('owner first-invoice checkout', () => {
     expect(client.renew).not.toHaveBeenCalled();
   });
 
-  it('applies a definitive exact reauthentication refusal received while locally closed', async () => {
-    const { client, setCurrent } = setup();
-    client.reauthenticate.mockRejectedValueOnce(new FirstInvoiceError(0));
-    fireEvent.click(await consent());
-    await screen.findByText(
-      /Account may have saved your primary authentication/
-    );
-    const original = client.reauthenticate.mock.calls[0][1];
-    setCurrent({
-      ...initial,
-      preRowOriginalRequestId: original.confirmationRequestId,
-    });
+  it.each([
+    [401, true],
+    [409, true],
+    [409, false],
+  ] as const)(
+    'retires a refused exact opening proof (status: %s, closed: %s)',
+    async (status, closed) => {
+      const { client, setCurrent } = setup();
+      client.reauthenticate.mockRejectedValueOnce(new FirstInvoiceError(0));
+      fireEvent.click(await consent());
+      await screen.findByText(
+        /Account may have saved your primary authentication/
+      );
+      const original = client.reauthenticate.mock.calls[0][1];
+      setCurrent({
+        ...initial,
+        preRowOriginalRequestId: original.confirmationRequestId,
+      });
 
-    let refuse!: (error: FirstInvoiceError) => void;
-    client.reauthenticate.mockReturnValueOnce(
-      new Promise((_, reject) => {
-        refuse = reject;
-      })
-    );
-    fireEvent.click(
-      screen.getByRole('button', { name: 'Check Account status' })
-    );
-    const retry = await screen.findByRole('button', {
-      name: 'Resume exact confirmation',
-    });
-    fireEvent.change(screen.getByLabelText('Primary authentication secret'), {
-      target: { value: 'primary-secret' },
-    });
-    fireEvent.click(retry);
-    await waitFor(() => expect(client.reauthenticate).toHaveBeenCalledTimes(2));
-    expect(client.reauthenticate.mock.calls[1][1]).toEqual(original);
+      let refuse!: (error: FirstInvoiceError) => void;
+      client.reauthenticate.mockReturnValueOnce(
+        new Promise((_, reject) => {
+          refuse = reject;
+        })
+      );
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Check Account status' })
+      );
+      const retry = await screen.findByRole('button', {
+        name: 'Resume exact confirmation',
+      });
+      fireEvent.change(screen.getByLabelText('Primary authentication secret'), {
+        target: { value: 'primary-secret' },
+      });
+      fireEvent.click(retry);
+      await waitFor(() =>
+        expect(client.reauthenticate).toHaveBeenCalledTimes(2)
+      );
+      expect(client.reauthenticate.mock.calls[1][1]).toEqual(original);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Close checkout' }));
-    await act(async () => {
-      refuse(new FirstInvoiceError(401, 'INVALID_CREDENTIALS'));
-    });
-    const reopen = screen.getByRole<HTMLButtonElement>('button', {
-      name: 'Resume checkout',
-    });
-    await waitFor(() => expect(reopen.disabled).toBe(false));
-    fireEvent.click(reopen);
+      if (closed)
+        fireEvent.click(screen.getByRole('button', { name: 'Close checkout' }));
+      await act(async () => {
+        refuse(
+          new FirstInvoiceError(
+            status,
+            status === 401 ? 'INVALID_CREDENTIALS' : undefined
+          )
+        );
+      });
+      if (closed) {
+        const reopen = screen.getByRole<HTMLButtonElement>('button', {
+          name: 'Resume checkout',
+        });
+        await waitFor(() => expect(reopen.disabled).toBe(false));
+        fireEvent.click(reopen);
+      }
 
-    await screen.findByText(/could not match this reauthentication retry/);
-    expect(
-      await screen.findByRole('button', { name: 'Renew exact authorization' })
-    ).toBeTruthy();
-    expect(
-      screen.queryByText(/Account may have saved your primary authentication/)
-    ).toBeNull();
-    expect(
-      screen.queryByRole('button', { name: 'Resume exact confirmation' })
-    ).toBeNull();
-    expect(client.confirm).not.toHaveBeenCalled();
-    expect(client.renew).not.toHaveBeenCalled();
-  });
+      await screen.findByText(
+        status === 401
+          ? /could not match this reauthentication retry/
+          : /Account refused this exact authentication retry/
+      );
+      expect(
+        await screen.findByRole('button', { name: 'Renew exact authorization' })
+      ).toBeTruthy();
+      expect(
+        screen.queryByText(/Account may have saved your primary authentication/)
+      ).toBeNull();
+      expect(
+        screen.queryByRole('button', { name: 'Resume exact confirmation' })
+      ).toBeNull();
+      expect(client.confirm).not.toHaveBeenCalled();
+      expect(client.renew).not.toHaveBeenCalled();
+    }
+  );
 
   it('hides the Stripe instruction while Account is reconciling, before and after Stripe settles', async () => {
     const { client, stripe, setCurrent } = setup();
@@ -1059,6 +1124,66 @@ describe('owner first-invoice checkout', () => {
     ).toBe(true);
     expect(client.reauthenticate).toHaveBeenCalledOnce();
   });
+
+  it('reports a fresh credential refusal even if checkout closes during verification', async () => {
+    const { client } = setup();
+    let refuse!: (error: FirstInvoiceError) => void;
+    client.reauthenticate.mockReturnValueOnce(
+      new Promise((_, reject) => {
+        refuse = reject;
+      })
+    );
+    fireEvent.click(await consent());
+    await waitFor(() => expect(client.reauthenticate).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByRole('button', { name: 'Close checkout' }));
+    await act(async () =>
+      refuse(new FirstInvoiceError(401, 'AUTH_INVALID_CREDENTIALS'))
+    );
+    const reopen = screen.getByRole<HTMLButtonElement>('button', {
+      name: 'Resume checkout',
+    });
+    await waitFor(() => expect(reopen.disabled).toBe(false));
+    fireEvent.click(reopen);
+    await screen.findByText(
+      /Account refused the primary authentication secret/
+    );
+    expect(client.confirm).not.toHaveBeenCalled();
+    expect(client.renew).not.toHaveBeenCalled();
+    fireEvent.click(await consent());
+    await waitFor(() => expect(client.reauthenticate).toHaveBeenCalledTimes(2));
+    const [first, second] = client.reauthenticate.mock.calls.map(
+      (call) => call[1]
+    );
+    expect(second.requestId).not.toBe(first.requestId);
+    expect(second.confirmationRequestId).toBe(first.confirmationRequestId);
+  });
+
+  it.each(['processing', 'succeeded'])(
+    'refreshes closed Account status after %s settles at expiry',
+    async (status) => {
+      const { client, stripe, setCurrent } = setup();
+      const now = vi.spyOn(Date, 'now');
+      const handoff = deferred<{ status: string; clientSecret: null }>();
+      client.confirm.mockReturnValueOnce(handoff.promise);
+      fireEvent.click(await consent());
+      await waitFor(() => expect(client.confirm).toHaveBeenCalledOnce());
+      fireEvent.click(screen.getByRole('button', { name: 'Close checkout' }));
+      now.mockReturnValue(Date.parse(initial.expiresAt));
+      setCurrent({ ...initial, state: 'COMMITTED' });
+      const before = client.read.mock.calls.length;
+      await act(async () => {
+        handoff.resolve({ status, clientSecret: null });
+        await handoff.promise;
+      });
+      await screen.findByText(
+        /Account confirmed and committed this first-invoice payment/
+      );
+      expect(client.read).toHaveBeenCalledTimes(before + 1);
+      expect(client.confirm).toHaveBeenCalledOnce();
+      expect(client.renew).not.toHaveBeenCalled();
+      expect(stripe.handleNextAction).not.toHaveBeenCalled();
+    }
+  );
 
   it('close after dispatch does not imply cancellation, and resumes the same operation', async () => {
     const { client, stripe } = setup();
