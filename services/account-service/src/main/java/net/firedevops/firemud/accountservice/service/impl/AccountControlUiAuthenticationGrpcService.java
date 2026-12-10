@@ -27,8 +27,7 @@ public final class AccountControlUiAuthenticationGrpcService
   private final String gatewayPeer;
 
   public AccountControlUiAuthenticationGrpcService(
-      AccountControlUiIssuanceService issuance,
-      String namespace) {
+      AccountControlUiIssuanceService issuance, String namespace) {
     this.issuance = Objects.requireNonNull(issuance);
     if (!GrpcPeerIdentity.isValidNamespace(namespace))
       throw new IllegalArgumentException("Exact Account namespace required");

@@ -166,70 +166,67 @@ public final class AccountControlUiIssuanceService {
       final AccountCredentialAbuseService.Permit selectedPermit = permit;
       if (initial == null)
         initial =
-            transaction.execute(
-                ignored -> {
-                  var replay = selectReplay(request, peer.uri(), exactRequest);
-                  if (replay != null) return replay;
-                  if (request.scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT
-                      && !credentialAbuse.isUsable(selectedPermit))
-                    throw AccountCredentialAbuseRefusal.unavailable();
-                  // Preserve canonical tenant -> Account owner order before OTP/advisory
-                  // authentication.
-                  java.util.Optional<AccountControlUiAuthority.Snapshot> tenantSource =
-                      request.scopeKind == AccountControlUiAuthority.ScopeKind.TENANT
-                          ? java.util.Optional.of(
-                              tenantAuthority()
-                                  .captureInitial(
-                                      request.tenantId.orElseThrow(), environment.orElseThrow()))
-                          : java.util.Optional.empty();
-                  tenantSource.ifPresent(
-                      value -> fences.lockProducerSourcesNowait(value.sources()));
-                  AccountServiceImpl.ControlUiPrimaryIdentity authenticated;
-                  try {
-                    authenticated =
-                        request.scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT
-                            ? primaryAuthentication.authenticateControlUiPrimaryIdentity(
-                                email,
-                                request.secret,
-                                () -> {
-                                  if (!credentialAbuse.isUsable(selectedPermit)) {
-                                    throw AccountCredentialAbuseRefusal.unavailable();
-                                  }
-                                })
-                            : primaryAuthentication.authenticateControlUiPrimaryIdentity(
-                                email, request.secret);
-                  } catch (AuthenticationException denial) {
-                    // Only primary denial commits attempt accounting. No signer/issuance work
-                    // follows.
-                    return new InitialPreparation(null, denial);
-                  }
-                  var source =
-                      tenantSource.orElseGet(
-                          () -> authority.captureAccount(authenticated.accountId()));
-                  if (!source.actor().equals(authenticated.accountId())
-                      || source.scopeKind() != request.scopeKind) {
-                    throw denied();
-                  }
-                  if (source.scopeKind() == AccountControlUiAuthority.ScopeKind.ACCOUNT) {
-                    fences.lockProducerSourcesNowait(source.sources());
-                  }
-                  var signer = signers.captureCurrent();
-                  String macKey = cryptography.currentKeyId();
-                  String requestDigest = cryptography.requestDigest(macKey, exactRequest);
-                  var stored =
-                      operations.prepare(
-                          request.requestId,
-                          peer.uri(),
-                          request.callerContextId,
-                          macKey,
-                          requestDigest,
-                          authenticated,
-                          source,
-                          signer,
-                          Instant.ofEpochSecond(clock.instant().getEpochSecond()),
-                          sessionSafetyMarginMillis);
-                  return new InitialPreparation(new Prepared(stored, source, signer), null);
-                });
+            transaction.execute(ignored -> {
+              var replay = selectReplay(request, peer.uri(), exactRequest);
+              if (replay != null) return replay;
+              if (request.scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT
+                  && !credentialAbuse.isUsable(selectedPermit))
+                throw AccountCredentialAbuseRefusal.unavailable();
+              // Preserve canonical tenant -> Account owner order before OTP/advisory
+              // authentication.
+              java.util.Optional<AccountControlUiAuthority.Snapshot> tenantSource =
+                  request.scopeKind == AccountControlUiAuthority.ScopeKind.TENANT
+                      ? java.util.Optional.of(
+                          tenantAuthority()
+                              .captureInitial(
+                                  request.tenantId.orElseThrow(), environment.orElseThrow()))
+                      : java.util.Optional.empty();
+              tenantSource.ifPresent(value -> fences.lockProducerSourcesNowait(value.sources()));
+              AccountServiceImpl.ControlUiPrimaryIdentity authenticated;
+              try {
+                authenticated =
+                    request.scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT
+                        ? primaryAuthentication.authenticateControlUiPrimaryIdentity(
+                            email,
+                            request.secret,
+                            () -> {
+                              if (!credentialAbuse.isUsable(selectedPermit)) {
+                                throw AccountCredentialAbuseRefusal.unavailable();
+                              }
+                            })
+                        : primaryAuthentication.authenticateControlUiPrimaryIdentity(
+                            email, request.secret);
+              } catch (AuthenticationException denial) {
+                // Only primary denial commits attempt accounting. No signer/issuance work
+                // follows.
+                return new InitialPreparation(null, denial);
+              }
+              var source =
+                  tenantSource.orElseGet(() -> authority.captureAccount(authenticated.accountId()));
+              if (!source.actor().equals(authenticated.accountId())
+                  || source.scopeKind() != request.scopeKind) {
+                throw denied();
+              }
+              if (source.scopeKind() == AccountControlUiAuthority.ScopeKind.ACCOUNT) {
+                fences.lockProducerSourcesNowait(source.sources());
+              }
+              var signer = signers.captureCurrent();
+              String macKey = cryptography.currentKeyId();
+              String requestDigest = cryptography.requestDigest(macKey, exactRequest);
+              var stored =
+                  operations.prepare(
+                      request.requestId,
+                      peer.uri(),
+                      request.callerContextId,
+                      macKey,
+                      requestDigest,
+                      authenticated,
+                      source,
+                      signer,
+                      Instant.ofEpochSecond(clock.instant().getEpochSecond()),
+                      sessionSafetyMarginMillis);
+              return new InitialPreparation(new Prepared(stored, source, signer), null);
+            });
       if (initial == null) {
         throw denied();
       }
@@ -349,7 +346,10 @@ public final class AccountControlUiIssuanceService {
           }
         }
         return new IssuedCredential(
-            credential, committed.stored.accountId, committed.stored.expiresAt, committed.stored.recoveryExpiry);
+            credential,
+            committed.stored.accountId,
+            committed.stored.expiresAt,
+            committed.stored.recoveryExpiry);
       } finally {
         Arrays.fill(credential, (byte) 0);
       }
@@ -657,7 +657,8 @@ public final class AccountControlUiIssuanceService {
     private final UUID accountId;
     private final Instant expiresAt, recoveryExpiresAt;
 
-    private IssuedCredential(byte[] bytes, UUID accountId, Instant expiresAt, Instant recoveryExpiresAt) {
+    private IssuedCredential(
+        byte[] bytes, UUID accountId, Instant expiresAt, Instant recoveryExpiresAt) {
       this.bytes = bytes.clone();
       this.accountId = Objects.requireNonNull(accountId);
       this.expiresAt = expiresAt;

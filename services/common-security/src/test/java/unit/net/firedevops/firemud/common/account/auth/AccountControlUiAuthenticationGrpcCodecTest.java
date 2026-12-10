@@ -30,33 +30,28 @@ class AccountControlUiAuthenticationGrpcCodecTest {
       assertThat(parsed.outcome()).isEqualTo(outcome);
       assertThat(parsed.retryAfterMillis()).isEqualTo(1501L);
       assertThat(parsed.authenticated()).isNull();
-      assertThatThrownBy(
-              () ->
-                  AccountControlUiAuthenticationGrpcCodec.requireResponse(
-                      request, wire.toBuilder().addRetryAfterMillis(2).build()))
+      assertThatThrownBy(() ->
+              AccountControlUiAuthenticationGrpcCodec.requireResponse(
+                  request, wire.toBuilder().addRetryAfterMillis(2).build()))
           .isInstanceOf(IllegalArgumentException.class);
-      assertThatThrownBy(
-              () ->
-                  AccountControlUiAuthenticationGrpcCodec.requireResponse(
-                      request, wire.toBuilder().addAccountId(ACCOUNT_ID.toString()).build()))
+      assertThatThrownBy(() ->
+              AccountControlUiAuthenticationGrpcCodec.requireResponse(
+                  request, wire.toBuilder().addAccountId(ACCOUNT_ID.toString()).build()))
           .isInstanceOf(IllegalArgumentException.class);
-      assertThatThrownBy(
-              () ->
-                  AccountControlUiAuthenticationGrpcCodec.requireResponse(
-                      request, wire.toBuilder().addAuthToken(TOKEN).build()))
+      assertThatThrownBy(() ->
+              AccountControlUiAuthenticationGrpcCodec.requireResponse(
+                  request, wire.toBuilder().addAuthToken(TOKEN).build()))
           .isInstanceOf(IllegalArgumentException.class);
       for (long invalid : new long[] {-1, 0, 9_007_199_254_740_992L}) {
-        assertThatThrownBy(
-                () ->
-                    AccountControlUiAuthenticationGrpcCodec.requireResponse(
-                        request, wire.toBuilder().setRetryAfterMillis(0, invalid).build()))
+        assertThatThrownBy(() ->
+                AccountControlUiAuthenticationGrpcCodec.requireResponse(
+                    request, wire.toBuilder().setRetryAfterMillis(0, invalid).build()))
             .isInstanceOf(IllegalArgumentException.class);
       }
     }
-    assertThatThrownBy(
-            () ->
-                AccountControlUiAuthenticationGrpcCodec.toRefusalResponse(
-                    request, Outcome.RETRY_LATER, null))
+    assertThatThrownBy(() ->
+            AccountControlUiAuthenticationGrpcCodec.toRefusalResponse(
+                request, Outcome.RETRY_LATER, null))
         .isInstanceOf(IllegalArgumentException.class);
     assertThat(
             AccountControlUiAuthenticationGrpcCodec.requireResponse(
@@ -66,10 +61,9 @@ class AccountControlUiAuthenticationGrpcCodecTest {
                 .retryAfterMillis())
         .isNull();
     var denied = AccountControlUiAuthenticationGrpcCodec.toResponse(request, null);
-    assertThatThrownBy(
-            () ->
-                AccountControlUiAuthenticationGrpcCodec.requireResponse(
-                    request, denied.toBuilder().addRetryAfterMillis(1).build()))
+    assertThatThrownBy(() ->
+            AccountControlUiAuthenticationGrpcCodec.requireResponse(
+                request, denied.toBuilder().addRetryAfterMillis(1).build()))
         .isInstanceOf(IllegalArgumentException.class);
   }
 
