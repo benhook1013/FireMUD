@@ -279,7 +279,7 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
         // and conflict matching. An exact retained link still replays without fresh evidence.
         boolean observationUsable =
             Boolean.TRUE.equals(
-                dsl.fetchOne(
+                dsl.fetchSingle(
                         """
                         WITH observation_clock AS MATERIALIZED (
                           SELECT clock_timestamp() AS checked_at
@@ -303,7 +303,8 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
         UUID retainedRequestId = retainedConflictRequestId(verified);
         if (!candidate.requestId().equals(retainedRequestId)) {
           if (retainedRequestId == null && !observationUsable) {
-            throw new AccountHostingFirstInvoicePaymentRepository.LatePaidReplayObservationUnavailable();
+            throw new AccountHostingFirstInvoicePaymentRepository
+                .LatePaidReplayObservationUnavailable();
           }
           throw refused();
         }
