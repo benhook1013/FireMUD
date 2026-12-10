@@ -1748,14 +1748,20 @@ class AccountHostingFirstInvoicePaymentServiceTest {
 
   @ParameterizedTest
   @CsvSource({
-    "0, 1, true, false",
-    "1, 0, true, false",
-    "1, 1, false, false",
-    "0, 1, true, true",
-    "0, 0, true, true"
+    "0, 1, true, false, false",
+    "1, 0, true, false, false",
+    "1, 1, false, false, false",
+    "0, 1, true, true, false",
+    "0, 0, true, true, false",
+    "0, 1, true, true, true",
+    "0, 0, true, true, true"
   })
   void secretHandoffRequiresCurrentBearerAndInvoiceAfterDisclosureTransaction(
-      long invoiceExpiryOffset, long bearerExpiryOffset, boolean expired, boolean databaseRefuses)
+      long invoiceExpiryOffset,
+      long bearerExpiryOffset,
+      boolean expired,
+      boolean databaseRefuses,
+      boolean validationRefuses)
       throws Exception {
     UUID account = UUID.randomUUID(),
         subscription = UUID.randomUUID(),
@@ -1795,17 +1801,21 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     var providerHandoff = mock(StripeHostingFirstInvoicePaymentClient.Handoff.class);
     when(providerHandoff.clientSecret()).thenReturn("pi_exact_secret_controlled");
     when(provider.confirm(eq(dispatch), any(), any())).thenReturn(providerHandoff);
+    var billingExpired = mock(AccountHostingFirstInvoicePaymentRepository.HandoffExpired.class);
     doAnswer(
             call -> {
               assertThat(now.get()).isBefore(validUntil).isBefore(bearerExpiry);
+              if (validationRefuses) {
+                now.set(transactionReturnedAt);
+                throw billingExpired;
+              }
               return null;
             })
         .when(payments)
         .validateHandoffAuthorization(dispatch, account, proof);
-    var billingExpired = mock(AccountHostingFirstInvoicePaymentRepository.HandoffExpired.class);
     var originalBearerExpired =
         mock(AccountControlUiActorService.OriginalAccountBearerTimeRefused.class);
-    if (databaseRefuses) {
+    if (databaseRefuses && !validationRefuses) {
       doAnswer(
               call -> {
                 now.set(transactionReturnedAt);
@@ -1813,6 +1823,8 @@ class AccountHostingFirstInvoicePaymentServiceTest {
               })
           .when(payments)
           .requireUnexpiredHandoff(dispatch);
+    }
+    if (databaseRefuses) {
       doAnswer(
               call -> {
                 if (!now.get().isBefore(bearerExpiry)) throw originalBearerExpired;
@@ -1860,7 +1872,9 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         .prepareConfirmation(account, requestId, subscription, 4, "tuple", proof);
     disclosure.verify(actors).requireCurrentOriginalToken(actor);
     disclosure.verify(payments).validateHandoffAuthorization(dispatch, account, proof);
-    disclosure.verify(actors, times(databaseRefuses ? 2 : 1)).requireCurrentOriginalToken(actor);
+    disclosure
+        .verify(actors, times(databaseRefuses && !validationRefuses ? 2 : 1))
+        .requireCurrentOriginalToken(actor);
     assertThat(now.get()).isEqualTo(transactionReturnedAt);
   }
 

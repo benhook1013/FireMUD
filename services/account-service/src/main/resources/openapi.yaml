@@ -436,7 +436,7 @@ paths:
           description: Configured isolated fixture Account HTTPS listener; not the production API.
           variables:
             isolatedHost: {default: localhost, description: Replace with the actual isolated Account TLS host and port.}
-      description: Current HTTPS control-ui billing owner only. No-store exact existing first invoice; never a client secret.
+      description: Requires an Account-scoped control-ui bearer issued by the isolated Gateway Account login, not a tenant-scoped bearer. Current HTTPS billing owner only. No-store exact existing first invoice; never a client secret.
       responses:
         '200':
           description: Existing invoice and non-authorizing payment or independently committed state
@@ -489,7 +489,7 @@ paths:
           description: Configured isolated fixture Account HTTPS listener; not the production API.
           variables:
             isolatedHost: {default: localhost, description: Replace with the actual isolated Account TLS host and port.}
-      description: Actual ordinary primary authentication for HOSTING_FIRST_INVOICE_PAYMENT. An exact billingBinding is required for every request. Unbound historical evidence remains retained but cannot authorize consent or be replayed through this endpoint. No gameplay or game-creation proof accepted.
+      description: Requires an Account-scoped control-ui bearer issued by the isolated Gateway Account login, not a tenant-scoped bearer. Actual ordinary primary authentication for HOSTING_FIRST_INVOICE_PAYMENT. An exact billingBinding is required for every request. Unbound historical evidence remains retained but cannot authorize consent or be replayed through this endpoint. No gameplay or game-creation proof accepted.
       requestBody:
         required: true
         content:
@@ -568,7 +568,7 @@ paths:
           description: Configured isolated fixture Account HTTPS listener; not the production API.
           variables:
             isolatedHost: {default: localhost, description: Replace with the actual isolated Account TLS host and port.}
-      description: Exact explicit consent and one durable existing-intent command; repeat requests reconcile read-only and never create or confirm another payment.
+      description: Requires an Account-scoped control-ui bearer issued by the isolated Gateway Account login, not a tenant-scoped bearer. Exact explicit consent and one durable existing-intent command; repeat requests reconcile read-only and never create or confirm another payment.
       requestBody:
         required: true
         content:
@@ -635,6 +635,7 @@ paths:
           variables:
             isolatedHost: {default: localhost, description: Replace with the actual isolated Account TLS host and port.}
       description: >-
+        Requires an Account-scoped control-ui bearer issued by the isolated Gateway Account login, not a tenant-scoped bearer.
         Fresh primary reauthentication and explicit unchanged consent renew authorization on the
         original operation. For PRE_ROW_RENEWAL, use the status read's preRowOriginalRequestId as
         renew.requestId and expectedAuthorizationVersion zero. For FOLLOWUP_RENEWAL, use its

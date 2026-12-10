@@ -4494,6 +4494,30 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   }
 
   @Test
+  void signedIntakeRetainedAfterReauthenticationPreventsConsent() {
+    Context c = context("latest");
+    Fixture f = fixture(c);
+    var checkout = prepareFirstInvoice(f);
+    f.clock().advanceToAtLeast(checkout.invoice().capturedAt());
+    advanceWithDatabaseTime(c, f.clock(), Duration.ZERO);
+    var signed = checkout.syntheticSignedSuccessAt(checkout.invoice().capturedAt());
+    var verified = checkout.verifier().verify(signed.payload(), signed.signature());
+    var inbox = new StripeEventInboxRepository(c.dsl());
+
+    assertThatThrownBy(() ->
+            checkout.prepareConfirmationDispatch(
+                CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD,
+                () -> in(c, () -> inbox.retainOrReplay(verified))))
+        .isInstanceOf(
+            AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained.class);
+    assertThat(count(c, "stripe_event_inbox")).isOne();
+    assertThat(count(c, "subscription_first_invoice_confirmations")).isZero();
+    assertThat(count(c, "subscription_first_invoice_authorizations")).isZero();
+    assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();
+    assertThat(checkout.confirmations()).isZero();
+  }
+
+  @Test
   void signedPaymentBeforeCancellationWithoutConsentRetainsOperatorObligation() throws Exception {
     Context c = context("latest");
     Fixture f = fixture(c);

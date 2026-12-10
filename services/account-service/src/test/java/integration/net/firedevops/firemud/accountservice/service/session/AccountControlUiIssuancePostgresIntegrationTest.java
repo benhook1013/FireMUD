@@ -112,6 +112,7 @@ class AccountControlUiIssuancePostgresIntegrationTest {
     Context c = contextAt("1043");
     Fixture f = new Fixture(c);
     var original = f.prepare(300_000L, AccountControlUiOwnerSourcesFixture.CALLER);
+    var issuanceBefore = issuanceRow(c, original.requestId);
     c.tx(() ->
         c.dsl.execute(
             "INSERT INTO account_email_login_challenge"
@@ -165,7 +166,9 @@ class AccountControlUiIssuancePostgresIntegrationTest {
             Objects.requireNonNull(c.dsl.fetchOne("SELECT * FROM account_email_login_challenge"))
                 .intoMap())
         .isEqualTo(otpBefore);
-    assertOriginal(original, c.tx(() -> c.operations.findRequest(original.requestId)));
+    assertThat(issuanceRow(c, original.requestId))
+        .usingRecursiveComparison()
+        .isEqualTo(issuanceBefore);
     var independent =
         c.tx(() ->
             c.operations.prepare(
@@ -220,6 +223,7 @@ class AccountControlUiIssuancePostgresIntegrationTest {
     c.dataSource.setConnectionProperties(connectionOptions);
     Fixture f = new Fixture(c);
     var original = f.prepare(300_000L, AccountControlUiOwnerSourcesFixture.CALLER);
+    var issuanceBefore = issuanceRow(c, original.requestId);
     var primary = mock(AccountServiceImpl.class);
     var cryptography = mock(AccountControlUiResponseCryptography.class);
     when(cryptography.requestDigest(anyString(), any(byte[].class))).thenReturn("a".repeat(64));
@@ -259,7 +263,17 @@ class AccountControlUiIssuancePostgresIntegrationTest {
     assertThat(c.<Integer>tx(() -> c.operations.countReplayFailures(original))).isEqualTo(5);
     verify(cryptography, times(5)).requestDigest(anyString(), any(byte[].class));
     verifyNoInteractions(primary);
-    assertOriginal(original, c.tx(() -> c.operations.findRequest(original.requestId)));
+    assertThat(issuanceRow(c, original.requestId))
+        .usingRecursiveComparison()
+        .isEqualTo(issuanceBefore);
+  }
+
+  private static java.util.Map<String, Object> issuanceRow(Context c, UUID requestId) {
+    return Objects.requireNonNull(
+            c.dsl.fetchOne(
+                "SELECT * FROM account_control_ui_issuance_operations WHERE request_id = ?",
+                requestId))
+        .intoMap();
   }
 
   private static AccountControlUiIssuanceService replayService(

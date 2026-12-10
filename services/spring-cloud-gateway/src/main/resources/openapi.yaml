@@ -61,8 +61,20 @@ paths:
               properties:
                 requestId: {type: string, format: uuid}
                 callerContextId: {type: string, format: uuid}
-                email: {type: string, maxLength: 254}
-                secret: {type: string, minLength: 1, maxLength: 1024, writeOnly: true}
+                email:
+                  type: string
+                  maxLength: 254
+                  x-max-utf16-code-units: 254
+                  x-max-utf8-bytes: 320
+                  description: The Gateway-to-Account login path requires at most 254 UTF-16 code units and 320 UTF-8 bytes.
+                secret:
+                  type: string
+                  minLength: 1
+                  maxLength: 1024
+                  writeOnly: true
+                  x-max-utf16-code-units: 1024
+                  x-max-utf8-bytes: 4096
+                  description: The Gateway-to-Account login path requires at most 1024 UTF-16 code units and 4096 UTF-8 bytes. A supplementary Unicode character uses two code units.
       responses:
         '200':
           description: No-store Account identity and memory-only control-ui credential

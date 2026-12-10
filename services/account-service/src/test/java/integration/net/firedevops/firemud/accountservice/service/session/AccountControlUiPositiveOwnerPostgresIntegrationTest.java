@@ -995,6 +995,7 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
                       new SourceContext("192.0.2.10"))))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessage("Control-ui issuance idempotency conflict");
+      assertThat(f.<Integer>tx(() -> operations.countReplayFailures(otpOperation))).isEqualTo(1);
       assertThatThrownBy(() ->
               issuance.issueAccount(
                   new AccountControlUiIssuanceService.AccountSignInRequest(
@@ -1005,6 +1006,7 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
                       new SourceContext("192.0.2.10"))))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessage("Control-ui issuance idempotency conflict");
+      assertThat(f.<Integer>tx(() -> operations.countReplayFailures(otpOperation))).isEqualTo(2);
       assertThatThrownBy(() ->
               issuance.issueAccount(
                   new AccountControlUiIssuanceService.AccountSignInRequest(
@@ -1015,6 +1017,7 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
                       new SourceContext("192.0.2.10"))))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessage("Control-ui issuance idempotency conflict");
+      assertThat(f.<Integer>tx(() -> operations.countReplayFailures(otpOperation))).isEqualTo(2);
       assertThatThrownBy(() ->
               issuance.issue(
                   new AccountControlUiIssuanceService.Request(

@@ -374,6 +374,22 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
               JSON.readTree(renewalProof.body()).path("evidenceId").asText());
         }
         hosting.firstInvoiceConfirmationStatus("requires_action");
+        receiving.rateLimitAllows = false;
+        try {
+          assertThat(
+                  receiving.request("POST", authorizationPath, bearer, authorization).statusCode())
+              .isEqualTo(429);
+          assertThat(hosting.firstInvoiceConfirmations()).isZero();
+          for (String table :
+              List.of(
+                  "subscription_first_invoice_confirmations",
+                  "subscription_first_invoice_authorizations",
+                  "subscription_first_invoice_command_claims")) {
+            assertThat(hosting.dsl().fetchCount(org.jooq.impl.DSL.table(table))).isZero();
+          }
+        } finally {
+          receiving.rateLimitAllows = true;
+        }
         var handoff = receiving.request("POST", authorizationPath, bearer, authorization);
         var sameOwnerRetry = receiving.request("POST", authorizationPath, bearer, authorization);
         for (var response : List.of(handoff, sameOwnerRetry)) {
@@ -514,6 +530,7 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
     private HttpClient browser;
     private URI origin;
     private ReactiveStringRedisTemplate rateLimitRedis;
+    private volatile boolean rateLimitAllows = true;
     private RedisScript<List<Long>> rateLimitScript;
     private final AtomicReference<AuthLoginRequest> observedAuthLogin = new AtomicReference<>();
     private final List<List<String>> rateLimitKeys = new CopyOnWriteArrayList<>();
@@ -743,7 +760,7 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
               @SuppressWarnings("unchecked")
               List<String> keys = invocation.getArgument(1);
               rateLimitKeys.add(List.copyOf(keys));
-              return Flux.just(List.of(1L, 39L));
+              return Flux.just(rateLimitAllows ? List.of(1L, 39L) : List.of(0L, 0L));
             });
         gateway.registerBean(ReactiveStringRedisTemplate.class, () -> rateLimitRedis);
         gateway.registerBean(

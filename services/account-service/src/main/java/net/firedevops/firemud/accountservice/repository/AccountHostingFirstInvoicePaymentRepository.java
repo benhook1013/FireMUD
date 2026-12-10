@@ -354,7 +354,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     // Read success only after acquiring its writer's lock. Under READ COMMITTED this
     // subsequent statement can see the success committed by a writer we waited for.
     if (confirmation != null && retainedSuccess(retained.subscriptionId()).isPresent())
-      throw refused();
+      throw new SignedSuccessAlreadyRetained();
     requireCurrentReservedInstrument(retained);
     requireCurrentCheckoutPolicy(retained);
     Record row =
@@ -1080,8 +1080,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || authorization.get("authorization_version", Long.class)
             != authorizationVersion(invoice.subscriptionId())
         || authorization.get("created_transaction_id", Long.class) == transactionId()
-        || !invoice.digest().equals(row.get("tuple_digest", String.class))
-        || !now().isBefore(validUntil)) throw refused();
+        || !invoice.digest().equals(row.get("tuple_digest", String.class))) throw refused();
+    if (!now().isBefore(validUntil)) throw new HandoffExpired();
     return new CurrentDispatch(row, authorization, invoice, creation);
   }
 
