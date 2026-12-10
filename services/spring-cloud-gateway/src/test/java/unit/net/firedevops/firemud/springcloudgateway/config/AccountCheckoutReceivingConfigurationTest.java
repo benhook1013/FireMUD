@@ -141,6 +141,32 @@ class AccountCheckoutReceivingConfigurationTest {
   }
 
   @Test
+  void enabledReceivingRejectsMissingOrNonFileAccountCa() throws Exception {
+    var properties = new AccountCheckoutReceivingProperties();
+    properties.setEnabled(true);
+    properties.setWorkloadNamespace("checkout-test");
+    properties.setAccountHttpsBaseUrl("https://account-service:8443");
+
+    for (String unset : new String[] {null, ""}) {
+      properties.setAccountCaCertPath(unset);
+      assertThat(catchThrowable(properties::validateEnabledConfiguration))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("explicit Account HTTPS CA");
+    }
+    for (Path nonFile :
+        new Path[] {temporaryDirectory.resolve("missing-ca.pem"), temporaryDirectory}) {
+      properties.setAccountCaCertPath(nonFile.toString());
+      assertThat(catchThrowable(properties::validateEnabledConfiguration))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("readable file-backed Account HTTPS CA");
+    }
+
+    Path ca = Files.writeString(temporaryDirectory.resolve("account-ca.pem"), "test CA");
+    properties.setAccountCaCertPath(ca.toString());
+    properties.validateEnabledConfiguration();
+  }
+
+  @Test
   void authenticatedAccountInvalidArgumentMapsToSafeBadRequest() {
     var authenticationClient = mock(AccountControlUiAuthenticationClient.class);
     var checkoutClient = mock(AccountCheckoutHttpClient.class);

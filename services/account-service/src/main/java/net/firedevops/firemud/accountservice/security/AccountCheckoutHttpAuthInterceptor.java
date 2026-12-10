@@ -70,6 +70,7 @@ public final class AccountCheckoutHttpAuthInterceptor extends HttpJwtAuthInterce
           // Every owner mutation repeats currentness inside its actual owner transaction.
           return true;
         } catch (org.springframework.dao.DataAccessException
+            | org.jooq.exception.DataAccessException
             | AccountAuthorityUnavailable
             | RestrictionProjectionUnavailableException
             | org.springframework.transaction.TransactionException

@@ -1080,7 +1080,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             requestId);
     if (row == null) throw refused();
     var invoice = requireOwner(row.get("subscription_id", UUID.class), actor);
-    var creation = requireCheckoutCurrent(invoice);
+    var creation = requireCurrentCheckoutPolicy(invoice);
     requireAwaitingPayment(invoice, row.get("expected_row_version", Long.class));
     Record authorization = authorization(prepared.authorizationRequestId());
     if (authorization == null) throw refused();
@@ -1091,7 +1091,10 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             != authorizationVersion(invoice.subscriptionId())
         || authorization.get("created_transaction_id", Long.class) == transactionId()
         || !invoice.digest().equals(row.get("tuple_digest", String.class))) throw refused();
-    if (!now().isBefore(validUntil)) throw new HandoffExpired();
+    Instant observedAt = now();
+    if (!observedAt.isBefore(invoice.expiresAt()) || !observedAt.isBefore(validUntil)) {
+      throw new HandoffExpired();
+    }
     return new CurrentDispatch(row, authorization, invoice, creation);
   }
 

@@ -101,7 +101,12 @@ class AccountControlUiAuthenticationGrpcServiceTest {
         org.mockito.ArgumentCaptor.forClass(
             AccountControlUiIssuanceService.AccountSignInRequest.class);
     verify(issuer).issueAccount(signIn.capture());
-    assertThat(signIn.getValue().sourceContext()).isEqualTo(request.sourceContext());
+    var forwarded = signIn.getValue();
+    assertThat(forwarded.requestId()).isEqualTo(request.requestId());
+    assertThat(forwarded.callerContextId()).isEqualTo(request.callerContextId());
+    assertThat(forwarded.email()).isEqualTo(request.email());
+    assertThat(forwarded.secret().equals(request.secret())).as("forwarded secret").isTrue();
+    assertThat(forwarded.sourceContext()).isEqualTo(request.sourceContext());
     verify(credential).close();
   }
 
