@@ -23,6 +23,7 @@ import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePay
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.BillingTimeExpired;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimBearerBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimTransportBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.LatePaidReplayObservationUnavailable;
@@ -220,7 +221,12 @@ public final class AccountHostingFirstInvoicePaymentService {
                 throw new IllegalStateException(
                     "Exact current first-invoice reauthentication binding refused");
               }
-              payments.requireBillingInvoiceUnexpired(invoice);
+              try {
+                payments.requireBillingInvoiceUnexpired(invoice);
+              } catch (BillingTimeExpired expired) {
+                requireCurrentCheckoutBearer(actor);
+                throw expired;
+              }
               return new OwnerReauthenticationSnapshot(actor.accountId(), invoice);
             });
     var context =
@@ -276,17 +282,17 @@ public final class AccountHostingFirstInvoicePaymentService {
         actors.withCurrentAccount(
             bearer,
             actor -> {
-              var evidence =
-                  reauthentication.requireCurrentBillingEvidenceLocked(
-                      reauthenticationEvidenceId, actor.accountId(), requestId);
-              requireCompatibleBillingWindow(evidence);
-              reauthentication.validateAndConsumeLocked(
-                  evidence,
-                  actor.accountId(),
-                  AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
-                  requestId);
               AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch consent;
               try {
+                var evidence =
+                    reauthentication.requireCurrentBillingEvidenceLocked(
+                        reauthenticationEvidenceId, actor.accountId(), requestId);
+                requireCompatibleBillingWindow(evidence);
+                reauthentication.validateAndConsumeLocked(
+                    evidence,
+                    actor.accountId(),
+                    AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
+                    requestId);
                 consent =
                     payments.prepareConfirmation(
                         actor.accountId(),
@@ -295,7 +301,9 @@ public final class AccountHostingFirstInvoicePaymentService {
                         expectedRowVersion,
                         acceptedTupleDigest,
                         evidence);
-              } catch (SignedSuccessAlreadyRetained refused) {
+              } catch (SignedSuccessAlreadyRetained
+                  | AccountRecentReauthenticationService.BillingProofExpired
+                  | BillingTimeExpired refused) {
                 requireCurrentCheckoutBearer(actor);
                 throw refused;
               }
@@ -323,17 +331,17 @@ public final class AccountHostingFirstInvoicePaymentService {
         actors.withCurrentAccount(
             bearer,
             actor -> {
-              var evidence =
-                  reauthentication.requireCurrentBillingEvidenceLocked(
-                      reauthenticationEvidenceId, actor.accountId(), authorizationRequestId);
-              requireCompatibleBillingWindow(evidence);
-              reauthentication.validateAndConsumeLocked(
-                  evidence,
-                  actor.accountId(),
-                  AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
-                  authorizationRequestId);
               AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch consent;
               try {
+                var evidence =
+                    reauthentication.requireCurrentBillingEvidenceLocked(
+                        reauthenticationEvidenceId, actor.accountId(), authorizationRequestId);
+                requireCompatibleBillingWindow(evidence);
+                reauthentication.validateAndConsumeLocked(
+                    evidence,
+                    actor.accountId(),
+                    AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
+                    authorizationRequestId);
                 consent =
                     payments.renewAuthorization(
                         actor.accountId(),
@@ -344,9 +352,9 @@ public final class AccountHostingFirstInvoicePaymentService {
                         expectedAuthorizationVersion,
                         acceptedTupleDigest,
                         evidence);
-              } catch (SignedSuccessAlreadyRetained refused) {
-                // The intake lock may have outlasted the bearer. A current bearer still loses
-                // to the signed veto, so this owner transaction cannot retain consent.
+              } catch (SignedSuccessAlreadyRetained
+                  | AccountRecentReauthenticationService.BillingProofExpired
+                  | BillingTimeExpired refused) {
                 requireCurrentCheckoutBearer(actor);
                 throw refused;
               }
@@ -452,7 +460,7 @@ public final class AccountHostingFirstInvoicePaymentService {
         }
       }
       return handoff;
-    } catch (StripeHostingFirstInvoicePaymentClient.ActionHandoffExpired expired) {
+    } catch (StripeHostingFirstInvoicePaymentClient.ProviderResultExpired expired) {
       // The provider response is already observed. Never retain a no-send marker or retry.
       actors.withCurrentAccount(
           bearer,

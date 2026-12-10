@@ -1414,11 +1414,25 @@ public class AccountServiceImpl implements AccountService {
       noRollbackFor = AuthenticationException.class)
   public ControlUiPrimaryIdentity authenticateControlUiPrimaryIdentity(
       String email, String secret) {
+    return authenticateControlUiPrimaryIdentity(email, secret, false);
+  }
+
+  /** Authenticates a checkout Account using only the canonical email selector. */
+  @Transactional(
+      propagation = org.springframework.transaction.annotation.Propagation.MANDATORY,
+      noRollbackFor = AuthenticationException.class)
+  public ControlUiPrimaryIdentity authenticateControlUiPrimaryIdentityByEmail(
+      String email, String secret) {
+    return authenticateControlUiPrimaryIdentity(email, secret, true);
+  }
+
+  private ControlUiPrimaryIdentity authenticateControlUiPrimaryIdentity(
+      String selector, String secret, boolean emailOnly) {
     if (!TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
       throw new IllegalStateException("Writable Account issuance transaction required");
     }
-    Account account = lockSelectedAccountForPrimaryAuthentication(email);
+    Account account = lockSelectedAccountForPrimaryAuthentication(selector, emailOnly);
     PrimaryAuthentication result = authenticateAccountIdentity(account, secret, true);
     result.emailLoginChallenge().ifPresent(accountEmailLoginChallengeRepository::delete);
     UUID accountUuid = UUID.fromString(accountMapper.toDto(result.account()).id());
@@ -1557,17 +1571,20 @@ public class AccountServiceImpl implements AccountService {
     }
   }
 
-  private Account lockSelectedAccountForPrimaryAuthentication(String selector) {
+  private Account lockSelectedAccountForPrimaryAuthentication(String selector, boolean emailOnly) {
     String normalizedSelector = EmailCanonicalization.normalize(selector);
     Account selectedAccount =
-        findAccountForAuthentication(selector).orElseThrow(this::invalidCredentials);
+        (emailOnly
+                ? accountRepository.findByEmail(normalizedSelector)
+                : findAccountForAuthentication(selector))
+            .orElseThrow(this::invalidCredentials);
     if (selectedAccount.getId() == null || selectedAccount.getId() <= 0L) {
       throw invalidCredentials();
     }
     boolean selectedByEmail =
         normalizedSelector.equals(EmailCanonicalization.normalize(selectedAccount.getEmail()));
     boolean selectedByUsername =
-        !selectedByEmail && Objects.equals(selector, selectedAccount.getUsername());
+        !emailOnly && !selectedByEmail && Objects.equals(selector, selectedAccount.getUsername());
     if (!selectedByEmail && !selectedByUsername) {
       throw invalidCredentials();
     }

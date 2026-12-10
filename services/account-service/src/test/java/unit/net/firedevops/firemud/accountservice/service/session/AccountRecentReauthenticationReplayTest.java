@@ -577,6 +577,19 @@ class AccountRecentReauthenticationReplayTest {
             bound.service.reauthenticateAndBindBilling(
                 exactRequest, actors, "controlled-bearer", effective -> {}, bind))
         .isSameAs(signedIntake);
+    var billingExpiry =
+        new net.firedevops.firemud.accountservice.repository
+            .AccountHostingFirstInvoicePaymentRepository.BillingTimeExpired();
+    org.mockito.Mockito.doAnswer(
+            ignored -> {
+              throw billingExpiry;
+            })
+        .when(bind)
+        .accept(bound.evidence);
+    assertThatThrownBy(() ->
+            bound.service.reauthenticateAndBindBilling(
+                exactRequest, actors, "controlled-bearer", effective -> {}, bind))
+        .isSameAs(billingExpiry);
     var expired = mock(AccountControlUiActorService.OriginalAccountBearerTimeRefused.class);
     org.mockito.Mockito.doThrow(expired).when(actors).requireCurrentOriginalToken(actor);
     assertThatThrownBy(() ->

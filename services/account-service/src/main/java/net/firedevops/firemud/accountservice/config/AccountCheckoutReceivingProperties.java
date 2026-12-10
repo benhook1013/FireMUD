@@ -18,16 +18,24 @@ public record AccountCheckoutReceivingProperties(
     privateSignerRoot = requirePath(privateSignerRoot);
     publicSignerRoot = requirePath(publicSignerRoot);
     controlUiKeyringRoot = requirePath(controlUiKeyringRoot);
-    if (controlUiKeyringRoot.startsWith(privateSignerRoot)
-        || privateSignerRoot.startsWith(controlUiKeyringRoot)
-        || controlUiKeyringRoot.startsWith(publicSignerRoot)
-        || publicSignerRoot.startsWith(controlUiKeyringRoot)) {
+    if (overlaps(controlUiKeyringRoot, privateSignerRoot)
+        || overlaps(controlUiKeyringRoot, publicSignerRoot)) {
       throw new IllegalArgumentException("Dedicated control-ui custody must remain separate");
     }
   }
 
   public String gatewayPeerUri() {
     return "spiffe://firemud/ns/" + namespace + "/sa/spring-cloud-gateway";
+  }
+
+  private static boolean overlaps(Path custody, Path signer) {
+    if (custody.startsWith(signer) || signer.startsWith(custody)) return true;
+    try {
+      // Resolved paths can still be different aliases for the same mounted directory.
+      return Files.isSameFile(custody, signer);
+    } catch (IOException | SecurityException unavailable) {
+      throw new IllegalArgumentException("Protected Account source root identity is unavailable");
+    }
   }
 
   private static Path requirePath(Path path) {

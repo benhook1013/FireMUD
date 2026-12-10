@@ -617,15 +617,14 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
         retryStart.countDown();
         var handoff = exactRetryOne.get(60, TimeUnit.SECONDS);
         var duplicateHandoff = exactRetryTwo.get(60, TimeUnit.SECONDS);
-        assertThat(handoff.statusCode()).isEqualTo(200);
-        assertThat(duplicateHandoff.statusCode()).isEqualTo(200);
-        assertThat(handoff.headers().firstValue("cache-control")).contains("no-store");
-        assertThat(JSON.readTree(handoff.body()).path("status").asText())
-            .isEqualTo("requires_action");
-        assertThat(JSON.readTree(duplicateHandoff.body()).path("status").asText())
-            .isEqualTo("requires_action");
-        assertThat(JSON.readTree(handoff.body()).path("clientSecret").asText())
-            .startsWith(hosting.firstInvoice().paymentIntentId() + "_secret_");
+        for (var retryHandoff : List.of(handoff, duplicateHandoff)) {
+          assertThat(retryHandoff.statusCode()).isEqualTo(200);
+          assertThat(retryHandoff.headers().firstValue("cache-control")).contains("no-store");
+          var body = JSON.readTree(retryHandoff.body());
+          assertThat(body.path("status").asText()).isEqualTo("requires_action");
+          assertThat(body.path("clientSecret").asText())
+              .startsWith(hosting.firstInvoice().paymentIntentId() + "_secret_");
+        }
         assertThat(hosting.firstInvoiceConfirmations()).isEqualTo(1);
         assertThat(
                 hosting
