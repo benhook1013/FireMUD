@@ -1416,7 +1416,17 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         && !databaseWallTime().isBefore(bearerExpiresAt)) {
       throw new VerificationException();
     }
+    if (Boolean.TRUE.equals(retained)) throw new SignedSuccessAlreadyRetained();
     if (!Boolean.FALSE.equals(retained)) throw refused();
+  }
+
+  /** Known exact signed intake veto, distinct from unavailable or contradictory evidence. */
+  public static final class SignedSuccessAlreadyRetained extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    public SignedSuccessAlreadyRetained() {
+      super("Exact current first-invoice owner/payment evidence refused");
+    }
   }
 
   /** Read-only status evidence; does not establish paid provider readback or fulfillment. */

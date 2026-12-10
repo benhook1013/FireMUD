@@ -1172,6 +1172,54 @@ class AccountHostingFirstInvoicePaymentServiceTest {
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
+  void exactSignedIntakeVetoKeepsItsRefusalUnlessTheRenewalBearerExpired(boolean expired)
+      throws Exception {
+    UUID account = UUID.randomUUID(),
+        subscription = UUID.randomUUID(),
+        requestId = UUID.randomUUID(),
+        authorization = UUID.randomUUID(),
+        evidenceId = UUID.randomUUID();
+    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+    when(actor.accountId()).thenReturn(account);
+    when(actors.withCurrentAccount(eq("bearer"), any()))
+        .thenAnswer(call -> {
+          java.util.function.Function<
+                  AccountControlUiActorService.AccountAuthenticatedActor, Object>
+              action = call.getArgument(1);
+          return action.apply(actor);
+        });
+    var evidence = mock(AccountRecentReauthenticationEvidence.class);
+    when(evidence.recentAgeSeconds()).thenReturn(8L);
+    when(provider.confirmationTransportBudget()).thenReturn(Duration.ofSeconds(2));
+    when(reauthentication.requireCurrentBillingEvidenceLocked(evidenceId, account, authorization))
+        .thenReturn(evidence);
+    var signedVeto =
+        new AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained();
+    when(payments.renewAuthorization(account, requestId, authorization, subscription, 4, 1,
+            "tuple", evidence))
+        .thenThrow(signedVeto);
+    if (expired) {
+      org.mockito.Mockito.doThrow(
+              mock(AccountControlUiActorService.OriginalAccountBearerTimeRefused.class))
+          .when(actors)
+          .requireCurrentOriginalToken(actor);
+    }
+    var failure =
+        assertThatThrownBy(() ->
+                service.renew(
+                    "bearer", subscription, requestId, authorization, 4, 1, evidenceId, "tuple"));
+    if (expired) {
+      failure.isInstanceOf(VerificationException.class);
+    } else {
+      failure.isSameAs(signedVeto);
+    }
+    verify(actors).requireCurrentOriginalToken(actor);
+    verify(payments, never()).readDispatch(any(), any());
+    verify(provider, never()).confirm(any(), any(), any());
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
   void renewedProofIsConsumedForItsOwnIdentityAndClaimRechecksCurrentOwnerAfterProviderReads(
       boolean bearerExpiresDuringProviderRead) throws Exception {
     UUID account = UUID.randomUUID(),

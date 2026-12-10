@@ -24,6 +24,7 @@ import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoi
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimBearerBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimTransportBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.LatePaidReplayObservationUnavailable;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.UnconsentedObservationExpired;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
@@ -324,16 +325,24 @@ public final class AccountHostingFirstInvoicePaymentService {
                   actor.accountId(),
                   AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
                   authorizationRequestId);
-              var consent =
-                  payments.renewAuthorization(
-                      actor.accountId(),
-                      requestId,
-                      authorizationRequestId,
-                      subscriptionId,
-                      expectedRowVersion,
-                      expectedAuthorizationVersion,
-                      acceptedTupleDigest,
-                      evidence);
+              AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch consent;
+              try {
+                consent =
+                    payments.renewAuthorization(
+                        actor.accountId(),
+                        requestId,
+                        authorizationRequestId,
+                        subscriptionId,
+                        expectedRowVersion,
+                        expectedAuthorizationVersion,
+                        acceptedTupleDigest,
+                        evidence);
+              } catch (SignedSuccessAlreadyRetained refused) {
+                // The intake lock may have outlasted the bearer. A current bearer still loses
+                // to the signed veto, so this owner transaction cannot retain consent.
+                requireCurrentCheckoutBearer(actor);
+                throw refused;
+              }
               // The owner transaction must not retain consent under a bearer that elapsed while
               // waiting for the billing locks.
               requireCurrentCheckoutBearer(actor);
