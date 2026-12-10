@@ -98,7 +98,8 @@ class AccountHostingFirstInvoiceControllerTest {
                         + "\",\"email\":\"owner@example.test\""
                         + ",\"secret\":\"controlled-secret\"}"))
         .andExpect(
-            org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isBadRequest());
+            org.springframework.test.web.servlet.result.MockMvcResultMatchers.status()
+                .isBadRequest());
     verifyNoInteractions(service);
   }
 
@@ -179,6 +180,11 @@ class AccountHostingFirstInvoiceControllerTest {
         Arguments.of(
             new AccountAsymmetricJwtVerifier.VerificationException(), 401, "AUTH_SESSION_REVOKED"),
         Arguments.of(
+            new net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader
+                .RegistryRefusedException(),
+            401,
+            "AUTH_SESSION_REVOKED"),
+        Arguments.of(
             new IllegalArgumentException("private request detail"),
             400,
             "FIRST_INVOICE_INVALID_REQUEST"),
@@ -216,14 +222,13 @@ class AccountHostingFirstInvoiceControllerTest {
       AccountHostingFirstInvoicePaymentService service) {
     // Register only this prepared controller in the test; production activation remains held.
     return MockMvcBuilders.standaloneSetup(new AccountHostingFirstInvoiceController(service))
-        .setCustomHandlerMapping(
-            () ->
-                new RequestMappingHandlerMapping() {
-                  @Override
-                  protected boolean isHandler(Class<?> beanType) {
-                    return AccountHostingFirstInvoiceController.class.equals(beanType);
-                  }
-                })
+        .setCustomHandlerMapping(() ->
+            new RequestMappingHandlerMapping() {
+              @Override
+              protected boolean isHandler(Class<?> beanType) {
+                return AccountHostingFirstInvoiceController.class.equals(beanType);
+              }
+            })
         .build();
   }
 

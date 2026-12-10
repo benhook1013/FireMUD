@@ -1433,6 +1433,18 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             AND intake.received_at >= consent.consented_at
             AND intake.provider_created_at_epoch_seconds > floor(EXTRACT(EPOCH FROM consent.consented_at))
             """;
+    // The held owner view matches the payment veto's JSON numeric equality. The positive
+    // qualification path still requires canonical integer tokens.
+    String amounts =
+        reconciliationOnly
+            ? """
+            AND payment.intent->'amount' = to_jsonb(invoice.amount)
+            AND payment.intent->'amount_received' = to_jsonb(invoice.amount)
+            """
+            : """
+            AND btrim((payment.intent->'amount')::text, E' \t\r\n') = invoice.amount::text
+            AND btrim((payment.intent->'amount_received')::text, E' \t\r\n') = invoice.amount::text
+            """;
     Object[] args =
         reconciliationOnly
             ? new Object[] {invoice.subscriptionId(), invoice.digest()}
@@ -1467,9 +1479,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
                     AND (payment.intent->'payment_method')::jsonb = to_jsonb(invoice.provider_payment_method_id)
                     AND (payment.intent->'currency')::jsonb = to_jsonb(invoice.currency)
                     AND (payment.intent->'livemode')::jsonb = to_jsonb(invoice.livemode)
-                    AND btrim((payment.intent->'amount')::text, E' \\t\\r\\n') = invoice.amount::text
-                    AND btrim((payment.intent->'amount_received')::text, E' \\t\\r\\n') = invoice.amount::text
                 """
+                    + amounts
                     + classification
                     + ")",
                 args)

@@ -528,7 +528,7 @@ export class ControlUiSessionStore {
         this.now() < expiresAt &&
         (!(error instanceof AccountControlUiApiError) ||
           error.uncertain ||
-          (error.status === 429 && retry !== null))
+          (retry !== null && (error.status === 409 || error.status === 429)))
       ) {
         this.loginRecovery = {
           requestId: request.requestId,
@@ -540,6 +540,7 @@ export class ControlUiSessionStore {
           () => this.clearLoginRecovery(),
           Math.max(0, expiresAt - this.now())
         );
+        this.emitChange();
       }
       throw error;
     } finally {
@@ -547,12 +548,16 @@ export class ControlUiSessionStore {
     }
   }
 
-  canRetrySignIn(email: string): boolean {
+  canRetrySignIn(email?: string): boolean {
     return (
       this.loginRecovery !== null &&
-      this.loginRecovery.email === email &&
+      (email === undefined || this.loginRecovery.email === email) &&
       this.now() < this.loginRecovery.expiresAt
     );
+  }
+
+  discardLoginRecovery(): void {
+    this.clearLoginRecovery();
   }
 
   discardLoginRecoveryIfEmailChanged(email: string): void {

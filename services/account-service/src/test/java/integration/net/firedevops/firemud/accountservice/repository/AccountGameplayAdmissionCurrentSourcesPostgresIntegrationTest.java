@@ -1115,6 +1115,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
               AccountGameplayAdmissionLeaseGrpcCodec.parseFinalizeResponse(
                       parsedFinalize, response.get())
                   .originalAckReceipt())
+          .usingRecursiveComparison()
           .isEqualTo(committed.originalAckReceipt());
 
       assertThat(caller.readLeaseOperation(lease)).isEqualTo(originalOperation);

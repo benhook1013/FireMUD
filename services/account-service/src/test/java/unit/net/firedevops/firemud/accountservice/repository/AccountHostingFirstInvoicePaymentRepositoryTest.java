@@ -157,15 +157,13 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
       fields.put("invoice_expires_at", invoice.expiresAt().atOffset(java.time.ZoneOffset.UTC));
       Record fence = row(fields);
       when(dsl.fetchOne(anyString(), any(Object[].class)))
-          .thenAnswer(
-              call -> {
-                String sql = call.getArgument(0);
-                if (sql.contains("operation_fences")) return fencePresent ? fence : null;
-                if (sql.contains("first_invoice_dispatches")) return dispatched ? fence : null;
-                if (sql.contains("first_invoice_command_claims"))
-                  return commandClaimed ? fence : null;
-                throw new AssertionError(sql);
-              });
+          .thenAnswer(call -> {
+            String sql = call.getArgument(0);
+            if (sql.contains("operation_fences")) return fencePresent ? fence : null;
+            if (sql.contains("first_invoice_dispatches")) return dispatched ? fence : null;
+            if (sql.contains("first_invoice_command_claims")) return commandClaimed ? fence : null;
+            throw new AssertionError(sql);
+          });
     }
 
     UUID read() {
@@ -861,10 +859,9 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     var dispatch = f.repository.readDispatch(f.renew(), f.invoice.ownerAccountId());
     f.signedSuccessRetained = retainedBeforeClaim;
     if (retainedBeforeClaim) {
-      assertThatThrownBy(
-              () ->
-                  f.repository.claimCommand(
-                      dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET, TEST_BEARER_EXPIRY))
+      assertThatThrownBy(() ->
+              f.repository.claimCommand(
+                  dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET, TEST_BEARER_EXPIRY))
           .isInstanceOf(IllegalStateException.class)
           .hasMessage("Exact current first-invoice owner/payment evidence refused");
       assertThat(f.commandClaimed).isFalse();
@@ -875,15 +872,14 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
             dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET, TEST_BEARER_EXPIRY);
     assertThat(claim.takePermission(dispatch)).isTrue();
     f.signedSuccessRetained = true;
-    assertThatThrownBy(
-            () ->
-                f.repository.authorizeClaimedDispatch(
-                    dispatch,
-                    claim,
-                    f.invoice.ownerAccountId(),
-                    f.evidence,
-                    COMMAND_BUDGET,
-                    TEST_BEARER_EXPIRY))
+    assertThatThrownBy(() ->
+            f.repository.authorizeClaimedDispatch(
+                dispatch,
+                claim,
+                f.invoice.ownerAccountId(),
+                f.evidence,
+                COMMAND_BUDGET,
+                TEST_BEARER_EXPIRY))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Exact current first-invoice owner/payment evidence refused");
     assertThat(f.commandClaimed).isTrue();

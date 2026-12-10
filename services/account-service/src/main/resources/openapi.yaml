@@ -359,7 +359,7 @@ paths:
               type: object
               description: 'JSON object; signature verification uses exact original raw UTF-8 bytes, at most 262144 bytes'
       responses:
-        '200': {description: Original Account completion state; no-store}
+        '200': {description: 'Original terminal Account completion state, including retained cancellation; no-store'}
         '400': {description: 'Missing, ambiguous, malformed or invalid signed event'}
         '401': {description: Actual HTTPS required}
         '409': {description: Exact retained event or billing evidence refused}
@@ -394,7 +394,7 @@ paths:
                   currency: {type: string, pattern: '^[a-z]{3}$'}
                   tupleDigest: {type: string, pattern: '^sha256:[0-9a-f]{64}$'}
                   expectedRowVersion: {type: integer, format: int64, minimum: 1}
-                  state: {type: string, enum: [AWAITING_PAYMENT, COMMITTED, CANCELED]}
+                  state: {type: string, enum: [AWAITING_PAYMENT, COMMITTED, CANCELED, RECONCILING, OPERATOR_RECONCILIATION_REQUIRED], description: 'Reconciliation states grant no payment or hosting authority'}
                   expiresAt: {type: string, format: date-time}
                   confirmationRequestId: {type: string, format: uuid, nullable: true}
                   preRowOriginalRequestId: {type: string, format: uuid, nullable: true, description: Server-verified original operation identity before a confirmation row exists. Observational only; requires fresh explicit consent and PRE_ROW_RENEWAL authentication. Null once a confirmation exists.}
@@ -412,7 +412,7 @@ paths:
       summary: Reauthenticate the current billing owner for first-invoice payment
       operationId: reauthenticateHostingFirstInvoice
       x-runtime-status: isolated_only_default_off
-      description: Actual ordinary primary authentication for HOSTING_FIRST_INVOICE_PAYMENT. A new billing proof requires an exact billingBinding. Omitting billingBinding only replays an exact previously retained unbound historical request; a fresh unbound billing request returns 409 without creating evidence, and historical unbound evidence cannot authorize consent. No gameplay or game-creation proof accepted.
+      description: Actual ordinary primary authentication for HOSTING_FIRST_INVOICE_PAYMENT. An exact billingBinding is required for every request. Unbound historical evidence remains retained but cannot authorize consent or be replayed through this endpoint. No gameplay or game-creation proof accepted.
       requestBody:
         required: true
         content:
@@ -420,7 +420,7 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [requestId, confirmationRequestId, email, secret]
+              required: [requestId, confirmationRequestId, email, secret, billingBinding]
               properties:
                 requestId: {type: string, format: uuid}
                 confirmationRequestId: {type: string, format: uuid}
@@ -429,7 +429,7 @@ paths:
                 billingBinding:
                   type: object
                   additionalProperties: false
-                  description: Required for a new billing proof. Bind the exact retained invoice and original operation. Omission permits only exact replay of a previously retained unbound historical request and cannot create new evidence or authorize consent.
+                  description: Binds the exact retained invoice and original operation.
                   required: [originalRequestId, expectedRowVersion, expectedAuthorizationVersion, acceptedTupleDigest, invoiceExpiresAt, authorizationPurpose]
                   properties:
                     originalRequestId: {type: string, format: uuid}
@@ -448,9 +448,10 @@ paths:
                 required: [evidenceId]
                 properties:
                   evidenceId: {type: string, format: uuid}
+        '400': {description: Explicit invoice binding missing or request malformed}
         '401': {description: Current owner authentication or ordinary secret refused}
         '409':
-          description: Fresh unbound billing request without evidence creation, exact binding refused, or exact current evidence unavailable
+          description: Exact binding refused or exact current evidence unavailable
         '503': {description: AUTH_UNAVAILABLE; Account authentication authority is temporarily unavailable}
   /billing/hosting/subscriptions/{subscriptionId}/first-invoice/confirm:
     parameters:

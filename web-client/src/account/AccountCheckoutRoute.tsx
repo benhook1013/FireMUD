@@ -323,11 +323,17 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
     () => sessionStore.canRetrySignIn(email.trim()),
     () => false
   );
-  const visibleMessage = sameRequestRecovery
-    ? canRetrySignIn
+  const hasLoginRecovery = useSyncExternalStore(
+    sessionStore.subscribe,
+    () => sessionStore.canRetrySignIn(),
+    () => false
+  );
+  const visibleMessage =
+    canRetrySignIn || (!email.trim() && hasLoginRecovery)
       ? retrySignInInstruction
-      : expiredSignInInstruction
-    : message;
+      : sameRequestRecovery
+        ? expiredSignInInstruction
+        : message;
   const locked = useRef(false);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -343,6 +349,7 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
     };
     setSecret('');
     try {
+      sessionStore.discardLoginRecoveryIfEmailChanged(credentials.email);
       await sessionStore.signIn(api, credentials);
     } catch (error) {
       if (
@@ -401,7 +408,6 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
               setMessage('');
               setSameRequestRecovery(false);
             }
-            sessionStore.discardLoginRecoveryIfEmailChanged(nextEmail.trim());
             setEmail(nextEmail);
           }}
           slotProps={{ htmlInput: { maxLength: 254 } }}
@@ -422,6 +428,23 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
         >
           {busy ? 'Signing in' : 'Sign in'}
         </Button>
+        {hasLoginRecovery && (
+          <Button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              if (locked.current || busy) return;
+              sessionStore.discardLoginRecovery();
+              setSameRequestRecovery(false);
+              setSecret('');
+              setMessage(
+                'Start a new sign-in. If you use email codes, request a fresh code before entering it.'
+              );
+            }}
+          >
+            Start over
+          </Button>
+        )}
         {visibleMessage && (
           <Alert severity="error" role="status">
             {visibleMessage}

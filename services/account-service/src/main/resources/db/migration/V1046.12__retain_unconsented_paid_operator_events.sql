@@ -10,6 +10,8 @@ CREATE TABLE subscription_first_invoice_unconsented_paid_events (
     FOREIGN KEY (subscription_id, tuple_digest)
         REFERENCES subscription_first_invoices(subscription_id, tuple_digest) ON DELETE RESTRICT
 );
+CREATE INDEX first_invoice_unconsented_paid_by_subscription
+    ON subscription_first_invoice_unconsented_paid_events (subscription_id);
 -- [jooq ignore start]
 CREATE FUNCTION account_first_invoice_unconsented_paid_guard() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE invoice subscription_first_invoices%ROWTYPE;

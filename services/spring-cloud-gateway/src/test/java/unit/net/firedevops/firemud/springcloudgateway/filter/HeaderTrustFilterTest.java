@@ -83,9 +83,17 @@ class HeaderTrustFilterTest {
             .header("X-Proxy-Client-IP", "198.51.100.50")
             .build();
     var original = MockServerWebExchange.from(request);
-    var canonical = filterThroughChain(legacyFilter(properties), original);
-    assertThat(VerifiedHttpClientOrigin.from(canonical)).isNull();
-    assertThat(canonical.getRequest().getHeaders().getFirst("X-Client-IP")).isNull();
+    AtomicReference<ServerWebExchange> delegated = new AtomicReference<>();
+    legacyFilter(properties)
+        .filter(original, candidate -> {
+          delegated.set(candidate);
+          return Mono.empty();
+        })
+        .block();
+    assertThat(delegated.get()).isNull();
+    assertThat(original.getResponse().getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+    assertThat(original.getResponse().getHeaders().getCacheControl()).isEqualTo("no-store");
+    assertThat(VerifiedHttpClientOrigin.from(original)).isNull();
   }
 
   @Test

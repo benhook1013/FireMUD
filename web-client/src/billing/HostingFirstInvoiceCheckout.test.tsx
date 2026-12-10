@@ -614,6 +614,14 @@ describe('owner first-invoice checkout', () => {
     expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(
       false
     );
+    expect(
+      (
+        screen.getByLabelText(
+          'Primary authentication secret'
+        ) as HTMLInputElement
+      ).disabled
+    ).toBe(true);
+    expect(client.reauthenticate).toHaveBeenCalledOnce();
   });
 
   it('close after dispatch does not imply cancellation, and resumes the same operation', async () => {
@@ -625,6 +633,21 @@ describe('owner first-invoice checkout', () => {
     fireEvent.click(await consent());
     await waitFor(() => expect(client.confirm).toHaveBeenCalledOnce());
     fireEvent.click(screen.getByRole('button', { name: 'Close checkout' }));
+    const priorReads = client.read.mock.calls.length;
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Check Account status' })
+    );
+    await waitFor(() =>
+      expect(client.read.mock.calls.length).toBeGreaterThan(priorReads)
+    );
+    expect(
+      (
+        screen.getByRole('button', {
+          name: 'Resume checkout',
+        }) as HTMLButtonElement
+      ).disabled
+    ).toBe(true);
+    expect(client.confirm).toHaveBeenCalledOnce();
     await act(async () =>
       reply.resolve({
         status: 'requires_action',
@@ -935,6 +958,26 @@ describe('owner first-invoice checkout', () => {
     expect(client.reauthenticate.mock.calls[1][1].requestId).not.toBe(
       client.reauthenticate.mock.calls[0][1].requestId
     );
+    expect(client.confirm).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['RECONCILING', /Account is reconciling this payment/],
+    [
+      'OPERATOR_RECONCILIATION_REQUIRED',
+      /payment requires operator reconciliation/,
+    ],
+  ] as const)('keeps %s read-only', async (state, message) => {
+    const { client } = setup({ ...initial, state });
+    await screen.findByText(message);
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(
+      screen.queryByRole('button', { name: 'Renew exact authorization' })
+    ).toBeNull();
+    expect(
+      screen.getByRole('button', { name: 'Check Account status' })
+    ).toBeTruthy();
+    expect(client.reauthenticate).not.toHaveBeenCalled();
     expect(client.confirm).not.toHaveBeenCalled();
   });
 

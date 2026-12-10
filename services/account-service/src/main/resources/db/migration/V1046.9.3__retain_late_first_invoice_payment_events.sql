@@ -157,9 +157,13 @@ BEGIN
     -- Independently enforce freshness at the link insert under the subscription lock.
     -- Exact application replays return the already retained result before attempting a new link.
     checked_at := clock_timestamp();
-    IF checked_at < NEW.observation_observed_at OR checked_at >= NEW.observation_expires_at THEN
-        RAISE EXCEPTION 'Late first-invoice conflict event observation is not current at insertion'
+    IF checked_at < NEW.observation_observed_at THEN
+        RAISE EXCEPTION 'Late first-invoice conflict event observation is in the future'
             USING ERRCODE = '23514';
+    END IF;
+    IF checked_at >= NEW.observation_expires_at THEN
+        RAISE EXCEPTION 'Late first-invoice conflict event observation expired at insertion'
+            USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_related_paid_observation_expired';
     END IF;
 
     NEW.created_transaction_id := txid_current();

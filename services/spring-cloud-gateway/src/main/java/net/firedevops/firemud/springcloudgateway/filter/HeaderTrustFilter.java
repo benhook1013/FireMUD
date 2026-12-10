@@ -92,6 +92,11 @@ public final class HeaderTrustFilter implements WebFilter, Ordered {
     String canonicalClientIp;
     if (directAccountLogin) {
       canonicalClientIp = canonicalSocketPeer(remoteAddress);
+      if (canonicalClientIp == null) {
+        exchange.getResponse().setStatusCode(HttpStatus.SERVICE_UNAVAILABLE);
+        exchange.getResponse().getHeaders().setCacheControl("no-store");
+        return exchange.getResponse().setComplete();
+      }
     } else if (trustedTcpProxy && isSessionRoute) {
       canonicalClientIp = CidrBlock.normalizeIpLiteral(incomingProxyClientIp);
     } else {

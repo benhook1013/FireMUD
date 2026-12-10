@@ -225,8 +225,8 @@ public final class AccountControlUiRegistryReader {
     }
   }
 
-  private static final class RegistryRefusedException extends IllegalStateException {
-    private RegistryRefusedException() {
+  public static final class RegistryRefusedException extends IllegalStateException {
+    public RegistryRefusedException() {
       super("Exact Account active control-ui registry evidence unavailable");
     }
   }

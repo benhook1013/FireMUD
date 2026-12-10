@@ -75,6 +75,7 @@ DECLARE
     pair account_membership_pair_authority%ROWTYPE;
     member account_tenant_membership%ROWTYPE;
     tenant account_tenant_authority_source_records%ROWTYPE;
+    paid_receipt_valid_until TIMESTAMPTZ;
     account_source account_authority_source_records%ROWTYPE;
     issuer_source account_authority_source_records%ROWTYPE;
     private_account_id BIGINT;
@@ -181,8 +182,12 @@ BEGIN
             WHERE fresh.canonical_tenant_id = pair.tenant_uuid
                 AND fresh.operation_id = pair.tenant_source_operation_id
                 AND fresh.evidence_digest = pair.tenant_provenance_digest)
-        OR NOT EXISTS (
-            SELECT 1
+    THEN
+        RAISE EXCEPTION 'Membership checkpoint requires newer exact current paid tenant authority'
+            USING ERRCODE = '23514', CONSTRAINT = 'account_membership_checkpoint_paid_source';
+    END IF;
+
+    SELECT receipt.valid_until INTO paid_receipt_valid_until
             FROM account_authority_generations generation
             JOIN subscription_lifecycle_receipts receipt ON receipt.request_id = tenant.last_request_id
             JOIN subscription_lifecycle_operations operation USING (request_id, subscription_id)
@@ -208,7 +213,6 @@ BEGIN
                     current_subscription.provider_subscription_id)
                     = (receipt.tenant_id, receipt.subscription_row_version, receipt.status, receipt.provider_subscription_id)
                 AND receipt.status IN ('trialing', 'active', 'past_due')
-                AND receipt.valid_until > clock_timestamp()
                 AND convert_from(receipt.receipt_payload, 'UTF8')::jsonb->'hardCutoff' = 'false'::jsonb
                 AND (receipt.authority_generation, receipt.authority_source_version, receipt.authority_sequence,
                     receipt.authority_event_id, receipt.authority_event_digest)
@@ -222,7 +226,10 @@ BEGIN
                     = (receipt.billing_sequence, receipt.request_id, receipt.billing_event_id, receipt.billing_event_digest)
                 AND convert_from(billing_event.payload, 'UTF8')::jsonb->>'schemaVersion' = 'account-hosting-subscription-event/v1'
                 AND convert_from(billing_event.payload, 'UTF8')::jsonb->'receipt' = convert_from(receipt.receipt_payload, 'UTF8')::jsonb
-            FOR SHARE OF current_subscription)
+            FOR SHARE OF current_subscription;
+
+    -- Sample only after the current subscription lock is held.
+    IF NOT FOUND OR paid_receipt_valid_until <= clock_timestamp()
         OR NOT COALESCE(
             (prior->'authorityTuple'->'tenantAuthorityGeneration'->>pair.tenant_uuid::TEXT)::BIGINT
                 < tenant.current_generation, FALSE) THEN

@@ -65,6 +65,7 @@ public final class AccountHostingFirstInvoiceWebhookController {
       String state = completion.state();
       boolean terminal =
           "COMMITTED".equals(state)
+              || "CANCELED".equals(state)
               || "IGNORED".equals(state)
               || "OPERATOR_RECONCILIATION_REQUIRED".equals(state);
       return ResponseEntity.status(terminal ? HttpStatus.OK : HttpStatus.SERVICE_UNAVAILABLE)

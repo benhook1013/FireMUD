@@ -6,8 +6,12 @@ import jakarta.servlet.http.HttpServletRequest;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
+import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader;
 import net.firedevops.firemud.accountservice.service.session.AccountHostingFirstInvoicePaymentService;
 import net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose;
+import net.firedevops.firemud.common.ApiResponse;
+import net.firedevops.firemud.common.ErrorDetail;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -20,6 +24,11 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.server.ResponseStatusException;
+import tools.jackson.core.JsonParser;
+import tools.jackson.core.JsonToken;
+import tools.jackson.databind.DeserializationContext;
+import tools.jackson.databind.ValueDeserializer;
+import tools.jackson.databind.annotation.JsonDeserialize;
 
 /** Registered only by the isolated receiving composition; production activation remains held. */
 @org.springframework.web.bind.annotation.RestController
@@ -51,7 +60,8 @@ public final class AccountHostingFirstInvoiceController {
       @PathVariable UUID subscriptionId,
       @RequestBody ReauthenticationRequest request) {
     String token = bearer(transport, authorization);
-    if (request.billingBinding() == null) {
+    if (request.billingBinding() == null
+        || request.billingBinding().authorizationPurpose() == null) {
       throw new ResponseStatusException(
           HttpStatus.BAD_REQUEST, "Explicit invoice binding required");
     }
@@ -143,13 +153,26 @@ public final class AccountHostingFirstInvoiceController {
         .body(new ErrorResponse("AUTH_UNAVAILABLE"));
   }
 
-  @ExceptionHandler(
-      net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationException
-          .class)
+  @ExceptionHandler({
+    net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationException.class,
+    AccountControlUiRegistryReader.RegistryRefusedException.class
+  })
   public ResponseEntity<ErrorResponse> authenticationRefused() {
     return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
         .cacheControl(CacheControl.noStore())
         .body(new ErrorResponse("AUTH_SESSION_REVOKED"));
+  }
+
+  @ExceptionHandler(AuthenticationException.class)
+  public ResponseEntity<?> credentialRefused(AuthenticationException failure) {
+    if ("INVALID_CREDENTIALS".equals(failure.getCode())
+        || "AUTH_INVALID_CREDENTIALS".equals(failure.getCode())) {
+      return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+          .cacheControl(CacheControl.noStore())
+          .body(ApiResponse.error(new ErrorDetail(failure.getCode(), "Invalid credentials")));
+    }
+    if ("AUTH_UNAVAILABLE".equals(failure.getCode())) return authenticationUnavailable();
+    return authenticationRefused();
   }
 
   @ExceptionHandler(StripeException.class)
@@ -227,7 +250,20 @@ public final class AccountHostingFirstInvoiceController {
       long expectedRowVersion,
       UUID reauthenticationEvidenceId,
       String acceptedTupleDigest,
-      boolean acceptCharge) {}
+      @JsonDeserialize(using = LiteralConsentDeserializer.class) boolean acceptCharge) {}
+
+  public static final class LiteralConsentDeserializer extends ValueDeserializer<Boolean> {
+    @Override
+    public Boolean deserialize(JsonParser parser, DeserializationContext context) {
+      if (parser.currentToken() == JsonToken.VALUE_TRUE) {
+        return true;
+      }
+      if (parser.currentToken() == JsonToken.VALUE_FALSE) {
+        return false;
+      }
+      return context.reportInputMismatch(Boolean.class, "acceptCharge must be a JSON boolean");
+    }
+  }
 
   public record ConfirmationResponse(String status, String clientSecret) {
     @Override
@@ -243,5 +279,5 @@ public final class AccountHostingFirstInvoiceController {
       long expectedAuthorizationVersion,
       UUID reauthenticationEvidenceId,
       String acceptedTupleDigest,
-      boolean acceptCharge) {}
+      @JsonDeserialize(using = LiteralConsentDeserializer.class) boolean acceptCharge) {}
 }

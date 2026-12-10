@@ -349,7 +349,8 @@ public final class AccountHostingFirstInvoicePaymentService {
     Duration billingWindow = Duration.ofSeconds(recentAgeSeconds - maxClockSkewSeconds);
     if (billingWindow.compareTo(provider.confirmationTransportBudget()) <= 0) {
       throw new IllegalStateException(
-          "Effective billing reauthentication window must exceed the confirmation transport budget");
+          "Effective billing reauthentication window must exceed the confirmation transport"
+              + " budget");
     }
   }
 
@@ -439,10 +440,12 @@ public final class AccountHostingFirstInvoicePaymentService {
       AccountHostingFirstInvoicePaymentRepository.CommandClaim claim,
       AtomicReference<VerificationException> concurrentBearerRefusal) {
     var transportBudget = provider.confirmationTransportBudget();
+    var authenticatedExpiry = new AtomicReference<Instant>();
     try {
       return actors.withCurrentAccount(
           bearer,
           actor -> {
+            authenticatedExpiry.set(actor.expiresAt());
             var evidence =
                 reauthentication.requireCurrentBillingEvidenceLocked(
                     dispatch.reauthenticationEvidenceId(),
@@ -474,12 +477,22 @@ public final class AccountHostingFirstInvoicePaymentService {
       // produce a no-send observation. This read cannot authorize dispatch.
       try {
         outsideSql();
-        transaction.executeWithoutResult(status ->
-            payments.requireClaimTransportAvailable(
-                dispatch, claim, dispatch.invoice().ownerAccountId(), transportBudget));
+        Instant observedAt =
+            transaction.execute(status ->
+                payments.requireClaimTransportAvailable(
+                    dispatch, claim, dispatch.invoice().ownerAccountId(), transportBudget));
+        Instant bearerExpiresAt = authenticatedExpiry.get();
+        if (observedAt != null
+            && bearerExpiresAt != null
+            && !observedAt.isBefore(bearerExpiresAt)) {
+          surfacedRefusal = new VerificationException();
+        }
       } catch (ClaimTransportBudgetRefused exactRefusal) {
         if (surfacedRefusal instanceof VerificationException bearerRefusal) {
           concurrentBearerRefusal.set(bearerRefusal);
+        } else if (authenticatedExpiry.get() != null
+            && !exactRefusal.observedAtFor(claim).isBefore(authenticatedExpiry.get())) {
+          concurrentBearerRefusal.set(new VerificationException());
         }
         throw exactRefusal;
       } catch (RuntimeException unprovenExpiry) {
@@ -527,6 +540,18 @@ public final class AccountHostingFirstInvoicePaymentService {
             || Thread.currentThread().isInterrupted()
             || monotonicTime.getAsLong() - startedAt >= MAX_OBSERVATION_CLOCK_WAIT.toNanos())
           return false;
+      }
+    }
+    return false;
+  }
+
+  private static boolean isRelatedPaidObservationExpired(Throwable failure) {
+    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      if (cause instanceof PSQLException postgresFailure
+          && "23514".equals(postgresFailure.getSQLState())) {
+        var serverError = postgresFailure.getServerErrorMessage();
+        return serverError != null
+            && "first_invoice_related_paid_observation_expired".equals(serverError.getConstraint());
       }
     }
     return false;
@@ -607,7 +632,9 @@ public final class AccountHostingFirstInvoicePaymentService {
       AccountHostingFirstInvoicePaymentRepository.SignedOutcome outcome;
       try {
         outcome = retainOriginalSignedObservation(event, paid.observation());
-      } catch (UnconsentedObservationExpired expired) {
+      } catch (RuntimeException failure) {
+        if (!(failure instanceof UnconsentedObservationExpired)
+            && !isRelatedPaidObservationExpired(failure)) throw failure;
         return new Completion("RECONCILING", null, "FIRST_INVOICE_OBSERVATION_EXPIRED");
       }
       if (!outcome.latePaidConflict()) {

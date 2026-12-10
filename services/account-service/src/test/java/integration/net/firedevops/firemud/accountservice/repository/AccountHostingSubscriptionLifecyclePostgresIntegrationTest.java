@@ -3609,7 +3609,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   }
 
   @Test
-  void signedPaymentPredatingCaptureRemainsUnqualifiedAfterLaterConsent() throws Exception {
+  void signedPaymentPredatingCaptureStaysUnqualifiedAndPreventsNewConsent() throws Exception {
     Context c = context("latest");
     Fixture f = fixture(c);
     var checkout =
@@ -3677,28 +3677,27 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
         .advanceToAtLeast(
             Instant.ofEpochSecond(verified.eventCreatedAtEpochSeconds()).plusSeconds(2));
     var providerReads = checkout.providerReads();
-    var dispatch =
-        checkout.prepareConfirmationDispatch(
-            CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
-    var consent =
-        one(
-                c,
-                "SELECT consented_at FROM subscription_first_invoice_confirmations"
-                    + " WHERE subscription_id = ?",
-                checkout.invoice().subscriptionId())
-            .get("consented_at", java.time.OffsetDateTime.class);
-    assertThat(consent).isNotNull();
-    assertThat(originalReceivedAt).isNotNull().isBefore(consent);
-    assertThat(consent.toInstant().getEpochSecond())
-        .isGreaterThanOrEqualTo(verified.eventCreatedAtEpochSeconds());
+    long version =
+        in(
+            c,
+            () ->
+                checkout
+                    .payments()
+                    .ownerRowVersion(
+                        checkout.invoice().subscriptionId(), checkout.invoice().ownerAccountId()));
+    assertThatThrownBy(() ->
+            checkout.prepareConfirmationDispatch(
+                CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD))
+        .isInstanceOf(IllegalStateException.class)
+        .hasStackTraceContaining("Exact current first-invoice owner/payment evidence refused");
+    assertThat(originalReceivedAt).isNotNull();
     assertThat(checkout.confirmations()).isZero();
     assertThat(checkout.providerReads()).isEqualTo(providerReads);
-    var imageWithConsent = firstInvoiceImage(c);
 
     assertThat(owner.completeSigned(signed.payload(), signed.signature()).state())
         .isEqualTo("RECONCILING");
-    assertThat(firstInvoiceImage(c)).isEqualTo(imageWithConsent);
-    assertThat(count(c, "subscription_first_invoice_confirmations")).isOne();
+    assertThat(firstInvoiceImage(c)).isEqualTo(before);
+    assertThat(count(c, "subscription_first_invoice_confirmations")).isZero();
     assertThat(count(c, "subscription_first_invoice_unconsented_paid_events")).isZero();
     assertThat(count(c, "subscription_first_invoice_completions")).isZero();
     assertThat(count(c, "stripe_event_inbox")).isOne();
@@ -3723,13 +3722,10 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     assertThat(
             f.service()
                 .reconcileUnpaidFirstInvoiceCancellation(
-                    UUID.randomUUID(),
-                    f.creation().requestId(),
-                    dispatch.expectedRowVersion(),
-                    f.providerId())
+                    UUID.randomUUID(), f.creation().requestId(), version, f.providerId())
                 .outcome())
         .isEqualTo(Outcome.RECONCILING);
-    assertThat(firstInvoiceImage(c)).isEqualTo(imageWithConsent);
+    assertThat(firstInvoiceImage(c)).isEqualTo(before);
     assertThat(count(c, "subscription_lifecycle_operations")).isZero();
     assertThat(count(c, "subscription_provider_terminal_resolutions")).isZero();
   }
@@ -4405,7 +4401,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   }
 
   @Test
-  void signedPaymentRacingCommittedConfirmationRemainsReconciliationOnly() throws Exception {
+  void committedSignedIntakePreventsRacingConsent() throws Exception {
     Context c = context("latest");
     Fixture f = fixture(c);
     var checkout = prepareFirstInvoice(f);
@@ -4413,6 +4409,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     Instant receivedAt =
         c.dsl().fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
     var signed = checkout.syntheticSignedSuccessAt(checkout.invoice().capturedAt());
+    checkout.status("succeeded");
     var verifier = checkout.verifierForReadback(Clock.fixed(receivedAt, ZoneOffset.UTC));
     var verified = verifier.verify(signed.payload(), signed.signature());
     var payments = org.mockito.Mockito.spy(checkout.payments());
@@ -4426,13 +4423,16 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                 if (injected.compareAndSet(false, true)) {
                   assertThat(classification.candidate()).isNull();
                   assertThat(classification.reconciliationOnly()).isTrue();
-                  // Independent connection commits consent after the first selector read, before
-                  // fallback.
-                  executor
-                      .submit(() ->
-                          checkout.prepareConfirmationDispatch(
-                              CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD))
-                      .get(20, TimeUnit.SECONDS);
+                  // Signed intake is already durable when this independent consent attempt starts.
+                  assertThatThrownBy(() ->
+                          executor
+                              .submit(() ->
+                                  checkout.prepareConfirmationDispatch(
+                                      CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD))
+                              .get(20, TimeUnit.SECONDS))
+                      .isInstanceOf(java.util.concurrent.ExecutionException.class)
+                      .hasStackTraceContaining(
+                          "Exact current first-invoice owner/payment evidence refused");
                 }
                 return classification;
               })
@@ -4454,10 +4454,11 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
               f.service(),
               new DataSourceTransactionManager(c.source()));
       assertThat(owner.completeSigned(signed.payload(), signed.signature()).state())
-          .isEqualTo("RECONCILING");
+          .isEqualTo("OPERATOR_RECONCILIATION_REQUIRED");
     }
-    assertThat(count(c, "subscription_first_invoice_confirmations")).isOne();
-    assertThat(count(c, "subscription_first_invoice_unconsented_paid_events")).isZero();
+    assertThat(injected).isTrue();
+    assertThat(count(c, "subscription_first_invoice_confirmations")).isZero();
+    assertThat(count(c, "subscription_first_invoice_unconsented_paid_events")).isOne();
     assertThat(count(c, "subscription_first_invoice_completions")).isZero();
     // Concurrent consent cannot turn the earlier provider event into paid proof.
     var classification = in(c, () -> checkout.payments().classifySignedEvent(verified));
@@ -4538,7 +4539,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             checkout.prepareConfirmationDispatch(
                 CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD))
         .isInstanceOf(RuntimeException.class)
-        .hasStackTraceContaining("Unconsented paid invoice requires operator resolution");
+        .hasStackTraceContaining("Exact current first-invoice owner/payment evidence refused");
     assertThat(count(c, "subscription_first_invoice_confirmations")).isZero();
     assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();
     assertThat(count(c, "subscription_first_invoice_completions")).isZero();

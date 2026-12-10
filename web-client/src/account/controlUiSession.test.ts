@@ -589,39 +589,75 @@ describe('memory-only control-ui session owner', () => {
     );
   });
 
-  it.each(['email edit', 'sign-out', 'definitive rejection'])(
-    'drops the uncertain original after %s',
-    async (invalidation) => {
-      const store = makeStore();
-      const login = vi
-        .fn<AccountControlUiApi['login']>()
-        .mockRejectedValueOnce(new AccountControlUiApiError(0))
-        .mockResolvedValue(successfulLogin());
-      const api = { login };
-      const email = 'owner@example.com';
-      const submit = () => store.signIn(api, { email, secret: '012345' });
+  it.each([
+    'email submission change',
+    'sign-out',
+    'start over',
+    'definitive rejection',
+  ])('drops the uncertain original after %s', async (invalidation) => {
+    const store = makeStore();
+    const login = vi
+      .fn<AccountControlUiApi['login']>()
+      .mockRejectedValueOnce(new AccountControlUiApiError(0))
+      .mockResolvedValue(successfulLogin());
+    const api = { login };
+    const email = 'owner@example.com';
+    const submit = () => store.signIn(api, { email, secret: '012345' });
 
-      await expect(submit()).rejects.toMatchObject({ status: 0 });
-      expect(store.canRetrySignIn(email)).toBe(true);
-      if (invalidation === 'email edit') {
-        store.discardLoginRecoveryIfEmailChanged('other@example.com');
-      } else if (invalidation === 'sign-out') {
-        store.signOut();
-      } else {
-        login.mockRejectedValueOnce(new AccountControlUiApiError(409));
-        await expect(submit()).rejects.toMatchObject({ status: 409 });
-        expect(login.mock.calls[1][0]).toEqual(login.mock.calls[0][0]);
-      }
-
-      expect(store.canRetrySignIn(email)).toBe(false);
-      await submit();
-      const fresh = login.mock.lastCall![0];
-      expect(fresh.requestId).not.toBe(login.mock.calls[0][0].requestId);
-      expect(fresh.callerContextId).not.toBe(
-        login.mock.calls[0][0].callerContextId
-      );
+    await expect(submit()).rejects.toMatchObject({ status: 0 });
+    expect(store.canRetrySignIn(email)).toBe(true);
+    if (invalidation === 'email submission change') {
+      store.discardLoginRecoveryIfEmailChanged('other@example.com');
+    } else if (invalidation === 'sign-out') {
+      store.signOut();
+    } else if (invalidation === 'start over') {
+      store.discardLoginRecovery();
+    } else {
+      login.mockRejectedValueOnce(new AccountControlUiApiError(401));
+      await expect(submit()).rejects.toMatchObject({ status: 401 });
+      expect(login.mock.calls[1][0]).toEqual(login.mock.calls[0][0]);
     }
-  );
+
+    expect(store.canRetrySignIn(email)).toBe(false);
+    await submit();
+    const fresh = login.mock.lastCall![0];
+    expect(fresh.requestId).not.toBe(login.mock.calls[0][0].requestId);
+    expect(fresh.callerContextId).not.toBe(
+      login.mock.calls[0][0].callerContextId
+    );
+  });
+
+  it('retains an uncertain exact sign-in after a retry conflict, but not indefinitely', async () => {
+    vi.useFakeTimers();
+    const store = makeStore();
+    const login = vi
+      .fn<AccountControlUiApi['login']>()
+      .mockRejectedValueOnce(new AccountControlUiApiError(0))
+      .mockRejectedValueOnce(new AccountControlUiApiError(409))
+      .mockResolvedValue(successfulLogin());
+    const api = { login };
+    const email = 'owner@example.com';
+    const submit = () => store.signIn(api, { email, secret: '012345' });
+
+    await expect(submit()).rejects.toMatchObject({ status: 0 });
+    vi.advanceTimersByTime(59_999);
+    await expect(submit()).rejects.toMatchObject({ status: 409 });
+    expect(store.canRetrySignIn(email)).toBe(true);
+    expect(login.mock.calls[1][0].requestId).toBe(
+      login.mock.calls[0][0].requestId
+    );
+    expect(login.mock.calls[1][0].callerContextId).toBe(
+      login.mock.calls[0][0].callerContextId
+    );
+    expect(login.mock.calls[1][0].secret).toBe('');
+
+    vi.advanceTimersByTime(1);
+    expect(store.canRetrySignIn(email)).toBe(false);
+    await submit();
+    expect(login.mock.calls[2][0].requestId).not.toBe(
+      login.mock.calls[0][0].requestId
+    );
+  });
 
   it('rejects a buffered success body if the session changes before JSON is consumed', async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(

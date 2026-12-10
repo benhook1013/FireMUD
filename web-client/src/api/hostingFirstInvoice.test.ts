@@ -280,6 +280,25 @@ describe('first-invoice owner API', () => {
     });
   });
 
+  it.each(['RECONCILING', 'OPERATOR_RECONCILIATION_REQUIRED'] as const)(
+    'retains read-only owner state %s',
+    async (state) => {
+      const authenticated = vi
+        .fn()
+        .mockResolvedValue(Response.json({ ...invoice, state }));
+      const client = createFirstInvoiceClient(
+        'https://game.example',
+        authenticated
+      );
+
+      await expect(client.read(subscriptionId)).resolves.toMatchObject({
+        state,
+        preRowOriginalRequestId: null,
+      });
+      expect(authenticated).toHaveBeenCalledTimes(1);
+    }
+  );
+
   it('compares all consent-bearing display fields and row version', () => {
     expect(sameCharge(invoice, { ...invoice })).toBe(true);
     for (const changes of [
