@@ -124,13 +124,24 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   private static final String FAULT_SEQUENCE = "actual_final_test_confirmation_calls";
   private static final AccountPostgresIntegrationFixture POSTGRES =
       new AccountPostgresIntegrationFixture(true);
+  private static LoopbackMtlsTestPki.Pki pki;
   private final AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest accountFixtures =
       AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest.withPostgres(POSTGRES);
   @TempDir Path temporaryDirectory;
 
   @BeforeAll
-  static void startPostgres() {
+  static void startFixtures(@TempDir Path classTemporaryDirectory) throws Exception {
     POSTGRES.start();
+    // Only the fixed test CA and workload identities are shared. Sessions still own their
+    // TLS files, key and trust managers, channels, and servers.
+    pki =
+        LoopbackMtlsTestPki.createWithDirectSignedLeafRead(
+            Files.createTempDirectory(classTemporaryDirectory, "actual-final-pki-"),
+            "Actual final composition test CA",
+            new LoopbackMtlsTestPki.IdentitySpec("account", ACCOUNT, true),
+            new LoopbackMtlsTestPki.IdentitySpec("gs", GS, true),
+            new LoopbackMtlsTestPki.IdentitySpec("account-client", ACCOUNT, false),
+            new LoopbackMtlsTestPki.IdentitySpec("gs-client", GS, false));
   }
 
   @AfterAll
@@ -2308,7 +2319,6 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     private DSLContext dsl;
     private TransactionTemplate serializable;
     private Server accountServer;
-    private LoopbackMtlsTestPki.Pki pki;
     private Path pkiDirectory;
     private AccountPublicJwksCache jwks;
     private String jwt;
@@ -2399,14 +2409,6 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         pkiDirectory =
             Files.createDirectory(
                 temporaryDirectory.resolve("actual-final-pki-" + UUID.randomUUID()));
-        pki =
-            LoopbackMtlsTestPki.createWithDirectSignedLeafRead(
-                pkiDirectory,
-                "Actual final composition test CA",
-                new LoopbackMtlsTestPki.IdentitySpec("account", ACCOUNT, true),
-                new LoopbackMtlsTestPki.IdentitySpec("gs", GS, true),
-                new LoopbackMtlsTestPki.IdentitySpec("account-client", ACCOUNT, false),
-                new LoopbackMtlsTestPki.IdentitySpec("gs-client", GS, false));
         UUID requestId = UUID.randomUUID();
         var gsServer =
             gs.startServer(
