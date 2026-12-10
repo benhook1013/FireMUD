@@ -73,8 +73,7 @@ class MembershipAuthorityEventV1CodecTest {
 
     ObjectNode mismatched = authorityCheckpointPreimage();
     String tenantId = mismatched.path("tenantId").asText();
-    ((ObjectNode)
-            mismatched.path("authorityTuple").path("tenantBillingCutoff").path(tenantId))
+    ((ObjectNode) mismatched.path("authorityTuple").path("tenantBillingCutoff").path(tenantId))
         .put("tenantAuthorityGeneration", "13");
     assertThatThrownBy(() -> seal(mismatched)).hasMessageContaining("tenantBillingCutoff");
   }
@@ -112,7 +111,9 @@ class MembershipAuthorityEventV1CodecTest {
         .containsEntry(
             tenantId,
             new MembershipAuthorityEventV1Codec.TenantBillingCutoff(
-                "14", "6", MembershipAuthorityEventV1Codec.EVENT_STREAM_PREFIX + "tenant/" + tenantId,
+                "14",
+                "6",
+                MembershipAuthorityEventV1Codec.EVENT_STREAM_PREFIX + "tenant/" + tenantId,
                 "10"));
     assertThat(MembershipAuthorityEventV1Codec.verify(original.canonicalJson()).canonicalJson())
         .isEqualTo(original.canonicalJson());

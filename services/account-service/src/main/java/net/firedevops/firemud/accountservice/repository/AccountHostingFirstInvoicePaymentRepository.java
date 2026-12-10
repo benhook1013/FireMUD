@@ -1704,15 +1704,15 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     // result needs no fresh observation, but a new conflict or related link still does.
     UUID replay = conflicts.retainedConflictForInvoice(verified, invoice, dispatch);
     if (replay != null) return new SignedOutcome(dispatch, replay);
-    if (!isFreshObservation(observed, clock.instant())) {
-      if (dispatch == null) throw new UnconsentedObservationExpired();
-      throw refused();
-    }
-    UUID conflict = conflicts.retainIfCanceled(verified, invoice, dispatch, observed, consentedAt);
+    boolean observationFresh = isFreshObservation(observed, clock.instant());
+    if (!observationFresh && dispatch == null) throw new UnconsentedObservationExpired();
+    UUID conflict =
+        conflicts.retainIfCanceled(
+            verified, invoice, dispatch, observed, consentedAt, observationFresh);
     if (conflict != null) {
       return new SignedOutcome(dispatch, conflict);
     }
-    if (dispatch == null) throw refused();
+    if (dispatch == null || !observationFresh) throw refused();
     var intake = new StripeEventInboxRepository(dsl).retainOrReplay(verified);
     if (consentedAt == null
         || intake.receivedAt().isBefore(consentedAt)
