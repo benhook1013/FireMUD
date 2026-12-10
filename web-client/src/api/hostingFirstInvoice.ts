@@ -268,6 +268,7 @@ export function createFirstInvoiceClient(
     body: FirstInvoiceConsent | FirstInvoiceRenewal
   ): Promise<FirstInvoiceHandoff> {
     const data = record(await request(subscriptionId, suffix, body));
+    const secretPrefix = `${paymentIntentId}_secret_`;
     if (
       typeof data.status !== 'string' ||
       ![
@@ -280,7 +281,8 @@ export function createFirstInvoiceClient(
       ].includes(data.status) ||
       (data.status === 'requires_action'
         ? typeof data.clientSecret !== 'string' ||
-          !data.clientSecret.startsWith(`${paymentIntentId}_secret_`)
+          !data.clientSecret.startsWith(secretPrefix) ||
+          data.clientSecret.length <= secretPrefix.length
         : data.clientSecret !== null && data.clientSecret !== undefined)
     )
       throw new FirstInvoiceError(0);

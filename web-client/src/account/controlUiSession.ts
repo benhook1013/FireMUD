@@ -67,7 +67,7 @@ const maximumElapsedSessionMs = 299_000;
 type LoginRecovery = Pick<
   AccountControlUiLoginRequest,
   'requestId' | 'callerContextId' | 'email'
-> & { expiresAt: number; startedAt: number };
+> & { expiresAt: number; startedAt: number; refusal?: 409 | 429 };
 
 function secureOrigin(value: string): URL {
   let parsed: URL;
@@ -477,7 +477,14 @@ export class ControlUiSessionStore {
           throw new ControlUiSessionError('REQUEST_FAILED');
         }
 
-        const bytes = await readBoundedBytes(response, controller.signal);
+        let bytes: Uint8Array;
+        try {
+          bytes = await readBoundedBytes(response, controller.signal);
+        } catch {
+          assertCurrent();
+          assertWithinDeadline();
+          throw new ControlUiSessionError('REQUEST_FAILED');
+        }
         assertCurrent();
         assertWithinDeadline();
         return guardedJsonResponse(response.status, bytes, assertCurrent);
@@ -591,6 +598,12 @@ export class ControlUiSessionStore {
           email: request.email,
           expiresAt,
           startedAt,
+          refusal:
+            retry !== null &&
+            error instanceof AccountControlUiApiError &&
+            (error.status === 409 || error.status === 429)
+              ? error.status
+              : undefined,
         };
         this.loginRecoveryTimer = setTimeout(
           () => {
@@ -636,6 +649,12 @@ export class ControlUiSessionStore {
   getLoginRecoveryRequestId(email: string): string | null {
     return this.canRetrySignIn(email)
       ? ((this.pendingLoginRecovery ?? this.loginRecovery)?.requestId ?? null)
+      : null;
+  }
+
+  getLoginRecoveryRefusal(email?: string): 409 | 429 | null {
+    return !this.isLoginPending() && this.canRetrySignIn(email)
+      ? (this.loginRecovery?.refusal ?? null)
       : null;
   }
 

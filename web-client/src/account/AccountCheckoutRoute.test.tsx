@@ -593,6 +593,55 @@ describe('App-owned first-invoice route', () => {
     expect(ids).toEqual([ids[0], ids[0], ids[0]]);
   });
 
+  it.each([409, 429])(
+    'keeps exact-retry status %i and its request across Back and Forward',
+    async (status) => {
+      window.history.replaceState({}, '', '/');
+      window.history.pushState({}, '', checkoutPath);
+      const { api } = setupApp();
+      const loginStatus = deferred<number>();
+      const login = vi.mocked(api.login);
+      login
+        .mockRejectedValueOnce(new AccountControlUiApiError(0))
+        .mockImplementationOnce(async () => {
+          throw new AccountControlUiApiError(await loginStatus.promise);
+        });
+      const submit = () => {
+        fireEvent.change(screen.getByLabelText('Account email'), {
+          target: { value: 'owner@example.com' },
+        });
+        fireEvent.change(
+          screen.getByLabelText('Primary authentication secret'),
+          { target: { value: 'fixture' } }
+        );
+        fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+      };
+      submit();
+      await screen.findByText(/re-enter the same secret and select Sign in/);
+      submit();
+      await screen.findByText(/Recovering the original sign-in/);
+      window.history.back();
+      await screen.findByRole('heading', { name: 'Vite + React' });
+      window.history.forward();
+      await screen.findByText(/Recovering the original sign-in/);
+      await act(async () => loginStatus.resolve(status));
+      const notice =
+        status === 409
+          ? /Account refused this retry.*Start over/
+          : /Account rate-limited this sign-in.*Wait/;
+      await screen.findByText(notice);
+      expect(screen.getByRole('button', { name: 'Start over' })).toBeTruthy();
+      submit();
+      await screen.findByText('in_existing');
+      const ids = login.mock.calls.map(([request]) => [
+        request.requestId,
+        request.callerContextId,
+      ]);
+      expect(ids).toEqual([ids[0], ids[0], ids[0]]);
+      expect(screen.queryByText(notice)).toBeNull();
+    }
+  );
+
   it.each([401, 429])(
     'keeps definitive sign-in status %i across Back and Forward',
     async (status) => {

@@ -17,7 +17,6 @@ import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
 import { useQueryClient } from '@tanstack/react-query';
 import {
-  AccountControlUiApiError,
   createAccountControlUiApi,
   type AccountControlUiApi,
 } from '../api/accountControlUi';
@@ -353,10 +352,6 @@ function AccountLoginForm({
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [sameRequestRecovery, setSameRequestRecovery] = useState(false);
-  const [recoveryRefusal, setRecoveryRefusal] = useState<{
-    requestId: string;
-    status: 409 | 429;
-  } | null>(null);
   const signInFailure = useSyncExternalStore(
     sessionStore.subscribe,
     sessionStore.getSignInFailure,
@@ -387,12 +382,11 @@ function AccountLoginForm({
     sessionStore.isLoginRecoveryPending,
     () => false
   );
-  const recoveryRefusalStatus =
-    recoveryRefusal !== null &&
-    recoveryRefusal.requestId ===
-      sessionStore.getLoginRecoveryRequestId(email.trim())
-      ? recoveryRefusal.status
-      : null;
+  const recoveryRefusalStatus = useSyncExternalStore(
+    sessionStore.subscribe,
+    () => sessionStore.getLoginRecoveryRefusal(email.trim() || undefined),
+    () => null
+  );
   const visibleMessage = loginPending
     ? recoveryPending
       ? 'Recovering the original sign-in. You can wait or start over.'
@@ -452,7 +446,6 @@ function AccountLoginForm({
     locked.current = true;
     setBusy(true);
     setMessage('');
-    setRecoveryRefusal(null);
     setSameRequestRecovery(false);
     const credentials: ControlUiCredentials = {
       email: email.trim(),
@@ -465,20 +458,7 @@ function AccountLoginForm({
       if (generation === submissionGeneration.current) onSignedIn();
     } catch (error) {
       if (generation !== submissionGeneration.current) return;
-      const currentRecoveryId = sessionStore.getLoginRecoveryRequestId(
-        credentials.email
-      );
       if (
-        error instanceof AccountControlUiApiError &&
-        (error.status === 409 || error.status === 429) &&
-        currentRecoveryId !== null
-      ) {
-        setRecoveryRefusal({
-          requestId: currentRecoveryId,
-          status: error.status,
-        });
-        setSameRequestRecovery(true);
-      } else if (
         error instanceof ControlUiSessionError &&
         error.code === 'SESSION_REPLACED'
       ) {
@@ -599,7 +579,6 @@ function AccountLoginForm({
               setBusy(false);
               sessionStore.discardLoginRecovery();
               setSameRequestRecovery(false);
-              setRecoveryRefusal(null);
               recoverySecretRequestId.current = null;
               setSecret('');
               setMessage('Start a new sign-in. ' + freshEmailCodeHint);
