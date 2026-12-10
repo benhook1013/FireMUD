@@ -486,8 +486,36 @@ public final class AccountRecentReauthenticationService {
       throw unavailable();
     }
     Instant validatedAt = proofClock(evidence.purpose());
-    if (!policy.isRecent(evidence.issuedAt(), validatedAt)) throw unavailable();
+    if (!policy.isRecent(evidence.issuedAt(), validatedAt)) {
+      if (AccountRecentReauthenticationPolicy.BILLING_PURPOSE.equals(evidence.purpose())
+          && billingProofElapsed(evidence, validatedAt)) {
+        throw new BillingProofExpired();
+      }
+      throw unavailable();
+    }
     return validatedAt;
+  }
+
+  private static boolean billingProofElapsed(
+      AccountRecentReauthenticationEvidence evidence, Instant validatedAt) {
+    try {
+      return !validatedAt.isBefore(
+          evidence
+              .issuedAt()
+              .plusSeconds(evidence.recentAgeSeconds())
+              .minusSeconds(evidence.maxClockSkewSeconds()));
+    } catch (ArithmeticException | java.time.DateTimeException invalidTimestamp) {
+      return false;
+    }
+  }
+
+  /** The otherwise-current exact billing proof elapsed at the authoritative wall clock. */
+  public static final class BillingProofExpired extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    private BillingProofExpired() {
+      super("Account recent-reauthentication authority is unavailable");
+    }
   }
 
   private Account requireCurrentAccount(UUID accountId) {

@@ -4511,6 +4511,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
         .isInstanceOf(
             AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained.class);
     assertThat(count(c, "stripe_event_inbox")).isOne();
+    assertThat(count(c, "account_recent_reauthentication_consumptions")).isZero();
     assertThat(count(c, "subscription_first_invoice_confirmations")).isZero();
     assertThat(count(c, "subscription_first_invoice_authorizations")).isZero();
     assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();

@@ -143,14 +143,22 @@ class AccountHostingFirstInvoiceControllerTest {
     var mapper = new tools.jackson.databind.ObjectMapper();
     var renewal = AccountHostingFirstInvoiceController.RenewalRequest.class;
     var binding = AccountHostingFirstInvoiceController.BillingReauthenticationBinding.class;
-    var valid = mapper.createObjectNode().put("expectedAuthorizationVersion", 7L);
+    var valid =
+        mapper
+            .createObjectNode()
+            .put("expectedRowVersion", 4L)
+            .put("expectedAuthorizationVersion", 7L);
     assertThat(
             mapper
                 .treeToValue(valid.deepCopy().put("acceptCharge", true), renewal)
                 .expectedAuthorizationVersion())
         .isEqualTo(7L);
     assertThat(mapper.treeToValue(valid, binding).expectedAuthorizationVersion()).isEqualTo(7L);
-    var invalid = mapper.createObjectNode().put("expectedAuthorizationVersion", 1.5);
+    var invalid =
+        mapper
+            .createObjectNode()
+            .put("expectedRowVersion", 4L)
+            .put("expectedAuthorizationVersion", 1.5);
     assertThatThrownBy(
             () -> mapper.treeToValue(invalid.deepCopy().put("acceptCharge", true), renewal))
         .hasMessageContaining("expectedAuthorizationVersion");
@@ -167,7 +175,7 @@ class AccountHostingFirstInvoiceControllerTest {
     var mapper = new tools.jackson.databind.ObjectMapper();
     var renewalType = AccountHostingFirstInvoiceController.RenewalRequest.class;
     var bindingType = AccountHostingFirstInvoiceController.BillingReauthenticationBinding.class;
-    var renewal = mapper.readValue("{\"acceptCharge\":true}", renewalType);
+    var renewal = mapper.readValue("{\"expectedRowVersion\":4,\"acceptCharge\":true}", renewalType);
     UUID subscription = UUID.randomUUID();
     UUID proofRequest = UUID.randomUUID();
     UUID original = UUID.randomUUID();
@@ -203,7 +211,8 @@ class AccountHostingFirstInvoiceControllerTest {
     assertThat(
             mapper
                 .readValue(
-                    "{\"expectedAuthorizationVersion\":0,\"acceptCharge\":true}", renewalType)
+                    "{\"expectedRowVersion\":4,\"expectedAuthorizationVersion\":0,\"acceptCharge\":true}",
+                    renewalType)
                 .expectedAuthorizationVersion())
         .isZero();
     var explicitZero =
@@ -395,13 +404,55 @@ class AccountHostingFirstInvoiceControllerTest {
   }
 
   @Test
+  void rowVersionRequiresAnExactPositiveJsonIntegerAcrossOwnerRequests() {
+    var mapper = new tools.jackson.databind.ObjectMapper();
+    var binding = AccountHostingFirstInvoiceController.BillingReauthenticationBinding.class;
+    var confirmation = AccountHostingFirstInvoiceController.ConfirmationRequest.class;
+    var renewal = AccountHostingFirstInvoiceController.RenewalRequest.class;
+    var positive = mapper.createObjectNode().put("expectedRowVersion", 4L);
+    var consent = positive.deepCopy().put("acceptCharge", true);
+    assertThat(mapper.treeToValue(positive, binding).expectedRowVersion()).isEqualTo(4L);
+    assertThat(mapper.treeToValue(consent, confirmation).expectedRowVersion()).isEqualTo(4L);
+    assertThat(mapper.treeToValue(consent, renewal).expectedRowVersion()).isEqualTo(4L);
+    for (var row :
+        java.util.List.of(
+            positive.deepCopy().put("expectedRowVersion", 4.9),
+            positive.deepCopy().put("expectedRowVersion", 0),
+            mapper.createObjectNode())) {
+      assertThatThrownBy(() -> mapper.treeToValue(row, binding))
+          .hasMessageContaining("expectedRowVersion");
+      var rowConsent = row.deepCopy().put("acceptCharge", true);
+      assertThatThrownBy(() -> mapper.treeToValue(rowConsent, confirmation))
+          .hasMessageContaining("expectedRowVersion");
+      assertThatThrownBy(() -> mapper.treeToValue(rowConsent, renewal))
+          .hasMessageContaining("expectedRowVersion");
+    }
+  }
+
+  @Test
   void consentDecoderRejectsDuplicateMembersAndKeepsLiteralConsent() {
     var mapper = new tools.jackson.databind.ObjectMapper();
     var type = AccountHostingFirstInvoiceController.ConfirmationRequest.class;
-    assertThat(mapper.readValue("{\"acceptCharge\":true}", type).acceptCharge()).isTrue();
-    assertThat(mapper.readValue("{\"acceptCharge\":false}", type).acceptCharge()).isFalse();
-    assertThatThrownBy(
-            () -> mapper.readValue("{\"acceptCharge\":false,\"acceptCharge\":false}", type))
+    var renewal = AccountHostingFirstInvoiceController.RenewalRequest.class;
+    var literal = mapper.createObjectNode().put("expectedRowVersion", 4).put("acceptCharge", true);
+    assertThat(mapper.treeToValue(literal, renewal).acceptCharge()).isTrue();
+    var text = literal.deepCopy().put("acceptCharge", "true");
+    assertThatThrownBy(() -> mapper.treeToValue(text, type)).hasMessageContaining("acceptCharge");
+    assertThatThrownBy(() -> mapper.treeToValue(text, renewal))
+        .hasMessageContaining("acceptCharge");
+    assertThat(
+            mapper
+                .readValue("{\"expectedRowVersion\":4,\"acceptCharge\":true}", type)
+                .acceptCharge())
+        .isTrue();
+    assertThat(
+            mapper
+                .readValue("{\"expectedRowVersion\":4,\"acceptCharge\":false}", type)
+                .acceptCharge())
+        .isFalse();
+    assertThatThrownBy(() ->
+            mapper.readValue(
+                "{\"expectedRowVersion\":4,\"acceptCharge\":false,\"acceptCharge\":false}", type))
         .isInstanceOf(tools.jackson.core.JacksonException.class)
         .hasMessageContaining("acceptCharge");
   }

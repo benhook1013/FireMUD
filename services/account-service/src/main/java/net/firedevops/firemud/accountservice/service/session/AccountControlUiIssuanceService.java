@@ -296,7 +296,21 @@ public final class AccountControlUiIssuanceService {
       if (committed == null) {
         throw denied();
       }
-      registry.activate(committed);
+      try {
+        registry.activate(committed);
+      } catch (IllegalStateException activationFailure) {
+        boolean durablyRevoked;
+        try {
+          durablyRevoked =
+              Boolean.TRUE.equals(
+                  transaction.execute(ignored -> operations.isDurablyRevoked(committed.stored)));
+        } catch (RuntimeException unavailable) {
+          // An unproved read is not authoritative denial; preserve the original activation result.
+          throw activationFailure;
+        }
+        if (durablyRevoked) throw new PermanentRecoveryDenialException();
+        throw activationFailure;
+      }
       var envelope =
           transaction.execute(ignored -> {
             current(committed.stored, environment);

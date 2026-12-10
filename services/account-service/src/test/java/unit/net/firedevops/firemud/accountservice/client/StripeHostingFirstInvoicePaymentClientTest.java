@@ -198,7 +198,7 @@ class StripeHostingFirstInvoicePaymentClientTest {
                     dispatch(),
                     StripeHostingFirstInvoicePaymentClientTest::claim,
                     ignored -> BEARER_EXPIRES_AT))
-        .isExactlyInstanceOf(StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused.class);
+        .isExactlyInstanceOf(StripeHostingFirstInvoicePaymentClient.ActionHandoffExpired.class);
     assertThat(transport.methods)
         .containsExactly(RequestMethod.GET, RequestMethod.GET, RequestMethod.POST);
     assertThat(transport.methods.stream().filter(RequestMethod.POST::equals).count()).isOne();

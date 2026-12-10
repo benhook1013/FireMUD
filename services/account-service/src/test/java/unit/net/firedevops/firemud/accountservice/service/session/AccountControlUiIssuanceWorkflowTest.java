@@ -555,6 +555,77 @@ class AccountControlUiIssuanceWorkflowTest {
     org.mockito.Mockito.verifyNoInteractions(fixture.primary, fixture.operations, fixture.signers);
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"CANDIDATE", "COMMITTED"})
+  void lockedCandidateTransitionUsesTheRetainedWinner(String winningStatus) {
+    var f = new Fixture(NOW.plusSeconds(30));
+    f.useAccountOwnerRepository("original-token-hash");
+    var prepared =
+        f.stored(
+            "PREPARED",
+            f.recoveryExpiry,
+            null,
+            ISSUER,
+            AccountControlUiAuthority.ScopeKind.ACCOUNT,
+            null);
+    var winner =
+        f.stored(
+            winningStatus,
+            f.recoveryExpiry,
+            "original-token-hash",
+            ISSUER,
+            AccountControlUiAuthority.ScopeKind.ACCOUNT,
+            null);
+    f.ownerRow = f.rowFor(winner, "original-token-hash");
+    var signer = mock(AccountControlUiSignerOwner.Capture.class);
+    when(signer.receipt()).thenReturn(winner.signerReceipt);
+
+    var result =
+        new org.springframework.transaction.support.TransactionTemplate(f.transactions)
+            .execute(status ->
+                f.operations.bindCandidate(
+                    prepared, "discarded-local-token", new byte[] {7}, new byte[] {8}, signer));
+    assertThat(result).isNotNull();
+    assertThat(result.status).isEqualTo(winningStatus);
+    assertThat(result.tokenHash).isEqualTo("original-token-hash");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"COMMITTED", "REVOKING", "REVOKED"})
+  void activationFailureRequiresExactDurableRevocationForPermanentDenial(String durableStatus) {
+    var f = new Fixture(NOW.plusSeconds(30));
+    var original = f.useAccountOwnerRepository("original-token-hash");
+    f.accountRecoveryInputs();
+    var activationFailure = new IllegalStateException("controlled activation unavailable");
+    doAnswer(
+            call -> {
+              var after =
+                  f.stored(
+                      durableStatus,
+                      f.recoveryExpiry,
+                      original.tokenHash,
+                      ISSUER,
+                      AccountControlUiAuthority.ScopeKind.ACCOUNT,
+                      null);
+              f.ownerRow = f.rowFor(after, original.tokenHash);
+              throw activationFailure;
+            })
+        .when(f.registry)
+        .activate(any());
+    try (var ignored = f.withPeer(ISSUER)) {
+      var refusal = assertThatThrownBy(() -> f.service().issueAccount(f.accountRequest()));
+      if ("COMMITTED".equals(durableStatus)) {
+        refusal.isSameAs(activationFailure);
+      } else {
+        refusal.isInstanceOf(
+            AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
+      }
+    }
+    verify(f.operations, never()).envelope(any());
+    verify(f.operations, never()).beginRecoveryFailure(any());
+    verifyNoInteractions(f.actors, f.primary);
+  }
+
   @Test
   void accountGlobalReplayReturnsOriginalCredentialAndCrossScopeRetriesConflict() {
     Fixture replay = new Fixture(NOW.plusSeconds(30));
