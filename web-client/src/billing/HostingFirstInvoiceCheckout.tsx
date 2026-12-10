@@ -109,6 +109,9 @@ export default function HostingFirstInvoiceCheckout({
     staleTime: 0,
     gcTime: 0,
     retry: false,
+    // Never queue a consent-triggered preflight for automatic dispatch on reconnect.
+    // The session transport bounds the actual request, including network failure.
+    networkMode: 'always',
     refetchOnWindowFocus: true,
     enabled: !closed || pending,
     refetchInterval: (current) =>
@@ -805,12 +808,7 @@ export default function HostingFirstInvoiceCheckout({
                   ? 'Account is reconciling this payment. Check status for this same invoice.'
                   : 'This payment requires operator reconciliation. No payment action is available.'}
               </Alert>
-            ) : awaitingPayment && !paymentAvailable ? (
-              <Alert severity="warning">
-                Stripe authentication is unavailable. Only Account status is
-                available.
-              </Alert>
-            ) : awaitingPayment ? (
+            ) : awaitingPayment && paymentAvailable ? (
               <>
                 <Alert severity="info">
                   {recovering && !statusOnly && !expired
@@ -878,7 +876,7 @@ export default function HostingFirstInvoiceCheckout({
                       value={secret}
                       disabled={busy || expired || evidenceReady}
                       onChange={(event) => setSecret(event.target.value)}
-                      helperText="Use the primary factor required by your account. It is sent only to Account over HTTPS."
+                      helperText="Use the primary factor required by your account. It is sent only to Account over HTTPS. If you use email codes, request a fresh code in a connected text game client with a public world available: use WORLDS, then LOGIN &lt;email&gt;."
                       slotProps={{ htmlInput: { maxLength: 1024 } }}
                     />
                     <FormControlLabel

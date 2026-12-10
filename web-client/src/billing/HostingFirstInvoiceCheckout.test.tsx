@@ -8,7 +8,11 @@ import {
   screen,
   waitFor,
 } from '@testing-library/react';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import {
+  onlineManager,
+  QueryClient,
+  QueryClientProvider,
+} from '@tanstack/react-query';
 import type { PaymentIntent, Stripe } from '@stripe/stripe-js';
 import { loadStripe } from '@stripe/stripe-js/pure';
 import HostingFirstInvoiceCheckout from './HostingFirstInvoiceCheckout';
@@ -1239,6 +1243,28 @@ describe('owner first-invoice checkout', () => {
       expectedAuthorizationVersion: 3,
       acceptCharge: true,
     });
+  });
+
+  it('does not queue an offline preflight or send payment automatically on reconnect', async () => {
+    const { client } = setup();
+    const authorize = await consent();
+    act(() => onlineManager.setOnline(false));
+    try {
+      client.read.mockRejectedValueOnce(new TypeError('fixture offline'));
+      fireEvent.click(authorize);
+      await screen.findByText(
+        /Check Account status before authorizing. No new confirmation was sent/
+      );
+      expect(client.read).toHaveBeenCalledTimes(2);
+      expect(client.reauthenticate).not.toHaveBeenCalled();
+      expect(client.confirm).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => {
+        onlineManager.setOnline(true);
+      });
+    }
+    expect(client.reauthenticate).not.toHaveBeenCalled();
+    expect(client.confirm).not.toHaveBeenCalled();
   });
 
   it('reports a preflight outage before sending any confirmation', async () => {

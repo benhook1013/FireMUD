@@ -748,7 +748,7 @@ describe('memory-only control-ui session owner', () => {
     expect(clearQueryCache.mock.calls.length).toBeGreaterThanOrEqual(3);
   });
 
-  it('denies a stale login response when a newer attempt replaces it', async () => {
+  it('blocks an implicit replacement, then denies a late login response after Start over', async () => {
     const earlier = deferred<ReturnType<typeof successfulLogin>>();
     const login = vi
       .fn<AccountControlUiApi['login']>()
@@ -760,6 +760,14 @@ describe('memory-only control-ui session owner', () => {
     const first = store
       .signIn(api, { email: 'first@example.com', secret: 'first-secret' })
       .catch((error: unknown) => error);
+    await expect(
+      store.signIn(api, {
+        email: 'second@example.com',
+        secret: 'second-secret',
+      })
+    ).rejects.toMatchObject({ code: 'LOGIN_PENDING' });
+    expect(login).toHaveBeenCalledOnce();
+    store.discardLoginRecovery();
     const second = await store.signIn(api, {
       email: 'second@example.com',
       secret: 'second-secret',
@@ -918,7 +926,7 @@ describe('memory-only control-ui session owner', () => {
     expect(store.isLoginRecoveryPending()).toBe(true);
     expect(store.getLoginRecoveryRequestId(credentials.email)).toBe(id);
     await expect(store.signIn({ login }, credentials)).rejects.toMatchObject({
-      code: 'LOGIN_RECOVERY_PENDING',
+      code: 'LOGIN_PENDING',
     });
     expect(login).toHaveBeenCalledTimes(2);
     expect(login.mock.calls[1][0].requestId).toBe(id);

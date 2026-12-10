@@ -29,7 +29,7 @@ export type ControlUiSessionErrorCode =
   | 'SESSION_REPLACED'
   | 'AUTH_REJECTED'
   | 'LOGIN_RECOVERY_EXPIRED'
-  | 'LOGIN_RECOVERY_PENDING'
+  | 'LOGIN_PENDING'
   | 'REQUEST_CANCELLED'
   | 'REQUEST_FAILED'
   | 'INVALID_RESPONSE';
@@ -492,8 +492,8 @@ export class ControlUiSessionStore {
     credentials: ControlUiCredentials,
     recoveryRequestId: string | null = null
   ): Promise<ControlUiSessionView> {
-    if (this.pendingLoginRecovery !== null) {
-      throw new ControlUiSessionError('LOGIN_RECOVERY_PENDING');
+    if (this.isLoginPending()) {
+      throw new ControlUiSessionError('LOGIN_PENDING');
     }
     const retry = this.canRetrySignIn(credentials.email)
       ? this.loginRecovery
@@ -505,13 +505,13 @@ export class ControlUiSessionStore {
     const startedAt = retry?.startedAt ?? this.monotonicNow();
     const expiresAt = retry?.expiresAt ?? startedAt + loginRecoveryWindowMs;
     const controller = new AbortController();
-    const revision = this.beginReplacement(controller, retry);
     const request: AccountControlUiLoginRequest = {
       requestId: retry?.requestId ?? this.idFactory(),
       callerContextId: retry?.callerContextId ?? this.idFactory(),
       email: credentials.email,
       secret: credentials.secret,
     };
+    const revision = this.beginReplacement(controller, retry);
 
     try {
       if (
@@ -601,7 +601,7 @@ export class ControlUiSessionStore {
         this.expiredLoginRecoveryEmailKey = accountEmailKey(request.email);
         this.emitChange();
         throw new ControlUiSessionError('LOGIN_RECOVERY_EXPIRED');
-      } else if (retry !== null) {
+      } else {
         this.emitChange();
       }
       throw error;
@@ -609,6 +609,8 @@ export class ControlUiSessionStore {
       request.secret = '';
     }
   }
+
+  isLoginPending = (): boolean => this.loginController !== null;
 
   isLoginRecoveryPending = (): boolean => this.pendingLoginRecovery !== null;
 
@@ -647,8 +649,9 @@ export class ControlUiSessionStore {
     }
   }
 
+  /** Explicitly abandon any pending or retained sign-in from this browser. */
   discardLoginRecovery(): void {
-    if (this.pendingLoginRecovery !== null) {
+    if (this.isLoginPending()) {
       this.beginReplacement();
       return;
     }
@@ -721,7 +724,8 @@ export class ControlUiSessionStore {
     // Publish the complete replacement first and never adopt their revision.
     try {
       if (hadSession) this.emitSessionChange();
-      else if (hadRecovery) this.emitChange();
+      else if (hadRecovery || nextController || previousLogin)
+        this.emitChange();
     } finally {
       previousLogin?.abort();
       for (const request of previousRequests) request.abort();
