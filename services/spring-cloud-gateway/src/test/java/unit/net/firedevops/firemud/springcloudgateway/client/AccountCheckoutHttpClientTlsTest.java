@@ -324,6 +324,39 @@ class AccountCheckoutHttpClientTlsTest {
   }
 
   @ParameterizedTest
+  @MethodSource("successfulResponsesMissingOwnerResult")
+  void reportsMissingConfirmationResultAsUncertainWithoutRetry(int status, String rawBody)
+      throws Exception {
+    var captured = new AtomicReference<CapturedRequest>();
+    AtomicInteger requests =
+        startServer(status, rawBody.getBytes(StandardCharsets.UTF_8), captured);
+    client = newClient(pki.caCertificate(), server.port());
+    HttpHeaders headers = authorizationHeaders();
+    headers.setContentType(MediaType.APPLICATION_JSON);
+    var response =
+        client
+            .forward(
+                HttpMethod.POST,
+                SUBSCRIPTION_PATH + "/confirm",
+                headers,
+                "{}".getBytes(StandardCharsets.UTF_8))
+            .block(Duration.ofSeconds(8));
+    assertThat(response).isNotNull();
+    assertThat(response.status()).isEqualTo(HttpStatus.BAD_GATEWAY);
+    assertThat(response.body()).isEmpty();
+    assertThat(requests).hasValue(1);
+  }
+
+  private static Stream<Arguments> successfulResponsesMissingOwnerResult() {
+    return Stream.of(
+        Arguments.of(200, ""),
+        Arguments.of(200, " "),
+        Arguments.of(200, "{}"),
+        Arguments.of(204, ""),
+        Arguments.of(205, ""));
+  }
+
+  @ParameterizedTest
   @MethodSource("nonterminalSuccessfulWebhookResponses")
   void refusesUnexpectedWebhookSuccessWithoutRetry(int status, String rawBody) throws Exception {
     var captured = new AtomicReference<CapturedRequest>();

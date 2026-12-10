@@ -74,6 +74,29 @@ class GatewayRateLimiterConfigTest {
   }
 
   @Test
+  void readsSpringRelaxedNamesButRefusesDuplicateAliases() {
+    GatewayProperties properties = new GatewayProperties();
+    var limiter = new FilterDefinition("RequestRateLimiter");
+    limiter.setArgs(
+        new java.util.HashMap<>(
+            Map.of(
+                "redis-rate-limiter.replenish-rate", "20",
+                "redis-rate-limiter.burst-capacity", "40",
+                "redis-rate-limiter.requested-tokens", "2")));
+    properties.setDefaultFilters(List.of(limiter));
+
+    var arguments = GatewayRateLimiterConfig.defaultRequestRateLimiterArguments(properties);
+    assertThat(arguments.replenishRate()).isEqualTo(20);
+    assertThat(arguments.burstCapacity()).isEqualTo(40L);
+    assertThat(arguments.requestedTokens()).isEqualTo(2);
+
+    limiter.getArgs().put("redis-rate-limiter.requestedTokens", "3");
+    assertThatThrownBy(
+            () -> GatewayRateLimiterConfig.defaultRequestRateLimiterArguments(properties))
+        .isInstanceOf(IllegalStateException.class);
+  }
+
+  @Test
   void rejectsRequestedTokensAboveBurstAndAllowsEqualityAtSupportedBounds() {
     GatewayProperties oversizedRequest = new GatewayProperties();
     FilterDefinition oversizedLimiter = limiter("20", "40");
