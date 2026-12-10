@@ -361,11 +361,13 @@ public final class StripeHostingFirstInvoicePaymentClient {
         dispatch.invoice().paymentIntentId().equals(intent.getId())
             && Long.valueOf(dispatch.invoice().amount()).equals(intent.getAmount())
             && dispatch.invoice().currency().equals(intent.getCurrency()));
-    require(clock.instant().isBefore(dispatch.validUntil()));
-    String secret = "requires_action".equals(intent.getStatus()) ? intent.getClientSecret() : null;
-    require(
-        !"requires_action".equals(intent.getStatus())
-            || (secret != null && secret.startsWith(intent.getId() + "_secret_")));
+    boolean requiresAction = "requires_action".equals(intent.getStatus());
+    String secret = requiresAction ? intent.getClientSecret() : null;
+    require(!requiresAction || (secret != null && secret.startsWith(intent.getId() + "_secret_")));
+    if (!clock.instant().isBefore(dispatch.validUntil())) {
+      if (requiresAction) throw new ActionHandoffExpired();
+      throw refused();
+    }
     return new Handoff(intent.getStatus(), secret);
   }
 
@@ -606,6 +608,15 @@ public final class StripeHostingFirstInvoicePaymentClient {
     private static final long serialVersionUID = 1L;
 
     public ProviderEvidenceRefused() {
+      super("Exact existing first-invoice provider binding refused");
+    }
+  }
+
+  /** The exact response no longer permits disclosure; it is never evidence that no POST ran. */
+  public static final class ActionHandoffExpired extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    private ActionHandoffExpired() {
       super("Exact existing first-invoice provider binding refused");
     }
   }

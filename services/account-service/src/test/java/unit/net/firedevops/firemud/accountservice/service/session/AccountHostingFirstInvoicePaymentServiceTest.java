@@ -1878,6 +1878,62 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     assertThat(now.get()).isEqualTo(transactionReturnedAt);
   }
 
+  @ParameterizedTest
+  @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+  void finalProofAndProviderHandoffExpiryPreserveOriginalBearerRefusal(
+      boolean providerRefuses, boolean bearerElapsed) throws Exception {
+    UUID account = UUID.randomUUID(),
+        subscription = UUID.randomUUID(),
+        requestId = UUID.randomUUID(),
+        evidenceId = UUID.randomUUID();
+    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+    when(actor.accountId()).thenReturn(account);
+    when(actors.withCurrentAccount(eq("bearer"), any()))
+        .thenAnswer(call -> {
+          java.util.function.Function<
+                  AccountControlUiActorService.AccountAuthenticatedActor, Object>
+              action = call.getArgument(1);
+          return action.apply(actor);
+        });
+    var proof = mock(AccountRecentReauthenticationEvidence.class);
+    when(proof.recentAgeSeconds()).thenReturn(8L);
+    var dispatch = mock(ConfirmationDispatch.class);
+    when(dispatch.reauthenticationEvidenceId()).thenReturn(evidenceId);
+    when(dispatch.authorizationRequestId()).thenReturn(requestId);
+    when(payments.prepareConfirmation(account, requestId, subscription, 4, "tuple", proof))
+        .thenReturn(dispatch);
+    when(payments.readDispatch(dispatch, account)).thenReturn(dispatch);
+    when(provider.confirmationTransportBudget()).thenReturn(Duration.ofSeconds(7));
+    var bearerRefusal = mock(AccountControlUiActorService.OriginalAccountBearerTimeRefused.class);
+    if (bearerElapsed) {
+      org.mockito.Mockito.doNothing()
+          .doThrow(bearerRefusal)
+          .when(actors)
+          .requireCurrentOriginalToken(actor);
+    }
+    RuntimeException refusal;
+    if (providerRefuses) {
+      refusal = mock(StripeHostingFirstInvoicePaymentClient.ActionHandoffExpired.class);
+      when(reauthentication.requireCurrentBillingEvidenceLocked(evidenceId, account, requestId))
+          .thenReturn(proof);
+      when(provider.confirm(eq(dispatch), any(), any())).thenThrow(refusal);
+    } else {
+      refusal = mock(AccountRecentReauthenticationService.BillingProofExpired.class);
+      when(reauthentication.requireCurrentBillingEvidenceLocked(evidenceId, account, requestId))
+          .thenReturn(proof, proof)
+          .thenThrow(refusal);
+      var handoff = mock(StripeHostingFirstInvoicePaymentClient.Handoff.class);
+      when(handoff.clientSecret()).thenReturn("pi_exact_secret_controlled");
+      when(provider.confirm(eq(dispatch), any(), any())).thenReturn(handoff);
+    }
+    assertThatThrownBy(
+            () -> service.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple"))
+        .isSameAs(bearerElapsed ? bearerRefusal : refusal);
+    verify(provider).confirm(eq(dispatch), any(), any());
+    verify(payments, never()).retainNoSendBeforePost(any());
+    verify(payments, never()).validateHandoffAuthorization(dispatch, account, proof);
+  }
+
   private static ConfirmationDispatch signedCandidate() {
     var invoice =
         new AccountHostingFirstInvoicePayment(
