@@ -495,19 +495,20 @@ export class ControlUiSessionStore {
 
   async signIn(
     api: AccountControlUiApi,
-    credentials: ControlUiCredentials
+    credentials: ControlUiCredentials,
+    recoveryOnly = false
   ): Promise<ControlUiSessionView> {
     const retry = this.canRetrySignIn(credentials.email)
       ? this.loginRecovery
       : null;
+    if (recoveryOnly && retry === null) {
+      throw new ControlUiSessionError('LOGIN_RECOVERY_EXPIRED');
+    }
     // Account starts its recovery window at issuance, which follows the initial submission.
     const expiresAt =
       retry?.expiresAt ?? this.monotonicNow() + loginRecoveryWindowMs;
-    const hadSession = this.snapshot !== null || this.bearer !== null;
-    const revision = this.beginReplacement();
-    if (hadSession) this.emitSessionChange();
     const controller = new AbortController();
-    this.loginController = controller;
+    const revision = this.beginReplacement(controller);
     const request: AccountControlUiLoginRequest = {
       requestId: retry?.requestId ?? this.idFactory(),
       callerContextId: retry?.callerContextId ?? this.idFactory(),
@@ -516,6 +517,13 @@ export class ControlUiSessionStore {
     };
 
     try {
+      if (
+        controller.signal.aborted ||
+        this.revision !== revision ||
+        this.loginController !== controller
+      ) {
+        throw new ControlUiSessionError('SESSION_REPLACED');
+      }
       const result = await api.login(request, controller.signal);
       if (
         controller.signal.aborted ||
@@ -631,9 +639,7 @@ export class ControlUiSessionStore {
 
   /** Clear only this browser's in-memory credentials; no remote logout is sent. */
   signOut(): void {
-    const hadSession = this.snapshot !== null || this.bearer !== null;
     this.beginReplacement();
-    if (hadSession) this.emitSessionChange();
   }
 
   private hasObservedExpiry(session: ControlUiSessionView): boolean {
@@ -659,26 +665,39 @@ export class ControlUiSessionStore {
     return this.snapshot;
   }
 
-  private beginReplacement(): number {
-    this.revision += 1;
-    this.loginController?.abort();
-    this.loginController = null;
-    this.discardLoginRecovery();
-    this.abortRequests();
+  private beginReplacement(
+    nextController: AbortController | null = null
+  ): number {
+    const revision = ++this.revision;
+    const hadSession = this.snapshot !== null || this.bearer !== null;
+    const hadRecovery =
+      this.loginRecovery !== null || this.expiredLoginRecoveryEmailKey !== null;
+    const previousLogin = this.loginController;
+    const previousRequests = [...this.requests];
+    this.requests.clear();
+    this.loginController = nextController;
+    this.expiredLoginRecoveryEmailKey = null;
+    this.clearLoginRecovery(false);
     this.clearExpiryTimer();
     this.snapshot = null;
     this.expiredIdentity = null;
     this.monotonicExpiry = 0;
     this.bearer = null;
-    return this.revision;
+    // Abort and subscriptions may synchronously start a different transition.
+    // Publish the complete replacement first and never adopt their revision.
+    if (hadSession) this.emitSessionChange();
+    else if (hadRecovery) this.emitChange();
+    previousLogin?.abort();
+    for (const request of previousRequests) request.abort();
+    return revision;
   }
 
-  private clearLoginRecovery(): void {
+  private clearLoginRecovery(notify = true): void {
     const hadRecovery = this.loginRecovery !== null;
     if (this.loginRecoveryTimer !== null) clearTimeout(this.loginRecoveryTimer);
     this.loginRecoveryTimer = null;
     this.loginRecovery = null;
-    if (hadRecovery) this.emitChange();
+    if (notify && hadRecovery) this.emitChange();
   }
 
   private expireIfCurrent(identity: string, revision: number): void {
@@ -696,7 +715,6 @@ export class ControlUiSessionStore {
       return;
     }
     this.beginReplacement();
-    this.emitSessionChange();
   }
 
   private scheduleExpiry(
@@ -723,11 +741,6 @@ export class ControlUiSessionStore {
   private clearExpiryTimer(): void {
     if (this.expiryTimer !== null) clearTimeout(this.expiryTimer);
     this.expiryTimer = null;
-  }
-
-  private abortRequests(): void {
-    for (const controller of this.requests) controller.abort();
-    this.requests.clear();
   }
 
   private emitSessionChange(): void {

@@ -359,6 +359,7 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
       setSameRequestRecovery(true);
       return;
     }
+    const recoveryOnly = secretIsForRecovery.current;
     secretIsForRecovery.current = false;
     locked.current = true;
     setBusy(true);
@@ -371,7 +372,7 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
     setSecret('');
     try {
       sessionStore.discardLoginRecoveryIfEmailChanged(credentials.email);
-      await sessionStore.signIn(api, credentials);
+      await sessionStore.signIn(api, credentials, recoveryOnly);
     } catch (error) {
       if (
         error instanceof ControlUiSessionError &&
@@ -452,10 +453,12 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
           value={secret}
           disabled={busy}
           onChange={(event) => {
-            secretIsForRecovery.current = sessionStore.canRetrySignIn(
-              email.trim()
-            );
-            setSecret(event.target.value);
+            const value = event.target.value;
+            secretIsForRecovery.current =
+              value !== '' &&
+              (secretIsForRecovery.current ||
+                sessionStore.canRetrySignIn(email.trim()));
+            setSecret(value);
           }}
           slotProps={{ htmlInput: { maxLength: 1024 } }}
         />

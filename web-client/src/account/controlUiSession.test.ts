@@ -698,6 +698,29 @@ describe('memory-only control-ui session owner', () => {
     );
   });
 
+  it('honors a subscriber sign-out during login recovery replacement', async () => {
+    const store = makeStore();
+    const login = vi
+      .fn<AccountControlUiApi['login']>()
+      .mockRejectedValueOnce(new AccountControlUiApiError(0));
+    const credentials = { email: 'owner@example.com', secret: 'fixture' };
+
+    await expect(store.signIn({ login }, credentials)).rejects.toMatchObject({
+      status: 0,
+    });
+    const unsubscribe = store.subscribe(() => {
+      if (!store.canRetrySignIn()) store.signOut();
+    });
+    try {
+      await expect(
+        store.signIn({ login }, credentials, true)
+      ).rejects.toMatchObject({ code: 'SESSION_REPLACED' });
+      expect(login).toHaveBeenCalledOnce();
+    } finally {
+      unsubscribe();
+    }
+  });
+
   it('retains an uncertain exact sign-in after a retry conflict, but not indefinitely', async () => {
     vi.useFakeTimers();
     const store = makeStore({ monotonicNow: () => Date.now() });

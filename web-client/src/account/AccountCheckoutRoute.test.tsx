@@ -515,6 +515,7 @@ describe('App-owned first-invoice route', () => {
 
     await act(async () => {
       vi.advanceTimersByTime(60_001);
+      fireEvent.change(secret, { target: { value: 'edited-code' } });
       fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
     });
 
@@ -722,21 +723,19 @@ describe('App-owned first-invoice route', () => {
     await waitFor(() => expect(loadA).toHaveBeenCalledTimes(2));
 
     await act(async () => {
-      loadBDeferred.resolve(stripeB);
-      await loadBDeferred.promise;
-    });
-    expect(screen.getByText('Hosting first invoice')).toBeTruthy();
-    expect(
-      screen.getByText('Loading secure payment authentication.')
-    ).toBeTruthy();
-
-    await act(async () => {
       loadCDeferred.resolve(stripeC);
       await loadCDeferred.promise;
     });
     await screen.findByRole('button', {
       name: 'Authorize first-invoice charge',
     });
+    await act(async () => {
+      loadBDeferred.resolve(stripeB);
+      await loadBDeferred.promise;
+    });
+    expect(
+      screen.getByRole('button', { name: 'Authorize first-invoice charge' })
+    ).toBeTruthy();
     expect(
       fetchImpl.mock.calls.some(([input]) => String(input).includes('/confirm'))
     ).toBe(false);
