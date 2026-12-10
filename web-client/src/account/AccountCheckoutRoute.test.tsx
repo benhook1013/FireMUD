@@ -161,6 +161,25 @@ afterEach(() => {
 });
 
 describe('App-owned first-invoice route', () => {
+  it('reads the latest pathname when navigation happens before listener registration', () => {
+    window.history.replaceState({}, '', '/');
+    const addListener = window.addEventListener.bind(window);
+    vi.spyOn(window, 'addEventListener').mockImplementation(
+      (type, listener, options) => {
+        if (type === 'popstate') {
+          window.history.replaceState({}, '', checkoutPath);
+          window.dispatchEvent(new PopStateEvent('popstate'));
+        }
+        addListener(type, listener, options);
+      }
+    );
+
+    render(<App />);
+
+    expect(screen.getByText(/Account checkout requires HTTPS/)).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Vite + React' })).toBeNull();
+  });
+
   it('explains the HTTPS requirement before showing an ordinary HTTP login form', () => {
     expect(window.location.protocol).toBe('http:');
     window.history.replaceState({}, '', checkoutPath);
@@ -808,35 +827,43 @@ describe('App-owned first-invoice route', () => {
     expect(login).toHaveBeenCalledOnce();
   });
 
-  it('accepts a fresh replacement code on the first entry after displayed recovery expiry', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
-    const { api } = setupApp();
-    const login = vi.mocked(api.login);
-    login.mockRejectedValueOnce(new AccountControlUiApiError(0));
-    const email = screen.getByLabelText('Account email');
-    const secret = screen.getByLabelText(
-      'Primary authentication secret'
-    ) as HTMLInputElement;
-    fireEvent.change(email, { target: { value: 'owner@example.com' } });
-    fireEvent.change(secret, { target: { value: 'old-fixture' } });
-    await act(async () =>
-      fireEvent.click(screen.getByRole('button', { name: 'Sign in' }))
-    );
-    fireEvent.change(secret, { target: { value: 'old-fixture' } });
-    await act(async () => vi.advanceTimersByTime(60_000));
-    expect(
-      screen.getByText(/The sign-in recovery window expired/)
-    ).toBeTruthy();
-    expect(secret.value).toBe('');
-    fireEvent.change(secret, { target: { value: 'fresh-fixture' } });
-    await act(async () =>
-      fireEvent.click(screen.getByRole('button', { name: 'Sign in' }))
-    );
-    expect(login).toHaveBeenCalledTimes(2);
-    expect(login.mock.calls[1][0].requestId).not.toBe(
-      login.mock.calls[0][0].requestId
-    );
-  });
+  it.each([false, true])(
+    'accepts a fresh replacement code after displayed recovery expiry (code entered first: %s)',
+    async (codeFirst) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      const { api } = setupApp();
+      const login = vi.mocked(api.login);
+      login.mockRejectedValueOnce(new AccountControlUiApiError(0));
+      const email = screen.getByLabelText('Account email');
+      const secret = screen.getByLabelText(
+        'Primary authentication secret'
+      ) as HTMLInputElement;
+      fireEvent.change(email, { target: { value: 'owner@example.com' } });
+      fireEvent.change(secret, { target: { value: 'old-fixture' } });
+      await act(async () =>
+        fireEvent.click(screen.getByRole('button', { name: 'Sign in' }))
+      );
+      if (codeFirst) fireEvent.change(email, { target: { value: '' } });
+      fireEvent.change(secret, { target: { value: 'old-fixture' } });
+      await act(async () => vi.advanceTimersByTime(60_000));
+      expect(
+        screen.getByText(/The sign-in recovery window expired/)
+      ).toBeTruthy();
+      expect(secret.value).toBe('');
+      fireEvent.change(secret, { target: { value: 'fresh-fixture' } });
+      if (codeFirst) {
+        fireEvent.change(email, { target: { value: 'owner@example.com' } });
+        expect(secret.value).toBe('fresh-fixture');
+      }
+      await act(async () =>
+        fireEvent.click(screen.getByRole('button', { name: 'Sign in' }))
+      );
+      expect(login).toHaveBeenCalledTimes(2);
+      expect(login.mock.calls[1][0].requestId).not.toBe(
+        login.mock.calls[0][0].requestId
+      );
+    }
+  );
 
   it.each([false, true])(
     'refuses a recovery secret after expiry (secret entered first: %s)',

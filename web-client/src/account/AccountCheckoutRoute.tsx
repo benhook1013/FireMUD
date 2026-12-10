@@ -409,6 +409,7 @@ function AccountLoginForm({
   const recoverySecretRequestId = useRef<
     string | typeof recoveryEmailNotEntered | null
   >(null);
+  const freshSecretAfterExpiry = useRef(false);
   useEffect(
     () =>
       sessionStore.subscribe(() => {
@@ -424,7 +425,10 @@ function AccountLoginForm({
   useLayoutEffect(() => {
     // Until the cleared value renders, an input or submit may still belong to
     // the old draft. Keep its provenance until that render completes.
-    if (secret === '') recoverySecretRequestId.current = null;
+    if (secret === '') {
+      recoverySecretRequestId.current = null;
+      freshSecretAfterExpiry.current = false;
+    }
   }, [secret]);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -514,10 +518,13 @@ function AccountLoginForm({
                 currentRecoveryId === recoveryEmailNotEntered)
             ) {
               recoverySecretRequestId.current = nextRecoveryId;
+              freshSecretAfterExpiry.current = false;
             } else if (
               (currentRecoveryId !== null &&
                 currentRecoveryId !== nextRecoveryId) ||
-              (secret && sessionStore.hasExpiredLoginRecovery(nextEmail.trim()))
+              (secret &&
+                !freshSecretAfterExpiry.current &&
+                sessionStore.hasExpiredLoginRecovery(nextEmail.trim()))
             ) {
               setSecret('');
             }
@@ -548,6 +555,14 @@ function AccountLoginForm({
             ) {
               setSecret('');
               return;
+            }
+            // Only a draft started from an empty field after expiry can
+            // survive selecting the expired email. Edits to an older draft
+            // do not make it fresh.
+            if (secret === '' && value !== '') {
+              freshSecretAfterExpiry.current =
+                sessionStore.hasExpiredLoginRecovery() &&
+                !sessionStore.canRetrySignIn();
             }
             recoverySecretRequestId.current =
               value === ''
