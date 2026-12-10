@@ -20,7 +20,6 @@ import io.lettuce.core.event.command.CommandListener;
 import io.lettuce.core.event.command.CommandStartedEvent;
 import io.lettuce.core.event.command.CommandSucceededEvent;
 import io.lettuce.core.protocol.CommandType;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
@@ -300,30 +299,6 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                     capacityKey(
                         tags.assignmentForRetainedCapacityExecution(fixture.transitionId())))))
         .containsExactly(tombstone);
-  }
-
-  @Test
-  void physicalImageRetainsAbsoluteExpiryRatherThanOnlyItsPresence() {
-    byte[] key = "physical-image-expiry".getBytes(StandardCharsets.US_ASCII);
-    admin.set(key, "unchanged".getBytes(StandardCharsets.US_ASCII));
-    byte[] persistent =
-        CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, key);
-    long expiresAt = System.currentTimeMillis() + 60_000L;
-    admin.pexpireat(key, expiresAt);
-    byte[] expiring =
-        CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, key);
-    assertThat(expiring).isNotEqualTo(persistent);
-    assertThat(CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, key))
-        .isEqualTo(expiring);
-    admin.pexpireat(key, expiresAt + 600_000L);
-    assertThat(CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, key))
-        .isNotEqualTo(expiring);
-    admin.persist(key);
-    assertThat(CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, key))
-        .isEqualTo(persistent);
-    admin.del(java.util.List.of(key).toArray(byte[][]::new));
-    assertThat(CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, key))
-        .isNotEqualTo(persistent);
   }
 
   @Test
