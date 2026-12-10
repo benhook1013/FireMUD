@@ -398,7 +398,7 @@ class HeaderTrustFilterTest {
   void directLoginOverrideIsLimitedToExactPostHttpsRoute() {
     GatewayHeaderTrustProperties props = new GatewayHeaderTrustProperties();
     props.getForwardedClientIp().setTrustedProxyCidrs(List.of("192.0.2.0/24"));
-    HeaderTrustFilter filter = legacyFilter(props);
+    HeaderTrustFilter filter = isolatedLoginFilter(props);
 
     for (MockServerHttpRequest request :
         List.of(
@@ -577,7 +577,7 @@ class HeaderTrustFilterTest {
             8080,
             TCP_PROXY_CERTIFICATE_CLOCK,
             Set.of("test"));
-    HeaderTrustFilter filter = new HeaderTrustFilter(headerProperties, policy);
+    HeaderTrustFilter filter = new HeaderTrustFilter(headerProperties, policy, true);
     var request =
         MockServerHttpRequest.post("https://localhost/api/account/auth/login")
             .localAddress(new InetSocketAddress("127.0.0.1", 8443))

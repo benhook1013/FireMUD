@@ -702,7 +702,8 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
                         headerTrust,
                         8080,
                         java.time.Clock.systemUTC(),
-                        java.util.Set.of("test"))));
+                        java.util.Set.of("test")),
+                    gateway.getEnvironment()));
         gateway.register(
             GatewayWebFlux.class,
             net.firedevops.firemud.springcloudgateway.config.AccountCheckoutReceivingConfiguration
