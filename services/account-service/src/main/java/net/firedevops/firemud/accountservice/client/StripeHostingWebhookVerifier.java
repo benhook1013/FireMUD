@@ -1,5 +1,6 @@
 package net.firedevops.firemud.accountservice.client;
 
+import com.google.gson.JsonParseException;
 import com.stripe.exception.SignatureVerificationException;
 import com.stripe.model.Event;
 import com.stripe.net.Webhook;
@@ -72,9 +73,15 @@ public final class StripeHostingWebhookVerifier {
     if (!rawPayload.stripLeading().startsWith("{")) {
       throw new IllegalArgumentException("Verified Stripe event must be a JSON object");
     }
-    Event event =
-        Webhook.constructEvent(
-            rawPayload, signatureHeader, webhookSecret, Webhook.DEFAULT_TOLERANCE, clock);
+    Event event;
+    try {
+      event =
+          Webhook.constructEvent(
+              rawPayload, signatureHeader, webhookSecret, Webhook.DEFAULT_TOLERANCE, clock);
+    } catch (JsonParseException malformed) {
+      // The authenticated payload is invalid. Do not expose parser or payload details.
+      throw new IllegalArgumentException("Verified Stripe event must be valid JSON");
+    }
     if (event == null || event.getCreated() == null || event.getLivemode() == null) {
       throw new IllegalArgumentException("Verified Stripe event lacks required envelope fields");
     }

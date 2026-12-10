@@ -3,13 +3,16 @@ package net.firedevops.firemud.accountservice.controller;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import jakarta.servlet.http.HttpServletRequest;
+import java.time.Instant;
 import java.util.UUID;
 import java.util.stream.Stream;
 import net.firedevops.firemud.accountservice.service.session.AccountHostingFirstInvoicePaymentService;
+import net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -143,8 +146,24 @@ class AccountHostingFirstInvoiceControllerTest {
     var renewalType = AccountHostingFirstInvoiceController.RenewalRequest.class;
     var bindingType = AccountHostingFirstInvoiceController.BillingReauthenticationBinding.class;
     var renewal = mapper.readValue("{\"acceptCharge\":true}", renewalType);
-    var binding =
-        mapper.readValue("{\"authorizationPurpose\":\"INITIAL_CONFIRMATION\"}", bindingType);
+    UUID subscription = UUID.randomUUID();
+    UUID proofRequest = UUID.randomUUID();
+    UUID original = UUID.randomUUID();
+    String digest = "sha256:" + "a".repeat(64);
+    Instant expiry = Instant.parse("2030-01-01T00:00:00Z");
+    var purpose = BillingAuthorizationPurpose.INITIAL_CONFIRMATION;
+    var completeBinding =
+        mapper
+            .createObjectNode()
+            .put("originalRequestId", original.toString())
+            .put("expectedRowVersion", 1L)
+            .put("expectedAuthorizationVersion", 0L)
+            .put("acceptedTupleDigest", digest)
+            .put("invoiceExpiresAt", expiry.toString())
+            .put("authorizationPurpose", purpose.name());
+    var missingVersion = completeBinding.deepCopy();
+    missingVersion.remove("expectedAuthorizationVersion");
+    var binding = mapper.treeToValue(missingVersion, bindingType);
     assertThatThrownBy(
             () -> controller.renew(transport, "Bearer controlled", UUID.randomUUID(), renewal))
         .isInstanceOfSatisfying(
@@ -152,13 +171,9 @@ class AccountHostingFirstInvoiceControllerTest {
             failure -> assertThat(failure.getStatusCode().value()).isEqualTo(400));
     var request =
         new AccountHostingFirstInvoiceController.ReauthenticationRequest(
-            UUID.randomUUID(),
-            UUID.randomUUID(),
-            binding,
-            "owner@example.test",
-            "controlled-secret");
+            proofRequest, original, binding, "owner@example.test", "controlled-secret");
     assertThatThrownBy(() ->
-            controller.reauthenticate(transport, "Bearer controlled", UUID.randomUUID(), request))
+            controller.reauthenticate(transport, "Bearer controlled", subscription, request))
         .isInstanceOfSatisfying(
             ResponseStatusException.class,
             failure -> assertThat(failure.getStatusCode().value()).isEqualTo(400));
@@ -169,11 +184,28 @@ class AccountHostingFirstInvoiceControllerTest {
                     "{\"expectedAuthorizationVersion\":0,\"acceptCharge\":true}", renewalType)
                 .expectedAuthorizationVersion())
         .isZero();
-    assertThat(
-            mapper
-                .readValue("{\"expectedAuthorizationVersion\":0}", bindingType)
-                .expectedAuthorizationVersion())
-        .isZero();
+    var explicitZero =
+        new AccountHostingFirstInvoiceController.ReauthenticationRequest(
+            proofRequest,
+            original,
+            mapper.treeToValue(completeBinding, bindingType),
+            "owner@example.test",
+            "controlled-secret");
+    controller.reauthenticate(transport, "Bearer controlled", subscription, explicitZero);
+    verify(service)
+        .reauthenticate(
+            "controlled",
+            subscription,
+            proofRequest,
+            original,
+            original,
+            1L,
+            0L,
+            digest,
+            expiry,
+            purpose,
+            "owner@example.test",
+            "controlled-secret");
   }
 
   @Test

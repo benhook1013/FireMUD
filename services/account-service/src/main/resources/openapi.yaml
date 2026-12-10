@@ -473,7 +473,12 @@ paths:
                 billingBinding:
                   type: object
                   additionalProperties: false
-                  description: Binds the exact retained invoice and original operation.
+                  description: >-
+                    Binds the exact retained invoice and original operation.
+                    INITIAL_CONFIRMATION requires confirmationRequestId to equal originalRequestId
+                    and expectedAuthorizationVersion to be zero. PRE_ROW_RENEWAL requires a distinct
+                    confirmationRequestId and version zero. FOLLOWUP_RENEWAL requires a distinct
+                    confirmationRequestId and the currently retained positive authorization version.
                   required: [originalRequestId, expectedRowVersion, expectedAuthorizationVersion, acceptedTupleDigest, invoiceExpiresAt, authorizationPurpose]
                   properties:
                     originalRequestId: {type: string, format: uuid}
@@ -545,7 +550,14 @@ paths:
       summary: Renew authorization for the same first-invoice payment operation
       operationId: renewHostingFirstInvoiceAuthorization
       x-runtime-status: isolated_only_default_off
-      description: Fresh primary reauthentication and explicit unchanged consent renew authorization on the original operation. Use expectedAuthorizationVersion zero for PRE_ROW_RENEWAL before a confirmation exists. Reuse the status read's preRowOriginalRequestId as renew.requestId, and use the reauthentication confirmationRequestId as renew.authorizationRequestId (not the reauthentication requestId). A prior durable command claim is never resent.
+      description: >-
+        Fresh primary reauthentication and explicit unchanged consent renew authorization on the
+        original operation. For PRE_ROW_RENEWAL, use the status read's preRowOriginalRequestId as
+        renew.requestId and expectedAuthorizationVersion zero. For FOLLOWUP_RENEWAL, use its
+        confirmationRequestId as renew.requestId and the current positive authorizationVersion
+        as expectedAuthorizationVersion. In both cases use the reauthentication confirmationRequestId
+        as renew.authorizationRequestId (not the reauthentication requestId).
+        A prior durable command claim is never resent.
       requestBody:
         required: true
         content:
