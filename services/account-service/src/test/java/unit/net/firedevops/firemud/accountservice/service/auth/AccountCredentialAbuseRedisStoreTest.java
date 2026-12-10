@@ -128,10 +128,10 @@ class AccountCredentialAbuseRedisStoreTest {
     assertThat(store.admit(fixture.policy, fixture.buckets, fixture.now))
         .isEqualTo(new AccountCredentialAbusePolicy.Signals(3, 4, 2));
     assertThat(fixture.calls)
-        .containsExactly("WHOAMI", "LOAD", "EVAL:ADMIT", "LOAD", "EVAL:READ", "LOAD", "EVAL:READ");
+        .containsExactly("WHOAMI", "LOAD", "EVAL:ADMIT", "LOAD", "EVAL:READ", "EVAL:READ");
     assertThat(store.recordFailure(fixture.policy, fixture.buckets, fixture.now)).isTrue();
-    assertThat(fixture.calls.subList(7, 14))
-        .containsExactly("WHOAMI", "LOAD", "EVAL:FAIL", "LOAD", "EVAL:FAIL", "LOAD", "EVAL:FAIL");
+    assertThat(fixture.calls.subList(6, 12))
+        .containsExactly("WHOAMI", "LOAD", "EVAL:FAIL", "LOAD", "EVAL:FAIL", "EVAL:FAIL");
     assertThat(fixture.asyncAccesses.get()).isEqualTo(2);
     assertThat(fixture.cancellations.get()).isZero();
   }
@@ -175,7 +175,7 @@ class AccountCredentialAbuseRedisStoreTest {
       releaseHolder.countDown();
       assertThat(holder.get(2, TimeUnit.SECONDS)).isNotNull();
       assertThat(store.admit(fixture.policy, fixture.buckets, fixture.now)).isNotNull();
-      assertThat(fixture.calls).hasSize(14);
+      assertThat(fixture.calls).hasSize(12);
       assertThat(fixture.cancellations.get()).isZero();
     } finally {
       releaseHolder.countDown();
@@ -199,11 +199,11 @@ class AccountCredentialAbuseRedisStoreTest {
         };
     assertThat(store.admit(fixture.policy, fixture.buckets, fixture.now)).isNull();
     assertThat(fixture.nanos.get()).isLessThan(fixture.policy.maximumSignalSkew().toNanos());
-    assertThat(fixture.calls).hasSize(7);
+    assertThat(fixture.calls).hasSize(6);
     assertThat(fixture.cancellations.get()).isEqualTo(1);
     fixture.completion = AsyncFixture.IMMEDIATE;
     assertThat(store.admit(fixture.policy, fixture.buckets, fixture.now)).isNotNull();
-    assertThat(fixture.calls).hasSize(14);
+    assertThat(fixture.calls).hasSize(12);
   }
 
   @Test
@@ -221,7 +221,7 @@ class AccountCredentialAbuseRedisStoreTest {
       fixture.optionsHook = () -> {};
       fixture.asyncHook = () -> {};
       assertThat(store.admit(fixture.policy, fixture.buckets, fixture.now)).isNotNull();
-      assertThat(fixture.calls).hasSize(7);
+      assertThat(fixture.calls).hasSize(6);
     }
   }
 
@@ -248,7 +248,7 @@ class AccountCredentialAbuseRedisStoreTest {
           };
         };
     assertThat(store.admit(fixture.policy, fixture.buckets, fixture.now)).isNull();
-    assertThat(fixture.calls).hasSize(7);
+    assertThat(fixture.calls).hasSize(6);
     // The response completed within budget; no unknown in-flight mutation was left behind.
     assertThat(fixture.cancellations.get()).isZero();
     fixture.completion = AsyncFixture.IMMEDIATE;
@@ -295,7 +295,7 @@ class AccountCredentialAbuseRedisStoreTest {
       assertThat(fixture.calls).hasSize(failedCommand.equals("WHOAMI") ? 1 : 2);
       fixture.completion = AsyncFixture.IMMEDIATE;
       assertThat(store.admit(fixture.policy, fixture.buckets, fixture.now)).isNotNull();
-      assertThat(fixture.calls).hasSize(failedCommand.equals("WHOAMI") ? 8 : 9);
+      assertThat(fixture.calls).hasSize(failedCommand.equals("WHOAMI") ? 7 : 8);
     }
   }
 
@@ -317,7 +317,7 @@ class AccountCredentialAbuseRedisStoreTest {
       assertThat(fixture.cancellations.get()).isEqualTo(1);
       fixture.completion = AsyncFixture.IMMEDIATE;
       assertThat(store.admit(fixture.policy, fixture.buckets, fixture.now)).isNotNull();
-      assertThat(fixture.calls).hasSize(failedCommand.equals("WHOAMI") ? 8 : 9);
+      assertThat(fixture.calls).hasSize(failedCommand.equals("WHOAMI") ? 7 : 8);
     }
   }
 
@@ -340,8 +340,8 @@ class AccountCredentialAbuseRedisStoreTest {
     fixture.evaluations = 0;
     fixture.completion = AsyncFixture.IMMEDIATE;
     assertThat(store.admit(fixture.policy, fixture.buckets, fixture.now)).isNotNull();
-    assertThat(fixture.calls.subList(5, 12))
-        .containsExactly("WHOAMI", "LOAD", "EVAL:ADMIT", "LOAD", "EVAL:READ", "LOAD", "EVAL:READ");
+    assertThat(fixture.calls.subList(5, 11))
+        .containsExactly("WHOAMI", "LOAD", "EVAL:ADMIT", "LOAD", "EVAL:READ", "EVAL:READ");
   }
 
   @Test
@@ -381,7 +381,7 @@ class AccountCredentialAbuseRedisStoreTest {
     assertThat(fixture.cancellations.get()).isZero();
     fixture.evaluations = 0; // The next operation starts again at its pressure-script position.
     assertThat(store.admit(fixture.policy, fixture.buckets, fixture.now)).isNotNull();
-    assertThat(fixture.calls).hasSize(10);
+    assertThat(fixture.calls).hasSize(9);
   }
 
   private static void awaitTimedWait(Thread thread) throws InterruptedException {

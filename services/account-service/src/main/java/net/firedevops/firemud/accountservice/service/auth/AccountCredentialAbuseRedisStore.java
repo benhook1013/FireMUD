@@ -106,9 +106,12 @@ public final class AccountCredentialAbuseRedisStore
       attempt.remainingNanos();
       String principal = await(attempt.commands::aclWhoami, attempt, true);
       if (!AccountCredentialAbuseRedisScriptContribution.PRINCIPAL.equals(principal)) return null;
+      String pressureSha =
+          loadVerifiedScript(AccountCredentialAbuseRedisScriptContribution.ADMISSION_ID, attempt);
+      if (pressureSha == null) return null;
       long[] pressure =
-          script(
-              AccountCredentialAbuseRedisScriptContribution.ADMISSION_ID,
+          evaluate(
+              pressureSha,
               buckets.pressure(),
               "pressure-v1",
               policy,
@@ -117,9 +120,13 @@ public final class AccountCredentialAbuseRedisStore
               failure ? "FAIL" : "ADMIT",
               attempt);
       if (pressure == null) return null;
+      // Source and candidate use the same immutable script in this decision only.
+      String subjectSha =
+          loadVerifiedScript(AccountCredentialAbuseRedisScriptContribution.BUCKET_ID, attempt);
+      if (subjectSha == null) return null;
       long[] source =
-          script(
-              AccountCredentialAbuseRedisScriptContribution.BUCKET_ID,
+          evaluate(
+              subjectSha,
               buckets.source().redisKey(),
               buckets.source().collisionWitness(),
               policy,
@@ -129,8 +136,8 @@ public final class AccountCredentialAbuseRedisStore
               attempt);
       if (source == null) return null;
       long[] candidate =
-          script(
-              AccountCredentialAbuseRedisScriptContribution.BUCKET_ID,
+          evaluate(
+              subjectSha,
               buckets.candidate().redisKey(),
               buckets.candidate().collisionWitness(),
               policy,
@@ -155,16 +162,7 @@ public final class AccountCredentialAbuseRedisStore
     }
   }
 
-  private long[] script(
-      String id,
-      String key,
-      String witness,
-      AccountCredentialAbusePolicy policy,
-      AccountCredentialAbuseService.Buckets buckets,
-      Instant now,
-      String operation,
-      Attempt attempt)
-      throws Exception {
+  private String loadVerifiedScript(String id, Attempt attempt) throws Exception {
     RedisScriptDescriptor descriptor = catalog.require(id);
     byte[] source;
     try (InputStream input =
@@ -176,7 +174,19 @@ public final class AccountCredentialAbuseRedisStore
         || source.length > 32 * 1024
         || !digest("SHA-256", source).equals(descriptor.sha256())) return null;
     String sha = await(() -> attempt.commands.scriptLoad(source), attempt, true);
-    if (!digest("SHA-1", source).equals(sha)) return null;
+    return digest("SHA-1", source).equals(sha) ? sha : null;
+  }
+
+  private long[] evaluate(
+      String sha,
+      String key,
+      String witness,
+      AccountCredentialAbusePolicy policy,
+      AccountCredentialAbuseService.Buckets buckets,
+      Instant now,
+      String operation,
+      Attempt attempt)
+      throws Exception {
     byte[][] arguments = {
       ascii(now.toEpochMilli()),
       ascii(buckets.expiryEpochMillis()),
