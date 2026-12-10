@@ -3,6 +3,7 @@ package integration.net.firedevops.firemud.accountservice.repository;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.util.Properties;
+import java.util.UUID;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuanceRepository;
 import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
 import net.firedevops.firemud.test.TestContainerImages;
@@ -80,10 +81,20 @@ public final class AccountPostgresIntegrationFixture {
   }
 
   public DriverManagerDataSource dataSource(String schema) {
+    return dataSource(null, schema);
+  }
+
+  private DriverManagerDataSource dataSource(String database, String schema) {
     if (!started) {
       throw new IllegalStateException("The PostgreSQL test fixture has not started");
     }
     String url = container.getJdbcUrl();
+    if (database != null) {
+      int queryStart = url.indexOf('?');
+      int databaseEnd = queryStart < 0 ? url.length() : queryStart;
+      int databaseStart = url.lastIndexOf('/', databaseEnd - 1) + 1;
+      url = url.substring(0, databaseStart) + database + url.substring(databaseEnd);
+    }
     String username = container.getUsername();
     String password = container.getPassword();
     if (schema != null) {
@@ -102,6 +113,55 @@ public final class AccountPostgresIntegrationFixture {
     connectionProperties.setProperty("socketTimeout", "60");
     dataSource.setConnectionProperties(connectionProperties);
     return dataSource;
+  }
+
+  /** Creates a disposable database in this fixture's Testcontainers instance. */
+  public OwnedDatabase createDatabase() {
+    return createDatabase(null);
+  }
+
+  private OwnedDatabase createDatabase(String template) {
+    String name = "account_fixture_" + UUID.randomUUID().toString().replace("-", "");
+    var admin = new JdbcTemplate(dataSource());
+    admin.execute("CREATE DATABASE " + name + (template == null ? "" : " TEMPLATE " + template));
+    return new OwnedDatabase(name);
+  }
+
+  /** A fixture-owned database that may be frozen as an immutable clone source. */
+  public final class OwnedDatabase implements AutoCloseable {
+    private final String name;
+    private boolean sealed;
+    private boolean closed;
+
+    private OwnedDatabase(String name) {
+      this.name = name;
+    }
+
+    public DriverManagerDataSource dataSource(String schema) {
+      if (sealed || closed) throw new IllegalStateException("Fixture database is not writable");
+      return AccountPostgresIntegrationFixture.this.dataSource(name, schema);
+    }
+
+    public void sealAsTemplate() {
+      if (sealed || closed) throw new IllegalStateException("Fixture database is not writable");
+      new JdbcTemplate(AccountPostgresIntegrationFixture.this.dataSource())
+          .execute("ALTER DATABASE " + name + " ALLOW_CONNECTIONS false");
+      sealed = true;
+    }
+
+    public OwnedDatabase cloneDatabase() {
+      if (!sealed || closed) throw new IllegalStateException("Fixture template is unavailable");
+      return createDatabase(name);
+    }
+
+    @Override
+    public void close() {
+      if (!closed) {
+        new JdbcTemplate(AccountPostgresIntegrationFixture.this.dataSource())
+            .execute("DROP DATABASE " + name);
+        closed = true;
+      }
+    }
   }
 
   /** Reads and validates the live PostgreSQL settings required by durable commit confirmation. */

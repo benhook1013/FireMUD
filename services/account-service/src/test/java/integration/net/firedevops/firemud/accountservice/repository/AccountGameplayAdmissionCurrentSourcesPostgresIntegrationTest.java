@@ -2689,9 +2689,12 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     return newFixture(redisClient, migrationTarget, false);
   }
 
-  Fixture newCapacityPlayerEntitlementFixture(AccountGameplayDelegationRedisClient redisClient)
+  Fixture newCapacityPlayerEntitlementFixture(
+      AccountGameplayDelegationRedisClient redisClient,
+      DriverManagerDataSource migratedDataSource,
+      String schema)
       throws Exception {
-    return newFixture(redisClient, "latest", true, true);
+    return seedFixture(migratedDataSource, schema, redisClient, true, true, false);
   }
 
   private Fixture newFixture(
@@ -2722,6 +2725,13 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     if (schema.length() > 63) throw new IllegalStateException("Generated schema name is too long");
     runOwnedSchemas.add(schema);
     DriverManagerDataSource dataSource = postgres.dataSource(schema);
+    migrateFixture(dataSource, schema, migrationTarget);
+    return seedFixture(
+        dataSource, schema, redisClient, currentScope, capacityBootstrap, canonicalRoleBirth);
+  }
+
+  static void migrateFixture(
+      DriverManagerDataSource dataSource, String schema, String migrationTarget) {
     Flyway.configure()
         .dataSource(dataSource)
         .schemas(schema)
@@ -2731,6 +2741,16 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
         .target(migrationTarget)
         .load()
         .migrate();
+  }
+
+  private Fixture seedFixture(
+      DriverManagerDataSource dataSource,
+      String schema,
+      AccountGameplayDelegationRedisClient redisClient,
+      boolean currentScope,
+      boolean capacityBootstrap,
+      boolean canonicalRoleBirth)
+      throws Exception {
     DSLContext dsl =
         DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
     DataSourceTransactionManager manager = new DataSourceTransactionManager(dataSource);
