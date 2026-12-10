@@ -72,13 +72,16 @@ public final class StripeHostingWebhookVerifier {
     Event event =
         Webhook.constructEvent(
             rawPayload, signatureHeader, webhookSecret, Webhook.DEFAULT_TOLERANCE, clock);
+    if (event == null || event.getCreated() == null || event.getLivemode() == null) {
+      throw new IllegalArgumentException("Verified Stripe event lacks required envelope fields");
+    }
     return new VerifiedEvent(
         rawPayload,
         requiredEventValue(event.getId(), "event ID"),
         requiredEventValue(event.getType(), "event type"),
-        Objects.requireNonNull(event.getCreated(), "Stripe event creation time is required"),
+        event.getCreated(),
         event.getApiVersion(),
-        Objects.requireNonNull(event.getLivemode(), "Stripe event livemode is required"),
+        event.getLivemode(),
         receivedAt);
   }
 

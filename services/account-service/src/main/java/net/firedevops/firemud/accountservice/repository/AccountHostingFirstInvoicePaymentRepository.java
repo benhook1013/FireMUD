@@ -1446,7 +1446,9 @@ public final class AccountHostingFirstInvoicePaymentRepository {
               WHERE completed.subscription_id = invoice.subscription_id
             )
             AND (consent.request_id IS NULL OR intake.received_at < consent.consented_at
-              OR intake.provider_created_at_epoch_seconds <= floor(EXTRACT(EPOCH FROM consent.consented_at)))
+              OR intake.provider_created_at_epoch_seconds <= floor(EXTRACT(EPOCH FROM consent.consented_at))
+              OR btrim((payment.intent->'amount')::text, E' \t\r\n') IS DISTINCT FROM invoice.amount::text
+              OR btrim((payment.intent->'amount_received')::text, E' \t\r\n') IS DISTINCT FROM invoice.amount::text)
             """
             : """
             AND consent.request_id = ?

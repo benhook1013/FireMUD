@@ -281,7 +281,9 @@ public final class AccountCheckoutGatewayController {
   private static boolean isJsonContentType(String contentType) {
     if (contentType == null || contentType.isBlank()) return false;
     try {
-      return MediaType.APPLICATION_JSON.isCompatibleWith(MediaType.parseMediaType(contentType));
+      MediaType parsed = MediaType.parseMediaType(contentType);
+      return "application".equalsIgnoreCase(parsed.getType())
+          && "json".equalsIgnoreCase(parsed.getSubtype());
     } catch (RuntimeException malformed) {
       return false;
     }

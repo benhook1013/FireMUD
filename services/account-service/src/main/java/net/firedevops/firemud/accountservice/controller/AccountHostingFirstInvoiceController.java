@@ -6,6 +6,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
+import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountRestrictionRefused;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService.OriginalAccountBearerTimeRefused;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader;
@@ -157,6 +158,7 @@ public final class AccountHostingFirstInvoiceController {
   @ExceptionHandler({
     net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationException.class,
     OriginalAccountBearerTimeRefused.class,
+    AccountRestrictionRefused.class,
     AccountControlUiRegistryReader.RegistryRefusedException.class
   })
   public ResponseEntity<ErrorResponse> authenticationRefused() {
@@ -255,14 +257,26 @@ public final class AccountHostingFirstInvoiceController {
       @JsonDeserialize(using = LiteralConsentDeserializer.class) boolean acceptCharge) {}
 
   public static final class LiteralConsentDeserializer extends ValueDeserializer<Boolean> {
+    private static final Object CONSENT_READ = new Object();
+
     @Override
     public Boolean deserialize(JsonParser parser, DeserializationContext context) {
+      // These are top-level request DTOs. Track explicit consent once per document read.
+      if (context.getAttribute(CONSENT_READ) != null) {
+        return context.reportInputMismatch(Boolean.class, "acceptCharge must be supplied once");
+      }
+      context.setAttribute(CONSENT_READ, Boolean.TRUE);
       if (parser.currentToken() == JsonToken.VALUE_TRUE) {
         return true;
       }
       if (parser.currentToken() == JsonToken.VALUE_FALSE) {
         return false;
       }
+      return context.reportInputMismatch(Boolean.class, "acceptCharge must be a JSON boolean");
+    }
+
+    @Override
+    public Boolean getNullValue(DeserializationContext context) {
       return context.reportInputMismatch(Boolean.class, "acceptCharge must be a JSON boolean");
     }
   }

@@ -92,11 +92,13 @@ public sealed class AccountControlUiAccountAuthority permits AccountControlUiAut
     for (Category category :
         List.of(Category.ACCOUNT_SECURITY_LOCK, Category.PLATFORM_ACCESS_BAN)) {
       var restriction = restrictions.readCurrent(authenticatedAccountId, category);
-      if (!authenticatedAccountId.equals(restriction.accountUuid())
-          || restriction.category() != category
-          || restriction.state() != RestrictionState.NONRESTRICTED) {
+      if (restriction == null
+          || !authenticatedAccountId.equals(restriction.accountUuid())
+          || restriction.category() != category) {
         throw unavailable();
       }
+      if (restriction.state() == RestrictionState.RESTRICTED) throw new AccountRestrictionRefused();
+      if (restriction.state() != RestrictionState.NONRESTRICTED) throw unavailable();
       restrictionEvidence.add(
           Map.of(
               "category", category.name(),
@@ -265,6 +267,14 @@ public sealed class AccountControlUiAccountAuthority permits AccountControlUiAut
         throw unavailable();
       }
     });
+  }
+
+  public static final class AccountRestrictionRefused extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    private AccountRestrictionRefused() {
+      super("Current Account access restriction refuses this credential");
+    }
   }
 
   private static IllegalStateException unavailable() {
