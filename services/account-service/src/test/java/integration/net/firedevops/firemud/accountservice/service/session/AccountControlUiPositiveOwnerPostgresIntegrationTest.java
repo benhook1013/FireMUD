@@ -1005,9 +1005,17 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
                       account.getEmail(),
                       "fifth-wrong-secret",
                       otpRequest.callerContextId(),
-                      new SourceContext("192.0.2.10"))))
+                      new SourceContext("198.51.100.20"))))
           .isInstanceOf(AccountControlUiIssuanceService.IdempotencyConflictException.class);
-      assertThatThrownBy(() -> issuance.issueAccount(otpRequest))
+      assertThatThrownBy(
+              () ->
+                  issuance.issueAccount(
+                      new AccountControlUiIssuanceService.AccountSignInRequest(
+                          otpRequest.requestId(),
+                          otpRequest.email(),
+                          otpRequest.secret(),
+                          otpRequest.callerContextId(),
+                          new SourceContext("203.0.113.30"))))
           .isInstanceOf(AccountControlUiIssuanceService.IdempotencyConflictException.class);
       assertThat(f.<Integer>tx(() -> operations.countReplayFailures(otpOperation))).isEqualTo(5);
     }
