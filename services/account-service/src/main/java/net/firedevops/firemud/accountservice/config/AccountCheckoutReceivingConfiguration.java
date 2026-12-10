@@ -61,6 +61,7 @@ import org.springframework.core.env.Environment;
 import org.springframework.core.env.Profiles;
 import org.springframework.grpc.server.GlobalServerInterceptor;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.web.servlet.handler.MappedInterceptor;
 
 /**
  * Real registered receiving under explicitly isolated inputs only. No provider, policy, key,
@@ -303,6 +304,13 @@ public class AccountCheckoutReceivingConfiguration {
       HttpAuthProperties properties,
       AccountControlUiActorService actors) {
     return new AccountCheckoutHttpAuthInterceptor(jwt, properties, actors);
+  }
+
+  /** The isolated legacy-login refusal does not depend on the shared auth include paths. */
+  @Bean
+  MappedInterceptor accountCheckoutLegacyLoginFence(
+      @Qualifier("accountCheckoutHttpAuthentication") HttpJwtAuthInterceptor interceptor) {
+    return new MappedInterceptor(new String[] {"/auth/login"}, interceptor);
   }
 
   @Bean

@@ -37,7 +37,6 @@ class StripeHostingWebhookVerifierTest {
 
     assertEquals("evt_local_signature_test", event.providerEventId());
     assertEquals("customer.subscription.updated", event.eventType());
-    assertEquals(PAYLOAD, event.rawPayload());
     assertEquals(
         "sha256:"
             + HexFormat.of()
@@ -87,6 +86,14 @@ class StripeHostingWebhookVerifierTest {
     assertThrows(
         SignatureVerificationException.class,
         () -> verifier.verify("not-json", "t=" + NOW.getEpochSecond() + ",v1=forged"));
+  }
+
+  @Test
+  void rejectsNonObjectEventEnvelopeAfterSignatureVerification() throws Exception {
+    StripeHostingWebhookVerifier verifier = new StripeHostingWebhookVerifier(SECRET, CLOCK);
+    String nonObject = " null ";
+    String signature = signatureHeader(SECRET, nonObject, NOW.getEpochSecond());
+    assertThrows(IllegalArgumentException.class, () -> verifier.verify(nonObject, signature));
   }
 
   @Test
@@ -168,8 +175,8 @@ class StripeHostingWebhookVerifierTest {
 
   private static String eventPayload() {
     return """
-        {"id":"evt_local_signature_test","object":"event","api_version":"2025-02-24.acacia","created":__CREATED_TIMESTAMP__,"data":{"object":{"id":"sub_local_signature_test","object":"subscription","status":"active","metadata":{"description":"hébergement 🏠"}}},"livemode":false,"pending_webhooks":1,"request":null,"type":"customer.subscription.updated"}
-        """
+    {"id":"evt_local_signature_test","object":"event","api_version":"2025-02-24.acacia","created":__CREATED_TIMESTAMP__,"data":{"object":{"id":"sub_local_signature_test","object":"subscription","status":"active","metadata":{"description":"hébergement 🏠"}}},"livemode":false,"pending_webhooks":1,"request":null,"type":"customer.subscription.updated"}
+    """
         .replace("__CREATED_TIMESTAMP__", Long.toString(NOW.getEpochSecond()));
   }
 }

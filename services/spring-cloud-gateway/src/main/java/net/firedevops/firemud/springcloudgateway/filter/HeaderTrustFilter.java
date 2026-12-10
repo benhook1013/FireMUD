@@ -57,11 +57,33 @@ public final class HeaderTrustFilter implements WebFilter, Ordered {
 
   private final CidrSet trustedForwardedProxies;
   private final TcpProxyTrustPolicy tcpProxyTrustPolicy;
+  private final boolean isolatedCheckoutLogin;
 
   @Autowired
   public HeaderTrustFilter(
+      GatewayHeaderTrustProperties properties,
+      TcpProxyTrustPolicy tcpProxyTrustPolicy,
+      org.springframework.core.env.Environment environment) {
+    this(
+        properties,
+        tcpProxyTrustPolicy,
+        environment.acceptsProfiles(
+                org.springframework.core.env.Profiles.of("isolated-checkout-receiving"))
+            && environment.getProperty(
+                "firemud.account.checkout-receiving.enabled", Boolean.class, false));
+  }
+
+  public HeaderTrustFilter(
       GatewayHeaderTrustProperties properties, TcpProxyTrustPolicy tcpProxyTrustPolicy) {
+    this(properties, tcpProxyTrustPolicy, false);
+  }
+
+  public HeaderTrustFilter(
+      GatewayHeaderTrustProperties properties,
+      TcpProxyTrustPolicy tcpProxyTrustPolicy,
+      boolean isolatedCheckoutLogin) {
     Objects.requireNonNull(properties);
+    this.isolatedCheckoutLogin = isolatedCheckoutLogin;
     this.tcpProxyTrustPolicy = Objects.requireNonNull(tcpProxyTrustPolicy);
     this.trustedForwardedProxies =
         new CidrSet(properties.getForwardedClientIp().getTrustedProxyCidrs());
@@ -74,7 +96,8 @@ public final class HeaderTrustFilter implements WebFilter, Ordered {
     boolean isGameplayRoute = GameplayRouteClassifier.classify(path).gameplayRoute();
     boolean isSessionRoute = isGameplayRoute || GameplayRouteClassifier.sessionApiRoute(path);
     boolean dedicatedTcpProxyListener = tcpProxyTrustPolicy.isDedicatedListenerRequest(exchange);
-    boolean directAccountLogin = isDirectAccountLogin(exchange, dedicatedTcpProxyListener);
+    boolean directAccountLogin =
+        isolatedCheckoutLogin && isDirectAccountLogin(exchange, dedicatedTcpProxyListener);
     InetAddress remoteAddress =
         directAccountLogin
             ? socketPeerInetAddress(exchange.getRequest())
@@ -92,6 +115,11 @@ public final class HeaderTrustFilter implements WebFilter, Ordered {
     String canonicalClientIp;
     if (directAccountLogin) {
       canonicalClientIp = canonicalSocketPeer(remoteAddress);
+      if (canonicalClientIp == null) {
+        exchange.getResponse().setStatusCode(HttpStatus.SERVICE_UNAVAILABLE);
+        exchange.getResponse().getHeaders().setCacheControl("no-store");
+        return exchange.getResponse().setComplete();
+      }
     } else if (trustedTcpProxy && isSessionRoute) {
       canonicalClientIp = CidrBlock.normalizeIpLiteral(incomingProxyClientIp);
     } else {
@@ -149,42 +177,38 @@ public final class HeaderTrustFilter implements WebFilter, Ordered {
     ServerWebExchange mutated =
         exchange
             .mutate()
-            .request(
-                request ->
-                    request.headers(
-                        headers -> {
-                          stripGatewayOwnedHeaders(headers, isGameplayRoute);
+            .request(request ->
+                request.headers(headers -> {
+                  stripGatewayOwnedHeaders(headers, isGameplayRoute);
 
-                          if (canonicalLocale != null) {
-                            headers.set(HDR_FIREMUD_LOCALE, canonicalLocale);
-                          }
+                  if (canonicalLocale != null) {
+                    headers.set(HDR_FIREMUD_LOCALE, canonicalLocale);
+                  }
 
-                          if (canonicalClientIp != null) {
-                            headers.set(HDR_CLIENT_IP, canonicalClientIp);
-                          }
+                  if (canonicalClientIp != null) {
+                    headers.set(HDR_CLIENT_IP, canonicalClientIp);
+                  }
 
-                          if (trustedTcpProxy) {
-                            if (incomingProxyConnectionId != null
-                                && !incomingProxyConnectionId.isBlank()) {
-                              headers.set(HDR_PROXY_CONNECTION_ID, incomingProxyConnectionId);
-                            }
-                            if (incomingProxyGameInstanceId != null
-                                && !incomingProxyGameInstanceId.isBlank()) {
-                              headers.set(HDR_GAME_INSTANCE_ID, incomingProxyGameInstanceId);
-                            }
-                            if (incomingProxyTenantId != null && !incomingProxyTenantId.isBlank()) {
-                              headers.set(HDR_TENANT_ID, incomingProxyTenantId);
-                            }
-                            if (isSessionRoute) {
-                              if (canonicalRoutingBundle != null) {
-                                headers.set(HDR_WORLD_SLUG, canonicalRoutingBundle.worldSlug());
-                                headers.set(HDR_REALM_SLUG, canonicalRoutingBundle.realmSlug());
-                                headers.set(
-                                    HDR_POINTER_VERSION, canonicalRoutingBundle.pointerVersion());
-                              }
-                            }
-                          }
-                        }))
+                  if (trustedTcpProxy) {
+                    if (incomingProxyConnectionId != null && !incomingProxyConnectionId.isBlank()) {
+                      headers.set(HDR_PROXY_CONNECTION_ID, incomingProxyConnectionId);
+                    }
+                    if (incomingProxyGameInstanceId != null
+                        && !incomingProxyGameInstanceId.isBlank()) {
+                      headers.set(HDR_GAME_INSTANCE_ID, incomingProxyGameInstanceId);
+                    }
+                    if (incomingProxyTenantId != null && !incomingProxyTenantId.isBlank()) {
+                      headers.set(HDR_TENANT_ID, incomingProxyTenantId);
+                    }
+                    if (isSessionRoute) {
+                      if (canonicalRoutingBundle != null) {
+                        headers.set(HDR_WORLD_SLUG, canonicalRoutingBundle.worldSlug());
+                        headers.set(HDR_REALM_SLUG, canonicalRoutingBundle.realmSlug());
+                        headers.set(HDR_POINTER_VERSION, canonicalRoutingBundle.pointerVersion());
+                      }
+                    }
+                  }
+                }))
             .build();
 
     return chain.filter(mutated);
@@ -272,9 +296,8 @@ public final class HeaderTrustFilter implements WebFilter, Ordered {
     List.copyOf(headers.headerNames()).stream()
         .filter(
             name -> name.regionMatches(true, 0, HDR_FIREMUD_PREFIX, 0, HDR_FIREMUD_PREFIX.length()))
-        .filter(
-            name ->
-                !preserveGameplayConnectTokenCarrier || !name.equalsIgnoreCase(HDR_CONNECT_TOKEN))
+        .filter(name ->
+            !preserveGameplayConnectTokenCarrier || !name.equalsIgnoreCase(HDR_CONNECT_TOKEN))
         .forEach(headers::remove);
 
     headers.remove(HDR_CLIENT_IP);

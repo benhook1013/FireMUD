@@ -56,6 +56,8 @@ tasks.named("generateTestFixturesProto") {
 
 dependencies {
     annotationProcessor(libs.spring.boot.configuration.processor)
+    // Resolve the annotations declared provided/optional by the pinned jOOQ API during analysis.
+    compileOnly(libs.jetbrains.annotations)
     implementation("com.fasterxml.jackson.core:jackson-databind")
     implementation(libs.spring.boot.starter.websocket)
     implementation(project(":common-saga"))
@@ -219,18 +221,20 @@ val gameSessionClassesProofJar by tasks.registering(Jar::class) {
         include("redis/scripts/game-session-original-new-candidate-close.json")
         include("redis/lua/game-session-original-new-final-admission.lua")
         include("redis/scripts/game-session-original-new-final-admission.json")
+        include("redis/lua/game-session-region-transfer-receipt.lua")
+        include("redis/scripts/game-session-region-transfer-receipt.json")
     }
     from("src/main/resources") {
         include("redis/lua/game-session-region-lease-acquire.lua")
         include("redis/scripts/game-session-region-lease-acquire.json")
+        include("redis/lua/game-session-region-lease-acquire-bounded.lua")
+        include("redis/scripts/game-session-region-lease-acquire-bounded.json")
         include("redis/lua/game-session-region-lease-renew.lua")
         include("redis/scripts/game-session-region-lease-renew.json")
         include("redis/lua/game-session-region-lease-read.lua")
         include("redis/scripts/game-session-region-lease-read.json")
         include("redis/lua/game-session-region-timeline-initialize.lua")
-        include("redis/lua/game-session-region-timeline-initialize-v2.lua")
         include("redis/scripts/game-session-region-timeline-initialize.json")
-        include("redis/scripts/game-session-region-timeline-initialize-v2.json")
         include("redis/lua/game-session-region-session-binding-bridge.lua")
         include("redis/scripts/game-session-region-session-binding-bridge.json")
     }

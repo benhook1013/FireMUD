@@ -1,5 +1,6 @@
 package net.firedevops.firemud.accountservice.client;
 
+import com.google.gson.JsonParseException;
 import com.stripe.exception.SignatureVerificationException;
 import com.stripe.model.Event;
 import com.stripe.net.Webhook;
@@ -69,16 +70,28 @@ public final class StripeHostingWebhookVerifier {
       throw new SignatureVerificationException(
           "Malformed Stripe signature header", signatureHeader);
     }
-    Event event =
-        Webhook.constructEvent(
-            rawPayload, signatureHeader, webhookSecret, Webhook.DEFAULT_TOLERANCE, clock);
+    if (!rawPayload.stripLeading().startsWith("{")) {
+      throw new IllegalArgumentException("Verified Stripe event must be a JSON object");
+    }
+    Event event;
+    try {
+      event =
+          Webhook.constructEvent(
+              rawPayload, signatureHeader, webhookSecret, Webhook.DEFAULT_TOLERANCE, clock);
+    } catch (JsonParseException malformed) {
+      // The authenticated payload is invalid. Do not expose parser or payload details.
+      throw new IllegalArgumentException("Verified Stripe event must be valid JSON");
+    }
+    if (event == null || event.getCreated() == null || event.getLivemode() == null) {
+      throw new IllegalArgumentException("Verified Stripe event lacks required envelope fields");
+    }
     return new VerifiedEvent(
         rawPayload,
         requiredEventValue(event.getId(), "event ID"),
         requiredEventValue(event.getType(), "event type"),
-        Objects.requireNonNull(event.getCreated(), "Stripe event creation time is required"),
+        event.getCreated(),
         event.getApiVersion(),
-        Objects.requireNonNull(event.getLivemode(), "Stripe event livemode is required"),
+        event.getLivemode(),
         receivedAt);
   }
 
@@ -106,8 +119,8 @@ public final class StripeHostingWebhookVerifier {
    * parsing a provider object does not authorize any Account lifecycle transition.
    */
   public static final class VerifiedEvent {
-    private final String rawPayload;
     private final String payloadSha256;
+    private final StripeVerifiedPaymentIntent successfulPaymentIntent;
     private final String providerEventId;
     private final String eventType;
     private final long eventCreatedAtEpochSeconds;
@@ -123,18 +136,21 @@ public final class StripeHostingWebhookVerifier {
         String providerApiVersion,
         boolean livemode,
         Instant receivedAt) {
-      this.rawPayload = Objects.requireNonNull(rawPayload, "raw payload is required");
       this.payloadSha256 = sha256(rawPayload);
       this.providerEventId = Objects.requireNonNull(providerEventId, "event ID is required");
       this.eventType = Objects.requireNonNull(eventType, "event type is required");
+      this.successfulPaymentIntent =
+          "payment_intent.succeeded".equals(eventType)
+              ? StripeVerifiedPaymentIntent.fromVerifiedPayload(rawPayload)
+              : null;
       this.eventCreatedAtEpochSeconds = eventCreatedAtEpochSeconds;
       this.providerApiVersion = providerApiVersion;
       this.livemode = livemode;
       this.receivedAt = Objects.requireNonNull(receivedAt, "received timestamp is required");
     }
 
-    public String rawPayload() {
-      return rawPayload;
+    public StripeVerifiedPaymentIntent successfulPaymentIntent() {
+      return successfulPaymentIntent;
     }
 
     public String payloadSha256() {

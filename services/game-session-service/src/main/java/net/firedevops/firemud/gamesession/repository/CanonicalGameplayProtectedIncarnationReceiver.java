@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import io.grpc.Deadline;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
@@ -10,6 +11,7 @@ import java.security.SecureRandom;
 import java.security.Signature;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -21,6 +23,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -41,7 +44,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
   private static final String INITIAL_OBSERVATION_SCHEMA =
       "firemud.gs.protected-initial-account-barrier-read/v1";
   private static final String REGION_OWNER_TRANSFER_OBSERVATION_SCHEMA =
-      "firemud.gs.protected-region-owner-transfer-read/v1";
+      "firemud.gs.protected-region-owner-transfer-read/v2";
   private static final String INCARNATION_BINDING_SCHEMA =
       "firemud.gs.protected-incarnation-binding/v1";
   private static final Pattern KEY_ID = Pattern.compile("[A-Za-z0-9_-]{1,64}");
@@ -241,11 +244,28 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
    * Reads a separate INITIAL original-attempt context under the same trusted signature verifier.
    */
   VerifiedIncarnation observeForInitialAccountBarrier(UUID originalRequestId) {
-    requireNoAmbientTransaction();
+    return observeForInitialAccountBarrier(originalRequestId, null);
+  }
+
+  boolean isObservationWallWindowInvalid(long issuedAtEpochMillis, long expiresAtEpochMillis) {
+    long now = clock.millis();
+    return now < issuedAtEpochMillis || now >= expiresAtEpochMillis;
+  }
+
+  VerifiedIncarnation observeForInitialAccountBarrier(
+      UUID originalRequestId, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    requireNoAmbientTransaction(OwnerKind.INITIAL_ACCOUNT_BARRIER, budget);
     requireNonNil(originalRequestId, "originalRequestId");
     requireAvailable(OwnerKind.INITIAL_ACCOUNT_BARRIER);
-    CurrentContext before = loadInitialCurrentContext(originalRequestId);
-    return observeCurrentContext(before, () -> loadInitialCurrentContext(originalRequestId));
+    if (budget != null) budget.check();
+    CurrentContext before = loadInitialCurrentContext(originalRequestId, budget);
+    return observeCurrentContext(
+        before,
+        () -> {
+          if (budget != null) budget.check();
+          return loadInitialCurrentContext(originalRequestId, budget);
+        },
+        budget);
   }
 
   /**
@@ -280,44 +300,58 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     requireNoAmbientTransaction();
     requireAvailable(OwnerKind.REGION_OWNER_TRANSFER);
-    long absoluteDeadlineMillis = budget.absoluteDeadlineMillis();
     CurrentContext before =
-        loadRegionOwnerTransferCurrentContext(transferId, targetOrdinal, absoluteDeadlineMillis);
+        loadRegionOwnerTransferCurrentContext(transferId, targetOrdinal, budget);
     budget.check();
     return observeCurrentContext(
         before,
         () -> {
           budget.check();
-          return loadRegionOwnerTransferCurrentContext(
-              transferId, targetOrdinal, absoluteDeadlineMillis);
+          return loadRegionOwnerTransferCurrentContext(transferId, targetOrdinal, budget);
         },
-        absoluteDeadlineMillis);
+        budget);
   }
 
   private VerifiedIncarnation observeCurrentContext(
       CurrentContext before, java.util.function.Supplier<CurrentContext> reload) {
-    return observeCurrentContext(before, reload, Long.MAX_VALUE);
+    return observeCurrentContext(before, reload, null);
   }
 
   private VerifiedIncarnation observeCurrentContext(
       CurrentContext before,
       java.util.function.Supplier<CurrentContext> reload,
-      long absoluteDeadlineMillis) {
-    long issuedAt = clock.millis();
-    if (issuedAt <= 0L || absoluteDeadlineMillis <= issuedAt) {
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    long ttlMillis = trustedConfiguration.observationTtlMillis();
+    // Anchor the observation lifetime on the admitted operation ticker before reading the wall.
+    var bounded =
+        budget == null ? null : budget.deadline().withElapsedLimit(Duration.ofMillis(ttlMillis));
+    // Use one wall sample for both the encoded interval and the earlier monotonic cutoff.
+    // A later wall-clock step cannot extend the lifetime of this observation.
+    var wallProjection = bounded == null ? null : bounded.sampleWallProjection(clock);
+    Deadline observationDeadline =
+        wallProjection == null
+            ? Deadline.after(ttlMillis, TimeUnit.MILLISECONDS)
+            : wallProjection.conservative().toGrpcDeadline();
+    long issuedAt =
+        wallProjection == null ? clock.millis() : wallProjection.instant().toEpochMilli();
+    if (issuedAt <= 0L) {
       throw new ObservationUnavailableException("Protected observation clock is unavailable");
     }
     long expiresAt;
     try {
-      expiresAt =
-          Math.addExact(
-              issuedAt,
-              before.ownerKind() == OwnerKind.REGION_OWNER_TRANSFER
-                  ? Math.min(
-                      trustedConfiguration.observationTtlMillis(),
-                      absoluteDeadlineMillis - issuedAt)
-                  : trustedConfiguration.observationTtlMillis());
-    } catch (ArithmeticException overflow) {
+      expiresAt = Math.addExact(issuedAt, ttlMillis);
+      if (wallProjection != null) {
+        expiresAt =
+            Math.min(
+                expiresAt,
+                wallProjection
+                    .conservative()
+                    .toEpochCutoff(Clock.fixed(wallProjection.instant(), ZoneOffset.UTC)));
+      }
+    } catch (ArithmeticException | IllegalStateException invalid) {
+      throw new ObservationUnavailableException("Protected observation time window is invalid");
+    }
+    if (expiresAt <= issuedAt) {
       throw new ObservationUnavailableException("Protected observation time window is invalid");
     }
     byte[] nonceBytes = new byte[32];
@@ -335,7 +369,11 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
             trustedConfiguration.coordOpsRoAclDigest(),
             trustedConfiguration.coordRedisConfigObservedDigest());
 
-    requireNoAmbientTransaction();
+    requireNoAmbientTransaction(before.ownerKind(), budget);
+    if (budget != null) budget.check();
+    if (clock.millis() >= expiresAt || observationDeadline.isExpired()) {
+      throw new ObservationUnavailableException("Protected observation deadline expired");
+    }
     SignedObservation signed;
     try {
       signed = observationChannel.observe(request);
@@ -344,11 +382,22 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     } catch (RuntimeException unavailable) {
       throw new ObservationUnavailableException("Protected observation source is unavailable");
     }
-    requireNoAmbientTransaction();
+    long receivedAt = clock.millis();
+    requireNoAmbientTransaction(before.ownerKind(), budget);
     if (signed == null) {
       throw new ObservationUnavailableException("Protected observation source returned no bytes");
     }
     VerifiedPayload payload = verifyObservation(signed, request, before);
+    long verifiedAt = clock.millis();
+    if (budget != null) budget.check();
+    if (receivedAt < issuedAt
+        || receivedAt >= expiresAt
+        || verifiedAt < issuedAt
+        || verifiedAt >= expiresAt
+        || payload.observedAtEpochMillis() > receivedAt
+        || observationDeadline.isExpired()) {
+      throw new ObservationRejectedException("Protected observation is expired or out of window");
+    }
     CurrentContext after = reload.get();
     if (!before.equals(after)) {
       throw new ObservationRejectedException("Protected observation owner context changed");
@@ -356,6 +405,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     long now = clock.millis();
     if (now < issuedAt
         || now >= expiresAt
+        || observationDeadline.isExpired()
         || payload.observedAtEpochMillis() < issuedAt
         || payload.observedAtEpochMillis() > now
         || payload.expiresAtEpochMillis() != expiresAt) {
@@ -369,6 +419,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
         issuedAt,
         payload.observedAtEpochMillis(),
         expiresAt,
+        observationDeadline,
         payload.payloadDigest(),
         incarnationDigest(trustedConfiguration));
   }
@@ -448,12 +499,17 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
         null);
   }
 
-  private CurrentContext loadInitialCurrentContext(UUID originalRequestId) {
-    requireNoAmbientTransaction();
+  private CurrentContext loadInitialCurrentContext(
+      UUID originalRequestId, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    if (budget == null) requireNoAmbientTransaction();
+    if (budget != null) budget.check();
     CanonicalGameplayAccountInitialBarrierInitializerRepository.InitialObservationContext context =
-        initialRepository.readCurrentObservationContext(originalRequestId);
+        (budget == null ? initialRepository : initialRepository.forBudget(budget))
+            .readCurrentObservationContext(originalRequestId);
     CanonicalGameplayTenantGameplayTagRepository.Assignment assignment =
-        tenantTagRepository.assignmentForInitialBarrierTarget(originalRequestId);
+        (budget == null ? tenantTagRepository : tenantTagRepository.forCapacityExecution(budget))
+            .existingAssignmentForInitialBarrierTarget(originalRequestId);
+    if (budget != null) budget.check();
     CanonicalGameplayAccountInitialBarrierKey.forTarget(
         assignment, context.initializerId(), context.originalRequestId());
     if (!assignment.isInitialBarrierTarget()
@@ -491,18 +547,19 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
   }
 
   private CurrentContext loadRegionOwnerTransferCurrentContext(
-      UUID transferId, long targetOrdinal, long deadline) {
+      UUID transferId,
+      long targetOrdinal,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     requireNoAmbientTransaction();
     CanonicalGameplayRegionOwnerTransferObservationSource.Context context =
-        regionOwnerTransferSource.readCurrent(transferId, targetOrdinal, deadline);
+        regionOwnerTransferSource.readCurrent(transferId, targetOrdinal, budget);
     if (context == null
         || !transferId.equals(context.transferId())
         || targetOrdinal != context.targetOrdinal()) {
       throw new ObservationRejectedException("Protected transfer observation source differs");
     }
     CanonicalGameplayTenantGameplayTagRepository.Assignment assignment =
-        regionOwnerTransferSource.readAssignment(
-            context.transitionId(), tenantTagRepository, deadline);
+        regionOwnerTransferSource.readAssignment(context, tenantTagRepository, budget);
     if (assignment == null
         || !assignment.isBindingTransition()
         || !context.transitionId().equals(assignment.transitionId())
@@ -630,10 +687,9 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
       requireText(owner, "transferIntentDigest", transfer.transferIntentDigest());
       requireText(owner, "frozenSourceDigest", transfer.frozenSourceDigest());
       requireText(owner, "oldRegionOwnerId", transfer.oldRegionOwnerId());
-      if (requiredPositiveLong(owner, "oldRegionOwnerFence") != transfer.oldRegionOwnerFence()
-          || requiredPositiveLong(owner, "regionEpoch") != transfer.regionEpoch()) {
-        throw new ObservationRejectedException("Protected transfer owner fence or epoch differs");
-      }
+      // The source context already enforces positive int64; match its canonical decimal exactly.
+      requireText(owner, "oldRegionOwnerFence", Long.toString(transfer.oldRegionOwnerFence()));
+      requireText(owner, "regionEpoch", Long.toString(transfer.regionEpoch()));
       requireText(owner, "gameInstanceId", transfer.gameInstanceId().toString());
       requireText(owner, "regionId", transfer.regionId().toString());
       requireText(owner, "transitionId", transfer.transitionId().toString());
@@ -719,6 +775,17 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     List<String> sorted = new ArrayList<>(nodes);
     Collections.sort(sorted);
     return sorted.equals(nodes);
+  }
+
+  private void requireNoAmbientTransaction(
+      OwnerKind ownerKind, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    if (budget != null
+        && ownerKind == OwnerKind.INITIAL_ACCOUNT_BARRIER
+        && initialRepository != null) {
+      initialRepository.requireNoAmbientSpringTransaction();
+    } else {
+      requireNoAmbientTransaction();
+    }
   }
 
   private void requireNoAmbientTransaction() {
@@ -1226,6 +1293,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     private final long issuedAtEpochMillis;
     private final long observedAtEpochMillis;
     private final long expiresAtEpochMillis;
+    private final Deadline observationDeadline;
     private final String payloadDigest;
     private final String incarnationDigest;
 
@@ -1237,6 +1305,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
         long issuedAtEpochMillis,
         long observedAtEpochMillis,
         long expiresAtEpochMillis,
+        Deadline observationDeadline,
         String payloadDigest,
         String incarnationDigest) {
       this.context = Objects.requireNonNull(context);
@@ -1246,6 +1315,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
       this.issuedAtEpochMillis = issuedAtEpochMillis;
       this.observedAtEpochMillis = observedAtEpochMillis;
       this.expiresAtEpochMillis = expiresAtEpochMillis;
+      this.observationDeadline = Objects.requireNonNull(observationDeadline);
       this.payloadDigest = Objects.requireNonNull(payloadDigest);
       this.incarnationDigest = Objects.requireNonNull(incarnationDigest);
     }
@@ -1358,6 +1428,10 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
       return expiresAtEpochMillis;
     }
 
+    Deadline observationDeadline() {
+      return observationDeadline;
+    }
+
     String payloadDigest() {
       return payloadDigest;
     }
@@ -1370,6 +1444,10 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
   static final class ObservationUnavailableException extends RuntimeException {
     ObservationUnavailableException(String message) {
       super(message);
+    }
+
+    ObservationUnavailableException(String message, Throwable cause) {
+      super(message, cause);
     }
   }
 

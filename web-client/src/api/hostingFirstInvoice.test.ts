@@ -29,7 +29,6 @@ describe('first-invoice owner API', () => {
     const authenticated = vi.fn().mockResolvedValue(
       Response.json({
         status: 'AUTHORIZED_NOT_CONFIRMED',
-        clientSecret: null,
       })
     );
     const client = createFirstInvoiceClient(
@@ -179,9 +178,23 @@ describe('first-invoice owner API', () => {
       authenticated
     );
 
-    await expect(client.read(subscriptionId)).rejects.toEqual(
-      new FirstInvoiceError(401, 'AUTH_INVALID_CREDENTIALS')
-    );
+    const confirmationRequestId = '55555555-5555-4555-8555-555555555555';
+    await expect(
+      client.reauthenticate(subscriptionId, {
+        requestId: '44444444-4444-4444-8444-444444444444',
+        confirmationRequestId,
+        billingBinding: {
+          originalRequestId: confirmationRequestId,
+          expectedRowVersion: invoice.expectedRowVersion,
+          expectedAuthorizationVersion: 0,
+          acceptedTupleDigest: invoice.tupleDigest,
+          invoiceExpiresAt: invoice.expiresAt,
+          authorizationPurpose: 'INITIAL_CONFIRMATION',
+        },
+        email: 'owner@example.com',
+        secret: 'test-secret',
+      })
+    ).rejects.toEqual(new FirstInvoiceError(401, 'AUTH_INVALID_CREDENTIALS'));
   });
 
   it('refuses another intent secret, secret on non-action status, and unknown status', async () => {
@@ -191,6 +204,7 @@ describe('first-invoice owner API', () => {
       authenticated
     );
     for (const handoff of [
+      { status: 'requires_action' },
       { status: 'requires_action', clientSecret: 'pi_other_secret_private' },
       { status: 'succeeded', clientSecret: 'pi_existing_secret_private' },
       { status: 'canceled', clientSecret: null },
@@ -279,6 +293,25 @@ describe('first-invoice owner API', () => {
       preRowOriginalRequestId: null,
     });
   });
+
+  it.each(['RECONCILING', 'OPERATOR_RECONCILIATION_REQUIRED'] as const)(
+    'retains read-only owner state %s',
+    async (state) => {
+      const authenticated = vi
+        .fn()
+        .mockResolvedValue(Response.json({ ...invoice, state }));
+      const client = createFirstInvoiceClient(
+        'https://game.example',
+        authenticated
+      );
+
+      await expect(client.read(subscriptionId)).resolves.toMatchObject({
+        state,
+        preRowOriginalRequestId: null,
+      });
+      expect(authenticated).toHaveBeenCalledTimes(1);
+    }
+  );
 
   it('compares all consent-bearing display fields and row version', () => {
     expect(sameCharge(invoice, { ...invoice })).toBe(true);

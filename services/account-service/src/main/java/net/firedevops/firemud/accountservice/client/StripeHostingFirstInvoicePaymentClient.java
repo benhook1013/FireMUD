@@ -9,11 +9,14 @@ import com.stripe.net.RequestOptions;
 import com.stripe.param.InvoiceRetrieveParams;
 import com.stripe.param.PaymentIntentConfirmParams;
 import java.time.Clock;
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimBearerBudgetRefused;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimTransportBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.CommandClaim;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ProviderDispatch;
@@ -23,22 +26,27 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 public final class StripeHostingFirstInvoicePaymentClient {
   private final StripeClient stripe;
   private final Clock clock;
+  private final StripeHostingSubscriptionObserver subscriptionObserver;
   private final RequestOptions options;
-  private final Duration exchangeBudget;
+  private final Duration claimSafetyMargin;
 
   @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
       justification =
-          "Private injected SDK transport remains owner-composed; copying it would discard the configured provider transport.")
+          "Private injected SDK transport remains owner-composed; copying it would discard the"
+              + " configured provider transport.")
   public StripeHostingFirstInvoicePaymentClient(
       StripeClient stripe, Clock clock, Duration connect, Duration read) {
     this.stripe = Objects.requireNonNull(stripe);
     this.clock = Objects.requireNonNull(clock);
-    this.exchangeBudget = read;
+    subscriptionObserver = new StripeHostingSubscriptionObserver(stripe, clock, connect, read);
+    int connectMillis = timeout(connect);
+    int readMillis = timeout(read);
+    claimSafetyMargin = Duration.ofMillis((long) connectMillis + readMillis);
     options =
         RequestOptions.builder()
-            .setConnectTimeout(timeout(connect))
-            .setReadTimeout(timeout(read))
+            .setConnectTimeout(connectMillis)
+            .setReadTimeout(readMillis)
             .setMaxNetworkRetries(0)
             .build();
   }
@@ -48,46 +56,77 @@ public final class StripeHostingFirstInvoicePaymentClient {
     if (!dispatch.readyForProviderIo())
       throw new IllegalStateException("Independent provider-dispatch receipt required");
     Instant started = clock.instant();
-    Subscription subscription = stripe.subscriptions().retrieve(providerId, options);
-    if (subscription == null) throw refused();
     var binding = dispatch.expectedBinding(providerId);
-    require(
-        "subscription".equals(subscription.getObject())
-            && providerId.equals(subscription.getId())
-            && binding.providerCustomerId().equals(subscription.getCustomer())
-            && binding.providerPaymentMethodId().equals(subscription.getDefaultPaymentMethod())
-            && Boolean.valueOf(binding.livemode()).equals(subscription.getLivemode())
-            && "incomplete".equals(subscription.getStatus())
-            && subscription.getCreated() != null
-            && subscription.getMetadata() != null
-            && binding
-                .operationId()
-                .toString()
-                .equals(subscription.getMetadata().get("firemud_operation_id"))
-            && binding
-                .subscriptionId()
-                .toString()
-                .equals(subscription.getMetadata().get("firemud_subscription_id")));
+    var subscription = retrieveBoundSubscription(binding);
+    if ("canceled".equals(subscription.getStatus())) throw new ProviderSubscriptionCanceled();
+    require("incomplete".equals(subscription.getStatus()) && subscription.getCreated() != null);
     String invoiceId = subscription.getLatestInvoice();
-    require(invoiceId != null && invoiceId.matches("in_[A-Za-z0-9]+"));
+    require(invoiceId != null && invoiceId.matches("in_[A-Za-z0-9]{1,251}"));
+    Instant expiry;
+    try {
+      Instant created = Instant.ofEpochSecond(subscription.getCreated());
+      require(!created.isAfter(started));
+      expiry = created.plus(Duration.ofHours(23));
+    } catch (DateTimeException invalidCreated) {
+      throw refused();
+    }
     var result =
         readInvoice(
-            invoiceId,
-            providerId,
-            binding.providerCustomerId(),
-            binding.providerPaymentMethodId(),
-            binding.livemode(),
-            dispatch.claim().creation().planQuote().providerPriceId(),
-            dispatch.claim().creation().planQuote().providerQuantity(),
-            started,
-            Instant.ofEpochSecond(subscription.getCreated()).plus(Duration.ofHours(23)));
+                invoiceId,
+                providerId,
+                binding.providerCustomerId(),
+                binding.providerPaymentMethodId(),
+                binding.livemode(),
+                binding.providerPriceId(),
+                binding.expectedQuantity(),
+                started,
+                expiry,
+                InvoiceReadPurpose.CAPTURE)
+            .observation();
     require(!"succeeded".equals(result.status()));
     return result;
   }
 
+  private Subscription retrieveBoundSubscription(
+      StripeHostingSubscriptionObserver.ExpectedBinding binding) throws StripeException {
+    var subscription = stripe.subscriptions().retrieve(binding.providerSubscriptionId(), options);
+    require(
+        subscription != null
+            && "subscription".equals(subscription.getObject())
+            && binding.providerSubscriptionId().equals(subscription.getId())
+            && binding.providerCustomerId().equals(subscription.getCustomer())
+            && binding.providerPaymentMethodId().equals(subscription.getDefaultPaymentMethod())
+            && Boolean.valueOf(binding.livemode()).equals(subscription.getLivemode())
+            && StripeHostingSubscriptionObserver.hasExactCorrelation(subscription, binding));
+    return subscription;
+  }
+
+  /** Re-reads the exact original subscription for cancellation reconciliation. */
+  public StripeHostingSubscriptionObserver.Result observeSubscription(
+      StripeHostingSubscriptionObserver.ExpectedBinding binding) {
+    outsideSql();
+    return subscriptionObserver.observe(binding);
+  }
+
   public Observation observe(AccountHostingFirstInvoicePayment expected) throws StripeException {
     outsideSql();
-    var result =
+    return observeOriginal(expected, InvoiceReadPurpose.STRICT).observation();
+  }
+
+  /** Re-reads the original invoice when the caller already classified an exact signed success. */
+  public SignedPaymentRead observeSignedPayment(AccountHostingFirstInvoicePayment expected)
+      throws StripeException {
+    outsideSql();
+    var read = observeOriginal(expected, InvoiceReadPurpose.SIGNED_SUCCESS);
+    return read.unpaidOpen()
+        ? SignedPaymentRead.Pending.OPEN_INVOICE
+        : new SignedPaymentRead.Paid(read.observation());
+  }
+
+  private InvoiceRead observeOriginal(
+      AccountHostingFirstInvoicePayment expected, InvoiceReadPurpose purpose)
+      throws StripeException {
+    var read =
         readInvoice(
             expected.invoiceId(),
             expected.providerSubscriptionId(),
@@ -97,19 +136,22 @@ public final class StripeHostingFirstInvoicePaymentClient {
             expected.providerPriceId(),
             expected.providerQuantity(),
             clock.instant(),
-            expected.expiresAt());
+            expected.expiresAt(),
+            purpose);
+    var result = read.observation();
     require(
         expected.paymentIntentId().equals(result.paymentIntentId())
             && expected.amount() == result.amount()
             && expected.currency().equals(result.currency()));
-    return result;
+    return read;
   }
 
   /**
    * Independently observes that the retained original invoice and its existing intent are
    * terminally unpaid. This is read-only evidence; it does not establish payment or entitlement.
    */
-  public TerminalUnpaidObservation observeTerminalUnpaid(AccountHostingFirstInvoicePayment expected)
+  public TerminalUnpaidObservation observeTerminalUnpaid(
+      AccountHostingFirstInvoicePayment expected, boolean allowUnassignedIntent)
       throws StripeException {
     outsideSql();
     Objects.requireNonNull(expected);
@@ -137,7 +179,8 @@ public final class StripeHostingFirstInvoicePaymentClient {
                 .equals(invoice.getParent().getSubscriptionDetails().getSubscription())
             && "void".equals(invoice.getStatus())
             && Long.valueOf(0).equals(invoice.getAmountPaid())
-            && Long.valueOf(0).equals(invoice.getAmountRemaining())
+            // Stripe retains amount_due minus amount_paid when it voids an unpaid invoice.
+            && Long.valueOf(expected.amount()).equals(invoice.getAmountRemaining())
             && Long.valueOf(0).equals(invoice.getStartingBalance())
             && Long.valueOf(expected.amount()).equals(invoice.getAmountDue())
             && Long.valueOf(expected.amount()).equals(invoice.getTotal())
@@ -168,34 +211,47 @@ public final class StripeHostingFirstInvoicePaymentClient {
     var payment = invoice.getPayments().getData().getFirst();
     if (payment == null) throw refused();
     require(
-        payment.getPayment() != null
+        Boolean.TRUE.equals(payment.getIsDefault())
+            && !"paid".equals(payment.getStatus())
+            && (payment.getAmountPaid() == null || payment.getAmountPaid() == 0L)
+            && payment.getPayment() != null
             && "payment_intent".equals(payment.getPayment().getType())
             && expected.paymentIntentId().equals(payment.getPayment().getPaymentIntent()));
     PaymentIntent expandedIntent = payment.getPayment().getPaymentIntentObject();
-    requireTerminalIntent(expandedIntent, expected);
+    requireTerminalIntent(expandedIntent, expected, allowUnassignedIntent);
 
     PaymentIntent intent = stripe.paymentIntents().retrieve(expected.paymentIntentId(), options);
-    requireTerminalIntent(intent, expected);
+    requireTerminalIntent(intent, expected, allowUnassignedIntent);
+    require(Objects.equals(expandedIntent.getPaymentMethod(), intent.getPaymentMethod()));
 
     Instant observed = clock.instant();
     require(
         !observed.isBefore(started)
             && Duration.between(started, observed).compareTo(Duration.ofSeconds(20)) < 0);
     return new TerminalUnpaidObservation(
-        expected.invoiceId(), expected.paymentIntentId(), expected.digest(), started, observed);
+        expected.invoiceId(),
+        expected.paymentIntentId(),
+        expected.digest(),
+        intent.getPaymentMethod() == null,
+        started,
+        observed);
   }
 
   private static void requireTerminalIntent(
-      PaymentIntent intent, AccountHostingFirstInvoicePayment expected) {
+      PaymentIntent intent,
+      AccountHostingFirstInvoicePayment expected,
+      boolean allowUnassignedIntent) {
     require(
         intent != null
             && "payment_intent".equals(intent.getObject())
             && expected.paymentIntentId().equals(intent.getId())
             && expected.providerCustomerId().equals(intent.getCustomer())
-            && expected.providerPaymentMethodId().equals(intent.getPaymentMethod())
+            && (expected.providerPaymentMethodId().equals(intent.getPaymentMethod())
+                || (allowUnassignedIntent && intent.getPaymentMethod() == null))
             && Boolean.valueOf(expected.livemode()).equals(intent.getLivemode())
             && "automatic".equals(intent.getConfirmationMethod())
             && "canceled".equals(intent.getStatus())
+            && intent.getLatestCharge() == null
             && Long.valueOf(expected.amount()).equals(intent.getAmount())
             && Long.valueOf(0).equals(intent.getAmountReceived())
             && expected.currency().equals(intent.getCurrency()));
@@ -206,55 +262,101 @@ public final class StripeHostingFirstInvoicePaymentClient {
    * intent.
    */
   public Handoff confirm(
-      ConfirmationDispatch dispatch, java.util.function.Supplier<CommandClaim> claimCommand)
+      ConfirmationDispatch dispatch,
+      java.util.function.Supplier<CommandClaim> claimCommand,
+      java.util.function.Function<CommandClaim, Instant> authorizeDispatch)
       throws StripeException {
     outsideSql();
     if (!dispatch.independentlyRead() || !clock.instant().isBefore(dispatch.validUntil())) {
       throw new IllegalStateException("Committed current billing-owner consent required");
     }
-    Observation observation = observe(dispatch.invoice());
-    PaymentIntent intent = stripe.paymentIntents().retrieve(observation.paymentIntentId(), options);
+    var read = observeOriginal(dispatch.invoice(), InvoiceReadPurpose.ALLOW_UNASSIGNED);
+    PaymentIntent intent =
+        stripe.paymentIntents().retrieve(read.observation().paymentIntentId(), options);
     validateIntent(
         intent,
         dispatch.invoice().providerCustomerId(),
         dispatch.invoice().providerPaymentMethodId(),
-        dispatch.invoice().livemode());
+        dispatch.invoice().livemode(),
+        true);
+    require(read.unassigned() == (intent.getPaymentMethod() == null));
     require(
         dispatch.invoice().paymentIntentId().equals(intent.getId())
             && Long.valueOf(dispatch.invoice().amount()).equals(intent.getAmount())
             && dispatch.invoice().currency().equals(intent.getCurrency()));
-    if ("requires_confirmation".equals(intent.getStatus())
-        || "requires_payment_method".equals(intent.getStatus())) {
-      if (!dispatch.takeInitialCommandPermission())
-        return new Handoff("AUTHORIZED_NOT_CONFIRMED", null);
-      require(clock.instant().plus(exchangeBudget).isBefore(dispatch.validUntil()));
+    if (preConfirmation(intent.getStatus())) {
+      require(
+          preConfirmation(read.observation().status())
+              && Long.valueOf(0).equals(intent.getAmountReceived()));
+      if (read.unassigned()) {
+        requireUnassignedReplaySubscription(dispatch);
+        return Handoff.authorizedNotConfirmed();
+      }
+      if (!claimWindowAvailable(clock.instant(), dispatch.validUntil())
+          || !dispatch.initialCommandAvailable()
+          || !dispatch.takeInitialCommandPermission()) {
+        return Handoff.authorizedNotConfirmed();
+      }
       CommandClaim claim = claimCommand.get();
       outsideSql();
-      if (claim == null || !claim.takePermission(dispatch))
-        return new Handoff("AUTHORIZED_NOT_CONFIRMED", null);
+      if (claim == null || !claim.takePermission(dispatch)) {
+        return Handoff.authorizedNotConfirmed();
+      }
       Instant beforePost = clock.instant();
       if (!beforePost.isBefore(dispatch.validUntil())) {
         throw new ExpiredBeforePost(dispatch.requestId(), beforePost);
       }
-      intent =
-          stripe
-              .paymentIntents()
-              .confirm(
-                  intent.getId(),
-                  PaymentIntentConfirmParams.builder()
-                      .setPaymentMethod(dispatch.invoice().providerPaymentMethodId())
-                      .setUseStripeSdk(true)
-                      .build(),
-                  options
-                      .toBuilderFullCopy()
-                      .setIdempotencyKey(dispatch.providerIdempotencyId().toString())
-                      .build());
+      if (!claimWindowAvailable(beforePost, dispatch.validUntil()))
+        throw new TransportBudgetBeforePost(dispatch.requestId(), beforePost);
+      var params =
+          PaymentIntentConfirmParams.builder()
+              .setAmountToConfirm(dispatch.invoice().amount())
+              .setPaymentMethod(dispatch.invoice().providerPaymentMethodId())
+              .setUseStripeSdk(true)
+              .build();
+      var confirmOptions =
+          options
+              .toBuilderFullCopy()
+              .setIdempotencyKey(dispatch.providerIdempotencyId().toString())
+              .build();
+      Instant bearerExpiresAt;
+      try {
+        bearerExpiresAt = Objects.requireNonNull(authorizeDispatch.apply(claim));
+      } catch (ClaimBearerBudgetRefused refused) {
+        refused.requireClaim(claim);
+        return Handoff.authorizedNotConfirmed();
+      } catch (ClaimTransportBudgetRefused refused) {
+        Instant observedAt = refused.observedAtFor(claim);
+        if (!observedAt.isBefore(dispatch.validUntil())) {
+          throw new ExpiredBeforePost(dispatch.requestId(), observedAt);
+        }
+        throw new TransportBudgetBeforePost(dispatch.requestId(), observedAt);
+      }
+      outsideSql();
+      beforePost = clock.instant();
+      NoSendBeforePost billingNoSend = null;
+      if (!beforePost.isBefore(dispatch.validUntil())) {
+        billingNoSend = new ExpiredBeforePost(dispatch.requestId(), beforePost);
+      } else if (!claimWindowAvailable(beforePost, dispatch.validUntil())) {
+        billingNoSend = new TransportBudgetBeforePost(dispatch.requestId(), beforePost);
+      }
+      if (!beforePost.isBefore(bearerExpiresAt)) {
+        throw new BearerExpiredBeforePost(billingNoSend);
+      }
+      if (billingNoSend != null) {
+        throw billingNoSend;
+      }
+      if (!claimWindowAvailable(beforePost, bearerExpiresAt)) {
+        return Handoff.authorizedNotConfirmed();
+      }
+      intent = stripe.paymentIntents().confirm(intent.getId(), params, confirmOptions);
     }
     validateIntent(
         intent,
         dispatch.invoice().providerCustomerId(),
         dispatch.invoice().providerPaymentMethodId(),
-        dispatch.invoice().livemode());
+        dispatch.invoice().livemode(),
+        false);
     require(
         dispatch.invoice().paymentIntentId().equals(intent.getId())
             && Long.valueOf(dispatch.invoice().amount()).equals(intent.getAmount())
@@ -267,7 +369,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
     return new Handoff(intent.getStatus(), secret);
   }
 
-  private Observation readInvoice(
+  private InvoiceRead readInvoice(
       String invoiceId,
       String subscriptionId,
       String customerId,
@@ -276,7 +378,8 @@ public final class StripeHostingFirstInvoicePaymentClient {
       String priceId,
       long quantity,
       Instant started,
-      Instant expiry)
+      Instant expiry,
+      InvoiceReadPurpose purpose)
       throws StripeException {
     Invoice invoice =
         stripe
@@ -324,11 +427,13 @@ public final class StripeHostingFirstInvoicePaymentClient {
     var payment = invoice.getPayments().getData().getFirst();
     if (payment == null) throw refused();
     require(
-        payment.getPayment() != null && "payment_intent".equals(payment.getPayment().getType()));
+        Boolean.TRUE.equals(payment.getIsDefault())
+            && payment.getPayment() != null
+            && "payment_intent".equals(payment.getPayment().getType()));
     PaymentIntent intent = payment.getPayment().getPaymentIntentObject();
-    if (intent == null) throw refused();
-    require(payment.getPayment().getPaymentIntent().equals(intent.getId()));
-    validateIntent(intent, customerId, methodId, livemode);
+    validateIntent(
+        intent, customerId, methodId, livemode, purpose == InvoiceReadPurpose.ALLOW_UNASSIGNED);
+    require(intent.getId().equals(payment.getPayment().getPaymentIntent()));
     require(
         invoice.getAmountDue() != null
             && invoice.getAmountDue() > 0
@@ -336,49 +441,119 @@ public final class StripeHostingFirstInvoicePaymentClient {
             && Long.valueOf(0).equals(invoice.getStartingBalance())
             && invoice.getAmountDue().equals(intent.getAmount())
             && invoice.getCurrency().equals(intent.getCurrency()));
+    boolean unpaidOpen =
+        "open".equals(invoice.getStatus())
+            && Long.valueOf(0).equals(invoice.getAmountPaid())
+            && invoice.getAmountDue().equals(invoice.getAmountRemaining());
     if ("succeeded".equals(intent.getStatus())) {
-      require(
+      boolean paid =
           "paid".equals(invoice.getStatus())
               && invoice.getAmountDue().equals(invoice.getAmountPaid())
-              && Long.valueOf(0).equals(invoice.getAmountRemaining())
-              && invoice.getAmountDue().equals(intent.getAmountReceived()));
-    } else {
+              && Long.valueOf(0).equals(invoice.getAmountRemaining());
       require(
-          "open".equals(invoice.getStatus())
-              && Long.valueOf(0).equals(invoice.getAmountPaid())
-              && invoice.getAmountDue().equals(invoice.getAmountRemaining()));
+          invoice.getAmountDue().equals(intent.getAmountReceived())
+              && (paid || (purpose == InvoiceReadPurpose.SIGNED_SUCCESS && unpaidOpen)));
+      if (paid && payment.getAmountPaid() != null) {
+        require(invoice.getAmountDue().equals(payment.getAmountPaid()));
+      }
+    } else {
+      require(unpaidOpen);
+      boolean confirming =
+          purpose == InvoiceReadPurpose.ALLOW_UNASSIGNED && preConfirmation(intent.getStatus());
+      if (purpose == InvoiceReadPurpose.CAPTURE || confirming) {
+        require(
+            !"paid".equals(payment.getStatus())
+                && (payment.getAmountPaid() == null || payment.getAmountPaid() == 0L));
+      }
+      if (confirming) {
+        require(!"canceled".equals(payment.getStatus()));
+      }
+      if (purpose == InvoiceReadPurpose.SIGNED_SUCCESS || confirming) {
+        require(Long.valueOf(0).equals(intent.getAmountReceived()));
+      }
     }
     Instant observed = clock.instant();
     require(
         !observed.isBefore(started)
             && Duration.between(started, observed).compareTo(Duration.ofSeconds(20)) < 0);
-    return new Observation(
-        subscriptionId,
-        customerId,
-        methodId,
-        livemode,
-        priceId,
-        quantity,
-        invoiceId,
-        intent.getId(),
-        intent.getAmount(),
-        intent.getCurrency(),
-        intent.getStatus(),
-        started,
-        observed,
-        expiry);
+    return new InvoiceRead(
+        new Observation(
+            subscriptionId,
+            customerId,
+            methodId,
+            livemode,
+            priceId,
+            quantity,
+            invoiceId,
+            intent.getId(),
+            intent.getAmount(),
+            intent.getCurrency(),
+            intent.getStatus(),
+            started,
+            observed,
+            expiry),
+        intent.getPaymentMethod() == null,
+        unpaidOpen);
+  }
+
+  private void requireUnassignedReplaySubscription(ConfirmationDispatch dispatch)
+      throws StripeException {
+    var expected = dispatch.invoice();
+    var subscription =
+        retrieveBoundSubscription(
+            new StripeHostingSubscriptionObserver.ExpectedBinding(
+                expected.providerSubscriptionId(),
+                expected.subscriptionId(),
+                expected.providerCustomerId(),
+                expected.providerPaymentMethodId(),
+                expected.providerPriceId(),
+                expected.providerQuantity(),
+                StripeHostingSubscriptionObserver.OperationType.SUBSCRIPTION_PROVISIONING,
+                dispatch.provisioningOperationId(),
+                expected.livemode()));
+    require(
+        "incomplete".equals(subscription.getStatus())
+            && expected.invoiceId().equals(subscription.getLatestInvoice()));
+  }
+
+  private static boolean preConfirmation(String status) {
+    return "requires_confirmation".equals(status) || "requires_payment_method".equals(status);
+  }
+
+  private enum InvoiceReadPurpose {
+    STRICT,
+    CAPTURE,
+    ALLOW_UNASSIGNED,
+    SIGNED_SUCCESS
+  }
+
+  private record InvoiceRead(Observation observation, boolean unassigned, boolean unpaidOpen) {}
+
+  public sealed interface SignedPaymentRead {
+    record Paid(Observation observation) implements SignedPaymentRead {}
+
+    enum Pending implements SignedPaymentRead {
+      OPEN_INVOICE
+    }
   }
 
   private static void validateIntent(
-      PaymentIntent intent, String customer, String method, boolean live) {
+      PaymentIntent intent, String customer, String method, boolean live, boolean allowUnassigned) {
     require(
         intent != null
             && "payment_intent".equals(intent.getObject())
             && intent.getId() != null
+            && intent.getId().matches("pi_[A-Za-z0-9]{1,251}")
             && customer.equals(intent.getCustomer())
-            && method.equals(intent.getPaymentMethod())
+            && (method.equals(intent.getPaymentMethod())
+                || (allowUnassigned
+                    && intent.getPaymentMethod() == null
+                    && "requires_payment_method".equals(intent.getStatus())
+                    && Long.valueOf(0).equals(intent.getAmountReceived())
+                    && intent.getLatestCharge() == null))
             && Boolean.valueOf(live).equals(intent.getLivemode())
             && "automatic".equals(intent.getConfirmationMethod())
+            && intent.getStatus() != null
             && java.util.Set.of(
                     "requires_confirmation",
                     "requires_payment_method",
@@ -399,6 +574,18 @@ public final class StripeHostingFirstInvoicePaymentClient {
     return Math.toIntExact(value.toMillis());
   }
 
+  public Duration confirmationTransportBudget() {
+    return claimSafetyMargin;
+  }
+
+  private boolean claimWindowAvailable(Instant now, Instant validUntil) {
+    try {
+      return now.plus(claimSafetyMargin).isBefore(validUntil);
+    } catch (DateTimeException | ArithmeticException expired) {
+      return false;
+    }
+  }
+
   private static void outsideSql() {
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) {
@@ -410,17 +597,50 @@ public final class StripeHostingFirstInvoicePaymentClient {
     if (!valid) throw refused();
   }
 
-  private static IllegalStateException refused() {
-    return new IllegalStateException("Exact existing first-invoice provider binding refused");
+  private static ProviderEvidenceRefused refused() {
+    return new ProviderEvidenceRefused();
+  }
+
+  /** The provider returned a supported response shape that cannot establish the retained tuple. */
+  public static final class ProviderEvidenceRefused extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    public ProviderEvidenceRefused() {
+      super("Exact existing first-invoice provider binding refused");
+    }
+  }
+
+  /** A bearer expired before POST, with a billing witness only if independently refused. */
+  public static final class BearerExpiredBeforePost extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+    private final UUID billingRequestId;
+    private final Instant billingObservedAt;
+    private final boolean billingTransportBudgetExhausted;
+
+    private BearerExpiredBeforePost(NoSendBeforePost billingNoSend) {
+      super("Original Account bearer expired before confirmation");
+      billingRequestId = billingNoSend == null ? null : billingNoSend.requestId();
+      billingObservedAt = billingNoSend == null ? null : billingNoSend.observedAt();
+      billingTransportBudgetExhausted =
+          billingNoSend != null && billingNoSend.transportBudgetExhausted();
+    }
+
+    public NoSendBeforePost billingNoSend() {
+      if (billingRequestId == null) return null;
+      return billingTransportBudgetExhausted
+          ? new TransportBudgetBeforePost(billingRequestId, billingObservedAt)
+          : new ExpiredBeforePost(billingRequestId, billingObservedAt);
+    }
   }
 
   /** The winning committed claim was consumed locally, before entry to the Stripe confirm call. */
-  public static final class ExpiredBeforePost extends IllegalStateException {
+  public static sealed class NoSendBeforePost extends IllegalStateException
+      permits ExpiredBeforePost, TransportBudgetBeforePost {
     private static final long serialVersionUID = 1L;
     private final UUID requestId;
     private final Instant observedAt;
 
-    private ExpiredBeforePost(UUID requestId, Instant observedAt) {
+    private NoSendBeforePost(UUID requestId, Instant observedAt) {
       super("Exact existing first-invoice provider binding refused");
       this.requestId = requestId;
       this.observedAt = observedAt;
@@ -432,6 +652,33 @@ public final class StripeHostingFirstInvoicePaymentClient {
 
     public Instant observedAt() {
       return observedAt;
+    }
+
+    public boolean transportBudgetExhausted() {
+      return this instanceof TransportBudgetBeforePost;
+    }
+  }
+
+  public static final class ExpiredBeforePost extends NoSendBeforePost {
+    private static final long serialVersionUID = 1L;
+
+    private ExpiredBeforePost(UUID requestId, Instant observedAt) {
+      super(requestId, observedAt);
+    }
+  }
+
+  public static final class TransportBudgetBeforePost extends NoSendBeforePost {
+    private static final long serialVersionUID = 1L;
+
+    private TransportBudgetBeforePost(UUID requestId, Instant observedAt) {
+      super(requestId, observedAt);
+    }
+  }
+
+  /** An exact, canceled subscription needs independent lifecycle reconciliation. */
+  public static final class ProviderSubscriptionCanceled extends IllegalStateException {
+    private ProviderSubscriptionCanceled() {
+      super("Exact existing subscription is canceled");
     }
   }
 
@@ -540,6 +787,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
     private final String invoiceId;
     private final String paymentIntentId;
     private final String tupleDigest;
+    private final boolean intentMethodUnassigned;
     private final Instant readStartedAt;
     private final Instant observedAt;
 
@@ -547,11 +795,13 @@ public final class StripeHostingFirstInvoicePaymentClient {
         String invoiceId,
         String paymentIntentId,
         String tupleDigest,
+        boolean intentMethodUnassigned,
         Instant readStartedAt,
         Instant observedAt) {
       this.invoiceId = invoiceId;
       this.paymentIntentId = paymentIntentId;
       this.tupleDigest = tupleDigest;
+      this.intentMethodUnassigned = intentMethodUnassigned;
       this.readStartedAt = readStartedAt;
       this.observedAt = observedAt;
     }
@@ -566,6 +816,10 @@ public final class StripeHostingFirstInvoicePaymentClient {
 
     public String tupleDigest() {
       return tupleDigest;
+    }
+
+    public boolean intentMethodUnassigned() {
+      return intentMethodUnassigned;
     }
 
     public Instant readStartedAt() {
@@ -585,6 +839,10 @@ public final class StripeHostingFirstInvoicePaymentClient {
     private Handoff(String status, String secret) {
       this.status = status;
       this.clientSecret = secret;
+    }
+
+    public static Handoff authorizedNotConfirmed() {
+      return new Handoff("AUTHORIZED_NOT_CONFIRMED", null);
     }
 
     public String status() {

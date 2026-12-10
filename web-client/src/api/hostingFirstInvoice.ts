@@ -9,7 +9,12 @@ export interface FirstInvoice {
   currency: string;
   tupleDigest: string;
   expectedRowVersion: number;
-  state: 'AWAITING_PAYMENT' | 'COMMITTED' | 'CANCELED';
+  state:
+    | 'AWAITING_PAYMENT'
+    | 'RECONCILING'
+    | 'OPERATOR_RECONCILIATION_REQUIRED'
+    | 'COMMITTED'
+    | 'CANCELED';
   expiresAt: string;
   confirmationRequestId: string | null;
   /** Server-verified original identity only, never restored consent or proof. */
@@ -95,11 +100,25 @@ export class FirstInvoiceError extends Error {
   }
 }
 
+const guardedAuthenticationErrors = new WeakMap<
+  Response,
+  () => NonNullable<FirstInvoiceError['code']>
+>();
+
+export function registerGuardedAuthenticationErrorCode(
+  response: Response,
+  read: () => NonNullable<FirstInvoiceError['code']>
+): void {
+  guardedAuthenticationErrors.set(response, read);
+}
+
 export async function authenticationErrorCode(
   response: Response
 ): Promise<FirstInvoiceError['code']> {
+  const read = guardedAuthenticationErrors.get(response);
+  if (read) return read();
   try {
-    const body = record(await response.clone().json());
+    const body = record(await response.json());
     const error = record(body.error);
     return error.code === 'AUTH_INVALID_CREDENTIALS' ||
       error.code === 'INVALID_CREDENTIALS'
@@ -144,6 +163,8 @@ function invoice(value: unknown, subscriptionId: string): FirstInvoice {
     !Number.isSafeInteger(data.authorizationVersion) ||
     (data.authorizationVersion as number) < 0 ||
     (data.state !== 'AWAITING_PAYMENT' &&
+      data.state !== 'RECONCILING' &&
+      data.state !== 'OPERATOR_RECONCILIATION_REQUIRED' &&
       data.state !== 'COMMITTED' &&
       data.state !== 'CANCELED') ||
     typeof data.expiresAt !== 'string' ||
@@ -258,12 +279,12 @@ export function createFirstInvoiceClient(
       (data.status === 'requires_action'
         ? typeof data.clientSecret !== 'string' ||
           !data.clientSecret.startsWith(`${paymentIntentId}_secret_`)
-        : data.clientSecret !== null)
+        : data.clientSecret !== null && data.clientSecret !== undefined)
     )
       throw new FirstInvoiceError(0);
     return {
       status: data.status,
-      clientSecret: data.clientSecret as string | null,
+      clientSecret: (data.clientSecret ?? null) as string | null,
     };
   }
 

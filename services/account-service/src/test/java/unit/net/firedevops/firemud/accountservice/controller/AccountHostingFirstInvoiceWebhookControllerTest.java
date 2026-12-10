@@ -8,6 +8,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.service.session.AccountHostingFirstInvoicePaymentService;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -44,13 +46,12 @@ class AccountHostingFirstInvoiceWebhookControllerTest {
     verify(payments).completeSigned("{}", "t=1,v1=controlled");
   }
 
-  @Test
-  void exactLateConflictClassificationIsAcknowledgedForOperatorReconciliation() throws Exception {
+  @ParameterizedTest
+  @ValueSource(strings = {"OPERATOR_RECONCILIATION_REQUIRED", "CANCELED"})
+  void exactTerminalOwnerClassificationIsAcknowledged(String state) throws Exception {
     var payments = mock(AccountHostingFirstInvoicePaymentService.class);
     UUID requestId = UUID.randomUUID();
-    var completion =
-        new AccountHostingFirstInvoicePaymentService.Completion(
-            "OPERATOR_RECONCILIATION_REQUIRED", requestId);
+    var completion = new AccountHostingFirstInvoicePaymentService.Completion(state, requestId);
     when(payments.completeSigned("{}", "t=1,v1=controlled")).thenReturn(completion);
 
     var response =
@@ -95,12 +96,16 @@ class AccountHostingFirstInvoiceWebhookControllerTest {
         .isInstanceOf(ResponseStatusException.class);
     assertThatThrownBy(() -> controller.receive(request(new byte[] {(byte) 0xc3, 0x28})))
         .isInstanceOf(ResponseStatusException.class);
-    assertThatThrownBy(
-            () ->
-                controller.receive(
-                    request(
-                        new byte[AccountHostingFirstInvoiceWebhookController.MAX_BODY_BYTES + 1])))
-        .isInstanceOf(ResponseStatusException.class);
+    assertThatThrownBy(() -> controller.receive(request(new byte[0])))
+        .isInstanceOfSatisfying(
+            ResponseStatusException.class,
+            error -> assertThat(error.getStatusCode().value()).isEqualTo(400));
+    assertThatThrownBy(() ->
+            controller.receive(
+                request(new byte[AccountHostingFirstInvoiceWebhookController.MAX_BODY_BYTES + 1])))
+        .isInstanceOfSatisfying(
+            ResponseStatusException.class,
+            error -> assertThat(error.getStatusCode().value()).isEqualTo(413));
     verifyNoInteractions(payments);
   }
 

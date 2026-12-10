@@ -71,7 +71,7 @@ class AccountCheckoutGatewayControllerTest {
       var controller =
           new AccountCheckoutGatewayController(
               auth, mock(AccountCheckoutHttpClient.class), properties());
-      when(auth.login(any()))
+      when(auth.login(any(), any()))
           .thenReturn(new AccountControlUiAuthenticationGrpcCodec.Result(outcome, null, 1501L));
       var response =
           controller.login(secureExchange("/api/account/auth/login", loginJson())).block();
@@ -84,7 +84,7 @@ class AccountCheckoutGatewayControllerTest {
       assertThat(response.getHeaders().getCacheControl()).contains("no-store");
       assertThat(new String(response.getBody(), StandardCharsets.UTF_8))
           .doesNotContain(SECRET, TOKEN, ACCOUNT_ID.toString());
-      verify(auth).login(any());
+      verify(auth).login(any(), any());
     }
   }
 
@@ -95,7 +95,7 @@ class AccountCheckoutGatewayControllerTest {
     var properties = properties();
     var controller = new AccountCheckoutGatewayController(authClient, checkoutClient, properties);
     properties.setWorkloadNamespace("changed-after-controller-construction");
-    when(authClient.login(any()))
+    when(authClient.login(any(), any()))
         .thenReturn(
             new AccountControlUiAuthenticationGrpcCodec.Result(
                 AccountControlUiAuthenticationGrpcCodec.Outcome.SUCCESS,
@@ -115,7 +115,7 @@ class AccountCheckoutGatewayControllerTest {
         .contains("\"expiresAt\":\"2030-03-17T17:46:40Z\"")
         .doesNotContain(SECRET);
     var requestCaptor = org.mockito.ArgumentCaptor.forClass(Request.class);
-    verify(authClient).login(requestCaptor.capture());
+    verify(authClient).login(requestCaptor.capture(), any());
     assertThat(requestCaptor.getValue().requestId()).isEqualTo(REQUEST_ID);
     assertThat(requestCaptor.getValue().callerContextId()).isEqualTo(CALLER_CONTEXT_ID);
     assertThat(requestCaptor.getValue().callerNamespace()).isEqualTo("checkout-test");
@@ -131,12 +131,6 @@ class AccountCheckoutGatewayControllerTest {
     for (boolean trustedForwarder : new boolean[] {false, true}) {
       var authClient = mock(AccountControlUiAuthenticationClient.class);
       var checkoutClient = mock(AccountCheckoutHttpClient.class);
-      var controller =
-          new AccountCheckoutGatewayController(authClient, checkoutClient, properties());
-      when(authClient.login(any()))
-          .thenReturn(
-              new AccountControlUiAuthenticationGrpcCodec.Result(
-                  AccountControlUiAuthenticationGrpcCodec.Outcome.DENIED, null));
       var headers = new GatewayHeaderTrustProperties();
       if (trustedForwarder)
         headers.getForwardedClientIp().setTrustedProxyCidrs(java.util.List.of("192.0.2.0/24"));
@@ -149,12 +143,8 @@ class AccountCheckoutGatewayControllerTest {
               .header("X-Forwarded-For", "198.51.100.20")
               .header("X-Proxy-Client-IP", "203.0.113.98")
               .body(loginJson());
-      var response =
-          controller.login(canonicalized(MockServerWebExchange.from(request), headers)).block();
-      assertThat(response).isNotNull();
-      assertThat(response.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
-      assertThat(response.getHeaders().getCacheControl()).contains("no-store");
-      verify(authClient, never()).login(any());
+      assertRefusedByHeaderTrustFilter(MockServerWebExchange.from(request), headers);
+      verify(authClient, never()).login(any(), any());
       verifyNoCheckoutCalls(checkoutClient);
     }
   }
@@ -171,17 +161,14 @@ class AccountCheckoutGatewayControllerTest {
             .header("X-Client-IP", "192.0.2.10")
             .header("X-Forwarded-For", "192.0.2.10")
             .body(loginJson());
-    for (ServerWebExchange exchange :
-        java.util.List.of(
-            MockServerWebExchange.from(request),
-            canonicalized(
-                MockServerWebExchange.from(request), new GatewayHeaderTrustProperties()))) {
-      var response = controller.login(exchange).block();
-      assertThat(response).isNotNull();
-      assertThat(response.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
-      assertThat(response.getHeaders().getCacheControl()).contains("no-store");
-    }
-    verify(authClient, never()).login(any());
+    var response = controller.login(MockServerWebExchange.from(request)).block();
+    assertThat(response).isNotNull();
+    assertThat(response.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+    assertThat(response.getHeaders().getCacheControl()).contains("no-store");
+
+    assertRefusedByHeaderTrustFilter(
+        MockServerWebExchange.from(request), new GatewayHeaderTrustProperties());
+    verify(authClient, never()).login(any(), any());
     verifyNoCheckoutCalls(checkoutClient);
   }
 
@@ -201,7 +188,7 @@ class AccountCheckoutGatewayControllerTest {
     assertThat(response).isNotNull();
     assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
     assertThat(response.getHeaders().getCacheControl()).contains("no-store");
-    verify(authClient, never()).login(any());
+    verify(authClient, never()).login(any(), any());
     verifyNoCheckoutCalls(checkoutClient);
   }
 
@@ -210,7 +197,7 @@ class AccountCheckoutGatewayControllerTest {
     var authClient = mock(AccountControlUiAuthenticationClient.class);
     var checkoutClient = mock(AccountCheckoutHttpClient.class);
     var controller = new AccountCheckoutGatewayController(authClient, checkoutClient, properties());
-    when(authClient.login(any()))
+    when(authClient.login(any(), any()))
         .thenThrow(new AccountControlUiAuthenticationClient.AuthenticationConflictException());
 
     var response = controller.login(secureExchange("/api/account/auth/login", loginJson())).block();
@@ -233,14 +220,14 @@ class AccountCheckoutGatewayControllerTest {
         AccountControlUiAuthenticationClient.AuthenticationUnavailableException.class;
     var unavailableConstructor = unavailableType.getDeclaredConstructor();
     unavailableConstructor.setAccessible(true);
-    when(authClient.login(any())).thenThrow(unavailableConstructor.newInstance());
+    when(authClient.login(any(), any())).thenThrow(unavailableConstructor.newInstance());
 
     var response = controller.login(secureExchange("/api/account/auth/login", loginJson())).block();
 
     assertThat(response).isNotNull();
     assertThat(response.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
     assertThat(response.getHeaders().getCacheControl()).contains("no-store");
-    verify(authClient).login(any());
+    verify(authClient).login(any(), any());
     verifyNoCheckoutCalls(checkoutClient);
   }
 
@@ -287,7 +274,47 @@ class AccountCheckoutGatewayControllerTest {
 
     assertThat(oversized).isNotNull();
     assertThat(oversized.getStatusCode()).isEqualTo(HttpStatus.PAYLOAD_TOO_LARGE);
-    verify(authClient, never()).login(any());
+    verify(authClient, never()).login(any(), any());
+    verifyNoCheckoutCalls(checkoutClient);
+  }
+
+  @Test
+  void refusesNonStringLoginFieldsBeforeAccount() {
+    var authClient = mock(AccountControlUiAuthenticationClient.class);
+    var checkoutClient = mock(AccountCheckoutHttpClient.class);
+    var controller = new AccountCheckoutGatewayController(authClient, checkoutClient, properties());
+    String body = loginJson().replace("\"" + SECRET + "\"", "123");
+
+    var response = controller.login(secureExchange("/api/account/auth/login", body)).block();
+
+    assertThat(response).isNotNull();
+    assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+    verify(authClient, never()).login(any(), any());
+    verifyNoCheckoutCalls(checkoutClient);
+  }
+
+  @Test
+  void neverForwardsHeadAsAnAccountGet() {
+    var authClient = mock(AccountControlUiAuthenticationClient.class);
+    var checkoutClient = mock(AccountCheckoutHttpClient.class);
+    var controller = new AccountCheckoutGatewayController(authClient, checkoutClient, properties());
+    var head =
+        MockServerHttpRequest.method(
+                HttpMethod.HEAD,
+                URI.create(
+                    "https://localhost/api/account/billing/hosting/subscriptions/"
+                        + SUBSCRIPTION_ID
+                        + "/first-invoice"))
+            .sslInfo(mock(SslInfo.class))
+            .header(HttpHeaders.AUTHORIZATION, "Bearer " + TOKEN)
+            .build();
+
+    var response =
+        controller
+            .getFirstInvoice(SUBSCRIPTION_ID.toString(), MockServerWebExchange.from(head))
+            .block();
+    assertThat(response).isNotNull();
+    assertThat(response.getStatusCode()).isEqualTo(HttpStatus.METHOD_NOT_ALLOWED);
     verifyNoCheckoutCalls(checkoutClient);
   }
 
@@ -313,19 +340,18 @@ class AccountCheckoutGatewayControllerTest {
 
     StepVerifier.withVirtualTime(() -> controller.receiveStripeWebhook(exchange))
         .thenAwait(Duration.ofSeconds(5))
-        .assertNext(
-            response -> {
-              assertThat(response.getStatusCode()).isEqualTo(HttpStatus.REQUEST_TIMEOUT);
-              assertThat(response.getHeaders().getCacheControl()).contains("no-store");
-              assertThat(new String(response.getBody(), StandardCharsets.UTF_8))
-                  .isEqualTo("{\"status\":\"ERROR\"}");
-            })
+        .assertNext(response -> {
+          assertThat(response.getStatusCode()).isEqualTo(HttpStatus.REQUEST_TIMEOUT);
+          assertThat(response.getHeaders().getCacheControl()).contains("no-store");
+          assertThat(new String(response.getBody(), StandardCharsets.UTF_8))
+              .isEqualTo("{\"status\":\"ERROR\"}");
+        })
         .verifyComplete();
 
     assertThat(sourceCancelled).isTrue();
     assertThat(((PooledDataBuffer) stalledBuffer).isAllocated()).isFalse();
     verifyNoCheckoutCalls(checkoutClient);
-    verify(authClient, never()).login(any());
+    verify(authClient, never()).login(any(), any());
   }
 
   @Test
@@ -370,7 +396,7 @@ class AccountCheckoutGatewayControllerTest {
             eq("/billing/hosting/subscriptions/" + SUBSCRIPTION_ID + "/first-invoice/confirm"),
             any(),
             any());
-    verify(authClient, never()).login(any());
+    verify(authClient, never()).login(any(), any());
   }
 
   @Test
@@ -409,7 +435,7 @@ class AccountCheckoutGatewayControllerTest {
     assertThat(forwardedBody.getValue()).containsExactly(payload);
     assertThat(forwardedHeaders.getValue().get("Stripe-Signature"))
         .containsExactly("t=123,v1=signature");
-    verify(authClient, never()).login(any());
+    verify(authClient, never()).login(any(), any());
   }
 
   @Test
@@ -489,7 +515,8 @@ class AccountCheckoutGatewayControllerTest {
                 properties,
                 8080,
                 java.time.Clock.systemUTC(),
-                java.util.Set.of("test")));
+                java.util.Set.of("test")),
+            true);
     var result = new java.util.concurrent.atomic.AtomicReference<ServerWebExchange>();
     filter
         .filter(
@@ -500,6 +527,13 @@ class AccountCheckoutGatewayControllerTest {
             })
         .block();
     return result.get();
+  }
+
+  private static void assertRefusedByHeaderTrustFilter(
+      ServerWebExchange exchange, GatewayHeaderTrustProperties properties) {
+    assertThat(canonicalized(exchange, properties)).isNull();
+    assertThat(exchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+    assertThat(exchange.getResponse().getHeaders().getCacheControl()).contains("no-store");
   }
 
   private static void verifyNoCheckoutCalls(AccountCheckoutHttpClient checkoutClient) {

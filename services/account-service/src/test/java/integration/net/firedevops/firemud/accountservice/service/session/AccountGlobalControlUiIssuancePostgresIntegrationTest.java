@@ -53,9 +53,8 @@ class AccountGlobalControlUiIssuancePostgresIntegrationTest {
     assertNoMembership(fixture, account);
 
     var passwordIdentity =
-        fixture.tx(
-            () ->
-                fixture.primary.authenticateControlUiPrimaryIdentity(account.getEmail(), PASSWORD));
+        fixture.tx(() ->
+            fixture.primary.authenticateControlUiPrimaryIdentity(account.getEmail(), PASSWORD));
     assertThat(passwordIdentity.accountId()).isEqualTo(account.getAccountUuid());
     assertThat(passwordIdentity.accountId()).isNotEqualTo(fixture.account.getAccountUuid());
     fixture.installGlobalOtp(account, OTP);
@@ -149,12 +148,9 @@ class AccountGlobalControlUiIssuancePostgresIntegrationTest {
           .isInstanceOf(
               AccountPlatformRestrictionOperationRepository.OwnerAuthorizationUnresolvedException
                   .class);
-      assertThatThrownBy(
-              () ->
-                  fixture.tx(
-                      () ->
-                          fixture.restrictionOperations.readCurrent(
-                              account.getAccountUuid(), category)))
+      assertThatThrownBy(() ->
+              fixture.tx(() ->
+                  fixture.restrictionOperations.readCurrent(account.getAccountUuid(), category)))
           .isInstanceOf(
               AccountPlatformRestrictionOperationRepository
                   .RestrictionProjectionUnavailableException.class);
@@ -178,9 +174,8 @@ class AccountGlobalControlUiIssuancePostgresIntegrationTest {
     var fixture = fixture();
     var account = fixture.createGlobalAccount(PASSWORD);
     var identity =
-        fixture.tx(
-            () ->
-                fixture.primary.authenticateControlUiPrimaryIdentity(account.getEmail(), PASSWORD));
+        fixture.tx(() ->
+            fixture.primary.authenticateControlUiPrimaryIdentity(account.getEmail(), PASSWORD));
 
     assertThatThrownBy(
             () -> fixture.tx(() -> fixture.authority.captureAccount(identity.accountId())))

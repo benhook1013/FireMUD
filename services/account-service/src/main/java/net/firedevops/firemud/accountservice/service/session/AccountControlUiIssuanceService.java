@@ -19,7 +19,10 @@ import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import net.firedevops.firemud.common.EmailCanonicalization;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec.SourceContext;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -32,6 +35,8 @@ import org.springframework.transaction.support.TransactionTemplate;
  * independently protected exact peer binding supplies transport identity, never creator authority.
  */
 public final class AccountControlUiIssuanceService {
+  private static final Logger LOGGER =
+      LoggerFactory.getLogger(AccountControlUiIssuanceService.class);
   private final AccountServiceImpl primaryAuthentication;
   private final AccountCredentialAbuseService credentialAbuse;
   private final AccountControlUiIssuanceRepository operations;
@@ -45,6 +50,8 @@ public final class AccountControlUiIssuanceService {
   private final Clock clock;
   private final long sessionSafetyMarginMillis;
   private final String protectedCallerUri;
+  // Rotating keyset for this node's one-item maintenance pass.
+  private UUID revocationCursor;
 
   @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
@@ -267,13 +274,12 @@ public final class AccountControlUiIssuanceService {
               }
               byte[] binding = envelopeBinding(original, tokenHash);
               byte[] encrypted = cryptography.seal(credential, binding, original.recoveryExpiry);
-              transaction.execute(
-                  ignored -> {
-                    var stillCurrent = current(original, environment);
-                    operations.bindCandidate(
-                        stillCurrent.stored, tokenHash, encrypted, binding, stillCurrent.signer);
-                    return null;
-                  });
+              transaction.execute(ignored -> {
+                var stillCurrent = current(original, environment);
+                operations.bindCandidate(
+                    stillCurrent.stored, tokenHash, encrypted, binding, stillCurrent.signer);
+                return null;
+              });
             });
       }
       var candidate = transaction.execute(ignored -> current(original, environment).stored);
@@ -286,18 +292,16 @@ public final class AccountControlUiIssuanceService {
             registry.registerPending(
                 candidate.tokenHash, candidate.pendingRegistry, candidate.expiryMillis());
         committed =
-            transaction.execute(
-                ignored -> {
-                  var observed = current(candidate, environment);
-                  return operations.commit(observed.stored, pending);
-                });
+            transaction.execute(ignored -> {
+              var observed = current(candidate, environment);
+              return operations.commit(observed.stored, pending);
+            });
       } else if ("COMMITTED".equals(candidate.status)) {
         committed =
-            transaction.execute(
-                ignored -> {
-                  current(candidate, environment);
-                  return operations.requireCommitted(candidate);
-                });
+            transaction.execute(ignored -> {
+              current(candidate, environment);
+              return operations.requireCommitted(candidate);
+            });
       } else {
         throw denied();
       }
@@ -306,11 +310,10 @@ public final class AccountControlUiIssuanceService {
       }
       registry.activate(committed);
       var envelope =
-          transaction.execute(
-              ignored -> {
-                current(committed.stored, environment);
-                return operations.envelope(committed.stored);
-              });
+          transaction.execute(ignored -> {
+            current(committed.stored, environment);
+            return operations.envelope(committed.stored);
+          });
       if (envelope == null
           || !Arrays.equals(
               envelope.binding(), envelopeBinding(committed.stored, committed.tokenHash()))) {
@@ -359,12 +362,16 @@ public final class AccountControlUiIssuanceService {
         throw denied();
       }
       if ("REVOKING".equals(failed.status)) {
-        var receipt = registry.revoke(failed);
-        transaction.execute(
-            ignored -> {
-              operations.finishRecoveryFailure(failed, receipt);
-              return null;
-            });
+        try {
+          if (clock.millis() < failed.expiryMillis()) {
+            finishRevocation(failed, false);
+          }
+        } catch (RuntimeException cleanupFailure) {
+          // SQL already committed denial. Missing cleanup proof keeps the durable intent pending.
+          LOGGER.debug(
+              "Account control-ui revocation remains pending ({})",
+              cleanupFailure.getClass().getSimpleName());
+        }
       } else if (!java.util.List.of("FAILED", "REVOKED").contains(failed.status)) {
         throw denied();
       }
@@ -372,6 +379,43 @@ public final class AccountControlUiIssuanceService {
     } finally {
       Arrays.fill(exactRequest, (byte) 0);
     }
+  }
+
+  /** Runs only in the isolated receiving composition that creates this owner. */
+  @Scheduled(
+      fixedDelayString = "${firemud.account.checkout-receiving.revocation-retry-interval-ms:5000}")
+  public synchronized void retryDurableRevocation() {
+    UUID after = revocationCursor;
+    try {
+      var pending =
+          transaction.execute(ignored -> {
+            operations.boundRevocationMaintenanceQueries();
+            return operations.nextDurableRevocation(after, clock.millis());
+          });
+      if (pending == null) {
+        revocationCursor = null;
+        return;
+      }
+      // Advance before Coordination: one refused row must not starve other work.
+      revocationCursor = pending.operationId;
+      finishRevocation(pending, true);
+    } catch (RuntimeException failure) {
+      // Preserve the durable denial. Do not log owner identifiers or provider detail.
+      LOGGER.debug(
+          "Account control-ui revocation remains pending ({})", failure.getClass().getSimpleName());
+    }
+  }
+
+  private void finishRevocation(
+      AccountControlUiIssuanceRepository.Stored pending, boolean maintenance) {
+    var receipt = registry.revoke(pending);
+    transaction.execute(ignored -> {
+      if (maintenance) {
+        operations.boundRevocationMaintenanceQueries();
+      }
+      operations.finishRecoveryFailure(pending, receipt);
+      return null;
+    });
   }
 
   private void requireRequestBinding(
@@ -407,7 +451,7 @@ public final class AccountControlUiIssuanceService {
   }
 
   /** Signals a retained original credential that can no longer be recovered. */
-  public static final class PermanentRecoveryDenialException extends RuntimeException {
+  public static final class PermanentRecoveryDenialException extends IllegalStateException {
     public PermanentRecoveryDenialException() {
       super("Control-ui original credential recovery is permanently denied");
     }
@@ -430,7 +474,7 @@ public final class AccountControlUiIssuanceService {
                 .capture(original.accountId, original.tenantId(), environment.orElseThrow());
     fences.lockProducerSourcesNowait(source.sources());
     if (!Arrays.equals(source.evidence(), original.sources)) {
-      throw denied();
+      throw new PermanentRecoveryDenialException();
     }
     var signer = signers.requireOriginal(original.signerReceipt);
     var stored = operations.findRequest(original.requestId);
@@ -439,7 +483,7 @@ public final class AccountControlUiIssuanceService {
         || !Arrays.equals(stored.sources, original.sources)
         || !Arrays.equals(stored.claims, original.claims)
         || !Arrays.equals(stored.signerReceipt, original.signerReceipt)) {
-      throw denied();
+      throw new PermanentRecoveryDenialException();
     }
     return new Prepared(stored, source, signer);
   }
@@ -470,12 +514,13 @@ public final class AccountControlUiIssuanceService {
   }
 
   private InitialPreparation selectReplay(Invocation request, String peer, byte[] exactRequest) {
-    boolean account = request.scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT;
-    if (account) operations.lockReplayRequest(request.requestId);
     var existing = operations.findRequest(request.requestId);
+    if (existing != null) requireRequestBinding(existing, request, peer);
+    // Refuse a known foreign context without waiting on its request lock, then reread while locked.
+    operations.lockReplayRequest(request.requestId);
+    existing = operations.findRequest(request.requestId);
     if (existing == null) return null;
     requireRequestBinding(existing, request, peer);
-    if (!account) operations.lockReplayRequest(existing.requestId);
     if (operations.countReplayFailures(existing) >= 5) {
       return new InitialPreparation(null, new IdempotencyConflictException());
     }

@@ -1,6 +1,11 @@
 package net.firedevops.firemud.gamesession.repository;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.grpc.CallOptions;
+import io.grpc.ClientCall;
+import io.grpc.Deadline;
+import io.grpc.ManagedChannel;
+import io.grpc.MethodDescriptor;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
@@ -9,6 +14,7 @@ import java.security.Signature;
 import java.security.interfaces.RSAPublicKey;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HexFormat;
@@ -17,8 +23,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import javax.net.ssl.SSLException;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec.Selector;
+import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
+import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
@@ -138,10 +149,21 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
       controlledCapacity(
           CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
           Clock clock) {
+    return controlledCapacityForOrigin(
+        source,
+        clock,
+        UUID.fromString((String) source.candidate().leaseEvidence().carrier().get("requestId")));
+  }
+
+  /** Controlled alternate origin for SQL custody/budget proofs, never a new lease credential. */
+  static net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution
+      controlledCapacityForOrigin(
+          CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+          Clock clock,
+          UUID requestId) {
     var candidate = source.candidate();
     var b = candidate.bindingIdentity();
     var t = candidate.targetEvidence();
-    UUID requestId = UUID.fromString((String) candidate.leaseEvidence().carrier().get("requestId"));
     var player =
         new net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.PlayerContext(
             b.accountId(),
@@ -277,16 +299,27 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
   /** Real authenticated client decoding over controlled World/Entity response DTOs and test PKI. */
   static final class ControlledRegionSources implements AutoCloseable {
     enum WorldRead {
-      NONE,
-      PLACEMENT,
-      LIFECYCLE
+      NONE(null),
+      PLACEMENT("ReadInitialPlayerLocationRegion"),
+      LIFECYCLE("ReadWorldCanonicalInstanceLifecycle");
+
+      private final String rpcMethod;
+
+      WorldRead(String rpcMethod) {
+        this.rpcMethod = rpcMethod;
+      }
     }
 
     final java.util.concurrent.CountDownLatch withheldReadEntered =
         new java.util.concurrent.CountDownLatch(1);
     volatile WorldRead withholdWorldRead = WorldRead.NONE;
+
+    volatile Deadline dispatchedWorldReadDeadline;
+    volatile Runnable beforeEntityReply = () -> {};
+
     final CanonicalInitialPlayerLocationRequest request;
     private final Map<String, Placement> placements = new ConcurrentHashMap<>();
+    private final AtomicLong nextAdditionalRuntimeEntityId = new AtomicLong(7302L);
     private final Placement originalPlacement;
     final net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocationRegionResolver
         resolver;
@@ -359,19 +392,18 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
       var worldSelector = publishedRelease.worldStartLocationEvidence();
       var participants =
           publishedRelease.participantDigests().stream()
-              .map(
-                  participant ->
-                      new net.firedevops.firemud.common.gamedesign
-                          .AuthoredWorldReleaseAttestationEvidence.Participant(
-                          participant.participantKey(),
-                          participant.scopeValue(),
-                          false,
-                          null,
-                          participant.appliedCommitId(),
-                          participant.contentDigest(),
-                          participant.digestSchemaVersion(),
-                          participant.abilitySchemaDigest() != null,
-                          participant.abilitySchemaDigest()))
+              .map(participant ->
+                  new net.firedevops.firemud.common.gamedesign
+                      .AuthoredWorldReleaseAttestationEvidence.Participant(
+                      participant.participantKey(),
+                      participant.scopeValue(),
+                      false,
+                      null,
+                      participant.appliedCommitId(),
+                      participant.contentDigest(),
+                      participant.digestSchemaVersion(),
+                      participant.abilitySchemaDigest() != null,
+                      participant.abilitySchemaDigest()))
               .toList();
       var release =
           net.firedevops.firemud.common.gamedesign.AuthoredWorldReleaseAttestationEvidence.create(
@@ -507,14 +539,24 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
                         net.firedevops.firemud.worldmanagement.v1
                             .ReadWorldCanonicalInstanceLifecycleResponse>
                     response) {
-              var requested = WorldCanonicalInstanceLifecycleGrpcCodec.fromRequest(incoming);
+              if (!isPeer(caller)) {
+                response.onError(io.grpc.Status.PERMISSION_DENIED.asRuntimeException());
+                return;
+              }
+              final WorldCanonicalInstanceLifecycleEvidence.Request requested;
+              try {
+                requested = WorldCanonicalInstanceLifecycleGrpcCodec.fromRequest(incoming);
+              } catch (IllegalArgumentException invalid) {
+                response.onError(io.grpc.Status.INVALID_ARGUMENT.asRuntimeException());
+                return;
+              }
               var evidence =
                   placements.values().stream()
                       .map(Placement::lifecycle)
                       .filter(capture -> capture.request().equals(requested))
                       .findFirst()
                       .orElse(null);
-              if (!isPeer(caller) || evidence == null) {
+              if (evidence == null) {
                 response.onError(io.grpc.Status.PERMISSION_DENIED.asRuntimeException());
                 return;
               }
@@ -541,12 +583,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
                     response) {
               var placement =
                   placements.values().stream()
-                      .filter(
-                          entry ->
-                              entry
-                                  .request()
-                                  .getAssignmentUuid()
-                                  .equals(incoming.getAssignmentUuid()))
+                      .filter(entry ->
+                          entry.request().getAssignmentUuid().equals(incoming.getAssignmentUuid()))
                       .findFirst()
                       .orElse(null);
               if (!isPeer(caller)
@@ -562,6 +600,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
                 response.onError(io.grpc.Status.PERMISSION_DENIED.asRuntimeException());
                 return;
               }
+              beforeEntityReply.run();
               response.onNext(
                   net.firedevops.firemud.entitymanagement.v1
                       .ReadPreseededActorRuntimeReferenceResponse.newBuilder()
@@ -587,31 +626,103 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
               response.onCompleted();
             }
           };
-      worldServer = server(pki, "world", worldPlacementService, worldLifecycleService);
-      entityServer = server(pki, "entity", entityService);
-      var endpoints = new net.firedevops.firemud.common.config.ServiceEndpointsProperties();
-      endpoints.setWorldManagementService("localhost:" + worldServer.getPort());
-      endpoints.setEntityManagementService("localhost:" + entityServer.getPort());
-      var tls = pki.clientProperties(directory, pki.identity("client"));
-      var channels = new net.firedevops.firemud.common.grpc.GrpcChannelFactory();
-      placement =
-          new net.firedevops.firemud.gamesession.client.CanonicalInitialPlayerLocationClient(
-              endpoints, tls, channels, namespace);
-      lifecycle =
-          new net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleClient(
-              endpoints, tls, channels, namespace);
-      entity =
-          new net.firedevops.firemud.gamesession.client
-              .CanonicalPreseededActorRuntimeReferenceClient(endpoints, tls, channels, namespace);
-      placement.init();
-      lifecycle.init();
-      entity.init();
-      resolver =
-          new net.firedevops.firemud.gamesession.service
-              .CanonicalInitialPlayerLocationRegionResolver(
-              placement,
-              new net.firedevops.firemud.gamesession.service
-                  .CanonicalRegionBootstrapAssignmentResolver(lifecycle));
+      var acquired = new ArrayDeque<AutoCloseable>();
+      try {
+        worldServer = server(pki, "world", worldPlacementService, worldLifecycleService);
+        acquired.push(() -> stopSetupServer(worldServer));
+        entityServer = server(pki, "entity", entityService);
+        acquired.push(() -> stopSetupServer(entityServer));
+        var endpoints = new net.firedevops.firemud.common.config.ServiceEndpointsProperties();
+        endpoints.setWorldManagementService("localhost:" + worldServer.getPort());
+        endpoints.setEntityManagementService("localhost:" + entityServer.getPort());
+        var tls = pki.clientProperties(directory, pki.identity("client"));
+        var channels =
+            new GrpcChannelFactory() {
+              @Override
+              public ManagedChannel buildChannel(
+                  String target,
+                  int defaultPort,
+                  CommonGrpcClientProperties properties,
+                  boolean keepAlive)
+                  throws SSLException {
+                var channel = super.buildChannel(target, defaultPort, properties, keepAlive);
+                if (!target.equals(endpoints.getWorldManagementService())) return channel;
+                return observeWorldReadDeadline(channel);
+              }
+            };
+        placement =
+            new net.firedevops.firemud.gamesession.client.CanonicalInitialPlayerLocationClient(
+                endpoints, tls, channels, namespace);
+        acquired.push(placement);
+        lifecycle =
+            new net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleClient(
+                endpoints, tls, channels, namespace);
+        acquired.push(lifecycle);
+        entity =
+            new net.firedevops.firemud.gamesession.client
+                .CanonicalPreseededActorRuntimeReferenceClient(endpoints, tls, channels, namespace);
+        acquired.push(entity);
+        placement.init();
+        lifecycle.init();
+        entity.init();
+        resolver =
+            new net.firedevops.firemud.gamesession.service
+                .CanonicalInitialPlayerLocationRegionResolver(
+                placement,
+                new net.firedevops.firemud.gamesession.service
+                    .CanonicalRegionBootstrapAssignmentResolver(lifecycle));
+      } catch (Exception | Error setupFailure) {
+        for (var resource : acquired) {
+          closeAfterSetupFailure(setupFailure, resource);
+        }
+        throw setupFailure;
+      }
+    }
+
+    private ManagedChannel observeWorldReadDeadline(ManagedChannel channel) {
+      return new ManagedChannel() {
+        private volatile ManagedChannel delegate = channel;
+
+        @Override
+        public <RequestT, ResponseT> ClientCall<RequestT, ResponseT> newCall(
+            MethodDescriptor<RequestT, ResponseT> method, CallOptions options) {
+          if (method.getBareMethodName().equals(withholdWorldRead.rpcMethod))
+            dispatchedWorldReadDeadline = options.getDeadline();
+          return delegate.newCall(method, options);
+        }
+
+        @Override
+        public String authority() {
+          return delegate.authority();
+        }
+
+        @Override
+        public ManagedChannel shutdown() {
+          delegate = delegate.shutdown();
+          return this;
+        }
+
+        @Override
+        public ManagedChannel shutdownNow() {
+          delegate = delegate.shutdownNow();
+          return this;
+        }
+
+        @Override
+        public boolean isShutdown() {
+          return delegate.isShutdown();
+        }
+
+        @Override
+        public boolean isTerminated() {
+          return delegate.isTerminated();
+        }
+
+        @Override
+        public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+          return delegate.awaitTermination(timeout, unit);
+        }
+      };
     }
 
     CanonicalInitialPlayerLocationRequest registerSecondPlacement(UUID characterId) {
@@ -653,7 +764,9 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
               original.graphSha256(),
               original.preparationInputDigest(),
               original.operationalRegionAssignments());
-      return registerPlacement(secondRequest, lifecycleEvidence, 7302L).request();
+      return registerPlacement(
+              secondRequest, lifecycleEvidence, nextAdditionalRuntimeEntityId.getAndIncrement())
+          .request();
     }
 
     private Placement registerPlacement(
@@ -737,7 +850,30 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
         factory.addService(
             io.grpc.ServerInterceptors.intercept(
                 service, new net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor()));
-      return factory.createServer().start();
+      var server = factory.createServer();
+      try {
+        return server.start();
+      } catch (Exception | Error setupFailure) {
+        closeAfterSetupFailure(setupFailure, () -> stopSetupServer(server));
+        throw setupFailure;
+      }
+    }
+
+    private static void stopSetupServer(io.grpc.Server server) throws InterruptedException {
+      server.shutdownNow();
+      if (!server.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS)) {
+        throw new IllegalStateException("Controlled source server did not terminate during setup");
+      }
+    }
+
+    private static void closeAfterSetupFailure(Throwable failure, AutoCloseable resource) {
+      try {
+        resource.close();
+      } catch (Exception | Error cleanupFailure) {
+        if (failure != cleanupFailure) {
+          failure.addSuppressed(cleanupFailure);
+        }
+      }
     }
 
     @Override

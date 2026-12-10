@@ -6,8 +6,15 @@ import jakarta.servlet.http.HttpServletRequest;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
+import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountRestrictionRefused;
+import net.firedevops.firemud.accountservice.repository.AccountPlatformRestrictionOperationRepository.RestrictionProjectionUnavailableException;
+import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService.OriginalAccountBearerTimeRefused;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader;
 import net.firedevops.firemud.accountservice.service.session.AccountHostingFirstInvoicePaymentService;
 import net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose;
+import net.firedevops.firemud.common.ApiResponse;
+import net.firedevops.firemud.common.ErrorDetail;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -20,6 +27,11 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.server.ResponseStatusException;
+import tools.jackson.core.JsonParser;
+import tools.jackson.core.JsonToken;
+import tools.jackson.databind.DeserializationContext;
+import tools.jackson.databind.ValueDeserializer;
+import tools.jackson.databind.annotation.JsonDeserialize;
 
 /** Registered only by the isolated receiving composition; production activation remains held. */
 @org.springframework.web.bind.annotation.RestController
@@ -51,19 +63,19 @@ public final class AccountHostingFirstInvoiceController {
       @PathVariable UUID subscriptionId,
       @RequestBody ReauthenticationRequest request) {
     String token = bearer(transport, authorization);
-    if (request.billingBinding() == null) {
-      // Pre-binding evidence has no invoice context. Account permits only its exact retained,
-      // credential-bound replay; the result cannot authorize payment or write an invoice fence.
-      return noStore(
-          new ReauthenticationResponse(
-              payments.replayHistoricalUnboundReauthentication(
-                  token,
-                  request.requestId(),
-                  request.confirmationRequestId(),
-                  request.email(),
-                  request.secret())));
-    }
     var binding = request.billingBinding();
+    if (binding == null
+        || binding.originalRequestId() == null
+        || binding.expectedRowVersion() <= 0
+        || binding.expectedAuthorizationVersion() == null
+        || binding.expectedAuthorizationVersion() < 0
+        || binding.acceptedTupleDigest() == null
+        || binding.acceptedTupleDigest().isBlank()
+        || binding.invoiceExpiresAt() == null
+        || binding.authorizationPurpose() == null) {
+      throw new ResponseStatusException(
+          HttpStatus.BAD_REQUEST, "Explicit invoice binding required");
+    }
     return noStore(
         new ReauthenticationResponse(
             payments.reauthenticate(
@@ -112,6 +124,10 @@ public final class AccountHostingFirstInvoiceController {
       @RequestBody RenewalRequest request)
       throws StripeException {
     String token = bearer(transport, authorization);
+    if (request.expectedAuthorizationVersion() == null) {
+      throw new ResponseStatusException(
+          HttpStatus.BAD_REQUEST, "Explicit authorization version required");
+    }
     if (!request.acceptCharge())
       throw new ResponseStatusException(
           HttpStatus.BAD_REQUEST, "Explicit exact charge consent required");
@@ -142,6 +158,7 @@ public final class AccountHostingFirstInvoiceController {
     net.firedevops.firemud.common.security.AccountPublicJwksCache.SourceUnavailableException.class,
     net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier
         .VerificationUnavailableException.class,
+    RestrictionProjectionUnavailableException.class,
     org.springframework.dao.DataAccessException.class,
     org.springframework.transaction.TransactionException.class
   })
@@ -151,13 +168,28 @@ public final class AccountHostingFirstInvoiceController {
         .body(new ErrorResponse("AUTH_UNAVAILABLE"));
   }
 
-  @ExceptionHandler(
-      net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationException
-          .class)
+  @ExceptionHandler({
+    net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationException.class,
+    OriginalAccountBearerTimeRefused.class,
+    AccountRestrictionRefused.class,
+    AccountControlUiRegistryReader.RegistryRefusedException.class
+  })
   public ResponseEntity<ErrorResponse> authenticationRefused() {
     return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
         .cacheControl(CacheControl.noStore())
         .body(new ErrorResponse("AUTH_SESSION_REVOKED"));
+  }
+
+  @ExceptionHandler(AuthenticationException.class)
+  public ResponseEntity<?> credentialRefused(AuthenticationException failure) {
+    if ("INVALID_CREDENTIALS".equals(failure.getCode())
+        || "AUTH_INVALID_CREDENTIALS".equals(failure.getCode())) {
+      return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+          .cacheControl(CacheControl.noStore())
+          .body(ApiResponse.error(new ErrorDetail(failure.getCode(), "Invalid credentials")));
+    }
+    if ("AUTH_UNAVAILABLE".equals(failure.getCode())) return authenticationUnavailable();
+    return authenticationRefused();
   }
 
   @ExceptionHandler(StripeException.class)
@@ -223,7 +255,7 @@ public final class AccountHostingFirstInvoiceController {
   public record BillingReauthenticationBinding(
       UUID originalRequestId,
       long expectedRowVersion,
-      long expectedAuthorizationVersion,
+      Long expectedAuthorizationVersion,
       String acceptedTupleDigest,
       Instant invoiceExpiresAt,
       BillingAuthorizationPurpose authorizationPurpose) {}
@@ -235,7 +267,32 @@ public final class AccountHostingFirstInvoiceController {
       long expectedRowVersion,
       UUID reauthenticationEvidenceId,
       String acceptedTupleDigest,
-      boolean acceptCharge) {}
+      @JsonDeserialize(using = LiteralConsentDeserializer.class) boolean acceptCharge) {}
+
+  public static final class LiteralConsentDeserializer extends ValueDeserializer<Boolean> {
+    private static final Object CONSENT_READ = new Object();
+
+    @Override
+    public Boolean deserialize(JsonParser parser, DeserializationContext context) {
+      // These are top-level request DTOs. Track explicit consent once per document read.
+      if (context.getAttribute(CONSENT_READ) != null) {
+        return context.reportInputMismatch(Boolean.class, "acceptCharge must be supplied once");
+      }
+      context.setAttribute(CONSENT_READ, Boolean.TRUE);
+      if (parser.currentToken() == JsonToken.VALUE_TRUE) {
+        return true;
+      }
+      if (parser.currentToken() == JsonToken.VALUE_FALSE) {
+        return false;
+      }
+      return context.reportInputMismatch(Boolean.class, "acceptCharge must be a JSON boolean");
+    }
+
+    @Override
+    public Boolean getNullValue(DeserializationContext context) {
+      return context.reportInputMismatch(Boolean.class, "acceptCharge must be a JSON boolean");
+    }
+  }
 
   public record ConfirmationResponse(String status, String clientSecret) {
     @Override
@@ -248,8 +305,8 @@ public final class AccountHostingFirstInvoiceController {
       UUID requestId,
       UUID authorizationRequestId,
       long expectedRowVersion,
-      long expectedAuthorizationVersion,
+      Long expectedAuthorizationVersion,
       UUID reauthenticationEvidenceId,
       String acceptedTupleDigest,
-      boolean acceptCharge) {}
+      @JsonDeserialize(using = LiteralConsentDeserializer.class) boolean acceptCharge) {}
 }

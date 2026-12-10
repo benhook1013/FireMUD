@@ -29,26 +29,36 @@ runs:
         requirements: yaml
 
     - name: ⚙️ Set Up Java
-      uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
       with:
         distribution: 'temurin'
         java-version: ${{ inputs.java-version }}
 
+    - name: Restore Gradle dependencies
+      uses: ./.github/actions/gradle-dependency-cache
+
     - name: ⚙️ Set Up Gradle
       uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
       with:
+        cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/develop' }}
         build-scan-publish: true
         build-scan-terms-of-use-url: 'https://gradle.com/help/legal-terms-of-use'
         build-scan-terms-of-use-agree: 'yes'
-        cache-read-only: false
 
     # Cached negative Spring Boot 4.1.1 resolution requires metadata revalidation (CI 37847761035).
     - name: 🧪 Run Gradle Checks
       id: checks
       shell: bash
+      env:
+        MODULE: ${{ inputs.module }}
+        PARTITION: ${{ inputs.partition }}
       run: |
         echo "::group::Run Module Validation"
-        bash ./.github/scripts/run-gradle-module-checks.sh '${{ inputs.module }}' '${{ inputs.partition }}'
+        check_command=(bash ./.github/scripts/run-gradle-module-checks.sh "$MODULE" "$PARTITION")
+        if [[ "$MODULE" == game-design-service ]]; then
+          check_command=(timeout --kill-after=10s 30m "${check_command[@]}")
+        fi
+        "${check_command[@]}"
         echo "::endgroup::"
 
     - name: 📦 Build Runtime JAR

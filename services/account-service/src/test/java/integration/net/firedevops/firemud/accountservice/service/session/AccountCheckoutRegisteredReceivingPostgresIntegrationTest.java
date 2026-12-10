@@ -183,7 +183,10 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
       var source = upstream.receivingSources();
       var hosting =
           CanonicalHostingSubscriptionTestFixture.createAwaitingPayment(
-              Objects.requireNonNull(source.manager.getDataSource()), account, NAMESPACE);
+              Objects.requireNonNull(source.manager.getDataSource()),
+              account,
+              NAMESPACE,
+              temporary);
       assertThat(
               source
                   .dsl
@@ -371,11 +374,15 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         }
         hosting.firstInvoiceConfirmationStatus("requires_action");
         var handoff = receiving.request("POST", authorizationPath, bearer, authorization);
-        assertThat(handoff.statusCode()).isEqualTo(200);
-        assertThat(JSON.readTree(handoff.body()).path("status").asText())
-            .isEqualTo("requires_action");
-        assertThat(receiving.request("POST", authorizationPath, bearer, authorization).statusCode())
-            .isEqualTo(200);
+        var sameOwnerRetry = receiving.request("POST", authorizationPath, bearer, authorization);
+        for (var response : List.of(handoff, sameOwnerRetry)) {
+          assertThat(response.statusCode()).isEqualTo(200);
+          assertThat(response.headers().firstValue("cache-control")).contains("no-store");
+          var action = JSON.readTree(response.body());
+          assertThat(action.path("status").asText()).isEqualTo("requires_action");
+          assertThat(action.path("clientSecret").asText())
+              .isEqualTo(tuple.path("paymentIntentId").asText() + "_secret_testOnly");
+        }
         if (preRowRenewal) {
           assertThat(receiving.request("POST", path + "/confirm", bearer, consent).statusCode())
               .isEqualTo(409);
@@ -395,13 +402,6 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
             .isEqualTo("AWAITING_PAYMENT");
         assertThat(receiving.rawWebhook(hosting.signedSuccessPayload(), null).statusCode())
             .isEqualTo(400);
-        // Let the original controlled ten-second provider-dispatch lease expire without issuing
-        // repeated reconciliation commands or changing the real receiving clock.
-        Thread.sleep(Duration.ofSeconds(11));
-        // The controlled provider event follows real owner consent. Advance only the provider
-        // fixture clock; receiving keeps its genuine clock and unchanged consent/lease guards.
-        hosting.clock().advance(Duration.between(hosting.clock().instant(), Instant.now()));
-        var success = hosting.signedSuccess();
         var consentedAt =
             source
                 .dsl
@@ -410,8 +410,25 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
                         + " request_id = ?",
                     confirmation)
                 .get(0, OffsetDateTime.class);
+        // The provider-created second must be strictly later than the committed consent second.
+        long providerSecondDeadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        Instant databaseTime;
+        do {
+          databaseTime =
+              source
+                  .dsl
+                  .fetchSingle("SELECT clock_timestamp()")
+                  .get(0, OffsetDateTime.class)
+                  .toInstant();
+          if (databaseTime.getEpochSecond() > consentedAt.toEpochSecond()) break;
+          if (System.nanoTime() >= providerSecondDeadline)
+            throw new AssertionError("Provider observation did not advance past consent");
+          Thread.sleep(25);
+        } while (true);
+        hosting.clock().advanceToAtLeast(databaseTime);
+        var success = hosting.syntheticSignedSuccessAt(databaseTime);
         assertThat(JSON.readTree(success.payload()).path("created").asLong())
-            .isGreaterThanOrEqualTo(consentedAt.toEpochSecond());
+            .isGreaterThan(consentedAt.toEpochSecond());
         var completion = receiving.rawWebhook(success.payload(), success.signature());
         assertThat(completion.statusCode()).isEqualTo(200);
         assertThat(JSON.readTree(completion.body()).path("state").asText()).isEqualTo("COMMITTED");
@@ -732,7 +749,8 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
                         headerTrust,
                         8080,
                         java.time.Clock.systemUTC(),
-                        java.util.Set.of("test"))));
+                        java.util.Set.of("test")),
+                    gateway.getEnvironment()));
         gateway.register(
             GatewayWebFlux.class,
             net.firedevops.firemud.springcloudgateway.config.AccountCheckoutReceivingConfiguration

@@ -50,7 +50,8 @@ public final class AccountHostingFirstInvoiceWebhookController {
       throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE);
     byte[] bytes = request.getInputStream().readNBytes(MAX_BODY_BYTES + 1);
     try {
-      if (bytes.length == 0 || bytes.length > MAX_BODY_BYTES)
+      if (bytes.length == 0) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+      if (bytes.length > MAX_BODY_BYTES)
         throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE);
       String raw =
           StandardCharsets.UTF_8
@@ -65,6 +66,7 @@ public final class AccountHostingFirstInvoiceWebhookController {
       String state = completion.state();
       boolean terminal =
           "COMMITTED".equals(state)
+              || "CANCELED".equals(state)
               || "IGNORED".equals(state)
               || "OPERATOR_RECONCILIATION_REQUIRED".equals(state);
       return ResponseEntity.status(terminal ? HttpStatus.OK : HttpStatus.SERVICE_UNAVAILABLE)

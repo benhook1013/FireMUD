@@ -73,16 +73,14 @@ public final class AccountCheckoutHttpClient {
               .responseTimeout(Duration.ofMillis(properties.getResponseTimeoutMs()))
               .disableRetry(true)
               .followRedirect(false)
-              .secure(
-                  ssl ->
-                      ssl.sslContext(sslContext)
-                          .handshakeTimeout(Duration.ofMillis(properties.getResponseTimeoutMs()))
-                          .handlerConfigurator(
-                              sslHandler -> {
-                                SSLParameters parameters = sslHandler.engine().getSSLParameters();
-                                parameters.setEndpointIdentificationAlgorithm("HTTPS");
-                                sslHandler.engine().setSSLParameters(parameters);
-                              }));
+              .secure(ssl ->
+                  ssl.sslContext(sslContext)
+                      .handshakeTimeout(Duration.ofMillis(properties.getResponseTimeoutMs()))
+                      .handlerConfigurator(sslHandler -> {
+                        SSLParameters parameters = sslHandler.engine().getSSLParameters();
+                        parameters.setEndpointIdentificationAlgorithm("HTTPS");
+                        sslHandler.engine().setSSLParameters(parameters);
+                      }));
       var strategies =
           org.springframework.web.reactive.function.client.ExchangeStrategies.builder()
               .codecs(codecs -> codecs.defaultCodecs().maxInMemorySize(MAX_RESPONSE_BYTES))
@@ -148,21 +146,19 @@ public final class AccountCheckoutHttpClient {
     return webClient
         .method(method)
         .uri(target)
-        .headers(
-            outgoing -> {
-              if (contentType != null) outgoing.set(HttpHeaders.CONTENT_TYPE, contentType);
-              if (authorization != null) outgoing.set(HttpHeaders.AUTHORIZATION, authorization);
-              if (stripeSignature != null) outgoing.set("Stripe-Signature", stripeSignature);
-            })
+        .headers(outgoing -> {
+          if (contentType != null) outgoing.set(HttpHeaders.CONTENT_TYPE, contentType);
+          if (authorization != null) outgoing.set(HttpHeaders.AUTHORIZATION, authorization);
+          if (stripeSignature != null) outgoing.set("Stripe-Signature", stripeSignature);
+        })
         .bodyValue(body)
-        .exchangeToMono(
-            response ->
-                readResponse(
-                    method,
-                    accountPath,
-                    response.statusCode(),
-                    response.headers().asHttpHeaders(),
-                    response.bodyToMono(byte[].class)))
+        .exchangeToMono(response ->
+            readResponse(
+                method,
+                accountPath,
+                response.statusCode(),
+                response.headers().asHttpHeaders(),
+                response.bodyToMono(byte[].class)))
         .timeout(totalTimeout)
         .onErrorResume(ignored -> Mono.just(ForwardedResponse.gatewayError()));
   }
@@ -291,7 +287,7 @@ public final class AccountCheckoutHttpClient {
     if (contentType == null) return false;
     try {
       MediaType parsed = MediaType.parseMediaType(contentType);
-      return MediaType.APPLICATION_JSON.isCompatibleWith(parsed);
+      return MediaType.APPLICATION_JSON.equalsTypeAndSubtype(parsed);
     } catch (RuntimeException malformed) {
       return false;
     }

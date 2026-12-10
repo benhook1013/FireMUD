@@ -8,11 +8,15 @@ import java.util.Objects;
 import net.firedevops.firemud.account.v1.AccountControlUiAuthenticationServiceGrpc;
 import net.firedevops.firemud.account.v1.AuthLoginRequest;
 import net.firedevops.firemud.account.v1.AuthLoginResponse;
+import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountRestrictionRefused;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService.OriginalAccountBearerTimeRefused;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiIssuanceService;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader.RegistryRefusedException;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationException;
 
 /** Exact Gateway workload receiving. Primary authentication and issuance remain Account-owned. */
 public final class AccountControlUiAuthenticationGrpcService
@@ -89,7 +93,11 @@ public final class AccountControlUiAuthenticationGrpcService
               refusal.retryAfterMillis()));
       response.onCompleted();
     } catch (AuthenticationException
-        | AccountControlUiIssuanceService.PermanentRecoveryDenialException denied) {
+        | AccountControlUiIssuanceService.PermanentRecoveryDenialException
+        | RegistryRefusedException
+        | AccountRestrictionRefused
+        | OriginalAccountBearerTimeRefused
+        | VerificationException denied) {
       response.onNext(AccountControlUiAuthenticationGrpcCodec.toResponse(request, null));
       response.onCompleted();
     } catch (AccountControlUiIssuanceService.IdempotencyConflictException conflict) {

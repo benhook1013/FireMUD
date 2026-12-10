@@ -58,12 +58,14 @@ export default function HostingFirstInvoiceCheckout({
   > | null>(null);
   const [evidenceReady, setEvidenceReady] = useState(false);
   const [held, setHeld] = useState(false);
+  const [statusOnly, setStatusOnly] = useState(false);
   const [renewing, setRenewing] = useState(false);
   const [closed, setClosed] = useState(false);
   const [now, setNow] = useState(Date.now);
   const attempt = useRef<Attempt | null>(null);
   const locked = useRef(false);
   const operation = useRef(0);
+  const mounted = useRef(true);
   const currentStripe = useRef({ context: stripeContext, stripe });
 
   useLayoutEffect(() => {
@@ -80,12 +82,18 @@ export default function HostingFirstInvoiceCheckout({
     }
   }, [stripeContext, stripe]);
 
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      operation.current += 1;
+      attempt.current = null;
+    };
+  }, []);
+
   useEffect(() => {
     const tick = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => {
-      window.clearInterval(tick);
-      operation.current += 1;
-    };
+    return () => window.clearInterval(tick);
   }, []);
 
   const query = useQuery({
@@ -96,13 +104,14 @@ export default function HostingFirstInvoiceCheckout({
     gcTime: 0,
     retry: false,
     refetchOnWindowFocus: true,
-    enabled: !closed,
+    enabled: !closed || pending,
     refetchInterval: (current) =>
-      !closed &&
-      current.state.data?.state === 'AWAITING_PAYMENT' &&
-      (pending ||
-        current.state.data?.confirmationRequestId ||
-        current.state.data?.preRowOriginalRequestId)
+      current.state.data?.state === 'RECONCILING' ||
+      (current.state.data?.state === 'AWAITING_PAYMENT' &&
+        (pending ||
+          (!closed &&
+            (current.state.data?.confirmationRequestId ||
+              current.state.data?.preRowOriginalRequestId))))
         ? 3000
         : false,
   });
@@ -110,6 +119,11 @@ export default function HostingFirstInvoiceCheckout({
   const invoice = query.data;
   const committed = invoice?.state === 'COMMITTED' && !query.isError;
   const canceled = invoice?.state === 'CANCELED';
+  const awaitingPayment = invoice?.state === 'AWAITING_PAYMENT';
+  const reconciling = invoice?.state === 'RECONCILING';
+  const operatorReconciliation =
+    invoice?.state === 'OPERATOR_RECONCILIATION_REQUIRED';
+  const paymentAvailable = stripe !== null;
   const expired = invoice ? now >= Date.parse(invoice.expiresAt) : true;
   const consented = Boolean(
     invoice && accepted && sameCharge(invoice, accepted) && !expired
@@ -143,21 +157,26 @@ export default function HostingFirstInvoiceCheckout({
     sameCharge(dispatchedOperation.invoice, invoice)
   );
   const canRenewAuthorization = Boolean(
+    !statusOnly &&
+    paymentAvailable &&
+    awaitingPayment &&
     (invoice?.confirmationRequestId || preRowOriginal) &&
     (!dispatchedOperation || retainedOperationMatchesAttempt)
   );
 
   function renewAuthorization() {
-    if (!canRenewAuthorization) return;
-    attempt.current = preRowOriginal
-      ? {
-          invoice: preRowOriginal.invoice,
-          requestId: preRowOriginal.requestId,
-          authorizationRequestId: crypto.randomUUID(),
-          reauthenticationRequestId: crypto.randomUUID(),
-          dispatched: false,
-        }
-      : null;
+    if (locked.current || busy || query.isError || !canRenewAuthorization)
+      return;
+    const requestId =
+      preRowOriginal?.requestId ?? invoice?.confirmationRequestId;
+    if (!invoice || !requestId) return;
+    attempt.current = {
+      invoice,
+      requestId,
+      authorizationRequestId: crypto.randomUUID(),
+      reauthenticationRequestId: crypto.randomUUID(),
+      dispatched: false,
+    };
     setAccepted(null);
     setEvidenceReady(false);
     setHeld(false);
@@ -182,6 +201,9 @@ export default function HostingFirstInvoiceCheckout({
     // A ref, not only a disabled button, excludes same-turn duplicate clicks.
     if (
       locked.current ||
+      !paymentAvailable ||
+      !awaitingPayment ||
+      query.isError ||
       !invoice ||
       !accepted ||
       !consented ||
@@ -230,7 +252,7 @@ export default function HostingFirstInvoiceCheckout({
       if (retained && !sameCharge(retained.invoice, latest)) {
         // Never turn an uncertain old charge into a replacement confirmation.
         if (retained.dispatched) {
-          retained.evidenceId = undefined;
+          attempt.current = { ...retained, evidenceId: undefined };
           setAccepted(null);
           setEvidenceReady(false);
           setHeld(true);
@@ -242,25 +264,25 @@ export default function HostingFirstInvoiceCheckout({
         }
         retained = null;
       }
+      if (
+        renewing &&
+        (!retained ||
+          (!latest.confirmationRequestId && !latest.preRowOriginalRequestId))
+      ) {
+        attempt.current = retained?.dispatched
+          ? { ...retained, evidenceId: undefined }
+          : null;
+        setHeld(true);
+        setRenewing(false);
+        setAccepted(null);
+        setEvidenceReady(false);
+        setMessage(
+          'Account no longer exposes the original operation. Check its status before renewing authorization.'
+        );
+        return;
+      }
       if (!retained) {
-        if (
-          renewing &&
-          !latest.confirmationRequestId &&
-          !latest.preRowOriginalRequestId
-        ) {
-          setHeld(true);
-          setRenewing(false);
-          setAccepted(null);
-          setEvidenceReady(false);
-          setMessage(
-            'Account no longer exposes the original operation. Check its status before renewing authorization.'
-          );
-          return;
-        }
-        if (
-          (latest.confirmationRequestId || latest.preRowOriginalRequestId) &&
-          !renewing
-        ) {
+        if (latest.confirmationRequestId || latest.preRowOriginalRequestId) {
           setHeld(true);
           setRenewing(false);
           setAccepted(null);
@@ -271,13 +293,7 @@ export default function HostingFirstInvoiceCheckout({
         }
         retained = {
           invoice: latest,
-          requestId:
-            latest.confirmationRequestId ??
-            latest.preRowOriginalRequestId ??
-            crypto.randomUUID(),
-          ...(latest.confirmationRequestId || latest.preRowOriginalRequestId
-            ? { authorizationRequestId: crypto.randomUUID() }
-            : {}),
+          requestId: crypto.randomUUID(),
           reauthenticationRequestId: crypto.randomUUID(),
           dispatched: false,
         };
@@ -340,16 +356,31 @@ export default function HostingFirstInvoiceCheckout({
           },
           ...credentials,
         });
-        retained.evidenceId = proof.evidenceId;
-        if (!active()) return;
+        if (attempt.current !== retained) return;
+        retained = { ...retained, evidenceId: proof.evidenceId };
+        attempt.current = retained;
         setEvidenceReady(true);
+        if (!active()) return;
       }
       if (Date.now() >= Date.parse(latest.expiresAt)) {
         setAccepted(null);
         setMessage('The invoice expired. No new confirmation was sent.');
         return;
       }
-      retained.dispatched = true;
+      if (
+        currentStripe.current !== submittedStripe ||
+        !submittedStripe.stripe
+      ) {
+        setAccepted(null);
+        setMessage(
+          'Stripe authentication is unavailable. Only Account status is available.'
+        );
+        return;
+      }
+      const evidenceId = retained.evidenceId;
+      if (!evidenceId) return;
+      retained = { ...retained, dispatched: true };
+      attempt.current = retained;
       setDispatchedOperation({
         invoice: retained.invoice,
         requestId: retained.requestId,
@@ -361,7 +392,7 @@ export default function HostingFirstInvoiceCheckout({
       const consent = {
         requestId: retained.requestId,
         expectedRowVersion: retained.invoice.expectedRowVersion,
-        reauthenticationEvidenceId: retained.evidenceId,
+        reauthenticationEvidenceId: evidenceId,
         acceptedTupleDigest: retained.invoice.tupleDigest,
         acceptCharge: true as const,
       };
@@ -372,15 +403,23 @@ export default function HostingFirstInvoiceCheckout({
             expectedAuthorizationVersion: retained.invoice.authorizationVersion,
           })
         : await client.confirm(subscriptionId, latest.paymentIntentId, consent);
-      if (!active()) return;
+      const statusOnlyOutcome =
+        handoff.status === 'AUTHORIZED_NOT_CONFIRMED' ||
+        handoff.status === 'requires_payment_method';
+      if (
+        !active() &&
+        !(mounted.current && attempt.current === retained && statusOnlyOutcome)
+      )
+        return;
       if (handoff.status === 'AUTHORIZED_NOT_CONFIRMED') {
         setHeld(true);
         setRenewing(false);
         setAccepted(null);
         setMessage(
-          'Account retained the authorization, but provider confirmation is unresolved. Only status recovery is available. No replacement charge was requested.'
+          'Account retained the authorization, but provider confirmation is unresolved. Check Account status before explicitly renewing the same operation. No replacement charge was requested.'
         );
       } else if (handoff.status === 'requires_payment_method') {
+        setStatusOnly(true);
         setHeld(true);
         setRenewing(false);
         setEvidenceReady(false);
@@ -497,6 +536,31 @@ export default function HostingFirstInvoiceCheckout({
         <Typography role="status">
           Checkout closed. Closing does not cancel a confirmation already sent.
         </Typography>
+        {statusOnly && message && <Alert severity="warning">{message}</Alert>}
+        {query.isError ? (
+          <Alert severity="warning">
+            The latest Account status check failed. Check again before relying
+            on the previous result.
+          </Alert>
+        ) : (
+          <Typography role="status">
+            {committed
+              ? 'Account confirmed and committed this first-invoice payment.'
+              : canceled
+                ? 'Account recorded this checkout as canceled.'
+                : reconciling
+                  ? 'Account is reconciling this payment.'
+                  : operatorReconciliation
+                    ? 'This payment requires operator reconciliation.'
+                    : 'Account has not confirmed payment completion.'}
+          </Typography>
+        )}
+        <Button
+          disabled={query.isFetching}
+          onClick={() => void query.refetch()}
+        >
+          Check Account status
+        </Button>
         <Button disabled={busy} onClick={() => setClosed(false)}>
           Resume checkout
         </Button>
@@ -519,7 +583,7 @@ export default function HostingFirstInvoiceCheckout({
             confirmed.
           </Alert>
         )}
-        {invoice && (
+        {invoice && !query.isError && (
           <>
             <Box component="dl" sx={{ m: 0, textAlign: 'left' }}>
               <dt>Subscription</dt>
@@ -547,7 +611,18 @@ export default function HostingFirstInvoiceCheckout({
                 Account recorded this checkout as canceled. Payment
                 authorization is closed.
               </Alert>
-            ) : (
+            ) : reconciling || operatorReconciliation ? (
+              <Alert severity="warning">
+                {reconciling
+                  ? 'Account is reconciling this payment. Check status for this same invoice.'
+                  : 'This payment requires operator reconciliation. No payment action is available.'}
+              </Alert>
+            ) : awaitingPayment && !paymentAvailable ? (
+              <Alert severity="warning">
+                Stripe authentication is unavailable. Only Account status is
+                available.
+              </Alert>
+            ) : awaitingPayment ? (
               <>
                 <Alert severity="info">
                   {recovering
@@ -643,7 +718,7 @@ export default function HostingFirstInvoiceCheckout({
                   </>
                 )}
               </>
-            )}
+            ) : null}
           </>
         )}
         {!committed && !canceled && message && (
@@ -663,7 +738,7 @@ export default function HostingFirstInvoiceCheckout({
               </Button>
             )}
           <Button
-            disabled={busy || query.isFetching}
+            disabled={query.isFetching}
             onClick={() => void query.refetch()}
           >
             Check Account status

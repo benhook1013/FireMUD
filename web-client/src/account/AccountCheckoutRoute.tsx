@@ -62,7 +62,8 @@ const defaultLoginApi = createAccountControlUiApi(
 
 function parseSubscriptionId(pathname: string): string | null {
   const match = subscriptionRoute.exec(pathname);
-  return match?.[1].toLowerCase() ?? null;
+  const id = match?.[1].toLowerCase();
+  return !id || id === '00000000-0000-0000-0000-000000000000' ? null : id;
 }
 
 export default function AccountCheckoutRoute({
@@ -190,18 +191,19 @@ interface CheckoutProps {
   loadStripeClient: (publishableKey: string) => Promise<HostingStripe>;
 }
 
+type StripeLoadContext = Pick<CheckoutProps, 'sessionIdentity'> & {
+  publishableKey: string;
+  loader: CheckoutProps['loadStripeClient'];
+};
+
 type StripeLoadResult =
   | {
-      sessionIdentity: string;
-      publishableKey: string;
-      loader: CheckoutProps['loadStripeClient'];
+      context: StripeLoadContext;
       status: 'ready';
       stripe: HostingStripe;
     }
   | {
-      sessionIdentity: string;
-      publishableKey: string;
-      loader: CheckoutProps['loadStripeClient'];
+      context: StripeLoadContext;
       status: 'unavailable';
     };
 
@@ -214,7 +216,7 @@ function CheckoutForSession({
 }: CheckoutProps) {
   const [stripeLoadResult, setStripeLoadResult] =
     useState<StripeLoadResult | null>(null);
-  const stripeContext = useMemo(
+  const stripeContext = useMemo<StripeLoadContext>(
     () => ({
       sessionIdentity,
       publishableKey: stripePublishableKey,
@@ -233,16 +235,14 @@ function CheckoutForSession({
 
   useEffect(() => {
     let current = true;
-    if (!publishableKeyPattern.test(stripePublishableKey)) return;
+    if (!publishableKeyPattern.test(stripeContext.publishableKey)) return;
     void Promise.resolve()
-      .then(() => loadStripeClient(stripePublishableKey))
+      .then(() => stripeContext.loader(stripeContext.publishableKey))
       .then(
         (loaded) => {
           if (current) {
             setStripeLoadResult({
-              sessionIdentity,
-              publishableKey: stripePublishableKey,
-              loader: loadStripeClient,
+              context: stripeContext,
               status: 'ready',
               stripe: loaded,
             });
@@ -251,9 +251,7 @@ function CheckoutForSession({
         () => {
           if (current) {
             setStripeLoadResult({
-              sessionIdentity,
-              publishableKey: stripePublishableKey,
-              loader: loadStripeClient,
+              context: stripeContext,
               status: 'unavailable',
             });
           }
@@ -262,14 +260,10 @@ function CheckoutForSession({
     return () => {
       current = false;
     };
-  }, [loadStripeClient, sessionIdentity, stripePublishableKey]);
+  }, [stripeContext]);
 
   const matchingResult =
-    stripeLoadResult?.sessionIdentity === sessionIdentity &&
-    stripeLoadResult.publishableKey === stripePublishableKey &&
-    stripeLoadResult.loader === loadStripeClient
-      ? stripeLoadResult
-      : null;
+    stripeLoadResult?.context === stripeContext ? stripeLoadResult : null;
 
   return (
     <Stack spacing={2}>
@@ -323,11 +317,22 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
     () => sessionStore.canRetrySignIn(email.trim()),
     () => false
   );
-  const visibleMessage = sameRequestRecovery
-    ? canRetrySignIn
+  const hasLoginRecovery = useSyncExternalStore(
+    sessionStore.subscribe,
+    () => sessionStore.canRetrySignIn(),
+    () => false
+  );
+  const hasExpiredLoginRecovery = useSyncExternalStore(
+    sessionStore.subscribe,
+    () => sessionStore.hasExpiredLoginRecovery(email.trim()),
+    () => false
+  );
+  const visibleMessage =
+    canRetrySignIn || (!email.trim() && hasLoginRecovery)
       ? retrySignInInstruction
-      : expiredSignInInstruction
-    : message;
+      : sameRequestRecovery || hasExpiredLoginRecovery
+        ? expiredSignInInstruction
+        : message;
   const locked = useRef(false);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -343,6 +348,7 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
     };
     setSecret('');
     try {
+      sessionStore.discardLoginRecoveryIfEmailChanged(credentials.email);
       await sessionStore.signIn(api, credentials);
     } catch (error) {
       if (
@@ -350,7 +356,11 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
         error.code === 'SESSION_REPLACED'
       ) {
         setMessage('This sign-in attempt was replaced. Sign in again.');
-      } else if (sessionStore.canRetrySignIn(credentials.email)) {
+      } else if (
+        (error instanceof ControlUiSessionError &&
+          error.code === 'LOGIN_RECOVERY_EXPIRED') ||
+        sessionStore.canRetrySignIn(credentials.email)
+      ) {
         setSameRequestRecovery(true);
       } else if (
         error instanceof AccountControlUiApiError &&
@@ -394,6 +404,7 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
           disabled={busy}
           onChange={(event) => {
             const nextEmail = event.target.value;
+            sessionStore.discardExpiredLoginRecoveryIfEmailChanged(nextEmail);
             if (
               nextEmail.trim() !== email.trim() &&
               (sessionStore.canRetrySignIn(email.trim()) || sameRequestRecovery)
@@ -401,7 +412,6 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
               setMessage('');
               setSameRequestRecovery(false);
             }
-            sessionStore.discardLoginRecoveryIfEmailChanged(nextEmail.trim());
             setEmail(nextEmail);
           }}
           slotProps={{ htmlInput: { maxLength: 254 } }}
@@ -422,6 +432,23 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
         >
           {busy ? 'Signing in' : 'Sign in'}
         </Button>
+        {hasLoginRecovery && (
+          <Button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              if (locked.current || busy) return;
+              sessionStore.discardLoginRecovery();
+              setSameRequestRecovery(false);
+              setSecret('');
+              setMessage(
+                'Start a new sign-in. If you use email codes, request a fresh code before entering it.'
+              );
+            }}
+          >
+            Start over
+          </Button>
+        )}
         {visibleMessage && (
           <Alert severity="error" role="status">
             {visibleMessage}

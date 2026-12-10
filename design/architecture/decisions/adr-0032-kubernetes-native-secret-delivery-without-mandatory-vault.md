@@ -6,7 +6,7 @@ Accepted
 
 ## Implementation Status
 
-Kubernetes Secret mounts, cert-manager examples, expected-binding preflight, and secret-compliance evidence exist, but the repository does not satisfy the complete target. Base manifests still mount JWT signing material beyond Account, three of the eleven hosted gRPC workloads still use shared leaf material, and production Secret encryption-at-rest/audit proof plus automated rotation/convergence remain incomplete. Hosted preview/dev-demo Helm now defines eight distinct gRPC workload leaf Secrets: five publication workloads plus Account, Game Session, and Social Groups. The shared `firemud-grpc-tls` Secret remains for the common CA trust bundle and the three remaining shared-leaf workloads. Static render and controller-contract proof covers the eight distinct workload bindings and their readiness evidence; live certificate issuance, served-identity convergence, and production-promotion proof remain incomplete. The target remains distinct leaf Secrets for every workload with a shared CA.
+Partially implemented: some workloads still share gRPC leaf material, JWT signing material is mounted beyond Account, and production encryption-at-rest/audit, live issuance, and automated rotation proof are incomplete. Status and proof: [Shared Runtime, Service Contracts, and Persistence tracker](../../project-management/implementation-tracking/shared-runtime-contracts-and-persistence.md).
 
 ## Decision Record
 

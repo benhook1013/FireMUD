@@ -66,6 +66,19 @@ class MembershipAuthorityEventV1CodecTest {
   }
 
   @Test
+  void authorityCheckpointRequiresItsOwnTenantBillingGeneration() {
+    ObjectNode missing = authorityCheckpointPreimage();
+    ((ObjectNode) missing.path("authorityTuple")).remove("tenantBillingCutoff");
+    assertThatThrownBy(() -> seal(missing)).hasMessageContaining("tenantBillingCutoff");
+
+    ObjectNode mismatched = authorityCheckpointPreimage();
+    String tenantId = mismatched.path("tenantId").asText();
+    ((ObjectNode) mismatched.path("authorityTuple").path("tenantBillingCutoff").path(tenantId))
+        .put("tenantAuthorityGeneration", "13");
+    assertThatThrownBy(() -> seal(mismatched)).hasMessageContaining("tenantBillingCutoff");
+  }
+
+  @Test
   void authorityCheckpointRetainsV1ShapeAndMayRefreshOnlyCurrentAuthority() {
     MembershipEvent retainedVector =
         MembershipAuthorityEventV1Codec.verify(
@@ -95,7 +108,13 @@ class MembershipAuthorityEventV1CodecTest {
                 .asText())
         .isNotEqualTo(original.authorityTuple().tenantAuthorityGeneration());
     assertThat(checkpoint.authorityTuple().tenantBillingCutoff().orElseThrow())
-        .containsKey(tenantId);
+        .containsEntry(
+            tenantId,
+            new MembershipAuthorityEventV1Codec.TenantBillingCutoff(
+                "14",
+                "6",
+                MembershipAuthorityEventV1Codec.EVENT_STREAM_PREFIX + "tenant/" + tenantId,
+                "10"));
     assertThat(MembershipAuthorityEventV1Codec.verify(original.canonicalJson()).canonicalJson())
         .isEqualTo(original.canonicalJson());
     assertThat(MembershipAuthorityEventV1Codec.verify(checkpoint.canonicalJson()).canonicalJson())

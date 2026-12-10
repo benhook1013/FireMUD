@@ -9,6 +9,7 @@ import java.util.Map;
 import java.util.UUID;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
+import net.firedevops.firemud.common.authoring.WorldDraftTerminalReadEvidence;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldReleaseAttestationEvidence;
 import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalEvidence;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
@@ -51,7 +52,17 @@ public final class AccountBootstrapRosterFixture {
   }
 
   public static Fixture create() throws Exception {
-    var account = AuthoringFixtures.freshGraphRequest().accountBinding();
+    return create(AuthoringFixtures.freshGraphRequest());
+  }
+
+  /** Uses independent canonical owner evidence for a separately seeded tenant. */
+  public static Fixture create(UUID canonicalTenantId) throws Exception {
+    return create(AuthoringFixtures.freshGraphRequest(canonicalTenantId));
+  }
+
+  private static Fixture create(WorldDraftTerminalReadEvidence.Request draftTerminal)
+      throws Exception {
+    var account = draftTerminal.accountBinding();
     var draft =
         DraftCommitBinding.fromStored(
             new String(account.gameDesignBinding(), StandardCharsets.UTF_8), account.inputDigest());
@@ -65,19 +76,18 @@ public final class AccountBootstrapRosterFixture {
     var world = prepared.world().request();
     var participants =
         AuthoredWorldReleaseAttestationEvidence.requiredParticipantOrder().stream()
-            .map(
-                owner ->
-                    new GameDesignPublicationTerminalEvidence.Participant(
-                        owner,
-                        Long.toString(draft.target().gameDesignVersionRowId()),
-                        null,
-                        world.appliedCommitId(),
-                        owner.equals("WORLD_MANAGEMENT") ? world.contentDigest() : "c".repeat(64),
-                        AuthoredWorldReleaseAttestationEvidence.supportedParticipantDigestSchema(
-                            owner, AuthoredWorldReleaseAttestationEvidence.SELECTOR_SCHEMA_VERSION),
-                        owner.equals("GAME_LOGIC") ? "sha256:" + "a".repeat(64) : null,
-                        null,
-                        null))
+            .map(owner ->
+                new GameDesignPublicationTerminalEvidence.Participant(
+                    owner,
+                    Long.toString(draft.target().gameDesignVersionRowId()),
+                    null,
+                    world.appliedCommitId(),
+                    owner.equals("WORLD_MANAGEMENT") ? world.contentDigest() : "c".repeat(64),
+                    AuthoredWorldReleaseAttestationEvidence.supportedParticipantDigestSchema(
+                        owner, AuthoredWorldReleaseAttestationEvidence.SELECTOR_SCHEMA_VERSION),
+                    owner.equals("GAME_LOGIC") ? "sha256:" + "a".repeat(64) : null,
+                    null,
+                    null))
             .toList();
     var release =
         new GameDesignPublicationTerminalEvidence.ReleaseContent(
@@ -104,10 +114,10 @@ public final class AccountBootstrapRosterFixture {
     var policy =
         RealmEntryPolicy.parse(
             """
-        {"schemaVersion":1,"worldSlug":"earth","worldDisplayName":"Earth",
-        "realmSlug":"main","realmDisplayName":"Main","visible":true,
-        "publicProduction":true,"stateScope":"SHARED","entryPolicy":"PRESEEDED_ONLY"}
-        """,
+            {"schemaVersion":1,"worldSlug":"earth","worldDisplayName":"Earth",
+            "realmSlug":"main","realmDisplayName":"Main","visible":true,
+            "publicProduction":true,"stateScope":"SHARED","entryPolicy":"PRESEEDED_ONLY"}
+            """,
             JSON);
     UUID policyId = UUID.randomUUID();
     UUID revisionId = UUID.randomUUID();

@@ -93,6 +93,24 @@ class AccountCheckoutHttpClientTlsTest {
   }
 
   @Test
+  void refusesNonConcreteUpstreamJsonMediaType() throws Exception {
+    var captured = new AtomicReference<CapturedRequest>();
+    AtomicInteger requests = startServer(200, JSON_RESPONSE, captured, "application/*");
+    client = newClient(pki.caCertificate(), server.port());
+    HttpHeaders headers = new HttpHeaders();
+    headers.set(HttpHeaders.AUTHORIZATION, "Bearer caller-jwt");
+
+    var response =
+        client
+            .forward(HttpMethod.GET, SUBSCRIPTION_PATH, headers, new byte[0])
+            .block(Duration.ofSeconds(8));
+
+    assertThat(response).isNotNull();
+    assertThat(response.status()).isEqualTo(HttpStatus.BAD_GATEWAY);
+    assertThat(requests).hasValue(1);
+  }
+
+  @Test
   void refusesMissingOrInvalidOwnerBearerAsUnauthorizedWithoutContactingAccount() throws Exception {
     var captured = new AtomicReference<CapturedRequest>();
     AtomicInteger requests = startServer(200, JSON_RESPONSE, captured);
@@ -440,6 +458,15 @@ class AccountCheckoutHttpClientTlsTest {
 
   private AtomicInteger startServer(
       int status, byte[] responseBody, AtomicReference<CapturedRequest> captured) throws Exception {
+    return startServer(status, responseBody, captured, "application/json");
+  }
+
+  private AtomicInteger startServer(
+      int status,
+      byte[] responseBody,
+      AtomicReference<CapturedRequest> captured,
+      String contentType)
+      throws Exception {
     Path cert = writeCertificate(temporaryDirectory.resolve("account-server.crt"));
     Path key = writePrivateKey(temporaryDirectory.resolve("account-server.key"));
     var sslContext = SslContextBuilder.forServer(cert.toFile(), key.toFile()).build();
@@ -449,23 +476,21 @@ class AccountCheckoutHttpClientTlsTest {
             .host("127.0.0.1")
             .port(0)
             .secure(spec -> spec.sslContext(sslContext))
-            .handle(
-                (request, response) ->
-                    request
-                        .receive()
-                        .aggregate()
-                        .asByteArray()
-                        .defaultIfEmpty(new byte[0])
-                        .flatMap(
-                            body -> {
-                              requests.incrementAndGet();
-                              captured.set(capture(request, body));
-                              return response
-                                  .status(status)
-                                  .header(HttpHeaders.CONTENT_TYPE, "application/json")
-                                  .sendByteArray(Mono.just(responseBody))
-                                  .then();
-                            }))
+            .handle((request, response) ->
+                request
+                    .receive()
+                    .aggregate()
+                    .asByteArray()
+                    .defaultIfEmpty(new byte[0])
+                    .flatMap(body -> {
+                      requests.incrementAndGet();
+                      captured.set(capture(request, body));
+                      return response
+                          .status(status)
+                          .header(HttpHeaders.CONTENT_TYPE, contentType)
+                          .sendByteArray(Mono.just(responseBody))
+                          .then();
+                    }))
             .bindNow(Duration.ofSeconds(5));
     return requests;
   }
@@ -481,23 +506,21 @@ class AccountCheckoutHttpClientTlsTest {
             .host("127.0.0.1")
             .port(0)
             .secure(spec -> spec.sslContext(sslContext))
-            .handle(
-                (request, response) ->
-                    request
-                        .receive()
-                        .aggregate()
-                        .asByteArray()
-                        .defaultIfEmpty(new byte[0])
-                        .flatMap(
-                            body -> {
-                              requests.incrementAndGet();
-                              captured.set(capture(request, body));
-                              return response
-                                  .status(302)
-                                  .header(HttpHeaders.LOCATION, "/other-location")
-                                  .send()
-                                  .then();
-                            }))
+            .handle((request, response) ->
+                request
+                    .receive()
+                    .aggregate()
+                    .asByteArray()
+                    .defaultIfEmpty(new byte[0])
+                    .flatMap(body -> {
+                      requests.incrementAndGet();
+                      captured.set(capture(request, body));
+                      return response
+                          .status(302)
+                          .header(HttpHeaders.LOCATION, "/other-location")
+                          .send()
+                          .then();
+                    }))
             .bindNow(Duration.ofSeconds(5));
     return requests;
   }
@@ -512,19 +535,17 @@ class AccountCheckoutHttpClientTlsTest {
             .host("127.0.0.1")
             .port(0)
             .secure(spec -> spec.sslContext(sslContext))
-            .handle(
-                (request, response) ->
-                    request
-                        .receive()
-                        .aggregate()
-                        .asByteArray()
-                        .defaultIfEmpty(new byte[0])
-                        .flatMap(
-                            ignored -> {
-                              requests.incrementAndGet();
-                              response.withConnection(connection -> connection.channel().close());
-                              return Mono.<Void>never();
-                            }))
+            .handle((request, response) ->
+                request
+                    .receive()
+                    .aggregate()
+                    .asByteArray()
+                    .defaultIfEmpty(new byte[0])
+                    .flatMap(ignored -> {
+                      requests.incrementAndGet();
+                      response.withConnection(connection -> connection.channel().close());
+                      return Mono.<Void>never();
+                    }))
             .bindNow(Duration.ofSeconds(5));
     return requests;
   }

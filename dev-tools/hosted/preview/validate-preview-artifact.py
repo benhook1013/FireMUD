@@ -150,7 +150,7 @@ INFRASTRUCTURE_IMAGES = {
     TRUSTED_DATABASE_IMAGES["postgres"],
     TRUSTED_DATABASE_IMAGES["redis"],
     TRUSTED_DATABASE_IMAGES["seed"],
-    "ghcr.io/benhook1013/minio-server@sha256:a091800eb1c700ea662634c9ad5d9e4cf6980a1f61027a9b80aef0163e66c22a",
+    "ghcr.io/benhook1013/minio-server@sha256:94ece65e582c8410b62f04d956119da50ce423f23c8c02a76ff3a342b5cd5485",
     "ghcr.io/benhook1013/minio-client@sha256:28c57b6c6564fa6b39bb99a68cd61b3494a730b08938c9d97be14c2b6c9f1dcf",
 }
 EXPECTED_SECRET_REFS = {
@@ -514,7 +514,7 @@ EXPECTED_INFRASTRUCTURE_DEPLOYMENT_SPECS = {
     "minio": _infrastructure_deployment_spec(
         "minio",
         1000,
-        "ghcr.io/benhook1013/minio-server@sha256:a091800eb1c700ea662634c9ad5d9e4cf6980a1f61027a9b80aef0163e66c22a",
+        "ghcr.io/benhook1013/minio-server@sha256:94ece65e582c8410b62f04d956119da50ce423f23c8c02a76ff3a342b5cd5485",
         ["server", "/data"],
         9000,
         "minio-data",
@@ -882,6 +882,11 @@ def _expected_gateway_container_env(expected_namespace: str) -> list[dict]:
         {"name": "SPRING_FLYWAY_TABLE", "value": "flyway_schema_history_gateway"},
         {"name": "SERVICE_SCHEMA", "value": "gateway"},
         {
+            "name": "JAVA_TOOL_OPTIONS",
+            "value": "-XX:TieredStopAtLevel=1 -XX:ReservedCodeCacheSize=64m -Xss512k",
+        },
+        {"name": "MALLOC_ARENA_MAX", "value": "2"},
+        {
             "name": "FIREMUD_GRPC_WORKLOAD_NAMESPACE",
             "valueFrom": {"fieldRef": {"fieldPath": "metadata.namespace"}},
         },
@@ -926,7 +931,13 @@ EXPECTED_GATEWAY_ENV_FROM = [
 
 
 def _validate_gateway_container_environment(container: dict, expected_namespace: str) -> None:
-    if container.get("env") != _expected_gateway_container_env(expected_namespace):
+    expected = _expected_gateway_container_env(expected_namespace)
+    # The default-branch validator can receive a supported merge base whose
+    # Gateway chart predates the two JVM footprint settings.
+    without_footprint_tuning = [
+        entry for entry in expected if entry["name"] not in {"JAVA_TOOL_OPTIONS", "MALLOC_ARENA_MAX"}
+    ]
+    if container.get("env") not in (expected, without_footprint_tuning):
         fail("Deployment/spring-cloud-gateway has an unsafe container env")
     if container.get("envFrom") != EXPECTED_GATEWAY_ENV_FROM:
         fail("Deployment/spring-cloud-gateway has an unsafe envFrom contract")
@@ -2028,8 +2039,8 @@ def validate_metadata(
         fail("PR number must be a positive canonical decimal string")
     normalized_pr_number = int(pr_number)
     event = metadata.get("event")
-    if event not in {"pull_request_target", "repository_dispatch"}:
-        fail("metadata event must be pull_request_target or repository_dispatch")
+    if event not in {"pull_request", "repository_dispatch"}:
+        fail("metadata event must be pull_request or repository_dispatch")
     if event == "repository_dispatch" and metadata.get("action") != "deploy":
         fail("repository_dispatch render metadata action must be deploy")
     expected = {

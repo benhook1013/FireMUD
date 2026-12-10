@@ -83,9 +83,19 @@ class HeaderTrustFilterTest {
             .header("X-Proxy-Client-IP", "198.51.100.50")
             .build();
     var original = MockServerWebExchange.from(request);
-    var canonical = filterThroughChain(legacyFilter(properties), original);
-    assertThat(VerifiedHttpClientOrigin.from(canonical)).isNull();
-    assertThat(canonical.getRequest().getHeaders().getFirst("X-Client-IP")).isNull();
+    AtomicReference<ServerWebExchange> delegated = new AtomicReference<>();
+    isolatedLoginFilter(properties)
+        .filter(
+            original,
+            candidate -> {
+              delegated.set(candidate);
+              return Mono.empty();
+            })
+        .block();
+    assertThat(delegated.get()).isNull();
+    assertThat(original.getResponse().getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+    assertThat(original.getResponse().getHeaders().getCacheControl()).isEqualTo("no-store");
+    assertThat(VerifiedHttpClientOrigin.from(original)).isNull();
   }
 
   @Test
@@ -133,7 +143,7 @@ class HeaderTrustFilterTest {
             new DefaultWebSessionManager(),
             ServerCodecConfigurer.create(),
             new AcceptHeaderLocaleContextResolver());
-    var canonical = filterThroughChain(legacyFilter(properties), originalExchange);
+    var canonical = filterThroughChain(isolatedLoginFilter(properties), originalExchange);
     var origin = VerifiedHttpClientOrigin.from(canonical);
 
     assertThat(canonical.getRequest().getHeaders().getFirst("X-Client-IP")).isEqualTo("192.0.2.10");
@@ -390,7 +400,7 @@ class HeaderTrustFilterTest {
   void directLoginOverrideIsLimitedToExactPostHttpsRoute() {
     GatewayHeaderTrustProperties props = new GatewayHeaderTrustProperties();
     props.getForwardedClientIp().setTrustedProxyCidrs(List.of("192.0.2.0/24"));
-    HeaderTrustFilter filter = legacyFilter(props);
+    HeaderTrustFilter filter = isolatedLoginFilter(props);
 
     for (MockServerHttpRequest request :
         List.of(
@@ -569,7 +579,7 @@ class HeaderTrustFilterTest {
             8080,
             TCP_PROXY_CERTIFICATE_CLOCK,
             Set.of("test"));
-    HeaderTrustFilter filter = new HeaderTrustFilter(headerProperties, policy);
+    HeaderTrustFilter filter = new HeaderTrustFilter(headerProperties, policy, true);
     var request =
         MockServerHttpRequest.post("https://localhost/api/account/auth/login")
             .localAddress(new InetSocketAddress("127.0.0.1", 8443))
@@ -1044,6 +1054,22 @@ class HeaderTrustFilterTest {
     properties.getTcpProxy().setAllowInsecureHeadersFromTrustedCidrs(true);
     properties.getTcpProxy().setInsecureTrustedCidrs(List.of("10.0.0.0/8"));
     return legacyFilter(properties);
+  }
+
+  private static HeaderTrustFilter isolatedLoginFilter(GatewayHeaderTrustProperties properties) {
+    var environment =
+        new org.springframework.mock.env.MockEnvironment()
+            .withProperty("firemud.account.checkout-receiving.enabled", "true");
+    environment.setActiveProfiles("isolated-checkout-receiving");
+    return new HeaderTrustFilter(
+        properties,
+        new TcpProxyTrustPolicy(
+            new GatewayTcpProxyListenerProperties(),
+            properties,
+            8080,
+            Clock.systemUTC(),
+            Set.of("test")),
+        environment);
   }
 
   static HeaderTrustFilter legacyFilter(GatewayHeaderTrustProperties properties) {

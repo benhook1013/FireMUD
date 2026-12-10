@@ -28,7 +28,7 @@ jobs:
       CLIENT_IMAGE_NAME: ghcr.io/benhook1013/minio-client
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -144,7 +144,7 @@ jobs:
               if data.get(key) != value:
                   raise SystemExit(f"MinIO provenance {key} mismatch")
           expected_images = {
-              "server": ("ghcr.io/benhook1013/minio-server", "0c39917fe562b3c43c77e72327bc4351857c0050", "b5984027386ec1e55c504d27f42ef40a189cdb55"),
+              "server": ("ghcr.io/benhook1013/minio-server", "dd3f3fa63fc9195fcd5b4d6d7e6f8524bc33c2b8", "dd3f3fa63fc9195fcd5b4d6d7e6f8524bc33c2b8"),
               "client": ("ghcr.io/benhook1013/minio-client", "835afd0a86e9a3ed396b8162eabc98243c342e5f", "fdb36acbb1d793b6cca622a55e6292f0d52309f0"),
           }
           for name, (image_name, tag_object, source_commit) in expected_images.items():
@@ -173,7 +173,7 @@ jobs:
           printf 'PUBLISH_TAG=trusted-%s-%s-%s\n' "$SOURCE_HEAD_SHA" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT" >> "$GITHUB_ENV"
 
       - name: Login to GHCR
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -267,7 +267,7 @@ jobs:
             echo '### Trusted MinIO source image publication'
             echo
             echo "- Develop source run SHA: $SOURCE_HEAD_SHA"
-            echo '- MinIO source commit: b5984027386ec1e55c504d27f42ef40a189cdb55'
+            echo '- MinIO server source: chainguard-forks/minio at dd3f3fa63fc9195fcd5b4d6d7e6f8524bc33c2b8'
             echo '- MinIO Client source commit: fdb36acbb1d793b6cca622a55e6292f0d52309f0'
             echo "- Server: $SERVER_IMAGE_NAME@$SERVER_DIGEST"
             echo "- Client: $CLIENT_IMAGE_NAME@$CLIENT_DIGEST"
