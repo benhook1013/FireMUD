@@ -1355,6 +1355,37 @@ describe('owner first-invoice checkout', () => {
     expect(client.confirm).not.toHaveBeenCalled();
   });
 
+  it('explains a discarded Stripe handoff after the Account status read fails', async () => {
+    const { client, stripe } = setup();
+    const handoff = deferred<{ status: string; clientSecret: string }>();
+    client.confirm.mockReturnValueOnce(handoff.promise);
+    fireEvent.click(await consent());
+    await waitFor(() => expect(client.confirm).toHaveBeenCalledOnce());
+    client.read.mockRejectedValueOnce(new FirstInvoiceError(503));
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Check Account status' })
+    );
+    await screen.findByText(/The owner invoice is unavailable/);
+    await act(async () => {
+      handoff.resolve({
+        status: 'requires_action',
+        clientSecret: 'pi_existing_secret_ephemeral',
+      });
+      await handoff.promise;
+    });
+    await screen.findByText(
+      /Stripe authentication did not start because the Account status check failed/
+    );
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Check Account status' })
+    );
+    await screen.findByText('in_existing');
+    await screen.findByText(/resume only this same operation/);
+    expect(client.confirm).toHaveBeenCalledOnce();
+    expect(client.renew).not.toHaveBeenCalled();
+    expect(stripe.handleNextAction).not.toHaveBeenCalled();
+  });
+
   it('clears only the preflight outage after a successful Account status read', async () => {
     const { client } = setup();
     const authorize = await consent();
@@ -1507,58 +1538,150 @@ describe('owner first-invoice checkout', () => {
     expect(client.confirm).not.toHaveBeenCalled();
   });
 
-  it('requires fresh explicit renewal when another tab wins before dispatch', async () => {
-    const original = '44444444-4444-4444-8444-444444444444';
-    const retained = {
-      ...initial,
-      confirmationRequestId: original,
-      authorizationVersion: 2,
-    };
-    const { client, setCurrent } = setup(retained);
-    client.reauthenticate.mockImplementationOnce(async () => {
-      setCurrent({ ...retained, authorizationVersion: 3 });
-      throw new FirstInvoiceError(409);
-    });
-
-    async function explicitlyRenew() {
-      fireEvent.click(
-        await screen.findByRole('button', { name: 'Renew exact authorization' })
-      );
-      fireEvent.change(screen.getByLabelText('Account email'), {
-        target: { value: 'owner@example.com' },
+  it.each([false, true])(
+    'recovers a lost follow-up proof, with fresh evidence if requested: %s',
+    async (fresh) => {
+      const original = '44444444-4444-4444-8444-444444444444';
+      const { client, stripe } = setup({
+        ...initial,
+        confirmationRequestId: original,
+        authorizationVersion: 2,
       });
-      fireEvent.change(screen.getByLabelText('Primary authentication secret'), {
-        target: { value: 'fresh-secret' },
+      const renewButton = () =>
+        screen.findByRole('button', { name: 'Renew exact authorization' });
+      client.reauthenticate.mockRejectedValueOnce(new FirstInvoiceError(503));
+      client.renew.mockResolvedValue({
+        status: 'processing',
+        clientSecret: null,
       });
-      fireEvent.click(screen.getByRole('checkbox'));
-      fireEvent.click(
-        screen.getByRole('button', { name: 'Resume exact confirmation' })
+      fireEvent.click(await renewButton());
+      fireEvent.click(await consent());
+      await screen.findByText(
+        /Account may have saved your primary authentication/
       );
+      const first = client.reauthenticate.mock.calls[0][1];
+      const status = screen.getByRole<HTMLButtonElement>('button', {
+        name: 'Check Account status',
+      });
+      const reads = client.read.mock.calls.length;
+      fireEvent.click(status);
+      await waitFor(() => expect(client.read).toHaveBeenCalledTimes(reads + 1));
+      await waitFor(() => expect(status.disabled).toBe(false));
+      expect(client.confirm).not.toHaveBeenCalled();
+      expect(client.renew).not.toHaveBeenCalled();
+      const renewal = await renewButton();
+      if (fresh) fireEvent.click(renewal);
+      // Exact retry retains consent; fresh renewal explicitly requires new consent.
+      if (fresh) {
+        fireEvent.click(await consent());
+      } else {
+        fireEvent.change(
+          screen.getByLabelText('Primary authentication secret'),
+          { target: { value: 'primary-secret' } }
+        );
+        fireEvent.click(
+          screen.getByRole('button', { name: 'Resume exact confirmation' })
+        );
+      }
+      await waitFor(() => expect(client.renew).toHaveBeenCalledOnce());
+      const second = client.reauthenticate.mock.calls[1][1];
+      expect(second.billingBinding).toEqual(first.billingBinding);
+      if (fresh) {
+        expect(second.requestId).not.toBe(first.requestId);
+        expect(second.confirmationRequestId).not.toBe(
+          first.confirmationRequestId
+        );
+      } else {
+        expect(second).toEqual(first);
+      }
+      expect(client.renew.mock.calls[0][2]).toMatchObject({
+        requestId: original,
+        expectedAuthorizationVersion: 2,
+        authorizationRequestId: second.confirmationRequestId,
+      });
+      expect(client.confirm).not.toHaveBeenCalled();
+      expect(stripe.handleNextAction).not.toHaveBeenCalled();
     }
+  );
 
-    await explicitlyRenew();
-    await screen.findByText(/Account refused this renewal/);
-    expect(client.renew).not.toHaveBeenCalled();
-    expect(client.confirm).not.toHaveBeenCalled();
-    await waitFor(() => expect(client.read).toHaveBeenCalledTimes(3));
+  it.each([false, true])(
+    'requires fresh explicit renewal when another tab wins before dispatch (closed: %s)',
+    async (closed) => {
+      const original = '44444444-4444-4444-8444-444444444444';
+      const retained = {
+        ...initial,
+        confirmationRequestId: original,
+        authorizationVersion: 2,
+      };
+      const { client, stripe, setCurrent } = setup(retained);
+      const newer = deferred<void>();
+      client.reauthenticate.mockImplementationOnce(async () => {
+        await newer.promise;
+        setCurrent({ ...retained, authorizationVersion: 3 });
+        throw new FirstInvoiceError(409);
+      });
 
-    await explicitlyRenew();
-    await waitFor(() => expect(client.renew).toHaveBeenCalledOnce());
-    expect(client.renew.mock.calls[0][2]).toMatchObject({
-      requestId: original,
-      expectedAuthorizationVersion: 3,
-    });
-    expect(client.reauthenticate.mock.calls[1][1].billingBinding).toMatchObject(
-      {
+      async function explicitlyRenew() {
+        fireEvent.click(
+          await screen.findByRole('button', {
+            name: 'Renew exact authorization',
+          })
+        );
+        fireEvent.change(screen.getByLabelText('Account email'), {
+          target: { value: 'owner@example.com' },
+        });
+        fireEvent.change(
+          screen.getByLabelText('Primary authentication secret'),
+          {
+            target: { value: 'fresh-secret' },
+          }
+        );
+        fireEvent.click(screen.getByRole('checkbox'));
+        fireEvent.click(
+          screen.getByRole('button', { name: 'Resume exact confirmation' })
+        );
+      }
+
+      await explicitlyRenew();
+      await waitFor(() => expect(client.reauthenticate).toHaveBeenCalledOnce());
+      if (closed)
+        fireEvent.click(screen.getByRole('button', { name: 'Close checkout' }));
+      await act(async () => {
+        newer.resolve();
+        await newer.promise;
+      });
+      await waitFor(() => expect(client.read).toHaveBeenCalledTimes(3));
+      if (closed) {
+        const resume = screen.getByRole<HTMLButtonElement>('button', {
+          name: 'Resume checkout',
+        });
+        await waitFor(() => expect(resume.disabled).toBe(false));
+        fireEvent.click(resume);
+        expect(screen.queryByRole('checkbox')).toBeNull();
+      }
+      await screen.findByText(/Account refused this renewal/);
+      expect(stripe.handleNextAction).not.toHaveBeenCalled();
+      expect(client.renew).not.toHaveBeenCalled();
+      expect(client.confirm).not.toHaveBeenCalled();
+
+      await explicitlyRenew();
+      await waitFor(() => expect(client.renew).toHaveBeenCalledOnce());
+      expect(client.renew.mock.calls[0][2]).toMatchObject({
+        requestId: original,
+        expectedAuthorizationVersion: 3,
+      });
+      expect(
+        client.reauthenticate.mock.calls[1][1].billingBinding
+      ).toMatchObject({
         originalRequestId: original,
         expectedAuthorizationVersion: 3,
-      }
-    );
-    expect(client.reauthenticate.mock.calls[1][1].requestId).not.toBe(
-      client.reauthenticate.mock.calls[0][1].requestId
-    );
-    expect(client.confirm).not.toHaveBeenCalled();
-  });
+      });
+      expect(client.reauthenticate.mock.calls[1][1].requestId).not.toBe(
+        client.reauthenticate.mock.calls[0][1].requestId
+      );
+      expect(client.confirm).not.toHaveBeenCalled();
+    }
+  );
 
   it.each([
     ['RECONCILING', /Account is reconciling this payment/],

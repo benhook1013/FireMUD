@@ -172,6 +172,15 @@ export default function HostingFirstInvoiceCheckout({
     sameCharge(preRowOriginal.invoice, unresolvedReauthentication.invoice)
   );
 
+  const hasUnresolvedFollowupProof = Boolean(
+    unresolvedReauthentication &&
+    invoice &&
+    invoice.confirmationRequestId === unresolvedReauthentication.requestId &&
+    unresolvedReauthentication.invoice.confirmationRequestId ===
+      unresolvedReauthentication.requestId &&
+    sameCharge(invoice, unresolvedReauthentication.invoice)
+  );
+
   // Reload never authorizes provider work. Renewal requires a separate explicit owner action.
   const readOnlyRecovery =
     stripeActionPending ||
@@ -527,11 +536,15 @@ export default function HostingFirstInvoiceCheckout({
         // commits the matching read-only state and invalidates this operation.
         const latestBeforeStripe =
           queryClient.getQueryData<FirstInvoice>(queryKey);
-        if (
-          queryClient.getQueryState(queryKey)?.status !== 'success' ||
-          latestBeforeStripe?.state !== 'AWAITING_PAYMENT'
-        )
+        const handoffStatus = queryClient.getQueryState(queryKey)?.status;
+        if (handoffStatus !== 'success') {
+          if (handoffStatus === 'error')
+            setMessage(
+              'Stripe authentication did not start because the Account status check failed. Check Account status, then resume only this same operation if it is still available.'
+            );
           return;
+        }
+        if (latestBeforeStripe?.state !== 'AWAITING_PAYMENT') return;
         const latestOperationId =
           latestBeforeStripe.confirmationRequestId ??
           latestBeforeStripe.preRowOriginalRequestId;
@@ -618,6 +631,16 @@ export default function HostingFirstInvoiceCheckout({
         closedOperation.current === currentOperation &&
         submittedAttempt !== null &&
         attempt.current === submittedAttempt;
+      const staleRenewalProofAfterClose =
+        error instanceof FirstInvoiceError &&
+        error.status === 409 &&
+        awaitingReauthentication &&
+        mounted.current &&
+        closedOperation.current === currentOperation &&
+        reauthenticationAttempt !== null &&
+        reauthenticationAttempt.authorizationRequestId !== undefined &&
+        !reauthenticationAttempt.dispatched &&
+        attempt.current === reauthenticationAttempt;
       const reauthenticationRefusalAfterClose =
         error instanceof FirstInvoiceError &&
         error.status === 401 &&
@@ -639,6 +662,7 @@ export default function HostingFirstInvoiceCheckout({
       if (
         !active() &&
         !refusalAfterClose &&
+        !staleRenewalProofAfterClose &&
         !reauthenticationRefusalAfterClose &&
         !unresolvedAfterClose
       )
@@ -953,7 +977,9 @@ export default function HostingFirstInvoiceCheckout({
           <Typography role="status">{message}</Typography>
         )}
         <Stack direction="row" spacing={1}>
-          {(readOnlyRecovery || canRetryExactReauthentication) &&
+          {(readOnlyRecovery ||
+            canRetryExactReauthentication ||
+            hasUnresolvedFollowupProof) &&
             !committed &&
             !canceled &&
             !expired &&
