@@ -331,34 +331,63 @@ describe('owner first-invoice checkout', () => {
     expect(stripe.handleNextAction).toHaveBeenCalledOnce();
   });
 
-  it('clears the Stripe prompt and refreshes status when the same action settles after close', async () => {
-    const { client, stripe } = setup();
-    const stripeReply =
-      deferred<Awaited<ReturnType<HostingStripe['handleNextAction']>>>();
-    stripe.handleNextAction.mockReturnValue(stripeReply.promise);
-    fireEvent.click(await consent());
-    await waitFor(() => expect(stripe.handleNextAction).toHaveBeenCalledOnce());
-    await screen.findByText(/Complete the Stripe authentication prompt/);
-    fireEvent.click(screen.getByRole('button', { name: 'Close checkout' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Reopen status' }));
-    const reads = client.read.mock.calls.length;
-    await act(async () => {
-      stripeReply.resolve({
-        error: { type: 'api_error', message: 'private fixture' },
+  it.each([false, true])(
+    'clears the Stripe prompt before Account status resolves (closed: %s)',
+    async (closed) => {
+      const { client, stripe } = setup();
+      const stripeReply =
+        deferred<Awaited<ReturnType<HostingStripe['handleNextAction']>>>();
+      stripe.handleNextAction.mockReturnValue(stripeReply.promise);
+      fireEvent.click(await consent());
+      await screen.findByText(/Complete the Stripe authentication prompt/);
+      if (closed) {
+        fireEvent.click(screen.getByRole('button', { name: 'Close checkout' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Reopen status' }));
+      }
+      expect(
+        screen.getByText(/Complete the Stripe authentication prompt/)
+      ).toBeTruthy();
+
+      const reads = client.read.mock.calls.length;
+      const accountReply = deferred<FirstInvoice>();
+      client.read.mockReturnValueOnce(accountReply.promise);
+      await act(async () => {
+        stripeReply.resolve({
+          error: { type: 'api_error', message: 'private fixture' },
+        });
+        await stripeReply.promise;
       });
-      await stripeReply.promise;
-    });
-    await screen.findByText(
-      /Stripe authentication ended. Check Account status/
-    );
-    await waitFor(() => expect(client.read).toHaveBeenCalledTimes(reads + 1));
-    expect(
-      screen.queryByText(/Complete the Stripe authentication prompt/)
-    ).toBeNull();
-    expect(screen.queryByRole('checkbox')).toBeNull();
-    expect(stripe.handleNextAction).toHaveBeenCalledOnce();
-    expect(client.renew).not.toHaveBeenCalled();
-  });
+      await waitFor(() => expect(client.read).toHaveBeenCalledTimes(reads + 1));
+      expect(
+        screen.queryByText(/Complete the Stripe authentication prompt/)
+      ).toBeNull();
+      expect(
+        screen.getByRole<HTMLButtonElement>('button', {
+          name: 'Check Account status',
+        }).disabled
+      ).toBe(true);
+      for (const action of screen.queryAllByRole<HTMLButtonElement>('button', {
+        name: /Checking payment|Authorize first-invoice charge|Resume exact confirmation|Renew exact authorization/,
+      })) {
+        expect(action.disabled).toBe(true);
+      }
+      expect(client.confirm).toHaveBeenCalledOnce();
+      expect(client.renew).not.toHaveBeenCalled();
+
+      await act(async () => {
+        accountReply.resolve({
+          ...initial,
+          state: 'COMMITTED',
+          authorizationVersion: 1,
+          confirmationRequestId: client.confirm.mock.calls[0][2].requestId,
+        });
+        await accountReply.promise;
+      });
+      await screen.findByText(/Account confirmed and committed/);
+      expect(stripe.handleNextAction).toHaveBeenCalledOnce();
+      expect(client.renew).not.toHaveBeenCalled();
+    }
+  );
 
   it('keeps the exact opening proof retry after local close and response loss', async () => {
     const { client, setCurrent } = setup();
@@ -398,6 +427,62 @@ describe('owner first-invoice checkout', () => {
     fireEvent.click(await consent());
     await waitFor(() => expect(client.confirm).toHaveBeenCalledOnce());
     expect(client.reauthenticate.mock.calls[1][1]).toEqual(prior);
+    expect(client.renew).not.toHaveBeenCalled();
+  });
+
+  it('applies a definitive exact reauthentication refusal received while locally closed', async () => {
+    const { client, setCurrent } = setup();
+    client.reauthenticate.mockRejectedValueOnce(new FirstInvoiceError(0));
+    fireEvent.click(await consent());
+    await screen.findByText(
+      /Account may have saved your primary authentication/
+    );
+    const original = client.reauthenticate.mock.calls[0][1];
+    setCurrent({
+      ...initial,
+      preRowOriginalRequestId: original.confirmationRequestId,
+    });
+
+    let refuse!: (error: FirstInvoiceError) => void;
+    client.reauthenticate.mockReturnValueOnce(
+      new Promise((_, reject) => {
+        refuse = reject;
+      })
+    );
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Check Account status' })
+    );
+    const retry = await screen.findByRole('button', {
+      name: 'Resume exact confirmation',
+    });
+    fireEvent.change(screen.getByLabelText('Primary authentication secret'), {
+      target: { value: 'primary-secret' },
+    });
+    fireEvent.click(retry);
+    await waitFor(() => expect(client.reauthenticate).toHaveBeenCalledTimes(2));
+    expect(client.reauthenticate.mock.calls[1][1]).toEqual(original);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Close checkout' }));
+    await act(async () => {
+      refuse(new FirstInvoiceError(401, 'INVALID_CREDENTIALS'));
+    });
+    const reopen = screen.getByRole<HTMLButtonElement>('button', {
+      name: 'Resume checkout',
+    });
+    await waitFor(() => expect(reopen.disabled).toBe(false));
+    fireEvent.click(reopen);
+
+    await screen.findByText(/could not match this reauthentication retry/);
+    expect(
+      await screen.findByRole('button', { name: 'Renew exact authorization' })
+    ).toBeTruthy();
+    expect(
+      screen.queryByText(/Account may have saved your primary authentication/)
+    ).toBeNull();
+    expect(
+      screen.queryByRole('button', { name: 'Resume exact confirmation' })
+    ).toBeNull();
+    expect(client.confirm).not.toHaveBeenCalled();
     expect(client.renew).not.toHaveBeenCalled();
   });
 

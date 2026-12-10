@@ -575,6 +575,7 @@ export default function HostingFirstInvoiceCheckout({
               clientSecret,
             });
           } finally {
+            setStripeActionPending(false);
             if (!active() && locallyClosed() && attempt.current === retained) {
               setHeld(true);
               setRenewing(false);
@@ -608,6 +609,16 @@ export default function HostingFirstInvoiceCheckout({
         closedOperation.current === currentOperation &&
         submittedAttempt !== null &&
         attempt.current === submittedAttempt;
+      const reauthenticationRefusalAfterClose =
+        error instanceof FirstInvoiceError &&
+        error.status === 401 &&
+        error.code === 'INVALID_CREDENTIALS' &&
+        awaitingReauthentication &&
+        mounted.current &&
+        closedOperation.current === currentOperation &&
+        reauthenticationAttempt !== null &&
+        !reauthenticationAttempt.dispatched &&
+        attempt.current === reauthenticationAttempt;
       const unresolvedAfterClose =
         awaitingReauthentication &&
         locallyClosed() &&
@@ -616,7 +627,13 @@ export default function HostingFirstInvoiceCheckout({
         attempt.current === reauthenticationAttempt &&
         (!(error instanceof FirstInvoiceError) ||
           ![401, 403, 409, 410].includes(error.status));
-      if (!active() && !refusalAfterClose && !unresolvedAfterClose) return;
+      if (
+        !active() &&
+        !refusalAfterClose &&
+        !reauthenticationRefusalAfterClose &&
+        !unresolvedAfterClose
+      )
+        return;
       if (
         error instanceof FirstInvoiceError &&
         [401, 403].includes(error.status)
