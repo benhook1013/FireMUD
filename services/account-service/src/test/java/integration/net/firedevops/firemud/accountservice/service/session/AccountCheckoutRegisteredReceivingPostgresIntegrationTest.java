@@ -297,6 +297,22 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
               JSON.readTree(renewalProof.body()).path("evidenceId").asText());
         }
         hosting.firstInvoiceConfirmationStatus("requires_action");
+        receiving.rateLimitAllows = false;
+        try {
+          assertThat(
+                  receiving.request("POST", authorizationPath, bearer, authorization).statusCode())
+              .isEqualTo(429);
+          assertThat(hosting.firstInvoiceConfirmations()).isZero();
+          for (String table :
+              List.of(
+                  "subscription_first_invoice_confirmations",
+                  "subscription_first_invoice_authorizations",
+                  "subscription_first_invoice_command_claims")) {
+            assertThat(hosting.dsl().fetchCount(org.jooq.impl.DSL.table(table))).isZero();
+          }
+        } finally {
+          receiving.rateLimitAllows = true;
+        }
         var handoff = receiving.request("POST", authorizationPath, bearer, authorization);
         var sameOwnerRetry = receiving.request("POST", authorizationPath, bearer, authorization);
         for (var response : List.of(handoff, sameOwnerRetry)) {
@@ -437,6 +453,7 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
     private HttpClient browser;
     private URI origin;
     private ReactiveStringRedisTemplate rateLimitRedis;
+    private volatile boolean rateLimitAllows = true;
     private RedisScript<List<Long>> rateLimitScript;
 
     RegisteredChain(
@@ -659,7 +676,7 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
                 org.mockito.ArgumentMatchers.same(rateLimitScript),
                 org.mockito.ArgumentMatchers.anyList(),
                 org.mockito.ArgumentMatchers.eq(List.of("20", "40", "", "1"))))
-            .thenReturn(Flux.just(List.of(1L, 39L)));
+            .thenAnswer(ignored -> Flux.just(rateLimitAllows ? List.of(1L, 39L) : List.of(0L, 0L)));
         gateway.registerBean(ReactiveStringRedisTemplate.class, () -> rateLimitRedis);
         gateway.registerBean(
             RedisRateLimiter.REDIS_SCRIPT_NAME, RedisScript.class, () -> rateLimitScript);
