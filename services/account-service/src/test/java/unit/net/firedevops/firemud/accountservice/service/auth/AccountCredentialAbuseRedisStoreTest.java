@@ -209,6 +209,28 @@ class AccountCredentialAbuseRedisStoreTest {
   }
 
   @Test
+  void deadlineBeforeFirstWaitSamplesOnlyAlreadyCompletedMutationReplies() {
+    for (boolean completedBeforeWait : List.of(false, true)) {
+      var fixture = new AsyncFixture();
+      var store = fixture.store();
+      fixture.beforeWait =
+          (command, evaluation, reply, future) -> {
+            if (command.equals("EVAL") && evaluation == 3) {
+              if (completedBeforeWait) future.complete(reply);
+              fixture.nanos.set(fixture.policy.decisionTimeout().toNanos());
+            }
+          };
+      assertThat(store.admit(fixture.policy, fixture.buckets, fixture.now)).isNull();
+      assertThat(fixture.calls).hasSize(6);
+      assertThat(fixture.immediatePolls.get()).isEqualTo(1);
+      assertThat(fixture.cancellations.get()).isEqualTo(1);
+      var next = store.admit(fixture.policy, fixture.buckets, fixture.now);
+      assertThat(next != null).isEqualTo(completedBeforeWait);
+      assertThat(fixture.calls).hasSize(completedBeforeWait ? 12 : 6);
+    }
+  }
+
+  @Test
   void exhaustedBudgetBeforeDispatchSendsNoCommandsAndDoesNotPoisonNextRequest() {
     for (boolean expireDuringAsyncAccessor : List.of(false, true)) {
       var fixture = new AsyncFixture();
@@ -404,12 +426,18 @@ class AccountCredentialAbuseRedisStoreTest {
         throws Exception;
   }
 
+  @FunctionalInterface
+  private interface BeforeWait {
+    void dispatched(String command, int evaluation, Object reply, CompletableFuture<Object> future);
+  }
+
   /** Exercises the real store command path with controlled futures, never a Redis process. */
   private static final class AsyncFixture {
     private static final Completion IMMEDIATE =
         (command, evaluation, reply, timeout, unit) -> reply;
     final AtomicLong nanos = new AtomicLong();
     final AtomicInteger asyncAccesses = new AtomicInteger();
+    final AtomicInteger immediatePolls = new AtomicInteger();
     final AtomicInteger cancellations = new AtomicInteger();
     final List<String> calls = new CopyOnWriteArrayList<>();
     final AccountCredentialAbusePolicy policy;
@@ -418,6 +446,7 @@ class AccountCredentialAbuseRedisStoreTest {
     final StatefulRedisConnection<byte[], byte[]> connection;
     final ClientOptions options = ClientOptions.builder().autoReconnect(false).build();
     Completion completion = IMMEDIATE;
+    BeforeWait beforeWait = (command, evaluation, reply, future) -> {};
     Runnable optionsHook = () -> {};
     Runnable asyncHook = () -> {};
     int evaluations;
@@ -520,6 +549,7 @@ class AccountCredentialAbuseRedisStoreTest {
 
     private Object future(String command, int evaluation, Object reply) {
       var completed = new CompletableFuture<Object>();
+      beforeWait.dispatched(command, evaluation, reply, completed);
       return Proxy.newProxyInstance(
           RedisFuture.class.getClassLoader(),
           new Class<?>[] {RedisFuture.class},
@@ -530,9 +560,13 @@ class AccountCredentialAbuseRedisStoreTest {
                   long timeout = (Long) arguments[0];
                   TimeUnit unit = (TimeUnit) arguments[1];
                   assertThat(timeout)
-                      .isPositive()
+                      .isNotNegative()
                       .isLessThanOrEqualTo(policy.decisionTimeout().toNanos());
                   assertThat(unit).isEqualTo(TimeUnit.NANOSECONDS);
+                  if (timeout == 0) {
+                    immediatePolls.incrementAndGet();
+                    yield completed.get(0, unit);
+                  }
                   try {
                     completed.complete(completion.get(command, evaluation, reply, timeout, unit));
                   } catch (RedisCommandExecutionException redisError) {

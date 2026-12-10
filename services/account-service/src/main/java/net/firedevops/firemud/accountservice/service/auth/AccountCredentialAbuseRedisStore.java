@@ -283,9 +283,19 @@ public final class AccountCredentialAbuseRedisStore
     attempt.inFlight = !nonMutating;
     RedisFuture<T> future = dispatch.get();
     try {
-      T result = future.get(attempt.remainingNanos(), TimeUnit.NANOSECONDS);
+      long waitNanos;
+      TimeoutException expired = null;
+      try {
+        waitNanos = attempt.remainingNanos();
+      } catch (TimeoutException deadline) {
+        // Dispatch can complete before the caller gets to wait. Sample without blocking.
+        waitNanos = 0;
+        expired = deadline;
+      }
+      T result = future.get(waitNanos, TimeUnit.NANOSECONDS);
       // A returned reply is known even when completion wins the deadline race.
       attempt.inFlight = false;
+      if (expired != null) throw expired;
       attempt.remainingNanos();
       return result;
     } catch (Exception failure) {

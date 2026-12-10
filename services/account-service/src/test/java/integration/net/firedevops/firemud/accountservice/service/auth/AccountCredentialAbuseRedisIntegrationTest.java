@@ -1,10 +1,12 @@
 package net.firedevops.firemud.accountservice.service.auth;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.lettuce.core.AclSetuserArgs;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisClient;
+import io.lettuce.core.RedisException;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.ScriptOutputType;
 import io.lettuce.core.api.StatefulRedisConnection;
@@ -15,6 +17,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
@@ -44,7 +47,8 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 @SuppressWarnings("resource")
 class AccountCredentialAbuseRedisIntegrationTest {
   private static final String PRINCIPAL = "account_cache_app";
-  private static final String PASSWORD = UUID.randomUUID().toString();
+  private static final String ADMIN_PASSWORD = UUID.randomUUID().toString();
+  private static final String APPLICATION_PASSWORD = UUID.randomUUID().toString();
   private static final long PROCESS_BYTES = 256L * 1024 * 1024;
   private static final long POLICY_BYTES = 64L * 1024 * 1024;
   @Container static final GenericContainer<?> redis = container(false);
@@ -53,6 +57,7 @@ class AccountCredentialAbuseRedisIntegrationTest {
 
   @BeforeAll
   static void prepareOwnedFixture() {
+    assertAuthenticationRequired(redis);
     admin = client(redis, false);
     try (var connection = admin.connect(ByteArrayCodec.INSTANCE)) {
       assertThat(connection.sync().info("server"))
@@ -159,13 +164,18 @@ class AccountCredentialAbuseRedisIntegrationTest {
   }
 
   @Test
-  void detectsWitnessCollisionAndDeniedCleanupWithoutAdmitting() {
+  void detectsWitnessCollisionAndDeniedCleanupWithoutAdmitting() throws InterruptedException {
     var policy = policy(4_096);
     try (var key = key();
         var connection = application.connect(ByteArrayCodec.INSTANCE);
         var inspector = admin.connect(ByteArrayCodec.INSTANCE)) {
-      var service = service(policy, key, connection);
-      assertThat(service.admit(source("192.0.2.1"), "player@example.test").outcome())
+      Instant sample = freshWindowSample(inspector, policy);
+      var collisionService =
+          AccountCredentialAbuseConfiguration.controlled(
+              AccountCredentialAbusePolicySource.controlled(policy, key),
+              connection,
+              Clock.fixed(sample, ZoneOffset.UTC));
+      assertThat(collisionService.admit(source("192.0.2.1"), "player@example.test").outcome())
           .isEqualTo(Outcome.ADMITTED);
       byte[] candidate = onlyCandidateKey(inspector);
       Long expiry = inspector.sync().pexpiretime(candidate);
@@ -174,12 +184,17 @@ class AccountCredentialAbuseRedisIntegrationTest {
           original.replaceFirst(
               "wsh-v2-test-key-[0-9a-f]{64}", "wsh-v2-test-key-" + "f".repeat(64));
       assertThat(collided).isNotEqualTo(original);
-      inspector.sync().set(candidate, bytes(collided));
-      inspector.sync().pexpireat(candidate, expiry);
-      assertThat(service.admit(source("192.0.2.1"), "player@example.test").outcome())
+      assertThat(inspector.sync().set(candidate, bytes(collided))).isEqualTo("OK");
+      assertThat(inspector.sync().pexpireat(candidate, expiry)).isTrue();
+      assertThat(inspector.sync().get(candidate)).isEqualTo(bytes(collided));
+      assertThat(collisionService.admit(source("192.0.2.1"), "player@example.test").outcome())
           .isEqualTo(Outcome.UNAVAILABLE);
+      long windowMillis = policy.window().toMillis();
+      assertThat(Math.floorDiv(redisNow(inspector).toEpochMilli(), windowMillis))
+          .isEqualTo(Math.floorDiv(sample.toEpochMilli(), windowMillis));
       inspector.sync().flushdb();
       configurePrincipal(inspector, false);
+      var service = service(policy, key, connection);
       assertThat(service.admit(source("192.0.2.2"), "other@example.test").outcome())
           .isEqualTo(Outcome.UNAVAILABLE);
       assertThat(inspector.sync().dbsize()).isZero();
@@ -320,6 +335,7 @@ class AccountCredentialAbuseRedisIntegrationTest {
     // A second bounded disposable process exercises refusal, not Cluster qualification.
     try (var cluster = container(true)) {
       cluster.start();
+      assertAuthenticationRequired(cluster);
       RedisClient clusterAdmin = client(cluster, false);
       RedisClient clusterApp = null;
       try {
@@ -358,8 +374,8 @@ class AccountCredentialAbuseRedisIntegrationTest {
             "redis-server",
             "--bind",
             "0.0.0.0",
-            "--protected-mode",
-            "no",
+            "--requirepass",
+            ADMIN_PASSWORD,
             "--save",
             "",
             "--appendonly",
@@ -372,11 +388,34 @@ class AccountCredentialAbuseRedisIntegrationTest {
             cluster ? "yes" : "no");
   }
 
-  private static RedisClient client(GenericContainer<?> target, boolean authenticated) {
-    var builder =
-        RedisURI.Builder.redis(target.getHost(), target.getMappedPort(6379))
-            .withTimeout(Duration.ofSeconds(2));
-    if (authenticated) builder.withAuthentication(PRINCIPAL, PASSWORD);
+  private static void assertAuthenticationRequired(GenericContainer<?> target) {
+    var unauthenticated = RedisClient.create(address(target).build());
+    try {
+      assertThatThrownBy(
+              () -> {
+                try (var connection = unauthenticated.connect(ByteArrayCodec.INSTANCE)) {
+                  connection.sync().ping();
+                }
+              })
+          .isInstanceOf(RedisException.class)
+          .hasStackTraceContaining("NOAUTH");
+    } finally {
+      unauthenticated.shutdown();
+    }
+  }
+
+  private static RedisURI.Builder address(GenericContainer<?> target) {
+    return RedisURI.Builder.redis(target.getHost(), target.getMappedPort(6379))
+        .withTimeout(Duration.ofSeconds(2));
+  }
+
+  private static RedisClient client(GenericContainer<?> target, boolean applicationPrincipal) {
+    var builder = address(target);
+    if (applicationPrincipal) {
+      builder.withAuthentication(PRINCIPAL, APPLICATION_PASSWORD);
+    } else {
+      builder.withAuthentication("default", ADMIN_PASSWORD);
+    }
     var client = RedisClient.create(builder.build());
     client.setOptions(ClientOptions.builder().autoReconnect(false).build());
     return client;
@@ -393,7 +432,7 @@ class AccountCredentialAbuseRedisIntegrationTest {
         new AclSetuserArgs()
             .reset()
             .on()
-            .addPassword(PASSWORD)
+            .addPassword(APPLICATION_PASSWORD)
             .keyPattern(AccountCredentialAbuseSubjectKeys.PREFIX + "*")
             .addCommand(CommandType.HELLO)
             .addCommand(CommandType.PING)
@@ -421,12 +460,7 @@ class AccountCredentialAbuseRedisIntegrationTest {
     long started = System.nanoTime();
     long budget = Duration.ofSeconds(10).toNanos();
     while (System.nanoTime() - started < budget) {
-      var time = inspector.sync().time();
-      Instant now =
-          Instant.ofEpochSecond(
-              Long.parseLong(new String(time.get(0), StandardCharsets.US_ASCII)),
-              TimeUnit.MICROSECONDS.toNanos(
-                  Long.parseLong(new String(time.get(1), StandardCharsets.US_ASCII))));
+      Instant now = redisNow(inspector);
       long remaining = windowMillis - Math.floorMod(now.toEpochMilli(), windowMillis);
       if (remaining > needed) return now;
       long available = budget - (System.nanoTime() - started);
@@ -436,6 +470,14 @@ class AccountCredentialAbuseRedisIntegrationTest {
       }
     }
     throw new AssertionError("Could not seed within the active Redis fixture window");
+  }
+
+  private static Instant redisNow(StatefulRedisConnection<byte[], byte[]> inspector) {
+    var time = inspector.sync().time();
+    return Instant.ofEpochSecond(
+        Long.parseLong(new String(time.get(0), StandardCharsets.US_ASCII)),
+        TimeUnit.MICROSECONDS.toNanos(
+            Long.parseLong(new String(time.get(1), StandardCharsets.US_ASCII))));
   }
 
   private static List<Object> invokeOwnedScript(
