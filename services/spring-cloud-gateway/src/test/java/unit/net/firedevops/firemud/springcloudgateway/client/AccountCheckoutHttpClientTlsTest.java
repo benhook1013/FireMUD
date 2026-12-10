@@ -296,8 +296,14 @@ class AccountCheckoutHttpClientTlsTest {
     server.disposeNow(Duration.ofSeconds(2));
     server = null;
     captured.set(null);
-    AtomicInteger oversizedRequests =
-        startServer(200, new byte[AccountCheckoutHttpClient.MAX_RESPONSE_BYTES + 1], captured);
+    String validJson = new String(JSON_RESPONSE, StandardCharsets.UTF_8);
+    byte[] justAboveLimit =
+        (validJson
+                + " "
+                    .repeat(
+                        AccountCheckoutHttpClient.MAX_RESPONSE_BYTES + 1 - JSON_RESPONSE.length))
+            .getBytes(StandardCharsets.UTF_8);
+    AtomicInteger oversizedRequests = startServer(200, justAboveLimit, captured);
     client = newClient(pki.caCertificate(), server.port());
     var oversizedResponse =
         client

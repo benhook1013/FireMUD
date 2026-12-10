@@ -51,6 +51,7 @@ paths:
       description: Explicit isolated HTTPS receiving only. No automatic retries. Exact request/context identities bind the durable Account issuance.
       security: []
       requestBody:
+        description: The serialized JSON body may be at most 8,192 bytes before parsing.
         required: true
         content:
           application/json:
@@ -145,6 +146,9 @@ paths:
           variables:
             isolatedHost: {default: localhost, description: Replace with the actual isolated Gateway TLS host and port.}
       description: Exact HTTPS Account billing-owner operation. Passes only the necessary authenticated request over verified TLS without retry; Account owns the charge tuple, reauthentication, consent and result. Account validates the typed billingBinding against the retained invoice and authorization attempt.
+      externalDocs:
+        description: Canonical Account billing-purpose IDs and authorization versions
+        url: ../../../../../design/architecture/microservices/account-service/api-contracts.md#hosting-first-invoice-checkout
       requestBody:
         required: true
         content:
@@ -173,7 +177,11 @@ paths:
       responses:
         '200': {description: No-store Account owner result under the Account first-invoice API contract}
         '400': {description: Malformed request}
-        '401': {description: Current control-ui owner authority required}
+        '401':
+          description: >-
+            Account refused the current control-ui authority or the supplied primary credentials.
+            An explicit AUTH_INVALID_CREDENTIALS or INVALID_CREDENTIALS denial does not by itself
+            mean the bearer was rejected.
         '408': {description: Gateway did not receive the complete request body within five seconds}
         '409': {description: Exact retained evidence refused or outcome uncertain}
         '413': {description: Request exceeds the subscription-operation body limit}

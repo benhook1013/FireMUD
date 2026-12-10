@@ -263,9 +263,10 @@ public final class AccountCheckoutGatewayController {
       return Mono.error(new DataBufferLimitException("Request body exceeds the route limit"));
     }
     return DataBufferUtils.join(exchange.getRequest().getBody(), maximumBytes)
+        // Transfer ownership to ordinary bytes before a timeout can drop a late value.
+        .map(AccountCheckoutGatewayController::readAndRelease)
         .timeout(
             REQUEST_BODY_TIMEOUT, Mono.defer(() -> Mono.error(new RequestBodyTimeoutException())))
-        .map(AccountCheckoutGatewayController::readAndRelease)
         .defaultIfEmpty(new byte[0]);
   }
 

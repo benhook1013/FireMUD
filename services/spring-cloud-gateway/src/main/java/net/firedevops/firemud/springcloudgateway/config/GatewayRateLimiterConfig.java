@@ -12,6 +12,7 @@ import org.springframework.cloud.gateway.filter.ratelimit.KeyResolver;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpHeaders;
+import org.springframework.util.NumberUtils;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
 
@@ -45,9 +46,7 @@ public class GatewayRateLimiterConfig {
     List<FilterDefinition> filters = properties.getDefaultFilters();
     if (filters == null) throw invalidRateLimiterConfiguration();
     List<FilterDefinition> matches =
-        filters.stream()
-            .filter(filter -> RATE_LIMITER_FILTER.equalsIgnoreCase(filter.getName()))
-            .toList();
+        filters.stream().filter(filter -> RATE_LIMITER_FILTER.equals(filter.getName())).toList();
     if (matches.size() != 1) throw invalidRateLimiterConfiguration();
     Map<String, String> raw = matches.getFirst().getArgs();
     if (raw == null) throw invalidRateLimiterConfiguration();
@@ -80,20 +79,21 @@ public class GatewayRateLimiterConfig {
 
   private static int parsePositiveInt(String value) {
     try {
-      int parsed = Integer.parseInt(value);
+      // Match Spring's standard String-to-number conversion used by Gateway binding.
+      int parsed = NumberUtils.parseNumber(value, Integer.class);
       if (parsed <= 0) throw invalidRateLimiterConfiguration();
       return parsed;
-    } catch (NumberFormatException malformed) {
+    } catch (IllegalArgumentException malformed) {
       throw invalidRateLimiterConfiguration();
     }
   }
 
   private static long parsePositiveLong(String value) {
     try {
-      long parsed = Long.parseLong(value);
+      long parsed = NumberUtils.parseNumber(value, Long.class);
       if (parsed <= 0L) throw invalidRateLimiterConfiguration();
       return parsed;
-    } catch (NumberFormatException malformed) {
+    } catch (IllegalArgumentException malformed) {
       throw invalidRateLimiterConfiguration();
     }
   }

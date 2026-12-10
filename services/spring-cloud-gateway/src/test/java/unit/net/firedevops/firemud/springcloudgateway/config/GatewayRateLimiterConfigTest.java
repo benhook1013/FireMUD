@@ -6,9 +6,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.context.properties.bind.Bindable;
+import org.springframework.boot.context.properties.bind.Binder;
+import org.springframework.boot.context.properties.source.MapConfigurationPropertySource;
 import org.springframework.cloud.gateway.config.GatewayProperties;
 import org.springframework.cloud.gateway.filter.FilterDefinition;
 import org.springframework.cloud.gateway.filter.ratelimit.KeyResolver;
+import org.springframework.cloud.gateway.filter.ratelimit.RedisRateLimiter;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
 
@@ -71,6 +75,41 @@ class GatewayRateLimiterConfigTest {
     var arguments = GatewayRateLimiterConfig.defaultRequestRateLimiterArguments(properties);
 
     assertThat(arguments.requestedTokens()).isEqualTo(2);
+  }
+
+  @Test
+  void matchesSpringNumericBindingForWhitespaceInQuotedOverrides() {
+    var raw =
+        Map.of(
+            "redis-rate-limiter.replenish-rate", " 20 ",
+            "redis-rate-limiter.burst-capacity", " 40 ",
+            "redis-rate-limiter.requested-tokens", " 2 ");
+    var spring =
+        new Binder(new MapConfigurationPropertySource(raw))
+            .bind("redis-rate-limiter", Bindable.of(RedisRateLimiter.Config.class))
+            .get();
+    GatewayProperties properties = new GatewayProperties();
+    FilterDefinition limiter = new FilterDefinition("RequestRateLimiter");
+    limiter.setArgs(new java.util.HashMap<>(raw));
+    properties.setDefaultFilters(List.of(limiter));
+
+    var receiving = GatewayRateLimiterConfig.defaultRequestRateLimiterArguments(properties);
+
+    assertThat(receiving.replenishRate()).isEqualTo(spring.getReplenishRate()).isEqualTo(20);
+    assertThat(receiving.burstCapacity()).isEqualTo(spring.getBurstCapacity()).isEqualTo(40);
+    assertThat(receiving.requestedTokens()).isEqualTo(spring.getRequestedTokens()).isEqualTo(2);
+  }
+
+  @Test
+  void requiresTheExactGatewayFilterFactoryName() {
+    GatewayProperties properties = new GatewayProperties();
+    var limiter = limiter("20", "40");
+    limiter.setName("requestratelimiter");
+    properties.setDefaultFilters(List.of(limiter));
+
+    assertThatThrownBy(
+            () -> GatewayRateLimiterConfig.defaultRequestRateLimiterArguments(properties))
+        .isInstanceOf(IllegalStateException.class);
   }
 
   @Test

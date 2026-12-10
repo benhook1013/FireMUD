@@ -27,7 +27,6 @@ import net.firedevops.firemud.springcloudgateway.filter.HeaderTrustFilter;
 import net.firedevops.firemud.springcloudgateway.filter.TcpProxyTrustPolicy;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.io.buffer.DataBuffer;
-import org.springframework.core.io.buffer.DefaultDataBufferFactory;
 import org.springframework.core.io.buffer.NettyDataBufferFactory;
 import org.springframework.core.io.buffer.PooledDataBuffer;
 import org.springframework.http.HttpHeaders;
@@ -395,6 +394,10 @@ class AccountCheckoutGatewayControllerTest {
             Mono.just(
                 new AccountCheckoutHttpClient.ForwardedResponse(
                     HttpStatus.ACCEPTED, MediaType.APPLICATION_JSON_VALUE, new byte[0])));
+    var pooled = new NettyDataBufferFactory(ByteBufAllocator.DEFAULT);
+    int split = payload.length / 2;
+    var first = pooled.wrap(Unpooled.copiedBuffer(payload, 0, split));
+    var second = pooled.wrap(Unpooled.copiedBuffer(payload, split, payload.length - split));
     var request =
         MockServerHttpRequest.method(
                 HttpMethod.POST,
@@ -402,7 +405,7 @@ class AccountCheckoutGatewayControllerTest {
             .sslInfo(mock(SslInfo.class))
             .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
             .header("Stripe-Signature", "t=123,v1=signature")
-            .body(Mono.just(new DefaultDataBufferFactory().wrap(payload)));
+            .body(Flux.just(first, second));
 
     var response = controller.receiveStripeWebhook(MockServerWebExchange.from(request)).block();
 
@@ -418,6 +421,8 @@ class AccountCheckoutGatewayControllerTest {
             forwardedHeaders.capture(),
             forwardedBody.capture());
     assertThat(forwardedBody.getValue()).containsExactly(payload);
+    assertThat(first.isAllocated()).isFalse();
+    assertThat(second.isAllocated()).isFalse();
     assertThat(forwardedHeaders.getValue().get("Stripe-Signature"))
         .containsExactly("t=123,v1=signature");
     verify(authClient, never()).login(any(), any());
