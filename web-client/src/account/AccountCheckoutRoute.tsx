@@ -451,12 +451,18 @@ function AccountLoginForm({
               setMessage('');
             }
             const nextEmail = event.target.value;
+            const nextRecoveryId = sessionStore.getLoginRecoveryRequestId(
+              nextEmail.trim()
+            );
             if (
-              recoverySecretRequestId.current !== null &&
-              !sessionStore.canRetrySignIn(nextEmail.trim())
+              (recoverySecretRequestId.current !== null &&
+                recoverySecretRequestId.current !== nextRecoveryId) ||
+              (secret && sessionStore.hasExpiredLoginRecovery(nextEmail.trim()))
             ) {
               recoverySecretRequestId.current = null;
               setSecret('');
+            } else if (secret && nextRecoveryId !== null) {
+              recoverySecretRequestId.current = nextRecoveryId;
             }
             sessionStore.discardExpiredLoginRecoveryIfEmailChanged(nextEmail);
             if (

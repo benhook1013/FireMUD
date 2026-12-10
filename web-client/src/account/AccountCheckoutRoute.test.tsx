@@ -505,57 +505,64 @@ describe('App-owned first-invoice route', () => {
     expect(login.mock.calls[1][0].email).toBe('josé@example.com');
   });
 
-  it('refuses a previously entered recovery secret after the recovery window expires', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
-    const { api } = setupApp();
-    const login = vi.mocked(api.login);
-    login.mockRejectedValue(new AccountControlUiApiError(0));
+  it.each([false, true])(
+    'refuses a recovery secret after expiry (secret entered first: %s)',
+    async (secretFirst) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      const { api } = setupApp();
+      const login = vi.mocked(api.login);
+      login.mockRejectedValue(new AccountControlUiApiError(0));
 
-    fireEvent.change(screen.getByLabelText('Account email'), {
-      target: { value: 'owner@example.com' },
-    });
-    const secret = screen.getByLabelText(
-      'Primary authentication secret'
-    ) as HTMLInputElement;
-    fireEvent.change(secret, { target: { value: 'one-time-code' } });
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
-      await Promise.resolve();
-      await Promise.resolve();
-    });
+      fireEvent.change(screen.getByLabelText('Account email'), {
+        target: { value: 'owner@example.com' },
+      });
+      const secret = screen.getByLabelText(
+        'Primary authentication secret'
+      ) as HTMLInputElement;
+      fireEvent.change(secret, { target: { value: 'one-time-code' } });
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
 
-    expect(
-      screen.getByText(/re-enter the same secret and select Sign in/)
-    ).toBeTruthy();
-    expect(secret.value).toBe('');
-    expect(login.mock.calls[0][0].secret).toBe('');
-    fireEvent.change(secret, { target: { value: 'one-time-code' } });
+      expect(
+        screen.getByText(/re-enter the same secret and select Sign in/)
+      ).toBeTruthy();
+      expect(secret.value).toBe('');
+      expect(login.mock.calls[0][0].secret).toBe('');
+      const email = screen.getByLabelText('Account email');
+      if (secretFirst) fireEvent.change(email, { target: { value: '' } });
+      fireEvent.change(secret, { target: { value: 'one-time-code' } });
+      if (secretFirst)
+        fireEvent.change(email, { target: { value: 'owner@example.com' } });
 
-    await act(async () => {
-      vi.advanceTimersByTime(60_001);
-      fireEvent.change(secret, { target: { value: 'edited-code' } });
-      fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
-    });
+      await act(async () => {
+        vi.advanceTimersByTime(60_001);
+        fireEvent.change(secret, { target: { value: 'edited-code' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+      });
 
-    expect(secret.value).toBe('');
-    expect(screen.getByRole('status').textContent).toBe(
-      'The sign-in recovery window expired. Start a new sign-in. If you use email codes, request a fresh code before entering it.'
-    );
-    expect(login).toHaveBeenCalledOnce();
-    expect(login.mock.calls[0][0]).toMatchObject({
-      email: 'owner@example.com',
-      secret: '',
-    });
-    fireEvent.change(secret, { target: { value: 'fresh-code' } });
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
-      await Promise.resolve();
-    });
-    expect(login).toHaveBeenCalledTimes(2);
-    expect(login.mock.calls[1][0].requestId).not.toBe(
-      login.mock.calls[0][0].requestId
-    );
-  });
+      expect(secret.value).toBe('');
+      expect(screen.getByRole('status').textContent).toBe(
+        'The sign-in recovery window expired. Start a new sign-in. If you use email codes, request a fresh code before entering it.'
+      );
+      expect(login).toHaveBeenCalledOnce();
+      expect(login.mock.calls[0][0]).toMatchObject({
+        email: 'owner@example.com',
+        secret: '',
+      });
+      fireEvent.change(secret, { target: { value: 'fresh-code' } });
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+        await Promise.resolve();
+      });
+      expect(login).toHaveBeenCalledTimes(2);
+      expect(login.mock.calls[1][0].requestId).not.toBe(
+        login.mock.calls[0][0].requestId
+      );
+    }
+  );
 
   it.each(['navigation', 'replacement login'])(
     'restores only the server original operation after %s before a confirmation row exists',
