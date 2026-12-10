@@ -127,12 +127,11 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
           .withLabel(
               "firemud.proof.run", System.getenv().getOrDefault("GITHUB_RUN_ID", "local-unrun"))
           .withStartupTimeout(java.time.Duration.ofSeconds(60))
-          .withCreateContainerCmdModifier(
-              command ->
-                  java.util.Objects.requireNonNull(command.getHostConfig())
-                      .withMemory(512L * 1024 * 1024)
-                      .withMemorySwap(512L * 1024 * 1024)
-                      .withPidsLimit(256L));
+          .withCreateContainerCmdModifier(command ->
+              java.util.Objects.requireNonNull(command.getHostConfig())
+                  .withMemory(512L * 1024 * 1024)
+                  .withMemorySwap(512L * 1024 * 1024)
+                  .withPidsLimit(256L));
 
   @Container
   static final GenericContainer<?> redis =
@@ -141,12 +140,11 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
           .withLabel(
               "firemud.proof.run", System.getenv().getOrDefault("GITHUB_RUN_ID", "local-unrun"))
           .withStartupTimeout(java.time.Duration.ofSeconds(30))
-          .withCreateContainerCmdModifier(
-              command ->
-                  java.util.Objects.requireNonNull(command.getHostConfig())
-                      .withMemory(256L * 1024 * 1024)
-                      .withMemorySwap(256L * 1024 * 1024)
-                      .withPidsLimit(128L))
+          .withCreateContainerCmdModifier(command ->
+              java.util.Objects.requireNonNull(command.getHostConfig())
+                  .withMemory(256L * 1024 * 1024)
+                  .withMemorySwap(256L * 1024 * 1024)
+                  .withPidsLimit(128L))
           .withNetwork(NETWORK)
           .withNetworkAliases("positive-control-ui-primary")
           .withExposedPorts(6379)
@@ -172,12 +170,11 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
           .withLabel(
               "firemud.proof.run", System.getenv().getOrDefault("GITHUB_RUN_ID", "local-unrun"))
           .withStartupTimeout(java.time.Duration.ofSeconds(30))
-          .withCreateContainerCmdModifier(
-              command ->
-                  java.util.Objects.requireNonNull(command.getHostConfig())
-                      .withMemory(256L * 1024 * 1024)
-                      .withMemorySwap(256L * 1024 * 1024)
-                      .withPidsLimit(128L))
+          .withCreateContainerCmdModifier(command ->
+              java.util.Objects.requireNonNull(command.getHostConfig())
+                  .withMemory(256L * 1024 * 1024)
+                  .withMemorySwap(256L * 1024 * 1024)
+                  .withPidsLimit(128L))
           .withNetwork(NETWORK)
           .dependsOn(redis)
           .withCommand(

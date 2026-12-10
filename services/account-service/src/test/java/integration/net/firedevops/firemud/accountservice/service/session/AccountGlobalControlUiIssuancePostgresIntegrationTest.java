@@ -103,10 +103,8 @@ class AccountGlobalControlUiIssuancePostgresIntegrationTest {
       // consumed it.
       assertThat(
               fixture
-                  .tx(
-                      () ->
-                          fixture.primary.authenticateControlUiPrimaryIdentity(
-                              account.getEmail(), OTP))
+                  .tx(() ->
+                      fixture.primary.authenticateControlUiPrimaryIdentity(account.getEmail(), OTP))
                   .accountId())
           .isEqualTo(account.getAccountUuid());
       assertThat(fixture.challenges.findByAccountId(account.getId())).isEmpty();
