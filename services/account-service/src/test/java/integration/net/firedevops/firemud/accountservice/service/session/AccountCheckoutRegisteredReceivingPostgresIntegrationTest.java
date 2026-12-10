@@ -739,13 +739,12 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         rateLimitRedis = org.mockito.Mockito.mock(ReactiveStringRedisTemplate.class);
         when(rateLimitRedis.execute(
                 same(rateLimitScript), anyList(), eq(List.of("20", "40", "", "1"))))
-            .thenAnswer(
-                invocation -> {
-                  @SuppressWarnings("unchecked")
-                  List<String> keys = invocation.getArgument(1);
-                  rateLimitKeys.add(List.copyOf(keys));
-                  return Flux.just(List.of(1L, 39L));
-                });
+            .thenAnswer(invocation -> {
+              @SuppressWarnings("unchecked")
+              List<String> keys = invocation.getArgument(1);
+              rateLimitKeys.add(List.copyOf(keys));
+              return Flux.just(List.of(1L, 39L));
+            });
         gateway.registerBean(ReactiveStringRedisTemplate.class, () -> rateLimitRedis);
         gateway.registerBean(
             RedisRateLimiter.REDIS_SCRIPT_NAME, RedisScript.class, () -> rateLimitScript);
