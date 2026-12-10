@@ -1417,6 +1417,15 @@ public class AccountServiceImpl implements AccountService {
     return authenticateControlUiPrimaryIdentity(email, secret, () -> {}, false);
   }
 
+  /** Authenticates a checkout Account using only the canonical email selector. */
+  @Transactional(
+      propagation = org.springframework.transaction.annotation.Propagation.MANDATORY,
+      noRollbackFor = AuthenticationException.class)
+  public ControlUiPrimaryIdentity authenticateControlUiPrimaryIdentityByEmail(
+      String email, String secret) {
+    return authenticateControlUiPrimaryIdentity(email, secret, () -> {}, true);
+  }
+
   /** Uses the canonical email namespace of Account-global admission and rechecks under locks. */
   @Transactional(
       propagation = org.springframework.transaction.annotation.Propagation.MANDATORY,

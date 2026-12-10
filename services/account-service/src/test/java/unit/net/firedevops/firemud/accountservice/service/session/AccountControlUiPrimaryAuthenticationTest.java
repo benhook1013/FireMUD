@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import de.mkammerer.argon2.Argon2Factory;
@@ -81,8 +82,8 @@ class AccountControlUiPrimaryAuthenticationTest {
                 "USER",
                 false));
     var actor =
-        primary.authenticateControlUiPrimaryIdentity(
-            account.getEmail(), "test-only-primary-secret");
+        primary.authenticateControlUiPrimaryIdentityByEmail(
+            "CREATOR@example.test", "test-only-primary-secret");
     assertThat(actor.accountId()).isEqualTo(account.getAccountUuid());
     assertThat(actor.toString()).doesNotContain("secret", account.getEmail());
     assertThatThrownBy(
@@ -240,6 +241,18 @@ class AccountControlUiPrimaryAuthenticationTest {
                 .accountId())
         .isEqualTo(account.getAccountUuid());
     verify(accounts).findByIdForUpdate(account.getId());
+  }
+
+  @Test
+  void unknownCheckoutEmailDoesNotFallBackToAnotherLookup() {
+    String missingEmail = "missing@example.test";
+    when(accounts.findByEmail(missingEmail)).thenReturn(Optional.empty());
+
+    assertThatThrownBy(() ->
+            primary.authenticateControlUiPrimaryIdentityByEmail(missingEmail, "test-only-secret"))
+        .isExactlyInstanceOf(AuthenticationException.class);
+    verify(accounts).findByEmail(missingEmail);
+    verifyNoMoreInteractions(accounts);
   }
 
   @Test

@@ -739,7 +739,7 @@ class AccountControlUiIssuanceWorkflowTest {
   }
 
   @Test
-  void missingOriginalEnvelopeCreatesRevokingIntentAndDoesNotClaimRevocationOnRegistryFailure() {
+  void missingOriginalEnvelopeCreatesRevokingIntentWithoutCallingRegistry() {
     Fixture fixture = new Fixture(NOW.plusSeconds(30));
     var original = fixture.useOwnerRepository("unused-token-hash");
     fixture.recoveryInputs();
@@ -748,8 +748,6 @@ class AccountControlUiIssuanceWorkflowTest {
     doAnswer(call -> revoking)
         .when(fixture.operations)
         .beginRecoveryFailure(argThat(actual -> sameOriginalRecord(original, actual)));
-    when(fixture.registry.revoke(revoking))
-        .thenThrow(new IllegalStateException("test-only Coordination unavailable"));
 
     try (var ignored = fixture.withPeer(ISSUER)) {
       assertThatThrownBy(() ->
@@ -766,23 +764,16 @@ class AccountControlUiIssuanceWorkflowTest {
         ArgumentCaptor.forClass(AccountControlUiIssuanceRepository.Stored.class);
     verify(fixture.operations).beginRecoveryFailure(originalCaptor.capture());
     assertThat(sameOriginalRecord(original, originalCaptor.getValue())).isTrue();
-    verify(fixture.registry)
-        .revoke(
-            argThat(actual ->
-                "REVOKING".equals(actual.status)
-                    && original.tokenHash.equals(actual.tokenHash)
-                    && original.operationId.equals(actual.operationId)));
+    verify(fixture.registry, never()).revoke(any());
     verify(fixture.operations, never()).finishRecoveryFailure(any(), any());
   }
 
   @Test
-  void expiredOriginalPersistsRevokingIntentBeforeUnavailableRegistryAndNeverReturnsCredential() {
+  void expiredOriginalPersistsRevokingIntentAndNeverReturnsCredential() {
     Fixture fixture = new Fixture(NOW.minusSeconds(1));
     var original = fixture.existing();
     var revoking = fixture.stored("REVOKING", original.recoveryExpiry, original.tokenHash);
     when(fixture.operations.beginRecoveryFailure(original)).thenReturn(revoking);
-    when(fixture.registry.revoke(revoking))
-        .thenThrow(new IllegalStateException("test-only Coordination unavailable"));
 
     try (var ignored = fixture.withPeer(ISSUER)) {
       assertThatThrownBy(() ->
@@ -796,7 +787,7 @@ class AccountControlUiIssuanceWorkflowTest {
     }
 
     verify(fixture.operations).beginRecoveryFailure(original);
-    verify(fixture.registry).revoke(revoking);
+    verifyNoInteractions(fixture.registry);
     verify(fixture.operations, never()).finishRecoveryFailure(any(), any());
     verifyNoInteractions(fixture.primary, fixture.signers);
     verify(fixture.cryptography, never())
@@ -828,23 +819,27 @@ class AccountControlUiIssuanceWorkflowTest {
   }
 
   @Test
-  void expiredOriginalRetainsExactRevocationReceiptWhenAvailable() {
+  void expiredOriginalDeniesBeforeMaintenanceFinishesExactRevocationReceipt() {
     Fixture fixture = new Fixture(NOW.minusSeconds(1));
     var original = fixture.existing();
     var revoking = fixture.stored("REVOKING", original.recoveryExpiry, original.tokenHash);
     var receipt = mock(AccountControlUiCoordination.Receipt.class);
     when(fixture.operations.beginRecoveryFailure(original)).thenReturn(revoking);
     when(fixture.registry.revoke(revoking)).thenReturn(receipt);
+    when(fixture.operations.nextDurableRevocation(null, NOW.toEpochMilli())).thenReturn(revoking);
+    var service = fixture.service();
 
     try (var ignored = fixture.withPeer(ISSUER)) {
       assertThatThrownBy(() ->
-              fixture
-                  .service()
-                  .issue(
-                      fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
-                      fixture.environment))
+              service.issue(
+                  fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
+                  fixture.environment))
           .isInstanceOf(AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
     }
+
+    verifyNoInteractions(fixture.registry);
+    verify(fixture.operations, never()).finishRecoveryFailure(any(), any());
+    service.retryDurableRevocation();
 
     var order = inOrder(fixture.operations, fixture.registry);
     order.verify(fixture.operations).beginRecoveryFailure(original);

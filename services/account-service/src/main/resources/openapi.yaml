@@ -35,6 +35,14 @@ components:
       schema:
         $ref: '#/components/schemas/AccountUuidSelector'
   responses:
+    FirstInvoiceOwnerAuthenticationRefused:
+      description: >-
+        Current control-ui owner authentication required. Preauthentication may return an empty
+        response; an Account owner refusal has code AUTH_SESSION_REVOKED.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/FirstInvoiceOwnerSessionRefusal'
     RetryableAuthenticationUnavailable:
       description: Retryable authority outage; error code is AUTH_UNAVAILABLE or ENTITLEMENT_UNAVAILABLE
       content:
@@ -49,6 +57,24 @@ components:
               error:
                 $ref: '#/components/schemas/ErrorDetail'
   schemas:
+    FirstInvoiceOwnerSessionRefusal:
+      type: object
+      additionalProperties: false
+      required: [code]
+      properties:
+        code: {type: string, enum: [AUTH_SESSION_REVOKED]}
+    FirstInvoiceCredentialRefusal:
+      type: object
+      required: [status, error]
+      properties:
+        status: {type: string, enum: [ERROR]}
+        data: {type: object, nullable: true, enum: [null]}
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: {type: string, enum: [INVALID_CREDENTIALS, AUTH_INVALID_CREDENTIALS]}
+            message: {type: string}
     FirstInvoiceEvidenceRefusal:
       type: object
       additionalProperties: false
@@ -467,7 +493,8 @@ paths:
                   preRowOriginalRequestId: {type: string, format: uuid, nullable: true, description: Server-verified original operation identity before a confirmation row exists. Observational only; requires fresh explicit consent and PRE_ROW_RENEWAL authentication. Null once a confirmation exists.}
                   authorizationVersion: {type: integer, format: int64, minimum: 0}
         '400': {description: Invalid subscriptionId; use a UUID}
-        '401': {description: Protected current control-ui owner authentication required}
+        '401':
+          $ref: '#/components/responses/FirstInvoiceOwnerAuthenticationRefused'
         '409':
           description: Exact evidence refused; prior provider outcome may remain uncertain
           content:
@@ -550,7 +577,16 @@ paths:
                 properties:
                   evidenceId: {type: string, format: uuid}
         '400': {description: Explicit invoice binding missing or request malformed}
-        '401': {description: Current owner authentication or ordinary secret refused}
+        '401':
+          description: >-
+            Current owner authentication or ordinary secret refused. Preauthentication may return
+            an empty response; Account returns a session refusal or a credential error envelope.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/FirstInvoiceOwnerSessionRefusal'
+                  - $ref: '#/components/schemas/FirstInvoiceCredentialRefusal'
         '409':
           description: Exact binding refused or exact current evidence unavailable
           content:
@@ -613,7 +649,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/FirstInvoiceHandoff'
         '400': {description: Malformed request or missing explicit charge consent}
-        '401': {description: Protected current control-ui owner authentication required}
+        '401':
+          $ref: '#/components/responses/FirstInvoiceOwnerAuthenticationRefused'
         '409':
           description: Exact evidence refused; preserve the original operation and uncertain outcome
           content:
@@ -694,7 +731,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/FirstInvoiceHandoff'
         '400': {description: Malformed request or missing explicit charge consent or authorization version; send explicit zero for pre-row renewal}
-        '401': {description: Protected current control-ui owner authentication required}
+        '401':
+          $ref: '#/components/responses/FirstInvoiceOwnerAuthenticationRefused'
         '409':
           description: Exact evidence refused; preserve the original operation and uncertain outcome
           content:

@@ -373,7 +373,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
   public void requireBillingInvoiceUnexpired(AccountHostingFirstInvoicePayment invoice) {
     transaction();
     if (!databaseWallTime().isBefore(invoice.expiresAt())) {
-      throw new IllegalStateException("First invoice expired before billing reauthentication");
+      throw new BillingTimeExpired();
     }
   }
 
@@ -971,8 +971,18 @@ public final class AccountHostingFirstInvoicePaymentRepository {
 
   private Instant currentConsentTime(Instant issuedAt, Instant validUntil) {
     Instant observed = databaseWallTime();
-    if (observed.isBefore(issuedAt) || !observed.isBefore(validUntil)) throw refused();
+    if (observed.isBefore(issuedAt)) throw refused();
+    if (!observed.isBefore(validUntil)) throw new BillingTimeExpired();
     return observed;
+  }
+
+  /** An exact owner billing window elapsed at its authoritative clock. */
+  public static final class BillingTimeExpired extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    public BillingTimeExpired() {
+      super("Exact current first-invoice billing window expired");
+    }
   }
 
   private Instant databaseWallTime() {

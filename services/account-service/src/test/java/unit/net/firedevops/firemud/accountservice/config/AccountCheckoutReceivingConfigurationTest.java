@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.accountservice.controller.AccountHostingFirstInvoiceController;
 import net.firedevops.firemud.accountservice.controller.AccountHostingFirstInvoiceWebhookController;
 import net.firedevops.firemud.accountservice.service.impl.AccountControlUiAuthenticationGrpcService;
@@ -96,6 +97,29 @@ class AccountCheckoutReceivingConfigurationTest {
     assertThat(fence.matches(login)).isTrue();
     assertThat(fence.matches(other)).isFalse();
     assertThat(fence.getInterceptor()).isSameAs(interceptor);
+  }
+
+  @Test
+  void checkoutGrpcInterceptorHonorsTheSharedSettingBeforeBeanCreation() {
+    var common =
+        context.withPropertyValues(
+            "spring.profiles.active=isolated-checkout-receiving",
+            "firemud.account.checkout-receiving.enabled=true");
+    assertCheckoutGrpcInterceptorDefinition(common, true);
+    assertCheckoutGrpcInterceptorDefinition(
+        common.withPropertyValues("firemud.auth.grpc.interceptor-enabled=false"), false);
+  }
+
+  private static void assertCheckoutGrpcInterceptorDefinition(
+      ApplicationContextRunner runner, boolean expected) {
+    var definition = new AtomicReference<Boolean>();
+    runner
+        .withInitializer(ctx ->
+            ctx.addBeanFactoryPostProcessor(factory ->
+                definition.set(
+                    factory.containsBeanDefinition("accountCheckoutGrpcAuthentication"))))
+        // Inspect registration before the incomplete source graph refuses startup.
+        .run(ctx -> assertThat(definition.get()).isEqualTo(expected));
   }
 
   @Test

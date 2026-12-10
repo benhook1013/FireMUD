@@ -70,6 +70,14 @@ class AccountCheckoutHttpAuthInterceptorTest {
     assertThat(interceptor.preHandle(request, response, handler)).isFalse();
     assertThat(response.getStatus()).isEqualTo(401);
     verifyNoInteractions(actors);
+    var missingBearerRequest =
+        new MockHttpServletRequest("GET", "/billing/hosting/subscriptions/x/first-invoice");
+    missingBearerRequest.setSecure(true);
+    var missingBearerResponse = new MockHttpServletResponse();
+    assertThat(interceptor.preHandle(missingBearerRequest, missingBearerResponse, handler))
+        .isFalse();
+    assertThat(missingBearerResponse.getStatus()).isEqualTo(401);
+    verifyNoInteractions(actors, legacy);
     request.setSecure(true);
     doThrow(mock(AccountRestrictionRefused.class)).when(actors).authenticateAccount("rejected");
     var secureResponse = new MockHttpServletResponse();

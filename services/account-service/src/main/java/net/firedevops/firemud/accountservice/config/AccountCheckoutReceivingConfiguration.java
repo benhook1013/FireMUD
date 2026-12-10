@@ -313,6 +313,11 @@ public class AccountCheckoutReceivingConfiguration {
 
   @Bean
   @GlobalServerInterceptor
+  @ConditionalOnProperty(
+      prefix = "firemud.auth.grpc",
+      name = "interceptor-enabled",
+      havingValue = "true",
+      matchIfMissing = true)
   AuthTokenInterceptor accountCheckoutGrpcAuthentication(
       @Qualifier("jwtUtil") JwtUtil jwt, GrpcAuthProperties properties) {
     var methods = new HashSet<>(properties.getPublicMethods());

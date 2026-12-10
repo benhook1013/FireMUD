@@ -1172,9 +1172,13 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"false, false", "false, true", "true, false", "true, true"})
-  void exactSignedIntakeVetoKeepsItsRefusalUnlessTheBearerExpired(boolean renewal, boolean expired)
-      throws Exception {
+  @CsvSource({
+    "false, false, signed", "false, true, signed", "true, false, signed", "true, true, signed",
+    "false, false, proof", "false, true, proof", "true, false, proof", "true, true, proof",
+    "false, false, consent", "false, true, consent", "true, false, consent", "true, true, consent"
+  })
+  void exactCheckoutRefusalKeepsItsCauseUnlessTheBearerExpired(
+      boolean renewal, boolean expired, String refusalSite) throws Exception {
     UUID account = UUID.randomUUID(),
         subscription = UUID.randomUUID(),
         requestId = UUID.randomUUID(),
@@ -1190,19 +1194,35 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           return action.apply(actor);
         });
     var evidence = mock(AccountRecentReauthenticationEvidence.class);
-    when(evidence.recentAgeSeconds()).thenReturn(8L);
-    when(provider.confirmationTransportBudget()).thenReturn(Duration.ofSeconds(2));
+    if (!"proof".equals(refusalSite)) {
+      when(evidence.recentAgeSeconds()).thenReturn(8L);
+      when(provider.confirmationTransportBudget()).thenReturn(Duration.ofSeconds(2));
+    }
     UUID proofOperation = renewal ? authorization : requestId;
-    when(reauthentication.requireCurrentBillingEvidenceLocked(evidenceId, account, proofOperation))
-        .thenReturn(evidence);
-    var signedVeto = new AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained();
-    if (renewal) {
+    RuntimeException refusal =
+        switch (refusalSite) {
+          case "signed" ->
+              new AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained();
+          case "proof" -> mock(AccountRecentReauthenticationService.BillingProofExpired.class);
+          case "consent" -> new AccountHostingFirstInvoicePaymentRepository.BillingTimeExpired();
+          default -> throw new AssertionError(refusalSite);
+        };
+    var proofLookup =
+        when(
+            reauthentication.requireCurrentBillingEvidenceLocked(
+                evidenceId, account, proofOperation));
+    if ("proof".equals(refusalSite)) {
+      proofLookup.thenThrow(refusal);
+    } else {
+      proofLookup.thenReturn(evidence);
+    }
+    if (!"proof".equals(refusalSite) && renewal) {
       when(payments.renewAuthorization(
               account, requestId, authorization, subscription, 4, 1, "tuple", evidence))
-          .thenThrow(signedVeto);
-    } else {
+          .thenThrow(refusal);
+    } else if (!"proof".equals(refusalSite)) {
       when(payments.prepareConfirmation(account, requestId, subscription, 4, "tuple", evidence))
-          .thenThrow(signedVeto);
+          .thenThrow(refusal);
     }
     if (expired) {
       org.mockito.Mockito.doThrow(
@@ -1222,7 +1242,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     if (expired) {
       failure.isInstanceOf(VerificationException.class);
     } else {
-      failure.isSameAs(signedVeto);
+      failure.isSameAs(refusal);
     }
     verify(actors).requireCurrentOriginalToken(actor);
     verify(payments, never()).readDispatch(any(), any());
@@ -1913,7 +1933,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     }
     RuntimeException refusal;
     if (providerRefuses) {
-      refusal = mock(StripeHostingFirstInvoicePaymentClient.ActionHandoffExpired.class);
+      refusal = mock(StripeHostingFirstInvoicePaymentClient.ProviderResultExpired.class);
       when(reauthentication.requireCurrentBillingEvidenceLocked(evidenceId, account, requestId))
           .thenReturn(proof);
       when(provider.confirm(eq(dispatch), any(), any())).thenThrow(refusal);
