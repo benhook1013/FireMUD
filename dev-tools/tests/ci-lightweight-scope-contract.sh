@@ -1818,6 +1818,25 @@ require_equal(
     "bash ./dev-tools/tests/postgres-runtime-upgrade-contract.sh",
     "ci workflow",
 )
+postgres_runtime_fallback = find_step(
+    ci, "dev-tool-contract-checks", "Validate dev tool contracts", "ci workflow"
+)
+require_equal(
+    postgres_runtime_fallback,
+    ("env", "POSTGRES_RUNTIME_PROOF_CHANGED"),
+    "${{ needs.changes.outputs.postgres_runtime_proof_changed }}",
+    "ci workflow",
+)
+if not re.search(
+    r'^if \[\[ "\$POSTGRES_RUNTIME_PROOF_CHANGED" != "true" \]\]; then\n'
+    r"[ \t]+TIMEFORMAT='bash ./dev-tools/tests/postgres-runtime-upgrade-contract\.sh:[^\n]*\n"
+    r"[ \t]+time bash ./dev-tools/tests/postgres-runtime-upgrade-contract\.sh\nfi$",
+    postgres_runtime_fallback["run"],
+    re.M,
+):
+    raise SystemExit(
+        "ci workflow: deferred PostgreSQL contract must run only when the dedicated proof is skipped"
+    )
 validation_gate_needs = value_at(
     ci, ("jobs", "validation-gate", "needs"), "ci workflow"
 )
