@@ -1464,11 +1464,13 @@ class AccountHostingFirstInvoicePaymentServiceTest {
                 .AccountHostingFirstInvoicePaymentRepository.CommandClaim.class);
     when(payments.claimCommand(dispatch, account, transportBudget, bearerExpiry)).thenReturn(claim);
     var exactRefusal = mock(ClaimTransportBudgetRefused.class);
+    var billingRefusalSample = bearerExpiry.minusMillis(1);
+    when(exactRefusal.observedAtFor(claim)).thenReturn(billingRefusalSample);
     when(payments.requireClaimTransportAvailable(dispatch, claim, account, transportBudget))
         .thenAnswer(call -> {
           assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
           if (provedClaimExpiry) throw exactRefusal;
-          return bearerExpiry;
+          return billingRefusalSample;
         });
     switch (refusalPoint) {
       case "authorized", "before_callback", "verification_refused", "verification_unavailable" -> {}
@@ -1688,10 +1690,16 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             clock);
 
     if (expired) {
-      assertThatThrownBy(
-              () -> checkout.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple"))
-          .isInstanceOf(IllegalStateException.class)
-          .hasMessage("Exact current first-invoice owner/payment evidence refused");
+      var refusal =
+          assertThatThrownBy(
+              () -> checkout.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple"));
+      if (bearerExpiryOffset == 0) {
+        refusal.isInstanceOf(VerificationException.class);
+      } else {
+        refusal
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessage("Exact current first-invoice owner/payment evidence refused");
+      }
     } else {
       assertThat(
               checkout
