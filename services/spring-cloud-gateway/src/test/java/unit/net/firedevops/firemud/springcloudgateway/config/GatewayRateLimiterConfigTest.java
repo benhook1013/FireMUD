@@ -82,7 +82,7 @@ class GatewayRateLimiterConfigTest {
 
     GatewayProperties equalityAtMaximumBounds = new GatewayProperties();
     FilterDefinition maximumLimiter =
-        limiter(Integer.toString(Integer.MAX_VALUE), Long.toString(Long.MAX_VALUE));
+        limiter(Integer.toString(Integer.MAX_VALUE), Long.toString(9_007_199_254_740_991L));
     maximumLimiter
         .getArgs()
         .put("redis-rate-limiter.requestedTokens", Integer.toString(Integer.MAX_VALUE));
@@ -99,8 +99,13 @@ class GatewayRateLimiterConfigTest {
     var arguments =
         GatewayRateLimiterConfig.defaultRequestRateLimiterArguments(equalityAtMaximumBounds);
     assertThat(arguments.replenishRate()).isEqualTo(Integer.MAX_VALUE);
-    assertThat(arguments.burstCapacity()).isEqualTo(Long.MAX_VALUE);
+    assertThat(arguments.burstCapacity()).isEqualTo(9_007_199_254_740_991L);
     assertThat(arguments.requestedTokens()).isEqualTo(Integer.MAX_VALUE);
+    GatewayProperties beyondRedisRange = new GatewayProperties();
+    beyondRedisRange.setDefaultFilters(List.of(limiter("20", "9007199254740992")));
+    assertThatThrownBy(
+            () -> GatewayRateLimiterConfig.defaultRequestRateLimiterArguments(beyondRedisRange))
+        .isInstanceOf(IllegalStateException.class);
     assertThat(
             GatewayRateLimiterConfig.defaultRequestRateLimiterArguments(equality).requestedTokens())
         .isEqualTo(40);

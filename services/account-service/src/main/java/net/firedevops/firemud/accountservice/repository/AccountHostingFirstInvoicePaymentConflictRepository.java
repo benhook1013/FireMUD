@@ -235,7 +235,8 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
       AccountHostingFirstInvoicePayment invoice,
       ConfirmationDispatch candidate,
       Observation observed,
-      Instant consentedAt) {
+      Instant consentedAt,
+      boolean observationFresh) {
     requireWritableTransaction();
     Objects.requireNonNull(verified, "verified Stripe event is required");
     Objects.requireNonNull(invoice, "retained first invoice is required");
@@ -257,6 +258,10 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
     Record cancellation = exactCommittedCancellation(invoice);
     if (cancellation == null) return null;
 
+    String originalConflictEventId = existingConflictEventId(invoice.subscriptionId());
+    if (!observationFresh && (candidate == null || originalConflictEventId == null))
+      throw refused();
+
     // The signed event has already been retained by webhook intake in the usual path. Retaining
     // here as well keeps this owner safe when called directly, while an altered duplicate payload
     // cannot be rebound to the first immutable inbox receipt.
@@ -265,7 +270,6 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
         || !Objects.equals(intake.successfulPaymentIntent(), verified.successfulPaymentIntent()))
       throw refused();
 
-    String originalConflictEventId = existingConflictEventId(invoice.subscriptionId());
     int inserted;
     if (originalConflictEventId != null) {
       requireMatchingSubscriptionConflict(
@@ -275,6 +279,10 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
           cancellation,
           verified);
       if (candidate != null) {
+        if (!observationFresh) {
+          throw new AccountHostingFirstInvoicePaymentRepository
+              .LatePaidReplayObservationUnavailable();
+        }
         // Recheck the same payment observation at the new-link statement after intake
         // and conflict matching. An exact retained link still replays without fresh evidence.
         boolean observationUsable =

@@ -63,13 +63,19 @@ public final class AccountHostingFirstInvoiceController {
       @PathVariable UUID subscriptionId,
       @RequestBody ReauthenticationRequest request) {
     String token = bearer(transport, authorization);
-    if (request.billingBinding() == null
-        || request.billingBinding().authorizationPurpose() == null
-        || request.billingBinding().expectedAuthorizationVersion() == null) {
+    var binding = request.billingBinding();
+    if (binding == null
+        || binding.originalRequestId() == null
+        || binding.expectedRowVersion() <= 0
+        || binding.expectedAuthorizationVersion() == null
+        || binding.expectedAuthorizationVersion() < 0
+        || binding.acceptedTupleDigest() == null
+        || binding.acceptedTupleDigest().isBlank()
+        || binding.invoiceExpiresAt() == null
+        || binding.authorizationPurpose() == null) {
       throw new ResponseStatusException(
           HttpStatus.BAD_REQUEST, "Explicit invoice binding required");
     }
-    var binding = request.billingBinding();
     return noStore(
         new ReauthenticationResponse(
             payments.reauthenticate(

@@ -103,6 +103,37 @@ class AccountHostingFirstInvoiceControllerTest {
   }
 
   @Test
+  void reauthenticationRefusesAbsentExpiryBeforeCallingTheOwner() {
+    var service = mock(AccountHostingFirstInvoicePaymentService.class);
+    var controller = new AccountHostingFirstInvoiceController(service);
+    var transport = mock(HttpServletRequest.class);
+    when(transport.isSecure()).thenReturn(true);
+    var binding =
+        new AccountHostingFirstInvoiceController.BillingReauthenticationBinding(
+            UUID.randomUUID(),
+            1L,
+            0L,
+            "sha256:" + "a".repeat(64),
+            null,
+            net.firedevops.firemud.accountservice.service.session
+                .AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose
+                .INITIAL_CONFIRMATION);
+    var request =
+        new AccountHostingFirstInvoiceController.ReauthenticationRequest(
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            binding,
+            "owner@example.test",
+            "controlled-secret");
+    assertThatThrownBy(() ->
+            controller.reauthenticate(transport, "Bearer controlled", UUID.randomUUID(), request))
+        .isInstanceOfSatisfying(
+            ResponseStatusException.class,
+            failure -> assertThat(failure.getStatusCode().value()).isEqualTo(400));
+    verifyNoInteractions(service);
+  }
+
+  @Test
   void authorizationVersionMustBePresentButMayBeExplicitlyZero() throws Exception {
     var service = mock(AccountHostingFirstInvoicePaymentService.class);
     var controller = new AccountHostingFirstInvoiceController(service);

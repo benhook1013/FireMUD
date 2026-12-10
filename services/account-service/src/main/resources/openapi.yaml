@@ -52,6 +52,7 @@ components:
     FirstInvoiceHandoff:
       oneOf:
         - type: object
+          additionalProperties: false
           required: [status, clientSecret]
           properties:
             status: {type: string, enum: [requires_action]}
@@ -60,12 +61,14 @@ components:
               minLength: 1
               description: Exact current-owner PaymentIntent secret; never persisted or logged.
         - type: object
+          additionalProperties: false
           required: [status]
           properties:
             status: {type: string, enum: [processing, succeeded, requires_confirmation, requires_payment_method, AUTHORIZED_NOT_CONFIRMED]}
             clientSecret: {type: string, nullable: true, enum: [null], description: Omitted or null when no browser handoff is authorized}
     FirstInvoiceWebhookCompletion:
       type: object
+      additionalProperties: false
       required: [state]
       properties:
         state: {type: string, enum: [COMMITTED, CANCELED, IGNORED, OPERATOR_RECONCILIATION_REQUIRED, RECONCILING]}
@@ -424,6 +427,7 @@ paths:
             application/json:
               schema:
                 type: object
+                additionalProperties: false
                 required: [subscriptionId, invoiceId, paymentIntentId, paymentInstrumentId, amount, currency, tupleDigest, expectedRowVersion, state, expiresAt, confirmationRequestId, preRowOriginalRequestId, authorizationVersion]
                 properties:
                   subscriptionId: {type: string, format: uuid}
@@ -485,6 +489,7 @@ paths:
             application/json:
               schema:
                 type: object
+                additionalProperties: false
                 required: [evidenceId]
                 properties:
                   evidenceId: {type: string, format: uuid}
@@ -540,7 +545,7 @@ paths:
       summary: Renew authorization for the same first-invoice payment operation
       operationId: renewHostingFirstInvoiceAuthorization
       x-runtime-status: isolated_only_default_off
-      description: Fresh primary reauthentication and explicit unchanged consent renew authorization on the original operation. Use expectedAuthorizationVersion zero for PRE_ROW_RENEWAL before a confirmation exists. A prior durable command claim is never resent.
+      description: Fresh primary reauthentication and explicit unchanged consent renew authorization on the original operation. Use expectedAuthorizationVersion zero for PRE_ROW_RENEWAL before a confirmation exists. Reuse the status read's preRowOriginalRequestId as renew.requestId, and use the reauthentication confirmationRequestId as renew.authorizationRequestId (not the reauthentication requestId). A prior durable command claim is never resent.
       requestBody:
         required: true
         content:

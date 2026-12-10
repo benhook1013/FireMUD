@@ -1102,11 +1102,10 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || dispatch.authorizationVersion() != auth.get("authorization_version", Long.class)
         || dispatch.authorizationVersion() != authorizationVersion(invoice.subscriptionId())
         || !dispatch.validUntil().equals(validUntil)) throw refused();
-    requireNoRetainedSignedSuccess(invoice);
+    requireNoRetainedSignedSuccess(invoice, Objects.requireNonNull(bearerExpiresAt));
     // Sample database wall time once under the owner fence. Use that exact instant for
     // both the claim journal and the authorization/bearer transport budget.
     // Fresh authorization is still required at the final dispatch guard.
-    Objects.requireNonNull(bearerExpiresAt);
     Record outcome =
         dsl.fetchOne(
             """
@@ -1401,12 +1400,22 @@ public final class AccountHostingFirstInvoicePaymentRepository {
    * a fresh READ COMMITTED snapshot; intake takes that same intent lock.
    */
   private void requireNoRetainedSignedSuccess(AccountHostingFirstInvoicePayment invoice) {
+    requireNoRetainedSignedSuccess(invoice, null);
+  }
+
+  private void requireNoRetainedSignedSuccess(
+      AccountHostingFirstInvoicePayment invoice, Instant bearerExpiresAt) {
     Boolean retained =
         dsl.fetchSingle(
                 "SELECT account_first_invoice_signed_success_retained(?, ?)",
                 invoice.paymentIntentId(),
                 invoice.livemode())
             .get(0, Boolean.class);
+    if (Boolean.TRUE.equals(retained)
+        && bearerExpiresAt != null
+        && !databaseWallTime().isBefore(bearerExpiresAt)) {
+      throw new VerificationException();
+    }
     if (!Boolean.FALSE.equals(retained)) throw refused();
   }
 
@@ -1695,15 +1704,15 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     // result needs no fresh observation, but a new conflict or related link still does.
     UUID replay = conflicts.retainedConflictForInvoice(verified, invoice, dispatch);
     if (replay != null) return new SignedOutcome(dispatch, replay);
-    if (!isFreshObservation(observed, clock.instant())) {
-      if (dispatch == null) throw new UnconsentedObservationExpired();
-      throw refused();
-    }
-    UUID conflict = conflicts.retainIfCanceled(verified, invoice, dispatch, observed, consentedAt);
+    boolean observationFresh = isFreshObservation(observed, clock.instant());
+    if (!observationFresh && dispatch == null) throw new UnconsentedObservationExpired();
+    UUID conflict =
+        conflicts.retainIfCanceled(
+            verified, invoice, dispatch, observed, consentedAt, observationFresh);
     if (conflict != null) {
       return new SignedOutcome(dispatch, conflict);
     }
-    if (dispatch == null) throw refused();
+    if (dispatch == null || !observationFresh) throw refused();
     var intake = new StripeEventInboxRepository(dsl).retainOrReplay(verified);
     if (consentedAt == null
         || intake.receivedAt().isBefore(consentedAt)
