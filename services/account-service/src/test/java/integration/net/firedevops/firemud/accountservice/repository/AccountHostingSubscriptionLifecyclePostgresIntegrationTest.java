@@ -4494,7 +4494,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   }
 
   @Test
-  void signedIntakeRetainedAfterReauthenticationPreventsConsent() {
+  void signedIntakeRetainedAfterReauthenticationPreventsConsent() throws Exception {
     Context c = context("latest");
     Fixture f = fixture(c);
     var checkout = prepareFirstInvoice(f);
