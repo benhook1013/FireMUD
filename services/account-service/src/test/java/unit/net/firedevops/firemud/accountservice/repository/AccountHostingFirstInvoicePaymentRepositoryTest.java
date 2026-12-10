@@ -1175,6 +1175,24 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
   }
 
   @Test
+  void finalOwnerReadTypesTheElapsedOriginalInvoiceButNotAnObsoleteAuthorization() {
+    var f = new RenewalFixture(RenewalFixture.NOW.plusSeconds(30));
+    var dispatch = f.repository.readDispatch(f.renew(), f.invoice.ownerAccountId());
+
+    when(f.clock.instant()).thenReturn(f.invoice.expiresAt());
+    assertThatThrownBy(() ->
+            f.repository.validateHandoffAuthorization(
+                dispatch, f.invoice.ownerAccountId(), f.evidence))
+        .isExactlyInstanceOf(AccountHostingFirstInvoicePaymentRepository.HandoffExpired.class);
+
+    f.latestVersion++;
+    assertThatThrownBy(() ->
+            f.repository.validateHandoffAuthorization(
+                dispatch, f.invoice.ownerAccountId(), f.evidence))
+        .isExactlyInstanceOf(IllegalStateException.class);
+  }
+
+  @Test
   void freshRenewalThirtySecondsBeforeInvoiceExpiryIsCappedAtOriginalInvoiceExpiry() {
     var invoiceBound = new RenewalFixture(RenewalFixture.NOW.plusSeconds(30));
     Instant observedConsentTime = RenewalFixture.NOW.plusSeconds(1);
