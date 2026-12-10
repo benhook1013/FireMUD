@@ -7,6 +7,7 @@ import java.util.Set;
 import net.firedevops.firemud.accountservice.controller.AccountHostingFirstInvoiceController;
 import net.firedevops.firemud.accountservice.controller.AccountHostingFirstInvoiceWebhookController;
 import net.firedevops.firemud.accountservice.controller.AuthController;
+import net.firedevops.firemud.accountservice.repository.AccountPlatformRestrictionOperationRepository.RestrictionProjectionUnavailableException;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService;
 import net.firedevops.firemud.common.security.HttpAuthProperties;
 import net.firedevops.firemud.common.security.HttpJwtAuthInterceptor;
@@ -68,6 +69,7 @@ public final class AccountCheckoutHttpAuthInterceptor extends HttpJwtAuthInterce
           // Every owner mutation repeats currentness inside its actual owner transaction.
           return true;
         } catch (org.springframework.dao.DataAccessException
+            | RestrictionProjectionUnavailableException
             | org.springframework.transaction.TransactionException
             | io.lettuce.core.RedisException
             | net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader

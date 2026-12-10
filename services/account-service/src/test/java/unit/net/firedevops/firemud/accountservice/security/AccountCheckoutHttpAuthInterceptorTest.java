@@ -107,6 +107,9 @@ class AccountCheckoutHttpAuthInterceptorTest {
 
   static Stream<RuntimeException> unavailableAuthorities() {
     return Stream.of(
+        new net.firedevops.firemud.accountservice.repository
+            .AccountPlatformRestrictionOperationRepository
+            .RestrictionProjectionUnavailableException(),
         registryFailure(() -> null),
         registryFailure(() -> mock(io.lettuce.core.api.StatefulRedisConnection.class)),
         new net.firedevops.firemud.accountservice.service.session.AccountControlUiSignerOwner

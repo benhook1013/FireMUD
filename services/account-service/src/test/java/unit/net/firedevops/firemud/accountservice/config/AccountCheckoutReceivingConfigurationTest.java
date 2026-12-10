@@ -74,6 +74,23 @@ class AccountCheckoutReceivingConfigurationTest {
   }
 
   @Test
+  void isolatedLegacyLoginFenceHasItsOwnExactMapping() {
+    var interceptor =
+        org.mockito.Mockito.mock(
+            net.firedevops.firemud.common.security.HttpJwtAuthInterceptor.class);
+    var fence =
+        new AccountCheckoutReceivingConfiguration().accountCheckoutLegacyLoginFence(interceptor);
+    var login = new org.springframework.mock.web.MockHttpServletRequest("POST", "/auth/login");
+    var other =
+        new org.springframework.mock.web.MockHttpServletRequest("POST", "/auth/player-bootstrap");
+    org.springframework.web.util.ServletRequestPathUtils.parseAndCache(login);
+    org.springframework.web.util.ServletRequestPathUtils.parseAndCache(other);
+    assertThat(fence.matches(login)).isTrue();
+    assertThat(fence.matches(other)).isFalse();
+    assertThat(fence.getInterceptor()).isSameAs(interceptor);
+  }
+
+  @Test
   void isolatedModeWithoutDeliveredInputsRefusesStartup() {
     context
         .withPropertyValues(
