@@ -48,7 +48,7 @@ BEGIN
         OR intent->'amount_received' IS DISTINCT FROM to_jsonb(invoice.amount)
         OR intent->>'currency' IS DISTINCT FROM invoice.currency
         OR intent->'livemode' IS DISTINCT FROM to_jsonb(invoice.livemode)
-        OR inbox.provider_created_at_epoch_seconds < floor(EXTRACT(EPOCH FROM invoice.captured_at))
+        OR inbox.received_at < invoice.captured_at
     THEN
         RAISE EXCEPTION 'Unconsented paid operator evidence lacks exact retained invoice and signed success' USING ERRCODE='23514';
     END IF;

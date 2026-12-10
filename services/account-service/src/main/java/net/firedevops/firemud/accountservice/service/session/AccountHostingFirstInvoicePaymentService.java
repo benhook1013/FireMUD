@@ -23,6 +23,7 @@ import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoi
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimBearerBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimTransportBudgetRefused;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.LatePaidReplayObservationUnavailable;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.UnconsentedObservationExpired;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
 import net.firedevops.firemud.accountservice.repository.StripeEventInboxRepository;
@@ -642,7 +643,13 @@ public final class AccountHostingFirstInvoicePaymentService {
           return new Completion("RECONCILING", candidate.requestId(), "FIRST_INVOICE_STILL_OPEN");
         }
         var paid = (SignedPaymentRead.Paid) read;
-        var signed = retainOriginalSignedObservation(event, paid.observation());
+        AccountHostingFirstInvoicePaymentRepository.SignedOutcome signed;
+        try {
+          signed = retainOriginalSignedObservation(event, paid.observation());
+        } catch (LatePaidReplayObservationUnavailable unavailable) {
+          return new Completion(
+              "RECONCILING", candidate.requestId(), "FIRST_INVOICE_OBSERVATION_EXPIRED");
+        }
         if (signed.latePaidConflict()) {
           return new Completion("OPERATOR_RECONCILIATION_REQUIRED", signed.conflictRequestId());
         }

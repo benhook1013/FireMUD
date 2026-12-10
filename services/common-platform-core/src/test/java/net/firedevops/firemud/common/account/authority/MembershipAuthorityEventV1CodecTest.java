@@ -95,7 +95,11 @@ class MembershipAuthorityEventV1CodecTest {
                 .asText())
         .isNotEqualTo(original.authorityTuple().tenantAuthorityGeneration());
     assertThat(checkpoint.authorityTuple().tenantBillingCutoff().orElseThrow())
-        .containsKey(tenantId);
+        .containsEntry(
+            tenantId,
+            new MembershipAuthorityEventV1Codec.TenantBillingCutoff(
+                "14", "6", MembershipAuthorityEventV1Codec.EVENT_STREAM_PREFIX + "tenant/" + tenantId,
+                "10"));
     assertThat(MembershipAuthorityEventV1Codec.verify(original.canonicalJson()).canonicalJson())
         .isEqualTo(original.canonicalJson());
     assertThat(MembershipAuthorityEventV1Codec.verify(checkpoint.canonicalJson()).canonicalJson())

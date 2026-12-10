@@ -35,6 +35,7 @@ import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoi
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimTransportBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.LatePaidReplayObservationUnavailable;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.RetainedSuccess;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.TransitionResult;
@@ -231,7 +232,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @Test
-  void exactOpenInvoiceKeepsSignedSuccessPendingUntilTheSameDeliveryFindsItPaid() throws Exception {
+  void openInvoiceAndExpiredObservationKeepTheSameSignedDeliveryRetryable() throws Exception {
     var candidate = signedCandidate();
     var invoice = candidate.invoice();
     UUID lifecycleRequestId = candidate.lifecycleRequestId();
@@ -243,11 +244,15 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         .thenReturn(
             new AccountHostingFirstInvoicePaymentRepository.SignedClassification(candidate, false));
     when(payments.completed(invoice.subscriptionId(), lifecycleRequestId))
-        .thenReturn(false, false, true);
+        .thenReturn(false, false, false, true);
     when(provider.observeSignedPayment(invoice))
-        .thenReturn(SignedPaymentRead.Pending.OPEN_INVOICE, new SignedPaymentRead.Paid(paid));
+        .thenReturn(
+            SignedPaymentRead.Pending.OPEN_INVOICE,
+            new SignedPaymentRead.Paid(paid),
+            new SignedPaymentRead.Paid(paid));
     when(payments.signedSuccessObservationClockDelay(paid)).thenReturn(Duration.ZERO);
     when(payments.retainSignedOutcome(event, paid))
+        .thenThrow(LatePaidReplayObservationUnavailable.class)
         .thenReturn(new AccountHostingFirstInvoicePaymentRepository.SignedOutcome(candidate, null));
     when(lifecycle.reconcile(
             lifecycleRequestId,
@@ -267,11 +272,17 @@ class AccountHostingFirstInvoicePaymentServiceTest {
 
     assertThat(service.completeSigned("signed", "header"))
         .isEqualTo(
+            new AccountHostingFirstInvoicePaymentService.Completion(
+                "RECONCILING", confirmationId, "FIRST_INVOICE_OBSERVATION_EXPIRED"));
+    verifyNoInteractions(lifecycle);
+
+    assertThat(service.completeSigned("signed", "header"))
+        .isEqualTo(
             new AccountHostingFirstInvoicePaymentService.Completion("COMMITTED", confirmationId));
-    verify(inbox, times(2)).retainOrReplay(event);
-    verify(provider, times(2)).observeSignedPayment(invoice);
+    verify(inbox, times(3)).retainOrReplay(event);
+    verify(provider, times(3)).observeSignedPayment(invoice);
     verify(provider, never()).confirm(any(), any(), any());
-    verify(payments).retainSignedOutcome(event, paid);
+    verify(payments, times(2)).retainSignedOutcome(event, paid);
     verify(lifecycle)
         .reconcile(
             lifecycleRequestId,
