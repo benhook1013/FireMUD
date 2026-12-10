@@ -521,6 +521,8 @@ export class ControlUiSessionStore {
       ) {
         throw new ControlUiSessionError('SESSION_REPLACED');
       }
+      if (retry !== null && this.monotonicNow() >= expiresAt)
+        throw new ControlUiSessionError('LOGIN_RECOVERY_EXPIRED');
       const result = await api.login(request, controller.signal);
       if (
         controller.signal.aborted ||

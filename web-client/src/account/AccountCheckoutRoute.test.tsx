@@ -181,7 +181,13 @@ describe('App-owned first-invoice route', () => {
     expect(
       screen.getByRole('heading', { name: 'Sign in to Account' })
     ).toBeTruthy();
+    expect(document.activeElement).not.toBe(
+      screen.getByRole('heading', { name: 'Sign in to Account' })
+    );
     await signIn();
+    expect(document.activeElement).toBe(
+      screen.getByRole('heading', { name: 'Hosting checkout' })
+    );
 
     expect(api.login).toHaveBeenCalledOnce();
     expect(fetchImpl).toHaveBeenCalledOnce();
@@ -200,8 +206,17 @@ describe('App-owned first-invoice route', () => {
       )
     ).toBe(false);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
-    await screen.findByRole('heading', { name: 'Sign in to Account' });
+    const signOut = screen.getByRole('button', { name: 'Sign out' });
+    signOut.focus();
+    fireEvent.click(signOut);
+    const loginHeading = await screen.findByRole('heading', {
+      name: 'Sign in to Account',
+    });
+    expect(document.activeElement).toBe(loginHeading);
+    const email = screen.getByLabelText('Account email');
+    email.focus();
+    fireEvent.change(email, { target: { value: 'owner@example.com' } });
+    expect(document.activeElement).toBe(email);
     expect(
       screen.getByText(/Account token revocation is not available here/)
     ).toBeTruthy();
@@ -493,6 +508,41 @@ describe('App-owned first-invoice route', () => {
     expect(login.mock.calls[1][0].secret).toBe('');
   });
 
+  it('reports rate limiting on an exact recovery and preserves both original IDs', async () => {
+    const { api } = setupApp();
+    const login = vi.mocked(api.login);
+    login
+      .mockRejectedValueOnce(new AccountControlUiApiError(0))
+      .mockRejectedValueOnce(new AccountControlUiApiError(429));
+    fireEvent.change(screen.getByLabelText('Account email'), {
+      target: { value: 'owner@example.com' },
+    });
+    const submit = () => {
+      fireEvent.change(screen.getByLabelText('Primary authentication secret'), {
+        target: { value: 'fixture' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    };
+    submit();
+    await screen.findByText(/re-enter the same secret and select Sign in/);
+    submit();
+    await screen.findByText(
+      /Account rate-limited this sign-in.*same secret or code/
+    );
+    expect(login).toHaveBeenCalledTimes(2);
+    expect(
+      screen.queryByText(/re-enter the same secret and select Sign in/)
+    ).toBeNull();
+    submit();
+    await screen.findByText('in_existing');
+    expect(login).toHaveBeenCalledTimes(3);
+    const ids = login.mock.calls.map(([request]) => [
+      request.requestId,
+      request.callerContextId,
+    ]);
+    expect(ids).toEqual([ids[0], ids[0], ids[0]]);
+  });
+
   it('clears a resolved credential denial on edit and submits the corrected international address', async () => {
     const { api } = setupApp();
     const login = vi.mocked(api.login);
@@ -587,6 +637,65 @@ describe('App-owned first-invoice route', () => {
     });
     await screen.findByText(/Start a new sign-in.*request a fresh code/);
     expect(screen.queryByText(/This sign-in attempt was replaced/)).toBeNull();
+  });
+
+  it('clears an unbound recovery draft before an email edit can drop the expiry marker', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const { api } = setupApp();
+    const login = vi.mocked(api.login);
+    login.mockRejectedValueOnce(new AccountControlUiApiError(0));
+    const email = screen.getByLabelText('Account email');
+    const secret = screen.getByLabelText(
+      'Primary authentication secret'
+    ) as HTMLInputElement;
+    fireEvent.change(email, { target: { value: 'owner@example.com' } });
+    fireEvent.change(secret, { target: { value: 'fixture' } });
+    await act(async () =>
+      fireEvent.click(screen.getByRole('button', { name: 'Sign in' }))
+    );
+    fireEvent.change(email, { target: { value: '' } });
+    fireEvent.change(secret, { target: { value: 'fixture' } });
+    await act(async () => {
+      vi.advanceTimersByTime(60_000);
+      fireEvent.change(email, { target: { value: 'other@example.com' } });
+      fireEvent.change(email, { target: { value: 'owner@example.com' } });
+    });
+    expect(secret.value).toBe('');
+    expect(
+      screen.getByRole<HTMLButtonElement>('button', { name: 'Sign in' })
+        .disabled
+    ).toBe(true);
+    expect(login).toHaveBeenCalledOnce();
+  });
+
+  it('accepts a fresh replacement code on the first entry after displayed recovery expiry', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const { api } = setupApp();
+    const login = vi.mocked(api.login);
+    login.mockRejectedValueOnce(new AccountControlUiApiError(0));
+    const email = screen.getByLabelText('Account email');
+    const secret = screen.getByLabelText(
+      'Primary authentication secret'
+    ) as HTMLInputElement;
+    fireEvent.change(email, { target: { value: 'owner@example.com' } });
+    fireEvent.change(secret, { target: { value: 'old-fixture' } });
+    await act(async () =>
+      fireEvent.click(screen.getByRole('button', { name: 'Sign in' }))
+    );
+    fireEvent.change(secret, { target: { value: 'old-fixture' } });
+    await act(async () => vi.advanceTimersByTime(60_000));
+    expect(
+      screen.getByText(/The sign-in recovery window expired/)
+    ).toBeTruthy();
+    expect(secret.value).toBe('');
+    fireEvent.change(secret, { target: { value: 'fresh-fixture' } });
+    await act(async () =>
+      fireEvent.click(screen.getByRole('button', { name: 'Sign in' }))
+    );
+    expect(login).toHaveBeenCalledTimes(2);
+    expect(login.mock.calls[1][0].requestId).not.toBe(
+      login.mock.calls[0][0].requestId
+    );
   });
 
   it.each([false, true])(

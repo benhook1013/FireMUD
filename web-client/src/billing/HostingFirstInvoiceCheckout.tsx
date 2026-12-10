@@ -51,7 +51,9 @@ export default function HostingFirstInvoiceCheckout({
   const [accepted, setAccepted] = useState<FirstInvoice | null>(null);
   const [email, setEmail] = useState('');
   const [secret, setSecret] = useState('');
-  const [message, setMessage] = useState('');
+  const [notice, setMessage] = useState<
+    string | { failedPreflightRead: number }
+  >('');
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState(false);
   const [stripeActionPending, setStripeActionPending] = useState(false);
@@ -126,6 +128,13 @@ export default function HostingFirstInvoiceCheckout({
         : false,
   });
 
+  // Unlike payment/credential notices, this message belongs to one failed status read.
+  const message =
+    typeof notice === 'string'
+      ? notice
+      : query.isError && query.errorUpdateCount === notice.failedPreflightRead
+        ? 'The latest Account status check failed. Check Account status before authorizing. No new confirmation was sent.'
+        : '';
   const invoice = query.data;
   const committed = invoice?.state === 'COMMITTED' && !query.isError;
   const canceled = invoice?.state === 'CANCELED';
@@ -575,6 +584,7 @@ export default function HostingFirstInvoiceCheckout({
               clientSecret,
             });
           } finally {
+            setStripeActionPending(false);
             if (!active() && locallyClosed() && attempt.current === retained) {
               setHeld(true);
               setRenewing(false);
@@ -608,6 +618,16 @@ export default function HostingFirstInvoiceCheckout({
         closedOperation.current === currentOperation &&
         submittedAttempt !== null &&
         attempt.current === submittedAttempt;
+      const reauthenticationRefusalAfterClose =
+        error instanceof FirstInvoiceError &&
+        error.status === 401 &&
+        error.code === 'INVALID_CREDENTIALS' &&
+        awaitingReauthentication &&
+        mounted.current &&
+        closedOperation.current === currentOperation &&
+        reauthenticationAttempt !== null &&
+        !reauthenticationAttempt.dispatched &&
+        attempt.current === reauthenticationAttempt;
       const unresolvedAfterClose =
         awaitingReauthentication &&
         locallyClosed() &&
@@ -616,7 +636,13 @@ export default function HostingFirstInvoiceCheckout({
         attempt.current === reauthenticationAttempt &&
         (!(error instanceof FirstInvoiceError) ||
           ![401, 403, 409, 410].includes(error.status));
-      if (!active() && !refusalAfterClose && !unresolvedAfterClose) return;
+      if (
+        !active() &&
+        !refusalAfterClose &&
+        !reauthenticationRefusalAfterClose &&
+        !unresolvedAfterClose
+      )
+        return;
       if (
         error instanceof FirstInvoiceError &&
         [401, 403].includes(error.status)
@@ -654,9 +680,10 @@ export default function HostingFirstInvoiceCheckout({
           );
         }
       } else if (!preflightCompleted) {
-        setMessage(
-          'The latest Account status check failed. Check Account status before authorizing. No new confirmation was sent.'
-        );
+        const status = queryClient.getQueryState(queryKey);
+        if (status?.status === 'error') {
+          setMessage({ failedPreflightRead: status.errorUpdateCount });
+        }
       } else if (
         error instanceof FirstInvoiceError &&
         [409, 410].includes(error.status)

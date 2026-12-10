@@ -141,7 +141,7 @@ describe('account control-ui login transport', () => {
     }
     expect(fetchImpl).toHaveBeenCalledOnce();
     expect(error).toBeInstanceOf(AccountControlUiApiError);
-    expect(error).toMatchObject({ status: 0 });
+    expect(error).toMatchObject({ status: 0, uncertain: true });
     expect((error as Error).message).not.toContain('primary-secret');
   });
 
