@@ -52,6 +52,29 @@ describe('first-invoice owner API', () => {
     );
     expect(JSON.parse(authenticated.mock.calls[0][1].body)).toEqual(renewal);
   });
+  it('uses the canonical subscription identity for owner reads but rejects a different subscription', async () => {
+    const canonical = 'a1111111-1111-4111-8111-111111111111';
+    const authenticated = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({ ...invoice, subscriptionId: canonical })
+      )
+      .mockResolvedValueOnce(Response.json(invoice));
+    const client = createFirstInvoiceClient(
+      'https://game.example',
+      authenticated
+    );
+    await expect(client.read(canonical.toUpperCase())).resolves.toMatchObject({
+      subscriptionId: canonical,
+    });
+    expect(authenticated.mock.calls[0][0].pathname).toContain(
+      `/${canonical}/first-invoice`
+    );
+    await expect(client.read(canonical.toUpperCase())).rejects.toBeInstanceOf(
+      FirstInvoiceError
+    );
+  });
+
   it('uses the authenticated injection, exact Gateway route, and no-store HTTPS without URL credentials', async () => {
     const authenticated = vi.fn().mockResolvedValue(Response.json(invoice));
     const client = createFirstInvoiceClient(

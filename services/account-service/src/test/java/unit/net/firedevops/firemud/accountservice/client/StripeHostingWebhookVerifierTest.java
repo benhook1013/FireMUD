@@ -97,6 +97,18 @@ class StripeHostingWebhookVerifierTest {
   }
 
   @Test
+  void normalizesMalformedSignedEventObjectToInputRejection() throws Exception {
+    StripeHostingWebhookVerifier verifier = new StripeHostingWebhookVerifier(SECRET, CLOCK);
+    String malformed = "{\"object\":[]}";
+    String signature = signatureHeader(SECRET, malformed, NOW.getEpochSecond());
+    var rejection =
+        assertThrows(IllegalArgumentException.class, () -> verifier.verify(malformed, signature));
+    org.assertj.core.api.Assertions.assertThat(rejection)
+        .hasMessage("Verified Stripe event must be valid JSON")
+        .hasNoCause();
+  }
+
+  @Test
   void normalizesMalformedTimestampHeadersToSignatureRejection() {
     StripeHostingWebhookVerifier verifier = new StripeHostingWebhookVerifier(SECRET, CLOCK);
     for (String malformed : new String[] {"t=abc", "t", "t=", "t=9223372036854775808"}) {

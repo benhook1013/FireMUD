@@ -505,6 +505,34 @@ describe('App-owned first-invoice route', () => {
     expect(login.mock.calls[1][0].email).toBe('josé@example.com');
   });
 
+  it('keeps the fresh-code instruction when Start over cancels a pending recovery', async () => {
+    const { api } = setupApp();
+    const login = vi.mocked(api.login);
+    let release!: () => void;
+    const canceled = new Promise<never>((_, reject) => {
+      release = () => reject(new AccountControlUiApiError(0));
+    });
+    login
+      .mockRejectedValueOnce(new AccountControlUiApiError(0))
+      .mockReturnValueOnce(canceled);
+    fireEvent.change(screen.getByLabelText('Account email'), {
+      target: { value: 'owner@example.com' },
+    });
+    const secret = screen.getByLabelText('Primary authentication secret');
+    fireEvent.change(secret, { target: { value: 'fixture' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await screen.findByText(/re-enter the same secret and select Sign in/);
+    fireEvent.change(secret, { target: { value: 'fixture' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await screen.findByText(/Recovering the original sign-in/);
+    fireEvent.click(screen.getByRole('button', { name: 'Start over' }));
+    await act(async () => {
+      release();
+    });
+    await screen.findByText(/Start a new sign-in.*request a fresh code/);
+    expect(screen.queryByText(/This sign-in attempt was replaced/)).toBeNull();
+  });
+
   it.each([false, true])(
     'refuses a recovery secret after expiry (secret entered first: %s)',
     async (secretFirst) => {
@@ -667,6 +695,9 @@ describe('App-owned first-invoice route', () => {
         acceptCharge: true,
       });
       expect(renewals[0].authorizationRequestId).not.toBe(original);
+      expect(renewals[0].authorizationRequestId).toBe(
+        proofs[1].confirmationRequestId
+      );
       expect(proofs[1].requestId).not.toBe(proofs[0].requestId);
       expect(proofs[1].billingBinding).toMatchObject({
         originalRequestId: original,

@@ -33,6 +33,14 @@ class AccountCheckoutReceivingConfigurationTest {
       assertThat(ctx).doesNotHaveBean(AccountControlUiActorService.class);
     });
     context
+        .withPropertyValues("spring.profiles.active=isolated-checkout-receiving")
+        .run(ctx -> {
+          assertThat(ctx).hasNotFailed();
+          assertThat(ctx).doesNotHaveBean(AccountHostingFirstInvoiceController.class);
+          assertThat(ctx).doesNotHaveBean(AccountHostingFirstInvoiceWebhookController.class);
+          assertThat(ctx).doesNotHaveBean(AccountControlUiAuthenticationGrpcService.class);
+        });
+    context
         .withPropertyValues("firemud.account.checkout-receiving.enabled=true")
         .run(ctx -> {
           assertThat(ctx).hasNotFailed();

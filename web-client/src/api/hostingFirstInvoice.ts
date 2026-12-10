@@ -80,10 +80,12 @@ export interface FirstInvoiceClient {
  * log or persist request/response bodies. A gameplay token is not authority.
  * This module neither creates a session nor accepts a pasted bearer token.
  */
+export type ControlUiOwnerResponse = Pick<Response, 'ok' | 'status' | 'json'>;
+
 export type ControlUiAuthenticatedRequest = (
   url: URL,
   init: RequestInit
-) => Promise<Response>;
+) => Promise<ControlUiOwnerResponse>;
 
 export class FirstInvoiceError extends Error {
   readonly status: number;
@@ -101,19 +103,19 @@ export class FirstInvoiceError extends Error {
 }
 
 const guardedAuthenticationErrors = new WeakMap<
-  Response,
+  ControlUiOwnerResponse,
   () => NonNullable<FirstInvoiceError['code']>
 >();
 
 export function registerGuardedAuthenticationErrorCode(
-  response: Response,
+  response: ControlUiOwnerResponse,
   read: () => NonNullable<FirstInvoiceError['code']>
 ): void {
   guardedAuthenticationErrors.set(response, read);
 }
 
 export async function authenticationErrorCode(
-  response: Response
+  response: ControlUiOwnerResponse
 ): Promise<FirstInvoiceError['code']> {
   const read = guardedAuthenticationErrors.get(response);
   if (read) return read();
@@ -223,10 +225,10 @@ export function createFirstInvoiceClient(
   ): Promise<unknown> {
     requireUuid(subscriptionId);
     const url = new URL(
-      `/api/account/billing/hosting/subscriptions/${subscriptionId}/first-invoice${suffix}`,
+      `/api/account/billing/hosting/subscriptions/${subscriptionId.toLowerCase()}/first-invoice${suffix}`,
       origin
     );
-    let response: Response;
+    let response: ControlUiOwnerResponse;
     try {
       response = await authenticatedRequest(url, {
         method: body ? 'POST' : 'GET',
@@ -289,11 +291,13 @@ export function createFirstInvoiceClient(
   }
 
   return {
-    read: async (subscriptionId, signal) =>
-      invoice(
-        await request(subscriptionId, '', undefined, signal),
-        subscriptionId
-      ),
+    read: async (subscriptionId, signal) => {
+      const canonical = subscriptionId.toLowerCase();
+      return invoice(
+        await request(canonical, '', undefined, signal),
+        canonical
+      );
+    },
     reauthenticate: async (subscriptionId, body) => {
       const data = record(
         await request(subscriptionId, '/reauthenticate', body)

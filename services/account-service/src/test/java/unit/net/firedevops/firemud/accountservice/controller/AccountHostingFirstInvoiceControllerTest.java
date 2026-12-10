@@ -258,8 +258,10 @@ class AccountHostingFirstInvoiceControllerTest {
             org.springframework.test.web.servlet.result.MockMvcResultMatchers.header()
                 .string("Cache-Control", "no-store"))
         .andExpect(
-            org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.code")
-                .value(expectedCode));
+            org.springframework.test.web.servlet.result.MockMvcResultMatchers.content()
+                .json(
+                    "{\"code\":\"" + expectedCode + "\"}",
+                    org.springframework.test.json.JsonCompareMode.STRICT));
   }
 
   static Stream<Arguments> ownerFailures() {
