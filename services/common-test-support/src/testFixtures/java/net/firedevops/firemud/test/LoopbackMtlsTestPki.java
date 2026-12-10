@@ -1,27 +1,47 @@
 package net.firedevops.firemud.test;
 
 import java.io.IOException;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
+import java.security.KeyPairGenerator;
 import java.security.KeyStore;
 import java.security.PrivateKey;
+import java.security.SecureRandom;
 import java.security.cert.CertificateEncodingException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
+import org.bouncycastle.asn1.x500.X500Name;
+import org.bouncycastle.asn1.x509.BasicConstraints;
+import org.bouncycastle.asn1.x509.ExtendedKeyUsage;
+import org.bouncycastle.asn1.x509.Extension;
+import org.bouncycastle.asn1.x509.GeneralName;
+import org.bouncycastle.asn1.x509.GeneralNames;
+import org.bouncycastle.asn1.x509.KeyPurposeId;
+import org.bouncycastle.asn1.x509.KeyUsage;
+import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
+import org.bouncycastle.cert.jcajce.JcaX509ExtensionUtils;
+import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
+import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 
 /** Test-only PKI for loopback mTLS proofs. */
 public final class LoopbackMtlsTestPki {
   private static final String STORE_PASSWORD = "test-only-store-password";
+  private static final SecureRandom RANDOM = new SecureRandom();
 
   private LoopbackMtlsTestPki() {}
 
@@ -34,6 +54,83 @@ public final class LoopbackMtlsTestPki {
   public static Pki createWithDirectSignedLeafRead(
       Path directory, String caCommonName, IdentitySpec... identities) throws Exception {
     return create(directory, caCommonName, true, identities);
+  }
+
+  /** Issues a fresh CA and role-specific leaves entirely in memory. */
+  public static Pki createInProcess(String caCommonName, IdentitySpec... identities)
+      throws Exception {
+    var keys = KeyPairGenerator.getInstance("RSA");
+    keys.initialize(2048);
+    var caKey = keys.generateKeyPair();
+    var caName = new X500Name("CN=" + caCommonName);
+    var now = Instant.now();
+    var validFrom = Date.from(now);
+    var validTo = Date.from(now.plus(Duration.ofDays(30)));
+    var extensions = new JcaX509ExtensionUtils();
+    var converter = new JcaX509CertificateConverter();
+    var signer = new JcaContentSignerBuilder("SHA384withRSA");
+    var root =
+        new JcaX509v3CertificateBuilder(
+            caName,
+            new BigInteger(128, RANDOM).setBit(127),
+            validFrom,
+            validTo,
+            caName,
+            caKey.getPublic());
+    root.addExtension(Extension.basicConstraints, false, new BasicConstraints(true));
+    root.addExtension(
+        Extension.keyUsage, false, new KeyUsage(KeyUsage.keyCertSign | KeyUsage.cRLSign));
+    root.addExtension(
+        Extension.subjectKeyIdentifier,
+        false,
+        extensions.createSubjectKeyIdentifier(caKey.getPublic()));
+    var ca = converter.getCertificate(root.build(signer.build(caKey.getPrivate())));
+
+    var issued = new LinkedHashMap<String, Identity>();
+    for (var spec : identities) {
+      var key = keys.generateKeyPair();
+      var leaf =
+          new JcaX509v3CertificateBuilder(
+              ca,
+              new BigInteger(128, RANDOM).setBit(127),
+              validFrom,
+              validTo,
+              new X500Name("CN=" + spec.alias()),
+              key.getPublic());
+      leaf.addExtension(Extension.basicConstraints, false, new BasicConstraints(false));
+      leaf.addExtension(
+          Extension.keyUsage,
+          false,
+          new KeyUsage(KeyUsage.digitalSignature | KeyUsage.keyEncipherment));
+      leaf.addExtension(
+          Extension.extendedKeyUsage,
+          false,
+          new ExtendedKeyUsage(
+              spec.server() ? KeyPurposeId.id_kp_serverAuth : KeyPurposeId.id_kp_clientAuth));
+      leaf.addExtension(
+          Extension.subjectAlternativeName,
+          false,
+          new GeneralNames(
+              new GeneralName[] {
+                new GeneralName(GeneralName.uniformResourceIdentifier, spec.workloadUri()),
+                new GeneralName(GeneralName.dNSName, "localhost"),
+                new GeneralName(GeneralName.iPAddress, "127.0.0.1")
+              }));
+      leaf.addExtension(
+          Extension.subjectKeyIdentifier,
+          false,
+          extensions.createSubjectKeyIdentifier(key.getPublic()));
+      leaf.addExtension(
+          Extension.authorityKeyIdentifier,
+          false,
+          extensions.createAuthorityKeyIdentifier(caKey.getPublic()));
+      var certificate = converter.getCertificate(leaf.build(signer.build(caKey.getPrivate())));
+      certificate.verify(ca.getPublicKey());
+      if (issued.putIfAbsent(spec.alias(), new Identity(key.getPrivate(), certificate)) != null) {
+        throw new IllegalArgumentException("duplicate test certificate alias: " + spec.alias());
+      }
+    }
+    return new Pki(ca, issued);
   }
 
   private static Pki create(
