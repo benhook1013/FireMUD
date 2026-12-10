@@ -93,6 +93,14 @@ public class AccountSelectedGameplayAuthorityProjectionTest {
     assertThatThrownBy(() -> sequenceOneCheckpoint.requireSuccessorOf(null))
         .isInstanceOf(IllegalArgumentException.class);
 
+    for (String tenantGeneration : List.of("1", "2")) {
+      var nonAdvancingTenant =
+          AccountSelectedGameplayAuthorityProjection.membership(
+              authorityCheckpoint(ACCOUNT, TENANT, "2", "7", "2", tenantGeneration, "player"));
+      assertThatThrownBy(() -> nonAdvancingTenant.requireSuccessorOf(prior))
+          .isInstanceOf(IllegalArgumentException.class);
+    }
+
     var changedVersion =
         AccountSelectedGameplayAuthorityProjection.membership(
             authorityCheckpoint(ACCOUNT, TENANT, "2", "8", "2", "3", "player"));

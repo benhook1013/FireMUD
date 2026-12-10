@@ -275,15 +275,22 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
           cancellation,
           verified);
       if (candidate != null) {
-        // The consented owner keeps its existing exact replay ledger. Only the
-        // unconsented custody path attaches the independent related event.
+        // Recheck the same payment observation at the new-link statement after intake
+        // and conflict matching. An exact retained link still replays without fresh evidence.
         dsl.execute(
-            "INSERT INTO subscription_first_invoice_late_paid_event_replays "
-                + "(provider_event_id, subscription_id, event_payload_digest) VALUES (?, ?, ?) "
-                + "ON CONFLICT (provider_event_id) DO NOTHING",
+            """
+            WITH observation_clock AS MATERIALIZED (SELECT clock_timestamp() AS checked_at)
+            INSERT INTO subscription_first_invoice_late_paid_event_replays
+                (provider_event_id, subscription_id, event_payload_digest)
+            SELECT ?::text, ?::uuid, ?::text FROM observation_clock
+              WHERE checked_at >= ?::timestamptz AND checked_at < ?::timestamptz
+            ON CONFLICT (provider_event_id) DO NOTHING
+            """,
             intake.providerEventId(),
             invoice.subscriptionId(),
-            intake.payloadSha256());
+            intake.payloadSha256(),
+            utcMicros(observed.observedAt()),
+            utcMicros(observed.readStartedAt().plusSeconds(20)));
         if (!candidate.requestId().equals(retainedConflictRequestId(verified))) throw refused();
         return candidate.requestId();
       }

@@ -425,8 +425,13 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void ownerReadsHeldSignedSuccessAsReconciliationOnly(boolean consentNowExists) {
+  @CsvSource({
+    "false,false,RECONCILING",
+    "true,false,RECONCILING",
+    "false,true,OPERATOR_RECONCILIATION_REQUIRED"
+  })
+  void ownerDistinguishesHeldSignedIntakeFromRetainedOperatorObligation(
+      boolean consentNowExists, boolean hasOperatorObligation, String expectedState) {
     var candidate = signedCandidate();
     var invoice = candidate.invoice();
     var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
@@ -442,11 +447,18 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     UUID confirmationRequestId = consentNowExists ? candidate.requestId() : null;
     when(payments.confirmationRequestId(invoice.subscriptionId()))
         .thenReturn(confirmationRequestId);
-    when(payments.hasReconciliationOnlySignedSuccessIntake(invoice)).thenReturn(true);
+    when(payments.hasRetainedUnconsentedPaidOwnerConflict(invoice))
+        .thenReturn(hasOperatorObligation);
+    if (!hasOperatorObligation) {
+      when(payments.hasReconciliationOnlySignedSuccessIntake(invoice)).thenReturn(true);
+    }
 
     var status = service.describeOwner("bearer", invoice.subscriptionId());
 
-    assertThat(status.state()).isEqualTo("RECONCILING");
+    assertThat(status.state()).isEqualTo(expectedState);
+    if (hasOperatorObligation) {
+      verify(payments, never()).hasReconciliationOnlySignedSuccessIntake(invoice);
+    }
     assertThat(status.confirmationRequestId()).isEqualTo(confirmationRequestId);
     assertThat(status.openingRequestId()).isNull();
     verifyNoInteractions(inbox, reauthentication, provider, lifecycle);
