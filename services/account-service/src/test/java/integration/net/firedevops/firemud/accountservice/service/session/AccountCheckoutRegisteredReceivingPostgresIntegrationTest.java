@@ -746,23 +746,26 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
       if (browser != null) browser.close();
       if (gatewayHttps != null) gatewayHttps.disposeNow();
       if (gateway != null) gateway.close();
-      try {
+      // Attempt the remaining cleanup after gRPC, suppressing any secondary cleanup failure.
+      try (AutoCloseable closeAccount =
+              () -> {
+                if (account != null) account.close();
+              };
+          AutoCloseable destroyTomcat =
+              () -> {
+                if (tomcat != null) tomcat.destroy();
+              };
+          AutoCloseable stopTomcat =
+              () -> {
+                if (tomcat != null) tomcat.stop();
+              }) {
         if (grpc != null) {
           grpc.shutdownNow();
           grpc.awaitTermination(5, TimeUnit.SECONDS);
         }
-      } finally {
-        try {
-          if (tomcat != null) {
-            try {
-              tomcat.stop();
-            } finally {
-              tomcat.destroy();
-            }
-          }
-        } finally {
-          if (account != null) account.close();
-        }
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        throw interrupted;
       }
     }
   }
