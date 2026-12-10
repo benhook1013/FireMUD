@@ -130,9 +130,10 @@ export default function HostingFirstInvoiceCheckout({
   const reconciling = invoice?.state === 'RECONCILING';
   const operatorReconciliation =
     invoice?.state === 'OPERATOR_RECONCILIATION_REQUIRED';
+  const nonAuthorizing = invoice !== undefined && !awaitingPayment;
   useLayoutEffect(() => {
-    if (operatorReconciliation) operation.current += 1;
-  }, [operatorReconciliation]);
+    if (nonAuthorizing) operation.current += 1;
+  }, [nonAuthorizing]);
   const paymentAvailable = stripe !== null;
   const expired = invoice ? now >= Date.parse(invoice.expiresAt) : true;
   const consented = Boolean(
@@ -242,6 +243,7 @@ export default function HostingFirstInvoiceCheckout({
     const active = () => operation.current === currentOperation;
     const submittedStripe = currentStripe.current;
     const credentials = { email, secret };
+    let preflightCompleted = false;
     let awaitingReauthentication = false;
     let submittedAttempt: Attempt | null = null;
     setSecret('');
@@ -249,6 +251,7 @@ export default function HostingFirstInvoiceCheckout({
 
     try {
       const current = await query.refetch({ throwOnError: true });
+      preflightCompleted = true;
       if (!active()) return;
       const latest = current.data;
       if (latest && latest.state !== 'AWAITING_PAYMENT') return;
@@ -412,6 +415,32 @@ export default function HostingFirstInvoiceCheckout({
         );
         return;
       }
+      const observed = queryClient.getQueryData<FirstInvoice>(queryKey);
+      const lastObservedRequestId =
+        latest.confirmationRequestId ?? latest.preRowOriginalRequestId;
+      const observedRequestId =
+        observed?.confirmationRequestId ?? observed?.preRowOriginalRequestId;
+      if (
+        queryClient.getQueryState(queryKey)?.status !== 'success' ||
+        !observed ||
+        observed.state !== 'AWAITING_PAYMENT' ||
+        !sameCharge(observed, retained.invoice) ||
+        observed.authorizationVersion !==
+          retained.invoice.authorizationVersion ||
+        (lastObservedRequestId !== null &&
+          observedRequestId !== lastObservedRequestId) ||
+        (observedRequestId != null && observedRequestId !== retained.requestId)
+      ) {
+        attempt.current = { ...retained, evidenceId: undefined };
+        setAccepted(null);
+        setEvidenceReady(false);
+        setHeld(true);
+        setRenewing(false);
+        setMessage(
+          'Account status changed while authentication was in progress. Check status and review the current authorization before sending a confirmation.'
+        );
+        return;
+      }
       const evidenceId = retained.evidenceId;
       credentials.email = '';
       credentials.secret = '';
@@ -469,8 +498,8 @@ export default function HostingFirstInvoiceCheckout({
         // The query cache may already hold the newer result before React
         // commits the matching read-only state and invalidates this operation.
         if (
-          queryClient.getQueryData<FirstInvoice>(queryKey)?.state ===
-          'OPERATOR_RECONCILIATION_REQUIRED'
+          queryClient.getQueryData<FirstInvoice>(queryKey)?.state !==
+          'AWAITING_PAYMENT'
         )
           return;
         // The original deadline still applies if Account responded before it.
@@ -560,6 +589,10 @@ export default function HostingFirstInvoiceCheckout({
             'The current control-ui session or billing-owner authority was refused. Sign in again through the account flow.'
           );
         }
+      } else if (!preflightCompleted) {
+        setMessage(
+          'The latest Account status check failed. Check Account status before authorizing. No new confirmation was sent.'
+        );
       } else if (
         error instanceof FirstInvoiceError &&
         [409, 410].includes(error.status)

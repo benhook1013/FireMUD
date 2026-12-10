@@ -753,6 +753,36 @@ describe('memory-only control-ui session owner', () => {
     );
   });
 
+  it('keeps the original recovery identity and refuses another form submit during a pending retry', async () => {
+    const store = makeStore();
+    const retryReply = deferred<ReturnType<typeof successfulLogin>>();
+    const login = vi
+      .fn<AccountControlUiApi['login']>()
+      .mockRejectedValueOnce(new AccountControlUiApiError(0))
+      .mockReturnValueOnce(retryReply.promise);
+    const credentials = { email: 'owner@example.com', secret: 'fixture' };
+    await expect(store.signIn({ login }, credentials)).rejects.toMatchObject({
+      status: 0,
+    });
+    const id = store.getLoginRecoveryRequestId(credentials.email);
+    const retry = store.signIn({ login }, credentials, id);
+    expect(store.isLoginRecoveryPending()).toBe(true);
+    expect(store.getLoginRecoveryRequestId(credentials.email)).toBe(id);
+    await expect(store.signIn({ login }, credentials)).rejects.toMatchObject({
+      code: 'LOGIN_RECOVERY_PENDING',
+    });
+    expect(login).toHaveBeenCalledTimes(2);
+    expect(login.mock.calls[1][0].requestId).toBe(id);
+    expect(login.mock.calls[1][0].callerContextId).toBe(
+      login.mock.calls[0][0].callerContextId
+    );
+    store.discardLoginRecovery();
+    retryReply.resolve(successfulLogin());
+    await expect(retry).rejects.toMatchObject({ code: 'SESSION_REPLACED' });
+    expect(store.isLoginRecoveryPending()).toBe(false);
+    expect(store.getSession()).toBeNull();
+  });
+
   it('honors a subscriber sign-out during login recovery replacement', async () => {
     const store = makeStore();
     const login = vi
@@ -764,7 +794,7 @@ describe('memory-only control-ui session owner', () => {
       status: 0,
     });
     const unsubscribe = store.subscribe(() => {
-      if (!store.canRetrySignIn()) store.signOut();
+      if (store.isLoginRecoveryPending()) store.signOut();
     });
     try {
       await expect(

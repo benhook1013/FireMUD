@@ -28,6 +28,7 @@ export type ControlUiSessionErrorCode =
   | 'SESSION_REPLACED'
   | 'AUTH_REJECTED'
   | 'LOGIN_RECOVERY_EXPIRED'
+  | 'LOGIN_RECOVERY_PENDING'
   | 'REQUEST_CANCELLED'
   | 'REQUEST_FAILED'
   | 'INVALID_RESPONSE';
@@ -279,6 +280,7 @@ export class ControlUiSessionStore {
   private revision = 0;
   private loginController: AbortController | null = null;
   private loginRecovery: LoginRecovery | null = null;
+  private pendingLoginRecovery: LoginRecovery | null = null;
   private expiredLoginRecoveryEmailKey: string | null = null;
   private loginRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
   private monotonicExpiry = 0;
@@ -498,6 +500,9 @@ export class ControlUiSessionStore {
     credentials: ControlUiCredentials,
     recoveryRequestId: string | null = null
   ): Promise<ControlUiSessionView> {
+    if (this.pendingLoginRecovery !== null) {
+      throw new ControlUiSessionError('LOGIN_RECOVERY_PENDING');
+    }
     const retry = this.canRetrySignIn(credentials.email)
       ? this.loginRecovery
       : null;
@@ -508,7 +513,7 @@ export class ControlUiSessionStore {
     const expiresAt =
       retry?.expiresAt ?? this.monotonicNow() + loginRecoveryWindowMs;
     const controller = new AbortController();
-    const revision = this.beginReplacement(controller);
+    const revision = this.beginReplacement(controller, retry);
     const request: AccountControlUiLoginRequest = {
       requestId: retry?.requestId ?? this.idFactory(),
       callerContextId: retry?.callerContextId ?? this.idFactory(),
@@ -549,6 +554,7 @@ export class ControlUiSessionStore {
       this.monotonicExpiry = monotonicExpiry;
       this.scheduleExpiry(next.identity, revision, expiry);
       this.loginController = null;
+      this.pendingLoginRecovery = null;
       this.emitSessionChange();
       return next;
     } catch (error) {
@@ -560,6 +566,7 @@ export class ControlUiSessionStore {
         throw new ControlUiSessionError('SESSION_REPLACED');
       }
       this.loginController = null;
+      this.pendingLoginRecovery = null;
       const recoverable =
         !(error instanceof AccountControlUiApiError) ||
         error.uncertain ||
@@ -586,6 +593,8 @@ export class ControlUiSessionStore {
         this.expiredLoginRecoveryEmailKey = accountEmailKey(retry.email);
         this.emitChange();
         throw new ControlUiSessionError('LOGIN_RECOVERY_EXPIRED');
+      } else if (retry !== null) {
+        this.emitChange();
       }
       throw error;
     } finally {
@@ -593,18 +602,21 @@ export class ControlUiSessionStore {
     }
   }
 
+  isLoginRecoveryPending = (): boolean => this.pendingLoginRecovery !== null;
+
   getLoginRecoveryRequestId(email: string): string | null {
     return this.canRetrySignIn(email)
-      ? (this.loginRecovery?.requestId ?? null)
+      ? ((this.pendingLoginRecovery ?? this.loginRecovery)?.requestId ?? null)
       : null;
   }
 
   canRetrySignIn(email?: string): boolean {
+    const recovery = this.pendingLoginRecovery ?? this.loginRecovery;
     return (
-      this.loginRecovery !== null &&
+      recovery !== null &&
       (email === undefined ||
-        accountEmailKey(this.loginRecovery.email) === accountEmailKey(email)) &&
-      this.monotonicNow() < this.loginRecovery.expiresAt
+        accountEmailKey(recovery.email) === accountEmailKey(email)) &&
+      this.monotonicNow() < recovery.expiresAt
     );
   }
 
@@ -628,6 +640,10 @@ export class ControlUiSessionStore {
   }
 
   discardLoginRecovery(): void {
+    if (this.pendingLoginRecovery !== null) {
+      this.beginReplacement();
+      return;
+    }
     const hadExpiredRecovery = this.expiredLoginRecoveryEmailKey !== null;
     this.expiredLoginRecoveryEmailKey = null;
     this.clearLoginRecovery();
@@ -672,16 +688,20 @@ export class ControlUiSessionStore {
   }
 
   private beginReplacement(
-    nextController: AbortController | null = null
+    nextController: AbortController | null = null,
+    pendingRecovery: LoginRecovery | null = null
   ): number {
     const revision = ++this.revision;
     const hadSession = this.snapshot !== null || this.bearer !== null;
     const hadRecovery =
-      this.loginRecovery !== null || this.expiredLoginRecoveryEmailKey !== null;
+      this.loginRecovery !== null ||
+      this.pendingLoginRecovery !== null ||
+      this.expiredLoginRecoveryEmailKey !== null;
     const previousLogin = this.loginController;
     const previousRequests = [...this.requests];
     this.requests.clear();
     this.loginController = nextController;
+    this.pendingLoginRecovery = pendingRecovery;
     this.expiredLoginRecoveryEmailKey = null;
     this.clearLoginRecovery(false);
     this.clearExpiryTimer();

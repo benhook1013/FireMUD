@@ -329,6 +329,7 @@ function AccountLoginForm({
   const [secret, setSecret] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
+  const [definitiveDenial, setDefinitiveDenial] = useState(false);
   const [sameRequestRecovery, setSameRequestRecovery] = useState(false);
   const canRetrySignIn = useSyncExternalStore(
     sessionStore.subscribe,
@@ -345,8 +346,14 @@ function AccountLoginForm({
     () => sessionStore.hasExpiredLoginRecovery(email.trim()),
     () => false
   );
-  const visibleMessage =
-    canRetrySignIn || (!email.trim() && hasLoginRecovery)
+  const recoveryPending = useSyncExternalStore(
+    sessionStore.subscribe,
+    sessionStore.isLoginRecoveryPending,
+    () => false
+  );
+  const visibleMessage = recoveryPending
+    ? 'Recovering the original sign-in. You can wait or start over.'
+    : canRetrySignIn || (!email.trim() && hasLoginRecovery)
       ? retrySignInInstruction
       : sameRequestRecovery || hasExpiredLoginRecovery
         ? expiredSignInInstruction
@@ -356,7 +363,7 @@ function AccountLoginForm({
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (locked.current || busy) return;
+    if (locked.current || busy || sessionStore.isLoginRecoveryPending()) return;
     if (
       recoverySecretRequestId.current !== null &&
       !sessionStore.canRetrySignIn(email.trim())
@@ -371,6 +378,7 @@ function AccountLoginForm({
     locked.current = true;
     setBusy(true);
     setMessage('');
+    setDefinitiveDenial(false);
     setSameRequestRecovery(false);
     const credentials: ControlUiCredentials = {
       email: email.trim(),
@@ -400,7 +408,11 @@ function AccountLoginForm({
         setMessage(
           'Account sign-in is temporarily unavailable. Try again later.'
         );
-      } else {
+      } else if (!(
+        error instanceof ControlUiSessionError &&
+        error.code === 'LOGIN_RECOVERY_PENDING'
+      )) {
+        setDefinitiveDenial(true);
         setMessage(
           'Sign-in could not be completed. Check your email and primary authentication secret.'
         );
@@ -429,11 +441,15 @@ function AccountLoginForm({
         {notice && <Alert severity="info">{notice}</Alert>}
         <TextField
           label="Account email"
-          type="email"
+          type="text"
           autoComplete="username"
           value={email}
-          disabled={busy}
+          disabled={busy || recoveryPending}
           onChange={(event) => {
+            if (definitiveDenial) {
+              setDefinitiveDenial(false);
+              setMessage('');
+            }
             const nextEmail = event.target.value;
             if (
               recoverySecretRequestId.current !== null &&
@@ -452,15 +468,19 @@ function AccountLoginForm({
             }
             setEmail(nextEmail);
           }}
-          slotProps={{ htmlInput: { maxLength: 254 } }}
+          slotProps={{ htmlInput: { maxLength: 254, inputMode: 'email' } }}
         />
         <TextField
           label="Primary authentication secret"
           type="password"
           autoComplete="current-password"
           value={secret}
-          disabled={busy}
+          disabled={busy || recoveryPending}
           onChange={(event) => {
+            if (definitiveDenial) {
+              setDefinitiveDenial(false);
+              setMessage('');
+            }
             const value = event.target.value;
             recoverySecretRequestId.current =
               value === ''
@@ -474,16 +494,16 @@ function AccountLoginForm({
         <Button
           type="submit"
           variant="contained"
-          disabled={busy || !email.trim() || !secret}
+          disabled={busy || recoveryPending || !email.trim() || !secret}
         >
           {busy ? 'Signing in' : 'Sign in'}
         </Button>
-        {hasLoginRecovery && (
+        {(hasLoginRecovery || recoveryPending) && (
           <Button
             type="button"
-            disabled={busy}
+            disabled={busy && !recoveryPending}
             onClick={() => {
-              if (locked.current || busy) return;
+              if ((locked.current || busy) && !recoveryPending) return;
               sessionStore.discardLoginRecovery();
               setSameRequestRecovery(false);
               recoverySecretRequestId.current = null;

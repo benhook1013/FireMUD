@@ -487,6 +487,24 @@ describe('App-owned first-invoice route', () => {
     expect(login.mock.calls[1][0].secret).toBe('');
   });
 
+  it('clears a resolved credential denial on edit and submits the corrected international address', async () => {
+    const { api } = setupApp();
+    const login = vi.mocked(api.login);
+    login.mockRejectedValueOnce(new AccountControlUiApiError(401));
+    const email = screen.getByLabelText('Account email');
+    const secret = screen.getByLabelText('Primary authentication secret');
+    fireEvent.change(email, { target: { value: 'owner@example.com' } });
+    fireEvent.change(secret, { target: { value: 'fixture' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await screen.findByText(/Sign-in could not be completed/);
+    fireEvent.change(email, { target: { value: 'josé@example.com' } });
+    expect(screen.queryByText(/Sign-in could not be completed/)).toBeNull();
+    fireEvent.change(secret, { target: { value: 'corrected-fixture' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await screen.findByText('in_existing');
+    expect(login.mock.calls[1][0].email).toBe('josé@example.com');
+  });
+
   it('refuses a previously entered recovery secret after the recovery window expires', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const { api } = setupApp();
