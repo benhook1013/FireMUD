@@ -178,9 +178,23 @@ describe('first-invoice owner API', () => {
       authenticated
     );
 
-    await expect(client.read(subscriptionId)).rejects.toEqual(
-      new FirstInvoiceError(401, 'AUTH_INVALID_CREDENTIALS')
-    );
+    const confirmationRequestId = '55555555-5555-4555-8555-555555555555';
+    await expect(
+      client.reauthenticate(subscriptionId, {
+        requestId: '44444444-4444-4444-8444-444444444444',
+        confirmationRequestId,
+        billingBinding: {
+          originalRequestId: confirmationRequestId,
+          expectedRowVersion: invoice.expectedRowVersion,
+          expectedAuthorizationVersion: 0,
+          acceptedTupleDigest: invoice.tupleDigest,
+          invoiceExpiresAt: invoice.expiresAt,
+          authorizationPurpose: 'INITIAL_CONFIRMATION',
+        },
+        email: 'owner@example.com',
+        secret: 'test-secret',
+      })
+    ).rejects.toEqual(new FirstInvoiceError(401, 'AUTH_INVALID_CREDENTIALS'));
   });
 
   it('refuses another intent secret, secret on non-action status, and unknown status', async () => {

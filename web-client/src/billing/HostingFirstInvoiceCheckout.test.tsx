@@ -745,8 +745,8 @@ describe('owner first-invoice checkout', () => {
     }
   );
 
-  it('holds an authorized-but-unconfirmed result without repeating provider work', async () => {
-    const { client, stripe } = setup();
+  it('holds an authorized-but-unconfirmed result until explicit same-operation renewal', async () => {
+    const { client, stripe, setCurrent } = setup();
     client.confirm.mockResolvedValue({
       status: 'AUTHORIZED_NOT_CONFIRMED',
       clientSecret: null,
@@ -761,6 +761,53 @@ describe('owner first-invoice checkout', () => {
     ).toBeNull();
     expect(stripe.handleNextAction).not.toHaveBeenCalled();
     expect(client.confirm).toHaveBeenCalledOnce();
+    const originalRequestId = client.confirm.mock.calls[0][2].requestId;
+    setCurrent({
+      ...initial,
+      confirmationRequestId: originalRequestId,
+      authorizationVersion: 1,
+    });
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Check Account status' })
+    );
+    const renew = await screen.findByRole('button', {
+      name: 'Renew exact authorization',
+    });
+    expect(client.renew).not.toHaveBeenCalled();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    fireEvent.click(renew);
+    fireEvent.click(await consent());
+    await waitFor(() => expect(client.renew).toHaveBeenCalledOnce());
+    expect(client.confirm).toHaveBeenCalledOnce();
+    expect(client.reauthenticate).toHaveBeenCalledTimes(2);
+    expect(client.reauthenticate.mock.calls[1][1].billingBinding).toMatchObject(
+      {
+        originalRequestId,
+        expectedAuthorizationVersion: 1,
+        authorizationPurpose: 'FOLLOWUP_RENEWAL',
+      }
+    );
+    expect(client.renew.mock.calls[0][2]).toMatchObject({
+      requestId: originalRequestId,
+      expectedAuthorizationVersion: 1,
+      acceptCharge: true,
+    });
+  });
+
+  it('does not present an old cancellation as current after an open status refresh fails', async () => {
+    const { client } = setup({ ...initial, state: 'CANCELED' });
+    await screen.findByText(/Account recorded this checkout as canceled/);
+    client.read.mockRejectedValueOnce(new FirstInvoiceError(503));
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Check Account status' })
+    );
+    await screen.findByText(/The owner invoice is unavailable/);
+    expect(
+      screen.queryByText(/Account recorded this checkout as canceled/)
+    ).toBeNull();
+    expect(
+      screen.getByRole('button', { name: 'Check Account status' })
+    ).toHaveProperty('disabled', false);
   });
 
   it('cannot turn a vanished retained operation into new initial consent', async () => {

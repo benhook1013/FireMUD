@@ -191,18 +191,19 @@ interface CheckoutProps {
   loadStripeClient: (publishableKey: string) => Promise<HostingStripe>;
 }
 
+type StripeLoadContext = Pick<CheckoutProps, 'sessionIdentity'> & {
+  publishableKey: string;
+  loader: CheckoutProps['loadStripeClient'];
+};
+
 type StripeLoadResult =
   | {
-      sessionIdentity: string;
-      publishableKey: string;
-      loader: CheckoutProps['loadStripeClient'];
+      context: StripeLoadContext;
       status: 'ready';
       stripe: HostingStripe;
     }
   | {
-      sessionIdentity: string;
-      publishableKey: string;
-      loader: CheckoutProps['loadStripeClient'];
+      context: StripeLoadContext;
       status: 'unavailable';
     };
 
@@ -215,7 +216,7 @@ function CheckoutForSession({
 }: CheckoutProps) {
   const [stripeLoadResult, setStripeLoadResult] =
     useState<StripeLoadResult | null>(null);
-  const stripeContext = useMemo(
+  const stripeContext = useMemo<StripeLoadContext>(
     () => ({
       sessionIdentity,
       publishableKey: stripePublishableKey,
@@ -234,16 +235,14 @@ function CheckoutForSession({
 
   useEffect(() => {
     let current = true;
-    if (!publishableKeyPattern.test(stripePublishableKey)) return;
+    if (!publishableKeyPattern.test(stripeContext.publishableKey)) return;
     void Promise.resolve()
-      .then(() => loadStripeClient(stripePublishableKey))
+      .then(() => stripeContext.loader(stripeContext.publishableKey))
       .then(
         (loaded) => {
           if (current) {
             setStripeLoadResult({
-              sessionIdentity,
-              publishableKey: stripePublishableKey,
-              loader: loadStripeClient,
+              context: stripeContext,
               status: 'ready',
               stripe: loaded,
             });
@@ -252,9 +251,7 @@ function CheckoutForSession({
         () => {
           if (current) {
             setStripeLoadResult({
-              sessionIdentity,
-              publishableKey: stripePublishableKey,
-              loader: loadStripeClient,
+              context: stripeContext,
               status: 'unavailable',
             });
           }
@@ -263,14 +260,10 @@ function CheckoutForSession({
     return () => {
       current = false;
     };
-  }, [loadStripeClient, sessionIdentity, stripePublishableKey]);
+  }, [stripeContext]);
 
   const matchingResult =
-    stripeLoadResult?.sessionIdentity === sessionIdentity &&
-    stripeLoadResult.publishableKey === stripePublishableKey &&
-    stripeLoadResult.loader === loadStripeClient
-      ? stripeLoadResult
-      : null;
+    stripeLoadResult?.context === stripeContext ? stripeLoadResult : null;
 
   return (
     <Stack spacing={2}>

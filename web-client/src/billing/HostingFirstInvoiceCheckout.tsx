@@ -412,12 +412,11 @@ export default function HostingFirstInvoiceCheckout({
       )
         return;
       if (handoff.status === 'AUTHORIZED_NOT_CONFIRMED') {
-        setStatusOnly(true);
         setHeld(true);
         setRenewing(false);
         setAccepted(null);
         setMessage(
-          'Account retained the authorization, but provider confirmation is unresolved. Only status recovery is available. No replacement charge was requested.'
+          'Account retained the authorization, but provider confirmation is unresolved. Check Account status before explicitly renewing the same operation. No replacement charge was requested.'
         );
       } else if (handoff.status === 'requires_payment_method') {
         setStatusOnly(true);
@@ -584,7 +583,7 @@ export default function HostingFirstInvoiceCheckout({
             confirmed.
           </Alert>
         )}
-        {invoice && (
+        {invoice && !query.isError && (
           <>
             <Box component="dl" sx={{ m: 0, textAlign: 'left' }}>
               <dt>Subscription</dt>

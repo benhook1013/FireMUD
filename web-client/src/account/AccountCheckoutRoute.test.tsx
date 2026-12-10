@@ -649,7 +649,11 @@ describe('App-owned first-invoice route', () => {
     const stripeA: HostingStripe = { handleNextAction: vi.fn() };
     const stripeB: HostingStripe = { handleNextAction: vi.fn() };
     const stripeC: HostingStripe = { handleNextAction: vi.fn() };
-    const loadA = vi.fn().mockResolvedValue(stripeA);
+    const loadCDeferred = deferred<HostingStripe>();
+    const loadA = vi
+      .fn()
+      .mockResolvedValueOnce(stripeA)
+      .mockReturnValueOnce(loadCDeferred.promise);
     const { api, fetchImpl, queries, rerender, sessionStore } = setupApp({
       loadStripeClient: loadA,
     });
@@ -682,12 +686,11 @@ describe('App-owned first-invoice route', () => {
     ).toBeTruthy();
     await waitFor(() => expect(loadB).toHaveBeenCalledWith('pk_test_replaced'));
 
-    const loadCDeferred = deferred<HostingStripe>();
-    const loadC = vi.fn().mockReturnValue(loadCDeferred.promise);
-    renderWith('pk_test_replacedagain', loadC);
-    await waitFor(() =>
-      expect(loadC).toHaveBeenCalledWith('pk_test_replacedagain')
-    );
+    renderWith('pk_test_firemud', loadA);
+    expect(
+      screen.queryByRole('button', { name: 'Authorize first-invoice charge' })
+    ).toBeNull();
+    await waitFor(() => expect(loadA).toHaveBeenCalledTimes(2));
 
     await act(async () => {
       loadBDeferred.resolve(stripeB);
@@ -702,7 +705,9 @@ describe('App-owned first-invoice route', () => {
       loadCDeferred.resolve(stripeC);
       await loadCDeferred.promise;
     });
-    await screen.findByText('in_existing');
+    await screen.findByRole('button', {
+      name: 'Authorize first-invoice charge',
+    });
     expect(
       fetchImpl.mock.calls.some(([input]) => String(input).includes('/confirm'))
     ).toBe(false);
