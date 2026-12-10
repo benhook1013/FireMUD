@@ -161,6 +161,21 @@ afterEach(() => {
 });
 
 describe('App-owned first-invoice route', () => {
+  it('explains the HTTPS requirement before showing an ordinary HTTP login form', () => {
+    expect(window.location.protocol).toBe('http:');
+    window.history.replaceState({}, '', checkoutPath);
+    const fetchImpl = vi.fn();
+    vi.stubGlobal('fetch', fetchImpl);
+    try {
+      render(<App />);
+      expect(screen.getByText(/Account checkout requires HTTPS/)).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Sign in' })).toBeNull();
+      expect(fetchImpl).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('renders the login form, loads only the existing owner invoice, and signs out locally', async () => {
     const { api, fetchImpl, clearQueryCache } = setupApp();
     expect(
@@ -222,7 +237,7 @@ describe('App-owned first-invoice route', () => {
     const { fetchImpl } = setupApp({ loadStripeClient });
     await signIn();
     await screen.findByText(
-      'Stripe authentication is unavailable. Account status recovery remains available.'
+      'Stripe authentication is unavailable. Account status recovery remains available. Reload this page to retry loading Stripe.'
     );
     fireEvent.click(
       screen.getByRole('button', { name: 'Check Account status' })
@@ -472,7 +487,7 @@ describe('App-owned first-invoice route', () => {
     expect(login.mock.calls[1][0].secret).toBe('');
   });
 
-  it('replaces same-request guidance when the recovery window expires', async () => {
+  it('refuses a previously entered recovery secret after the recovery window expires', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const { api } = setupApp();
     const login = vi.mocked(api.login);
@@ -496,11 +511,15 @@ describe('App-owned first-invoice route', () => {
     ).toBeTruthy();
     expect(secret.value).toBe('');
     expect(login.mock.calls[0][0].secret).toBe('');
+    fireEvent.change(secret, { target: { value: 'one-time-code' } });
 
     await act(async () => {
       vi.advanceTimersByTime(60_001);
+      fireEvent.change(secret, { target: { value: 'edited-code' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
     });
 
+    expect(secret.value).toBe('');
     expect(screen.getByRole('status').textContent).toBe(
       'The sign-in recovery window expired. Start a new sign-in. If you use email codes, request a fresh code before entering it.'
     );
@@ -509,6 +528,15 @@ describe('App-owned first-invoice route', () => {
       email: 'owner@example.com',
       secret: '',
     });
+    fireEvent.change(secret, { target: { value: 'fresh-code' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+      await Promise.resolve();
+    });
+    expect(login).toHaveBeenCalledTimes(2);
+    expect(login.mock.calls[1][0].requestId).not.toBe(
+      login.mock.calls[0][0].requestId
+    );
   });
 
   it.each(['navigation', 'replacement login'])(
@@ -624,19 +652,21 @@ describe('App-owned first-invoice route', () => {
   );
 
   it('handles browser Back and Forward by remounting read-only checkout without confirming', async () => {
+    window.history.replaceState({}, '', '/');
+    window.history.pushState({}, '', checkoutPath);
     const { fetchImpl } = setupApp();
     await signIn();
     expect(fetchImpl).toHaveBeenCalledOnce();
 
-    window.history.pushState({}, '', '/');
-    window.dispatchEvent(new PopStateEvent('popstate'));
+    window.history.back();
     expect(
       await screen.findByRole('heading', { name: 'Vite + React' })
     ).toBeTruthy();
+    expect(window.location.pathname).toBe('/');
 
-    window.history.pushState({}, '', checkoutPath);
-    window.dispatchEvent(new PopStateEvent('popstate'));
+    window.history.forward();
     await screen.findByText('in_existing');
+    expect(window.location.pathname).toBe(checkoutPath);
     await waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(2));
     expect(
       fetchImpl.mock.calls.some(([input]) =>
@@ -693,21 +723,19 @@ describe('App-owned first-invoice route', () => {
     await waitFor(() => expect(loadA).toHaveBeenCalledTimes(2));
 
     await act(async () => {
-      loadBDeferred.resolve(stripeB);
-      await loadBDeferred.promise;
-    });
-    expect(screen.getByText('Hosting first invoice')).toBeTruthy();
-    expect(
-      screen.getByText('Loading secure payment authentication.')
-    ).toBeTruthy();
-
-    await act(async () => {
       loadCDeferred.resolve(stripeC);
       await loadCDeferred.promise;
     });
     await screen.findByRole('button', {
       name: 'Authorize first-invoice charge',
     });
+    await act(async () => {
+      loadBDeferred.resolve(stripeB);
+      await loadBDeferred.promise;
+    });
+    expect(
+      screen.getByRole('button', { name: 'Authorize first-invoice charge' })
+    ).toBeTruthy();
     expect(
       fetchImpl.mock.calls.some(([input]) => String(input).includes('/confirm'))
     ).toBe(false);

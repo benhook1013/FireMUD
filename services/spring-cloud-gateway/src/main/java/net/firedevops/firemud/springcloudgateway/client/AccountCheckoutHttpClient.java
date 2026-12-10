@@ -191,16 +191,27 @@ public final class AccountCheckoutHttpClient {
           .map(AccountCheckoutHttpClient::terminalWebhookResponse)
           .defaultIfEmpty(ForwardedResponse.gatewayError());
     }
-    if (status.value() == HttpStatus.NO_CONTENT.value()
-        || status.value() == HttpStatus.RESET_CONTENT.value()) {
-      return responseBody
-          .onErrorResume(ignored -> Mono.empty())
-          .thenReturn(new ForwardedResponse(status, null, new byte[0]));
+    if (status.value() != HttpStatus.OK.value() || !isJsonContentType(contentType)) {
+      return Mono.just(ForwardedResponse.gatewayError());
     }
-    if (!isJsonContentType(contentType)) return Mono.just(ForwardedResponse.gatewayError());
     return responseBody
-        .defaultIfEmpty(new byte[0])
-        .map(body -> new ForwardedResponse(status, contentType, body));
+        .map(body ->
+            ownerResult(body)
+                ? new ForwardedResponse(status, contentType, body)
+                : ForwardedResponse.gatewayError())
+        .defaultIfEmpty(ForwardedResponse.gatewayError());
+  }
+
+  // Owner success requires a result object. Never retry an operation whose
+  // upstream action might have completed before its result was lost.
+  private static boolean ownerResult(byte[] body) {
+    if (body.length == 0) return false;
+    try {
+      JsonNode result = ERROR_JSON.readTree(body);
+      return result != null && result.isObject() && !result.isEmpty();
+    } catch (RuntimeException invalid) {
+      return false;
+    }
   }
 
   private static ForwardedResponse terminalWebhookResponse(byte[] body) {

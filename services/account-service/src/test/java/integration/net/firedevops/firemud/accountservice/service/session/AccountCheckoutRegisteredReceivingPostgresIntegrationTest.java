@@ -247,12 +247,10 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         var data = JSON.readTree(signedIn.body()).path("data");
         assertThat(data.path("accountId").asText()).isEqualTo(account.getAccountUuid().toString());
         String bearer = data.path("authToken").asText();
-        assertThat(
-                JSON.readTree(
-                        receiving.request("POST", "/api/account/auth/login", null, login).body())
-                    .path("data")
-                    .path("authToken")
-                    .asText())
+        var loginReplay = receiving.request("POST", "/api/account/auth/login", null, login);
+        assertThat(loginReplay.statusCode()).isEqualTo(200);
+        assertThat(loginReplay.headers().firstValue("cache-control")).contains("no-store");
+        assertThat(JSON.readTree(loginReplay.body()).path("data").path("authToken").asText())
             .isEqualTo(bearer);
         assertThat(
                 source

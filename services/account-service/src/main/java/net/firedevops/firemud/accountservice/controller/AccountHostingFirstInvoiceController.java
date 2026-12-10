@@ -6,6 +6,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
+import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountAuthorityUnavailable;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountRestrictionRefused;
 import net.firedevops.firemud.accountservice.repository.AccountPlatformRestrictionOperationRepository.RestrictionProjectionUnavailableException;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
@@ -160,6 +161,7 @@ public final class AccountHostingFirstInvoiceController {
     net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier
         .VerificationUnavailableException.class,
     RestrictionProjectionUnavailableException.class,
+    AccountAuthorityUnavailable.class,
     org.springframework.dao.DataAccessException.class,
     org.springframework.transaction.TransactionException.class
   })

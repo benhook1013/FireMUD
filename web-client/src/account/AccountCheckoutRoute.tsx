@@ -84,6 +84,17 @@ export default function AccountCheckoutRoute({
     );
   }
 
+  if (api === defaultLoginApi && window.location.protocol !== 'https:') {
+    return (
+      <Box component="main" sx={{ maxWidth: 680, mx: 'auto', p: 3 }}>
+        <Alert severity="error">
+          Account checkout requires HTTPS. Open the secure checkout URL to sign
+          in.
+        </Alert>
+      </Box>
+    );
+  }
+
   return (
     <ActiveAccountCheckoutRoute
       subscriptionId={subscriptionId}
@@ -135,6 +146,7 @@ function ActiveAccountCheckoutRoute({
         api={api}
         sessionStore={sessionStore}
         notice={signoutNotice}
+        onSignedIn={() => setSignoutNotice('')}
       />
     );
   }
@@ -275,7 +287,7 @@ function CheckoutForSession({
       ) : matchingResult?.status === 'unavailable' ? (
         <Alert severity="error">
           Stripe authentication is unavailable. Account status recovery remains
-          available.
+          available. Reload this page to retry loading Stripe.
         </Alert>
       ) : matchingResult?.status !== 'ready' ? (
         <Stack
@@ -304,9 +316,15 @@ interface LoginFormProps {
   api: AccountControlUiApi;
   sessionStore: ControlUiSessionStore;
   notice: string;
+  onSignedIn: () => void;
 }
 
-function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
+function AccountLoginForm({
+  api,
+  sessionStore,
+  notice,
+  onSignedIn,
+}: LoginFormProps) {
   const [email, setEmail] = useState('');
   const [secret, setSecret] = useState('');
   const [busy, setBusy] = useState(false);
@@ -334,10 +352,22 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
         ? expiredSignInInstruction
         : message;
   const locked = useRef(false);
+  const recoverySecretRequestId = useRef<string | null>(null);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (locked.current || busy) return;
+    if (
+      recoverySecretRequestId.current !== null &&
+      !sessionStore.canRetrySignIn(email.trim())
+    ) {
+      recoverySecretRequestId.current = null;
+      setSecret('');
+      setSameRequestRecovery(true);
+      return;
+    }
+    const recoveryRequestId = recoverySecretRequestId.current;
+    recoverySecretRequestId.current = null;
     locked.current = true;
     setBusy(true);
     setMessage('');
@@ -349,7 +379,8 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
     setSecret('');
     try {
       sessionStore.discardLoginRecoveryIfEmailChanged(credentials.email);
-      await sessionStore.signIn(api, credentials);
+      await sessionStore.signIn(api, credentials, recoveryRequestId);
+      onSignedIn();
     } catch (error) {
       if (
         error instanceof ControlUiSessionError &&
@@ -404,6 +435,13 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
           disabled={busy}
           onChange={(event) => {
             const nextEmail = event.target.value;
+            if (
+              recoverySecretRequestId.current !== null &&
+              !sessionStore.canRetrySignIn(nextEmail.trim())
+            ) {
+              recoverySecretRequestId.current = null;
+              setSecret('');
+            }
             sessionStore.discardExpiredLoginRecoveryIfEmailChanged(nextEmail);
             if (
               nextEmail.trim() !== email.trim() &&
@@ -422,7 +460,15 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
           autoComplete="current-password"
           value={secret}
           disabled={busy}
-          onChange={(event) => setSecret(event.target.value)}
+          onChange={(event) => {
+            const value = event.target.value;
+            recoverySecretRequestId.current =
+              value === ''
+                ? null
+                : (recoverySecretRequestId.current ??
+                  sessionStore.getLoginRecoveryRequestId(email.trim()));
+            setSecret(value);
+          }}
           slotProps={{ htmlInput: { maxLength: 1024 } }}
         />
         <Button
@@ -440,6 +486,7 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
               if (locked.current || busy) return;
               sessionStore.discardLoginRecovery();
               setSameRequestRecovery(false);
+              recoverySecretRequestId.current = null;
               setSecret('');
               setMessage(
                 'Start a new sign-in. If you use email codes, request a fresh code before entering it.'

@@ -57,7 +57,8 @@ const ownerPath =
   /^\/api\/account\/billing\/hosting\/subscriptions\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/first-invoice(?:\/(reauthenticate|confirm|renew))?$/i;
 const maxOwnerRequestBytes = 16 * 1024;
 const maxOwnerResponseBytes = 64 * 1024;
-const loginRecoveryWindowMs = 60_000;
+// Account rounds issuance down to whole seconds before adding 60 seconds.
+const loginRecoveryWindowMs = 59_000;
 
 type LoginRecovery = Pick<
   AccountControlUiLoginRequest,
@@ -280,6 +281,7 @@ export class ControlUiSessionStore {
   private loginRecovery: LoginRecovery | null = null;
   private expiredLoginRecoveryEmailKey: string | null = null;
   private loginRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
+  private monotonicExpiry = 0;
   private expiryTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: ControlUiSessionOptions) {
@@ -429,8 +431,7 @@ export class ControlUiSessionStore {
           } catch {
             assertCurrent();
             assertWithinDeadline();
-            this.clearIfCurrent(session.identity, revision);
-            throw new ControlUiSessionError('AUTH_REJECTED');
+            throw new ControlUiSessionError('REQUEST_FAILED');
           }
           assertCurrent();
           assertWithinDeadline();
@@ -494,19 +495,20 @@ export class ControlUiSessionStore {
 
   async signIn(
     api: AccountControlUiApi,
-    credentials: ControlUiCredentials
+    credentials: ControlUiCredentials,
+    recoveryRequestId: string | null = null
   ): Promise<ControlUiSessionView> {
     const retry = this.canRetrySignIn(credentials.email)
       ? this.loginRecovery
       : null;
+    if (recoveryRequestId !== null && retry?.requestId !== recoveryRequestId) {
+      throw new ControlUiSessionError('LOGIN_RECOVERY_EXPIRED');
+    }
     // Account starts its recovery window at issuance, which follows the initial submission.
     const expiresAt =
       retry?.expiresAt ?? this.monotonicNow() + loginRecoveryWindowMs;
-    const hadSession = this.snapshot !== null || this.bearer !== null;
-    const revision = this.beginReplacement();
-    if (hadSession) this.emitSessionChange();
     const controller = new AbortController();
-    this.loginController = controller;
+    const revision = this.beginReplacement(controller);
     const request: AccountControlUiLoginRequest = {
       requestId: retry?.requestId ?? this.idFactory(),
       callerContextId: retry?.callerContextId ?? this.idFactory(),
@@ -515,6 +517,13 @@ export class ControlUiSessionStore {
     };
 
     try {
+      if (
+        controller.signal.aborted ||
+        this.revision !== revision ||
+        this.loginController !== controller
+      ) {
+        throw new ControlUiSessionError('SESSION_REPLACED');
+      }
       const result = await api.login(request, controller.signal);
       if (
         controller.signal.aborted ||
@@ -524,7 +533,9 @@ export class ControlUiSessionStore {
         throw new ControlUiSessionError('SESSION_REPLACED');
       }
 
-      const expiry = checkedLoginResult(result, this.now());
+      const observedAt = this.now();
+      const expiry = checkedLoginResult(result, observedAt);
+      const monotonicExpiry = this.monotonicNow() + (expiry - observedAt);
       const identity = this.idFactory();
       if (!uuid.test(identity))
         throw new ControlUiSessionError('INVALID_RESPONSE');
@@ -535,6 +546,7 @@ export class ControlUiSessionStore {
       });
       this.snapshot = next;
       this.bearer = result.authToken;
+      this.monotonicExpiry = monotonicExpiry;
       this.scheduleExpiry(next.identity, revision, expiry);
       this.loginController = null;
       this.emitSessionChange();
@@ -579,6 +591,12 @@ export class ControlUiSessionStore {
     } finally {
       request.secret = '';
     }
+  }
+
+  getLoginRecoveryRequestId(email: string): string | null {
+    return this.canRetrySignIn(email)
+      ? (this.loginRecovery?.requestId ?? null)
+      : null;
   }
 
   canRetrySignIn(email?: string): boolean {
@@ -627,14 +645,16 @@ export class ControlUiSessionStore {
 
   /** Clear only this browser's in-memory credentials; no remote logout is sent. */
   signOut(): void {
-    const hadSession = this.snapshot !== null || this.bearer !== null;
     this.beginReplacement();
-    if (hadSession) this.emitSessionChange();
   }
 
   private hasObservedExpiry(session: ControlUiSessionView): boolean {
     if (this.expiredIdentity === session.identity) return true;
-    if (this.now() < Date.parse(session.expiresAt)) return false;
+    if (
+      this.now() < Date.parse(session.expiresAt) &&
+      this.monotonicNow() < this.monotonicExpiry
+    )
+      return false;
     this.expiredIdentity = session.identity;
     return true;
   }
@@ -651,25 +671,39 @@ export class ControlUiSessionStore {
     return this.snapshot;
   }
 
-  private beginReplacement(): number {
-    this.revision += 1;
-    this.loginController?.abort();
-    this.loginController = null;
-    this.discardLoginRecovery();
-    this.abortRequests();
+  private beginReplacement(
+    nextController: AbortController | null = null
+  ): number {
+    const revision = ++this.revision;
+    const hadSession = this.snapshot !== null || this.bearer !== null;
+    const hadRecovery =
+      this.loginRecovery !== null || this.expiredLoginRecoveryEmailKey !== null;
+    const previousLogin = this.loginController;
+    const previousRequests = [...this.requests];
+    this.requests.clear();
+    this.loginController = nextController;
+    this.expiredLoginRecoveryEmailKey = null;
+    this.clearLoginRecovery(false);
     this.clearExpiryTimer();
     this.snapshot = null;
     this.expiredIdentity = null;
+    this.monotonicExpiry = 0;
     this.bearer = null;
-    return this.revision;
+    // Abort and subscriptions may synchronously start a different transition.
+    // Publish the complete replacement first and never adopt their revision.
+    if (hadSession) this.emitSessionChange();
+    else if (hadRecovery) this.emitChange();
+    previousLogin?.abort();
+    for (const request of previousRequests) request.abort();
+    return revision;
   }
 
-  private clearLoginRecovery(): void {
+  private clearLoginRecovery(notify = true): void {
     const hadRecovery = this.loginRecovery !== null;
     if (this.loginRecoveryTimer !== null) clearTimeout(this.loginRecoveryTimer);
     this.loginRecoveryTimer = null;
     this.loginRecovery = null;
-    if (hadRecovery) this.emitChange();
+    if (notify && hadRecovery) this.emitChange();
   }
 
   private expireIfCurrent(identity: string, revision: number): void {
@@ -687,7 +721,6 @@ export class ControlUiSessionStore {
       return;
     }
     this.beginReplacement();
-    this.emitSessionChange();
   }
 
   private scheduleExpiry(
@@ -701,18 +734,19 @@ export class ControlUiSessionStore {
         this.expiryTimer = null;
         this.expireIfCurrent(identity, revision);
       },
-      Math.max(0, expiry - this.now())
+      Math.max(
+        0,
+        Math.min(
+          expiry - this.now(),
+          this.monotonicExpiry - this.monotonicNow()
+        )
+      )
     );
   }
 
   private clearExpiryTimer(): void {
     if (this.expiryTimer !== null) clearTimeout(this.expiryTimer);
     this.expiryTimer = null;
-  }
-
-  private abortRequests(): void {
-    for (const controller of this.requests) controller.abort();
-    this.requests.clear();
   }
 
   private emitSessionChange(): void {

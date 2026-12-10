@@ -457,6 +457,81 @@ class AccountControlUiIssuanceWorkflowTest {
     verify(fixture.registry).activate(committed);
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void candidateBindingPreservesCurrentnessDenialWithoutMaskingSignerFailure(
+      boolean failAfterCallback) throws Exception {
+    Fixture fixture = new Fixture(NOW.plusSeconds(60));
+    var source = fixture.accountSource();
+    var changedSource = fixture.accountSource();
+    when(changedSource.evidence()).thenReturn(new byte[] {2});
+    when(fixture.authority.captureAccount(fixture.account)).thenReturn(source, changedSource);
+
+    var spec =
+        new AccountControlUiSigningSpec(
+            fixture.operationId, fixture.requestId, fixture.jti, source, NOW, NOW.plusSeconds(300));
+    var prepared =
+        fixture.storedAccount(
+            "PREPARED", fixture.recoveryExpiry, null, spec.claims(), source.evidence());
+    when(fixture.operations.prepare(
+            any(),
+            anyString(),
+            any(),
+            anyString(),
+            anyString(),
+            any(),
+            any(),
+            any(),
+            any(),
+            anyLong()))
+        .thenReturn(prepared);
+    var signer = mock(AccountControlUiSignerOwner.Capture.class);
+    when(fixture.signers.captureCurrent()).thenReturn(signer);
+    when(fixture.cryptography.currentKeyId()).thenReturn("test-only-mac-key");
+    when(fixture.cryptography.requestDigest(anyString(), any(byte[].class)))
+        .thenReturn("account-request-digest");
+    when(fixture.cryptography.seal(any(byte[].class), any(byte[].class), any(Instant.class)))
+        .thenReturn(new byte[] {8});
+    var authenticated = mock(AccountServiceImpl.ControlUiPrimaryIdentity.class);
+    when(authenticated.accountId()).thenReturn(fixture.account);
+    when(fixture.primary.authenticateControlUiPrimaryIdentity(
+            "creator@example.test", "test-only-secret"))
+        .thenReturn(authenticated);
+    var signed = signedObservation(spec.claims());
+    when(fixture.actors.verifySigned("test-only-account-token")).thenReturn(signed);
+
+    var unrelatedSignerFailure = new IllegalStateException("Synthetic signer failure");
+    byte[] credential = "test-only-account-token".getBytes(StandardCharsets.US_ASCII);
+    String tokenHash = AccountControlUiIssuanceRepository.hash(credential);
+    doAnswer(
+            call -> {
+              java.util.function.BiConsumer<String, byte[]> consumer = call.getArgument(2);
+              consumer.accept(tokenHash, credential);
+              if (failAfterCallback) {
+                throw unrelatedSignerFailure;
+              }
+              return "test-only-sign-result";
+            })
+        .when(fixture.signers)
+        .sign(any(), any(), any());
+
+    try (var ignored = fixture.withPeer(ISSUER)) {
+      var failure =
+          assertThatThrownBy(() -> fixture.service().issueAccount(fixture.accountRequest()));
+      if (failAfterCallback) {
+        failure.isSameAs(unrelatedSignerFailure);
+      } else {
+        failure
+            .isExactlyInstanceOf(
+                AccountControlUiIssuanceService.PermanentRecoveryDenialException.class)
+            .hasNoCause();
+      }
+    }
+    verify(fixture.operations, never()).bindCandidate(any(), anyString(), any(), any(), any());
+    verify(fixture.operations, never()).beginRecoveryFailure(any());
+    verifyNoInteractions(fixture.registry);
+  }
+
   @Test
   void accountSignInRequiresSourceBeforeAnyPrimaryOrIssuanceWork() {
     Fixture fixture = new Fixture(NOW);
@@ -593,7 +668,8 @@ class AccountControlUiIssuanceWorkflowTest {
                   .issue(
                       fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
                       fixture.environment))
-          .isExactlyInstanceOf(AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
+          .isExactlyInstanceOf(
+              AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
     }
 
     ArgumentCaptor<AccountControlUiIssuanceRepository.Stored> originalCaptor =
@@ -625,7 +701,8 @@ class AccountControlUiIssuanceWorkflowTest {
                   .issue(
                       fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
                       fixture.environment))
-          .isExactlyInstanceOf(AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
+          .isExactlyInstanceOf(
+              AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
     }
 
     verify(fixture.operations).beginRecoveryFailure(original);
@@ -651,7 +728,8 @@ class AccountControlUiIssuanceWorkflowTest {
               service.issue(
                   fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
                   fixture.environment))
-          .isExactlyInstanceOf(AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
+          .isExactlyInstanceOf(
+              AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
     }
 
     verify(fixture.operations).beginRecoveryFailure(original);

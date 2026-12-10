@@ -38,7 +38,7 @@ class AccountControlUiRegistryReaderTest {
   }
 
   @Test
-  void invalidOptionsReconnectAndWrongAclRemainRefusals() {
+  void wrongRegistryIdentityIsUnavailableBeforeAnyRecordRead() {
     StatefulRedisConnection<byte[], byte[]> connection = mock(StatefulRedisConnection.class);
     when(connection.isOpen()).thenReturn(true);
     var reader = new AccountControlUiRegistryReader(() -> connection);
@@ -49,8 +49,11 @@ class AccountControlUiRegistryReaderTest {
     RedisCommands<byte[], byte[]> commands = mock(RedisCommands.class);
     when(connection.sync()).thenReturn(commands);
     when(commands.aclWhoami()).thenReturn("wrong_acl");
-    assertRefused(reader);
+    assertThatThrownBy(() -> reader.readActive(TOKEN_HASH))
+        .isInstanceOf(AccountControlUiRegistryReader.RegistryUnavailableException.class)
+        .hasNoCause();
     verify(commands, org.mockito.Mockito.never()).get(any(byte[].class));
+    verify(commands, org.mockito.Mockito.never()).pexpiretime(any(byte[].class));
   }
 
   private static void assertRefused(AccountControlUiRegistryReader reader) {

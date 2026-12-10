@@ -11,6 +11,8 @@ import jakarta.servlet.http.HttpServletRequest;
 import java.time.Instant;
 import java.util.UUID;
 import java.util.stream.Stream;
+import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountAuthorityUnavailable;
+import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountRestrictionRefused;
 import net.firedevops.firemud.accountservice.service.session.AccountHostingFirstInvoicePaymentService;
 import net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier;
@@ -172,8 +174,8 @@ class AccountHostingFirstInvoiceControllerTest {
     var request =
         new AccountHostingFirstInvoiceController.ReauthenticationRequest(
             proofRequest, original, binding, "owner@example.test", "controlled-secret");
-    assertThatThrownBy(() ->
-            controller.reauthenticate(transport, "Bearer controlled", subscription, request))
+    assertThatThrownBy(
+            () -> controller.reauthenticate(transport, "Bearer controlled", subscription, request))
         .isInstanceOfSatisfying(
             ResponseStatusException.class,
             failure -> assertThat(failure.getStatusCode().value()).isEqualTo(400));
@@ -262,6 +264,8 @@ class AccountHostingFirstInvoiceControllerTest {
 
   static Stream<Arguments> ownerFailures() {
     return Stream.of(
+        Arguments.of(mock(AccountAuthorityUnavailable.class), 503, "AUTH_UNAVAILABLE"),
+        Arguments.of(mock(AccountRestrictionRefused.class), 401, "AUTH_SESSION_REVOKED"),
         Arguments.of(
             new net.firedevops.firemud.accountservice.repository
                 .AccountPlatformRestrictionOperationRepository
@@ -400,22 +404,31 @@ class AccountHostingFirstInvoiceControllerTest {
     var service = mock(AccountHostingFirstInvoicePaymentService.class);
     var controller = new AccountHostingFirstInvoiceController(service);
     var transport = mock(HttpServletRequest.class);
-    var request =
-        new AccountHostingFirstInvoiceController.RenewalRequest(
-            UUID.randomUUID(),
-            UUID.randomUUID(),
-            3,
-            1L,
-            UUID.randomUUID(),
-            "sha256:" + "a".repeat(64),
-            false);
-    assertThatThrownBy(
-            () -> controller.renew(transport, "Bearer controlled", UUID.randomUUID(), request))
-        .isInstanceOf(ResponseStatusException.class);
+    UUID subscription = UUID.randomUUID();
+    assertThatThrownBy(() ->
+            controller.renew(transport, "Bearer controlled", subscription, renewalRequest(true)))
+        .isInstanceOfSatisfying(
+            ResponseStatusException.class,
+            failure -> assertThat(failure.getStatusCode().value()).isEqualTo(401));
+
     when(transport.isSecure()).thenReturn(true);
-    assertThatThrownBy(
-            () -> controller.renew(transport, "Bearer controlled", UUID.randomUUID(), request))
-        .isInstanceOf(ResponseStatusException.class);
+    assertThatThrownBy(() ->
+            controller.renew(transport, "Bearer controlled", subscription, renewalRequest(false)))
+        .isInstanceOfSatisfying(
+            ResponseStatusException.class,
+            failure -> assertThat(failure.getStatusCode().value()).isEqualTo(400));
     verifyNoInteractions(service);
+  }
+
+  private static AccountHostingFirstInvoiceController.RenewalRequest renewalRequest(
+      boolean acceptCharge) {
+    return new AccountHostingFirstInvoiceController.RenewalRequest(
+        UUID.randomUUID(),
+        UUID.randomUUID(),
+        3,
+        1L,
+        UUID.randomUUID(),
+        "sha256:" + "a".repeat(64),
+        acceptCharge);
   }
 }

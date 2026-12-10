@@ -91,7 +91,7 @@ public final class AccountControlUiRegistryReader {
       }
       RedisCommands<byte[], byte[]> commands = connection.sync();
       if (!REQUIRED_ACL_IDENTITY.equals(commands.aclWhoami())) {
-        throw denied();
+        throw new RegistryUnavailableException();
       }
       byte[] key = (TOKEN_KEY_PREFIX + tokenHash).getBytes(StandardCharsets.US_ASCII);
       byte[] exact = commands.get(key);
@@ -104,8 +104,8 @@ public final class AccountControlUiRegistryReader {
         throw denied();
       }
       return exact.clone();
-    } catch (RegistryRefusedException refused) {
-      throw refused;
+    } catch (RegistryRefusedException | RegistryUnavailableException classified) {
+      throw classified;
     } catch (RuntimeException unavailable) {
       throw new RegistryUnavailableException();
     }
