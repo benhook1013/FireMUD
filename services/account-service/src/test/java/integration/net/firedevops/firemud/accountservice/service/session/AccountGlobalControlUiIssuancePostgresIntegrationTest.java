@@ -85,8 +85,8 @@ class AccountGlobalControlUiIssuancePostgresIntegrationTest {
       try (var ignored =
           AccountControlUiOwnerSourcesFixture.withPeer(
               AccountControlUiOwnerSourcesFixture.CALLER)) {
-        abuse.awaitAdmissionWindowHeadroom();
         for (int attempt = 0; attempt < 2; attempt++) {
+          abuse.awaitAdmissionWindowHeadroom();
           assertThatThrownBy(() -> fixture.service.issueAccount(request))
               .isInstanceOf(
                   AccountPlatformRestrictionOperationRepository

@@ -138,7 +138,8 @@ class AccountCredentialAbuseRedisStoreTest {
 
   @Test
   void interruptedQueuedWaiterDoesNotPoisonConcurrentHolderOrNextRequest() throws Exception {
-    var fixture = new AsyncFixture();
+    // Keep the real lock budget independent of the observation and join watchdogs.
+    var fixture = new AsyncFixture(Duration.ofSeconds(8), Duration.ofSeconds(9));
     var store = fixture.store();
     var holderEntered = new CountDownLatch(1);
     var releaseHolder = new CountDownLatch(1);
@@ -405,8 +406,8 @@ class AccountCredentialAbuseRedisStoreTest {
     final AtomicInteger asyncAccesses = new AtomicInteger();
     final AtomicInteger cancellations = new AtomicInteger();
     final List<String> calls = new CopyOnWriteArrayList<>();
-    final AccountCredentialAbusePolicy policy = asyncPolicy();
-    final Instant now = policy.validFrom();
+    final AccountCredentialAbusePolicy policy;
+    final Instant now;
     final AccountCredentialAbuseService.Buckets buckets;
     final StatefulRedisConnection<byte[], byte[]> connection;
     final ClientOptions options = ClientOptions.builder().autoReconnect(false).build();
@@ -416,8 +417,14 @@ class AccountCredentialAbuseRedisStoreTest {
     int evaluations;
     String loadedSha;
 
-    @SuppressWarnings("unchecked")
     AsyncFixture() {
+      this(Duration.ofSeconds(2), Duration.ofSeconds(3));
+    }
+
+    @SuppressWarnings("unchecked")
+    AsyncFixture(Duration decisionTimeout, Duration maximumSignalSkew) {
+      policy = asyncPolicy(decisionTimeout, maximumSignalSkew);
+      now = policy.validFrom();
       try (var key = new AccountCredentialAbuseSubjectKeys.DigestKey("test-key", new byte[32])) {
         var keys = new AccountCredentialAbuseSubjectKeys(policy.scope(), key);
         long window = now.toEpochMilli() / policy.window().toMillis();
@@ -538,7 +545,8 @@ class AccountCredentialAbuseRedisStoreTest {
     }
   }
 
-  private static AccountCredentialAbusePolicy asyncPolicy() {
+  private static AccountCredentialAbusePolicy asyncPolicy(
+      Duration decisionTimeout, Duration maximumSignalSkew) {
     var p = AccountCredentialAbuseServiceTest.policy();
     return new AccountCredentialAbusePolicy(
         p.scope(),
@@ -552,8 +560,8 @@ class AccountCredentialAbuseRedisStoreTest {
         p.maximumBucketMemoryBytes(),
         p.maximumAdmissionsPerWindow(),
         p.maximumCounter(),
-        Duration.ofSeconds(2),
-        Duration.ofSeconds(3),
+        decisionTimeout,
+        maximumSignalSkew,
         p.maximumRetry(),
         p.unavailableRetry(),
         p.rules());

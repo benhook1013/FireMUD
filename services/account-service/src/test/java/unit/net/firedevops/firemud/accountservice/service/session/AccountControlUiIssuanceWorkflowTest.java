@@ -1055,10 +1055,12 @@ class AccountControlUiIssuanceWorkflowTest {
                 AccountCredentialAbuseService.Outcome.RETRY_LATER, Duration.ofMillis(1501), null));
     try (var ignored = f.withPeer(ISSUER)) {
       assertThatThrownBy(() -> f.service().issueAccount(f.accountRequest()))
-          .isInstanceOf(AccountCredentialAbuseRefusal.class)
-          .satisfies(error ->
-              assertThat(((AccountCredentialAbuseRefusal) error).retryAfterMillis())
-                  .isEqualTo(1501));
+          .isInstanceOfSatisfying(
+              AccountCredentialAbuseRefusal.class,
+              refusal -> {
+                assertThat(refusal.retryLater()).isTrue();
+                assertThat(refusal.retryAfterMillis()).isEqualTo(1501);
+              });
     }
     verifyNoInteractions(f.primary, f.authority, f.signers, f.registry);
     verify(f.abuse, never()).recordFailure(any());
