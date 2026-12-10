@@ -258,7 +258,7 @@ public final class AccountHostingFirstInvoiceController {
 
   public record BillingReauthenticationBinding(
       UUID originalRequestId,
-      long expectedRowVersion,
+      @JsonDeserialize(using = RowVersionDeserializer.class) long expectedRowVersion,
       @JsonDeserialize(using = AuthorizationVersionDeserializer.class)
           Long expectedAuthorizationVersion,
       String acceptedTupleDigest,
@@ -269,7 +269,7 @@ public final class AccountHostingFirstInvoiceController {
 
   public record ConfirmationRequest(
       UUID requestId,
-      long expectedRowVersion,
+      @JsonDeserialize(using = RowVersionDeserializer.class) long expectedRowVersion,
       UUID reauthenticationEvidenceId,
       String acceptedTupleDigest,
       @JsonDeserialize(using = LiteralConsentDeserializer.class) boolean acceptCharge) {}
@@ -299,6 +299,23 @@ public final class AccountHostingFirstInvoiceController {
     }
   }
 
+  public static final class RowVersionDeserializer extends ValueDeserializer<Long> {
+    @Override
+    public Long deserialize(JsonParser parser, DeserializationContext context) {
+      if (parser.currentToken() == JsonToken.VALUE_NUMBER_INT) {
+        long version = parser.getLongValue();
+        if (version > 0) return version;
+      }
+      return getNullValue(context);
+    }
+
+    @Override
+    public Long getNullValue(DeserializationContext context) {
+      return context.reportInputMismatch(
+          Long.class, "expectedRowVersion must be a positive JSON integer");
+    }
+  }
+
   public static final class AuthorizationVersionDeserializer extends ValueDeserializer<Long> {
     @Override
     public Long deserialize(JsonParser parser, DeserializationContext context) {
@@ -325,7 +342,7 @@ public final class AccountHostingFirstInvoiceController {
   public record RenewalRequest(
       UUID requestId,
       UUID authorizationRequestId,
-      long expectedRowVersion,
+      @JsonDeserialize(using = RowVersionDeserializer.class) long expectedRowVersion,
       @JsonDeserialize(using = AuthorizationVersionDeserializer.class)
           Long expectedAuthorizationVersion,
       UUID reauthenticationEvidenceId,
