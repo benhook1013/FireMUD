@@ -370,7 +370,8 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         var unsignedBytes = checkout.syntheticSignedSuccessAt(databaseTime).payload();
         var success = checkout.signWebhookPayload(unsignedBytes + "\n");
         var successEvent = JSON.readTree(success.payload());
-        assertThat(successEvent.path("created").asLong()).isGreaterThan(consentedAt.toEpochSecond());
+        assertThat(successEvent.path("created").asLong())
+            .isGreaterThan(consentedAt.toEpochSecond());
         String eventId = successEvent.path("id").asText();
         String inboxSql = "SELECT raw_payload FROM stripe_event_inbox WHERE provider_event_id = ?";
         assertThat(receiving.rawWebhook(unsignedBytes, success.signature()).statusCode())

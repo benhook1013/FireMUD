@@ -1007,15 +1007,14 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
                       otpRequest.callerContextId(),
                       new SourceContext("198.51.100.20"))))
           .isInstanceOf(AccountControlUiIssuanceService.IdempotencyConflictException.class);
-      assertThatThrownBy(
-              () ->
-                  issuance.issueAccount(
-                      new AccountControlUiIssuanceService.AccountSignInRequest(
-                          otpRequest.requestId(),
-                          otpRequest.email(),
-                          otpRequest.secret(),
-                          otpRequest.callerContextId(),
-                          new SourceContext("203.0.113.30"))))
+      assertThatThrownBy(() ->
+              issuance.issueAccount(
+                  new AccountControlUiIssuanceService.AccountSignInRequest(
+                      otpRequest.requestId(),
+                      otpRequest.email(),
+                      otpRequest.secret(),
+                      otpRequest.callerContextId(),
+                      new SourceContext("203.0.113.30"))))
           .isInstanceOf(AccountControlUiIssuanceService.IdempotencyConflictException.class);
       assertThat(f.<Integer>tx(() -> operations.countReplayFailures(otpOperation))).isEqualTo(5);
     }
