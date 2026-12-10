@@ -491,8 +491,8 @@ class AccountControlUiIssuanceWorkflowTest {
           return new byte[] {8};
         });
     if (expireAfterSealing && !failAfterCallback) {
-      when(fixture.operations.beginRecoveryFailure(prepared))
-          .thenReturn(fixture.storedAccount("FAILED", fixture.recoveryExpiry, null));
+      var failed = fixture.storedAccount("FAILED", fixture.recoveryExpiry, null);
+      when(fixture.operations.beginRecoveryFailure(prepared)).thenReturn(failed);
     }
     var authenticated = mock(AccountServiceImpl.ControlUiPrimaryIdentity.class);
     when(authenticated.accountId()).thenReturn(fixture.account);
