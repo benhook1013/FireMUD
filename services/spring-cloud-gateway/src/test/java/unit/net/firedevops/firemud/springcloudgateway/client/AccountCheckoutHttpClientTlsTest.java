@@ -94,6 +94,26 @@ class AccountCheckoutHttpClientTlsTest {
   }
 
   @Test
+  void bodylessInvoiceReadIgnoresAndDoesNotForwardContentType() throws Exception {
+    var captured = new AtomicReference<CapturedRequest>();
+    AtomicInteger requests = startServer(200, JSON_RESPONSE, captured);
+    client = newClient(pki.caCertificate(), server.port());
+    HttpHeaders headers = authorizationHeaders();
+    headers.setContentType(MediaType.APPLICATION_OCTET_STREAM);
+
+    var response =
+        client
+            .forward(HttpMethod.GET, SUBSCRIPTION_PATH, headers, new byte[0])
+            .block(Duration.ofSeconds(8));
+
+    assertThat(response).isNotNull();
+    assertThat(response.status()).isEqualTo(HttpStatus.OK);
+    assertThat(requests).hasValue(1);
+    assertThat(captured.get().contentType()).isNull();
+    assertThat(captured.get().body()).isEmpty();
+  }
+
+  @Test
   void refusesNonConcreteUpstreamJsonMediaType() throws Exception {
     var captured = new AtomicReference<CapturedRequest>();
     AtomicInteger requests = startServer(200, JSON_RESPONSE, captured, "application/*");
@@ -223,6 +243,26 @@ class AccountCheckoutHttpClientTlsTest {
             "Untrusted checkout HTTPS CA",
             new LoopbackMtlsTestPki.IdentitySpec("untrusted-server", ACCOUNT_WORKLOAD, true));
     client = newClient(otherPki.caCertificate(), server.port());
+
+    var response =
+        client
+            .forward(HttpMethod.GET, SUBSCRIPTION_PATH, authorizationHeaders(), new byte[0])
+            .block(Duration.ofSeconds(8));
+
+    assertThat(response).isNotNull();
+    assertThat(response.status()).isEqualTo(HttpStatus.BAD_GATEWAY);
+    assertThat(requests).hasValue(0);
+    assertThat(captured.get()).isNull();
+  }
+
+  @Test
+  void rejectsTrustedCertificateForDifferentConfiguredHttpsEndpoint() throws Exception {
+    // The fixture certificate names localhost and 127.0.0.1, not this second loopback IP.
+    String otherLoopback = "127.0.0.2";
+    var captured = new AtomicReference<CapturedRequest>();
+    AtomicInteger requests =
+        startServer(200, JSON_RESPONSE, captured, MediaType.APPLICATION_JSON_VALUE, otherLoopback);
+    client = newClient(pki.caCertificate(), server.port(), otherLoopback);
 
     var response =
         client
@@ -482,13 +522,23 @@ class AccountCheckoutHttpClientTlsTest {
       AtomicReference<CapturedRequest> captured,
       String contentType)
       throws Exception {
+    return startServer(status, responseBody, captured, contentType, "127.0.0.1");
+  }
+
+  private AtomicInteger startServer(
+      int status,
+      byte[] responseBody,
+      AtomicReference<CapturedRequest> captured,
+      String contentType,
+      String host)
+      throws Exception {
     Path cert = writeCertificate(temporaryDirectory.resolve("account-server.crt"));
     Path key = writePrivateKey(temporaryDirectory.resolve("account-server.key"));
     var sslContext = SslContextBuilder.forServer(cert.toFile(), key.toFile()).build();
     AtomicInteger requests = new AtomicInteger();
     server =
         HttpServer.create()
-            .host("127.0.0.1")
+            .host(host)
             .port(0)
             .secure(spec -> spec.sslContext(sslContext))
             .handle((request, response) ->
@@ -567,12 +617,17 @@ class AccountCheckoutHttpClientTlsTest {
 
   private AccountCheckoutHttpClient newClient(
       java.security.cert.X509Certificate caCertificate, int port) throws Exception {
+    return newClient(caCertificate, port, "127.0.0.1");
+  }
+
+  private AccountCheckoutHttpClient newClient(
+      java.security.cert.X509Certificate caCertificate, int port, String host) throws Exception {
     Path ca =
         writeCertificate(temporaryDirectory.resolve("client-ca-" + port + ".crt"), caCertificate);
     var properties = new AccountCheckoutReceivingProperties();
     properties.setEnabled(true);
     properties.setWorkloadNamespace("checkout-test");
-    properties.setAccountHttpsBaseUrl("https://127.0.0.1:" + port);
+    properties.setAccountHttpsBaseUrl("https://" + host + ":" + port);
     properties.setAccountCaCertPath(ca.toString());
     return AccountCheckoutHttpClient.create(properties);
   }

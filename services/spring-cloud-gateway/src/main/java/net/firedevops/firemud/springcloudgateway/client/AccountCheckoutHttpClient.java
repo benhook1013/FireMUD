@@ -136,11 +136,9 @@ public final class AccountCheckoutHttpClient {
         || (HttpMethod.POST.equals(method) && body.length == 0))
       return Mono.just(ForwardedResponse.badRequest());
 
-    String contentType = oneHeader(inboundHeaders, HttpHeaders.CONTENT_TYPE);
-    if (contentType != null && !isJsonContentType(contentType)) {
-      return Mono.just(ForwardedResponse.badRequest());
-    }
-    if (HttpMethod.POST.equals(method) && !isJsonContentType(contentType)) {
+    boolean post = HttpMethod.POST.equals(method);
+    String contentType = post ? oneHeader(inboundHeaders, HttpHeaders.CONTENT_TYPE) : null;
+    if (post && !isJsonContentType(contentType)) {
       return Mono.just(ForwardedResponse.badRequest());
     }
     String authorization = webhook ? null : oneHeader(inboundHeaders, HttpHeaders.AUTHORIZATION);
@@ -159,15 +157,16 @@ public final class AccountCheckoutHttpClient {
                 > 0
             ? TOTAL_TIMEOUT_CEILING
             : Duration.ofMillis((long) connectTimeoutMs + responseTimeoutMs);
-    return webClient
-        .method(method)
-        .uri(target)
-        .headers(outgoing -> {
-          if (contentType != null) outgoing.set(HttpHeaders.CONTENT_TYPE, contentType);
-          if (authorization != null) outgoing.set(HttpHeaders.AUTHORIZATION, authorization);
-          if (stripeSignature != null) outgoing.set("Stripe-Signature", stripeSignature);
-        })
-        .bodyValue(body)
+    var outbound =
+        webClient
+            .method(method)
+            .uri(target)
+            .headers(outgoing -> {
+              if (contentType != null) outgoing.set(HttpHeaders.CONTENT_TYPE, contentType);
+              if (authorization != null) outgoing.set(HttpHeaders.AUTHORIZATION, authorization);
+              if (stripeSignature != null) outgoing.set("Stripe-Signature", stripeSignature);
+            });
+    return (post ? outbound.bodyValue(body) : outbound)
         .exchangeToMono(response ->
             readResponse(
                 method,
