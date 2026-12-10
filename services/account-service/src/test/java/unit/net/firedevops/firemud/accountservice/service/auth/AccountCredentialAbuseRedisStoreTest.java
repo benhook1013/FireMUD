@@ -354,6 +354,7 @@ class AccountCredentialAbuseRedisStoreTest {
     assertThat(store.admit(fixture.policy, fixture.buckets, fixture.now)).isNull();
     assertThat(fixture.calls).hasSize(3);
     assertThat(fixture.cancellations.get()).isZero();
+    fixture.evaluations = 0; // The next operation starts again at its pressure-script position.
     assertThat(store.admit(fixture.policy, fixture.buckets, fixture.now)).isNotNull();
     assertThat(fixture.calls).hasSize(10);
   }

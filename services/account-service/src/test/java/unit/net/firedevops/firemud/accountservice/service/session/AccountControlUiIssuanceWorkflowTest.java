@@ -462,6 +462,7 @@ class AccountControlUiIssuanceWorkflowTest {
   void candidateBindingPreservesTypedDenialWithoutMaskingSignerFailure(
       boolean expireAfterSealing, boolean failAfterCallback) throws Exception {
     Fixture fixture = new Fixture(NOW.plusSeconds(60));
+    fixture.allowControlledAttempt();
     var now = new AtomicReference<>(NOW);
     var clock = mock(Clock.class);
     when(clock.instant()).thenAnswer(call -> now.get());
@@ -506,8 +507,11 @@ class AccountControlUiIssuanceWorkflowTest {
     var authenticated = mock(AccountServiceImpl.ControlUiPrimaryIdentity.class);
     when(authenticated.accountId()).thenReturn(fixture.account);
     when(fixture.primary.authenticateControlUiPrimaryIdentity(
-            "creator@example.test", "test-only-secret"))
-        .thenReturn(authenticated);
+            eq("creator@example.test"), eq("test-only-secret"), any(Runnable.class)))
+        .thenAnswer(call -> {
+          call.getArgument(2, Runnable.class).run();
+          return authenticated;
+        });
     var signed = signedObservation(spec.claims());
     when(fixture.actors.verifySigned("test-only-account-token")).thenReturn(signed);
 
