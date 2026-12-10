@@ -68,6 +68,13 @@ export default function HostingFirstInvoiceCheckout({
   const [statusOnly, setStatusOnly] = useState(false);
   const [renewing, setRenewing] = useState(false);
   const [closed, setClosed] = useState(false);
+  const checkoutHeading = useRef<HTMLHeadingElement>(null);
+  const focusCheckoutHeading = useRef(false);
+  useLayoutEffect(() => {
+    if (!focusCheckoutHeading.current) return;
+    focusCheckoutHeading.current = false;
+    checkoutHeading.current?.focus();
+  }, [closed]);
   const [now, setNow] = useState(Date.now);
   const attempt = useRef<Attempt | null>(null);
   const locked = useRef(false);
@@ -236,6 +243,7 @@ export default function HostingFirstInvoiceCheckout({
   function close() {
     if (locked.current) closedOperation.current = operation.current;
     operation.current += 1;
+    focusCheckoutHeading.current = true;
     setClosed(true);
     setSecret('');
     setEmail('');
@@ -355,11 +363,16 @@ export default function HostingFirstInvoiceCheckout({
         attempt.current = retained;
       }
       const preRowRenewal = retained.invoice.authorizationVersion === 0;
+      const retainedRequestId = retained.requestId;
       if (
-        latest.preRowOriginalRequestId !== null &&
-        latest.preRowOriginalRequestId !== retained.requestId
+        [latest.preRowOriginalRequestId, latest.confirmationRequestId].some(
+          (requestId) => requestId !== null && requestId !== retainedRequestId
+        )
       ) {
-        if (!retained.dispatched) attempt.current = null;
+        if (!retained.dispatched) {
+          attempt.current = null;
+          setUnresolvedReauthentication(null);
+        }
         setHeld(true);
         setRenewing(false);
         setAccepted(null);
@@ -513,8 +526,19 @@ export default function HostingFirstInvoiceCheckout({
       if (
         !active() &&
         !(mounted.current && attempt.current === retained && statusOnlyOutcome)
-      )
+      ) {
+        if (
+          mounted.current &&
+          closedOperation.current === currentOperation &&
+          attempt.current === retained &&
+          (handoff.status === 'processing' || handoff.status === 'succeeded')
+        ) {
+          // A closed checkout still needs the authoritative outcome, even when
+          // the original expiry has already stopped unpaid polling.
+          await query.refetch();
+        }
         return;
+      }
       if (handoff.status === 'AUTHORIZED_NOT_CONFIRMED') {
         setHeld(true);
         setRenewing(false);
@@ -631,26 +655,35 @@ export default function HostingFirstInvoiceCheckout({
         closedOperation.current === currentOperation &&
         submittedAttempt !== null &&
         attempt.current === submittedAttempt;
-      const staleRenewalProofAfterClose =
-        error instanceof FirstInvoiceError &&
-        error.status === 409 &&
+      const sameUndispatchedProof =
         awaitingReauthentication &&
-        mounted.current &&
-        closedOperation.current === currentOperation &&
-        reauthenticationAttempt !== null &&
-        reauthenticationAttempt.authorizationRequestId !== undefined &&
-        !reauthenticationAttempt.dispatched &&
-        attempt.current === reauthenticationAttempt;
-      const reauthenticationRefusalAfterClose =
-        error instanceof FirstInvoiceError &&
-        error.status === 401 &&
-        error.code === 'INVALID_CREDENTIALS' &&
-        awaitingReauthentication &&
-        mounted.current &&
-        closedOperation.current === currentOperation &&
         reauthenticationAttempt !== null &&
         !reauthenticationAttempt.dispatched &&
         attempt.current === reauthenticationAttempt;
+      const openingProofRetry =
+        sameUndispatchedProof &&
+        reauthenticationAttempt !== null &&
+        !reauthenticationAttempt.authorizationRequestId &&
+        unresolvedReauthentication?.requestId ===
+          reauthenticationAttempt.requestId &&
+        sameCharge(
+          unresolvedReauthentication.invoice,
+          reauthenticationAttempt.invoice
+        );
+      const definitiveProofRefusal =
+        error instanceof FirstInvoiceError &&
+        sameUndispatchedProof &&
+        ((error.status === 409 &&
+          (openingProofRetry ||
+            reauthenticationAttempt?.authorizationRequestId !== undefined)) ||
+          (error.status === 401 &&
+            ['INVALID_CREDENTIALS', 'AUTH_INVALID_CREDENTIALS'].includes(
+              error.code ?? ''
+            )));
+      const proofRefusalAfterClose =
+        definitiveProofRefusal &&
+        mounted.current &&
+        closedOperation.current === currentOperation;
       const unresolvedAfterClose =
         awaitingReauthentication &&
         locallyClosed() &&
@@ -662,8 +695,7 @@ export default function HostingFirstInvoiceCheckout({
       if (
         !active() &&
         !refusalAfterClose &&
-        !staleRenewalProofAfterClose &&
-        !reauthenticationRefusalAfterClose &&
+        !proofRefusalAfterClose &&
         !unresolvedAfterClose
       )
         return;
@@ -721,14 +753,17 @@ export default function HostingFirstInvoiceCheckout({
           setEvidenceReady(false);
         } else if (
           error.status === 409 &&
-          failedAttempt?.authorizationRequestId
+          (failedAttempt?.authorizationRequestId || openingProofRetry)
         ) {
           attempt.current = null;
+          setUnresolvedReauthentication(null);
           setHeld(true);
           setRenewing(false);
           setEvidenceReady(false);
           setMessage(
-            'Account refused this renewal. Check the invoice status and explicitly renew the current authorization.'
+            openingProofRetry
+              ? 'Account refused this exact authentication retry. Check Account status and explicitly renew the same operation if it is still available.'
+              : 'Account refused this renewal. Check the invoice status and explicitly renew the current authorization.'
           );
           await query.refetch();
           return;
@@ -764,7 +799,12 @@ export default function HostingFirstInvoiceCheckout({
   if (closed) {
     return (
       <Stack spacing={2}>
-        <Typography role="status">
+        <Typography
+          component="h2"
+          variant="body1"
+          tabIndex={-1}
+          ref={checkoutHeading}
+        >
           Checkout closed. Closing does not cancel a confirmation already sent.
         </Typography>
         {statusOnly && message && <Alert severity="warning">{message}</Alert>}
@@ -801,6 +841,7 @@ export default function HostingFirstInvoiceCheckout({
               setEvidenceReady(false);
               setAccepted(null);
             }
+            focusCheckoutHeading.current = true;
             setClosed(false);
           }}
         >
@@ -813,7 +854,12 @@ export default function HostingFirstInvoiceCheckout({
   return (
     <Box component="section" aria-label="Hosting first invoice checkout">
       <Stack spacing={2}>
-        <Typography variant="h5" component="h2">
+        <Typography
+          variant="h5"
+          component="h2"
+          tabIndex={-1}
+          ref={checkoutHeading}
+        >
           Hosting first invoice
         </Typography>
         {query.isPending && (
