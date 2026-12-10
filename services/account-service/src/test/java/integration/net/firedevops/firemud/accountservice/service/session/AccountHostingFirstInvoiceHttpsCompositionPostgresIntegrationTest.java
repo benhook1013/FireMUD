@@ -785,8 +785,9 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
             hosting
                 .dsl()
                 .fetchSingle(
-                    "SELECT raw_payload, payload_sha256, xmin::text AS retained_xmin FROM"
+                    "SELECT provider_event_id, verified_payment_intent::text AS payment_evidence, payload_sha256, xmin::text AS retained_xmin FROM"
                         + " stripe_event_inbox");
+        assertThat(immutableIntake.get("payment_evidence", String.class)).isNotBlank();
         var retryAt =
             hosting
                 .dsl()
@@ -809,7 +810,7 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                 hosting
                     .dsl()
                     .fetchSingle(
-                        "SELECT raw_payload, payload_sha256, xmin::text AS retained_xmin FROM"
+                        "SELECT provider_event_id, verified_payment_intent::text AS payment_evidence, payload_sha256, xmin::text AS retained_xmin FROM"
                             + " stripe_event_inbox"))
             .isEqualTo(immutableIntake);
         assertThat(hosting.firstInvoiceConfirmations()).isEqualTo(1);
@@ -876,8 +877,9 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
 
         var retainedEvent =
             dsl.fetchSingle(
-                "SELECT provider_event_id, raw_payload, payload_sha256, xmin::text AS retained_xmin"
+                "SELECT provider_event_id, verified_payment_intent::text AS payment_evidence, payload_sha256, xmin::text AS retained_xmin"
                     + " FROM stripe_event_inbox");
+        assertThat(retainedEvent.get("payment_evidence", String.class)).isNotBlank();
         var retainedEvidence =
             dsl.fetchSingle(
                 "SELECT request_id, provider_event_id, event_payload_digest, xmin::text AS"
@@ -927,7 +929,7 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
             .isEqualTo(2);
         assertThat(
                 dsl.fetchSingle(
-                    "SELECT provider_event_id, raw_payload, payload_sha256, xmin::text AS"
+                    "SELECT provider_event_id, verified_payment_intent::text AS payment_evidence, payload_sha256, xmin::text AS"
                         + " retained_xmin FROM stripe_event_inbox"))
             .isEqualTo(retainedEvent);
         assertThat(

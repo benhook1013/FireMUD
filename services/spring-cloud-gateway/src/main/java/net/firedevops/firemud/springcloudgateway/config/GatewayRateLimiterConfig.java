@@ -50,7 +50,9 @@ public class GatewayRateLimiterConfig {
     int replenishRate = parsePositiveInt(args.get(REPLENISH_RATE));
     long burstCapacity = parsePositiveLong(args.get(BURST_CAPACITY));
     int requestedTokens = parsePositiveInt(args.getOrDefault(REQUESTED_TOKENS, "1"));
-    if (requestedTokens > burstCapacity || burstCapacity > REDIS_MAX_EXACT_BURST) {
+    if (burstCapacity < replenishRate
+        || requestedTokens > burstCapacity
+        || burstCapacity > REDIS_MAX_EXACT_BURST) {
       throw invalidRateLimiterConfiguration();
     }
     // Match the installed Lua script: zero TTL skips persisting the bucket.

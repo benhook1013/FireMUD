@@ -291,6 +291,11 @@ class AccountHostingFirstInvoiceControllerTest {
         Arguments.of(
             new AccountAsymmetricJwtVerifier.VerificationException(), 401, "AUTH_SESSION_REVOKED"),
         Arguments.of(
+            new net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService
+                .AccountBearerCurrentnessRefused(),
+            401,
+            "AUTH_SESSION_REVOKED"),
+        Arguments.of(
             mock(
                 net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService
                     .OriginalAccountBearerTimeRefused.class),

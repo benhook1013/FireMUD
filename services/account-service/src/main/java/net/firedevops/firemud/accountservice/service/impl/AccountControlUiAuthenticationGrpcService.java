@@ -10,7 +10,7 @@ import net.firedevops.firemud.account.v1.AuthLoginRequest;
 import net.firedevops.firemud.account.v1.AuthLoginResponse;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountRestrictionRefused;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
-import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService.AccountBearerCurrentnessRefused;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService.OriginalAccountBearerTimeRefused;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiIssuanceService;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader.RegistryRefusedException;
@@ -23,16 +23,13 @@ public final class AccountControlUiAuthenticationGrpcService
     extends AccountControlUiAuthenticationServiceGrpc
         .AccountControlUiAuthenticationServiceImplBase {
   private final AccountControlUiIssuanceService issuance;
-  private final AccountControlUiActorService actors;
   private final String namespace;
   private final String gatewayPeer;
 
   public AccountControlUiAuthenticationGrpcService(
       AccountControlUiIssuanceService issuance,
-      AccountControlUiActorService actors,
       String namespace) {
     this.issuance = Objects.requireNonNull(issuance);
-    this.actors = Objects.requireNonNull(actors);
     if (!GrpcPeerIdentity.isValidNamespace(namespace))
       throw new IllegalArgumentException("Exact Account namespace required");
     this.namespace = namespace;
@@ -72,18 +69,18 @@ public final class AccountControlUiAuthenticationGrpcService
       byte[] compact = credential.compactBytes();
       try {
         String token = new String(compact, StandardCharsets.US_ASCII);
-        var actor = actors.authenticateAccount(token);
         response.onNext(
             AccountControlUiAuthenticationGrpcCodec.toResponse(
                 request,
                 new AccountControlUiAuthenticationGrpcCodec.Authenticated(
-                    actor.accountId(), token, credential.expiresAt().getEpochSecond())));
+                    credential.accountId(), token, credential.expiresAt().getEpochSecond())));
         response.onCompleted();
       } finally {
         Arrays.fill(compact, (byte) 0);
       }
     } catch (AuthenticationException
         | AccountControlUiIssuanceService.PermanentRecoveryDenialException
+        | AccountBearerCurrentnessRefused
         | RegistryRefusedException
         | AccountRestrictionRefused
         | OriginalAccountBearerTimeRefused

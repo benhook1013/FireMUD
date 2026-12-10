@@ -232,6 +232,9 @@ public final class AccountControlUiActorService {
         requireCurrentAccountClaims(current, signed.claims.claims());
       }
       if (!Arrays.equals(current.evidence(), stored.sources)) {
+        if (scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT) {
+          throw new AccountBearerCurrentnessRefused();
+        }
         throw denied();
       }
       var committed = operations.requireCommitted(stored);
@@ -380,7 +383,7 @@ public final class AccountControlUiActorService {
         || current.scopeKind() != AccountControlUiAuthority.ScopeKind.ACCOUNT
         || current.optionalTenantId().isPresent()
         || !Map.of().equals(current.scopedRoles())
-        || !Map.of().equals(current.membershipVersion())) throw denied();
+        || !Map.of().equals(current.membershipVersion())) throw new AccountBearerCurrentnessRefused();
     if (!Arrays.equals(
             AccountControlUiAuthority.canonical(current.authorityTuple()),
             AccountControlUiAuthority.canonical(claims.get("authorityTuple")))
@@ -394,7 +397,7 @@ public final class AccountControlUiActorService {
             AccountControlUiAuthority.canonical(current.globalRoles()),
             AccountControlUiAuthority.canonical(claims.getOrDefault("globalRoles", List.of())))
         || !Long.toString(current.issuanceFence())
-            .equals(String.valueOf(claims.get("issuanceFence")))) throw denied();
+            .equals(String.valueOf(claims.get("issuanceFence")))) throw new AccountBearerCurrentnessRefused();
   }
 
   /**
@@ -629,6 +632,15 @@ public final class AccountControlUiActorService {
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) {
       throw new IllegalStateException("Signature/registry/JWKS reads must precede owner SQL locks");
+    }
+  }
+
+  /** Exact presented Account authority no longer matches the retained credential. */
+  public static final class AccountBearerCurrentnessRefused extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    public AccountBearerCurrentnessRefused() {
+      super("Exact current authenticated Account bearer refused");
     }
   }
 

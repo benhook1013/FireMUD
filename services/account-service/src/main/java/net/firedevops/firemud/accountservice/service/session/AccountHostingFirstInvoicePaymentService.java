@@ -12,23 +12,32 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
-import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
+import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountRestrictionRefused;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.BearerExpiredBeforePost;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.Handoff;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.NoSendBeforePost;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.SignedPaymentRead;
+import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
-import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimBearerBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimTransportBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.LatePaidReplayObservationUnavailable;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.UnconsentedObservationExpired;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
+import net.firedevops.firemud.accountservice.repository.AccountPlatformRestrictionOperationRepository.RestrictionProjectionUnavailableException;
 import net.firedevops.firemud.accountservice.repository.StripeEventInboxRepository;
 import net.firedevops.firemud.accountservice.service.AccountHostingSubscriptionLifecycleService;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService.AccountBearerCurrentnessRefused;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader.RegistryRefusedException;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader.RegistryUnavailableException;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiSignerOwner.SignerSourceUnavailableException;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationException;
+import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationUnavailableException;
+import net.firedevops.firemud.common.security.AccountPublicJwksCache.SourceUnavailableException;
 import org.postgresql.util.PSQLException;
 import org.springframework.dao.TransientDataAccessException;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -316,16 +325,24 @@ public final class AccountHostingFirstInvoicePaymentService {
                   actor.accountId(),
                   AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
                   authorizationRequestId);
-              var consent =
-                  payments.renewAuthorization(
-                      actor.accountId(),
-                      requestId,
-                      authorizationRequestId,
-                      subscriptionId,
-                      expectedRowVersion,
-                      expectedAuthorizationVersion,
-                      acceptedTupleDigest,
-                      evidence);
+              AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch consent;
+              try {
+                consent =
+                    payments.renewAuthorization(
+                        actor.accountId(),
+                        requestId,
+                        authorizationRequestId,
+                        subscriptionId,
+                        expectedRowVersion,
+                        expectedAuthorizationVersion,
+                        acceptedTupleDigest,
+                        evidence);
+              } catch (SignedSuccessAlreadyRetained refused) {
+                // The intake lock may have outlasted the bearer. A current bearer still loses
+                // to the signed veto, so this owner transaction cannot retain consent.
+                requireCurrentCheckoutBearer(actor);
+                throw refused;
+              }
               // The owner transaction must not retain consent under a bearer that elapsed while
               // waiting for the billing locks.
               requireCurrentCheckoutBearer(actor);
@@ -373,7 +390,7 @@ public final class AccountHostingFirstInvoicePaymentService {
     outsideSql();
     // The provider callback may translate a same-claim billing refusal into a
     // no-send witness. Preserve the bearer failure for this invocation only.
-    var concurrentBearerRefusal = new AtomicReference<VerificationException>();
+    var concurrentBearerRefusal = new AtomicReference<RuntimeException>();
     try {
       Handoff handoff =
           provider.confirm(
@@ -442,7 +459,7 @@ public final class AccountHostingFirstInvoicePaymentService {
       String bearer,
       AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch dispatch,
       AccountHostingFirstInvoicePaymentRepository.CommandClaim claim,
-      AtomicReference<VerificationException> concurrentBearerRefusal) {
+      AtomicReference<RuntimeException> concurrentBearerRefusal) {
     var transportBudget = provider.confirmationTransportBudget();
     var authenticatedExpiry = new AtomicReference<Instant>();
     try {
@@ -470,7 +487,10 @@ public final class AccountHostingFirstInvoicePaymentService {
           });
     } catch (ClaimTransportBudgetRefused | ClaimBearerBudgetRefused exactRefusal) {
       throw exactRefusal;
-    } catch (IllegalStateException | VerificationException authorizationRefusal) {
+    } catch (IllegalStateException
+        | SourceUnavailableException
+        | VerificationException
+        | VerificationUnavailableException authorizationRefusal) {
       RuntimeException surfacedRefusal =
           authorizationRefusal
                   instanceof AccountControlUiActorService.OriginalAccountBearerTimeRefused
@@ -486,14 +506,15 @@ public final class AccountHostingFirstInvoicePaymentService {
                 payments.requireClaimTransportAvailable(
                     dispatch, claim, dispatch.invoice().ownerAccountId(), transportBudget));
         Instant bearerExpiresAt = authenticatedExpiry.get();
-        if (observedAt != null
+        if (!isAuthenticationRefusal(surfacedRefusal)
+            && observedAt != null
             && bearerExpiresAt != null
             && !observedAt.isBefore(bearerExpiresAt)) {
           surfacedRefusal = new VerificationException();
         }
       } catch (ClaimTransportBudgetRefused exactRefusal) {
-        if (surfacedRefusal instanceof VerificationException bearerRefusal) {
-          concurrentBearerRefusal.set(bearerRefusal);
+        if (isAuthenticationRefusal(surfacedRefusal)) {
+          concurrentBearerRefusal.set(surfacedRefusal);
         } else if (authenticatedExpiry.get() != null
             && !exactRefusal.observedAtFor(claim).isBefore(authenticatedExpiry.get())) {
           concurrentBearerRefusal.set(new VerificationException());
@@ -504,6 +525,18 @@ public final class AccountHostingFirstInvoicePaymentService {
       }
       throw surfacedRefusal;
     }
+  }
+
+  private static boolean isAuthenticationRefusal(RuntimeException failure) {
+    return failure instanceof AccountBearerCurrentnessRefused
+        || failure instanceof AccountRestrictionRefused
+        || failure instanceof RestrictionProjectionUnavailableException
+        || failure instanceof RegistryRefusedException
+        || failure instanceof RegistryUnavailableException
+        || failure instanceof SignerSourceUnavailableException
+        || failure instanceof SourceUnavailableException
+        || failure instanceof VerificationException
+        || failure instanceof VerificationUnavailableException;
   }
 
   private boolean retainOriginalNoSendObservation(NoSendBeforePost observation) {
