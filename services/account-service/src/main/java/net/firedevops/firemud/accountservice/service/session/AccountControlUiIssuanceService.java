@@ -161,15 +161,22 @@ public final class AccountControlUiIssuanceService {
               ? transaction.execute(ignored -> selectReplay(request, peer.uri(), exactRequest))
               : null;
       AccountCredentialAbuseService.Permit permit = null;
+      AccountCredentialAbuseRefusal admissionRefusal = null;
       if (initial == null && request.scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT) {
-        permit = admitNewAccountAttempt(request);
+        try {
+          permit = admitNewAccountAttempt(request);
+        } catch (AccountCredentialAbuseRefusal refusal) {
+          admissionRefusal = refusal;
+        }
       }
       final AccountCredentialAbuseService.Permit selectedPermit = permit;
+      final AccountCredentialAbuseRefusal selectedRefusal = admissionRefusal;
       if (initial == null)
         initial =
             transaction.execute(ignored -> {
               var replay = selectReplay(request, peer.uri(), exactRequest);
               if (replay != null) return replay;
+              if (selectedRefusal != null) throw selectedRefusal;
               if (request.scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT
                   && !credentialAbuse.isUsable(selectedPermit))
                 throw AccountCredentialAbuseRefusal.unavailable();

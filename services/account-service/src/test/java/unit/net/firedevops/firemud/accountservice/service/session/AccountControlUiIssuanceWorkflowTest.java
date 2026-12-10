@@ -966,7 +966,10 @@ class AccountControlUiIssuanceWorkflowTest {
     try (var ignored = f.withPeer(ISSUER)) {
       assertThatThrownBy(() -> f.service().issueAccount(f.accountRequest()))
           .isInstanceOf(AccountCredentialAbuseRefusal.class)
-          .hasMessage("AUTH_ABUSE_CONTROL_UNAVAILABLE");
+          .hasMessage("AUTH_ABUSE_CONTROL_UNAVAILABLE")
+          .satisfies(error ->
+              assertThat(((AccountCredentialAbuseRefusal) error).retryAfterMillis())
+                  .isEqualTo(2000L));
     }
     verify(f.transactions, never()).rollback(any());
   }
@@ -990,19 +993,33 @@ class AccountControlUiIssuanceWorkflowTest {
     verify(f.abuse, never()).recordFailure(any());
   }
 
-  @Test
-  void concurrentReplayWinnerIsRecheckedBeforePrimaryAndDoesNotSpendNewFailureBudget() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void concurrentReplayWinnerIsRecheckedBeforePrimaryAndDoesNotSpendNewFailureBudget(
+      boolean admissionUnavailable) {
     var f = new Fixture(NOW.plusSeconds(30));
     f.allowControlledAttempt();
+    var original = f.storedAccount("COMMITTED", f.recoveryExpiry, "original-account-token-hash");
+    var requestLockCount = new java.util.concurrent.atomic.AtomicInteger();
+    doAnswer(
+            call -> {
+              requestLockCount.incrementAndGet();
+              return null;
+            })
+        .when(f.operations)
+        .lockReplayRequest(f.requestId);
+    when(f.operations.findRequest(f.requestId))
+        .thenAnswer(call -> requestLockCount.get() >= 2 ? original : null);
+    when(f.operations.countReplayFailures(original)).thenReturn(5);
     when(f.abuse.admit(any(), anyString()))
         .thenAnswer(call -> {
           assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
-          var original = f.accountExisting();
-          when(f.operations.countReplayFailures(original)).thenReturn(5);
           return new AccountCredentialAbuseService.Decision(
-              AccountCredentialAbuseService.Outcome.ADMITTED,
+              admissionUnavailable
+                  ? AccountCredentialAbuseService.Outcome.UNAVAILABLE
+                  : AccountCredentialAbuseService.Outcome.ADMITTED,
               null,
-              mock(AccountCredentialAbuseService.Permit.class));
+              admissionUnavailable ? null : mock(AccountCredentialAbuseService.Permit.class));
         });
     try (var ignored = f.withPeer(ISSUER)) {
       assertThatThrownBy(() -> f.service().issueAccount(f.accountRequest()))

@@ -1428,7 +1428,15 @@ public class AccountServiceImpl implements AccountService {
       throw new IllegalStateException("Writable Account issuance transaction required");
     }
     Objects.requireNonNull(beforePrimaryCredentialVerification);
-    Account account = lockSelectedAccountForPrimaryAuthentication(email);
+    Account account;
+    try {
+      account = lockSelectedAccountForPrimaryAuthentication(email);
+    } catch (AuthenticationException denial) {
+      if (AuthenticationErrorCodes.INVALID_CREDENTIALS.equals(denial.getCode())) {
+        beforePrimaryCredentialVerification.run();
+      }
+      throw denial;
+    }
     PrimaryAuthentication result =
         authenticateAccountIdentity(
             account, secret, true, null, beforePrimaryCredentialVerification);
