@@ -329,6 +329,8 @@ interface LoginFormProps {
   onSignedIn: () => void;
 }
 
+const recoveryEmailNotEntered = Symbol('recovery email not entered');
+
 function AccountLoginForm({
   api,
   sessionStore,
@@ -387,21 +389,41 @@ function AccountLoginForm({
           : message;
   const locked = useRef(false);
   const submissionGeneration = useRef(0);
-  const recoverySecretRequestId = useRef<string | null>(null);
+  const recoverySecretRequestId = useRef<
+    string | typeof recoveryEmailNotEntered | null
+  >(null);
+  useEffect(
+    () =>
+      sessionStore.subscribe(() => {
+        if (
+          recoverySecretRequestId.current !== null &&
+          sessionStore.hasExpiredLoginRecovery()
+        )
+          setSecret('');
+      }),
+    [sessionStore]
+  );
+
+  useLayoutEffect(() => {
+    // Until the cleared value renders, an input or submit may still belong to
+    // the old draft. Keep its provenance until that render completes.
+    if (secret === '') recoverySecretRequestId.current = null;
+  }, [secret]);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (locked.current || busy || sessionStore.isLoginPending()) return;
+    const recoveryRequestId = recoverySecretRequestId.current;
     if (
-      recoverySecretRequestId.current !== null &&
-      !sessionStore.canRetrySignIn(email.trim())
+      recoveryRequestId === recoveryEmailNotEntered ||
+      (recoveryRequestId !== null &&
+        recoveryRequestId !==
+          sessionStore.getLoginRecoveryRequestId(email.trim()))
     ) {
-      recoverySecretRequestId.current = null;
       setSecret('');
       setSameRequestRecovery(true);
       return;
     }
-    const recoveryRequestId = recoverySecretRequestId.current;
     recoverySecretRequestId.current = null;
     const generation = ++submissionGeneration.current;
     locked.current = true;
@@ -496,15 +518,20 @@ function AccountLoginForm({
             const nextRecoveryId = sessionStore.getLoginRecoveryRequestId(
               nextEmail.trim()
             );
+            const currentRecoveryId = recoverySecretRequestId.current;
             if (
-              (recoverySecretRequestId.current !== null &&
-                recoverySecretRequestId.current !== nextRecoveryId) ||
+              secret &&
+              nextRecoveryId !== null &&
+              (currentRecoveryId === null ||
+                currentRecoveryId === recoveryEmailNotEntered)
+            ) {
+              recoverySecretRequestId.current = nextRecoveryId;
+            } else if (
+              (currentRecoveryId !== null &&
+                currentRecoveryId !== nextRecoveryId) ||
               (secret && sessionStore.hasExpiredLoginRecovery(nextEmail.trim()))
             ) {
-              recoverySecretRequestId.current = null;
               setSecret('');
-            } else if (secret && nextRecoveryId !== null) {
-              recoverySecretRequestId.current = nextRecoveryId;
             }
             sessionStore.discardExpiredLoginRecoveryIfEmailChanged(nextEmail);
             if (
@@ -530,11 +557,21 @@ function AccountLoginForm({
               setMessage('');
             }
             const value = event.target.value;
+            if (
+              recoverySecretRequestId.current !== null &&
+              sessionStore.hasExpiredLoginRecovery()
+            ) {
+              setSecret('');
+              return;
+            }
             recoverySecretRequestId.current =
               value === ''
                 ? null
                 : (recoverySecretRequestId.current ??
-                  sessionStore.getLoginRecoveryRequestId(email.trim()));
+                  sessionStore.getLoginRecoveryRequestId(email.trim()) ??
+                  (!email.trim() && sessionStore.canRetrySignIn()
+                    ? recoveryEmailNotEntered
+                    : null));
             setSecret(value);
           }}
           slotProps={{ htmlInput: { maxLength: 1024 } }}

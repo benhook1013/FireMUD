@@ -910,6 +910,34 @@ describe('memory-only control-ui session owner', () => {
     );
   });
 
+  it('does not dispatch the exact retry if recovery expires while notifying subscribers', async () => {
+    let elapsed = 0;
+    const store = makeStore({ monotonicNow: () => elapsed });
+    const login = vi
+      .fn<AccountControlUiApi['login']>()
+      .mockRejectedValueOnce(new AccountControlUiApiError(0));
+    const credentials = { email: 'owner@example.com', secret: 'fixture' };
+    await expect(store.signIn({ login }, credentials)).rejects.toMatchObject({
+      status: 0,
+    });
+    elapsed = 58_999;
+    const id = store.getLoginRecoveryRequestId(credentials.email);
+    expect(id).not.toBeNull();
+    const unsubscribe = store.subscribe(() => {
+      if (store.isLoginRecoveryPending()) elapsed = 59_000;
+    });
+    try {
+      await expect(
+        store.signIn({ login }, credentials, id)
+      ).rejects.toMatchObject({ code: 'LOGIN_RECOVERY_EXPIRED' });
+      expect(login).toHaveBeenCalledOnce();
+      expect(store.isLoginPending()).toBe(false);
+      expect(store.hasExpiredLoginRecovery(credentials.email)).toBe(true);
+    } finally {
+      unsubscribe();
+    }
+  });
+
   it('keeps the original recovery identity and refuses another form submit during a pending retry', async () => {
     const store = makeStore();
     const retryReply = deferred<ReturnType<typeof successfulLogin>>();
