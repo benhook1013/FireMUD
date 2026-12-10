@@ -161,6 +161,25 @@ afterEach(() => {
 });
 
 describe('App-owned first-invoice route', () => {
+  it('reads the latest pathname when navigation happens before listener registration', () => {
+    window.history.replaceState({}, '', '/');
+    const addListener = window.addEventListener.bind(window);
+    vi.spyOn(window, 'addEventListener').mockImplementation(
+      (type, listener, options) => {
+        if (type === 'popstate') {
+          window.history.replaceState({}, '', checkoutPath);
+          window.dispatchEvent(new PopStateEvent('popstate'));
+        }
+        addListener(type, listener, options);
+      }
+    );
+
+    render(<App />);
+
+    expect(screen.getByText(/Account checkout requires HTTPS/)).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Vite + React' })).toBeNull();
+  });
+
   it('explains the HTTPS requirement before showing an ordinary HTTP login form', () => {
     expect(window.location.protocol).toBe('http:');
     window.history.replaceState({}, '', checkoutPath);
