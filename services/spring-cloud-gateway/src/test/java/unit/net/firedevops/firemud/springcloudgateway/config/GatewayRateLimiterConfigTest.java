@@ -112,6 +112,28 @@ class GatewayRateLimiterConfigTest {
   }
 
   @Test
+  void requiresPositiveAndBoundedRedisBucketLifetime() {
+    GatewayProperties properties = new GatewayProperties();
+    properties.setDefaultFilters(List.of(limiter("3", "1")));
+    assertThatThrownBy(
+            () -> GatewayRateLimiterConfig.defaultRequestRateLimiterArguments(properties))
+        .isInstanceOf(IllegalStateException.class);
+    properties.setDefaultFilters(List.of(limiter("2", "2147483648")));
+    assertThatThrownBy(
+            () -> GatewayRateLimiterConfig.defaultRequestRateLimiterArguments(properties))
+        .isInstanceOf(IllegalStateException.class);
+
+    properties.setDefaultFilters(List.of(limiter("2", "1")));
+    assertThat(
+            GatewayRateLimiterConfig.defaultRequestRateLimiterArguments(properties).burstCapacity())
+        .isEqualTo(1);
+    properties.setDefaultFilters(List.of(limiter("2", Integer.toString(Integer.MAX_VALUE))));
+    assertThat(
+            GatewayRateLimiterConfig.defaultRequestRateLimiterArguments(properties).burstCapacity())
+        .isEqualTo(Integer.MAX_VALUE);
+  }
+
+  @Test
   void rejectsMissingDuplicateOrNonpositiveDefaultRateLimiterConfiguration() {
     GatewayProperties missing = new GatewayProperties();
     missing.setDefaultFilters(List.of());

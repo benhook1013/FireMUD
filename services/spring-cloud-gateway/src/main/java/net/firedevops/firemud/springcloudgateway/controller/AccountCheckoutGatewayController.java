@@ -1,10 +1,13 @@
 package net.firedevops.firemud.springcloudgateway.controller;
 
+import io.grpc.Deadline;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec.Authenticated;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec.Request;
@@ -116,8 +119,11 @@ public final class AccountCheckoutGatewayController {
           } catch (JacksonException | IllegalArgumentException malformed) {
             return Mono.just(jsonResponse(HttpStatus.BAD_REQUEST, errorJson("ERROR")));
           }
-          return Mono.fromCallable(() -> authenticationClient.login(request))
+          Duration budget = AccountControlUiAuthenticationClient.LOGIN_CALL_BUDGET;
+          Deadline deadline = Deadline.after(budget.toNanos(), TimeUnit.NANOSECONDS);
+          return Mono.fromCallable(() -> authenticationClient.login(request, deadline))
               .subscribeOn(Schedulers.boundedElastic())
+              .timeout(budget)
               .map(result -> {
                 if (result.outcome() == AccountControlUiAuthenticationGrpcCodec.Outcome.DENIED) {
                   return jsonResponse(HttpStatus.UNAUTHORIZED, errorJson("DENIED"));
@@ -143,6 +149,10 @@ public final class AccountCheckoutGatewayController {
               .onErrorResume(
                   AccountControlUiAuthenticationClient.AuthenticationConflictException.class,
                   conflict -> Mono.just(jsonResponse(HttpStatus.CONFLICT, errorJson("CONFLICT"))))
+              .onErrorResume(
+                  TimeoutException.class,
+                  expired ->
+                      Mono.just(jsonResponse(HttpStatus.SERVICE_UNAVAILABLE, errorJson("ERROR"))))
               .onErrorResume(
                   AccountControlUiAuthenticationClient.AuthenticationUnavailableException.class,
                   unavailable ->

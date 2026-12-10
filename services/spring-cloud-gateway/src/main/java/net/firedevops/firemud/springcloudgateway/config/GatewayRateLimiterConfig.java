@@ -24,6 +24,8 @@ public class GatewayRateLimiterConfig {
   private static final String REQUESTED_TOKENS = "redis-rate-limiter.requestedTokens";
   // Spring Cloud Gateway's Redis Lua limiter rejects values above the exact integer range.
   private static final long REDIS_MAX_EXACT_BURST = 9_007_199_254_740_991L;
+  // Cap persisted bucket lifetime to a positive signed 32-bit number of seconds.
+  private static final int MAX_BUCKET_TTL_SECONDS = Integer.MAX_VALUE;
 
   @Bean
   KeyResolver gatewayClientIpKeyResolver() {
@@ -49,6 +51,11 @@ public class GatewayRateLimiterConfig {
     long burstCapacity = parsePositiveLong(args.get(BURST_CAPACITY));
     int requestedTokens = parsePositiveInt(args.getOrDefault(REQUESTED_TOKENS, "1"));
     if (requestedTokens > burstCapacity || burstCapacity > REDIS_MAX_EXACT_BURST) {
+      throw invalidRateLimiterConfiguration();
+    }
+    // Match the installed Lua script: zero TTL skips persisting the bucket.
+    double ttlSeconds = Math.floor(((double) burstCapacity / replenishRate) * 2);
+    if (ttlSeconds < 1 || ttlSeconds > MAX_BUCKET_TTL_SECONDS) {
       throw invalidRateLimiterConfiguration();
     }
     return new DefaultRequestRateLimiterArguments(replenishRate, burstCapacity, requestedTokens);

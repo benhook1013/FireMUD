@@ -80,6 +80,23 @@ class AccountCheckoutReceivingConfigurationTest {
   }
 
   @Test
+  void rejectsRelaxedBooleanOptInWithoutRegisteringClients() {
+    for (String configured : new String[] {"yes", "1", "off", " true "}) {
+      try (var context = new AnnotationConfigApplicationContext()) {
+        context.getEnvironment().setActiveProfiles("isolated-checkout-receiving");
+        addProperties(context, Map.of("firemud.account.checkout-receiving.enabled", configured));
+        context.register(AccountCheckoutReceivingConfiguration.class);
+
+        Throwable failure = catchThrowable(context::refresh);
+
+        assertThat(failure).as("configured enabled: %s", configured).isNotNull();
+        assertThat(messageChain(failure))
+            .contains("Checkout receiving enabled must be true or false");
+      }
+    }
+  }
+
+  @Test
   void isolatedReceivingProfileCannotRunWithProductionProfile() {
     try (var context = new AnnotationConfigApplicationContext()) {
       context.getEnvironment().setActiveProfiles("isolated-checkout-receiving", "prod");
@@ -130,7 +147,7 @@ class AccountCheckoutReceivingConfigurationTest {
     var controller =
         new AccountCheckoutGatewayController(
             authenticationClient, checkoutClient, receivingProperties());
-    when(authenticationClient.login(any()))
+    when(authenticationClient.login(any(), any()))
         .thenThrow(
             new AccountControlUiAuthenticationClient.AuthenticationInvalidRequestException());
     String secret = "controlled-primary-secret";
@@ -172,7 +189,7 @@ class AccountCheckoutReceivingConfigurationTest {
     assertThat(new String(response.getBody(), StandardCharsets.UTF_8))
         .contains("\"status\":\"ERROR\"")
         .doesNotContain(secret);
-    verify(authenticationClient).login(any());
+    verify(authenticationClient).login(any(), any());
   }
 
   @Test

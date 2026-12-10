@@ -68,7 +68,7 @@ class AccountCheckoutGatewayControllerTest {
     var properties = properties();
     var controller = new AccountCheckoutGatewayController(authClient, checkoutClient, properties);
     properties.setWorkloadNamespace("changed-after-controller-construction");
-    when(authClient.login(any()))
+    when(authClient.login(any(), any()))
         .thenReturn(
             new AccountControlUiAuthenticationGrpcCodec.Result(
                 AccountControlUiAuthenticationGrpcCodec.Outcome.SUCCESS,
@@ -88,7 +88,7 @@ class AccountCheckoutGatewayControllerTest {
         .contains("\"expiresAt\":\"2030-03-17T17:46:40Z\"")
         .doesNotContain(SECRET);
     var requestCaptor = org.mockito.ArgumentCaptor.forClass(Request.class);
-    verify(authClient).login(requestCaptor.capture());
+    verify(authClient).login(requestCaptor.capture(), any());
     assertThat(requestCaptor.getValue().requestId()).isEqualTo(REQUEST_ID);
     assertThat(requestCaptor.getValue().callerContextId()).isEqualTo(CALLER_CONTEXT_ID);
     assertThat(requestCaptor.getValue().callerNamespace()).isEqualTo("checkout-test");
@@ -117,7 +117,7 @@ class AccountCheckoutGatewayControllerTest {
               .header("X-Proxy-Client-IP", "203.0.113.98")
               .body(loginJson());
       assertRefusedByHeaderTrustFilter(MockServerWebExchange.from(request), headers);
-      verify(authClient, never()).login(any());
+      verify(authClient, never()).login(any(), any());
       verifyNoCheckoutCalls(checkoutClient);
     }
   }
@@ -141,7 +141,7 @@ class AccountCheckoutGatewayControllerTest {
 
     assertRefusedByHeaderTrustFilter(
         MockServerWebExchange.from(request), new GatewayHeaderTrustProperties());
-    verify(authClient, never()).login(any());
+    verify(authClient, never()).login(any(), any());
     verifyNoCheckoutCalls(checkoutClient);
   }
 
@@ -161,7 +161,7 @@ class AccountCheckoutGatewayControllerTest {
     assertThat(response).isNotNull();
     assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
     assertThat(response.getHeaders().getCacheControl()).contains("no-store");
-    verify(authClient, never()).login(any());
+    verify(authClient, never()).login(any(), any());
     verifyNoCheckoutCalls(checkoutClient);
   }
 
@@ -170,7 +170,7 @@ class AccountCheckoutGatewayControllerTest {
     var authClient = mock(AccountControlUiAuthenticationClient.class);
     var checkoutClient = mock(AccountCheckoutHttpClient.class);
     var controller = new AccountCheckoutGatewayController(authClient, checkoutClient, properties());
-    when(authClient.login(any()))
+    when(authClient.login(any(), any()))
         .thenThrow(new AccountControlUiAuthenticationClient.AuthenticationConflictException());
 
     var response = controller.login(secureExchange("/api/account/auth/login", loginJson())).block();
@@ -193,14 +193,14 @@ class AccountCheckoutGatewayControllerTest {
         AccountControlUiAuthenticationClient.AuthenticationUnavailableException.class;
     var unavailableConstructor = unavailableType.getDeclaredConstructor();
     unavailableConstructor.setAccessible(true);
-    when(authClient.login(any())).thenThrow(unavailableConstructor.newInstance());
+    when(authClient.login(any(), any())).thenThrow(unavailableConstructor.newInstance());
 
     var response = controller.login(secureExchange("/api/account/auth/login", loginJson())).block();
 
     assertThat(response).isNotNull();
     assertThat(response.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
     assertThat(response.getHeaders().getCacheControl()).contains("no-store");
-    verify(authClient).login(any());
+    verify(authClient).login(any(), any());
     verifyNoCheckoutCalls(checkoutClient);
   }
 
@@ -247,7 +247,7 @@ class AccountCheckoutGatewayControllerTest {
 
     assertThat(oversized).isNotNull();
     assertThat(oversized.getStatusCode()).isEqualTo(HttpStatus.PAYLOAD_TOO_LARGE);
-    verify(authClient, never()).login(any());
+    verify(authClient, never()).login(any(), any());
     verifyNoCheckoutCalls(checkoutClient);
   }
 
@@ -262,7 +262,7 @@ class AccountCheckoutGatewayControllerTest {
 
     assertThat(response).isNotNull();
     assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
-    verify(authClient, never()).login(any());
+    verify(authClient, never()).login(any(), any());
     verifyNoCheckoutCalls(checkoutClient);
   }
 
@@ -324,7 +324,7 @@ class AccountCheckoutGatewayControllerTest {
     assertThat(sourceCancelled).isTrue();
     assertThat(((PooledDataBuffer) stalledBuffer).isAllocated()).isFalse();
     verifyNoCheckoutCalls(checkoutClient);
-    verify(authClient, never()).login(any());
+    verify(authClient, never()).login(any(), any());
   }
 
   @Test
@@ -369,7 +369,7 @@ class AccountCheckoutGatewayControllerTest {
             eq("/billing/hosting/subscriptions/" + SUBSCRIPTION_ID + "/first-invoice/confirm"),
             any(),
             any());
-    verify(authClient, never()).login(any());
+    verify(authClient, never()).login(any(), any());
   }
 
   @Test
@@ -408,7 +408,7 @@ class AccountCheckoutGatewayControllerTest {
     assertThat(forwardedBody.getValue()).containsExactly(payload);
     assertThat(forwardedHeaders.getValue().get("Stripe-Signature"))
         .containsExactly("t=123,v1=signature");
-    verify(authClient, never()).login(any());
+    verify(authClient, never()).login(any(), any());
   }
 
   @Test
