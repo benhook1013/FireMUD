@@ -70,7 +70,8 @@ class AccountCheckoutReceivingRateLimiterTest {
           assertThat(exchange.getResponse().getStatusCode()).isNull();
         })
         .thenAwait(Duration.ofMillis(1))
-        .verifyComplete();
+        .expectComplete()
+        .verify(Duration.ofSeconds(5));
     assertThat(cancelled).isTrue();
     assertThat(forwarded).isFalse();
     assertThat(exchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
@@ -98,7 +99,8 @@ class AccountCheckoutReceivingRateLimiterTest {
                       return Mono.empty();
                     }))
         .thenAwait(Duration.ofSeconds(2))
-        .verifyComplete();
+        .expectComplete()
+        .verify(Duration.ofSeconds(5));
     publisher.assertCancelled();
     publisher.emit(List.of(1L, 38L));
     assertThat(forwarded).isFalse();
