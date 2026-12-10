@@ -245,6 +245,9 @@ describe('owner first-invoice checkout', () => {
       name: 'Resume exact confirmation',
     });
     expect((retry as HTMLButtonElement).disabled).toBe(true);
+    expect(
+      screen.getByText(/Account may have saved your primary authentication/)
+    ).toBeTruthy();
     fireEvent.change(screen.getByLabelText('Primary authentication secret'), {
       target: { value: 'primary-secret' },
     });
@@ -1352,7 +1355,7 @@ describe('owner first-invoice checkout', () => {
     expect(client.confirm).not.toHaveBeenCalled();
   });
 
-  it('reports a preflight outage before sending any confirmation', async () => {
+  it('clears only the preflight outage after a successful Account status read', async () => {
     const { client } = setup();
     const authorize = await consent();
     client.read.mockRejectedValueOnce(new FirstInvoiceError(503));
@@ -1360,6 +1363,19 @@ describe('owner first-invoice checkout', () => {
     await screen.findByText(
       /Check Account status before authorizing. No new confirmation was sent/
     );
+    const status = screen.getByRole('button', { name: 'Check Account status' });
+    fireEvent.click(status);
+    await screen.findByText('in_existing');
+    expect(
+      screen.queryByText(/The latest Account status check failed/)
+    ).toBeNull();
+
+    client.read.mockRejectedValueOnce(new FirstInvoiceError(503));
+    fireEvent.click(status);
+    await screen.findByText(/The owner invoice is unavailable/);
+    expect(
+      screen.queryByText(/The latest Account status check failed/)
+    ).toBeNull();
     expect(client.reauthenticate).not.toHaveBeenCalled();
     expect(client.confirm).not.toHaveBeenCalled();
     expect(client.renew).not.toHaveBeenCalled();
