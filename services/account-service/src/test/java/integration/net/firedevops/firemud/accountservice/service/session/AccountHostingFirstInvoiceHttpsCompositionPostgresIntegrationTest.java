@@ -132,10 +132,10 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
       var dataSource = Objects.requireNonNull(first.sources().manager.getDataSource());
       var firstHosting =
           CanonicalHostingSubscriptionTestFixture.createAwaitingPayment(
-              dataSource, first.account());
+              dataSource, first.account(), temporary);
       var secondHosting =
           CanonicalHostingSubscriptionTestFixture.createAwaitingPayment(
-              dataSource, second.account());
+              dataSource, second.account(), temporary);
       var reauthentication =
           new AccountRecentReauthenticationService(
               first.sources().primary,
@@ -351,7 +351,9 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
       var issued = owners.issueCertifiedAccount(PASSWORD);
       var hosting =
           CanonicalHostingSubscriptionTestFixture.createAwaitingPayment(
-              Objects.requireNonNull(issued.sources().manager.getDataSource()), issued.account());
+              Objects.requireNonNull(issued.sources().manager.getDataSource()),
+              issued.account(),
+              temporary);
       var reauthentication =
           new AccountRecentReauthenticationService(
               issued.sources().primary,
@@ -769,7 +771,9 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
       var issued = owners.issueCertifiedAccount(PASSWORD);
       var hosting =
           CanonicalHostingSubscriptionTestFixture.createAwaitingPayment(
-              Objects.requireNonNull(issued.sources().manager.getDataSource()), issued.account());
+              Objects.requireNonNull(issued.sources().manager.getDataSource()),
+              issued.account(),
+              temporary);
       var confirmation = hosting.awaitFirstInvoice().authorize(PASSWORD);
       var payments =
           new AccountHostingFirstInvoicePaymentService(
@@ -877,7 +881,9 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
       var issued = owners.issueCertifiedAccount(PASSWORD);
       var hosting =
           CanonicalHostingSubscriptionTestFixture.createAwaitingPayment(
-              Objects.requireNonNull(issued.sources().manager.getDataSource()), issued.account());
+              Objects.requireNonNull(issued.sources().manager.getDataSource()),
+              issued.account(),
+              temporary);
       var reauthentication =
           new AccountRecentReauthenticationService(
               issued.sources().primary,

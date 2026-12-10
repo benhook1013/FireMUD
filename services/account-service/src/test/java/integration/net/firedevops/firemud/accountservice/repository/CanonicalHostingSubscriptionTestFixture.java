@@ -383,9 +383,9 @@ public final class CanonicalHostingSubscriptionTestFixture {
 
   /** Same isolated receiving namespace, selected before immutable tenant-source creation. */
   public static Fixture createAwaitingPayment(
-      DataSource source, Account account, String namespace) {
-    var fixture = createInternal(source, Objects.requireNonNull(account), namespace);
-    fixture.awaitFirstInvoice();
+      DataSource source, Account account, String namespace, Path checkoutDirectory) {
+    var fixture = createInternal(source, Objects.requireNonNull(account), namespace, null);
+    fixture.withCheckoutDirectory(checkoutDirectory).awaitFirstInvoice();
     fixture.providerStatus("incomplete");
     return fixture;
   }

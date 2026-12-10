@@ -166,7 +166,10 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
       var source = upstream.receivingSources();
       var hosting =
           CanonicalHostingSubscriptionTestFixture.createAwaitingPayment(
-              Objects.requireNonNull(source.manager.getDataSource()), account, NAMESPACE);
+              Objects.requireNonNull(source.manager.getDataSource()),
+              account,
+              NAMESPACE,
+              temporary);
       assertThat(
               source
                   .dsl
