@@ -1077,6 +1077,12 @@ class AccountControlUiIssuanceWorkflowTest {
           .when(dsl)
           .connection(any(org.jooq.ConnectionRunnable.class));
       when(dsl.fetchOne(anyString(), any(Object[].class))).thenAnswer(call -> ownerRow);
+      var lockTimeout = mock(Record.class);
+      when(lockTimeout.get(0, Integer.class)).thenReturn(0);
+      when(dsl.fetchSingle(
+              "SELECT setting::integer FROM pg_catalog.pg_settings"
+                  + " WHERE name = 'lock_timeout' AND unit = 'ms'"))
+          .thenReturn(lockTimeout);
       operations = Mockito.spy(new AccountControlUiIssuanceRepository(dsl));
       doAnswer(call -> 0).when(operations).countReplayFailures(any());
       doAnswer(call -> stored).when(operations).findRequest(requestId);
