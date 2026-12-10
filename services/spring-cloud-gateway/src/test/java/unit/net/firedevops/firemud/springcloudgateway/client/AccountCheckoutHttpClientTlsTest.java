@@ -186,7 +186,8 @@ class AccountCheckoutHttpClientTlsTest {
   @Test
   void preservesWebhookBytesAndForwardsOnlyContentTypeAndStripeSignature() throws Exception {
     var captured = new AtomicReference<CapturedRequest>();
-    AtomicInteger requests = startServer(202, JSON_RESPONSE, captured);
+    AtomicInteger requests =
+        startServer(200, "{\"state\":\"COMMITTED\"}".getBytes(StandardCharsets.UTF_8), captured);
     client = newClient(pki.caCertificate(), server.port());
     byte[] rawPayload = "{\n  \"id\": \"evt_123\"\n}\n".getBytes(StandardCharsets.UTF_8);
     HttpHeaders headers = new HttpHeaders();
@@ -201,7 +202,7 @@ class AccountCheckoutHttpClientTlsTest {
             .block(Duration.ofSeconds(8));
 
     assertThat(response).isNotNull();
-    assertThat(response.status()).isEqualTo(HttpStatus.ACCEPTED);
+    assertThat(response.status()).isEqualTo(HttpStatus.OK);
     assertThat(requests).hasValue(1);
     assertThat(captured.get().body()).isEqualTo(rawPayload);
     assertThat(captured.get().contentType()).startsWith("application/json");
@@ -320,6 +321,35 @@ class AccountCheckoutHttpClientTlsTest {
         Arguments.of(HttpMethod.POST, "/confirm", 502, "FIRST_INVOICE_PROVIDER_UNCERTAIN"),
         Arguments.of(HttpMethod.POST, "/renew", 502, "FIRST_INVOICE_PROVIDER_UNCERTAIN"),
         Arguments.of(HttpMethod.GET, "", 503, "AUTH_UNAVAILABLE"));
+  }
+
+  @ParameterizedTest
+  @MethodSource("nonterminalSuccessfulWebhookResponses")
+  void refusesUnexpectedWebhookSuccessWithoutRetry(int status, String rawBody) throws Exception {
+    var captured = new AtomicReference<CapturedRequest>();
+    AtomicInteger requests =
+        startServer(status, rawBody.getBytes(StandardCharsets.UTF_8), captured);
+    client = newClient(pki.caCertificate(), server.port());
+    HttpHeaders headers = new HttpHeaders();
+    headers.setContentType(MediaType.APPLICATION_JSON);
+    headers.set("Stripe-Signature", "t=123,v1=signature");
+    var response =
+        client
+            .forward(HttpMethod.POST, WEBHOOK_PATH, headers, "{}".getBytes(StandardCharsets.UTF_8))
+            .block(Duration.ofSeconds(8));
+    assertThat(response).isNotNull();
+    assertThat(response.status()).isEqualTo(HttpStatus.BAD_GATEWAY);
+    assertThat(response.body()).isEmpty();
+    assertThat(requests).hasValue(1);
+  }
+
+  private static Stream<Arguments> nonterminalSuccessfulWebhookResponses() {
+    return Stream.of(
+        Arguments.of(202, "{\"state\":\"COMMITTED\"}"),
+        Arguments.of(204, ""),
+        Arguments.of(200, ""),
+        Arguments.of(200, "{\"state\":\"RECONCILING\"}"),
+        Arguments.of(200, "{\"status\":\"OK\"}"));
   }
 
   @Test

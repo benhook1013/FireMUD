@@ -183,6 +183,14 @@ public final class AccountCheckoutHttpClient {
           .defaultIfEmpty(empty);
     }
     String contentType = oneHeader(headers, HttpHeaders.CONTENT_TYPE);
+    if (isWebhook(method, path)) {
+      if (status.value() != HttpStatus.OK.value() || !isJsonContentType(contentType)) {
+        return Mono.just(ForwardedResponse.gatewayError());
+      }
+      return responseBody
+          .map(AccountCheckoutHttpClient::terminalWebhookResponse)
+          .defaultIfEmpty(ForwardedResponse.gatewayError());
+    }
     if (status.value() == HttpStatus.NO_CONTENT.value()
         || status.value() == HttpStatus.RESET_CONTENT.value()) {
       return responseBody
@@ -193,6 +201,28 @@ public final class AccountCheckoutHttpClient {
     return responseBody
         .defaultIfEmpty(new byte[0])
         .map(body -> new ForwardedResponse(status, contentType, body));
+  }
+
+  private static ForwardedResponse terminalWebhookResponse(byte[] body) {
+    if (body.length == 0 || body.length > MAX_ERROR_RESPONSE_BYTES) {
+      return ForwardedResponse.gatewayError();
+    }
+    try {
+      JsonNode completion = ERROR_JSON.readTree(body);
+      if (completion == null || !completion.isObject()) return ForwardedResponse.gatewayError();
+      String state = completion.path("state").textValue();
+      if (!"COMMITTED".equals(state)
+          && !"CANCELED".equals(state)
+          && !"IGNORED".equals(state)
+          && !"OPERATOR_RECONCILIATION_REQUIRED".equals(state)) {
+        return ForwardedResponse.gatewayError();
+      }
+      byte[] safeBody =
+          ("{\"state\":\"" + state + "\"}").getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+      return new ForwardedResponse(HttpStatus.OK, MediaType.APPLICATION_JSON_VALUE, safeBody);
+    } catch (RuntimeException malformed) {
+      return ForwardedResponse.gatewayError();
+    }
   }
 
   private static ForwardedResponse closedErrorResponse(
