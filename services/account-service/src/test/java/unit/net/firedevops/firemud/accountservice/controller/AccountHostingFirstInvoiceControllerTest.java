@@ -139,6 +139,26 @@ class AccountHostingFirstInvoiceControllerTest {
   }
 
   @Test
+  void authorizationVersionIsAnExactJsonIntegerInBothRequestRecords() {
+    var mapper = new tools.jackson.databind.ObjectMapper();
+    var renewal = AccountHostingFirstInvoiceController.RenewalRequest.class;
+    var binding = AccountHostingFirstInvoiceController.BillingReauthenticationBinding.class;
+    var valid = mapper.createObjectNode().put("expectedAuthorizationVersion", 7L);
+    assertThat(
+            mapper
+                .treeToValue(valid.deepCopy().put("acceptCharge", true), renewal)
+                .expectedAuthorizationVersion())
+        .isEqualTo(7L);
+    assertThat(mapper.treeToValue(valid, binding).expectedAuthorizationVersion()).isEqualTo(7L);
+    var invalid = mapper.createObjectNode().put("expectedAuthorizationVersion", 1.5);
+    assertThatThrownBy(
+            () -> mapper.treeToValue(invalid.deepCopy().put("acceptCharge", true), renewal))
+        .hasMessageContaining("expectedAuthorizationVersion");
+    assertThatThrownBy(() -> mapper.treeToValue(invalid, binding))
+        .hasMessageContaining("expectedAuthorizationVersion");
+  }
+
+  @Test
   void authorizationVersionMustBePresentButMayBeExplicitlyZero() throws Exception {
     var service = mock(AccountHostingFirstInvoicePaymentService.class);
     var controller = new AccountHostingFirstInvoiceController(service);

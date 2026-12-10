@@ -1747,10 +1747,16 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"0, 1, true, false", "1, 0, true, false", "1, 1, false, false",
-    "0, 1, true, true", "0, 0, true, true"})
+  @CsvSource({
+    "0, 1, true, false",
+    "1, 0, true, false",
+    "1, 1, false, false",
+    "0, 1, true, true",
+    "0, 0, true, true"
+  })
   void secretHandoffRequiresCurrentBearerAndInvoiceAfterDisclosureTransaction(
-      long invoiceExpiryOffset, long bearerExpiryOffset, boolean expired, boolean databaseRefuses) throws Exception {
+      long invoiceExpiryOffset, long bearerExpiryOffset, boolean expired, boolean databaseRefuses)
+      throws Exception {
     UUID account = UUID.randomUUID(),
         subscription = UUID.randomUUID(),
         requestId = UUID.randomUUID(),
@@ -1797,16 +1803,23 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         .when(payments)
         .validateHandoffAuthorization(dispatch, account, proof);
     var billingExpired = mock(AccountHostingFirstInvoicePaymentRepository.HandoffExpired.class);
-    var originalBearerExpired = mock(AccountControlUiActorService.OriginalAccountBearerTimeRefused.class);
+    var originalBearerExpired =
+        mock(AccountControlUiActorService.OriginalAccountBearerTimeRefused.class);
     if (databaseRefuses) {
-      doAnswer(call -> {
-        now.set(transactionReturnedAt);
-        throw billingExpired;
-      }).when(payments).requireUnexpiredHandoff(dispatch);
-      doAnswer(call -> {
-        if (!now.get().isBefore(bearerExpiry)) throw originalBearerExpired;
-        return null;
-      }).when(actors).requireCurrentOriginalToken(actor);
+      doAnswer(
+              call -> {
+                now.set(transactionReturnedAt);
+                throw billingExpired;
+              })
+          .when(payments)
+          .requireUnexpiredHandoff(dispatch);
+      doAnswer(
+              call -> {
+                if (!now.get().isBefore(bearerExpiry)) throw originalBearerExpired;
+                return null;
+              })
+          .when(actors)
+          .requireCurrentOriginalToken(actor);
     }
     var checkout =
         new AccountHostingFirstInvoicePaymentService(
