@@ -200,9 +200,10 @@ describe('memory-only control-ui session owner', () => {
     });
     expect(store.getSession()).not.toBeNull();
 
+    const countBeforeExpiry = clearQueryCache.mock.calls.length;
     vi.advanceTimersByTime(60_001);
     expect(store.getSession()).toBeNull();
-    expect(clearQueryCache).toHaveBeenCalled();
+    expect(clearQueryCache).toHaveBeenCalledTimes(countBeforeExpiry + 1);
 
     const secondStore = makeStore({ clearQueryCache });
     await secondStore.signIn(loginApi(), {
@@ -215,13 +216,15 @@ describe('memory-only control-ui session owner', () => {
     expect(clearQueryCache.mock.calls.length).toBe(countBeforeSignOut + 1);
   });
 
-  it('rearms expiry when the wall clock rolls back before the timer fires', async () => {
+  it('clears the session at its elapsed deadline despite a wall-clock rollback', async () => {
     const initialTime = 1_700_000_000_000;
     let now = initialTime;
+    let elapsed = 0;
     vi.useFakeTimers({ now: initialTime });
     const clearQueryCache = vi.fn();
     const store = makeStore({
       now: () => now,
+      monotonicNow: () => elapsed,
       clearQueryCache,
     });
     await store.signIn(
@@ -231,13 +234,13 @@ describe('memory-only control-ui session owner', () => {
     const clearQueryCacheCalls = clearQueryCache.mock.calls.length;
 
     now = initialTime - 100_000;
-    vi.advanceTimersByTime(60_000);
-
+    elapsed = 59_999;
+    vi.advanceTimersByTime(59_999);
     expect(store.getSession()).not.toBeNull();
-    expect(clearQueryCache.mock.calls.length).toBe(clearQueryCacheCalls);
+    expect(clearQueryCache).toHaveBeenCalledTimes(clearQueryCacheCalls);
 
-    now = initialTime + 60_000;
-    vi.advanceTimersByTime(160_000);
+    elapsed += 1;
+    vi.advanceTimersByTime(1);
 
     expect(store.getSession()).toBeNull();
     expect(clearQueryCache.mock.calls.length).toBe(clearQueryCacheCalls + 1);

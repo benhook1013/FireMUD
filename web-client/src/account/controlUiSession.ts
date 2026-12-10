@@ -280,6 +280,7 @@ export class ControlUiSessionStore {
   private loginRecovery: LoginRecovery | null = null;
   private expiredLoginRecoveryEmailKey: string | null = null;
   private loginRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
+  private monotonicExpiry = 0;
   private expiryTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: ControlUiSessionOptions) {
@@ -524,7 +525,9 @@ export class ControlUiSessionStore {
         throw new ControlUiSessionError('SESSION_REPLACED');
       }
 
-      const expiry = checkedLoginResult(result, this.now());
+      const observedAt = this.now();
+      const expiry = checkedLoginResult(result, observedAt);
+      const monotonicExpiry = this.monotonicNow() + (expiry - observedAt);
       const identity = this.idFactory();
       if (!uuid.test(identity))
         throw new ControlUiSessionError('INVALID_RESPONSE');
@@ -535,6 +538,7 @@ export class ControlUiSessionStore {
       });
       this.snapshot = next;
       this.bearer = result.authToken;
+      this.monotonicExpiry = monotonicExpiry;
       this.scheduleExpiry(next.identity, revision, expiry);
       this.loginController = null;
       this.emitSessionChange();
@@ -634,7 +638,11 @@ export class ControlUiSessionStore {
 
   private hasObservedExpiry(session: ControlUiSessionView): boolean {
     if (this.expiredIdentity === session.identity) return true;
-    if (this.now() < Date.parse(session.expiresAt)) return false;
+    if (
+      this.now() < Date.parse(session.expiresAt) &&
+      this.monotonicNow() < this.monotonicExpiry
+    )
+      return false;
     this.expiredIdentity = session.identity;
     return true;
   }
@@ -660,6 +668,7 @@ export class ControlUiSessionStore {
     this.clearExpiryTimer();
     this.snapshot = null;
     this.expiredIdentity = null;
+    this.monotonicExpiry = 0;
     this.bearer = null;
     return this.revision;
   }
@@ -701,7 +710,13 @@ export class ControlUiSessionStore {
         this.expiryTimer = null;
         this.expireIfCurrent(identity, revision);
       },
-      Math.max(0, expiry - this.now())
+      Math.max(
+        0,
+        Math.min(
+          expiry - this.now(),
+          this.monotonicExpiry - this.monotonicNow()
+        )
+      )
     );
   }
 
