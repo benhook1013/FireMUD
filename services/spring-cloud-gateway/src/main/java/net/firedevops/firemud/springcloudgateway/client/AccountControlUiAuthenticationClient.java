@@ -75,14 +75,8 @@ public final class AccountControlUiAuthenticationClient
           withPublishedInitializedStub(
               "Account authentication stub is unavailable",
               stub -> stub.withDeadline(deadline).authLogin(wireRequest));
-    } catch (StatusRuntimeException unavailable) {
-      if (unavailable.getStatus().getCode() == Status.Code.ALREADY_EXISTS) {
-        throw new AuthenticationConflictException();
-      }
-      if (unavailable.getStatus().getCode() == Status.Code.INVALID_ARGUMENT) {
-        throw new AuthenticationInvalidRequestException();
-      }
-      throw new AuthenticationUnavailableException();
+    } catch (StatusRuntimeException rejected) {
+      throw authenticationRpcFailure(rejected.getStatus().getCode());
     } catch (IllegalArgumentException malformed) {
       throw new IllegalStateException("Account authentication response was invalid");
     } catch (IllegalStateException unavailable) {
@@ -93,6 +87,16 @@ public final class AccountControlUiAuthenticationClient
     } catch (IllegalArgumentException malformed) {
       throw new IllegalStateException("Account authentication response was invalid");
     }
+  }
+
+  static RuntimeException authenticationRpcFailure(Status.Code code) {
+    return switch (code) {
+      case ALREADY_EXISTS -> new AuthenticationConflictException();
+      case INVALID_ARGUMENT -> new AuthenticationInvalidRequestException();
+      case UNIMPLEMENTED ->
+          new IllegalStateException("Account authentication RPC is unimplemented");
+      default -> new AuthenticationUnavailableException();
+    };
   }
 
   @Override

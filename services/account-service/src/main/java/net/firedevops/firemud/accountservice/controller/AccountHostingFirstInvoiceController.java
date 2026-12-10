@@ -9,6 +9,7 @@ import java.util.UUID;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountRestrictionRefused;
 import net.firedevops.firemud.accountservice.repository.AccountPlatformRestrictionOperationRepository.RestrictionProjectionUnavailableException;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService.OriginalAccountBearerTimeRefused;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader;
 import net.firedevops.firemud.accountservice.service.session.AccountHostingFirstInvoicePaymentService;
@@ -170,6 +171,7 @@ public final class AccountHostingFirstInvoiceController {
 
   @ExceptionHandler({
     net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationException.class,
+    AccountControlUiActorService.AccountBearerCurrentnessRefused.class,
     OriginalAccountBearerTimeRefused.class,
     AccountRestrictionRefused.class,
     AccountControlUiRegistryReader.RegistryRefusedException.class

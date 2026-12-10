@@ -349,7 +349,7 @@ public final class AccountControlUiIssuanceService {
           }
         }
         return new IssuedCredential(
-            credential, committed.stored.expiresAt, committed.stored.recoveryExpiry);
+            credential, committed.stored.accountId, committed.stored.expiresAt, committed.stored.recoveryExpiry);
       } finally {
         Arrays.fill(credential, (byte) 0);
       }
@@ -654,12 +654,18 @@ public final class AccountControlUiIssuanceService {
 
   public static final class IssuedCredential implements AutoCloseable {
     private final byte[] bytes;
+    private final UUID accountId;
     private final Instant expiresAt, recoveryExpiresAt;
 
-    private IssuedCredential(byte[] bytes, Instant expiresAt, Instant recoveryExpiresAt) {
+    private IssuedCredential(byte[] bytes, UUID accountId, Instant expiresAt, Instant recoveryExpiresAt) {
       this.bytes = bytes.clone();
+      this.accountId = Objects.requireNonNull(accountId);
       this.expiresAt = expiresAt;
       this.recoveryExpiresAt = recoveryExpiresAt;
+    }
+
+    public UUID accountId() {
+      return accountId;
     }
 
     public byte[] compactBytes() {

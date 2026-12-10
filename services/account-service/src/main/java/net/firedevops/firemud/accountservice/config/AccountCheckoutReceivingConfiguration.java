@@ -292,10 +292,8 @@ public class AccountCheckoutReceivingConfiguration {
 
   @Bean
   AccountControlUiAuthenticationGrpcService accountCheckoutAuthenticationGrpcService(
-      AccountControlUiIssuanceService issuance,
-      AccountControlUiActorService actors,
-      AccountCheckoutReceivingProperties properties) {
-    return new AccountControlUiAuthenticationGrpcService(issuance, actors, properties.namespace());
+      AccountControlUiIssuanceService issuance, AccountCheckoutReceivingProperties properties) {
+    return new AccountControlUiAuthenticationGrpcService(issuance, properties.namespace());
   }
 
   @Bean

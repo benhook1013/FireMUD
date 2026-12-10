@@ -124,6 +124,10 @@ class GatewayRateLimiterConfigTest {
         .isInstanceOf(IllegalStateException.class);
 
     properties.setDefaultFilters(List.of(limiter("2", "1")));
+    assertThatThrownBy(
+            () -> GatewayRateLimiterConfig.defaultRequestRateLimiterArguments(properties))
+        .isInstanceOf(IllegalStateException.class);
+    properties.setDefaultFilters(List.of(limiter("1", "1")));
     assertThat(
             GatewayRateLimiterConfig.defaultRequestRateLimiterArguments(properties).burstCapacity())
         .isEqualTo(1);
