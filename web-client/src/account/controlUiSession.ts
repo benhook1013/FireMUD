@@ -189,7 +189,9 @@ function validateOwnerRequest(
   }
   if (
     method === 'POST' &&
-    (typeof init.body !== 'string' || init.body.length > maxOwnerRequestBytes)
+    (typeof init.body !== 'string' ||
+      init.body.length > maxOwnerRequestBytes ||
+      new TextEncoder().encode(init.body).byteLength > maxOwnerRequestBytes)
   ) {
     throw new ControlUiSessionError('REQUEST_FAILED');
   }
@@ -556,6 +558,9 @@ export class ControlUiSessionStore {
       this.loginController = null;
       this.pendingLoginRecovery = null;
       this.emitSessionChange();
+      if (this.revision !== revision || this.snapshot !== next) {
+        throw new ControlUiSessionError('SESSION_REPLACED');
+      }
       return next;
     } catch (error) {
       if (
@@ -567,11 +572,17 @@ export class ControlUiSessionStore {
       }
       this.loginController = null;
       this.pendingLoginRecovery = null;
+      const observedFailureAt = this.monotonicNow();
+      if (retry !== null && observedFailureAt >= expiresAt) {
+        this.expiredLoginRecoveryEmailKey = accountEmailKey(retry.email);
+        this.emitChange();
+        throw new ControlUiSessionError('LOGIN_RECOVERY_EXPIRED');
+      }
       const recoverable =
         !(error instanceof AccountControlUiApiError) ||
         error.uncertain ||
         (retry !== null && (error.status === 409 || error.status === 429));
-      if (recoverable && this.monotonicNow() < expiresAt) {
+      if (recoverable && observedFailureAt < expiresAt) {
         this.loginRecovery = {
           requestId: request.requestId,
           callerContextId: request.callerContextId,
@@ -589,10 +600,6 @@ export class ControlUiSessionStore {
           Math.max(0, expiresAt - this.monotonicNow())
         );
         this.emitChange();
-      } else if (recoverable && retry !== null) {
-        this.expiredLoginRecoveryEmailKey = accountEmailKey(retry.email);
-        this.emitChange();
-        throw new ControlUiSessionError('LOGIN_RECOVERY_EXPIRED');
       } else if (retry !== null) {
         this.emitChange();
       }
@@ -711,10 +718,13 @@ export class ControlUiSessionStore {
     this.bearer = null;
     // Abort and subscriptions may synchronously start a different transition.
     // Publish the complete replacement first and never adopt their revision.
-    if (hadSession) this.emitSessionChange();
-    else if (hadRecovery) this.emitChange();
-    previousLogin?.abort();
-    for (const request of previousRequests) request.abort();
+    try {
+      if (hadSession) this.emitSessionChange();
+      else if (hadRecovery) this.emitChange();
+    } finally {
+      previousLogin?.abort();
+      for (const request of previousRequests) request.abort();
+    }
     return revision;
   }
 

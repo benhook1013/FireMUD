@@ -327,6 +327,76 @@ describe('owner first-invoice checkout', () => {
     expect(stripe.handleNextAction).toHaveBeenCalledOnce();
   });
 
+  it('clears the Stripe prompt and refreshes status when the same action settles after close', async () => {
+    const { client, stripe } = setup();
+    const stripeReply =
+      deferred<Awaited<ReturnType<HostingStripe['handleNextAction']>>>();
+    stripe.handleNextAction.mockReturnValue(stripeReply.promise);
+    fireEvent.click(await consent());
+    await waitFor(() => expect(stripe.handleNextAction).toHaveBeenCalledOnce());
+    await screen.findByText(/Complete the Stripe authentication prompt/);
+    fireEvent.click(screen.getByRole('button', { name: 'Close checkout' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Reopen status' }));
+    const reads = client.read.mock.calls.length;
+    await act(async () => {
+      stripeReply.resolve({
+        error: { type: 'api_error', message: 'private fixture' },
+      });
+      await stripeReply.promise;
+    });
+    await screen.findByText(
+      /Stripe authentication ended. Check Account status/
+    );
+    await waitFor(() => expect(client.read).toHaveBeenCalledTimes(reads + 1));
+    expect(
+      screen.queryByText(/Complete the Stripe authentication prompt/)
+    ).toBeNull();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(stripe.handleNextAction).toHaveBeenCalledOnce();
+    expect(client.renew).not.toHaveBeenCalled();
+  });
+
+  it('keeps the exact opening proof retry after local close and response loss', async () => {
+    const { client, setCurrent } = setup();
+    let refuse!: (error: FirstInvoiceError) => void;
+    client.reauthenticate.mockReturnValueOnce(
+      new Promise((_, reject) => {
+        refuse = reject;
+      })
+    );
+    fireEvent.click(await consent());
+    await waitFor(() => expect(client.reauthenticate).toHaveBeenCalledOnce());
+    const prior = client.reauthenticate.mock.calls[0][1];
+    fireEvent.click(screen.getByRole('button', { name: 'Close checkout' }));
+    setCurrent({
+      ...initial,
+      preRowOriginalRequestId: prior.confirmationRequestId,
+    });
+    await act(async () => {
+      refuse(new FirstInvoiceError(0));
+    });
+    const reopen = screen.getByRole<HTMLButtonElement>('button', {
+      name: 'Resume checkout',
+    });
+    await waitFor(() => expect(reopen.disabled).toBe(false));
+    fireEvent.click(reopen);
+    await screen.findByText(
+      /Account may have saved your primary authentication/
+    );
+    expect(client.confirm).not.toHaveBeenCalled();
+    expect(
+      (
+        screen.getByLabelText(
+          'Primary authentication secret'
+        ) as HTMLInputElement
+      ).value
+    ).toBe('');
+    fireEvent.click(await consent());
+    await waitFor(() => expect(client.confirm).toHaveBeenCalledOnce());
+    expect(client.reauthenticate.mock.calls[1][1]).toEqual(prior);
+    expect(client.renew).not.toHaveBeenCalled();
+  });
+
   it('holds a closed confirmation when the same Account attempt rejects stale evidence', async () => {
     const { client, stripe, setCurrent } = setup();
     let refuse!: (error: FirstInvoiceError) => void;

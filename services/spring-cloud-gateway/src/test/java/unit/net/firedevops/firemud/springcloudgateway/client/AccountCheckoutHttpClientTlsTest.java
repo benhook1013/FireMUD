@@ -360,6 +360,46 @@ class AccountCheckoutHttpClientTlsTest {
     assertThat(requests).hasValue(1);
   }
 
+  @Test
+  void lostReauthenticationDenialBodyIsTemporaryRatherThanBearerRejection() throws Exception {
+    Path cert = writeCertificate(temporaryDirectory.resolve("account-server.crt"));
+    Path key = writePrivateKey(temporaryDirectory.resolve("account-server.key"));
+    var sslContext = SslContextBuilder.forServer(cert.toFile(), key.toFile()).build();
+    server =
+        HttpServer.create()
+            .host("127.0.0.1")
+            .port(0)
+            .secure(spec -> spec.sslContext(sslContext))
+            .handle((request, response) ->
+                request
+                    .receive()
+                    .then(
+                        response
+                            .status(401)
+                            .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                            .header(HttpHeaders.CONTENT_LENGTH, "64")
+                            .header(HttpHeaders.CONNECTION, "close")
+                            .sendString(Mono.just("{"))
+                            .then()))
+            .bindNow(Duration.ofSeconds(5));
+    client = newClient(pki.caCertificate(), server.port());
+    HttpHeaders headers = authorizationHeaders();
+    headers.setContentType(MediaType.APPLICATION_JSON);
+
+    var result =
+        client
+            .forward(
+                HttpMethod.POST,
+                SUBSCRIPTION_PATH + "/reauthenticate",
+                headers,
+                "{}".getBytes(StandardCharsets.UTF_8))
+            .block(Duration.ofSeconds(8));
+
+    assertThat(result).isNotNull();
+    assertThat(result.status()).isEqualTo(HttpStatus.BAD_GATEWAY);
+    assertThat(result.body()).isEmpty();
+  }
+
   private static Stream<Arguments> reauthenticationCredentialDenials() {
     return Stream.of(Arguments.of("AUTH_INVALID_CREDENTIALS"), Arguments.of("INVALID_CREDENTIALS"));
   }

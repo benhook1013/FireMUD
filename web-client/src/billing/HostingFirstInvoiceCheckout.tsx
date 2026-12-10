@@ -246,6 +246,11 @@ export default function HostingFirstInvoiceCheckout({
     let preflightCompleted = false;
     let awaitingReauthentication = false;
     let submittedAttempt: Attempt | null = null;
+    let reauthenticationAttempt: Attempt | null = null;
+    const locallyClosed = () =>
+      mounted.current &&
+      closedOperation.current !== null &&
+      closedOperation.current >= currentOperation;
     setSecret('');
     setMessage('Checking the current Account invoice before confirmation.');
 
@@ -368,6 +373,7 @@ export default function HostingFirstInvoiceCheckout({
           'Verifying your primary authentication for this exact charge.'
         );
         awaitingReauthentication = true;
+        reauthenticationAttempt = retained;
         const proof = await client
           .reauthenticate(subscriptionId, {
             requestId: retained.reauthenticationRequestId,
@@ -528,9 +534,25 @@ export default function HostingFirstInvoiceCheckout({
         );
         // The server already confirmed this exact intent. Never confirm/create another.
         setStripeActionPending(true);
-        const result = await loadedStripe.handleNextAction({
-          clientSecret: handoff.clientSecret,
-        });
+        const clientSecret = handoff.clientSecret;
+        const result = await (async () => {
+          try {
+            return await loadedStripe.handleNextAction({
+              clientSecret,
+            });
+          } finally {
+            if (!active() && locallyClosed() && attempt.current === retained) {
+              setHeld(true);
+              setRenewing(false);
+              setEvidenceReady(false);
+              setAccepted(null);
+              setMessage(
+                'Stripe authentication ended. Check Account status for this same invoice.'
+              );
+              await query.refetch();
+            }
+          }
+        })();
         if (!active()) return;
         setMessage(
           result.error
@@ -552,7 +574,15 @@ export default function HostingFirstInvoiceCheckout({
         closedOperation.current === currentOperation &&
         submittedAttempt !== null &&
         attempt.current === submittedAttempt;
-      if (!active() && !refusalAfterClose) return;
+      const unresolvedAfterClose =
+        awaitingReauthentication &&
+        locallyClosed() &&
+        reauthenticationAttempt !== null &&
+        !reauthenticationAttempt.dispatched &&
+        attempt.current === reauthenticationAttempt &&
+        (!(error instanceof FirstInvoiceError) ||
+          ![401, 403, 409, 410].includes(error.status));
+      if (!active() && !refusalAfterClose && !unresolvedAfterClose) return;
       if (
         error instanceof FirstInvoiceError &&
         [401, 403].includes(error.status)
@@ -635,6 +665,7 @@ export default function HostingFirstInvoiceCheckout({
             ? 'Account may have saved your primary authentication. To retry, re-enter the same secret or code. If you no longer have it, check Account status and explicitly renew the original operation if available.'
             : 'The result is unknown. Check Account status or retry this same confirmation. Do not start another payment.'
         );
+        if (unresolvedAfterClose) await query.refetch();
       }
     } finally {
       credentials.email = '';
