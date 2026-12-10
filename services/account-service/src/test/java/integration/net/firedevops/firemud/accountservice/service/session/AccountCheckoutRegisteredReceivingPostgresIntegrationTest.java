@@ -361,14 +361,19 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
                     .path("state")
                     .asText())
             .isEqualTo("COMMITTED");
+        // Gateway intentionally returns only terminal state, never the internal request ID.
+        String receiptSql =
+            "SELECT request_id, xmin::text AS row_xmin FROM subscription_first_invoice_completions"
+                + " WHERE subscription_id = ?";
+        var exactCompletion =
+            source.dsl.fetchSingle(receiptSql, hosting.creation().subscriptionId());
+        assertThat(exactCompletion.get("request_id", UUID.class)).isEqualTo(confirmation);
         var replayCompletion = receiving.rawWebhook(success.payload(), success.signature());
         assertThat(replayCompletion.statusCode()).isEqualTo(200);
-        UUID completedRequest =
-            UUID.fromString(JSON.readTree(completion.body()).path("requestId").asText());
-        assertThat(completedRequest).isEqualTo(confirmation);
-        var replayBody = JSON.readTree(replayCompletion.body());
-        assertThat(replayBody.path("state").asText()).isEqualTo("COMMITTED");
-        assertThat(replayBody.path("requestId").asText()).isEqualTo(completedRequest.toString());
+        assertThat(JSON.readTree(replayCompletion.body()))
+            .isEqualTo(JSON.readTree("{\"state\":\"COMMITTED\"}"));
+        assertThat(source.dsl.fetchSingle(receiptSql, hosting.creation().subscriptionId()))
+            .isEqualTo(exactCompletion);
         assertThat(
                 source
                     .dsl
