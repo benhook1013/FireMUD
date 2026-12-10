@@ -359,6 +359,7 @@ function AccountLoginForm({
         ? expiredSignInInstruction
         : message;
   const locked = useRef(false);
+  const submissionGeneration = useRef(0);
   const recoverySecretRequestId = useRef<string | null>(null);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -375,6 +376,7 @@ function AccountLoginForm({
     }
     const recoveryRequestId = recoverySecretRequestId.current;
     recoverySecretRequestId.current = null;
+    const generation = ++submissionGeneration.current;
     locked.current = true;
     setBusy(true);
     setMessage('');
@@ -388,8 +390,9 @@ function AccountLoginForm({
     try {
       sessionStore.discardLoginRecoveryIfEmailChanged(credentials.email);
       await sessionStore.signIn(api, credentials, recoveryRequestId);
-      onSignedIn();
+      if (generation === submissionGeneration.current) onSignedIn();
     } catch (error) {
+      if (generation !== submissionGeneration.current) return;
       if (
         error instanceof ControlUiSessionError &&
         error.code === 'SESSION_REPLACED'
@@ -419,8 +422,10 @@ function AccountLoginForm({
       }
     } finally {
       credentials.secret = '';
-      locked.current = false;
-      setBusy(false);
+      if (generation === submissionGeneration.current) {
+        locked.current = false;
+        setBusy(false);
+      }
     }
   }
 
@@ -510,6 +515,9 @@ function AccountLoginForm({
             disabled={busy && !recoveryPending}
             onClick={() => {
               if ((locked.current || busy) && !recoveryPending) return;
+              submissionGeneration.current += 1;
+              locked.current = false;
+              setBusy(false);
               sessionStore.discardLoginRecovery();
               setSameRequestRecovery(false);
               recoverySecretRequestId.current = null;

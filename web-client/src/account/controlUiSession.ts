@@ -9,6 +9,7 @@ import {
 import {
   authenticationErrorCode,
   registerGuardedAuthenticationErrorCode,
+  type ControlUiOwnerResponse,
 } from '../api/hostingFirstInvoice';
 
 export interface ControlUiSessionView {
@@ -60,11 +61,13 @@ const maxOwnerRequestBytes = 16 * 1024;
 const maxOwnerResponseBytes = 64 * 1024;
 // Account rounds issuance down to whole seconds before adding 60 seconds.
 const loginRecoveryWindowMs = 59_000;
+// The Account bearer lasts 300 seconds from a whole-second issuance instant.
+const maximumElapsedSessionMs = 299_000;
 
 type LoginRecovery = Pick<
   AccountControlUiLoginRequest,
   'requestId' | 'callerContextId' | 'email'
-> & { expiresAt: number };
+> & { expiresAt: number; startedAt: number };
 
 function secureOrigin(value: string): URL {
   let parsed: URL;
@@ -228,29 +231,22 @@ function validateOwnerRequest(
 function guardedJsonResponse(
   status: number,
   bytes: Uint8Array,
-  assertCurrent: () => void,
-  contentType: string
-): Response {
+  assertCurrent: () => void
+): ControlUiOwnerResponse {
+  // The body and alternate body readers never cross the session boundary.
   const body = new ArrayBuffer(bytes.byteLength);
   new Uint8Array(body).set(bytes);
-  const response = new Response(body, {
+  const response = new Response(body);
+  return Object.freeze({
     status,
-    headers: {
-      'Content-Type': contentType,
-      'Cache-Control': 'no-store',
-    },
-  });
-  const json = response.json.bind(response);
-  Object.defineProperty(response, 'json', {
-    configurable: false,
-    value: async () => {
+    ok: status >= 200 && status < 300,
+    json: async () => {
       assertCurrent();
-      const value = await json();
+      const value = await response.json();
       assertCurrent();
       return value;
     },
   });
-  return response;
 }
 
 /**
@@ -314,7 +310,7 @@ export class ControlUiSessionStore {
   readonly authenticatedRequest = async (
     input: URL,
     init: RequestInit
-  ): Promise<Response> => {
+  ): Promise<ControlUiOwnerResponse> => {
     let target: URL;
     let origin: URL;
     let method: string;
@@ -398,7 +394,7 @@ export class ControlUiSessionStore {
 
       const headers = new Headers(init.headers);
       headers.set('Authorization', `Bearer ${bearer}`);
-      const receive = async (): Promise<Response> => {
+      const receive = async (): Promise<ControlUiOwnerResponse> => {
         let response: Response;
         try {
           response = await this.fetchImpl(target, {
@@ -442,8 +438,7 @@ export class ControlUiSessionStore {
           const boundedResponse = guardedJsonResponse(
             response.status,
             bytes,
-            assertCurrent,
-            response.headers.get('content-type') ?? 'application/json'
+            assertCurrent
           );
           const credentialCode = await authenticationErrorCode(boundedResponse);
           assertCurrent();
@@ -455,7 +450,6 @@ export class ControlUiSessionStore {
             });
             return boundedResponse;
           }
-          discardResponse(boundedResponse);
           this.requests.delete(controller);
           this.clearIfCurrent(session.identity, revision);
           throw new ControlUiSessionError('AUTH_REJECTED');
@@ -468,10 +462,11 @@ export class ControlUiSessionStore {
         }
         if (!response.ok) {
           discardResponse(response);
-          return new Response(null, {
-            status: response.status,
-            headers: { 'Cache-Control': 'no-store' },
-          });
+          return guardedJsonResponse(
+            response.status,
+            new Uint8Array(),
+            assertCurrent
+          );
         }
         if (response.status !== 200) {
           discardResponse(response);
@@ -481,12 +476,7 @@ export class ControlUiSessionStore {
         const bytes = await readBoundedBytes(response, controller.signal);
         assertCurrent();
         assertWithinDeadline();
-        return guardedJsonResponse(
-          response.status,
-          bytes,
-          assertCurrent,
-          response.headers.get('content-type') ?? 'application/json'
-        );
+        return guardedJsonResponse(response.status, bytes, assertCurrent);
       };
 
       return await Promise.race([interrupted, receive()]);
@@ -512,8 +502,8 @@ export class ControlUiSessionStore {
       throw new ControlUiSessionError('LOGIN_RECOVERY_EXPIRED');
     }
     // Account starts its recovery window at issuance, which follows the initial submission.
-    const expiresAt =
-      retry?.expiresAt ?? this.monotonicNow() + loginRecoveryWindowMs;
+    const startedAt = retry?.startedAt ?? this.monotonicNow();
+    const expiresAt = retry?.expiresAt ?? startedAt + loginRecoveryWindowMs;
     const controller = new AbortController();
     const revision = this.beginReplacement(controller, retry);
     const request: AccountControlUiLoginRequest = {
@@ -542,7 +532,13 @@ export class ControlUiSessionStore {
 
       const observedAt = this.now();
       const expiry = checkedLoginResult(result, observedAt);
-      const monotonicExpiry = this.monotonicNow() + (expiry - observedAt);
+      const observedElapsed = this.monotonicNow();
+      const monotonicExpiry = Math.min(
+        observedElapsed + (expiry - observedAt),
+        startedAt + maximumElapsedSessionMs
+      );
+      if (monotonicExpiry <= observedElapsed)
+        throw new ControlUiSessionError('INVALID_RESPONSE');
       const identity = this.idFactory();
       if (!uuid.test(identity))
         throw new ControlUiSessionError('INVALID_RESPONSE');
@@ -588,6 +584,7 @@ export class ControlUiSessionStore {
           callerContextId: request.callerContextId,
           email: request.email,
           expiresAt,
+          startedAt,
         };
         this.loginRecoveryTimer = setTimeout(
           () => {
@@ -600,6 +597,10 @@ export class ControlUiSessionStore {
           Math.max(0, expiresAt - this.monotonicNow())
         );
         this.emitChange();
+      } else if (recoverable) {
+        this.expiredLoginRecoveryEmailKey = accountEmailKey(request.email);
+        this.emitChange();
+        throw new ControlUiSessionError('LOGIN_RECOVERY_EXPIRED');
       } else if (retry !== null) {
         this.emitChange();
       }
@@ -789,7 +790,13 @@ export class ControlUiSessionStore {
   }
 
   private emitChange(): void {
-    for (const listener of this.listeners) listener();
+    for (const listener of this.listeners) {
+      try {
+        listener();
+      } catch {
+        // A UI subscriber cannot strand an authority transition or its peers.
+      }
+    }
   }
 }
 

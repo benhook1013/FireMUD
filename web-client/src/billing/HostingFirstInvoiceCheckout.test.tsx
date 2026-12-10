@@ -397,6 +397,82 @@ describe('owner first-invoice checkout', () => {
     expect(client.renew).not.toHaveBeenCalled();
   });
 
+  it('hides the Stripe instruction while Account is reconciling, before and after Stripe settles', async () => {
+    const { client, stripe, setCurrent } = setup();
+    const reply =
+      deferred<Awaited<ReturnType<HostingStripe['handleNextAction']>>>();
+    stripe.handleNextAction.mockReturnValue(reply.promise);
+    fireEvent.click(await consent());
+    await screen.findByText(/Complete the Stripe authentication prompt/);
+    setCurrent({
+      ...initial,
+      state: 'RECONCILING',
+      authorizationVersion: 1,
+      confirmationRequestId: client.confirm.mock.calls[0][2].requestId,
+    });
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Check Account status' })
+    );
+    await screen.findByText(/Account is reconciling this payment/);
+    expect(
+      screen.queryByText(/Complete the Stripe authentication prompt/)
+    ).toBeNull();
+    await act(async () => {
+      reply.resolve({ error: { type: 'api_error' } });
+      await reply.promise;
+    });
+    expect(
+      screen.queryByText(/Complete the Stripe authentication prompt/)
+    ).toBeNull();
+    expect(
+      screen.getByText(/Account is reconciling this payment/)
+    ).toBeTruthy();
+  });
+
+  it.each([2, 3])(
+    'binds a delayed version-2 handoff to the authorization Account still exposes (observed %s)',
+    async (authorizationVersion) => {
+      const requestId = '44444444-4444-4444-8444-444444444444';
+      const original = {
+        ...initial,
+        confirmationRequestId: requestId,
+        authorizationVersion: 1,
+      };
+      const { client, stripe, setCurrent } = setup(original);
+      const reply = deferred<{ status: string; clientSecret: string }>();
+      client.renew.mockReturnValueOnce(reply.promise);
+      fireEvent.click(
+        await screen.findByRole('button', { name: 'Renew exact authorization' })
+      );
+      fireEvent.click(await consent());
+      await waitFor(() => expect(client.renew).toHaveBeenCalledOnce());
+      expect(client.renew.mock.calls[0][2]).toMatchObject({
+        requestId,
+        expectedAuthorizationVersion: 1,
+      });
+      setCurrent({ ...original, authorizationVersion });
+      const check = screen.getByRole<HTMLButtonElement>('button', {
+        name: 'Check Account status',
+      });
+      fireEvent.click(check);
+      await waitFor(() => expect(client.read).toHaveBeenCalledTimes(3));
+      await waitFor(() => expect(check.disabled).toBe(false));
+      await act(async () => {
+        reply.resolve({ status: 'requires_action', clientSecret: 'fixture' });
+        await reply.promise;
+      });
+      if (authorizationVersion === 2) {
+        await waitFor(() =>
+          expect(stripe.handleNextAction).toHaveBeenCalledOnce()
+        );
+      } else {
+        await screen.findByText(/Account authorization changed/);
+        expect(stripe.handleNextAction).not.toHaveBeenCalled();
+      }
+      expect(client.renew).toHaveBeenCalledOnce();
+    }
+  );
+
   it('holds a closed confirmation when the same Account attempt rejects stale evidence', async () => {
     const { client, stripe, setCurrent } = setup();
     let refuse!: (error: FirstInvoiceError) => void;
@@ -713,7 +789,7 @@ describe('owner first-invoice checkout', () => {
   });
 
   it('retries an ambiguous confirmation with exactly the same IDs, tuple, and evidence', async () => {
-    const { client } = setup();
+    const { client, setCurrent } = setup();
     client.confirm
       .mockRejectedValueOnce(new Error('private provider response'))
       .mockResolvedValueOnce({ status: 'processing', clientSecret: null });
@@ -721,12 +797,18 @@ describe('owner first-invoice checkout', () => {
     await screen.findByText(
       'The result is unknown. Check Account status or retry this same confirmation. Do not start another payment.'
     );
+    setCurrent({
+      ...initial,
+      confirmationRequestId: client.confirm.mock.calls[0][2].requestId,
+      authorizationVersion: 1,
+    });
     fireEvent.click(
       screen.getByRole('button', { name: 'Resume exact confirmation' })
     );
     await waitFor(() => expect(client.confirm).toHaveBeenCalledTimes(2));
     expect(client.confirm.mock.calls[1]).toEqual(client.confirm.mock.calls[0]);
     expect(client.reauthenticate).toHaveBeenCalledOnce();
+    expect(client.renew).not.toHaveBeenCalled();
     expect(document.body.textContent).not.toContain(
       'private provider response'
     );

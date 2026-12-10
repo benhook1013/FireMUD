@@ -390,6 +390,87 @@ describe('memory-only control-ui session owner', () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
+  it('caps a skewed local session at the original elapsed issuance attempt, even after an exact retry', async () => {
+    let elapsed = 0;
+    const wall = Date.now();
+    const store = makeStore({ now: () => wall, monotonicNow: () => elapsed });
+    const login = vi
+      .fn<AccountControlUiApi['login']>()
+      .mockRejectedValueOnce(new AccountControlUiApiError(0))
+      .mockResolvedValueOnce(
+        successfulLogin(new Date(wall + 15 * 60_000).toISOString())
+      );
+    const credentials = { email: 'owner@example.com', secret: 'fixture' };
+    await expect(store.signIn({ login }, credentials)).rejects.toMatchObject({
+      status: 0,
+    });
+    elapsed = 30_000;
+    await store.signIn(
+      { login },
+      credentials,
+      store.getLoginRecoveryRequestId(credentials.email)
+    );
+    expect(login.mock.calls[0][0].requestId).toBe(
+      login.mock.calls[1][0].requestId
+    );
+    elapsed = 298_999;
+    expect(store.getSession()).not.toBeNull();
+    elapsed = 299_000;
+    expect(store.getSession()).toBeNull();
+  });
+
+  it('marks a late uncertain first login expired without retaining IDs', async () => {
+    let elapsed = 0;
+    const store = makeStore({ monotonicNow: () => elapsed });
+    const loginReply = deferred<void>();
+    const login = vi
+      .fn<AccountControlUiApi['login']>()
+      .mockImplementation(async () => {
+        await loginReply.promise;
+        throw new AccountControlUiApiError(0);
+      });
+    const credentials = { email: 'owner@example.com', secret: 'fixture' };
+    const failure = expect(
+      store.signIn({ login }, credentials)
+    ).rejects.toMatchObject({ code: 'LOGIN_RECOVERY_EXPIRED' });
+    elapsed = 59_000;
+    loginReply.resolve(undefined);
+    await failure;
+    expect(store.hasExpiredLoginRecovery(credentials.email)).toBe(true);
+    expect(store.getLoginRecoveryRequestId(credentials.email)).toBeNull();
+  });
+
+  it('keeps a pending retry moving and notifies the next subscriber if one throws', async () => {
+    const store = makeStore();
+    const login = vi
+      .fn<AccountControlUiApi['login']>()
+      .mockRejectedValueOnce(new AccountControlUiApiError(0))
+      .mockResolvedValueOnce(successfulLogin());
+    const credentials = { email: 'owner@example.com', secret: 'fixture' };
+    await expect(store.signIn({ login }, credentials)).rejects.toMatchObject({
+      status: 0,
+    });
+    const throwing = store.subscribe(() => {
+      if (store.isLoginRecoveryPending()) throw new Error('fixture');
+    });
+    const observed = vi.fn(() => store.isLoginRecoveryPending());
+    const listening = store.subscribe(observed);
+    try {
+      await store.signIn(
+        { login },
+        credentials,
+        store.getLoginRecoveryRequestId(credentials.email)
+      );
+      expect(observed.mock.results.some((value) => value.value === true)).toBe(
+        true
+      );
+      expect(store.getSession()).not.toBeNull();
+    } finally {
+      throwing();
+      listening();
+    }
+  });
+
   it('does not return a session a subscriber replaced during publication', async () => {
     const store = makeStore();
     const unsubscribe = store.subscribe(() => {
@@ -422,7 +503,7 @@ describe('memory-only control-ui session owner', () => {
       throw new Error('fixture subscriber error');
     });
     try {
-      expect(() => store.signOut()).toThrow('fixture subscriber error');
+      expect(() => store.signOut()).not.toThrow();
       await expect(request).rejects.toMatchObject({ code: 'SESSION_REPLACED' });
       expect(fetchImpl.mock.calls[0][1]?.signal?.aborted).toBe(true);
     } finally {
@@ -938,10 +1019,11 @@ describe('memory-only control-ui session owner', () => {
   });
 
   it('rejects a buffered success body if the session changes before JSON is consumed', async () => {
-    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response(JSON.stringify({ state: 'AWAITING_PAYMENT' }), {
-        status: 200,
-      })
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(
+      async () =>
+        new Response(JSON.stringify({ state: 'AWAITING_PAYMENT' }), {
+          status: 200,
+        })
     );
     const store = makeStore({ fetchImpl });
     await store.signIn(loginApi(), {
@@ -949,7 +1031,12 @@ describe('memory-only control-ui session owner', () => {
       secret: 'primary-secret',
     });
     const { url, init } = getRequest();
+    const current = await store.authenticatedRequest(url, init);
+    await expect(current.json()).resolves.toEqual({
+      state: 'AWAITING_PAYMENT',
+    });
     const response = await store.authenticatedRequest(url, init);
+    expect(Object.keys(response).sort()).toEqual(['json', 'ok', 'status']);
     store.signOut();
     await expect(response.json()).rejects.toMatchObject({
       code: 'SESSION_REPLACED',

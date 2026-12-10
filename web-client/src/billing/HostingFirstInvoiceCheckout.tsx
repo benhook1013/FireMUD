@@ -426,13 +426,23 @@ export default function HostingFirstInvoiceCheckout({
         latest.confirmationRequestId ?? latest.preRowOriginalRequestId;
       const observedRequestId =
         observed?.confirmationRequestId ?? observed?.preRowOriginalRequestId;
+      // A lost exact reply may already have committed the next version.
+      // Only an already-dispatched operation may read back that version with
+      // the original consent and proof; a fresh write keeps the strict guard.
+      const handoffAuthorizationVersion =
+        retained.invoice.authorizationVersion + 1;
+      const exactRetainedReplay =
+        retained.dispatched &&
+        observed?.confirmationRequestId === retained.requestId &&
+        observed.authorizationVersion === handoffAuthorizationVersion;
       if (
         queryClient.getQueryState(queryKey)?.status !== 'success' ||
         !observed ||
         observed.state !== 'AWAITING_PAYMENT' ||
         !sameCharge(observed, retained.invoice) ||
-        observed.authorizationVersion !==
-          retained.invoice.authorizationVersion ||
+        (!exactRetainedReplay &&
+          observed.authorizationVersion !==
+            retained.invoice.authorizationVersion) ||
         (lastObservedRequestId !== null &&
           observedRequestId !== lastObservedRequestId) ||
         (observedRequestId != null && observedRequestId !== retained.requestId)
@@ -503,11 +513,35 @@ export default function HostingFirstInvoiceCheckout({
       } else if (handoff.status === 'requires_action' && handoff.clientSecret) {
         // The query cache may already hold the newer result before React
         // commits the matching read-only state and invalidates this operation.
+        const latestBeforeStripe =
+          queryClient.getQueryData<FirstInvoice>(queryKey);
         if (
-          queryClient.getQueryData<FirstInvoice>(queryKey)?.state !==
-          'AWAITING_PAYMENT'
+          queryClient.getQueryState(queryKey)?.status !== 'success' ||
+          latestBeforeStripe?.state !== 'AWAITING_PAYMENT'
         )
           return;
+        const latestOperationId =
+          latestBeforeStripe.confirmationRequestId ??
+          latestBeforeStripe.preRowOriginalRequestId;
+        if (
+          !sameCharge(latestBeforeStripe, retained.invoice) ||
+          latestBeforeStripe.authorizationVersion >
+            handoffAuthorizationVersion ||
+          (latestOperationId !== null &&
+            latestOperationId !== retained.requestId) ||
+          (latestBeforeStripe.authorizationVersion ===
+            handoffAuthorizationVersion &&
+            latestBeforeStripe.confirmationRequestId !== retained.requestId)
+        ) {
+          setHeld(true);
+          setRenewing(false);
+          setEvidenceReady(false);
+          setAccepted(null);
+          setMessage(
+            'Account authorization changed. Check Account status and review the current authorization before starting payment authentication.'
+          );
+          return;
+        }
         // The original deadline still applies if Account responded before it.
         if (Date.now() >= Date.parse(retained.invoice.expiresAt)) {
           setStatusOnly(true);
@@ -529,9 +563,6 @@ export default function HostingFirstInvoiceCheckout({
           await query.refetch();
           return;
         }
-        setMessage(
-          'Complete the Stripe authentication prompt for this invoice.'
-        );
         // The server already confirmed this exact intent. Never confirm/create another.
         setStripeActionPending(true);
         const clientSecret = handoff.clientSecret;
@@ -884,7 +915,16 @@ export default function HostingFirstInvoiceCheckout({
             ) : null}
           </>
         )}
-        {!committed && !canceled && message && (
+        {awaitingPayment &&
+          !query.isError &&
+          (stripeActionPending || message) && (
+            <Typography role="status">
+              {stripeActionPending
+                ? 'Complete the Stripe authentication prompt for this invoice.'
+                : message}
+            </Typography>
+          )}
+        {query.isError && message && !committed && !canceled && (
           <Typography role="status">{message}</Typography>
         )}
         <Stack direction="row" spacing={1}>
