@@ -178,12 +178,8 @@ public record AccountCredentialAbusePolicy(
 
   private static long positiveMillisWithNanosecondBound(Duration value) {
     long milliseconds = positiveMillis(value);
-    try {
-      value.toNanos();
-      return milliseconds;
-    } catch (ArithmeticException overflow) {
-      throw invalid();
-    }
+    if (value.compareTo(Duration.ofNanos(Long.MAX_VALUE)) > 0) throw invalid();
+    return milliseconds;
   }
 
   private static void exactEpochMillis(Instant value) {

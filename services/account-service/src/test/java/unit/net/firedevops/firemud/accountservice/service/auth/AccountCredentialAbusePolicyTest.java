@@ -56,8 +56,23 @@ class AccountCredentialAbusePolicyTest {
   @Test
   void rejectsTimeoutAndSkewThatCannotBeMeasuredInMonotonicNanoseconds() {
     var p = fixture(rules());
-    var overNanoBound = Duration.ofDays(110_000);
+    var largestWholeMillisecond = Duration.ofMillis(Duration.ofNanos(Long.MAX_VALUE).toMillis());
+    var overNanoBound = largestWholeMillisecond.plusMillis(1);
     var largeWindow = overNanoBound.plusSeconds(1);
+    assertThat(
+            withTiming(
+                    p,
+                    START,
+                    p.validUntil(),
+                    largeWindow,
+                    largeWindow,
+                    1,
+                    largestWholeMillisecond,
+                    largestWholeMillisecond,
+                    p.maximumRetry(),
+                    p.unavailableRetry())
+                .maximumSignalSkew())
+        .isEqualTo(largestWholeMillisecond);
     for (Duration timeout : List.of(p.decisionTimeout(), overNanoBound)) {
       assertThatThrownBy(() ->
               withTiming(
