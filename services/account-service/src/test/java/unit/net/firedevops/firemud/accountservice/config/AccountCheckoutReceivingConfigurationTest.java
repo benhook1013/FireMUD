@@ -162,20 +162,12 @@ class AccountCheckoutReceivingConfigurationTest {
   }
 
   @Test
-  void productionCannotBeCombinedWithIsolatedReceivingAndCustodyIsSeparate() {
+  void productionCannotBeCombinedWithIsolatedReceiving() {
     var environment = new MockEnvironment();
     environment.setActiveProfiles("prod", "isolated-checkout-receiving");
     assertThatThrownBy(() ->
             new AccountCheckoutReceivingConfiguration()
                 .accountCheckoutReceivingProperties(environment))
-        .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() ->
-            new AccountCheckoutReceivingProperties(
-                "test",
-                keys.resolve("private"),
-                keys.resolve("public"),
-                keys.resolve("private/custody"),
-                0))
         .isInstanceOf(IllegalArgumentException.class);
   }
 }

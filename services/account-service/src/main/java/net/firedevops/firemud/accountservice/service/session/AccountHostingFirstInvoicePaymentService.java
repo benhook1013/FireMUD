@@ -434,7 +434,13 @@ public final class AccountHostingFirstInvoicePaymentService {
                           dispatch.authorizationRequestId());
                   payments.validateHandoffAuthorization(dispatch, actor.accountId(), evidence);
                   actors.requireCurrentOriginalToken(actor);
-                  payments.requireUnexpiredHandoff(dispatch);
+                  try {
+                    payments.requireUnexpiredHandoff(dispatch);
+                  } catch (AccountHostingFirstInvoicePaymentRepository.HandoffExpired expired) {
+                    // Prefer the reauthentication response when both final clocks elapsed.
+                    actors.requireCurrentOriginalToken(actor);
+                    throw expired;
+                  }
                   return actor.expiresAt();
                 });
         Instant now = clock.instant();

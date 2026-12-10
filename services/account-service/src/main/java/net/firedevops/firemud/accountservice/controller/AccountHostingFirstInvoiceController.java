@@ -259,7 +259,8 @@ public final class AccountHostingFirstInvoiceController {
   public record BillingReauthenticationBinding(
       UUID originalRequestId,
       long expectedRowVersion,
-      Long expectedAuthorizationVersion,
+      @JsonDeserialize(using = AuthorizationVersionDeserializer.class)
+          Long expectedAuthorizationVersion,
       String acceptedTupleDigest,
       Instant invoiceExpiresAt,
       BillingAuthorizationPurpose authorizationPurpose) {}
@@ -298,6 +299,22 @@ public final class AccountHostingFirstInvoiceController {
     }
   }
 
+  public static final class AuthorizationVersionDeserializer extends ValueDeserializer<Long> {
+    @Override
+    public Long deserialize(JsonParser parser, DeserializationContext context) {
+      if (parser.currentToken() != JsonToken.VALUE_NUMBER_INT) {
+        return context.reportInputMismatch(
+            Long.class, "expectedAuthorizationVersion must be a nonnegative JSON integer");
+      }
+      long version = parser.getLongValue();
+      if (version < 0) {
+        return context.reportInputMismatch(
+            Long.class, "expectedAuthorizationVersion must be a nonnegative JSON integer");
+      }
+      return version;
+    }
+  }
+
   public record ConfirmationResponse(String status, String clientSecret) {
     @Override
     public String toString() {
@@ -309,7 +326,8 @@ public final class AccountHostingFirstInvoiceController {
       UUID requestId,
       UUID authorizationRequestId,
       long expectedRowVersion,
-      Long expectedAuthorizationVersion,
+      @JsonDeserialize(using = AuthorizationVersionDeserializer.class)
+          Long expectedAuthorizationVersion,
       UUID reauthenticationEvidenceId,
       String acceptedTupleDigest,
       @JsonDeserialize(using = LiteralConsentDeserializer.class) boolean acceptCharge) {}
