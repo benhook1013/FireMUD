@@ -57,8 +57,9 @@ if not redis.acl_check_cmd('PEXPIRETIME', KEYS[1])
 -- Capability is required on an empty database too, before any provisional mutation.
 local retainedExpiry = redis.call('PEXPIRETIME', KEYS[1])
 local measuredBefore = redis.call('MEMORY', 'USAGE', KEYS[1])
-local size = redis.call('STRLEN', KEYS[1])
-if size > 173 then return unavailable() end
+-- Wrong-type retained state refuses before this invocation changes any key.
+local size = redis.pcall('STRLEN', KEYS[1])
+if type(size) ~= 'number' or size > 173 then return unavailable() end
 local old = redis.call('GET', KEYS[1])
 -- A skewed caller cannot create an early future window or revive an old missing window.
 -- Existing failure accounting may consume its original retained window without extending it.

@@ -241,7 +241,8 @@ class AccountCredentialAbuseRedisIntegrationTest {
       assertThat(service.admit(source("192.0.2.2"), "other@example.test").outcome())
           .isEqualTo(Outcome.UNAVAILABLE);
       inspector.sync().del(fillers.toArray(byte[][]::new));
-      service.admit(source("192.0.2.2"), "other@example.test");
+      assertThat(service.admit(source("192.0.2.2"), "other@example.test").outcome())
+          .isEqualTo(Outcome.ADMITTED);
       assertEnvelope(inspector, policy);
     }
   }

@@ -1,5 +1,6 @@
 package net.firedevops.firemud.accountservice.service.auth;
 
+import io.lettuce.core.RedisCommandExecutionException;
 import io.lettuce.core.RedisFuture;
 import io.lettuce.core.ScriptOutputType;
 import io.lettuce.core.api.StatefulRedisConnection;
@@ -11,6 +12,7 @@ import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -250,6 +252,10 @@ public final class AccountCredentialAbuseRedisStore
     }
   }
 
+  // Redis 8.10.3 scriptPrepareForRun returns this exact error before the Lua body runs.
+  private static final String PRE_EVAL_OOM =
+      "OOM allow-oom flag is not set on the script, can not run it when used memory > 'maxmemory'";
+
   private static <T> T await(Supplier<RedisFuture<T>> dispatch, Attempt attempt) throws Exception {
     return await(dispatch, attempt, false);
   }
@@ -268,6 +274,14 @@ public final class AccountCredentialAbuseRedisStore
       attempt.remainingNanos();
       return result;
     } catch (Exception failure) {
+      if (!nonMutating
+          && failure instanceof ExecutionException completed
+          && completed.getCause() instanceof RedisCommandExecutionException serverRefusal
+          && PRE_EVAL_OOM.equals(serverRefusal.getMessage())) {
+        // Deny this attempt; earlier known script effects are retained, with no refund or replay.
+        attempt.inFlight = false;
+        return null;
+      }
       try {
         future.cancel(false);
       } catch (RuntimeException cancellationFailure) {

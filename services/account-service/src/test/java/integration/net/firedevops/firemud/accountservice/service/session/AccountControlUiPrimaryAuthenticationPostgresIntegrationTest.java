@@ -208,47 +208,43 @@ class AccountControlUiPrimaryAuthenticationPostgresIntegrationTest {
     var executor = Executors.newFixedThreadPool(3);
     try {
       var otpLockHolder =
-          executor.submit(
-              () ->
-                  c.tx(
-                      () -> {
-                        otpPid.set(c.pid());
-                        c.challenges.lockAccountChallenge(account.getId());
-                        otpLocked.countDown();
-                        awaitLatch(releaseOtpLock);
-                        return null;
-                      }));
+          executor.submit(() ->
+              c.tx(() -> {
+                otpPid.set(c.pid());
+                c.challenges.lockAccountChallenge(account.getId());
+                otpLocked.countDown();
+                awaitLatch(releaseOtpLock);
+                return null;
+              }));
       awaitLatch(otpLocked);
       var accountLockHolder =
-          executor.submit(
-              () ->
-                  c.tx(
-                      () -> {
-                        accountPid.set(c.pid());
-                        c.accounts.findByIdForUpdate(account.getId()).orElseThrow();
-                        accountLocked.countDown();
-                        awaitLatch(releaseAccountLock);
-                        return null;
-                      }));
+          executor.submit(() ->
+              c.tx(() -> {
+                accountPid.set(c.pid());
+                c.accounts.findByIdForUpdate(account.getId()).orElseThrow();
+                accountLocked.countDown();
+                awaitLatch(releaseAccountLock);
+                return null;
+              }));
       awaitLatch(accountLocked);
 
       var authentication =
-          executor.submit(
-              () ->
-                  c.tx(
-                      () -> {
-                        authenticationPid.set(c.pid());
-                        authenticationEntered.countDown();
-                        return c.primary
-                            .authenticateControlUiPrimaryIdentity(
-                                account.getEmail(),
-                                OTP,
-                                () -> {
-                                  admissionChecks.incrementAndGet();
-                                  throw new IllegalStateException("Credential admission expired");
-                                })
-                            .accountId();
-                      }));
+          executor.submit(() ->
+              c.tx(() -> {
+                authenticationPid.set(c.pid());
+                authenticationEntered.countDown();
+                return c.primary
+                    .authenticateControlUiPrimaryIdentity(
+                        account.getEmail(),
+                        OTP,
+                        () -> {
+                          admissionChecks.incrementAndGet();
+                          assertThat(c.challenges.findByAccountId(account.getId()))
+                              .contains(original);
+                          throw new IllegalStateException("Credential admission expired");
+                        })
+                    .accountId();
+              }));
       awaitLatch(authenticationEntered);
       awaitBlocked(c, authenticationPid.get(), accountPid.get());
       assertThat(admissionChecks).hasValue(0);

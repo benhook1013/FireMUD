@@ -338,11 +338,10 @@ class AccountControlUiIssuanceWorkflowTest {
     AtomicReference<byte[]> requestBytes = new AtomicReference<>();
     when(fixture.primary.authenticateControlUiPrimaryIdentity(
             eq("creator@example.test"), eq("test-only-secret"), any(Runnable.class)))
-        .thenAnswer(
-            call -> {
-              call.getArgument(2, Runnable.class).run();
-              return authenticated;
-            });
+        .thenAnswer(call -> {
+          call.getArgument(2, Runnable.class).run();
+          return authenticated;
+        });
     when(fixture.authority.captureAccount(fixture.account)).thenReturn(source);
     when(fixture.signers.captureCurrent()).thenReturn(signer);
     when(fixture.signers.requireOriginal(any(byte[].class))).thenReturn(signer);
@@ -912,27 +911,34 @@ class AccountControlUiIssuanceWorkflowTest {
   void remoteAdmissionAndFailureAccountingRunOutsideSqlAfterCredentialDenialCommits() {
     var f = new Fixture(NOW.plusSeconds(30));
     f.allowControlledAttempt();
+    var request =
+        new AccountControlUiIssuanceService.AccountSignInRequest(
+            f.requestId,
+            " Creator@Example.Test ",
+            "test-only-secret",
+            f.context,
+            new SourceContext("192.0.2.10"));
     when(f.primary.authenticateControlUiPrimaryIdentity(
             anyString(), anyString(), any(Runnable.class)))
-        .thenAnswer(
-            call -> {
-              call.getArgument(2, Runnable.class).run();
-              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
-              throw new AuthenticationException("AUTH_INVALID_CREDENTIALS", "Invalid credentials");
-            });
+        .thenAnswer(call -> {
+          call.getArgument(2, Runnable.class).run();
+          assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+          throw new AuthenticationException("AUTH_INVALID_CREDENTIALS", "Invalid credentials");
+        });
     try (var ignored = f.withPeer(ISSUER)) {
-      assertThatThrownBy(() -> f.service().issueAccount(f.accountRequest()))
+      assertThatThrownBy(() -> f.service().issueAccount(request))
           .isInstanceOf(AuthenticationException.class);
     }
     var ordered = inOrder(f.operations, f.transactions, f.abuse, f.primary);
     ordered.verify(f.operations).findRequest(f.requestId);
     ordered.verify(f.transactions).commit(any());
-    ordered.verify(f.abuse).admit(any(), eq("creator@example.test"));
+    ordered.verify(f.abuse).admit(any(), eq(" Creator@Example.Test "));
     ordered.verify(f.operations).lockReplayRequest(f.requestId);
     ordered.verify(f.operations).findRequest(f.requestId);
     ordered
         .verify(f.primary)
-        .authenticateControlUiPrimaryIdentity(anyString(), anyString(), any(Runnable.class));
+        .authenticateControlUiPrimaryIdentity(
+            eq("creator@example.test"), eq("test-only-secret"), any(Runnable.class));
     ordered.verify(f.transactions).commit(any());
     ordered.verify(f.abuse).recordFailure(any());
     verify(f.transactions, never()).rollback(any());
@@ -945,11 +951,10 @@ class AccountControlUiIssuanceWorkflowTest {
     f.allowControlledAttempt();
     when(f.primary.authenticateControlUiPrimaryIdentity(
             anyString(), anyString(), any(Runnable.class)))
-        .thenAnswer(
-            call -> {
-              call.getArgument(2, Runnable.class).run();
-              throw new AuthenticationException("AUTH_INVALID_CREDENTIALS", "Invalid credentials");
-            });
+        .thenAnswer(call -> {
+          call.getArgument(2, Runnable.class).run();
+          throw new AuthenticationException("AUTH_INVALID_CREDENTIALS", "Invalid credentials");
+        });
     when(f.abuse.recordFailure(any()))
         .thenReturn(
             new AccountCredentialAbuseService.Decision(
@@ -973,10 +978,9 @@ class AccountControlUiIssuanceWorkflowTest {
     try (var ignored = f.withPeer(ISSUER)) {
       assertThatThrownBy(() -> f.service().issueAccount(f.accountRequest()))
           .isInstanceOf(AccountCredentialAbuseRefusal.class)
-          .satisfies(
-              error ->
-                  assertThat(((AccountCredentialAbuseRefusal) error).retryAfterMillis())
-                      .isEqualTo(1501));
+          .satisfies(error ->
+              assertThat(((AccountCredentialAbuseRefusal) error).retryAfterMillis())
+                  .isEqualTo(1501));
     }
     verifyNoInteractions(f.primary, f.authority, f.signers, f.registry);
     verify(f.abuse, never()).recordFailure(any());
@@ -987,16 +991,15 @@ class AccountControlUiIssuanceWorkflowTest {
     var f = new Fixture(NOW.plusSeconds(30));
     f.allowControlledAttempt();
     when(f.abuse.admit(any(), anyString()))
-        .thenAnswer(
-            call -> {
-              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
-              var original = f.accountExisting();
-              when(f.operations.countReplayFailures(original)).thenReturn(5);
-              return new AccountCredentialAbuseService.Decision(
-                  AccountCredentialAbuseService.Outcome.ADMITTED,
-                  null,
-                  mock(AccountCredentialAbuseService.Permit.class));
-            });
+        .thenAnswer(call -> {
+          assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+          var original = f.accountExisting();
+          when(f.operations.countReplayFailures(original)).thenReturn(5);
+          return new AccountCredentialAbuseService.Decision(
+              AccountCredentialAbuseService.Outcome.ADMITTED,
+              null,
+              mock(AccountCredentialAbuseService.Permit.class));
+        });
     try (var ignored = f.withPeer(ISSUER)) {
       assertThatThrownBy(() -> f.service().issueAccount(f.accountRequest()))
           .isInstanceOf(AccountControlUiIssuanceService.IdempotencyConflictException.class);
@@ -1027,11 +1030,10 @@ class AccountControlUiIssuanceWorkflowTest {
     when(f.abuse.isUsable(any())).thenReturn(true, false);
     when(f.primary.authenticateControlUiPrimaryIdentity(
             anyString(), anyString(), any(Runnable.class)))
-        .thenAnswer(
-            call -> {
-              call.getArgument(2, Runnable.class).run();
-              return null;
-            });
+        .thenAnswer(call -> {
+          call.getArgument(2, Runnable.class).run();
+          return null;
+        });
     try (var ignored = f.withPeer(ISSUER)) {
       assertThatThrownBy(() -> f.service().issueAccount(f.accountRequest()))
           .isInstanceOf(AccountCredentialAbuseRefusal.class);
@@ -1068,21 +1070,19 @@ class AccountControlUiIssuanceWorkflowTest {
       abuse = mock(AccountCredentialAbuseService.class);
       when(abuse.isUsable(any())).thenReturn(true);
       when(abuse.admit(any(), anyString()))
-          .thenAnswer(
-              call -> {
-                assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
-                return new AccountCredentialAbuseService.Decision(
-                    AccountCredentialAbuseService.Outcome.ADMITTED,
-                    null,
-                    mock(AccountCredentialAbuseService.Permit.class));
-              });
+          .thenAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            return new AccountCredentialAbuseService.Decision(
+                AccountCredentialAbuseService.Outcome.ADMITTED,
+                null,
+                mock(AccountCredentialAbuseService.Permit.class));
+          });
       when(abuse.recordFailure(any()))
-          .thenAnswer(
-              call -> {
-                assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
-                return new AccountCredentialAbuseService.Decision(
-                    AccountCredentialAbuseService.Outcome.FAILURE_RECORDED, null, null);
-              });
+          .thenAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            return new AccountCredentialAbuseService.Decision(
+                AccountCredentialAbuseService.Outcome.FAILURE_RECORDED, null, null);
+          });
     }
 
     Record ownerRow;

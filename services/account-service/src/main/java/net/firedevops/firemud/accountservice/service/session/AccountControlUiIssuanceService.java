@@ -162,7 +162,7 @@ public final class AccountControlUiIssuanceService {
               : null;
       AccountCredentialAbuseService.Permit permit = null;
       if (initial == null && request.scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT) {
-        permit = admitNewAccountAttempt(request, email);
+        permit = admitNewAccountAttempt(request);
       }
       final AccountCredentialAbuseService.Permit selectedPermit = permit;
       if (initial == null)
@@ -541,8 +541,7 @@ public final class AccountControlUiIssuanceService {
     return new InitialPreparation(current(existing, request.environment), null);
   }
 
-  private AccountCredentialAbuseService.Permit admitNewAccountAttempt(
-      Invocation request, String email) {
+  private AccountCredentialAbuseService.Permit admitNewAccountAttempt(Invocation request) {
     if (TransactionSynchronizationManager.isActualTransactionActive()) throw denied();
     if (credentialAbuse == null) throw AccountCredentialAbuseRefusal.unavailable();
     var source = request.sourceContext.orElseThrow(AccountCredentialAbuseRefusal::unavailable);
@@ -550,7 +549,8 @@ public final class AccountControlUiIssuanceService {
         credentialAbuse.admit(
             new AccountCredentialAbuseService.CredentialSourceContext(
                 source.canonicalClientAddress(), AccountCredentialAbuseService.Transport.HTTP),
-            email);
+            // The key builder bounds the presented value before canonicalizing it.
+            request.email);
     if (decision == null || decision.outcome() != AccountCredentialAbuseService.Outcome.ADMITTED) {
       throw AccountCredentialAbuseRefusal.from(decision);
     }

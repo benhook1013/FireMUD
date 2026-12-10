@@ -26,6 +26,7 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
   static final DockerImageName QUALIFIED_REDIS_IMAGE =
       DockerImageName.parse(
           "redis:8.10-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3");
+  private static final long WINDOW_SECONDS = 60;
   static final String QUALIFIED_REDIS_VERSION_LINE = "redis_version:8.10.3\r\n";
 
   private static final long PROCESS_BYTES = 256L * 1024 * 1024;
@@ -123,7 +124,7 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
               "receiving-" + UUID.randomUUID(),
               now.minusSeconds(60),
               now.plusSeconds(3600),
-              Duration.ofSeconds(60),
+              Duration.ofSeconds(WINDOW_SECONDS),
               Duration.ofSeconds(120),
               2,
               512,
@@ -155,6 +156,20 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
 
   public AccountCredentialAbuseService service() {
     return service;
+  }
+
+  /** Start a bounded receiving test with room before the next shared Redis window. */
+  public void awaitAdmissionWindowHeadroom() throws InterruptedException {
+    long stop = System.nanoTime() + Duration.ofSeconds(12).toNanos();
+    while (System.nanoTime() < stop) {
+      var time = connection.sync().time();
+      long seconds =
+          Long.parseLong(new String(time.getFirst(), java.nio.charset.StandardCharsets.US_ASCII));
+      long secondsUntilRollover = WINDOW_SECONDS - Math.floorMod(seconds, WINDOW_SECONDS);
+      if (secondsUntilRollover > 10) return;
+      Thread.sleep(Duration.ofSeconds(secondsUntilRollover));
+    }
+    throw new AssertionError("No Redis admission window with enough test headroom");
   }
 
   /** Close only this fixture's real application connection; no cache or Coordination reset. */

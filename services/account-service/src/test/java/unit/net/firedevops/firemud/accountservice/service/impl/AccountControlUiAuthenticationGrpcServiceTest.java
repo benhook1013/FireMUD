@@ -9,10 +9,13 @@ import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.Map;
 import java.util.UUID;
 import net.firedevops.firemud.account.v1.AccountControlUiAuthLoginStatus;
 import net.firedevops.firemud.account.v1.AuthLoginRequest;
 import net.firedevops.firemud.account.v1.AuthLoginResponse;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseRefusal;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiIssuanceService;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec;
@@ -27,30 +30,26 @@ class AccountControlUiAuthenticationGrpcServiceTest {
     var receiver = new AccountControlUiAuthenticationGrpcService(issuer, "test");
     var request = request("test");
     for (var outcome :
-        java.util.List.of(
-            net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Outcome
-                .RETRY_LATER,
-            net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Outcome
-                .UNAVAILABLE)) {
+        Map.of(
+                AccountCredentialAbuseService.Outcome.RETRY_LATER,
+                AccountControlUiAuthenticationGrpcCodec.Outcome.RETRY_LATER,
+                AccountCredentialAbuseService.Outcome.UNAVAILABLE,
+                AccountControlUiAuthenticationGrpcCodec.Outcome.ABUSE_UNAVAILABLE)
+            .entrySet()) {
       var refusal =
-          net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseRefusal.from(
-              new net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService
-                  .Decision(outcome, java.time.Duration.ofMillis(1501), null));
+          AccountCredentialAbuseRefusal.from(
+              new AccountCredentialAbuseService.Decision(
+                  outcome.getKey(), java.time.Duration.ofMillis(1501), null));
       org.mockito.Mockito.doThrow(refusal).when(issuer).issueAccount(any());
       var response = new Result();
       gateway()
-          .run(
-              () ->
-                  receiver.authLogin(
-                      AccountControlUiAuthenticationGrpcCodec.toRequest(request), response));
+          .run(() ->
+              receiver.authLogin(
+                  AccountControlUiAuthenticationGrpcCodec.toRequest(request), response));
       assertThat(response.completed).isTrue();
       assertThat(response.failureCode).isNull();
       var parsed = AccountControlUiAuthenticationGrpcCodec.requireResponse(request, response.value);
-      assertThat(parsed.outcome())
-          .isEqualTo(
-              refusal.retryLater()
-                  ? AccountControlUiAuthenticationGrpcCodec.Outcome.RETRY_LATER
-                  : AccountControlUiAuthenticationGrpcCodec.Outcome.ABUSE_UNAVAILABLE);
+      assertThat(parsed.outcome()).isEqualTo(outcome.getValue());
       assertThat(parsed.retryAfterMillis()).isEqualTo(1501L);
       assertThat(parsed.authenticated()).isNull();
     }

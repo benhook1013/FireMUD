@@ -293,9 +293,8 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         assertThat(wrongOwner.body())
             .doesNotContain(tuple.path("invoiceId").asText(), "clientSecret", PASSWORD);
 
-        // The fixture uses fixed 60-second windows. If setup crossed a window boundary, the
-        // first phase's source failures may have expired; keep issuing fresh requests until this
-        // distinct candidate reaches its bounded threshold in one window.
+        // Use the shared cache's clock so a setup rollover is not mistaken for a refusal.
+        abuse.awaitAdmissionWindowHeadroom();
         denied.put("email", account.getEmail());
         HttpResponse<String> throttled = null;
         for (int attempt = 0; attempt < 8; attempt++) {
