@@ -460,6 +460,14 @@ paths:
           description: >-
             Account authentication authority is temporarily unavailable. The response may be empty
             when preauthentication cannot verify authority. An owner error body uses AUTH_UNAVAILABLE.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [code]
+                properties:
+                  code: {type: string, enum: [AUTH_UNAVAILABLE]}
   /billing/hosting/subscriptions/{subscriptionId}/first-invoice/reauthenticate:
     parameters:
       - name: subscriptionId
@@ -493,8 +501,8 @@ paths:
                   type: string
                   format: uuid
                   description: Billing authorization request ID; equals billingBinding.originalRequestId for INITIAL_CONFIRMATION.
-                email: {type: string, format: email}
-                secret: {type: string, format: password, writeOnly: true}
+                email: {type: string, format: email, maxLength: 254}
+                secret: {type: string, format: password, minLength: 1, maxLength: 1024, writeOnly: true}
                 billingBinding:
                   type: object
                   additionalProperties: false
@@ -531,6 +539,14 @@ paths:
           description: >-
             Account authentication authority is temporarily unavailable. The response may be empty
             when preauthentication cannot verify authority. An owner error body uses AUTH_UNAVAILABLE.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [code]
+                properties:
+                  code: {type: string, enum: [AUTH_UNAVAILABLE]}
   /billing/hosting/subscriptions/{subscriptionId}/first-invoice/confirm:
     parameters:
       - name: subscriptionId
@@ -577,10 +593,26 @@ paths:
             If it remains AWAITING_PAYMENT with retained consent and is eligible for follow-up renewal,
             use fresh FOLLOWUP_RENEWAL proof and unchanged consent on that operation.
             Never create a replacement charge or resend a claimed command.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [code]
+                properties:
+                  code: {type: string, enum: [FIRST_INVOICE_PROVIDER_UNCERTAIN]}
         '503':
           description: >-
             Account authentication authority is temporarily unavailable. The response may be empty
             when preauthentication cannot verify authority. An owner error body uses AUTH_UNAVAILABLE.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [code]
+                properties:
+                  code: {type: string, enum: [AUTH_UNAVAILABLE]}
   /billing/hosting/subscriptions/{subscriptionId}/first-invoice/renew:
     parameters:
       - name: subscriptionId
@@ -636,10 +668,26 @@ paths:
             If it remains AWAITING_PAYMENT with retained consent and is eligible for follow-up renewal,
             use fresh FOLLOWUP_RENEWAL proof and unchanged consent on that operation.
             Never create a replacement charge or resend a claimed command.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [code]
+                properties:
+                  code: {type: string, enum: [FIRST_INVOICE_PROVIDER_UNCERTAIN]}
         '503':
           description: >-
             Account authentication authority is temporarily unavailable. The response may be empty
             when preauthentication cannot verify authority. An owner error body uses AUTH_UNAVAILABLE.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [code]
+                properties:
+                  code: {type: string, enum: [AUTH_UNAVAILABLE]}
   /ping:
     get:
       summary: Health check endpoint

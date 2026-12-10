@@ -270,11 +270,13 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         String authorizationPath = path + "/confirm";
         Map<String, Object> authorization = consent;
         if (preRowRenewal) {
-          assertThat(
-                  JSON.readTree(receiving.request("GET", path, bearer, null).body())
-                      .path("confirmationRequestId")
-                      .isNull())
-              .isTrue();
+          var recoveredResponse = receiving.request("GET", path, bearer, null);
+          assertThat(recoveredResponse.statusCode()).isEqualTo(200);
+          JsonNode recovered = JSON.readTree(recoveredResponse.body());
+          assertThat(recovered.path("confirmationRequestId").isNull()).isTrue();
+          UUID recoveredOriginal =
+              UUID.fromString(recovered.path("preRowOriginalRequestId").asText());
+          assertThat(recoveredOriginal).isEqualTo(confirmation);
           UUID renewal = UUID.randomUUID();
           var renewalProof =
               receiving.request(
@@ -282,10 +284,11 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
                   path + "/reauthenticate",
                   bearer,
                   billingReauthentication(
-                      tuple, confirmation, renewal, "PRE_ROW_RENEWAL", account.getEmail()));
+                      tuple, recoveredOriginal, renewal, "PRE_ROW_RENEWAL", account.getEmail()));
           assertThat(renewalProof.statusCode()).isEqualTo(200);
           authorizationPath = path + "/renew";
           authorization = new HashMap<>(consent);
+          authorization.put("requestId", recoveredOriginal);
           authorization.put("authorizationRequestId", renewal);
           authorization.put("expectedAuthorizationVersion", 0L);
           authorization.put(
@@ -358,8 +361,14 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
                     .path("state")
                     .asText())
             .isEqualTo("COMMITTED");
-        assertThat(receiving.rawWebhook(success.payload(), success.signature()).statusCode())
-            .isEqualTo(200);
+        var replayCompletion = receiving.rawWebhook(success.payload(), success.signature());
+        assertThat(replayCompletion.statusCode()).isEqualTo(200);
+        UUID completedRequest =
+            UUID.fromString(JSON.readTree(completion.body()).path("requestId").asText());
+        assertThat(completedRequest).isEqualTo(confirmation);
+        var replayBody = JSON.readTree(replayCompletion.body());
+        assertThat(replayBody.path("state").asText()).isEqualTo("COMMITTED");
+        assertThat(replayBody.path("requestId").asText()).isEqualTo(completedRequest.toString());
         assertThat(
                 source
                     .dsl
@@ -737,15 +746,24 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
       if (browser != null) browser.close();
       if (gatewayHttps != null) gatewayHttps.disposeNow();
       if (gateway != null) gateway.close();
-      if (grpc != null) {
-        grpc.shutdownNow();
-        grpc.awaitTermination(5, TimeUnit.SECONDS);
+      try {
+        if (grpc != null) {
+          grpc.shutdownNow();
+          grpc.awaitTermination(5, TimeUnit.SECONDS);
+        }
+      } finally {
+        try {
+          if (tomcat != null) {
+            try {
+              tomcat.stop();
+            } finally {
+              tomcat.destroy();
+            }
+          }
+        } finally {
+          if (account != null) account.close();
+        }
       }
-      if (tomcat != null) {
-        tomcat.stop();
-        tomcat.destroy();
-      }
-      if (account != null) account.close();
     }
   }
 
