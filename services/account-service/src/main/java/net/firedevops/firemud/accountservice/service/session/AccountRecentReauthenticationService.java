@@ -118,27 +118,27 @@ public final class AccountRecentReauthenticationService {
                 bearer,
                 actor -> {
                   if (!request.accountId.equals(actor.accountId())) throw conflict();
-                  Attempt attempt = action.get();
-                  if (attempt.denial == null) {
-                    var evidence =
-                        requireCurrentBillingEvidenceLocked(
-                            attempt.evidence.evidenceId(),
-                            actor.accountId(),
-                            request.creationOperationId);
-                    try {
+                  try {
+                    Attempt attempt = action.get();
+                    if (attempt.denial == null) {
+                      var evidence =
+                          requireCurrentBillingEvidenceLocked(
+                              attempt.evidence.evidenceId(),
+                              actor.accountId(),
+                              request.creationOperationId);
                       bind.accept(evidence);
-                    } catch (SignedSuccessAlreadyRetained refused) {
-                      // Waiting for signed intake must not disguise expiry as billing conflict.
+                      Instant validatedAt = requireCurrentEvidence(evidence);
+                      if (!validatedAt.isBefore(evidence.billingContext().invoiceExpiresAt())) {
+                        throw unavailable();
+                      }
                       actors.requireCurrentOriginalToken(actor);
-                      throw refused;
                     }
-                    Instant validatedAt = requireCurrentEvidence(evidence);
-                    if (!validatedAt.isBefore(evidence.billingContext().invoiceExpiresAt())) {
-                      throw unavailable();
-                    }
+                    return attempt;
+                  } catch (SignedSuccessAlreadyRetained refused) {
+                    // Either eligibility or binding can wait behind signed intake.
                     actors.requireCurrentOriginalToken(actor);
+                    throw refused;
                   }
-                  return attempt;
                 }),
         validatePolicy,
         account -> primaryAuthentication.applyBillingPrimaryVerification(account, verification));

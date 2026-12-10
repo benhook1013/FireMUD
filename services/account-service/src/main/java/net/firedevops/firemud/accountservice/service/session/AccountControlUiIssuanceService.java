@@ -10,6 +10,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority;
+import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountRestrictionRefused;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAuthority;
 import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService.CapturedEnvironmentBoundary;
@@ -279,15 +280,19 @@ public final class AccountControlUiIssuanceService {
                 throw denied();
               }
               byte[] binding = envelopeBinding(original, tokenHash);
-              byte[] encrypted = cryptography.seal(credential, binding, original.recoveryExpiry);
               try {
+                byte[] encrypted = cryptography.seal(credential, binding, original.recoveryExpiry);
                 transaction.execute(ignored -> {
                   var stillCurrent = current(original, environment);
                   operations.bindCandidate(
                       stillCurrent.stored, tokenHash, encrypted, binding, stillCurrent.signer);
                   return null;
                 });
-              } catch (PermanentRecoveryDenialException | RecoveryLost denial) {
+              } catch (AccountResponseEnvelopeCryptography.ResponseSealExpiredException expired) {
+                bindingDenied.set(new RecoveryLost(original));
+              } catch (PermanentRecoveryDenialException
+                  | RecoveryLost
+                  | AccountRestrictionRefused denial) {
                 // The transaction has rolled back. Carry only the typed result out of the
                 // signer callback; the signer's own failures must still propagate unchanged.
                 bindingDenied.set(denial);
