@@ -69,6 +69,9 @@ public final class StripeHostingWebhookVerifier {
       throw new SignatureVerificationException(
           "Malformed Stripe signature header", signatureHeader);
     }
+    if (!rawPayload.stripLeading().startsWith("{")) {
+      throw new IllegalArgumentException("Verified Stripe event must be a JSON object");
+    }
     Event event =
         Webhook.constructEvent(
             rawPayload, signatureHeader, webhookSecret, Webhook.DEFAULT_TOLERANCE, clock);

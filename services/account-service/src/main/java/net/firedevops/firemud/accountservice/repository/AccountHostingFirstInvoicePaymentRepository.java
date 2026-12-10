@@ -1445,6 +1445,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
               SELECT 1 FROM subscription_first_invoice_completions completed
               WHERE completed.subscription_id = invoice.subscription_id
             )
+            AND (subscription.status <> 'canceled' OR
+              (consent.request_id IS NULL AND intake.received_at >= invoice.captured_at))
             AND (consent.request_id IS NULL OR intake.received_at < consent.consented_at
               OR intake.provider_created_at_epoch_seconds <= floor(EXTRACT(EPOCH FROM consent.consented_at))
               OR btrim((payment.intent->'amount')::text, E' \t\r\n') IS DISTINCT FROM invoice.amount::text

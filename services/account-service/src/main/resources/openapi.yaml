@@ -49,6 +49,28 @@ components:
               error:
                 $ref: '#/components/schemas/ErrorDetail'
   schemas:
+    FirstInvoiceHandoff:
+      oneOf:
+        - type: object
+          required: [status, clientSecret]
+          properties:
+            status: {type: string, enum: [requires_action]}
+            clientSecret:
+              type: string
+              minLength: 1
+              description: Exact current-owner PaymentIntent secret; never persisted or logged.
+        - type: object
+          required: [status]
+          properties:
+            status: {type: string, enum: [processing, succeeded, requires_confirmation, requires_payment_method, AUTHORIZED_NOT_CONFIRMED]}
+            clientSecret: {type: string, nullable: true, enum: [null], description: Omitted or null when no browser handoff is authorized}
+    FirstInvoiceWebhookCompletion:
+      type: object
+      required: [state]
+      properties:
+        state: {type: string, enum: [COMMITTED, CANCELED, IGNORED, OPERATOR_RECONCILIATION_REQUIRED, RECONCILING]}
+        requestId: {type: string, format: uuid, nullable: true}
+        reason: {type: string, nullable: true}
     AccountUuidSelector:
       type: string
       format: uuid
@@ -359,13 +381,31 @@ paths:
               type: object
               description: 'JSON object; signature verification uses exact original raw UTF-8 bytes, at most 262144 bytes'
       responses:
-        '200': {description: 'Original terminal Account completion state, including retained cancellation; no-store'}
+        '200':
+          description: Terminal acknowledgement of the signed event; only COMMITTED denotes payment fulfillment. No-store.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FirstInvoiceWebhookCompletion'
+                  - type: object
+                    properties:
+                      state: {type: string, enum: [COMMITTED, CANCELED, IGNORED, OPERATOR_RECONCILIATION_REQUIRED]}
         '400': {description: 'Missing, ambiguous, malformed or invalid signed event'}
         '401': {description: Actual HTTPS required}
         '409': {description: Exact retained event or billing evidence refused}
         '413': {description: Event body exceeds the bound}
         '502': {description: Provider outcome remains uncertain}
-        '503': {description: Retained completion is still reconciling; same signed event may be redelivered}
+        '503':
+          description: Retained completion is still reconciling; the same signed event may be redelivered.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FirstInvoiceWebhookCompletion'
+                  - type: object
+                    properties:
+                      state: {type: string, enum: [RECONCILING]}
   /billing/hosting/subscriptions/{subscriptionId}/first-invoice:
     parameters:
       - name: subscriptionId
@@ -484,11 +524,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                required: [status]
-                properties:
-                  status: {type: string, enum: [requires_action, processing, succeeded, requires_confirmation, requires_payment_method, AUTHORIZED_NOT_CONFIRMED]}
-                  clientSecret: {type: string, nullable: true, description: Present only for current owner requires_action handoff; never persisted or logged}
+                $ref: '#/components/schemas/FirstInvoiceHandoff'
         '400': {description: Missing explicit charge consent}
         '401': {description: Protected current control-ui owner authentication required}
         '409': {description: Exact evidence refused; preserve the original operation and uncertain outcome}
@@ -527,11 +563,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                required: [status]
-                properties:
-                  status: {type: string, enum: [requires_action, processing, succeeded, requires_confirmation, requires_payment_method, AUTHORIZED_NOT_CONFIRMED]}
-                  clientSecret: {type: string, nullable: true, description: Present only for current owner requires_action handoff; never persisted or logged}
+                $ref: '#/components/schemas/FirstInvoiceHandoff'
         '400': {description: Missing explicit charge consent}
         '401': {description: Protected current control-ui owner authentication required}
         '409': {description: Exact evidence refused; preserve the original operation and uncertain outcome}
@@ -584,6 +616,8 @@ paths:
                     $ref: '#/components/schemas/ErrorDetail'
         '400':
           description: Invalid credentials
+        '404':
+          description: Direct Account login is not available in isolated checkout receiving mode. Use the canonical Gateway login for that mode.
   /auth/player-bootstrap:
     post:
       summary: Authenticate and return a short-lived first-party bootstrap token

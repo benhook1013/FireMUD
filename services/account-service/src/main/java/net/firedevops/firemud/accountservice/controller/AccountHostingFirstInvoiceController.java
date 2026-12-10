@@ -7,6 +7,7 @@ import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountRestrictionRefused;
+import net.firedevops.firemud.accountservice.repository.AccountPlatformRestrictionOperationRepository.RestrictionProjectionUnavailableException;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService.OriginalAccountBearerTimeRefused;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader;
@@ -63,7 +64,8 @@ public final class AccountHostingFirstInvoiceController {
       @RequestBody ReauthenticationRequest request) {
     String token = bearer(transport, authorization);
     if (request.billingBinding() == null
-        || request.billingBinding().authorizationPurpose() == null) {
+        || request.billingBinding().authorizationPurpose() == null
+        || request.billingBinding().expectedAuthorizationVersion() == null) {
       throw new ResponseStatusException(
           HttpStatus.BAD_REQUEST, "Explicit invoice binding required");
     }
@@ -116,6 +118,10 @@ public final class AccountHostingFirstInvoiceController {
       @RequestBody RenewalRequest request)
       throws StripeException {
     String token = bearer(transport, authorization);
+    if (request.expectedAuthorizationVersion() == null) {
+      throw new ResponseStatusException(
+          HttpStatus.BAD_REQUEST, "Explicit authorization version required");
+    }
     if (!request.acceptCharge())
       throw new ResponseStatusException(
           HttpStatus.BAD_REQUEST, "Explicit exact charge consent required");
@@ -146,6 +152,7 @@ public final class AccountHostingFirstInvoiceController {
     net.firedevops.firemud.common.security.AccountPublicJwksCache.SourceUnavailableException.class,
     net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier
         .VerificationUnavailableException.class,
+    RestrictionProjectionUnavailableException.class,
     org.springframework.dao.DataAccessException.class,
     org.springframework.transaction.TransactionException.class
   })
@@ -242,7 +249,7 @@ public final class AccountHostingFirstInvoiceController {
   public record BillingReauthenticationBinding(
       UUID originalRequestId,
       long expectedRowVersion,
-      long expectedAuthorizationVersion,
+      Long expectedAuthorizationVersion,
       String acceptedTupleDigest,
       Instant invoiceExpiresAt,
       BillingAuthorizationPurpose authorizationPurpose) {}
@@ -292,7 +299,7 @@ public final class AccountHostingFirstInvoiceController {
       UUID requestId,
       UUID authorizationRequestId,
       long expectedRowVersion,
-      long expectedAuthorizationVersion,
+      Long expectedAuthorizationVersion,
       UUID reauthenticationEvidenceId,
       String acceptedTupleDigest,
       @JsonDeserialize(using = LiteralConsentDeserializer.class) boolean acceptCharge) {}

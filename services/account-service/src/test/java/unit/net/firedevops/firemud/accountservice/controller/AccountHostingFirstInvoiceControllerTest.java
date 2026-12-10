@@ -103,6 +103,49 @@ class AccountHostingFirstInvoiceControllerTest {
   }
 
   @Test
+  void authorizationVersionMustBePresentButMayBeExplicitlyZero() throws Exception {
+    var service = mock(AccountHostingFirstInvoicePaymentService.class);
+    var controller = new AccountHostingFirstInvoiceController(service);
+    var transport = mock(HttpServletRequest.class);
+    when(transport.isSecure()).thenReturn(true);
+    var mapper = new tools.jackson.databind.ObjectMapper();
+    var renewalType = AccountHostingFirstInvoiceController.RenewalRequest.class;
+    var bindingType = AccountHostingFirstInvoiceController.BillingReauthenticationBinding.class;
+    var renewal = mapper.readValue("{\"acceptCharge\":true}", renewalType);
+    var binding =
+        mapper.readValue("{\"authorizationPurpose\":\"INITIAL_CONFIRMATION\"}", bindingType);
+    assertThatThrownBy(
+            () -> controller.renew(transport, "Bearer controlled", UUID.randomUUID(), renewal))
+        .isInstanceOfSatisfying(
+            ResponseStatusException.class,
+            failure -> assertThat(failure.getStatusCode().value()).isEqualTo(400));
+    var request =
+        new AccountHostingFirstInvoiceController.ReauthenticationRequest(
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            binding,
+            "owner@example.test",
+            "controlled-secret");
+    assertThatThrownBy(() ->
+            controller.reauthenticate(transport, "Bearer controlled", UUID.randomUUID(), request))
+        .isInstanceOfSatisfying(
+            ResponseStatusException.class,
+            failure -> assertThat(failure.getStatusCode().value()).isEqualTo(400));
+    verifyNoInteractions(service);
+    assertThat(
+            mapper
+                .readValue(
+                    "{\"expectedAuthorizationVersion\":0,\"acceptCharge\":true}", renewalType)
+                .expectedAuthorizationVersion())
+        .isZero();
+    assertThat(
+            mapper
+                .readValue("{\"expectedAuthorizationVersion\":0}", bindingType)
+                .expectedAuthorizationVersion())
+        .isZero();
+  }
+
+  @Test
   void dependencyUnavailabilityIsNotReportedAsRevocationAndNeverDisclosesSecrets() {
     var controller =
         new AccountHostingFirstInvoiceController(
@@ -156,6 +199,12 @@ class AccountHostingFirstInvoiceControllerTest {
 
   static Stream<Arguments> ownerFailures() {
     return Stream.of(
+        Arguments.of(
+            new net.firedevops.firemud.accountservice.repository
+                .AccountPlatformRestrictionOperationRepository
+                .RestrictionProjectionUnavailableException(),
+            503,
+            "AUTH_UNAVAILABLE"),
         Arguments.of(
             new net.firedevops.firemud.accountservice.service.session.AccountControlUiSignerOwner
                 .SignerSourceUnavailableException(),
@@ -288,7 +337,7 @@ class AccountHostingFirstInvoiceControllerTest {
             UUID.randomUUID(),
             UUID.randomUUID(),
             3,
-            1,
+            1L,
             UUID.randomUUID(),
             "sha256:" + "a".repeat(64),
             false);

@@ -89,6 +89,14 @@ class StripeHostingWebhookVerifierTest {
   }
 
   @Test
+  void rejectsNonObjectEventEnvelopeAfterSignatureVerification() throws Exception {
+    StripeHostingWebhookVerifier verifier = new StripeHostingWebhookVerifier(SECRET, CLOCK);
+    String nonObject = " null ";
+    String signature = signatureHeader(SECRET, nonObject, NOW.getEpochSecond());
+    assertThrows(IllegalArgumentException.class, () -> verifier.verify(nonObject, signature));
+  }
+
+  @Test
   void normalizesMalformedTimestampHeadersToSignatureRejection() {
     StripeHostingWebhookVerifier verifier = new StripeHostingWebhookVerifier(SECRET, CLOCK);
     for (String malformed : new String[] {"t=abc", "t", "t=", "t=9223372036854775808"}) {
