@@ -215,9 +215,11 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         // throttle phase. The shared source bucket is still exercised by both phases.
         denied.put("email", otherAccount.getEmail());
         denied.put("secret", "wrong-secret");
+        abuse.awaitAdmissionWindowHeadroom();
         assertThat(receiving.request("POST", "/api/account/auth/login", null, denied).statusCode())
             .isEqualTo(401);
         receiving.resetIngressObservations();
+        abuse.awaitAdmissionWindowHeadroom();
         var signedIn =
             receiving.request(
                 "POST",
@@ -272,6 +274,7 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         assertThat(owner.statusCode()).isEqualTo(200);
         JsonNode tuple = JSON.readTree(owner.body());
         assertThat(tuple.path("amount").asText()).isEqualTo("2400");
+        abuse.awaitAdmissionWindowHeadroom();
         var otherLogin =
             receiving.request(
                 "POST",

@@ -786,7 +786,7 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
           assertThat(exactRetry).isEqualTo(projection);
         }
       }
-      assertCertifiedAccountSignIn(f, lifecycle, registry, operations, actors, issuance);
+      assertCertifiedAccountSignIn(f, lifecycle, registry, operations, actors, issuance, abuse);
     }
   }
 
@@ -800,7 +800,8 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
       AccountControlUiCoordination registry,
       AccountControlUiIssuanceRepository operations,
       AccountControlUiActorService actors,
-      AccountControlUiIssuanceService issuance)
+      AccountControlUiIssuanceService issuance,
+      AccountCredentialAbuseCacheFixture abuse)
       throws Exception {
     String password = "test-only-certified-account-password";
     String otp = "test-only-certified-account-otp";
@@ -859,6 +860,7 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
             UUID.randomUUID(),
             new SourceContext("192.0.2.10"));
     String passwordCompact;
+    abuse.awaitAdmissionWindowHeadroom();
     try (var peer =
             AccountControlUiOwnerSourcesFixture.withPeer(
                 AccountControlUiOwnerSourcesFixture.CALLER);
@@ -959,6 +961,7 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
             new SourceContext("192.0.2.10"));
     byte[] originalCompact;
     Instant expiry, recoveryExpiry;
+    abuse.awaitAdmissionWindowHeadroom();
     try (var peer =
             AccountControlUiOwnerSourcesFixture.withPeer(
                 AccountControlUiOwnerSourcesFixture.CALLER);
