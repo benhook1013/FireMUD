@@ -73,7 +73,13 @@ class AccountCheckoutGatewayControllerTest {
             new AccountControlUiAuthenticationGrpcCodec.Result(
                 AccountControlUiAuthenticationGrpcCodec.Outcome.SUCCESS,
                 new Authenticated(ACCOUNT_ID, TOKEN, 1_900_000_000L)));
-    String body = loginJson();
+    String body =
+        loginJson()
+            .replace(
+                REQUEST_ID.toString(), REQUEST_ID.toString().toUpperCase(java.util.Locale.ROOT))
+            .replace(
+                CALLER_CONTEXT_ID.toString(),
+                CALLER_CONTEXT_ID.toString().toUpperCase(java.util.Locale.ROOT));
 
     var response = controller.login(secureExchange("/api/account/auth/login", body)).block();
 
@@ -342,12 +348,13 @@ class AccountCheckoutGatewayControllerTest {
             Mono.just(
                 new AccountCheckoutHttpClient.ForwardedResponse(
                     HttpStatus.OK, MediaType.APPLICATION_JSON_VALUE, payload)));
+    String publicId = SUBSCRIPTION_ID.toString().toUpperCase(java.util.Locale.ROOT);
     var request =
         MockServerHttpRequest.method(
                 HttpMethod.POST,
                 URI.create(
                     "https://localhost/api/account/billing/hosting/subscriptions/"
-                        + SUBSCRIPTION_ID
+                        + publicId
                         + "/first-invoice/confirm"))
             .sslInfo(mock(SslInfo.class))
             .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
@@ -355,9 +362,7 @@ class AccountCheckoutGatewayControllerTest {
             .body(new String(payload, StandardCharsets.UTF_8));
 
     var response =
-        controller
-            .confirmFirstInvoice(SUBSCRIPTION_ID.toString(), MockServerWebExchange.from(request))
-            .block();
+        controller.confirmFirstInvoice(publicId, MockServerWebExchange.from(request)).block();
 
     assertThat(response).isNotNull();
     assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);

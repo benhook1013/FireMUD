@@ -530,11 +530,14 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                         + "billing_context_digest, xmin::text AS row_xmin "
                         + "FROM account_recent_reauthentication_evidence WHERE evidence_id = ?",
                     evidence);
+        hosting.dsl().execute("CREATE SEQUENCE fixture_authorization_rollback_observed");
         hosting
             .dsl()
             .execute(
                 "CREATE FUNCTION reject_first_invoice_authorization() RETURNS TRIGGER LANGUAGE"
-                    + " plpgsql AS $$ BEGIN RAISE EXCEPTION 'controlled first-invoice authorization"
+                    + " plpgsql AS $$ BEGIN"
+                    + " PERFORM nextval('fixture_authorization_rollback_observed');"
+                    + " RAISE EXCEPTION 'controlled first-invoice authorization"
                     + " rollback' USING ERRCODE='23514'; END; $$");
         hosting
             .dsl()
@@ -546,6 +549,12 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
           assertThat(
                   https.request("POST", path + "/confirm", issued.compact(), consent).statusCode())
               .isEqualTo(500);
+          assertThat(
+                  hosting
+                      .dsl()
+                      .fetchSingle("SELECT is_called FROM fixture_authorization_rollback_observed")
+                      .get(0, Boolean.class))
+              .isTrue();
           assertThat(consumptionCount(hosting, evidence)).isZero();
           assertThat(
                   count(hosting, "SELECT count(*) FROM subscription_first_invoice_confirmations"))
@@ -577,6 +586,7 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                   "DROP TRIGGER reject_first_invoice_authorization ON"
                       + " subscription_first_invoice_authorizations");
           hosting.dsl().execute("DROP FUNCTION reject_first_invoice_authorization()");
+          hosting.dsl().execute("DROP SEQUENCE fixture_authorization_rollback_observed");
         }
         hosting.loseNextFirstInvoiceConfirmationResponse();
         var uncertain = https.request("POST", path + "/confirm", issued.compact(), consent);
@@ -1009,12 +1019,14 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                 0L,
                 "INITIAL_CONFIRMATION",
                 issued.account().getEmail());
+        hosting.dsl().execute("CREATE SEQUENCE fixture_fence_rollback_observed");
         hosting
             .dsl()
             .execute(
                 """
                 CREATE FUNCTION fixture_refuse_opening_fence() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN
+                  PERFORM nextval('fixture_fence_rollback_observed');
                   RAISE EXCEPTION 'controlled first-invoice fence rollback' USING ERRCODE = '23514';
                 END;
                 $$
@@ -1031,6 +1043,12 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                       .request("POST", path + "/reauthenticate", issued.compact(), openingRequest)
                       .statusCode())
               .isGreaterThanOrEqualTo(400);
+          assertThat(
+                  hosting
+                      .dsl()
+                      .fetchSingle("SELECT is_called FROM fixture_fence_rollback_observed")
+                      .get(0, Boolean.class))
+              .isTrue();
           assertThat(
                   hosting
                       .dsl()
@@ -1051,6 +1069,7 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                   "DROP TRIGGER fixture_refuse_opening_fence ON"
                       + " subscription_first_invoice_operation_fences");
           hosting.dsl().execute("DROP FUNCTION fixture_refuse_opening_fence()");
+          hosting.dsl().execute("DROP SEQUENCE fixture_fence_rollback_observed");
         }
         var openingProof =
             https.request("POST", path + "/reauthenticate", issued.compact(), openingRequest);
