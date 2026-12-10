@@ -1670,43 +1670,52 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
       var identity = pki.identity("checkout");
       var material = pki.clientProperties(tls, identity);
       tomcat = new Tomcat();
-      tomcat.setBaseDir(Files.createDirectory(directory.resolve("tomcat")).toString());
-      tomcat.setPort(0);
-      var connector = tomcat.getConnector();
-      connector.setScheme("https");
-      connector.setSecure(true);
-      connector.setProperty("address", "127.0.0.1");
-      var protocol = (AbstractHttp11Protocol<?>) connector.getProtocolHandler();
-      protocol.setSSLEnabled(true);
-      var ssl = new SSLHostConfig();
-      var certificate = new SSLHostConfigCertificate(ssl, SSLHostConfigCertificate.Type.RSA);
-      certificate.setCertificateFile(material.getCertChain());
-      certificate.setCertificateKeyFile(material.getPrivateKey());
-      certificate.setCertificateChainFile(material.getCaCert());
-      ssl.addCertificate(certificate);
-      protocol.addSslHostConfig(ssl);
-      var context =
-          tomcat.addContext("", Files.createDirectory(directory.resolve("web-root")).toString());
       web = new GenericWebApplicationContext();
-      web.setServletContext(context.getServletContext());
-      org.springframework.context.annotation.AnnotationConfigUtils
-          .registerAnnotationConfigProcessors(web);
-      if (controller != null) {
-        web.registerBean(AccountHostingFirstInvoiceController.class, () -> controller);
+      try {
+        tomcat.setBaseDir(Files.createDirectory(directory.resolve("tomcat")).toString());
+        tomcat.setPort(0);
+        var connector = tomcat.getConnector();
+        connector.setScheme("https");
+        connector.setSecure(true);
+        connector.setProperty("address", "127.0.0.1");
+        var protocol = (AbstractHttp11Protocol<?>) connector.getProtocolHandler();
+        protocol.setSSLEnabled(true);
+        var ssl = new SSLHostConfig();
+        var certificate = new SSLHostConfigCertificate(ssl, SSLHostConfigCertificate.Type.RSA);
+        certificate.setCertificateFile(material.getCertChain());
+        certificate.setCertificateKeyFile(material.getPrivateKey());
+        certificate.setCertificateChainFile(material.getCaCert());
+        ssl.addCertificate(certificate);
+        protocol.addSslHostConfig(ssl);
+        var context =
+            tomcat.addContext("", Files.createDirectory(directory.resolve("web-root")).toString());
+        web.setServletContext(context.getServletContext());
+        org.springframework.context.annotation.AnnotationConfigUtils
+            .registerAnnotationConfigProcessors(web);
+        if (controller != null) {
+          web.registerBean(AccountHostingFirstInvoiceController.class, () -> controller);
+        }
+        if (webhook != null) {
+          web.registerBean(AccountHostingFirstInvoiceWebhookController.class, () -> webhook);
+        }
+        web.registerBean(ExplicitOwnerMvc.class, () -> new ExplicitOwnerMvc(gates));
+        web.refresh();
+        Tomcat.addServlet(context, "checkout", new DispatcherServlet(web));
+        context.addServletMappingDecoded("/", "checkout");
+        tomcat.start();
+        origin = URI.create("https://localhost:" + connector.getLocalPort());
+        SSLContext trust = SSLContext.getInstance("TLS");
+        trust.init(null, pki.trustManagerFactory().getTrustManagers(), null);
+        client =
+            HttpClient.newBuilder().sslContext(trust).connectTimeout(Duration.ofSeconds(3)).build();
+      } catch (Exception | Error startupFailure) {
+        try {
+          closeServer();
+        } catch (Exception | Error cleanupFailure) {
+          startupFailure.addSuppressed(cleanupFailure);
+        }
+        throw startupFailure;
       }
-      if (webhook != null) {
-        web.registerBean(AccountHostingFirstInvoiceWebhookController.class, () -> webhook);
-      }
-      web.registerBean(ExplicitOwnerMvc.class, () -> new ExplicitOwnerMvc(gates));
-      web.refresh();
-      Tomcat.addServlet(context, "checkout", new DispatcherServlet(web));
-      context.addServletMappingDecoded("/", "checkout");
-      tomcat.start();
-      origin = URI.create("https://localhost:" + connector.getLocalPort());
-      SSLContext trust = SSLContext.getInstance("TLS");
-      trust.init(null, pki.trustManagerFactory().getTrustManagers(), null);
-      client =
-          HttpClient.newBuilder().sslContext(trust).connectTimeout(Duration.ofSeconds(3)).build();
     }
 
     private HttpResponse<String> request(String method, String path, String bearer, Object body)
@@ -1735,10 +1744,16 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
 
     @Override
     public void close() throws Exception {
-      client.close();
-      tomcat.stop();
-      tomcat.destroy();
-      web.close();
+      try (AutoCloseable closeServer = this::closeServer) {
+        client.close();
+      }
+    }
+
+    private void closeServer() throws Exception {
+      try (AutoCloseable closeContext = web::close;
+          AutoCloseable destroyTomcat = tomcat::destroy) {
+        tomcat.stop();
+      }
     }
   }
 

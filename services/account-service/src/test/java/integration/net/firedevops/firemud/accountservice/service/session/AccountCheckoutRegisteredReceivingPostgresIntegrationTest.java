@@ -35,6 +35,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.SSLContext;
 import net.firedevops.firemud.account.v1.AccountControlUiCredentialTransportClass;
@@ -805,10 +806,8 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
 
     @Override
     public void close() throws Exception {
-      if (browser != null) browser.close();
-      if (gatewayHttps != null) gatewayHttps.disposeNow();
-      if (gateway != null) gateway.close();
-      // Attempt the remaining cleanup after gRPC, suppressing any secondary cleanup failure.
+      // Keep the first teardown failure and close every resource in dependency order.
+      var shutdownInterrupted = new AtomicBoolean();
       try (AutoCloseable closeAccount =
               () -> {
                 if (account != null) account.close();
@@ -820,14 +819,30 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
           AutoCloseable stopTomcat =
               () -> {
                 if (tomcat != null) tomcat.stop();
+              };
+          AutoCloseable stopGrpc =
+              () -> {
+                if (grpc != null) {
+                  grpc.shutdownNow();
+                  try {
+                    grpc.awaitTermination(5, TimeUnit.SECONDS);
+                  } catch (InterruptedException interrupted) {
+                    shutdownInterrupted.set(true);
+                    throw interrupted;
+                  }
+                }
+              };
+          AutoCloseable closeGateway =
+              () -> {
+                if (gateway != null) gateway.close();
+              };
+          AutoCloseable stopGatewayHttps =
+              () -> {
+                if (gatewayHttps != null) gatewayHttps.disposeNow();
               }) {
-        if (grpc != null) {
-          grpc.shutdownNow();
-          grpc.awaitTermination(5, TimeUnit.SECONDS);
-        }
-      } catch (InterruptedException interrupted) {
-        Thread.currentThread().interrupt();
-        throw interrupted;
+        if (browser != null) browser.close();
+      } finally {
+        if (shutdownInterrupted.get()) Thread.currentThread().interrupt();
       }
     }
   }

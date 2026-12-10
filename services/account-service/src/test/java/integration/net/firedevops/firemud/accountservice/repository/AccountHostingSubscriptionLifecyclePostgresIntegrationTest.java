@@ -3690,8 +3690,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     assertThatThrownBy(() ->
             checkout.prepareConfirmationDispatch(
                 CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD))
-        .isInstanceOf(IllegalStateException.class)
-        .hasStackTraceContaining("Exact current first-invoice owner/payment evidence refused");
+        .isInstanceOf(
+            AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained.class);
     assertThat(originalReceivedAt.toInstant()).isBefore(capturedAt);
     assertThat(checkout.confirmations()).isZero();
     assertThat(checkout.providerReads()).isEqualTo(providerReads);
@@ -4455,8 +4455,9 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                                       CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD))
                               .get(20, TimeUnit.SECONDS))
                       .isInstanceOf(java.util.concurrent.ExecutionException.class)
-                      .hasStackTraceContaining(
-                          "Exact current first-invoice owner/payment evidence refused");
+                      .hasCauseInstanceOf(
+                          AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained
+                              .class);
                 }
                 return classification;
               })
@@ -4563,8 +4564,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     assertThatThrownBy(() ->
             checkout.prepareConfirmationDispatch(
                 CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD))
-        .isInstanceOf(RuntimeException.class)
-        .hasStackTraceContaining("Exact current first-invoice owner/payment evidence refused");
+        .isInstanceOf(
+            AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained.class);
     assertThat(count(c, "subscription_first_invoice_confirmations")).isZero();
     assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();
     assertThat(count(c, "subscription_first_invoice_completions")).isZero();
