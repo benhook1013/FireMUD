@@ -3,7 +3,6 @@ package net.firedevops.firemud.accountservice.controller;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
@@ -179,6 +178,12 @@ class AccountHostingFirstInvoiceControllerTest {
             "AUTH_UNAVAILABLE"),
         Arguments.of(
             new AccountAsymmetricJwtVerifier.VerificationException(), 401, "AUTH_SESSION_REVOKED"),
+        Arguments.of(
+            mock(
+                net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService
+                    .OriginalAccountBearerTimeRefused.class),
+            401,
+            "AUTH_SESSION_REVOKED"),
         Arguments.of(
             new net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader
                 .RegistryRefusedException(),

@@ -320,12 +320,6 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
             .isEqualTo("AWAITING_PAYMENT");
         assertThat(receiving.rawWebhook(hosting.signedSuccessPayload(), null).statusCode())
             .isEqualTo(400);
-        // Let the original controlled ten-second provider-dispatch lease expire without issuing
-        // repeated reconciliation commands or changing the real receiving clock.
-        Thread.sleep(Duration.ofSeconds(11));
-        // The accepted event must be created strictly after real owner consent. Signing the
-        // earlier provider snapshot again would only change its delivery timestamp.
-        hosting.clock().advance(Duration.between(hosting.clock().instant(), Instant.now()));
         var consentedAt =
             source
                 .dsl
@@ -334,7 +328,23 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
                         + " request_id = ?",
                     confirmation)
                 .get(0, OffsetDateTime.class);
-        var success = hosting.syntheticSignedSuccessAt(consentedAt.toInstant().plusSeconds(1));
+        // The provider-created second must be strictly later than the committed consent second.
+        long providerSecondDeadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        Instant databaseTime;
+        do {
+          databaseTime =
+              source
+                  .dsl
+                  .fetchSingle("SELECT clock_timestamp()")
+                  .get(0, OffsetDateTime.class)
+                  .toInstant();
+          if (databaseTime.getEpochSecond() > consentedAt.toEpochSecond()) break;
+          if (System.nanoTime() >= providerSecondDeadline)
+            throw new AssertionError("Provider observation did not advance past consent");
+          Thread.sleep(25);
+        } while (true);
+        hosting.clock().advanceToAtLeast(databaseTime);
+        var success = hosting.syntheticSignedSuccessAt(databaseTime);
         assertThat(JSON.readTree(success.payload()).path("created").asLong())
             .isGreaterThan(consentedAt.toEpochSecond());
         var completion = receiving.rawWebhook(success.payload(), success.signature());

@@ -183,8 +183,8 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
               "CREATE FUNCTION fixture_refuse_paused_reauthentication_binding() RETURNS trigger "
                   + "LANGUAGE plpgsql AS $$ BEGIN IF NEW.subscription_id = '"
                   + firstTuple.subscriptionId()
-                  + "'::uuid THEN RAISE EXCEPTION 'controlled paused billing reauthentication bind rollback' "
-                  + "USING ERRCODE = '23514'; END IF; RETURN NEW; END; $$");
+                  + "'::uuid THEN RAISE EXCEPTION 'controlled paused billing reauthentication bind"
+                  + " rollback' USING ERRCODE = '23514'; END IF; RETURN NEW; END; $$");
       firstHosting
           .dsl()
           .execute(
@@ -225,8 +225,9 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                   firstHosting
                       .dsl()
                       .fetchSingle(
-                          "SELECT account_uuid, reauthentication_evidence_id FROM "
-                              + "subscription_first_invoice_operation_fences WHERE subscription_id = ?",
+                          "SELECT account_uuid, reauthentication_evidence_id FROM"
+                              + " subscription_first_invoice_operation_fences WHERE subscription_id"
+                              + " = ?",
                           secondTuple.subscriptionId())
                       .get("account_uuid", UUID.class))
               .isEqualTo(second.account().getAccountUuid());
@@ -234,8 +235,9 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                   firstHosting
                       .dsl()
                       .fetchSingle(
-                          "SELECT reauthentication_evidence_id FROM "
-                              + "subscription_first_invoice_operation_fences WHERE subscription_id = ?",
+                          "SELECT reauthentication_evidence_id FROM"
+                              + " subscription_first_invoice_operation_fences WHERE subscription_id"
+                              + " = ?",
                           secondTuple.subscriptionId())
                       .get("reauthentication_evidence_id", UUID.class))
               .isEqualTo(secondEvidence);
@@ -266,7 +268,8 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
               firstHosting
                   .dsl()
                   .fetchSingle(
-                      "SELECT count(*) FROM account_recent_reauthentication_evidence WHERE request_id = ?",
+                      "SELECT count(*) FROM account_recent_reauthentication_evidence WHERE"
+                          + " request_id = ?",
                       firstReauthenticationRequest)
                   .get(0, Long.class))
           .isZero();
@@ -301,19 +304,20 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
               firstHosting
                   .dsl()
                   .fetchSingle(
-                      "SELECT evidence.xmin::text AS evidence_xmin, proof.xmin::text AS proof_xmin, "
-                          + "fence.xmin::text AS fence_xmin, evidence.billing_context_digest, "
-                          + "fence.binding_digest FROM account_recent_reauthentication_evidence evidence "
-                          + "JOIN account_recent_reauthentication_replay_credentials proof "
-                          + "ON proof.evidence_id = evidence.evidence_id "
-                          + "JOIN subscription_first_invoice_operation_fences fence "
-                          + "ON fence.reauthentication_evidence_id = evidence.evidence_id "
-                          + "WHERE evidence.evidence_id = ?",
+                      "SELECT evidence.xmin::text AS evidence_xmin, proof.xmin::text AS proof_xmin,"
+                          + " fence.xmin::text AS fence_xmin, evidence.billing_context_digest,"
+                          + " fence.binding_digest FROM account_recent_reauthentication_evidence"
+                          + " evidence JOIN account_recent_reauthentication_replay_credentials"
+                          + " proof ON proof.evidence_id = evidence.evidence_id JOIN"
+                          + " subscription_first_invoice_operation_fences fence ON"
+                          + " fence.reauthentication_evidence_id = evidence.evidence_id WHERE"
+                          + " evidence.evidence_id = ?",
                       firstHosting
                           .dsl()
                           .fetchSingle(
-                              "SELECT reauthentication_evidence_id FROM "
-                                  + "subscription_first_invoice_operation_fences WHERE subscription_id = ?",
+                              "SELECT reauthentication_evidence_id FROM"
+                                  + " subscription_first_invoice_operation_fences WHERE"
+                                  + " subscription_id = ?",
                               secondTuple.subscriptionId())
                           .get("reauthentication_evidence_id", UUID.class)))
           .satisfies(row -> {
@@ -327,7 +331,8 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
               firstHosting
                   .dsl()
                   .fetchSingle(
-                      "SELECT count(*) FROM account_recent_reauthentication_evidence WHERE request_id = ?",
+                      "SELECT count(*) FROM account_recent_reauthentication_evidence WHERE"
+                          + " request_id = ?",
                       secondReauthenticationRequest)
                   .get(0, Long.class))
           .isOne();
@@ -411,17 +416,19 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                     "secret",
                     PASSWORD));
         assertThat(unboundProof.statusCode()).isEqualTo(400);
-        var wrongCredential = new java.util.HashMap<>(
-            billingReauthenticationRequest(
-                tuple,
-                UUID.randomUUID(),
-                confirmation,
-                confirmation,
-                0L,
-                "INITIAL_CONFIRMATION",
-                issued.account().getEmail()));
+        var wrongCredential =
+            new java.util.HashMap<>(
+                billingReauthenticationRequest(
+                    tuple,
+                    UUID.randomUUID(),
+                    confirmation,
+                    confirmation,
+                    0L,
+                    "INITIAL_CONFIRMATION",
+                    issued.account().getEmail()));
         wrongCredential.put("secret", "incorrect-billing-secret");
-        var deniedProof = https.request("POST", path + "/reauthenticate", issued.compact(), wrongCredential);
+        var deniedProof =
+            https.request("POST", path + "/reauthenticate", issued.compact(), wrongCredential);
         assertThat(deniedProof.statusCode()).isEqualTo(401);
         assertThat(deniedProof.headers().firstValue("cache-control")).contains("no-store");
         var credentialDenial = JSON.readTree(deniedProof.body());
@@ -454,7 +461,8 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                 hosting
                     .dsl()
                     .fetchSingle(
-                        "SELECT purpose FROM account_recent_reauthentication_evidence WHERE evidence_id = ?",
+                        "SELECT purpose FROM account_recent_reauthentication_evidence WHERE"
+                            + " evidence_id = ?",
                         evidence)
                     .get(0, String.class))
             .isEqualTo(AccountRecentReauthenticationPolicy.BILLING_PURPOSE);
@@ -525,8 +533,9 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
         hosting
             .dsl()
             .execute(
-                "CREATE FUNCTION reject_first_invoice_authorization() RETURNS TRIGGER LANGUAGE plpgsql AS $$ "
-                    + "BEGIN RAISE EXCEPTION 'controlled first-invoice authorization rollback' USING ERRCODE='23514'; END; $$");
+                "CREATE FUNCTION reject_first_invoice_authorization() RETURNS TRIGGER LANGUAGE"
+                    + " plpgsql AS $$ BEGIN RAISE EXCEPTION 'controlled first-invoice authorization"
+                    + " rollback' USING ERRCODE='23514'; END; $$");
         hosting
             .dsl()
             .execute(
@@ -555,16 +564,18 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                   hosting
                       .dsl()
                       .fetchSingle(
-                          "SELECT encode(request_payload, 'hex') AS request_payload_hex, request_digest, "
-                              + "billing_context_digest, xmin::text AS row_xmin "
-                              + "FROM account_recent_reauthentication_evidence WHERE evidence_id = ?",
+                          "SELECT encode(request_payload, 'hex') AS request_payload_hex,"
+                              + " request_digest, billing_context_digest, xmin::text AS row_xmin"
+                              + " FROM account_recent_reauthentication_evidence WHERE evidence_id ="
+                              + " ?",
                           evidence))
               .isEqualTo(openingEvidenceBefore);
         } finally {
           hosting
               .dsl()
               .execute(
-                  "DROP TRIGGER reject_first_invoice_authorization ON subscription_first_invoice_authorizations");
+                  "DROP TRIGGER reject_first_invoice_authorization ON"
+                      + " subscription_first_invoice_authorizations");
           hosting.dsl().execute("DROP FUNCTION reject_first_invoice_authorization()");
         }
         hosting.loseNextFirstInvoiceConfirmationResponse();
@@ -610,8 +621,8 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                 hosting
                     .dsl()
                     .fetchSingle(
-                        "SELECT provider_idempotency_id FROM subscription_first_invoice_confirmations "
-                            + "WHERE request_id = ?",
+                        "SELECT provider_idempotency_id FROM"
+                            + " subscription_first_invoice_confirmations WHERE request_id = ?",
                         confirmation)
                     .get("provider_idempotency_id", UUID.class)
                     .toString())
@@ -699,7 +710,8 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
             hosting
                 .dsl()
                 .fetchSingle(
-                    "SELECT consented_at FROM subscription_first_invoice_confirmations WHERE request_id = ?",
+                    "SELECT consented_at FROM subscription_first_invoice_confirmations WHERE"
+                        + " request_id = ?",
                     confirmation)
                 .get(0, OffsetDateTime.class)
                 .toInstant();
@@ -723,13 +735,15 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
         hosting
             .dsl()
             .execute(
-                "CREATE FUNCTION reject_first_invoice_billing() RETURNS TRIGGER LANGUAGE plpgsql AS $$ "
-                    + "BEGIN RAISE EXCEPTION 'controlled first-invoice billing rollback' USING ERRCODE='23514'; END; $$");
+                "CREATE FUNCTION reject_first_invoice_billing() RETURNS TRIGGER LANGUAGE plpgsql AS"
+                    + " $$ BEGIN RAISE EXCEPTION 'controlled first-invoice billing rollback' USING"
+                    + " ERRCODE='23514'; END; $$");
         hosting
             .dsl()
             .execute(
-                "CREATE TRIGGER reject_first_invoice_billing BEFORE INSERT ON account_tenant_entitlement_outbox_events "
-                    + "FOR EACH ROW EXECUTE FUNCTION reject_first_invoice_billing()");
+                "CREATE TRIGGER reject_first_invoice_billing BEFORE INSERT ON"
+                    + " account_tenant_entitlement_outbox_events FOR EACH ROW EXECUTE FUNCTION"
+                    + " reject_first_invoice_billing()");
         try {
           assertThatThrownBy(() -> payments.completeSigned(signedPayload, signedHeader))
               .hasStackTraceContaining("controlled first-invoice billing rollback");
@@ -763,26 +777,40 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
           hosting
               .dsl()
               .execute(
-                  "DROP TRIGGER reject_first_invoice_billing ON account_tenant_entitlement_outbox_events");
+                  "DROP TRIGGER reject_first_invoice_billing ON"
+                      + " account_tenant_entitlement_outbox_events");
           hosting.dsl().execute("DROP FUNCTION reject_first_invoice_billing()");
         }
         var immutableIntake =
             hosting
                 .dsl()
                 .fetchSingle(
-                    "SELECT raw_payload, payload_sha256, xmin::text AS retained_xmin FROM stripe_event_inbox");
-        hosting
-            .clock()
-            .advance(
-                Duration.between(
-                    hosting.clock().instant(), billingFixtureDatabaseTime(hosting.dsl())));
+                    "SELECT raw_payload, payload_sha256, xmin::text AS retained_xmin FROM"
+                        + " stripe_event_inbox");
+        var retryAt =
+            hosting
+                .dsl()
+                .fetchSingle(
+                    """
+                    SELECT operation.retry_at
+                    FROM subscription_lifecycle_operations operation
+                    JOIN subscription_first_invoice_confirmations consent
+                      ON (consent.lifecycle_request_id, consent.subscription_id) =
+                         (operation.request_id, operation.subscription_id)
+                    WHERE consent.request_id = ?
+                    """,
+                    confirmation)
+                .get(0, OffsetDateTime.class)
+                .toInstant();
+        hosting.clock().advanceToAtLeast(retryAt);
         assertThat(payments.completeSigned(signedPayload, signedHeader).state())
             .isEqualTo("COMMITTED");
         assertThat(
                 hosting
                     .dsl()
                     .fetchSingle(
-                        "SELECT raw_payload, payload_sha256, xmin::text AS retained_xmin FROM stripe_event_inbox"))
+                        "SELECT raw_payload, payload_sha256, xmin::text AS retained_xmin FROM"
+                            + " stripe_event_inbox"))
             .isEqualTo(immutableIntake);
         assertThat(hosting.firstInvoiceConfirmations()).isEqualTo(1);
         var complete = https.request("GET", path, issued.compact(), null);
@@ -792,9 +820,10 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
             hosting
                 .dsl()
                 .fetchSingle(
-                    "SELECT c.committed_transaction_id AS completion_tx, r.committed_transaction_id AS receipt_tx "
-                        + "FROM subscription_first_invoice_completions c JOIN subscription_lifecycle_receipts r "
-                        + "ON r.request_id=c.lifecycle_request_id WHERE c.subscription_id=?",
+                    "SELECT c.committed_transaction_id AS completion_tx, r.committed_transaction_id"
+                        + " AS receipt_tx FROM subscription_first_invoice_completions c JOIN"
+                        + " subscription_lifecycle_receipts r ON"
+                        + " r.request_id=c.lifecycle_request_id WHERE c.subscription_id=?",
                     hosting.creation().subscriptionId());
         assertThat(atomic.get("completion_tx", Long.class))
             .isEqualTo(atomic.get("receipt_tx", Long.class));
@@ -847,12 +876,12 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
 
         var retainedEvent =
             dsl.fetchSingle(
-                "SELECT provider_event_id, raw_payload, payload_sha256, xmin::text AS retained_xmin "
-                    + "FROM stripe_event_inbox");
+                "SELECT provider_event_id, raw_payload, payload_sha256, xmin::text AS retained_xmin"
+                    + " FROM stripe_event_inbox");
         var retainedEvidence =
             dsl.fetchSingle(
-                "SELECT request_id, provider_event_id, event_payload_digest, xmin::text AS retained_xmin "
-                    + "FROM subscription_first_invoice_success_evidence");
+                "SELECT request_id, provider_event_id, event_payload_digest, xmin::text AS"
+                    + " retained_xmin FROM subscription_first_invoice_success_evidence");
         assertThat(retainedEvidence.get("request_id", UUID.class))
             .isEqualTo(confirmation.requestId());
         assertThat(retainedEvidence.get("provider_event_id"))
@@ -873,7 +902,8 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
             .isEqualTo(503);
         assertThat(
                 dsl.fetchSingle(
-                        "SELECT attempt_count FROM subscription_lifecycle_operations WHERE request_id = ?",
+                        "SELECT attempt_count FROM subscription_lifecycle_operations WHERE"
+                            + " request_id = ?",
                         lifecycleRequestId)
                     .get(0, Integer.class))
             .isOne();
@@ -890,19 +920,20 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
             .isEqualTo(lifecycleRequestId);
         assertThat(
                 dsl.fetchSingle(
-                        "SELECT attempt_count FROM subscription_lifecycle_operations WHERE request_id = ?",
+                        "SELECT attempt_count FROM subscription_lifecycle_operations WHERE"
+                            + " request_id = ?",
                         lifecycleRequestId)
                     .get(0, Integer.class))
             .isEqualTo(2);
         assertThat(
                 dsl.fetchSingle(
-                    "SELECT provider_event_id, raw_payload, payload_sha256, xmin::text AS retained_xmin "
-                        + "FROM stripe_event_inbox"))
+                    "SELECT provider_event_id, raw_payload, payload_sha256, xmin::text AS"
+                        + " retained_xmin FROM stripe_event_inbox"))
             .isEqualTo(retainedEvent);
         assertThat(
                 dsl.fetchSingle(
-                    "SELECT request_id, provider_event_id, event_payload_digest, xmin::text AS retained_xmin "
-                        + "FROM subscription_first_invoice_success_evidence"))
+                    "SELECT request_id, provider_event_id, event_payload_digest, xmin::text AS"
+                        + " retained_xmin FROM subscription_first_invoice_success_evidence"))
             .isEqualTo(retainedEvidence);
         assertThat(hosting.firstInvoiceConfirmations()).isOne();
         assertThat(hosting.lastFirstInvoiceConfirmationIdempotencyKey())
@@ -1002,7 +1033,8 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                   hosting
                       .dsl()
                       .fetchSingle(
-                          "SELECT count(*) FROM account_recent_reauthentication_evidence WHERE request_id = ?",
+                          "SELECT count(*) FROM account_recent_reauthentication_evidence WHERE"
+                              + " request_id = ?",
                           openingProofRequestId)
                       .get(0, Long.class))
               .isZero();
@@ -1014,7 +1046,8 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
           hosting
               .dsl()
               .execute(
-                  "DROP TRIGGER fixture_refuse_opening_fence ON subscription_first_invoice_operation_fences");
+                  "DROP TRIGGER fixture_refuse_opening_fence ON"
+                      + " subscription_first_invoice_operation_fences");
           hosting.dsl().execute("DROP FUNCTION fixture_refuse_opening_fence()");
         }
         var openingProof =
@@ -1192,8 +1225,8 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                 hosting
                     .dsl()
                     .fetchSingle(
-                        "SELECT request_id, authorization_request_id, reauthentication_evidence_id FROM "
-                            + "subscription_first_invoice_authorizations")
+                        "SELECT request_id, authorization_request_id, reauthentication_evidence_id"
+                            + " FROM subscription_first_invoice_authorizations")
                     .get("request_id", UUID.class))
             .isEqualTo(originalRequestId);
         assertThat(
@@ -1238,8 +1271,8 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                 hosting
                     .dsl()
                     .fetchSingle(
-                        "SELECT provider_idempotency_id FROM subscription_first_invoice_confirmations "
-                            + "WHERE request_id = ?",
+                        "SELECT provider_idempotency_id FROM"
+                            + " subscription_first_invoice_confirmations WHERE request_id = ?",
                         originalRequestId)
                     .get("provider_idempotency_id", UUID.class)
                     .toString())
@@ -1269,9 +1302,9 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                 hosting
                     .dsl()
                     .fetchSingle(
-                        "SELECT encode(request_payload, 'hex') AS request_payload_hex, request_digest, "
-                            + "billing_context_digest, xmin::text AS row_xmin "
-                            + "FROM account_recent_reauthentication_evidence WHERE evidence_id = ?",
+                        "SELECT encode(request_payload, 'hex') AS request_payload_hex,"
+                            + " request_digest, billing_context_digest, xmin::text AS row_xmin FROM"
+                            + " account_recent_reauthentication_evidence WHERE evidence_id = ?",
                         openingEvidence))
             .isEqualTo(evidenceBefore);
         JsonNode after = JSON.readTree(https.request("GET", path, issued.compact(), null).body());
@@ -1297,9 +1330,9 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
             .transaction(configuration -> {
               var fixture = org.jooq.impl.DSL.using(configuration);
               fixture.execute(
-                  "INSERT INTO account_billing_reauthentication_policy_values "
-                      + "(policy_scope, policy_version, recent_age_seconds, max_clock_skew_seconds) "
-                      + "VALUES ('DEPLOYMENT', 2, 4, 0)");
+                  "INSERT INTO account_billing_reauthentication_policy_values (policy_scope,"
+                      + " policy_version, recent_age_seconds, max_clock_skew_seconds) VALUES"
+                      + " ('DEPLOYMENT', 2, 4, 0)");
               fixture.execute(
                   "UPDATE account_billing_reauthentication_policy_current "
                       + "SET policy_version = 2 WHERE policy_scope = 'DEPLOYMENT'");
@@ -1334,8 +1367,9 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
             hosting
                 .dsl()
                 .fetchSingle(
-                    "SELECT clock_timestamp() >= issued_at + recent_age_seconds * interval '1 second' "
-                        + "FROM account_recent_reauthentication_evidence WHERE evidence_id = ?",
+                    "SELECT clock_timestamp() >= issued_at + recent_age_seconds * interval '1"
+                        + " second' FROM account_recent_reauthentication_evidence WHERE evidence_id"
+                        + " = ?",
                     expiredEvidence)
                 .get(0, Boolean.class))) {
           if (System.nanoTime() >= deadline)
@@ -1370,9 +1404,9 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                 hosting
                     .dsl()
                     .fetchSingle(
-                        "SELECT encode(request_payload, 'hex') AS request_payload_hex, request_digest, "
-                            + "billing_context_digest, xmin::text AS row_xmin "
-                            + "FROM account_recent_reauthentication_evidence WHERE evidence_id = ?",
+                        "SELECT encode(request_payload, 'hex') AS request_payload_hex,"
+                            + " request_digest, billing_context_digest, xmin::text AS row_xmin FROM"
+                            + " account_recent_reauthentication_evidence WHERE evidence_id = ?",
                         expiredEvidence))
             .isEqualTo(expiredEvidenceBefore);
         assertNoReceipt(hosting);
@@ -1473,8 +1507,8 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
           hosting
               .dsl()
               .fetchOne(
-                  "SELECT to_jsonb(billing_row)::text AS row_image, billing_row.xmin::text AS row_xmin "
-                      + "FROM "
+                  "SELECT to_jsonb(billing_row)::text AS row_image, billing_row.xmin::text AS"
+                      + " row_xmin FROM "
                       + table
                       + " billing_row WHERE subscription_id = ?",
                   subscriptionId);
@@ -1500,7 +1534,8 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
     return hosting
         .dsl()
         .fetchSingle(
-            "SELECT count(*) FROM account_recent_reauthentication_consumptions WHERE evidence_id = ?",
+            "SELECT count(*) FROM account_recent_reauthentication_consumptions WHERE evidence_id ="
+                + " ?",
             evidenceId)
         .get(0, Long.class);
   }

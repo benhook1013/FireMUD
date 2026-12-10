@@ -632,7 +632,7 @@ public final class AccountControlUiActorService {
     }
   }
 
-  static final class OriginalAccountBearerTimeRefused extends IllegalStateException {
+  public static final class OriginalAccountBearerTimeRefused extends IllegalStateException {
     private OriginalAccountBearerTimeRefused() {
       super("Exact current authenticated initial creator required");
     }

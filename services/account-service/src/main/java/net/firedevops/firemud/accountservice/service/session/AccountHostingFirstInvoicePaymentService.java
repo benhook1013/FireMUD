@@ -173,7 +173,8 @@ public final class AccountHostingFirstInvoicePaymentService {
           if ((!canceled
                   && confirmationRequestId != null
                   && payments.hasQualifyingSignedSuccessIntake(invoice, confirmationRequestId))
-              || payments.hasReconciliationOnlySignedSuccessIntake(invoice)) {
+              || ((!canceled || confirmationRequestId != null)
+                  && payments.hasReconciliationOnlySignedSuccessIntake(invoice))) {
             return "RECONCILING";
           }
           return canceled ? "CANCELED" : "AWAITING_PAYMENT";
@@ -411,7 +412,8 @@ public final class AccountHostingFirstInvoicePaymentService {
                   return actor.expiresAt();
                 });
         Instant now = clock.instant();
-        if (!now.isBefore(dispatch.validUntil()) || !now.isBefore(bearerExpiry)) {
+        if (!now.isBefore(bearerExpiry)) throw new VerificationException();
+        if (!now.isBefore(dispatch.validUntil())) {
           throw new IllegalStateException(
               "Exact current first-invoice owner/payment evidence refused");
         }
@@ -545,13 +547,15 @@ public final class AccountHostingFirstInvoicePaymentService {
     return false;
   }
 
-  private static boolean isRelatedPaidObservationExpired(Throwable failure) {
+  private static boolean isLatePaidObservationExpired(Throwable failure) {
     for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
       if (cause instanceof PSQLException postgresFailure
           && "23514".equals(postgresFailure.getSQLState())) {
         var serverError = postgresFailure.getServerErrorMessage();
         return serverError != null
-            && "first_invoice_related_paid_observation_expired".equals(serverError.getConstraint());
+            && ("first_invoice_primary_paid_observation_expired".equals(serverError.getConstraint())
+                || "first_invoice_related_paid_observation_expired"
+                    .equals(serverError.getConstraint()));
       }
     }
     return false;
@@ -634,7 +638,7 @@ public final class AccountHostingFirstInvoicePaymentService {
         outcome = retainOriginalSignedObservation(event, paid.observation());
       } catch (RuntimeException failure) {
         if (!(failure instanceof UnconsentedObservationExpired)
-            && !isRelatedPaidObservationExpired(failure)) throw failure;
+            && !isLatePaidObservationExpired(failure)) throw failure;
         return new Completion("RECONCILING", null, "FIRST_INVOICE_OBSERVATION_EXPIRED");
       }
       if (!outcome.latePaidConflict()) {

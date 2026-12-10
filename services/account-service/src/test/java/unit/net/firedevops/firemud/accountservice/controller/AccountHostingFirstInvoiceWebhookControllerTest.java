@@ -96,10 +96,16 @@ class AccountHostingFirstInvoiceWebhookControllerTest {
         .isInstanceOf(ResponseStatusException.class);
     assertThatThrownBy(() -> controller.receive(request(new byte[] {(byte) 0xc3, 0x28})))
         .isInstanceOf(ResponseStatusException.class);
+    assertThatThrownBy(() -> controller.receive(request(new byte[0])))
+        .isInstanceOfSatisfying(
+            ResponseStatusException.class,
+            error -> assertThat(error.getStatusCode().value()).isEqualTo(400));
     assertThatThrownBy(() ->
             controller.receive(
                 request(new byte[AccountHostingFirstInvoiceWebhookController.MAX_BODY_BYTES + 1])))
-        .isInstanceOf(ResponseStatusException.class);
+        .isInstanceOfSatisfying(
+            ResponseStatusException.class,
+            error -> assertThat(error.getStatusCode().value()).isEqualTo(413));
     verifyNoInteractions(payments);
   }
 

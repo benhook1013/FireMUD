@@ -73,7 +73,8 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     verify(f.repository).requireAwaitingPayment(f.invoice, 3);
     verify(f.dsl)
         .fetchOne(
-            "SELECT * FROM subscription_first_invoice_operation_fences WHERE subscription_id = ? FOR UPDATE",
+            "SELECT * FROM subscription_first_invoice_operation_fences WHERE subscription_id = ?"
+                + " FOR UPDATE",
             f.invoice.subscriptionId());
     verify(f.dsl, never()).execute(anyString(), any(Object[].class));
     f.fencePresent = false;
@@ -969,6 +970,11 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
 
     assertThat(f.repository.claimCommand(dispatch, actor, COMMAND_BUDGET, bearerExpiry)).isNull();
     assertThat(f.commandClaimed).isFalse();
+    f.databaseClaimTime = bearerExpiry;
+    assertThatThrownBy(
+            () -> f.repository.claimCommand(dispatch, actor, COMMAND_BUDGET, bearerExpiry))
+        .isInstanceOf(VerificationException.class);
+    assertThat(f.commandClaimed).isFalse();
     assertThat(f.repository.claimCommand(dispatch, actor, COMMAND_BUDGET, TEST_BEARER_EXPIRY))
         .isNotNull();
   }
@@ -1371,6 +1377,35 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                           "invoice_expires_at", invoice.expiresAt().atOffset(ZoneOffset.UTC)))
                   : null;
             }
+            if (sql.contains("INSERT INTO subscription_first_invoice_command_claims")) {
+              assertThat(sql)
+                  .contains(
+                      "claimed_at, transport_budget_millis",
+                      "WITH claim_time AS MATERIALIZED (SELECT clock_timestamp() AS claimed_at)",
+                      "SELECT ?, ?, ?, claim_time.claimed_at, ?",
+                      "FROM claim_time",
+                      "claim_time.claimed_at + (?::bigint * interval '1 millisecond')",
+                      "< LEAST(?::timestamptz, ?::timestamptz)",
+                      "ON CONFLICT (request_id) DO NOTHING");
+              assertThat(values[0]).isEqualTo(originalId);
+              assertThat(values[1]).isEqualTo(invoice.subscriptionId());
+              assertThat(values[2]).isEqualTo(authorizationId);
+              assertThat(values[3]).isEqualTo(COMMAND_BUDGET.toMillis());
+              assertThat(values[4]).isEqualTo(values[3]);
+              Instant validUntil = ((OffsetDateTime) values[5]).toInstant();
+              Instant bearerExpiry = ((OffsetDateTime) values[6]).toInstant();
+              Instant earliest = validUntil.isBefore(bearerExpiry) ? validUntil : bearerExpiry;
+              boolean inserted =
+                  !commandClaimed
+                      && databaseClaimTime.plusMillis((Long) values[4]).isBefore(earliest);
+              if (inserted) commandClaimed = true;
+              return row(
+                  Map.of(
+                      "claimed_at",
+                      databaseClaimTime.atOffset(ZoneOffset.UTC),
+                      "inserted",
+                      inserted));
+            }
             if (sql.contains("FROM subscription_first_invoice_command_claims")) {
               assertThat(sql)
                   .contains(
@@ -1430,30 +1465,6 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                               "created_transaction_id",
                               99L)));
                   latestVersion = (Long) values[3];
-                  return 1;
-                }
-                if (sql.contains("INSERT INTO subscription_first_invoice_command_claims")) {
-                  assertThat(sql)
-                      .contains(
-                          "claimed_at, transport_budget_millis",
-                          "WITH claim_time AS MATERIALIZED (SELECT clock_timestamp() AS claimed_at)",
-                          "SELECT ?, ?, ?, claim_time.claimed_at, ?",
-                          "FROM claim_time",
-                          "claim_time.claimed_at + (?::bigint * interval '1 millisecond')",
-                          "< LEAST(?::timestamptz, ?::timestamptz)",
-                          "ON CONFLICT (request_id) DO NOTHING");
-                  assertThat(values[0]).isEqualTo(originalId);
-                  assertThat(values[1]).isEqualTo(invoice.subscriptionId());
-                  assertThat(values[2]).isEqualTo(authorizationId);
-                  assertThat(values[3]).isEqualTo(COMMAND_BUDGET.toMillis());
-                  assertThat(values[4]).isEqualTo(values[3]);
-                  Instant validUntil = ((OffsetDateTime) values[5]).toInstant();
-                  Instant bearerExpiry = ((OffsetDateTime) values[6]).toInstant();
-                  Instant earliest = validUntil.isBefore(bearerExpiry) ? validUntil : bearerExpiry;
-                  if (commandClaimed
-                      || !databaseClaimTime.plusMillis((Long) values[4]).isBefore(earliest))
-                    return 0;
-                  commandClaimed = true;
                   return 1;
                 }
                 throw new AssertionError(sql);
