@@ -415,7 +415,7 @@ public final class AccountControlUiIssuanceService {
   }
 
   /** Signals a retained original credential that can no longer be recovered. */
-  public static final class PermanentRecoveryDenialException extends RuntimeException {
+  public static final class PermanentRecoveryDenialException extends IllegalStateException {
     public PermanentRecoveryDenialException() {
       super("Control-ui original credential recovery is permanently denied");
     }
@@ -438,7 +438,7 @@ public final class AccountControlUiIssuanceService {
                 .capture(original.accountId, original.tenantId(), environment.orElseThrow());
     fences.lockProducerSourcesNowait(source.sources());
     if (!Arrays.equals(source.evidence(), original.sources)) {
-      throw denied();
+      throw new PermanentRecoveryDenialException();
     }
     var signer = signers.requireOriginal(original.signerReceipt);
     var stored = operations.findRequest(original.requestId);
@@ -447,7 +447,7 @@ public final class AccountControlUiIssuanceService {
         || !Arrays.equals(stored.sources, original.sources)
         || !Arrays.equals(stored.claims, original.claims)
         || !Arrays.equals(stored.signerReceipt, original.signerReceipt)) {
-      throw denied();
+      throw new PermanentRecoveryDenialException();
     }
     return new Prepared(stored, source, signer);
   }

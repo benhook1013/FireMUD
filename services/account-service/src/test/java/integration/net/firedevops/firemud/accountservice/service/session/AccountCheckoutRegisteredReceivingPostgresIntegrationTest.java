@@ -296,11 +296,15 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         }
         hosting.firstInvoiceConfirmationStatus("requires_action");
         var handoff = receiving.request("POST", authorizationPath, bearer, authorization);
-        assertThat(handoff.statusCode()).isEqualTo(200);
-        assertThat(JSON.readTree(handoff.body()).path("status").asText())
-            .isEqualTo("requires_action");
-        assertThat(receiving.request("POST", authorizationPath, bearer, authorization).statusCode())
-            .isEqualTo(200);
+        var sameOwnerRetry = receiving.request("POST", authorizationPath, bearer, authorization);
+        for (var response : List.of(handoff, sameOwnerRetry)) {
+          assertThat(response.statusCode()).isEqualTo(200);
+          assertThat(response.headers().firstValue("cache-control")).contains("no-store");
+          var action = JSON.readTree(response.body());
+          assertThat(action.path("status").asText()).isEqualTo("requires_action");
+          assertThat(action.path("clientSecret").asText())
+              .isEqualTo(tuple.path("paymentIntentId").asText() + "_secret_testOnly");
+        }
         if (preRowRenewal) {
           assertThat(receiving.request("POST", path + "/confirm", bearer, consent).statusCode())
               .isEqualTo(409);

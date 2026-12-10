@@ -1102,11 +1102,10 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || dispatch.authorizationVersion() != auth.get("authorization_version", Long.class)
         || dispatch.authorizationVersion() != authorizationVersion(invoice.subscriptionId())
         || !dispatch.validUntil().equals(validUntil)) throw refused();
-    requireNoRetainedSignedSuccess(invoice);
+    requireNoRetainedSignedSuccess(invoice, Objects.requireNonNull(bearerExpiresAt));
     // Sample database wall time once under the owner fence. Use that exact instant for
     // both the claim journal and the authorization/bearer transport budget.
     // Fresh authorization is still required at the final dispatch guard.
-    Objects.requireNonNull(bearerExpiresAt);
     Record outcome =
         dsl.fetchOne(
             """
@@ -1401,12 +1400,22 @@ public final class AccountHostingFirstInvoicePaymentRepository {
    * a fresh READ COMMITTED snapshot; intake takes that same intent lock.
    */
   private void requireNoRetainedSignedSuccess(AccountHostingFirstInvoicePayment invoice) {
+    requireNoRetainedSignedSuccess(invoice, null);
+  }
+
+  private void requireNoRetainedSignedSuccess(
+      AccountHostingFirstInvoicePayment invoice, Instant bearerExpiresAt) {
     Boolean retained =
         dsl.fetchSingle(
                 "SELECT account_first_invoice_signed_success_retained(?, ?)",
                 invoice.paymentIntentId(),
                 invoice.livemode())
             .get(0, Boolean.class);
+    if (Boolean.TRUE.equals(retained)
+        && bearerExpiresAt != null
+        && !databaseWallTime().isBefore(bearerExpiresAt)) {
+      throw new VerificationException();
+    }
     if (!Boolean.FALSE.equals(retained)) throw refused();
   }
 
