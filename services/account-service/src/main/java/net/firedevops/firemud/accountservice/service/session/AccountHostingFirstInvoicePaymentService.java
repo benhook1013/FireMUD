@@ -340,7 +340,8 @@ public final class AccountHostingFirstInvoicePaymentService {
     Duration billingWindow = Duration.ofSeconds(recentAgeSeconds - maxClockSkewSeconds);
     if (billingWindow.compareTo(provider.confirmationTransportBudget()) <= 0) {
       throw new IllegalStateException(
-          "Effective billing reauthentication window must exceed the confirmation transport budget");
+          "Effective billing reauthentication window must exceed the confirmation transport"
+              + " budget");
     }
   }
 
@@ -515,6 +516,18 @@ public final class AccountHostingFirstInvoicePaymentService {
     return false;
   }
 
+  private static boolean isRelatedPaidObservationExpired(Throwable failure) {
+    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      if (cause instanceof PSQLException postgresFailure
+          && "23514".equals(postgresFailure.getSQLState())) {
+        var serverError = postgresFailure.getServerErrorMessage();
+        return serverError != null
+            && "first_invoice_related_paid_observation_expired".equals(serverError.getConstraint());
+      }
+    }
+    return false;
+  }
+
   private static boolean isTransientNoSendRetentionFailure(Throwable failure) {
     for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
       if (cause instanceof PSQLException postgresFailure
@@ -590,7 +603,9 @@ public final class AccountHostingFirstInvoicePaymentService {
       AccountHostingFirstInvoicePaymentRepository.SignedOutcome outcome;
       try {
         outcome = retainOriginalSignedObservation(event, paid.observation());
-      } catch (UnconsentedObservationExpired expired) {
+      } catch (RuntimeException failure) {
+        if (!(failure instanceof UnconsentedObservationExpired)
+            && !isRelatedPaidObservationExpired(failure)) throw failure;
         return new Completion("RECONCILING", null, "FIRST_INVOICE_OBSERVATION_EXPIRED");
       }
       if (!outcome.latePaidConflict()) {
