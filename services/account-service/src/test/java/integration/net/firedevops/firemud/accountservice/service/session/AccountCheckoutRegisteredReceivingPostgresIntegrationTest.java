@@ -825,7 +825,10 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
                 if (grpc != null) {
                   grpc.shutdownNow();
                   try {
-                    grpc.awaitTermination(5, TimeUnit.SECONDS);
+                    if (!grpc.awaitTermination(5, TimeUnit.SECONDS)) {
+                      throw new IllegalStateException(
+                          "gRPC fixture did not stop within five seconds");
+                    }
                   } catch (InterruptedException interrupted) {
                     shutdownInterrupted.set(true);
                     throw interrupted;

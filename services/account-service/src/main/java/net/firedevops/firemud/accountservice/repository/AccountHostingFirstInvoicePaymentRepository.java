@@ -1049,7 +1049,16 @@ public final class AccountHostingFirstInvoicePaymentRepository {
   /** Final database wall-clock gate after the owner has locked and validated the handoff. */
   public void requireUnexpiredHandoff(ConfirmationDispatch dispatch) {
     transaction();
-    if (!databaseWallTime().isBefore(dispatch.validUntil())) throw refused();
+    if (!databaseWallTime().isBefore(dispatch.validUntil())) throw new HandoffExpired();
+  }
+
+  /** The final billing clock gate expired, distinct from other handoff refusals. */
+  public static final class HandoffExpired extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    private HandoffExpired() {
+      super("Exact current first-invoice owner/payment evidence refused");
+    }
   }
 
   private CurrentDispatch requireCurrentDispatch(ConfirmationDispatch prepared, UUID actor) {
