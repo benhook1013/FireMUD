@@ -93,6 +93,24 @@ class AccountCheckoutHttpClientTlsTest {
   }
 
   @Test
+  void refusesNonConcreteUpstreamJsonMediaType() throws Exception {
+    var captured = new AtomicReference<CapturedRequest>();
+    AtomicInteger requests = startServer(200, JSON_RESPONSE, captured, "application/*");
+    client = newClient(pki.caCertificate(), server.port());
+    HttpHeaders headers = new HttpHeaders();
+    headers.set(HttpHeaders.AUTHORIZATION, "Bearer caller-jwt");
+
+    var response =
+        client
+            .forward(HttpMethod.GET, SUBSCRIPTION_PATH, headers, new byte[0])
+            .block(Duration.ofSeconds(8));
+
+    assertThat(response).isNotNull();
+    assertThat(response.status()).isEqualTo(HttpStatus.BAD_GATEWAY);
+    assertThat(requests).hasValue(1);
+  }
+
+  @Test
   void refusesMissingOrInvalidOwnerBearerAsUnauthorizedWithoutContactingAccount() throws Exception {
     var captured = new AtomicReference<CapturedRequest>();
     AtomicInteger requests = startServer(200, JSON_RESPONSE, captured);
@@ -361,6 +379,15 @@ class AccountCheckoutHttpClientTlsTest {
 
   private AtomicInteger startServer(
       int status, byte[] responseBody, AtomicReference<CapturedRequest> captured) throws Exception {
+    return startServer(status, responseBody, captured, "application/json");
+  }
+
+  private AtomicInteger startServer(
+      int status,
+      byte[] responseBody,
+      AtomicReference<CapturedRequest> captured,
+      String contentType)
+      throws Exception {
     Path cert = writeCertificate(temporaryDirectory.resolve("account-server.crt"));
     Path key = writePrivateKey(temporaryDirectory.resolve("account-server.key"));
     var sslContext = SslContextBuilder.forServer(cert.toFile(), key.toFile()).build();
@@ -381,7 +408,7 @@ class AccountCheckoutHttpClientTlsTest {
                       captured.set(capture(request, body));
                       return response
                           .status(status)
-                          .header(HttpHeaders.CONTENT_TYPE, "application/json")
+                          .header(HttpHeaders.CONTENT_TYPE, contentType)
                           .sendByteArray(Mono.just(responseBody))
                           .then();
                     }))

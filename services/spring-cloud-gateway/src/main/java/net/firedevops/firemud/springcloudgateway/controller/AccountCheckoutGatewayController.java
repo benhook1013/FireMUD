@@ -95,8 +95,16 @@ public final class AccountCheckoutGatewayController {
           final LoginBody input;
           final Request request;
           try {
-            input = JSON.readValue(body, LoginBody.class);
-            if (input == null) throw new IllegalArgumentException("Login object required");
+            var node = JSON.readTree(body);
+            if (node == null
+                || !node.isObject()
+                || !node.path("requestId").isTextual()
+                || !node.path("callerContextId").isTextual()
+                || !node.path("email").isTextual()
+                || !node.path("secret").isTextual()) {
+              throw new IllegalArgumentException("Login requires exact string fields");
+            }
+            input = JSON.treeToValue(node, LoginBody.class);
             request =
                 new Request(
                     parseUuid(input.requestId()),
@@ -154,6 +162,9 @@ public final class AccountCheckoutGatewayController {
   @GetMapping("/billing/hosting/subscriptions/{subscriptionId}/first-invoice")
   public Mono<ResponseEntity<byte[]>> getFirstInvoice(
       @PathVariable String subscriptionId, ServerWebExchange exchange) {
+    if (!HttpMethod.GET.equals(exchange.getRequest().getMethod())) {
+      return Mono.just(jsonResponse(HttpStatus.METHOD_NOT_ALLOWED, errorJson("ERROR")));
+    }
     if (!isSecureRequest(exchange) || hasQuery(exchange) || !canonicalUuid(subscriptionId)) {
       return Mono.just(jsonResponse(HttpStatus.BAD_REQUEST, errorJson("ERROR")));
     }

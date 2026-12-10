@@ -259,6 +259,46 @@ class AccountCheckoutGatewayControllerTest {
   }
 
   @Test
+  void refusesNonStringLoginFieldsBeforeAccount() {
+    var authClient = mock(AccountControlUiAuthenticationClient.class);
+    var checkoutClient = mock(AccountCheckoutHttpClient.class);
+    var controller = new AccountCheckoutGatewayController(authClient, checkoutClient, properties());
+    String body = loginJson().replace("\"" + SECRET + "\"", "123");
+
+    var response = controller.login(secureExchange("/api/account/auth/login", body)).block();
+
+    assertThat(response).isNotNull();
+    assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+    verify(authClient, never()).login(any());
+    verifyNoCheckoutCalls(checkoutClient);
+  }
+
+  @Test
+  void neverForwardsHeadAsAnAccountGet() {
+    var authClient = mock(AccountControlUiAuthenticationClient.class);
+    var checkoutClient = mock(AccountCheckoutHttpClient.class);
+    var controller = new AccountCheckoutGatewayController(authClient, checkoutClient, properties());
+    var head =
+        MockServerHttpRequest.method(
+                HttpMethod.HEAD,
+                URI.create(
+                    "https://localhost/api/account/billing/hosting/subscriptions/"
+                        + SUBSCRIPTION_ID
+                        + "/first-invoice"))
+            .sslInfo(mock(SslInfo.class))
+            .header(HttpHeaders.AUTHORIZATION, "Bearer " + TOKEN)
+            .build();
+
+    var response =
+        controller
+            .getFirstInvoice(SUBSCRIPTION_ID.toString(), MockServerWebExchange.from(head))
+            .block();
+    assertThat(response).isNotNull();
+    assertThat(response.getStatusCode()).isEqualTo(HttpStatus.METHOD_NOT_ALLOWED);
+    verifyNoCheckoutCalls(checkoutClient);
+  }
+
+  @Test
   void stalledChunkedWebhookBodyTimesOutCancelsAndReleasesWithoutForwarding() {
     var authClient = mock(AccountControlUiAuthenticationClient.class);
     var checkoutClient = mock(AccountCheckoutHttpClient.class);

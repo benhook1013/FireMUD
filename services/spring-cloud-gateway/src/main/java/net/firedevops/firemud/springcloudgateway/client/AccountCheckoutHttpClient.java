@@ -249,7 +249,7 @@ public final class AccountCheckoutHttpClient {
     if (contentType == null) return false;
     try {
       MediaType parsed = MediaType.parseMediaType(contentType);
-      return MediaType.APPLICATION_JSON.isCompatibleWith(parsed);
+      return MediaType.APPLICATION_JSON.equalsTypeAndSubtype(parsed);
     } catch (RuntimeException malformed) {
       return false;
     }
