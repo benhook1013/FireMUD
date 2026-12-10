@@ -365,8 +365,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
     String secret = requiresAction ? intent.getClientSecret() : null;
     require(!requiresAction || (secret != null && secret.startsWith(intent.getId() + "_secret_")));
     if (!clock.instant().isBefore(dispatch.validUntil())) {
-      if (requiresAction) throw new ActionHandoffExpired();
-      throw refused();
+      throw new ProviderResultExpired();
     }
     return new Handoff(intent.getStatus(), secret);
   }
@@ -613,10 +612,10 @@ public final class StripeHostingFirstInvoicePaymentClient {
   }
 
   /** The exact response no longer permits disclosure; it is never evidence that no POST ran. */
-  public static final class ActionHandoffExpired extends IllegalStateException {
+  public static final class ProviderResultExpired extends IllegalStateException {
     private static final long serialVersionUID = 1L;
 
-    private ActionHandoffExpired() {
+    private ProviderResultExpired() {
       super("Exact existing first-invoice provider binding refused");
     }
   }

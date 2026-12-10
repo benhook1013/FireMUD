@@ -184,7 +184,11 @@ public final class AccountControlUiIssuanceService {
             AccountServiceImpl.ControlUiPrimaryIdentity authenticated;
             try {
               authenticated =
-                  primaryAuthentication.authenticateControlUiPrimaryIdentity(email, request.secret);
+                  request.scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT
+                      ? primaryAuthentication.authenticateControlUiPrimaryIdentityByEmail(
+                          email, request.secret)
+                      : primaryAuthentication.authenticateControlUiPrimaryIdentity(
+                          email, request.secret);
             } catch (AuthenticationException denial) {
               // Only primary denial commits attempt accounting. No signer/issuance work
               // follows.
@@ -363,23 +367,12 @@ public final class AccountControlUiIssuanceService {
       // Persist denial first; ambiguous/missing Redis evidence leaves REVOKING, never success.
       var failed =
           transaction.execute(ignored -> operations.beginRecoveryFailure(permanent.original));
-      if (failed == null) {
+      if (failed == null
+          || !java.util.List.of("FAILED", "REVOKING", "REVOKED").contains(failed.status)) {
         throw denied();
       }
-      if ("REVOKING".equals(failed.status)) {
-        try {
-          if (clock.millis() < failed.expiryMillis()) {
-            finishRevocation(failed, false);
-          }
-        } catch (RuntimeException cleanupFailure) {
-          // SQL already committed denial. Missing cleanup proof keeps the durable intent pending.
-          LOGGER.debug(
-              "Account control-ui revocation remains pending ({})",
-              cleanupFailure.getClass().getSimpleName());
-        }
-      } else if (!java.util.List.of("FAILED", "REVOKED").contains(failed.status)) {
-        throw denied();
-      }
+      // The committed row already denies recovery and bearer use. Only maintenance waits for
+      // Coordination and records an exact cleanup receipt.
       throw new PermanentRecoveryDenialException();
     } finally {
       Arrays.fill(exactRequest, (byte) 0);
@@ -403,7 +396,7 @@ public final class AccountControlUiIssuanceService {
       }
       // Advance before Coordination: one refused row must not starve other work.
       revocationCursor = pending.operationId;
-      finishRevocation(pending, true);
+      finishRevocation(pending);
     } catch (RuntimeException failure) {
       // Preserve the durable denial. Do not log owner identifiers or provider detail.
       LOGGER.debug(
@@ -411,13 +404,10 @@ public final class AccountControlUiIssuanceService {
     }
   }
 
-  private void finishRevocation(
-      AccountControlUiIssuanceRepository.Stored pending, boolean maintenance) {
+  private void finishRevocation(AccountControlUiIssuanceRepository.Stored pending) {
     var receipt = registry.revoke(pending);
     transaction.execute(ignored -> {
-      if (maintenance) {
-        operations.boundRevocationMaintenanceQueries();
-      }
+      operations.boundRevocationMaintenanceQueries();
       operations.finishRecoveryFailure(pending, receipt);
       return null;
     });

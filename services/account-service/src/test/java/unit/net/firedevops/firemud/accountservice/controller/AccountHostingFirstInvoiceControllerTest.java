@@ -493,6 +493,44 @@ class AccountHostingFirstInvoiceControllerTest {
     verifyNoInteractions(service);
   }
 
+  @Test
+  void confirmationAndRenewalRejectMissingProofBeforeCallingTheOwner() throws Exception {
+    var service = mock(AccountHostingFirstInvoicePaymentService.class);
+    var mvc = registeredController(service);
+    UUID subscription = UUID.randomUUID();
+    for (String operation : new String[] {"confirm", "renew"}) {
+      var request =
+          tools.jackson.databind.json.JsonMapper.builder()
+              .build()
+              .createObjectNode()
+              .put("requestId", UUID.randomUUID().toString())
+              .put("expectedRowVersion", 3)
+              .put("acceptedTupleDigest", "sha256:" + "a".repeat(64))
+              .put("acceptCharge", true);
+      if ("renew".equals(operation)) {
+        request.put("authorizationRequestId", UUID.randomUUID().toString());
+        request.put("expectedAuthorizationVersion", 1);
+      }
+      mvc.perform(
+              org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(
+                      "/billing/hosting/subscriptions/"
+                          + subscription
+                          + "/first-invoice/"
+                          + operation)
+                  .secure(true)
+                  .header("Authorization", "Bearer controlled-bearer")
+                  .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                  .content(request.toString()))
+          .andExpect(
+              org.springframework.test.web.servlet.result.MockMvcResultMatchers.status()
+                  .isBadRequest())
+          .andExpect(
+              org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.code")
+                  .value("FIRST_INVOICE_INVALID_REQUEST"));
+    }
+    verifyNoInteractions(service);
+  }
+
   private static AccountHostingFirstInvoiceController.RenewalRequest renewalRequest(
       boolean acceptCharge) {
     return new AccountHostingFirstInvoiceController.RenewalRequest(

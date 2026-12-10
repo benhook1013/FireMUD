@@ -238,6 +238,25 @@ class AccountControlUiIssuancePostgresIntegrationTest {
   }
 
   @Test
+  void maintenanceStatementTimeoutPreservesStricterConfiguration() {
+    Context c = context();
+    for (int configured : new int[] {0, 100, 750, 1200}) {
+      c.tx(() -> {
+        c.dsl.fetch("SELECT set_config('statement_timeout', ?, true)", configured + "ms");
+        c.operations.boundRevocationMaintenanceQueries();
+        assertThat(
+                c.dsl
+                    .fetchSingle(
+                        "SELECT setting::integer FROM pg_catalog.pg_settings"
+                            + " WHERE name = 'statement_timeout'")
+                    .get(0, Integer.class))
+            .isEqualTo(configured == 0 ? 750 : Math.min(configured, 750));
+        return null;
+      });
+    }
+  }
+
+  @Test
   void concurrentReplayGuessesShareOneFiveFailureBudget() throws Exception {
     Context c = context();
     var connectionOptions = new java.util.Properties();

@@ -198,10 +198,31 @@ class StripeHostingFirstInvoicePaymentClientTest {
                     dispatch(),
                     StripeHostingFirstInvoicePaymentClientTest::claim,
                     ignored -> BEARER_EXPIRES_AT))
-        .isExactlyInstanceOf(StripeHostingFirstInvoicePaymentClient.ActionHandoffExpired.class);
+        .isExactlyInstanceOf(StripeHostingFirstInvoicePaymentClient.ProviderResultExpired.class);
     assertThat(transport.methods)
         .containsExactly(RequestMethod.GET, RequestMethod.GET, RequestMethod.POST);
     assertThat(transport.methods.stream().filter(RequestMethod.POST::equals).count()).isOne();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"requires_action", "processing", "succeeded"})
+  void exactReadOnlyResultElapsedAtBillingCutoff(String status) {
+    var clock = mock(Clock.class);
+    when(clock.instant()).thenReturn(NOW);
+    var transport = new Transport(invoice("requires_confirmation"), intent(status));
+    transport.afterIntentRead = () -> when(clock.instant()).thenReturn(NOW.plusSeconds(120));
+    var dispatch = dispatch();
+    assertThatThrownBy(() ->
+            client(transport, clock)
+                .confirm(
+                    dispatch,
+                    () -> {
+                      throw new AssertionError("Read-only result must not claim a command");
+                    },
+                    ignored -> BEARER_EXPIRES_AT))
+        .isExactlyInstanceOf(StripeHostingFirstInvoicePaymentClient.ProviderResultExpired.class);
+    verify(dispatch, never()).takeInitialCommandPermission();
+    assertThat(transport.methods).containsExactly(RequestMethod.GET, RequestMethod.GET);
   }
 
   @Test

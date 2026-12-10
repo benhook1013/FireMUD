@@ -25,6 +25,7 @@ import tools.jackson.databind.json.JsonMapper;
 public class AccountControlUiIssuanceRepository {
   private static final String TABLE = "account_control_ui_issuance_operations";
   private static final int REPLAY_LOCK_TIMEOUT_MILLIS = 750;
+  private static final int REVOCATION_STATEMENT_TIMEOUT_MILLIS = 750;
   static final long MAX_REDIS_SAFE_INTEGER = 9_007_199_254_740_991L;
   private static final JsonMapper JSON =
       JsonMapper.builder()
@@ -439,7 +440,17 @@ public class AccountControlUiIssuanceRepository {
 
   void boundRevocationMaintenanceQueries() {
     requireTransaction();
-    dsl.fetch("SELECT set_config('statement_timeout', '750ms', true)");
+    Integer previous =
+        dsl.fetchSingle(
+                "SELECT setting::integer FROM pg_catalog.pg_settings"
+                    + " WHERE name = 'statement_timeout' AND unit = 'ms'")
+            .get(0, Integer.class);
+    if (previous == null || previous < 0) throw denied();
+    if (previous == 0 || previous > REVOCATION_STATEMENT_TIMEOUT_MILLIS) {
+      dsl.fetch(
+          "SELECT set_config('statement_timeout', ?, true)",
+          REVOCATION_STATEMENT_TIMEOUT_MILLIS + "ms");
+    }
   }
 
   /** One already-durable, non-authorizing intent. Never holds SQL across Coordination. */
