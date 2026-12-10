@@ -26,7 +26,6 @@ import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuse
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.CredentialSourceContext;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Outcome;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Transport;
-import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -56,7 +55,8 @@ class AccountCredentialAbuseRedisIntegrationTest {
   static void prepareOwnedFixture() {
     admin = client(redis, false);
     try (var connection = admin.connect(ByteArrayCodec.INSTANCE)) {
-      assertThat(connection.sync().info("server")).contains("redis_version:8.10.3\r\n");
+      assertThat(connection.sync().info("server"))
+          .contains(AccountCredentialAbuseCacheFixture.QUALIFIED_REDIS_VERSION_LINE);
       configurePrincipal(connection, true);
     }
     application = client(redis, true);
@@ -268,15 +268,14 @@ class AccountCredentialAbuseRedisIntegrationTest {
         var futures = new ArrayList<java.util.concurrent.Future<Boolean>>();
         for (int i = 0; i < 4; i++)
           futures.add(
-              pool.submit(
-                  () -> {
-                    try (var connection = application.connect(ByteArrayCodec.INSTANCE)) {
-                      var store = new AccountCredentialAbuseRedisStore(connection);
-                      for (int n = 0; n < 3; n++)
-                        if (!store.recordFailure(policy, buckets, Instant.now())) return false;
-                      return true;
-                    }
-                  }));
+              pool.submit(() -> {
+                try (var connection = application.connect(ByteArrayCodec.INSTANCE)) {
+                  var store = new AccountCredentialAbuseRedisStore(connection);
+                  for (int n = 0; n < 3; n++)
+                    if (!store.recordFailure(policy, buckets, Instant.now())) return false;
+                  return true;
+                }
+              }));
         for (var future : futures) assertThat(future.get(10, TimeUnit.SECONDS)).isTrue();
       }
       String candidate =
@@ -325,18 +324,17 @@ class AccountCredentialAbuseRedisIntegrationTest {
   }
 
   private static GenericContainer<?> container(boolean cluster) {
-    return new GenericContainer<>(TestContainerImages.redis())
+    return new GenericContainer<>(AccountCredentialAbuseCacheFixture.QUALIFIED_REDIS_IMAGE)
         .withLabel("firemud.proof", "account-shared-abuse")
         .withLabel(
             "firemud.proof.run", System.getenv().getOrDefault("GITHUB_RUN_ID", "local-unrun"))
         .withExposedPorts(6379)
         .withStartupTimeout(Duration.ofSeconds(30))
-        .withCreateContainerCmdModifier(
-            command ->
-                java.util.Objects.requireNonNull(command.getHostConfig())
-                    .withMemory(PROCESS_BYTES)
-                    .withMemorySwap(PROCESS_BYTES)
-                    .withPidsLimit(128L))
+        .withCreateContainerCmdModifier(command ->
+            java.util.Objects.requireNonNull(command.getHostConfig())
+                .withMemory(PROCESS_BYTES)
+                .withMemorySwap(PROCESS_BYTES)
+                .withPidsLimit(128L))
         .withCommand(
             "redis-server",
             "--bind",

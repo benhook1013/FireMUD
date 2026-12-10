@@ -16,11 +16,18 @@ import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.config.AccountCredentialAbuseConfiguration;
-import net.firedevops.firemud.test.TestContainerImages;
 import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.utility.DockerImageName;
 
 /** Explicit disposable Cache/Rate-Limit composition. Never takes a Coordination endpoint. */
 public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
+  // This fixture follows the abuse scripts' exact 8.10.3 qualification, not the general cache pin.
+  // The digest is the former shared official Redis pin from c01782e7c898.
+  static final DockerImageName QUALIFIED_REDIS_IMAGE =
+      DockerImageName.parse(
+          "redis:8.10-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3");
+  static final String QUALIFIED_REDIS_VERSION_LINE = "redis_version:8.10.3\r\n";
+
   private static final long PROCESS_BYTES = 256L * 1024 * 1024;
   private RedisClient client;
   private StatefulRedisConnection<byte[], byte[]> connection;
@@ -28,18 +35,17 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
   private AccountCredentialAbuseService service;
 
   public static GenericContainer<?> container() {
-    return new GenericContainer<>(TestContainerImages.redis())
+    return new GenericContainer<>(QUALIFIED_REDIS_IMAGE)
         .withLabel("firemud.proof", "account-shared-abuse")
         .withLabel(
             "firemud.proof.run", System.getenv().getOrDefault("GITHUB_RUN_ID", "local-unrun"))
         .withExposedPorts(6379)
         .withStartupTimeout(Duration.ofSeconds(30))
-        .withCreateContainerCmdModifier(
-            command ->
-                Objects.requireNonNull(command.getHostConfig())
-                    .withMemory(PROCESS_BYTES)
-                    .withMemorySwap(PROCESS_BYTES)
-                    .withPidsLimit(128L))
+        .withCreateContainerCmdModifier(command ->
+            Objects.requireNonNull(command.getHostConfig())
+                .withMemory(PROCESS_BYTES)
+                .withMemorySwap(PROCESS_BYTES)
+                .withPidsLimit(128L))
         .withCommand(
             "redis-server",
             "--bind",
@@ -71,7 +77,7 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
             .withTimeout(Duration.ofSeconds(2));
     var admin = RedisClient.create(address.build());
     try (var adminConnection = admin.connect(ByteArrayCodec.INSTANCE)) {
-      if (!adminConnection.sync().info("server").contains("redis_version:8.10.3\r\n"))
+      if (!adminConnection.sync().info("server").contains(QUALIFIED_REDIS_VERSION_LINE))
         throw new IllegalStateException("Exact Redis fixture version required");
       adminConnection
           .sync()
