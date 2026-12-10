@@ -280,13 +280,12 @@ class AccountCheckoutGatewayControllerTest {
 
     StepVerifier.withVirtualTime(() -> controller.receiveStripeWebhook(exchange))
         .thenAwait(Duration.ofSeconds(5))
-        .assertNext(
-            response -> {
-              assertThat(response.getStatusCode()).isEqualTo(HttpStatus.REQUEST_TIMEOUT);
-              assertThat(response.getHeaders().getCacheControl()).contains("no-store");
-              assertThat(new String(response.getBody(), StandardCharsets.UTF_8))
-                  .isEqualTo("{\"status\":\"ERROR\"}");
-            })
+        .assertNext(response -> {
+          assertThat(response.getStatusCode()).isEqualTo(HttpStatus.REQUEST_TIMEOUT);
+          assertThat(response.getHeaders().getCacheControl()).contains("no-store");
+          assertThat(new String(response.getBody(), StandardCharsets.UTF_8))
+              .isEqualTo("{\"status\":\"ERROR\"}");
+        })
         .verifyComplete();
 
     assertThat(sourceCancelled).isTrue();

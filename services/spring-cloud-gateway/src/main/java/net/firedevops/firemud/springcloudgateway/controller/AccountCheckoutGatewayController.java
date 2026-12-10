@@ -91,66 +91,58 @@ public final class AccountCheckoutGatewayController {
       return Mono.just(jsonResponse(HttpStatus.SERVICE_UNAVAILABLE, errorJson("ERROR")));
     }
     return boundedBody(exchange, MAX_LOGIN_BODY_BYTES)
-        .flatMap(
-            body -> {
-              final LoginBody input;
-              final Request request;
-              try {
-                input = JSON.readValue(body, LoginBody.class);
-                if (input == null) throw new IllegalArgumentException("Login object required");
-                request =
-                    new Request(
-                        parseUuid(input.requestId()),
-                        parseUuid(input.callerContextId()),
-                        workloadNamespace,
-                        input.email(),
-                        input.secret(),
-                        origin.sourceContext());
-              } catch (JacksonException | IllegalArgumentException malformed) {
-                return Mono.just(jsonResponse(HttpStatus.BAD_REQUEST, errorJson("ERROR")));
-              }
-              return Mono.fromCallable(() -> authenticationClient.login(request))
-                  .subscribeOn(Schedulers.boundedElastic())
-                  .map(
-                      result -> {
-                        if (result.outcome()
-                            == AccountControlUiAuthenticationGrpcCodec.Outcome.DENIED) {
-                          return jsonResponse(HttpStatus.UNAUTHORIZED, errorJson("DENIED"));
-                        }
-                        Authenticated authenticated = result.authenticated();
-                        LoginSuccess success =
-                            new LoginSuccess(
-                                "SUCCESS",
-                                new LoginData(
-                                    authenticated.accountId().toString(),
-                                    authenticated.authToken(),
-                                    Instant.ofEpochSecond(authenticated.expiresAtEpochSeconds())
-                                        .toString()));
-                        try {
-                          return jsonResponse(HttpStatus.OK, JSON.writeValueAsBytes(success));
-                        } catch (JacksonException serializationFailure) {
-                          return jsonResponse(HttpStatus.BAD_GATEWAY, errorJson("ERROR"));
-                        }
-                      })
-                  .onErrorResume(
-                      AccountControlUiAuthenticationClient.AuthenticationInvalidRequestException
-                          .class,
-                      invalid ->
-                          Mono.just(jsonResponse(HttpStatus.BAD_REQUEST, errorJson("ERROR"))))
-                  .onErrorResume(
-                      AccountControlUiAuthenticationClient.AuthenticationConflictException.class,
-                      conflict ->
-                          Mono.just(jsonResponse(HttpStatus.CONFLICT, errorJson("CONFLICT"))))
-                  .onErrorResume(
-                      AccountControlUiAuthenticationClient.AuthenticationUnavailableException.class,
-                      unavailable ->
-                          Mono.just(
-                              jsonResponse(HttpStatus.SERVICE_UNAVAILABLE, errorJson("ERROR"))))
-                  .onErrorResume(
-                      IllegalStateException.class,
-                      invalid ->
-                          Mono.just(jsonResponse(HttpStatus.BAD_GATEWAY, errorJson("ERROR"))));
-            })
+        .flatMap(body -> {
+          final LoginBody input;
+          final Request request;
+          try {
+            input = JSON.readValue(body, LoginBody.class);
+            if (input == null) throw new IllegalArgumentException("Login object required");
+            request =
+                new Request(
+                    parseUuid(input.requestId()),
+                    parseUuid(input.callerContextId()),
+                    workloadNamespace,
+                    input.email(),
+                    input.secret(),
+                    origin.sourceContext());
+          } catch (JacksonException | IllegalArgumentException malformed) {
+            return Mono.just(jsonResponse(HttpStatus.BAD_REQUEST, errorJson("ERROR")));
+          }
+          return Mono.fromCallable(() -> authenticationClient.login(request))
+              .subscribeOn(Schedulers.boundedElastic())
+              .map(result -> {
+                if (result.outcome() == AccountControlUiAuthenticationGrpcCodec.Outcome.DENIED) {
+                  return jsonResponse(HttpStatus.UNAUTHORIZED, errorJson("DENIED"));
+                }
+                Authenticated authenticated = result.authenticated();
+                LoginSuccess success =
+                    new LoginSuccess(
+                        "SUCCESS",
+                        new LoginData(
+                            authenticated.accountId().toString(),
+                            authenticated.authToken(),
+                            Instant.ofEpochSecond(authenticated.expiresAtEpochSeconds())
+                                .toString()));
+                try {
+                  return jsonResponse(HttpStatus.OK, JSON.writeValueAsBytes(success));
+                } catch (JacksonException serializationFailure) {
+                  return jsonResponse(HttpStatus.BAD_GATEWAY, errorJson("ERROR"));
+                }
+              })
+              .onErrorResume(
+                  AccountControlUiAuthenticationClient.AuthenticationInvalidRequestException.class,
+                  invalid -> Mono.just(jsonResponse(HttpStatus.BAD_REQUEST, errorJson("ERROR"))))
+              .onErrorResume(
+                  AccountControlUiAuthenticationClient.AuthenticationConflictException.class,
+                  conflict -> Mono.just(jsonResponse(HttpStatus.CONFLICT, errorJson("CONFLICT"))))
+              .onErrorResume(
+                  AccountControlUiAuthenticationClient.AuthenticationUnavailableException.class,
+                  unavailable ->
+                      Mono.just(jsonResponse(HttpStatus.SERVICE_UNAVAILABLE, errorJson("ERROR"))))
+              .onErrorResume(
+                  IllegalStateException.class,
+                  invalid -> Mono.just(jsonResponse(HttpStatus.BAD_GATEWAY, errorJson("ERROR"))));
+        })
         .onErrorResume(
             DataBufferLimitException.class,
             oversized -> Mono.just(jsonResponse(HttpStatus.PAYLOAD_TOO_LARGE, errorJson("ERROR"))))

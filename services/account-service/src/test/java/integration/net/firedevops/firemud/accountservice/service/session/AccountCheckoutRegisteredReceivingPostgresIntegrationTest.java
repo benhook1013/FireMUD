@@ -323,10 +323,9 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         // Let the original controlled ten-second provider-dispatch lease expire without issuing
         // repeated reconciliation commands or changing the real receiving clock.
         Thread.sleep(Duration.ofSeconds(11));
-        // The controlled provider event follows real owner consent. Advance only the provider
-        // fixture clock; receiving keeps its genuine clock and unchanged consent/lease guards.
+        // The accepted event must be created strictly after real owner consent. Signing the
+        // earlier provider snapshot again would only change its delivery timestamp.
         hosting.clock().advance(Duration.between(hosting.clock().instant(), Instant.now()));
-        var success = hosting.signedSuccess();
         var consentedAt =
             source
                 .dsl
@@ -335,8 +334,9 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
                         + " request_id = ?",
                     confirmation)
                 .get(0, OffsetDateTime.class);
+        var success = hosting.syntheticSignedSuccessAt(consentedAt.toInstant().plusSeconds(1));
         assertThat(JSON.readTree(success.payload()).path("created").asLong())
-            .isGreaterThanOrEqualTo(consentedAt.toEpochSecond());
+            .isGreaterThan(consentedAt.toEpochSecond());
         var completion = receiving.rawWebhook(success.payload(), success.signature());
         assertThat(completion.statusCode()).isEqualTo(200);
         assertThat(JSON.readTree(completion.body()).path("state").asText()).isEqualTo("COMMITTED");

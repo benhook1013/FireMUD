@@ -11,6 +11,7 @@ import net.firedevops.firemud.account.v1.AuthLoginResponse;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiIssuanceService;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader.RegistryRefusedException;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 
@@ -79,7 +80,8 @@ public final class AccountControlUiAuthenticationGrpcService
         Arrays.fill(compact, (byte) 0);
       }
     } catch (AuthenticationException
-        | AccountControlUiIssuanceService.PermanentRecoveryDenialException denied) {
+        | AccountControlUiIssuanceService.PermanentRecoveryDenialException
+        | RegistryRefusedException denied) {
       response.onNext(AccountControlUiAuthenticationGrpcCodec.toResponse(request, null));
       response.onCompleted();
     } catch (AccountControlUiIssuanceService.IdempotencyConflictException conflict) {

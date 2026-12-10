@@ -24,22 +24,20 @@ class AccountCheckoutReceivingConfigurationTest {
 
   @Test
   void defaultAndUnqualifiedSelectionRegisterNoReceivingOrSourceGraph() {
-    context.run(
-        ctx -> {
-          assertThat(ctx).hasNotFailed();
-          assertThat(ctx).doesNotHaveBean(AccountHostingFirstInvoiceController.class);
-          assertThat(ctx).doesNotHaveBean(AccountHostingFirstInvoiceWebhookController.class);
-          assertThat(ctx).doesNotHaveBean(AccountControlUiAuthenticationGrpcService.class);
-          assertThat(ctx).doesNotHaveBean(AccountJwtJwksTrustedSource.class);
-          assertThat(ctx).doesNotHaveBean(AccountControlUiActorService.class);
-        });
+    context.run(ctx -> {
+      assertThat(ctx).hasNotFailed();
+      assertThat(ctx).doesNotHaveBean(AccountHostingFirstInvoiceController.class);
+      assertThat(ctx).doesNotHaveBean(AccountHostingFirstInvoiceWebhookController.class);
+      assertThat(ctx).doesNotHaveBean(AccountControlUiAuthenticationGrpcService.class);
+      assertThat(ctx).doesNotHaveBean(AccountJwtJwksTrustedSource.class);
+      assertThat(ctx).doesNotHaveBean(AccountControlUiActorService.class);
+    });
     context
         .withPropertyValues("firemud.account.checkout-receiving.enabled=true")
-        .run(
-            ctx -> {
-              assertThat(ctx).hasNotFailed();
-              assertThat(ctx).doesNotHaveBean(AccountControlUiAuthenticationGrpcService.class);
-            });
+        .run(ctx -> {
+          assertThat(ctx).hasNotFailed();
+          assertThat(ctx).doesNotHaveBean(AccountControlUiAuthenticationGrpcService.class);
+        });
   }
 
   @Test
@@ -64,11 +62,10 @@ class AccountCheckoutReceivingConfigurationTest {
           .withPropertyValues(
               "spring.profiles.active=" + profile,
               "firemud.account.checkout-receiving.enabled=true")
-          .run(
-              ctx -> {
-                assertThat(ctx).hasNotFailed();
-                assertThat(ctx).doesNotHaveBean(AccountControlUiAuthenticationGrpcService.class);
-              });
+          .run(ctx -> {
+            assertThat(ctx).hasNotFailed();
+            assertThat(ctx).doesNotHaveBean(AccountControlUiAuthenticationGrpcService.class);
+          });
       environment.setActiveProfiles(profile, "isolated-checkout-receiving");
       assertThatThrownBy(() -> config.accountCheckoutReceivingProperties(environment))
           .isInstanceOf(IllegalArgumentException.class)
@@ -97,29 +94,25 @@ class AccountCheckoutReceivingConfigurationTest {
     for (Path signer : java.util.List.of(privateRoot, publicRoot)) {
       Path child = Files.createDirectory(signer.resolve("child"));
       for (Path overlap : java.util.List.of(signer, child, keys)) {
-        assertThatThrownBy(
-                () ->
-                    new AccountCheckoutReceivingProperties(
-                        "test", privateRoot, publicRoot, overlap, 0))
+        assertThatThrownBy(() ->
+                new AccountCheckoutReceivingProperties("test", privateRoot, publicRoot, overlap, 0))
             .isInstanceOf(IllegalArgumentException.class);
       }
       Path alias = Files.createSymbolicLink(keys.resolve(signer.getFileName() + "-alias"), signer);
-      assertThatThrownBy(
-              () ->
-                  new AccountCheckoutReceivingProperties("test", privateRoot, publicRoot, alias, 0))
+      assertThatThrownBy(() ->
+              new AccountCheckoutReceivingProperties("test", privateRoot, publicRoot, alias, 0))
           .isInstanceOf(IllegalArgumentException.class);
       // A signer alias into custody must also fail, including the ancestor direction.
       Path custodyChild = Files.createDirectory(custody.resolve(signer.getFileName()));
       Path signerAlias =
           Files.createSymbolicLink(keys.resolve(signer.getFileName() + "-custody"), custodyChild);
-      assertThatThrownBy(
-              () ->
-                  new AccountCheckoutReceivingProperties(
-                      "test",
-                      signer == privateRoot ? signerAlias : privateRoot,
-                      signer == publicRoot ? signerAlias : publicRoot,
-                      custody,
-                      0))
+      assertThatThrownBy(() ->
+              new AccountCheckoutReceivingProperties(
+                  "test",
+                  signer == privateRoot ? signerAlias : privateRoot,
+                  signer == publicRoot ? signerAlias : publicRoot,
+                  custody,
+                  0))
           .isInstanceOf(IllegalArgumentException.class);
     }
     Path missing = keys.resolve("missing");
@@ -131,17 +124,14 @@ class AccountCheckoutReceivingConfigurationTest {
             custody.resolve("../custody"),
             Path.of("relative"),
             Files.createFile(keys.resolve("file")))) {
-      assertThatThrownBy(
-              () ->
-                  new AccountCheckoutReceivingProperties(
-                      "test", privateRoot, publicRoot, invalid, 0))
+      assertThatThrownBy(() ->
+              new AccountCheckoutReceivingProperties("test", privateRoot, publicRoot, invalid, 0))
           .isInstanceOf(IllegalArgumentException.class);
       assertThatThrownBy(
               () -> new AccountCheckoutReceivingProperties("test", invalid, publicRoot, custody, 0))
           .isInstanceOf(IllegalArgumentException.class);
-      assertThatThrownBy(
-              () ->
-                  new AccountCheckoutReceivingProperties("test", privateRoot, invalid, custody, 0))
+      assertThatThrownBy(() ->
+              new AccountCheckoutReceivingProperties("test", privateRoot, invalid, custody, 0))
           .isInstanceOf(IllegalArgumentException.class);
     }
   }
@@ -150,19 +140,17 @@ class AccountCheckoutReceivingConfigurationTest {
   void productionCannotBeCombinedWithIsolatedReceivingAndCustodyIsSeparate() {
     var environment = new MockEnvironment();
     environment.setActiveProfiles("prod", "isolated-checkout-receiving");
-    assertThatThrownBy(
-            () ->
-                new AccountCheckoutReceivingConfiguration()
-                    .accountCheckoutReceivingProperties(environment))
+    assertThatThrownBy(() ->
+            new AccountCheckoutReceivingConfiguration()
+                .accountCheckoutReceivingProperties(environment))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                new AccountCheckoutReceivingProperties(
-                    "test",
-                    keys.resolve("private"),
-                    keys.resolve("public"),
-                    keys.resolve("private/custody"),
-                    0))
+    assertThatThrownBy(() ->
+            new AccountCheckoutReceivingProperties(
+                "test",
+                keys.resolve("private"),
+                keys.resolve("public"),
+                keys.resolve("private/custody"),
+                0))
         .isInstanceOf(IllegalArgumentException.class);
   }
 }

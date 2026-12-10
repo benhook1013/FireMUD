@@ -36,6 +36,8 @@ import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -68,19 +70,16 @@ class AccountControlUiIssuanceWorkflowTest {
             "creator@example.test", "test-only-secret"))
         .thenThrow(denial);
     try (var ignored = fixture.withPeer(ISSUER)) {
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .service()
-                      .issue(
-                          fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
-                          fixture.environment))
+      assertThatThrownBy(() ->
+              fixture
+                  .service()
+                  .issue(
+                      fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
+                      fixture.environment))
           .isInstanceOf(AuthenticationException.class)
           .hasMessage(denial.getMessage())
-          .satisfies(
-              error ->
-                  assertThat(((AuthenticationException) error).getCode())
-                      .isEqualTo(denial.getCode()));
+          .satisfies(error ->
+              assertThat(((AuthenticationException) error).getCode()).isEqualTo(denial.getCode()));
     }
     var order = inOrder(fixture.primary, fixture.transactions);
     order
@@ -156,26 +155,29 @@ class AccountControlUiIssuanceWorkflowTest {
     }
   }
 
-  @Test
-  void replayCredentialMismatchCommitsFailureBeforeReportingConflictWithoutPrimaryAuthentication() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void replayCredentialMismatchCommitsFailureBeforeReportingConflictWithoutPrimaryAuthentication(
+      boolean initiallyAbsent) {
     Fixture fixture = new Fixture(NOW.plusSeconds(30));
     var original = fixture.existing();
+    if (initiallyAbsent) {
+      when(fixture.operations.findRequest(original.requestId)).thenReturn(null, original);
+    }
     AtomicReference<byte[]> replayMacInput = new AtomicReference<>();
     when(fixture.cryptography.requestDigest(anyString(), any(byte[].class)))
-        .thenAnswer(
-            call -> {
-              replayMacInput.set(call.getArgument(1, byte[].class).clone());
-              return "changed-request-digest";
-            });
+        .thenAnswer(call -> {
+          replayMacInput.set(call.getArgument(1, byte[].class).clone());
+          return "changed-request-digest";
+        });
 
     try (var ignored = fixture.withPeer(ISSUER)) {
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .service()
-                      .issue(
-                          fixture.request(fixture.tenant, fixture.context, "wrong-secret"),
-                          fixture.environment))
+      assertThatThrownBy(() ->
+              fixture
+                  .service()
+                  .issue(
+                      fixture.request(fixture.tenant, fixture.context, "wrong-secret"),
+                      fixture.environment))
           .isInstanceOf(AccountControlUiIssuanceService.IdempotencyConflictException.class);
     }
 
@@ -246,13 +248,12 @@ class AccountControlUiIssuanceWorkflowTest {
         .thenThrow(new IllegalStateException("test-only source unavailable"));
 
     try (var ignored = fixture.withPeer(ISSUER)) {
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .service()
-                      .issue(
-                          fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
-                          fixture.environment))
+      assertThatThrownBy(() ->
+              fixture
+                  .service()
+                  .issue(
+                      fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
+                      fixture.environment))
           .isInstanceOf(IllegalStateException.class);
     }
 
@@ -337,11 +338,10 @@ class AccountControlUiIssuanceWorkflowTest {
     when(fixture.signers.requireOriginal(any(byte[].class))).thenReturn(signer);
     when(fixture.cryptography.currentKeyId()).thenReturn("test-only-mac-key");
     when(fixture.cryptography.requestDigest(anyString(), any(byte[].class)))
-        .thenAnswer(
-            call -> {
-              requestBytes.set(call.getArgument(1, byte[].class).clone());
-              return "account-request-digest";
-            });
+        .thenAnswer(call -> {
+          requestBytes.set(call.getArgument(1, byte[].class).clone());
+          return "account-request-digest";
+        });
     when(fixture.cryptography.seal(any(byte[].class), any(byte[].class), any(Instant.class)))
         .thenReturn(new byte[] {8});
     when(fixture.cryptography.open(any(byte[].class), any(byte[].class), any(Instant.class)))
@@ -349,7 +349,7 @@ class AccountControlUiIssuanceWorkflowTest {
     when(fixture.actors.verifySigned("test-only-account-token")).thenReturn(signed);
     when(fixture.actors.authenticateAccount("test-only-account-token")).thenReturn(actor);
     when(fixture.operations.findRequest(fixture.requestId))
-        .thenReturn(null, prepared, candidate, candidate, committedStored);
+        .thenReturn(null, null, prepared, candidate, candidate, committedStored);
     when(fixture.operations.prepare(
             any(),
             anyString(),
@@ -450,17 +450,16 @@ class AccountControlUiIssuanceWorkflowTest {
   @Test
   void accountSignInRequiresSourceBeforeAnyPrimaryOrIssuanceWork() {
     Fixture fixture = new Fixture(NOW);
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .service()
-                    .issueAccount(
-                        new AccountControlUiIssuanceService.AccountSignInRequest(
-                            fixture.requestId,
-                            "creator@example.test",
-                            "test-only-secret",
-                            fixture.context,
-                            null)))
+    assertThatThrownBy(() ->
+            fixture
+                .service()
+                .issueAccount(
+                    new AccountControlUiIssuanceService.AccountSignInRequest(
+                        fixture.requestId,
+                        "creator@example.test",
+                        "test-only-secret",
+                        fixture.context,
+                        null)))
         .isInstanceOf(IllegalArgumentException.class);
     org.mockito.Mockito.verifyNoInteractions(fixture.primary, fixture.operations, fixture.signers);
   }
@@ -514,14 +513,12 @@ class AccountControlUiIssuanceWorkflowTest {
       }
       try (var ignored = conflict.withPeer(ISSUER)) {
         if (originalWasAccount) {
-          assertThatThrownBy(
-                  () ->
-                      conflict
-                          .service()
-                          .issue(
-                              conflict.request(
-                                  conflict.tenant, conflict.context, "test-only-secret"),
-                              conflict.environment))
+          assertThatThrownBy(() ->
+                  conflict
+                      .service()
+                      .issue(
+                          conflict.request(conflict.tenant, conflict.context, "test-only-secret"),
+                          conflict.environment))
               .isInstanceOf(AccountControlUiIssuanceService.IdempotencyConflictException.class);
         } else {
           assertThatThrownBy(() -> conflict.service().issueAccount(conflict.accountRequest()))
@@ -551,13 +548,12 @@ class AccountControlUiIssuanceWorkflowTest {
         .thenThrow(new IllegalStateException("test-only active registry unavailable"));
 
     try (var ignored = fixture.withPeer(ISSUER)) {
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .service()
-                      .issue(
-                          fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
-                          fixture.environment))
+      assertThatThrownBy(() ->
+              fixture
+                  .service()
+                  .issue(
+                      fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
+                      fixture.environment))
           .isInstanceOf(IllegalStateException.class);
     }
 
@@ -580,13 +576,12 @@ class AccountControlUiIssuanceWorkflowTest {
         .thenThrow(new IllegalStateException("test-only Coordination unavailable"));
 
     try (var ignored = fixture.withPeer(ISSUER)) {
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .service()
-                      .issue(
-                          fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
-                          fixture.environment))
+      assertThatThrownBy(() ->
+              fixture
+                  .service()
+                  .issue(
+                      fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
+                      fixture.environment))
           .isInstanceOf(IllegalStateException.class);
     }
 
@@ -596,11 +591,10 @@ class AccountControlUiIssuanceWorkflowTest {
     assertThat(sameOriginalRecord(original, originalCaptor.getValue())).isTrue();
     verify(fixture.registry)
         .revoke(
-            argThat(
-                actual ->
-                    "REVOKING".equals(actual.status)
-                        && original.tokenHash.equals(actual.tokenHash)
-                        && original.operationId.equals(actual.operationId)));
+            argThat(actual ->
+                "REVOKING".equals(actual.status)
+                    && original.tokenHash.equals(actual.tokenHash)
+                    && original.operationId.equals(actual.operationId)));
     verify(fixture.operations, never()).finishRecoveryFailure(any(), any());
   }
 
@@ -614,13 +608,12 @@ class AccountControlUiIssuanceWorkflowTest {
         .thenThrow(new IllegalStateException("test-only Coordination unavailable"));
 
     try (var ignored = fixture.withPeer(ISSUER)) {
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .service()
-                      .issue(
-                          fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
-                          fixture.environment))
+      assertThatThrownBy(() ->
+              fixture
+                  .service()
+                  .issue(
+                      fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
+                      fixture.environment))
           .isInstanceOf(IllegalStateException.class);
     }
 
@@ -644,13 +637,12 @@ class AccountControlUiIssuanceWorkflowTest {
     when(fixture.registry.revoke(revoking)).thenReturn(receipt);
 
     try (var ignored = fixture.withPeer(ISSUER)) {
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .service()
-                      .issue(
-                          fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
-                          fixture.environment))
+      assertThatThrownBy(() ->
+              fixture
+                  .service()
+                  .issue(
+                      fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
+                      fixture.environment))
           .isInstanceOf(AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
     }
 
@@ -661,6 +653,33 @@ class AccountControlUiIssuanceWorkflowTest {
     verifyNoInteractions(fixture.primary, fixture.signers);
     verify(fixture.cryptography, never())
         .open(any(byte[].class), any(byte[].class), any(Instant.class));
+  }
+
+  @Test
+  void revocationMaintenanceRotatesAndOnlyFinishesAnExactReceipt() {
+    Fixture fixture = new Fixture(NOW.plusSeconds(30));
+    var pending = fixture.stored("REVOKING", NOW.plusSeconds(30), "test-token-hash");
+    var receipt = mock(AccountControlUiCoordination.Receipt.class);
+    var service = fixture.service();
+    when(fixture.operations.nextDurableRevocation(null, NOW.toEpochMilli())).thenReturn(pending);
+    when(fixture.operations.nextDurableRevocation(pending.operationId, NOW.toEpochMilli()))
+        .thenReturn(null);
+    when(fixture.registry.revoke(pending))
+        .thenThrow(new IllegalStateException("synthetic Coordination unavailable"))
+        .thenReturn(receipt);
+    service.retryDurableRevocation();
+    verify(fixture.operations, never()).finishRecoveryFailure(any(), any());
+    service.retryDurableRevocation(); // End of traversal, reset the cursor.
+    verify(fixture.operations).nextDurableRevocation(pending.operationId, NOW.toEpochMilli());
+    service.retryDurableRevocation();
+    verify(fixture.operations).finishRecoveryFailure(pending, receipt);
+    verifyNoInteractions(
+        fixture.primary,
+        fixture.authority,
+        fixture.fences,
+        fixture.signers,
+        fixture.cryptography,
+        fixture.actors);
   }
 
   private static AccountControlUiIssuanceRepository.Committed committed(
@@ -741,16 +760,11 @@ class AccountControlUiIssuanceWorkflowTest {
             300_000L,
             ISSUER);
     try (var ignored = f.withPeer(ISSUER)) {
-      assertThatThrownBy(
-              () ->
-                  issuer.issue(
-                      new AccountControlUiIssuanceService.Request(
-                          f.requestId,
-                          "owner@example.test",
-                          "controlled-secret",
-                          f.tenant,
-                          f.context),
-                      f.environment))
+      assertThatThrownBy(() ->
+              issuer.issue(
+                  new AccountControlUiIssuanceService.Request(
+                      f.requestId, "owner@example.test", "controlled-secret", f.tenant, f.context),
+                  f.environment))
           .isInstanceOf(IllegalStateException.class);
     }
     org.mockito.Mockito.verifyNoInteractions(f.primary, f.operations, f.signers, f.registry);
@@ -779,11 +793,10 @@ class AccountControlUiIssuanceWorkflowTest {
 
     Fixture(Instant recoveryExpiry) {
       when(transactions.getTransaction(any(TransactionDefinition.class)))
-          .thenAnswer(
-              call -> {
-                TransactionSynchronizationManager.setActualTransactionActive(true);
-                return new SimpleTransactionStatus();
-              });
+          .thenAnswer(call -> {
+            TransactionSynchronizationManager.setActualTransactionActive(true);
+            return new SimpleTransactionStatus();
+          });
       doAnswer(
               call -> {
                 TransactionSynchronizationManager.clear();

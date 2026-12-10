@@ -58,10 +58,8 @@ class AccountControlUiAuthenticationGrpcServiceTest {
     var request = request("test");
     var result = new Result();
     gateway()
-        .run(
-            () ->
-                receiver.authLogin(
-                    AccountControlUiAuthenticationGrpcCodec.toRequest(request), result));
+        .run(() ->
+            receiver.authLogin(AccountControlUiAuthenticationGrpcCodec.toRequest(request), result));
     assertThat(result.failureCode).isNull();
     assertThat(result.completed).isTrue();
     assertThat(result.value.toString()).doesNotContain(request.secret(), request.email());
@@ -105,20 +103,18 @@ class AccountControlUiAuthenticationGrpcServiceTest {
     var receiver = new AccountControlUiAuthenticationGrpcService(issuer, actors, "test");
     var result = new Result();
     gateway()
-        .run(
-            () ->
-                receiver.authLogin(
-                    AccountControlUiAuthenticationGrpcCodec.toRequest(request("other")), result));
+        .run(() ->
+            receiver.authLogin(
+                AccountControlUiAuthenticationGrpcCodec.toRequest(request("other")), result));
     assertThat(result.failureCode).isEqualTo(Status.Code.INVALID_ARGUMENT);
     verifyNoInteractions(issuer);
     when(issuer.issueAccount(any()))
         .thenThrow(new AuthenticationException("AUTH_INVALID_CREDENTIALS", "not disclosed"));
     var denied = new Result();
     gateway()
-        .run(
-            () ->
-                receiver.authLogin(
-                    AccountControlUiAuthenticationGrpcCodec.toRequest(request("test")), denied));
+        .run(() ->
+            receiver.authLogin(
+                AccountControlUiAuthenticationGrpcCodec.toRequest(request("test")), denied));
     assertThat(denied.failureCode).isNull();
     assertThat(denied.completed).isTrue();
     assertThat(denied.value.getStatusList())
@@ -139,10 +135,8 @@ class AccountControlUiAuthenticationGrpcServiceTest {
     var denied = new Result();
 
     gateway()
-        .run(
-            () ->
-                receiver.authLogin(
-                    AccountControlUiAuthenticationGrpcCodec.toRequest(request), denied));
+        .run(() ->
+            receiver.authLogin(AccountControlUiAuthenticationGrpcCodec.toRequest(request), denied));
 
     assertThat(denied.failureCode).isNull();
     assertThat(denied.completed).isTrue();
@@ -186,10 +180,9 @@ class AccountControlUiAuthenticationGrpcServiceTest {
     var result = new Result();
 
     gateway()
-        .run(
-            () ->
-                receiver.authLogin(
-                    AccountControlUiAuthenticationGrpcCodec.toRequest(request("test")), result));
+        .run(() ->
+            receiver.authLogin(
+                AccountControlUiAuthenticationGrpcCodec.toRequest(request("test")), result));
 
     assertThat(result.failureCode).isEqualTo(Status.Code.ALREADY_EXISTS);
     assertThat(result.failureDescription).isEqualTo("Account login request conflicts");
@@ -207,10 +200,8 @@ class AccountControlUiAuthenticationGrpcServiceTest {
     var result = new Result();
 
     gateway()
-        .run(
-            () ->
-                receiver.authLogin(
-                    AccountControlUiAuthenticationGrpcCodec.toRequest(request), result));
+        .run(() ->
+            receiver.authLogin(AccountControlUiAuthenticationGrpcCodec.toRequest(request), result));
 
     assertThat(result.failureCode).isEqualTo(Status.Code.UNAVAILABLE);
     assertThat(result.failureDescription).isEqualTo("Account login authority unavailable");

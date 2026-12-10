@@ -270,12 +270,12 @@ public class AccountControlUiIssuanceRepository {
         "INSERT INTO "
             + TABLE
             + " (request_id, operation_id, token_jti, account_uuid, tenant_uuid,"
-            + " authorization_scope, caller_workload,"
-            + " caller_context_id, request_mac_key_id, request_digest, claims_payload, source_payload,"
-            + " bundle_payload, signer_receipt, issued_at_epoch_second, expires_at_epoch_second,"
-            + " registry_cleanup_deadline_epoch_millis, recovery_expires_at, status)"
-            + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::timestamptz, 'PREPARED')"
-            + " ON CONFLICT (request_id) DO NOTHING",
+            + " authorization_scope, caller_workload, caller_context_id, request_mac_key_id,"
+            + " request_digest, claims_payload, source_payload, bundle_payload, signer_receipt,"
+            + " issued_at_epoch_second, expires_at_epoch_second,"
+            + " registry_cleanup_deadline_epoch_millis, recovery_expires_at, status) VALUES (?, ?,"
+            + " ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::timestamptz, 'PREPARED') ON"
+            + " CONFLICT (request_id) DO NOTHING",
         values);
   }
 
@@ -324,8 +324,8 @@ public class AccountControlUiIssuanceRepository {
     byte[] pending = registry(current, signer, tokenHash, false);
     byte[] active = registry(current, signer, tokenHash, true);
     dsl.execute(
-        "INSERT INTO account_control_ui_response_envelopes"
-            + " (operation_id, encrypted_response, owner_binding, recovery_expires_at) VALUES (?, ?, ?, ?::timestamptz)",
+        "INSERT INTO account_control_ui_response_envelopes (operation_id, encrypted_response,"
+            + " owner_binding, recovery_expires_at) VALUES (?, ?, ?, ?::timestamptz)",
         current.operationId,
         envelope,
         binding,
@@ -333,8 +333,8 @@ public class AccountControlUiIssuanceRepository {
     if (dsl.execute(
             "UPDATE "
                 + TABLE
-                + " SET status = 'CANDIDATE', token_hash = ?, pending_registry = ?, active_registry = ?"
-                + " WHERE operation_id = ? AND status = 'PREPARED'",
+                + " SET status = 'CANDIDATE', token_hash = ?, pending_registry = ?, active_registry"
+                + " = ? WHERE operation_id = ? AND status = 'PREPARED'",
             tokenHash,
             pending,
             active,
@@ -411,6 +411,27 @@ public class AccountControlUiIssuanceRepository {
       throw denied();
     }
     return findRequest(current.requestId);
+  }
+
+  void boundRevocationMaintenanceQueries() {
+    requireTransaction();
+    dsl.fetch("SELECT set_config('statement_timeout', '750ms', true)");
+  }
+
+  /** One already-durable, non-authorizing intent. Never holds SQL across Coordination. */
+  Stored nextDurableRevocation(UUID after, long nowMillis) {
+    requireTransaction();
+    String eligible =
+        "SELECT * FROM "
+            + TABLE
+            + " WHERE status = 'REVOKING'"
+            + " AND registry_cleanup_deadline_epoch_millis > ?";
+    Record row =
+        after == null
+            ? dsl.fetchOne(eligible + " ORDER BY operation_id LIMIT 1", nowMillis)
+            : dsl.fetchOne(
+                eligible + " AND operation_id > ? ORDER BY operation_id LIMIT 1", nowMillis, after);
+    return row == null ? null : decodeStored(row);
   }
 
   void finishRecoveryFailure(Stored original, AccountControlUiCoordination.Receipt receipt) {

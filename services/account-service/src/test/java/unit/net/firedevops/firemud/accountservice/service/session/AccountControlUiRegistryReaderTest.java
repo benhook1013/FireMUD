@@ -62,10 +62,9 @@ class AccountControlUiRegistryReaderTest {
   @Test
   void dependencyFailureIsUnavailableRatherThanEvidenceOfRevocation() {
     var reader =
-        new AccountControlUiRegistryReader(
-            () -> {
-              throw new io.lettuce.core.RedisConnectionException("controlled transport failure");
-            });
+        new AccountControlUiRegistryReader(() -> {
+          throw new io.lettuce.core.RedisConnectionException("controlled transport failure");
+        });
     assertThatThrownBy(() -> reader.readActive(TOKEN_HASH))
         .isInstanceOf(AccountControlUiRegistryReader.RegistryUnavailableException.class)
         .hasNoCause();

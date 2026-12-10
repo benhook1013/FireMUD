@@ -56,21 +56,19 @@ class AccountCheckoutReceivingRateLimiterTest {
             MockServerHttpRequest.post("https://localhost/api/account/auth/login")
                 .header("X-Client-IP", "192.0.2.123"));
     var forwarded = new AtomicBoolean();
-    StepVerifier.withVirtualTime(
-            () ->
-                configuredFilter(redis, script)
-                    .filter(
-                        exchange,
-                        ignored -> {
-                          forwarded.set(true);
-                          return Mono.empty();
-                        }))
+    StepVerifier.withVirtualTime(() ->
+            configuredFilter(redis, script)
+                .filter(
+                    exchange,
+                    ignored -> {
+                      forwarded.set(true);
+                      return Mono.empty();
+                    }))
         .thenAwait(Duration.ofMillis(1_999))
-        .then(
-            () -> {
-              assertThat(cancelled).isFalse();
-              assertThat(exchange.getResponse().getStatusCode()).isNull();
-            })
+        .then(() -> {
+          assertThat(cancelled).isFalse();
+          assertThat(exchange.getResponse().getStatusCode()).isNull();
+        })
         .thenAwait(Duration.ofMillis(1))
         .verifyComplete();
     assertThat(cancelled).isTrue();
@@ -91,15 +89,14 @@ class AccountCheckoutReceivingRateLimiterTest {
             MockServerHttpRequest.post("https://localhost/api/account/auth/login")
                 .header("X-Client-IP", "192.0.2.123"));
     var forwarded = new AtomicBoolean();
-    StepVerifier.withVirtualTime(
-            () ->
-                configuredFilter(redis, script)
-                    .filter(
-                        exchange,
-                        ignored -> {
-                          forwarded.set(true);
-                          return Mono.empty();
-                        }))
+    StepVerifier.withVirtualTime(() ->
+            configuredFilter(redis, script)
+                .filter(
+                    exchange,
+                    ignored -> {
+                      forwarded.set(true);
+                      return Mono.empty();
+                    }))
         .thenAwait(Duration.ofSeconds(2))
         .verifyComplete();
     publisher.assertCancelled();
@@ -132,17 +129,15 @@ class AccountCheckoutReceivingRateLimiterTest {
     String firstInvoice =
         "/api/account/billing/hosting/subscriptions/927fb6a8-3975-4cba-8145-c2a8f4a9b0d1/first-invoice";
     return Stream.of(false, true)
-        .flatMap(
-            synchronous ->
-                Stream.of(
-                    Arguments.of(synchronous, HttpMethod.POST, "/api/account/auth/login"),
-                    Arguments.of(
-                        synchronous, HttpMethod.POST, "/api/account/billing/hosting/webhook"),
-                    Arguments.of(synchronous, HttpMethod.GET, firstInvoice),
-                    Arguments.of(synchronous, HttpMethod.HEAD, firstInvoice),
-                    Arguments.of(synchronous, HttpMethod.POST, firstInvoice + "/reauthenticate"),
-                    Arguments.of(synchronous, HttpMethod.POST, firstInvoice + "/confirm"),
-                    Arguments.of(synchronous, HttpMethod.POST, firstInvoice + "/renew")));
+        .flatMap(synchronous ->
+            Stream.of(
+                Arguments.of(synchronous, HttpMethod.POST, "/api/account/auth/login"),
+                Arguments.of(synchronous, HttpMethod.POST, "/api/account/billing/hosting/webhook"),
+                Arguments.of(synchronous, HttpMethod.GET, firstInvoice),
+                Arguments.of(synchronous, HttpMethod.HEAD, firstInvoice),
+                Arguments.of(synchronous, HttpMethod.POST, firstInvoice + "/reauthenticate"),
+                Arguments.of(synchronous, HttpMethod.POST, firstInvoice + "/confirm"),
+                Arguments.of(synchronous, HttpMethod.POST, firstInvoice + "/renew")));
   }
 
   @ParameterizedTest(name = "{0}")
@@ -259,17 +254,16 @@ class AccountCheckoutReceivingRateLimiterTest {
     String invoice =
         "/api/account/billing/hosting/subscriptions/927fb6a8-3975-4cba-8145-c2a8f4a9b0d1/first-invoice";
     return Stream.of(-1, 0, 1)
-        .flatMap(
-            decision ->
-                Stream.of(
-                    Arguments.of(HttpMethod.POST, "/api/account/auth/%6cogin", decision),
-                    Arguments.of(HttpMethod.POST, "/api/account/auth/login;x=1", decision),
-                    Arguments.of(HttpMethod.GET, invoice + ";x=1", decision),
-                    Arguments.of(HttpMethod.HEAD, invoice, decision),
-                    Arguments.of(
-                        HttpMethod.HEAD,
-                        invoice.replace("first-invoice", "%66irst-invoice"),
-                        decision)));
+        .flatMap(decision ->
+            Stream.of(
+                Arguments.of(HttpMethod.POST, "/api/account/auth/%6cogin", decision),
+                Arguments.of(HttpMethod.POST, "/api/account/auth/login;x=1", decision),
+                Arguments.of(HttpMethod.GET, invoice + ";x=1", decision),
+                Arguments.of(HttpMethod.HEAD, invoice, decision),
+                Arguments.of(
+                    HttpMethod.HEAD,
+                    invoice.replace("first-invoice", "%66irst-invoice"),
+                    decision)));
   }
 
   private static WebFilter configuredFilter(

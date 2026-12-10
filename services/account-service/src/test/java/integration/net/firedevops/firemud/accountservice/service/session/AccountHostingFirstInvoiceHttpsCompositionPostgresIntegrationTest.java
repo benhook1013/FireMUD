@@ -195,17 +195,16 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
       CountDownLatch releaseVerification = new CountDownLatch(1);
       try (var requestExecutor = Executors.newSingleThreadExecutor()) {
         var firstAttempt =
-            requestExecutor.submit(
-                () ->
-                    reauthenticateWithPausedFirstVerification(
-                        payments,
-                        first,
-                        firstTuple,
-                        firstReauthenticationRequest,
-                        firstAuthorizationRequest,
-                        "test-only-paused-billing-otp",
-                        verificationPaused,
-                        releaseVerification));
+            requestExecutor.submit(() ->
+                reauthenticateWithPausedFirstVerification(
+                    payments,
+                    first,
+                    firstTuple,
+                    firstReauthenticationRequest,
+                    firstAuthorizationRequest,
+                    "test-only-paused-billing-otp",
+                    verificationPaused,
+                    releaseVerification));
         try {
           assertThat(verificationPaused.await(30, TimeUnit.SECONDS)).isTrue();
 
@@ -246,10 +245,9 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
 
         assertThatThrownBy(() -> firstAttempt.get(60, TimeUnit.SECONDS))
             .isInstanceOf(ExecutionException.class)
-            .satisfies(
-                failure ->
-                    assertThat(throwableMessages(failure))
-                        .contains("controlled paused billing reauthentication bind rollback"));
+            .satisfies(failure ->
+                assertThat(throwableMessages(failure))
+                    .contains("controlled paused billing reauthentication bind rollback"));
       } finally {
         firstHosting
             .dsl()
@@ -318,14 +316,13 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                                   + "subscription_first_invoice_operation_fences WHERE subscription_id = ?",
                               secondTuple.subscriptionId())
                           .get("reauthentication_evidence_id", UUID.class)))
-          .satisfies(
-              row -> {
-                assertThat(row.get("evidence_xmin", String.class))
-                    .isEqualTo(row.get("proof_xmin", String.class))
-                    .isEqualTo(row.get("fence_xmin", String.class));
-                assertThat(row.get("billing_context_digest", String.class))
-                    .isEqualTo(row.get("binding_digest", String.class));
-              });
+          .satisfies(row -> {
+            assertThat(row.get("evidence_xmin", String.class))
+                .isEqualTo(row.get("proof_xmin", String.class))
+                .isEqualTo(row.get("fence_xmin", String.class));
+            assertThat(row.get("billing_context_digest", String.class))
+                .isEqualTo(row.get("binding_digest", String.class));
+          });
       assertThat(
               firstHosting
                   .dsl()
@@ -413,7 +410,26 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                     issued.account().getEmail(),
                     "secret",
                     PASSWORD));
-        assertThat(unboundProof.statusCode()).isEqualTo(409);
+        assertThat(unboundProof.statusCode()).isEqualTo(400);
+        var wrongCredential = new java.util.HashMap<>(
+            billingReauthenticationRequest(
+                tuple,
+                UUID.randomUUID(),
+                confirmation,
+                confirmation,
+                0L,
+                "INITIAL_CONFIRMATION",
+                issued.account().getEmail()));
+        wrongCredential.put("secret", "incorrect-billing-secret");
+        var deniedProof = https.request("POST", path + "/reauthenticate", issued.compact(), wrongCredential);
+        assertThat(deniedProof.statusCode()).isEqualTo(401);
+        assertThat(deniedProof.headers().firstValue("cache-control")).contains("no-store");
+        var credentialDenial = JSON.readTree(deniedProof.body());
+        assertThat(credentialDenial.path("status").asText()).isEqualTo("ERROR");
+        assertThat(credentialDenial.path("data").isNull()).isTrue();
+        assertThat(credentialDenial.path("error").path("code").asText())
+            .isIn("AUTH_INVALID_CREDENTIALS", "INVALID_CREDENTIALS");
+        assertThat(https.request("GET", path, issued.compact(), null).statusCode()).isEqualTo(200);
         assertThat(count(hosting, "SELECT count(*) FROM account_recent_reauthentication_evidence"))
             .isZero();
         assertThat(
@@ -658,12 +674,18 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                     .path("state")
                     .asText())
             .isEqualTo("AWAITING_PAYMENT");
-        // The current renewal can no longer redisclose the pending SCA secret after expiry.
-        hosting.clock().advance(Duration.ofMinutes(6));
-        var expired = https.request("POST", path + "/renew", issued.compact(), renewal);
-        assertThat(expired.statusCode()).isEqualTo(409);
-        assertThat(expired.body()).doesNotContain("clientSecret", "secret_");
-        assertThat(hosting.firstInvoiceConfirmations()).isEqualTo(1);
+        // Only the disclosure check uses the advanced clock. A paid provider readback
+        // later in this test must use the real database clock.
+        var beforeExpiryCheck = hosting.clock().instant();
+        try {
+          hosting.clock().advance(Duration.ofMinutes(6));
+          var expired = https.request("POST", path + "/renew", issued.compact(), renewal);
+          assertThat(expired.statusCode()).isEqualTo(409);
+          assertThat(expired.body()).doesNotContain("clientSecret", "secret_");
+          assertThat(hosting.firstInvoiceConfirmations()).isEqualTo(1);
+        } finally {
+          hosting.clock().advance(Duration.between(hosting.clock().instant(), beforeExpiryCheck));
+        }
         // Even provider success/browser return remains pending until exact signed completion.
         hosting.firstInvoiceStatus("succeeded");
         hosting.providerStatus("active");
@@ -673,8 +695,26 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                     .asText())
             .isEqualTo("AWAITING_PAYMENT");
         assertNoReceipt(hosting);
-        String signedPayload = hosting.signedSuccessPayload();
-        String signedHeader = hosting.signedSuccessHeader();
+        var consentAt =
+            hosting
+                .dsl()
+                .fetchSingle(
+                    "SELECT consented_at FROM subscription_first_invoice_confirmations WHERE request_id = ?",
+                    confirmation)
+                .get(0, OffsetDateTime.class)
+                .toInstant();
+        var databaseTime = billingFixtureDatabaseTime(hosting.dsl());
+        long providerSecondDeadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (databaseTime.getEpochSecond() <= consentAt.getEpochSecond()) {
+          if (System.nanoTime() >= providerSecondDeadline)
+            throw new AssertionError("Provider observation did not advance past consent");
+          Thread.sleep(25);
+          databaseTime = billingFixtureDatabaseTime(hosting.dsl());
+        }
+        hosting.clock().advance(Duration.between(hosting.clock().instant(), databaseTime));
+        var signedSuccess = hosting.syntheticSignedSuccessAt(databaseTime);
+        String signedPayload = signedSuccess.payload();
+        String signedHeader = signedSuccess.signature();
         long auditBefore =
             hosting
                 .dsl()
@@ -731,7 +771,11 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                 .dsl()
                 .fetchSingle(
                     "SELECT raw_payload, payload_sha256, xmin::text AS retained_xmin FROM stripe_event_inbox");
-        hosting.clock().advance(Duration.ofSeconds(12));
+        hosting
+            .clock()
+            .advance(
+                Duration.between(
+                    hosting.clock().instant(), billingFixtureDatabaseTime(hosting.dsl())));
         assertThat(payments.completeSigned(signedPayload, signedHeader).state())
             .isEqualTo("COMMITTED");
         assertThat(
@@ -936,12 +980,12 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
             .dsl()
             .execute(
                 """
-            CREATE FUNCTION fixture_refuse_opening_fence() RETURNS trigger LANGUAGE plpgsql AS $$
-            BEGIN
-              RAISE EXCEPTION 'controlled first-invoice fence rollback' USING ERRCODE = '23514';
-            END;
-            $$
-            """);
+                CREATE FUNCTION fixture_refuse_opening_fence() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                  RAISE EXCEPTION 'controlled first-invoice fence rollback' USING ERRCODE = '23514';
+                END;
+                $$
+                """);
         hosting
             .dsl()
             .execute(
@@ -1248,6 +1292,18 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
 
         // The provider still requires action under the latest retained authorization. The next
         // fresh proof is bound to that current version, then allowed to expire before renewal.
+        hosting
+            .dsl()
+            .transaction(configuration -> {
+              var fixture = org.jooq.impl.DSL.using(configuration);
+              fixture.execute(
+                  "INSERT INTO account_billing_reauthentication_policy_values "
+                      + "(policy_scope, policy_version, recent_age_seconds, max_clock_skew_seconds) "
+                      + "VALUES ('DEPLOYMENT', 2, 4, 0)");
+              fixture.execute(
+                  "UPDATE account_billing_reauthentication_policy_current "
+                      + "SET policy_version = 2 WHERE policy_scope = 'DEPLOYMENT'");
+            });
         UUID expiredAuthorization = UUID.randomUUID();
         var expiredProof =
             https.request(
@@ -1273,7 +1329,19 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                         + "billing_context_digest, xmin::text AS row_xmin "
                         + "FROM account_recent_reauthentication_evidence WHERE evidence_id = ?",
                     expiredEvidence);
-        hosting.clock().advance(Duration.ofMinutes(6));
+        long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+        while (!Boolean.TRUE.equals(
+            hosting
+                .dsl()
+                .fetchSingle(
+                    "SELECT clock_timestamp() >= issued_at + recent_age_seconds * interval '1 second' "
+                        + "FROM account_recent_reauthentication_evidence WHERE evidence_id = ?",
+                    expiredEvidence)
+                .get(0, Boolean.class))) {
+          if (System.nanoTime() >= deadline)
+            throw new AssertionError("Billing proof did not expire");
+          Thread.sleep(25);
+        }
         Map<String, Object> expiredRenewal =
             Map.of(
                 "requestId",
@@ -1312,6 +1380,10 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
     }
   }
 
+  private static java.time.Instant billingFixtureDatabaseTime(org.jooq.DSLContext dsl) {
+    return dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
+  }
+
   private static UUID reauthenticateInitialInvoice(
       AccountHostingFirstInvoicePaymentService payments,
       AccountControlUiOriginalOrderFixture.IssuedAccount issued,
@@ -1348,17 +1420,16 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
     Argon2 controlled = mock(Argon2.class);
     AtomicBoolean pauseFirstVerification = new AtomicBoolean(true);
     when(controlled.verify(anyString(), any(char[].class)))
-        .thenAnswer(
-            invocation -> {
-              if (pauseFirstVerification.compareAndSet(true, false)) {
-                verificationPaused.countDown();
-                if (!releaseVerification.await(60, TimeUnit.SECONDS)) {
-                  throw new IllegalStateException(
-                      "Paused Account Argon2 verification was not released");
-                }
-              }
-              return delegate.verify(invocation.getArgument(0), invocation.<char[]>getArgument(1));
-            });
+        .thenAnswer(invocation -> {
+          if (pauseFirstVerification.compareAndSet(true, false)) {
+            verificationPaused.countDown();
+            if (!releaseVerification.await(60, TimeUnit.SECONDS)) {
+              throw new IllegalStateException(
+                  "Paused Account Argon2 verification was not released");
+            }
+          }
+          return delegate.verify(invocation.getArgument(0), invocation.<char[]>getArgument(1));
+        });
     doAnswer(
             invocation -> {
               delegate.wipeArray(invocation.<char[]>getArgument(0));

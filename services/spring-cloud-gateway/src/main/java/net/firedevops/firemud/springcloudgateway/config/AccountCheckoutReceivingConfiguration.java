@@ -144,25 +144,23 @@ public final class AccountCheckoutReceivingConfiguration {
     @Override
     public Mono<Void> filter(ServerWebExchange exchange, WebFilterChain chain) {
       if (!isReceivingRequest(exchange)) return chain.filter(exchange);
-      return Mono.defer(
-              () ->
-                  keyResolver
-                      .resolve(exchange)
-                      .filter(key -> key != null && !key.isBlank())
-                      .switchIfEmpty(
-                          Mono.error(new IllegalStateException("Rate-limit key unavailable")))
-                      .flatMap(key -> rateLimiter.isAllowed("account-checkout-receiving", key)))
+      return Mono.defer(() ->
+              keyResolver
+                  .resolve(exchange)
+                  .filter(key -> key != null && !key.isBlank())
+                  .switchIfEmpty(
+                      Mono.error(new IllegalStateException("Rate-limit key unavailable")))
+                  .flatMap(key -> rateLimiter.isAllowed("account-checkout-receiving", key)))
           .materialize()
-          .flatMap(
-              result -> {
-                var decision = result.isOnNext() ? result.get() : null;
-                if (decision == null) {
-                  return reject(exchange, HttpStatus.SERVICE_UNAVAILABLE);
-                }
-                return decision.isAllowed()
-                    ? chain.filter(exchange)
-                    : reject(exchange, HttpStatus.TOO_MANY_REQUESTS);
-              });
+          .flatMap(result -> {
+            var decision = result.isOnNext() ? result.get() : null;
+            if (decision == null) {
+              return reject(exchange, HttpStatus.SERVICE_UNAVAILABLE);
+            }
+            return decision.isAllowed()
+                ? chain.filter(exchange)
+                : reject(exchange, HttpStatus.TOO_MANY_REQUESTS);
+          });
     }
 
     private static boolean isReceivingRequest(ServerWebExchange exchange) {

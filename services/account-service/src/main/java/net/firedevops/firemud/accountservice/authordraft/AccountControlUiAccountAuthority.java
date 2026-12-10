@@ -128,11 +128,10 @@ public sealed class AccountControlUiAccountAuthority permits AccountControlUiAut
     }
     List<String> roles = Arrays.asList(roleValues.clone());
     if (roles.stream()
-            .anyMatch(
-                value ->
-                    value == null
-                        || !java.util.Set.of("platformAdmin", "billingAdmin", "support")
-                            .contains(value))
+            .anyMatch(value ->
+                value == null
+                    || !java.util.Set.of("platformAdmin", "billingAdmin", "support")
+                        .contains(value))
         || !roles.equals(roles.stream().distinct().sorted().toList())) {
       throw unavailable();
     }
@@ -144,14 +143,13 @@ public sealed class AccountControlUiAccountAuthority permits AccountControlUiAut
     authority.put("privateRealmGrantVersions", List.of());
     source
         .accountSecurityCutoff()
-        .ifPresent(
-            cutoff ->
-                authority.put(
-                    "accountSecurityCutoff",
-                    Map.of(
-                        "accountAuthorityGeneration", cutoff.accountAuthorityGeneration(),
-                        "outboxStreamKey", cutoff.outboxStreamKey(),
-                        "outboxSequence", cutoff.outboxSequence())));
+        .ifPresent(cutoff ->
+            authority.put(
+                "accountSecurityCutoff",
+                Map.of(
+                    "accountAuthorityGeneration", cutoff.accountAuthorityGeneration(),
+                    "outboxStreamKey", cutoff.outboxStreamKey(),
+                    "outboxSequence", cutoff.outboxSequence())));
     byte[] issuerBytes =
         current.canonicalIssuerProjection().toJson().getBytes(StandardCharsets.UTF_8);
     byte[] accountBytes =
@@ -260,14 +258,13 @@ public sealed class AccountControlUiAccountAuthority permits AccountControlUiAut
         || TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
       throw unavailable();
     }
-    dsl.connection(
-        connection -> {
-          if (connection.getAutoCommit()
-              || connection.isReadOnly()
-              || connection.getTransactionIsolation() != Connection.TRANSACTION_READ_COMMITTED) {
-            throw unavailable();
-          }
-        });
+    dsl.connection(connection -> {
+      if (connection.getAutoCommit()
+          || connection.isReadOnly()
+          || connection.getTransactionIsolation() != Connection.TRANSACTION_READ_COMMITTED) {
+        throw unavailable();
+      }
+    });
   }
 
   private static IllegalStateException unavailable() {

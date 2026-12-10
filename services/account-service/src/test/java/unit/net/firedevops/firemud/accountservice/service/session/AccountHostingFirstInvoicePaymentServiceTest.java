@@ -83,13 +83,12 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
     when(actor.accountId()).thenReturn(invoice.ownerAccountId());
     when(actors.withCurrentAccount(eq("bearer"), any()))
-        .thenAnswer(
-            call -> {
-              java.util.function.Function<
-                      AccountControlUiActorService.AccountAuthenticatedActor, Object>
-                  action = call.getArgument(1);
-              return action.apply(actor);
-            });
+        .thenAnswer(call -> {
+          java.util.function.Function<
+                  AccountControlUiActorService.AccountAuthenticatedActor, Object>
+              action = call.getArgument(1);
+          return action.apply(actor);
+        });
     when(payments.requireOwner(invoice.subscriptionId(), invoice.ownerAccountId()))
         .thenReturn(invoice);
     when(payments.ownerRowVersion(invoice.subscriptionId(), invoice.ownerAccountId()))
@@ -557,6 +556,8 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     assertThat(latePaidConflict.confirmationRequestId()).isEqualTo(confirmationId);
     assertThat(latePaidConflict.preRowOriginalRequestId()).isNull();
     when(payments.confirmationRequestId(subscriptionId)).thenReturn(null);
+    assertThat(service.describeOwner("bearer", subscriptionId).state()).isEqualTo("RECONCILING");
+    when(payments.hasReconciliationOnlySignedSuccessIntake(invoice)).thenReturn(false);
     var canceledWithoutConfirmation = service.describeOwner("bearer", subscriptionId);
     assertThat(canceledWithoutConfirmation.state()).isEqualTo("CANCELED");
     assertThat(canceledWithoutConfirmation.confirmationRequestId()).isNull();

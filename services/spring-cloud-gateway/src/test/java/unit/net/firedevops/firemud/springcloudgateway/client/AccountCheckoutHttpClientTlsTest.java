@@ -370,23 +370,21 @@ class AccountCheckoutHttpClientTlsTest {
             .host("127.0.0.1")
             .port(0)
             .secure(spec -> spec.sslContext(sslContext))
-            .handle(
-                (request, response) ->
-                    request
-                        .receive()
-                        .aggregate()
-                        .asByteArray()
-                        .defaultIfEmpty(new byte[0])
-                        .flatMap(
-                            body -> {
-                              requests.incrementAndGet();
-                              captured.set(capture(request, body));
-                              return response
-                                  .status(status)
-                                  .header(HttpHeaders.CONTENT_TYPE, "application/json")
-                                  .sendByteArray(Mono.just(responseBody))
-                                  .then();
-                            }))
+            .handle((request, response) ->
+                request
+                    .receive()
+                    .aggregate()
+                    .asByteArray()
+                    .defaultIfEmpty(new byte[0])
+                    .flatMap(body -> {
+                      requests.incrementAndGet();
+                      captured.set(capture(request, body));
+                      return response
+                          .status(status)
+                          .header(HttpHeaders.CONTENT_TYPE, "application/json")
+                          .sendByteArray(Mono.just(responseBody))
+                          .then();
+                    }))
             .bindNow(Duration.ofSeconds(5));
     return requests;
   }
@@ -402,23 +400,21 @@ class AccountCheckoutHttpClientTlsTest {
             .host("127.0.0.1")
             .port(0)
             .secure(spec -> spec.sslContext(sslContext))
-            .handle(
-                (request, response) ->
-                    request
-                        .receive()
-                        .aggregate()
-                        .asByteArray()
-                        .defaultIfEmpty(new byte[0])
-                        .flatMap(
-                            body -> {
-                              requests.incrementAndGet();
-                              captured.set(capture(request, body));
-                              return response
-                                  .status(302)
-                                  .header(HttpHeaders.LOCATION, "/other-location")
-                                  .send()
-                                  .then();
-                            }))
+            .handle((request, response) ->
+                request
+                    .receive()
+                    .aggregate()
+                    .asByteArray()
+                    .defaultIfEmpty(new byte[0])
+                    .flatMap(body -> {
+                      requests.incrementAndGet();
+                      captured.set(capture(request, body));
+                      return response
+                          .status(302)
+                          .header(HttpHeaders.LOCATION, "/other-location")
+                          .send()
+                          .then();
+                    }))
             .bindNow(Duration.ofSeconds(5));
     return requests;
   }
@@ -433,19 +429,17 @@ class AccountCheckoutHttpClientTlsTest {
             .host("127.0.0.1")
             .port(0)
             .secure(spec -> spec.sslContext(sslContext))
-            .handle(
-                (request, response) ->
-                    request
-                        .receive()
-                        .aggregate()
-                        .asByteArray()
-                        .defaultIfEmpty(new byte[0])
-                        .flatMap(
-                            ignored -> {
-                              requests.incrementAndGet();
-                              response.withConnection(connection -> connection.channel().close());
-                              return Mono.<Void>never();
-                            }))
+            .handle((request, response) ->
+                request
+                    .receive()
+                    .aggregate()
+                    .asByteArray()
+                    .defaultIfEmpty(new byte[0])
+                    .flatMap(ignored -> {
+                      requests.incrementAndGet();
+                      response.withConnection(connection -> connection.channel().close());
+                      return Mono.<Void>never();
+                    }))
             .bindNow(Duration.ofSeconds(5));
     return requests;
   }
