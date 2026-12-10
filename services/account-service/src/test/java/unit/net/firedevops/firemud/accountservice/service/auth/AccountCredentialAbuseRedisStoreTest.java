@@ -30,6 +30,8 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptDescriptor;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class AccountCredentialAbuseRedisStoreTest {
   @Test
@@ -363,16 +365,20 @@ class AccountCredentialAbuseRedisStoreTest {
     assertThat(fixture.calls).hasSize(3);
   }
 
-  @Test
-  void explicitPreEvaluationCapacityRefusalLeavesTheStoreUsable() {
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "OOM allow-oom flag is not set on the script, can not run it when used memory > 'maxmemory'",
+        "OOM command not allowed when used memory > 'maxmemory'."
+      })
+  void explicitPreEvaluationCapacityRefusalLeavesTheStoreUsable(String refusal) {
     var fixture = new AsyncFixture();
     var store = fixture.store();
     var failOnce = new AtomicBoolean(true);
     fixture.completion =
         (command, evaluation, reply, timeout, unit) -> {
           if (command.equals("EVAL") && failOnce.getAndSet(false))
-            throw new RedisCommandExecutionException(
-                "OOM allow-oom flag is not set on the script, can not run it when used memory > 'maxmemory'");
+            throw new RedisCommandExecutionException(refusal);
           return reply;
         };
 

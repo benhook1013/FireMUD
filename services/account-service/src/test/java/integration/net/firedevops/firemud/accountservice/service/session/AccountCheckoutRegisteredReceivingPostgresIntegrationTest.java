@@ -297,18 +297,34 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         assertThat(wrongOwner.body())
             .doesNotContain(tuple.path("invoiceId").asText(), "clientSecret", PASSWORD);
 
-        // Use the shared cache's clock so a setup rollover is not mistaken for a refusal.
-        abuse.awaitAdmissionWindowHeadroom();
+        // Prove one throttle phase in a single Redis window. A single observed rollover
+        // can restart the fixture phase, never an unexplained unavailable response.
         denied.put("email", account.getEmail());
         HttpResponse<String> throttled = null;
-        for (int attempt = 0; attempt < 8; attempt++) {
-          denied.put("requestId", UUID.randomUUID());
-          var response = receiving.request("POST", "/api/account/auth/login", null, denied);
-          if (response.statusCode() == 429) {
-            throttled = response;
-            break;
+        for (int phase = 0; phase < 2 && throttled == null; phase++) {
+          long window = abuse.awaitAdmissionWindowHeadroom();
+          boolean rolledOver = false;
+          for (int attempt = 0; attempt < 8; attempt++) {
+            if (abuse.admissionWindow() != window) {
+              rolledOver = true;
+              break;
+            }
+            denied.put("requestId", UUID.randomUUID());
+            var response = receiving.request("POST", "/api/account/auth/login", null, denied);
+            rolledOver = abuse.admissionWindow() != window;
+            if (response.statusCode() == 503) {
+              assertThat(rolledOver).as("unexpected same-window abuse admission refusal").isTrue();
+              assertThat(response.body()).contains("AUTH_ABUSE_CONTROL_UNAVAILABLE");
+              break;
+            }
+            assertThat(response.statusCode()).isIn(401, 429);
+            if (rolledOver) break;
+            if (response.statusCode() == 429) {
+              throttled = response;
+              break;
+            }
           }
-          assertThat(response.statusCode()).isEqualTo(401);
+          if (!rolledOver) break;
         }
         assertThat(throttled)
             .as("Shared Cache throttles within the bounded retry phase")

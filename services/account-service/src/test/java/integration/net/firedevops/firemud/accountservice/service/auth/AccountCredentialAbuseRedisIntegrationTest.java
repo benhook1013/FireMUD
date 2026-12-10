@@ -104,7 +104,8 @@ class AccountCredentialAbuseRedisIntegrationTest {
   }
 
   @Test
-  void retainsFixedExpiryAndMeasuresValuesWhileCleaningAnOversizedProvisionalBucket() {
+  void retainsFixedExpiryAndMeasuresValuesWhileCleaningAnOversizedProvisionalBucket()
+      throws Exception {
     var policy = policy(4_096);
     try (var key = key();
         var connection = application.connect(ByteArrayCodec.INSTANCE);
@@ -122,6 +123,37 @@ class AccountCredentialAbuseRedisIntegrationTest {
       var tooSmall = service(policy(1), key, connection);
       assertThat(tooSmall.admit(source("192.0.2.1"), "player@example.test").outcome())
           .isEqualTo(Outcome.UNAVAILABLE);
+      assertThat(inspector.sync().dbsize()).isZero();
+
+      // The composed refusal happens in pressure admission, so witness subject cleanup directly.
+      var smallPolicy = policy(1);
+      Instant now = freshWindowSample(inspector, smallPolicy);
+      long window = now.toEpochMilli() / smallPolicy.window().toMillis();
+      var subject =
+          new AccountCredentialAbuseSubjectKeys(smallPolicy.scope(), key)
+              .source("192.0.2.1", window);
+      var bucketScript =
+          new AccountCredentialAbuseRedisScriptContribution()
+              .descriptors().stream()
+                  .filter(descriptor ->
+                      descriptor
+                          .scriptId()
+                          .equals(AccountCredentialAbuseRedisScriptContribution.BUCKET_ID))
+                  .findFirst()
+                  .orElseThrow();
+      var cleaned =
+          invokeOwnedScript(
+              connection,
+              bucketScript.resourcePath(),
+              smallPolicy,
+              now,
+              window,
+              subject.redisKey(),
+              subject.collisionWitness(),
+              "READ");
+      assertThat(new String((byte[]) cleaned.getFirst(), StandardCharsets.US_ASCII))
+          .isEqualTo("CLEANED_UNAVAILABLE");
+      assertThat(cleaned.subList(1, cleaned.size())).containsExactly(0L, 0L);
       assertThat(inspector.sync().dbsize()).isZero();
     }
   }
@@ -178,32 +210,16 @@ class AccountCredentialAbuseRedisIntegrationTest {
           var subject = keys.source("192.0.2.1", window);
           String redisKey = pressure ? keys.pressure(window) : subject.redisKey();
           String witness = pressure ? "pressure-v1" : subject.collisionWitness();
-          byte[] script;
-          try (var input =
-              getClass().getClassLoader().getResourceAsStream(descriptor.resourcePath())) {
-            assertThat(input).isNotNull();
-            script = input.readNBytes(32 * 1024 + 1);
-          }
-          assertThat(script.length).isLessThanOrEqualTo(32 * 1024);
-          String sha = connection.sync().scriptLoad(script);
-          byte[][] argv = {
-            bytes(Long.toString(now.toEpochMilli())),
-            bytes(Long.toString(policy.expiryEpochMillis(window))),
-            bytes(Long.toString(policy.maximumSignalSkew().toMillis())),
-            bytes(Long.toString(policy.maximumActiveSubjects())),
-            bytes(Long.toString(policy.maximumMemoryBytes())),
-            bytes(Long.toString(policy.maximumBucketMemoryBytes())),
-            bytes(Long.toString(policy.maximumCounter())),
-            bytes(Long.toString(policy.maximumAdmissionsPerWindow())),
-            bytes(pressure ? "ADMIT" : "READ"),
-            bytes(witness),
-            bytes(Long.toString(policy.window().toMillis())),
-            bytes(Long.toString(policy.timeToLive().toMillis()))
-          };
-          List<Object> result =
-              connection
-                  .sync()
-                  .evalsha(sha, ScriptOutputType.MULTI, new byte[][] {bytes(redisKey)}, argv);
+          var result =
+              invokeOwnedScript(
+                  connection,
+                  descriptor.resourcePath(),
+                  policy,
+                  now,
+                  window,
+                  redisKey,
+                  witness,
+                  pressure ? "ADMIT" : "READ");
           assertThat(result).hasSize(3);
           assertThat(new String((byte[]) result.getFirst(), StandardCharsets.US_ASCII))
               .isEqualTo("UNAVAILABLE");
@@ -253,15 +269,17 @@ class AccountCredentialAbuseRedisIntegrationTest {
     try (var key = key();
         var inspector = admin.connect(ByteArrayCodec.INSTANCE)) {
       var keys = new AccountCredentialAbuseSubjectKeys(policy.scope(), key);
-      Instant now = Instant.now();
-      long window = now.toEpochMilli() / policy.window().toMillis();
-      var buckets =
-          new Buckets(
-              keys.source("192.0.2.1", window),
-              keys.candidate("player@example.test", window),
-              keys.pressure(window),
-              policy.expiryEpochMillis(window));
+      Buckets buckets;
       try (var seed = application.connect(ByteArrayCodec.INSTANCE)) {
+        // ADMIT requires the active window; later FAIL updates can use the retained window.
+        Instant now = freshWindowSample(inspector, policy);
+        long window = now.toEpochMilli() / policy.window().toMillis();
+        buckets =
+            new Buckets(
+                keys.source("192.0.2.1", window),
+                keys.candidate("player@example.test", window),
+                keys.pressure(window),
+                policy.expiryEpochMillis(window));
         assertThat(new AccountCredentialAbuseRedisStore(seed).admit(policy, buckets, now))
             .isNotNull();
       }
@@ -393,6 +411,68 @@ class AccountCredentialAbuseRedisIntegrationTest {
     if (cleanup) args.addCommand(CommandType.DEL);
     if (expiry) args.addCommand(CommandType.PEXPIRETIME);
     connection.sync().aclSetuser(PRINCIPAL, args);
+  }
+
+  private static Instant freshWindowSample(
+      StatefulRedisConnection<byte[], byte[]> inspector, AccountCredentialAbusePolicy policy)
+      throws InterruptedException {
+    long windowMillis = policy.window().toMillis();
+    long needed = policy.maximumSignalSkew().plus(policy.decisionTimeout()).toMillis();
+    long started = System.nanoTime();
+    long budget = Duration.ofSeconds(10).toNanos();
+    while (System.nanoTime() - started < budget) {
+      var time = inspector.sync().time();
+      Instant now =
+          Instant.ofEpochSecond(
+              Long.parseLong(new String(time.get(0), StandardCharsets.US_ASCII)),
+              TimeUnit.MICROSECONDS.toNanos(
+                  Long.parseLong(new String(time.get(1), StandardCharsets.US_ASCII))));
+      long remaining = windowMillis - Math.floorMod(now.toEpochMilli(), windowMillis);
+      if (remaining > needed) return now;
+      long available = budget - (System.nanoTime() - started);
+      if (available > 0) {
+        TimeUnit.NANOSECONDS.sleep(
+            Math.min(available, TimeUnit.MILLISECONDS.toNanos(remaining + 1)));
+      }
+    }
+    throw new AssertionError("Could not seed within the active Redis fixture window");
+  }
+
+  private static List<Object> invokeOwnedScript(
+      StatefulRedisConnection<byte[], byte[]> connection,
+      String path,
+      AccountCredentialAbusePolicy policy,
+      Instant now,
+      long window,
+      String key,
+      String witness,
+      String operation)
+      throws java.io.IOException {
+    byte[] script;
+    try (var input =
+        AccountCredentialAbuseRedisIntegrationTest.class
+            .getClassLoader()
+            .getResourceAsStream(path)) {
+      assertThat(input).isNotNull();
+      script = input.readNBytes(32 * 1024 + 1);
+    }
+    assertThat(script.length).isLessThanOrEqualTo(32 * 1024);
+    String sha = connection.sync().scriptLoad(script);
+    byte[][] argv = {
+      bytes(Long.toString(now.toEpochMilli())),
+      bytes(Long.toString(policy.expiryEpochMillis(window))),
+      bytes(Long.toString(policy.maximumSignalSkew().toMillis())),
+      bytes(Long.toString(policy.maximumActiveSubjects())),
+      bytes(Long.toString(policy.maximumMemoryBytes())),
+      bytes(Long.toString(policy.maximumBucketMemoryBytes())),
+      bytes(Long.toString(policy.maximumCounter())),
+      bytes(Long.toString(policy.maximumAdmissionsPerWindow())),
+      bytes(operation),
+      bytes(witness),
+      bytes(Long.toString(policy.window().toMillis())),
+      bytes(Long.toString(policy.timeToLive().toMillis()))
+    };
+    return connection.sync().evalsha(sha, ScriptOutputType.MULTI, new byte[][] {bytes(key)}, argv);
   }
 
   private static AccountCredentialAbuseService service(

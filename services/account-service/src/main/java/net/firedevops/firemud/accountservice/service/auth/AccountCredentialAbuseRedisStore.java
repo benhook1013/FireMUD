@@ -263,6 +263,10 @@ public final class AccountCredentialAbuseRedisStore
     }
   }
 
+  // Redis 8.10.3 rejects this exact dispatcher OOM before running the command.
+  private static final String DISPATCH_OOM =
+      "OOM command not allowed when used memory > 'maxmemory'.";
+
   // Redis 8.10.3 scriptPrepareForRun returns this exact error before the Lua body runs.
   private static final String PRE_EVAL_OOM =
       "OOM allow-oom flag is not set on the script, can not run it when used memory > 'maxmemory'";
@@ -289,7 +293,8 @@ public final class AccountCredentialAbuseRedisStore
           && failure instanceof ExecutionException completed
           && completed.getCause() instanceof RedisCommandExecutionException serverRefusal
           && (serverRefusal instanceof RedisNoScriptException
-              || PRE_EVAL_OOM.equals(serverRefusal.getMessage()))) {
+              || PRE_EVAL_OOM.equals(serverRefusal.getMessage())
+              || DISPATCH_OOM.equals(serverRefusal.getMessage()))) {
         // Deny this attempt; earlier known script effects are retained, with no refund or replay.
         attempt.inFlight = false;
         return null;
