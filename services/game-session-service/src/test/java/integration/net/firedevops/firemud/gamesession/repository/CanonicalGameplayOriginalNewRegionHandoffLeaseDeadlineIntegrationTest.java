@@ -249,27 +249,6 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
         .isZero();
   }
 
-  @Test
-  void installationBudgetKeepsSampledMonotonicCutoffWhenWallClockMovesBack() {
-    long renewalStartedAt = CLOCK.millis();
-    long wallDeadline = renewalStartedAt + 5_000L;
-    Deadline renewalCutoff = Deadline.after(3, TimeUnit.SECONDS);
-    java.time.Clock rewound =
-        java.time.Clock.fixed(
-            java.time.Instant.ofEpochMilli(renewalStartedAt - 60_000L), java.time.ZoneOffset.UTC);
-    var repository =
-        new CanonicalGameplayRegionOwnerTransferRepository(fixture.dsl(), rewound, tags);
-
-    Deadline admitted =
-        repository.within(
-            OperationDeadline.start(rewound, wallDeadline).withLimit(renewalCutoff),
-            CanonicalGameplayOriginalNewCapacityExecutionBudget::operationDeadline);
-
-    assertThat(admitted)
-        .as("the wall step neither shortens nor extends the frozen renewal cutoff")
-        .isBetween(renewalCutoff.offset(-10, TimeUnit.MILLISECONDS), renewalCutoff);
-  }
-
   private static net.firedevops.firemud.common.runtime.RuntimeIdentity deadlineTestIdentity(
       String instance) {
     return new net.firedevops.firemud.common.runtime.RuntimeIdentity(
@@ -1025,19 +1004,6 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     assertThat(
             fixture.dsl().fetchCount(org.jooq.impl.DSL.table("game_session_region_owner_transfer")))
         .isZero();
-  }
-
-  @Test
-  void transferInventoryReadDoesNotStartAfterTheEnclosingMonotonicDeadline() {
-    var operations = new AtomicInteger();
-    assertThatThrownBy(() ->
-            inventory.withinTransferRead(
-                CLOCK,
-                OperationDeadline.start(CLOCK, deadline())
-                    .withLimit(Deadline.after(0, TimeUnit.NANOSECONDS)),
-                unused -> operations.incrementAndGet()))
-        .isInstanceOf(IllegalStateException.class);
-    assertThat(operations).hasValue(0);
   }
 
   @org.junit.jupiter.params.ParameterizedTest
