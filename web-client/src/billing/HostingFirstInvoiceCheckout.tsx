@@ -158,6 +158,7 @@ export default function HostingFirstInvoiceCheckout({
   );
   const canRenewAuthorization = Boolean(
     !statusOnly &&
+    !expired &&
     paymentAvailable &&
     awaitingPayment &&
     (invoice?.confirmationRequestId || preRowOriginal) &&
@@ -218,6 +219,7 @@ export default function HostingFirstInvoiceCheckout({
     const active = () => operation.current === currentOperation;
     const submittedStripe = currentStripe.current;
     const credentials = { email, secret };
+    let awaitingReauthentication = false;
     setSecret('');
     setMessage('Checking the current Account invoice before confirmation.');
 
@@ -338,6 +340,7 @@ export default function HostingFirstInvoiceCheckout({
         setMessage(
           'Verifying your primary authentication for this exact charge.'
         );
+        awaitingReauthentication = true;
         const proof = await client.reauthenticate(subscriptionId, {
           requestId: retained.reauthenticationRequestId,
           confirmationRequestId:
@@ -356,6 +359,7 @@ export default function HostingFirstInvoiceCheckout({
           },
           ...credentials,
         });
+        awaitingReauthentication = false;
         if (attempt.current !== retained) return;
         retained = { ...retained, evidenceId: proof.evidenceId };
         attempt.current = retained;
@@ -428,6 +432,19 @@ export default function HostingFirstInvoiceCheckout({
           'The payment method was refused. Check Account status for this same invoice. No replacement payment or charge was requested.'
         );
       } else if (handoff.status === 'requires_action' && handoff.clientSecret) {
+        // The original deadline still applies if Account responded before it.
+        if (Date.now() >= Date.parse(retained.invoice.expiresAt)) {
+          setStatusOnly(true);
+          setHeld(true);
+          setRenewing(false);
+          setEvidenceReady(false);
+          setAccepted(null);
+          setMessage(
+            'The original checkout expired before Stripe authentication could start. Check Account status for this same invoice.'
+          );
+          await query.refetch();
+          return;
+        }
         const loadedStripe = submittedStripe.stripe;
         if (!loadedStripe || currentStripe.current !== submittedStripe) {
           setMessage(
@@ -519,7 +536,9 @@ export default function HostingFirstInvoiceCheckout({
         await query.refetch();
       } else {
         setMessage(
-          'The result is unknown. Check Account status or retry this same confirmation. Do not start another payment.'
+          awaitingReauthentication
+            ? 'Account may have saved your primary authentication. To retry, re-enter the same secret or code. If you no longer have it, check Account status and explicitly renew the original operation if available.'
+            : 'The result is unknown. Check Account status or retry this same confirmation. Do not start another payment.'
         );
       }
     } finally {
@@ -625,7 +644,7 @@ export default function HostingFirstInvoiceCheckout({
             ) : awaitingPayment ? (
               <>
                 <Alert severity="info">
-                  {recovering
+                  {recovering && !statusOnly && !expired
                     ? 'A confirmation may already be in progress. Resume only this same invoice and payment intent. '
                     : ''}
                   Stripe or browser success does not activate hosting. Account
@@ -639,7 +658,13 @@ export default function HostingFirstInvoiceCheckout({
                 )}
                 {readOnlyRecovery ? (
                   <Alert severity="warning">
-                    {dispatchedOperation && !retainedOperationMatchesAttempt ? (
+                    {statusOnly || expired ? (
+                      <>
+                        Only Account status is available for this invoice.
+                        Authorization cannot be renewed.
+                      </>
+                    ) : dispatchedOperation &&
+                      !retainedOperationMatchesAttempt ? (
                       <>
                         Account status does not confirm the original operation
                         and invoice version. Only status recovery is available.

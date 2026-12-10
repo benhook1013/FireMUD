@@ -9,14 +9,17 @@ import {
   waitFor,
 } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import type { PaymentIntent } from '@stripe/stripe-js';
+import type { PaymentIntent, Stripe } from '@stripe/stripe-js';
+import { loadStripe } from '@stripe/stripe-js/pure';
 import HostingFirstInvoiceCheckout from './HostingFirstInvoiceCheckout';
 import {
   FirstInvoiceError,
   type FirstInvoice,
   type FirstInvoiceClient,
 } from '../api/hostingFirstInvoice';
-import type { HostingStripe } from './hostingStripe';
+import { loadHostingStripe, type HostingStripe } from './hostingStripe';
+
+vi.mock('@stripe/stripe-js/pure', () => ({ loadStripe: vi.fn() }));
 
 const initial: FirstInvoice = {
   subscriptionId: '11111111-1111-4111-8111-111111111111',
@@ -125,13 +128,14 @@ async function consent() {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 describe('owner first-invoice checkout', () => {
   it.each([false, true])(
     'retains a payment-method refusal without retrying (closed: %s)',
     async (closed) => {
-      const { client, stripe } = setup();
+      const { client, stripe, setCurrent } = setup();
       const reply = deferred<{ status: string; clientSecret: string | null }>();
       client.confirm.mockReturnValue(reply.promise);
       fireEvent.click(await consent());
@@ -139,6 +143,11 @@ describe('owner first-invoice checkout', () => {
       if (closed) {
         fireEvent.click(screen.getByRole('button', { name: 'Close checkout' }));
       }
+      setCurrent({
+        ...initial,
+        confirmationRequestId: client.confirm.mock.calls[0][2].requestId,
+        authorizationVersion: 1,
+      });
       await act(async () => {
         reply.resolve({
           status: 'requires_payment_method',
@@ -147,6 +156,18 @@ describe('owner first-invoice checkout', () => {
         await reply.promise;
       });
       await screen.findByText(/The payment method was refused/);
+      if (!closed) {
+        await screen.findByText(
+          /Only Account status is available for this invoice/
+        );
+        expect(
+          screen.queryByText(/Explicit fresh authorization can resume/)
+        ).toBeNull();
+        expect(screen.queryByText(/Resume only this same invoice/)).toBeNull();
+      }
+      expect(
+        screen.queryByRole('button', { name: 'Renew exact authorization' })
+      ).toBeNull();
       expect(client.confirm).toHaveBeenCalledOnce();
       expect(client.renew).not.toHaveBeenCalled();
       expect(stripe.handleNextAction).not.toHaveBeenCalled();
@@ -229,6 +250,36 @@ describe('owner first-invoice checkout', () => {
     expect(client.reauthenticate).toHaveBeenCalledTimes(1);
     expect(client.renew).not.toHaveBeenCalled();
     expect(screen.queryByText(/Account confirmed and committed/)).toBeNull();
+    expect(document.body.textContent).not.toContain(
+      'pi_existing_secret_ephemeral'
+    );
+  });
+
+  it('queries the same Account invoice without starting Stripe after the original deadline', async () => {
+    const now = vi.spyOn(Date, 'now');
+    const { client, stripe } = setup();
+    const confirmation = deferred<{ status: string; clientSecret: string }>();
+    client.confirm.mockReturnValue(confirmation.promise);
+    fireEvent.click(await consent());
+    await waitFor(() => expect(client.confirm).toHaveBeenCalledOnce());
+    const callsBeforeReply = client.read.mock.calls.length;
+
+    now.mockReturnValue(Date.parse(initial.expiresAt));
+    await act(async () =>
+      confirmation.resolve({
+        status: 'requires_action',
+        clientSecret: 'pi_existing_secret_ephemeral',
+      })
+    );
+
+    await screen.findByText(
+      /The original checkout expired before Stripe authentication/
+    );
+    await waitFor(() =>
+      expect(client.read.mock.calls.length).toBeGreaterThan(callsBeforeReply)
+    );
+    expect(stripe.handleNextAction).not.toHaveBeenCalled();
+    expect(client.renew).not.toHaveBeenCalled();
     expect(document.body.textContent).not.toContain(
       'pi_existing_secret_ephemeral'
     );
@@ -401,8 +452,16 @@ describe('owner first-invoice checkout', () => {
     fireEvent.click(button);
 
     await screen.findByText(
-      'The result is unknown. Check Account status or retry this same confirmation. Do not start another payment.'
+      /To retry, re-enter the same secret or code.*check Account status and explicitly renew the original operation/
     );
+    expect(client.confirm).not.toHaveBeenCalled();
+    expect(
+      (
+        screen.getByLabelText(
+          'Primary authentication secret'
+        ) as HTMLInputElement
+      ).value
+    ).toBe('');
     const uncertainRequestId = client.reauthenticate.mock.calls[0][1].requestId;
 
     fireEvent.change(screen.getByLabelText('Primary authentication secret'), {
@@ -1076,5 +1135,33 @@ describe('owner first-invoice checkout', () => {
       'The owner invoice is unavailable. No payment completion is confirmed.'
     );
     expect(client.confirm).not.toHaveBeenCalled();
+  });
+});
+
+describe('Stripe.js checkout availability', () => {
+  it('bounds an unsettled script load and leaves its late result unused', async () => {
+    vi.useFakeTimers();
+    const late = deferred<Stripe | null>();
+    vi.mocked(loadStripe).mockReturnValueOnce(late.promise);
+    const loading = loadHostingStripe('pk_test_checkout');
+    const failure = expect(loading).rejects.toThrow(
+      'Stripe authentication took too long to load.'
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+    await failure;
+    late.resolve(null);
+    await expect(loading).rejects.toThrow(
+      'Stripe authentication took too long to load.'
+    );
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('clears the deadline when the mocked loader resolves', async () => {
+    vi.useFakeTimers();
+    const stripe = { handleNextAction: vi.fn() } as unknown as Stripe;
+    vi.mocked(loadStripe).mockResolvedValueOnce(stripe);
+    const available = await loadHostingStripe('pk_test_checkout');
+    expect(available.handleNextAction).toBeTypeOf('function');
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
