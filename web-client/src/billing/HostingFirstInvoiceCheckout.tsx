@@ -159,15 +159,16 @@ export default function HostingFirstInvoiceCheckout({
   function renewAuthorization() {
     if (locked.current || busy || query.isError || !canRenewAuthorization)
       return;
-    attempt.current = preRowOriginal
-      ? {
-          invoice: preRowOriginal.invoice,
-          requestId: preRowOriginal.requestId,
-          authorizationRequestId: crypto.randomUUID(),
-          reauthenticationRequestId: crypto.randomUUID(),
-          dispatched: false,
-        }
-      : null;
+    const requestId =
+      preRowOriginal?.requestId ?? invoice?.confirmationRequestId;
+    if (!invoice || !requestId) return;
+    attempt.current = {
+      invoice,
+      requestId,
+      authorizationRequestId: crypto.randomUUID(),
+      reauthenticationRequestId: crypto.randomUUID(),
+      dispatched: false,
+    };
     setAccepted(null);
     setEvidenceReady(false);
     setHeld(false);
@@ -255,25 +256,24 @@ export default function HostingFirstInvoiceCheckout({
         }
         retained = null;
       }
+      if (
+        renewing &&
+        (!retained ||
+          (!latest.confirmationRequestId && !latest.preRowOriginalRequestId))
+      ) {
+        if (retained?.dispatched) retained.evidenceId = undefined;
+        else attempt.current = null;
+        setHeld(true);
+        setRenewing(false);
+        setAccepted(null);
+        setEvidenceReady(false);
+        setMessage(
+          'Account no longer exposes the original operation. Check its status before renewing authorization.'
+        );
+        return;
+      }
       if (!retained) {
-        if (
-          renewing &&
-          !latest.confirmationRequestId &&
-          !latest.preRowOriginalRequestId
-        ) {
-          setHeld(true);
-          setRenewing(false);
-          setAccepted(null);
-          setEvidenceReady(false);
-          setMessage(
-            'Account no longer exposes the original operation. Check its status before renewing authorization.'
-          );
-          return;
-        }
-        if (
-          (latest.confirmationRequestId || latest.preRowOriginalRequestId) &&
-          !renewing
-        ) {
+        if (latest.confirmationRequestId || latest.preRowOriginalRequestId) {
           setHeld(true);
           setRenewing(false);
           setAccepted(null);
@@ -284,13 +284,7 @@ export default function HostingFirstInvoiceCheckout({
         }
         retained = {
           invoice: latest,
-          requestId:
-            latest.confirmationRequestId ??
-            latest.preRowOriginalRequestId ??
-            crypto.randomUUID(),
-          ...(latest.confirmationRequestId || latest.preRowOriginalRequestId
-            ? { authorizationRequestId: crypto.randomUUID() }
-            : {}),
+          requestId: crypto.randomUUID(),
           reauthenticationRequestId: crypto.randomUUID(),
           dispatched: false,
         };

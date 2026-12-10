@@ -179,37 +179,24 @@ describe('owner first-invoice checkout', () => {
     expect(client.confirm).not.toHaveBeenCalled();
   });
 
-  it('keeps Account recovery available if Stripe is unavailable for next action', async () => {
+  it('keeps Account status recovery read-only without Stripe', async () => {
     const { client, stripe } = setup(initial, false);
-    fireEvent.click(await consent());
-    await screen.findByText(
-      /Stripe authentication is unavailable. Check Account status/
-    );
-    expect(client.confirm).toHaveBeenCalledTimes(1);
-    expect(stripe.handleNextAction).not.toHaveBeenCalled();
-    await waitFor(() =>
-      expect(
-        (
-          screen.getByRole('button', {
-            name: 'Check Account status',
-          }) as HTMLButtonElement
-        ).disabled
-      ).toBe(false)
-    );
+    await screen.findByText('in_existing');
+    expect(screen.queryByLabelText('Account email')).toBeNull();
+    expect(screen.queryByRole('checkbox')).toBeNull();
     const reads = client.read.mock.calls.length;
     fireEvent.click(
       screen.getByRole('button', { name: 'Check Account status' })
     );
     await waitFor(() => expect(client.read).toHaveBeenCalledTimes(reads + 1));
-    expect(client.confirm).toHaveBeenCalledTimes(1);
+    expect(client.reauthenticate).not.toHaveBeenCalled();
+    expect(client.confirm).not.toHaveBeenCalled();
     expect(client.renew).not.toHaveBeenCalled();
-    expect(document.body.textContent).not.toContain(
-      'pi_existing_secret_ephemeral'
-    );
+    expect(stripe.handleNextAction).not.toHaveBeenCalled();
   });
 
-  it('uses the first Stripe handle loaded while the original confirmation is in flight', async () => {
-    const { client, stripe, replaceStripe } = setup(initial, false);
+  it('uses the same ready Stripe handle while the original confirmation is in flight', async () => {
+    const { client, stripe, replaceStripe } = setup();
     const confirmation = deferred<{ status: string; clientSecret: string }>();
     client.confirm.mockReturnValue(confirmation.promise);
     fireEvent.click(await consent());
@@ -235,19 +222,21 @@ describe('owner first-invoice checkout', () => {
     );
   });
 
-  it.each(['handle', 'context'])(
-    'refuses a replaced Stripe %s after its first handle loads in flight',
+  it.each(['removal', 'handle', 'context'])(
+    'refuses a changed Stripe binding in flight (%s)',
     async (replacementKind) => {
-      const { client, stripe, replaceStripe } = setup(initial, false);
+      const { client, stripe, replaceStripe } = setup();
       const confirmation = deferred<{ status: string; clientSecret: string }>();
       client.confirm.mockReturnValue(confirmation.promise);
       fireEvent.click(await consent());
       await waitFor(() => expect(client.confirm).toHaveBeenCalledTimes(1));
-      replaceStripe(stripe);
       const replacement = {
         handleNextAction: vi.fn<HostingStripe['handleNextAction']>(),
       };
-      if (replacementKind === 'handle') {
+      if (replacementKind === 'removal') {
+        replaceStripe(null);
+        replaceStripe(stripe);
+      } else if (replacementKind === 'handle') {
         replaceStripe(replacement);
         replaceStripe(stripe);
       } else {
@@ -776,6 +765,27 @@ describe('owner first-invoice checkout', () => {
     fireEvent.click(authorize);
     await screen.findByText(
       'Account no longer exposes the original operation. Check its status before renewing authorization.'
+    );
+    expect(client.reauthenticate).not.toHaveBeenCalled();
+    expect(client.confirm).not.toHaveBeenCalled();
+    expect(client.renew).not.toHaveBeenCalled();
+  });
+
+  it('requires another explicit renewal if the authorization version moves before proof', async () => {
+    const retained = {
+      ...initial,
+      confirmationRequestId: '44444444-4444-4444-8444-444444444444',
+      authorizationVersion: 2,
+    };
+    const { client, setCurrent } = setup(retained);
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Renew exact authorization' })
+    );
+    const authorize = await consent();
+    setCurrent({ ...retained, authorizationVersion: 3 });
+    fireEvent.click(authorize);
+    await screen.findByText(
+      /Check its status and explicitly renew the current authorization/
     );
     expect(client.reauthenticate).not.toHaveBeenCalled();
     expect(client.confirm).not.toHaveBeenCalled();

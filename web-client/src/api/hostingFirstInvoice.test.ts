@@ -29,7 +29,6 @@ describe('first-invoice owner API', () => {
     const authenticated = vi.fn().mockResolvedValue(
       Response.json({
         status: 'AUTHORIZED_NOT_CONFIRMED',
-        clientSecret: null,
       })
     );
     const client = createFirstInvoiceClient(
@@ -191,6 +190,7 @@ describe('first-invoice owner API', () => {
       authenticated
     );
     for (const handoff of [
+      { status: 'requires_action' },
       { status: 'requires_action', clientSecret: 'pi_other_secret_private' },
       { status: 'succeeded', clientSecret: 'pi_existing_secret_private' },
       { status: 'canceled', clientSecret: null },

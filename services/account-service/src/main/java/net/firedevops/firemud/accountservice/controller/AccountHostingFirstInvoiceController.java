@@ -7,6 +7,7 @@ import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService.OriginalAccountBearerTimeRefused;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader;
 import net.firedevops.firemud.accountservice.service.session.AccountHostingFirstInvoicePaymentService;
 import net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose;
@@ -155,6 +156,7 @@ public final class AccountHostingFirstInvoiceController {
 
   @ExceptionHandler({
     net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationException.class,
+    OriginalAccountBearerTimeRefused.class,
     AccountControlUiRegistryReader.RegistryRefusedException.class
   })
   public ResponseEntity<ErrorResponse> authenticationRefused() {

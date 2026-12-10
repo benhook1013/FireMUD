@@ -357,7 +357,11 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
         error.code === 'SESSION_REPLACED'
       ) {
         setMessage('This sign-in attempt was replaced. Sign in again.');
-      } else if (sessionStore.canRetrySignIn(credentials.email)) {
+      } else if (
+        (error instanceof ControlUiSessionError &&
+          error.code === 'LOGIN_RECOVERY_EXPIRED') ||
+        sessionStore.canRetrySignIn(credentials.email)
+      ) {
         setSameRequestRecovery(true);
       } else if (
         error instanceof AccountControlUiApiError &&

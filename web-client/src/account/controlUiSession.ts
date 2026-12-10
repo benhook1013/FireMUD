@@ -6,7 +6,10 @@ import {
   type AccountControlUiLoginRequest,
   type AccountControlUiLoginResult,
 } from '../api/accountControlUi';
-import { authenticationErrorCode } from '../api/hostingFirstInvoice';
+import {
+  authenticationErrorCode,
+  registerGuardedAuthenticationErrorCode,
+} from '../api/hostingFirstInvoice';
 
 export interface ControlUiSessionView {
   readonly identity: string;
@@ -24,6 +27,7 @@ export type ControlUiSessionErrorCode =
   | 'SESSION_EXPIRED'
   | 'SESSION_REPLACED'
   | 'AUTH_REJECTED'
+  | 'LOGIN_RECOVERY_EXPIRED'
   | 'REQUEST_CANCELLED'
   | 'REQUEST_FAILED'
   | 'INVALID_RESPONSE';
@@ -42,6 +46,7 @@ export interface ControlUiSessionOptions {
   origin: () => string;
   fetchImpl?: typeof fetch;
   now?: () => number;
+  monotonicNow?: () => number;
   idFactory?: () => string;
   clearQueryCache?: () => void;
 }
@@ -255,6 +260,7 @@ export class ControlUiSessionStore {
   private readonly origin: () => string;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
+  private readonly monotonicNow: () => number;
   private readonly idFactory: () => string;
   private readonly clearQueryCache?: () => void;
   private snapshot: ControlUiSessionView | null = null;
@@ -269,6 +275,7 @@ export class ControlUiSessionStore {
     this.origin = options.origin;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.now = options.now ?? Date.now;
+    this.monotonicNow = options.monotonicNow ?? (() => performance.now());
     this.idFactory = options.idFactory ?? makeUuid;
     this.clearQueryCache = options.clearQueryCache;
   }
@@ -422,9 +429,14 @@ export class ControlUiSessionStore {
             assertCurrent,
             response.headers.get('content-type') ?? 'application/json'
           );
-          if (await authenticationErrorCode(boundedResponse)) {
-            assertCurrent();
-            assertWithinDeadline();
+          const credentialCode = await authenticationErrorCode(boundedResponse);
+          assertCurrent();
+          assertWithinDeadline();
+          if (credentialCode !== null) {
+            registerGuardedAuthenticationErrorCode(boundedResponse, () => {
+              assertCurrent();
+              return credentialCode;
+            });
             return boundedResponse;
           }
           discardResponse(boundedResponse);
@@ -477,7 +489,8 @@ export class ControlUiSessionStore {
       ? this.loginRecovery
       : null;
     // Account starts its recovery window at issuance, which follows the initial submission.
-    const expiresAt = retry?.expiresAt ?? this.now() + loginRecoveryWindowMs;
+    const expiresAt =
+      retry?.expiresAt ?? this.monotonicNow() + loginRecoveryWindowMs;
     const hadSession = this.snapshot !== null || this.bearer !== null;
     const revision = this.beginReplacement();
     if (hadSession) this.emitSessionChange();
@@ -524,12 +537,11 @@ export class ControlUiSessionStore {
         throw new ControlUiSessionError('SESSION_REPLACED');
       }
       this.loginController = null;
-      if (
-        this.now() < expiresAt &&
-        (!(error instanceof AccountControlUiApiError) ||
-          error.uncertain ||
-          (retry !== null && (error.status === 409 || error.status === 429)))
-      ) {
+      const recoverable =
+        !(error instanceof AccountControlUiApiError) ||
+        error.uncertain ||
+        (retry !== null && (error.status === 409 || error.status === 429));
+      if (recoverable && this.monotonicNow() < expiresAt) {
         this.loginRecovery = {
           requestId: request.requestId,
           callerContextId: request.callerContextId,
@@ -538,9 +550,11 @@ export class ControlUiSessionStore {
         };
         this.loginRecoveryTimer = setTimeout(
           () => this.clearLoginRecovery(),
-          Math.max(0, expiresAt - this.now())
+          Math.max(0, expiresAt - this.monotonicNow())
         );
         this.emitChange();
+      } else if (recoverable && retry !== null) {
+        throw new ControlUiSessionError('LOGIN_RECOVERY_EXPIRED');
       }
       throw error;
     } finally {
@@ -552,7 +566,7 @@ export class ControlUiSessionStore {
     return (
       this.loginRecovery !== null &&
       (email === undefined || this.loginRecovery.email === email) &&
-      this.now() < this.loginRecovery.expiresAt
+      this.monotonicNow() < this.loginRecovery.expiresAt
     );
   }
 

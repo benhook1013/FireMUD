@@ -6,6 +6,7 @@ import {
   type AccountControlUiApi,
   type AccountControlUiLoginRequest,
 } from '../api/accountControlUi';
+import { authenticationErrorCode } from '../api/hostingFirstInvoice';
 import {
   ControlUiSessionError,
   createControlUiSessionStore,
@@ -53,6 +54,7 @@ function makeStore(
   options: {
     fetchImpl?: typeof fetch;
     now?: () => number;
+    monotonicNow?: () => number;
     clearQueryCache?: () => void;
   } = {}
 ) {
@@ -60,6 +62,7 @@ function makeStore(
     origin: () => origin,
     fetchImpl: options.fetchImpl ?? vi.fn<typeof fetch>(),
     now: options.now,
+    monotonicNow: options.monotonicNow,
     idFactory: ids(),
     clearQueryCache: options.clearQueryCache,
   });
@@ -301,11 +304,15 @@ describe('memory-only control-ui session owner', () => {
       });
 
       expect(response.status).toBe(401);
-      expect(await response.json()).toMatchObject({ error: { code } });
+      expect(await authenticationErrorCode(response)).toBe(code);
       expect(store.getSession()).toEqual(session);
       expect(
         new Headers(fetchImpl.mock.calls[0][1]?.headers).get('authorization')
       ).toBe(`Bearer ${authToken}`);
+      store.signOut();
+      await expect(authenticationErrorCode(response)).rejects.toMatchObject({
+        code: 'SESSION_REPLACED',
+      });
     }
   );
 
@@ -563,9 +570,50 @@ describe('memory-only control-ui session owner', () => {
     );
   });
 
+  it('keeps recovery across wall-clock jumps and reports a retry crossing the elapsed deadline', async () => {
+    let elapsed = 0;
+    let wall = Date.now();
+    const store = makeStore({ now: () => wall, monotonicNow: () => elapsed });
+    const retryReply = deferred<void>();
+    const login = vi
+      .fn<AccountControlUiApi['login']>()
+      .mockRejectedValueOnce(new AccountControlUiApiError(0))
+      .mockImplementationOnce(async () => {
+        await retryReply.promise;
+        throw new AccountControlUiApiError(409);
+      })
+      .mockImplementation(async () =>
+        successfulLogin(new Date(wall + 60_000).toISOString())
+      );
+    const email = 'owner@example.com';
+    const submit = () => store.signIn({ login }, { email, secret: '012345' });
+    await expect(submit()).rejects.toMatchObject({ status: 0 });
+    wall += 600_000;
+    elapsed = 59_999;
+    expect(store.canRetrySignIn(email)).toBe(true);
+    const retry = submit();
+    const refused = expect(retry).rejects.toMatchObject({
+      code: 'LOGIN_RECOVERY_EXPIRED',
+    });
+    elapsed = 60_001;
+    retryReply.resolve(undefined);
+    await refused;
+    expect(login.mock.calls[1][0].requestId).toBe(
+      login.mock.calls[0][0].requestId
+    );
+    expect(login.mock.calls[1][0].callerContextId).toBe(
+      login.mock.calls[0][0].callerContextId
+    );
+    expect(store.canRetrySignIn(email)).toBe(false);
+    await submit();
+    expect(login.mock.calls[2][0].requestId).not.toBe(
+      login.mock.calls[0][0].requestId
+    );
+  });
+
   it('expires uncertain IDs at the original submission bound despite a second lost reply', async () => {
     vi.useFakeTimers();
-    const store = makeStore();
+    const store = makeStore({ monotonicNow: () => Date.now() });
     const login = vi
       .fn<AccountControlUiApi['login']>()
       .mockRejectedValue(new AccountControlUiApiError(0));
@@ -629,7 +677,7 @@ describe('memory-only control-ui session owner', () => {
 
   it('retains an uncertain exact sign-in after a retry conflict, but not indefinitely', async () => {
     vi.useFakeTimers();
-    const store = makeStore();
+    const store = makeStore({ monotonicNow: () => Date.now() });
     const login = vi
       .fn<AccountControlUiApi['login']>()
       .mockRejectedValueOnce(new AccountControlUiApiError(0))
