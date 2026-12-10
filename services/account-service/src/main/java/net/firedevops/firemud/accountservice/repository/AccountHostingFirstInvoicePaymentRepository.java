@@ -1367,12 +1367,16 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     String classification =
         reconciliationOnly
             ? """
-            AND subscription.status = 'provisioning'
-            AND EXISTS (
-              SELECT 1 FROM subscription_provisioning_work work
-              WHERE work.subscription_id = invoice.subscription_id
-                AND work.request_id = invoice.creation_request_id
-                AND work.phase = 'AWAITING_PAYMENT'
+            AND (subscription.status = 'canceled' OR
+              (subscription.status = 'provisioning' AND EXISTS (
+                SELECT 1 FROM subscription_provisioning_work work
+                WHERE work.subscription_id = invoice.subscription_id
+                  AND work.request_id = invoice.creation_request_id
+                  AND work.phase = 'AWAITING_PAYMENT'
+              )))
+            AND NOT EXISTS (
+              SELECT 1 FROM subscription_first_invoice_completions completed
+              WHERE completed.subscription_id = invoice.subscription_id
             )
             AND (consent.request_id IS NULL OR intake.received_at < consent.consented_at
               OR intake.provider_created_at_epoch_seconds <= floor(EXTRACT(EPOCH FROM consent.consented_at)))
@@ -1609,7 +1613,10 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     // result needs no fresh observation, but a new conflict or related link still does.
     UUID replay = conflicts.retainedConflictForInvoice(verified, invoice, dispatch);
     if (replay != null) return new SignedOutcome(dispatch, replay);
-    if (!isFreshObservation(observed, clock.instant())) throw refused();
+    if (!isFreshObservation(observed, clock.instant())) {
+      if (dispatch == null) throw new UnconsentedObservationExpired();
+      throw refused();
+    }
     UUID conflict = conflicts.retainIfCanceled(verified, invoice, dispatch, observed, consentedAt);
     if (conflict != null) {
       return new SignedOutcome(dispatch, conflict);
@@ -1638,6 +1645,16 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       Record authorization,
       AccountHostingFirstInvoicePayment invoice,
       AccountSubscriptionCreationRecord creation) {}
+
+  public static final class UnconsentedObservationExpired extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    private UnconsentedObservationExpired() {
+      super(
+          "The original signed paid observation expired before operator evidence could be"
+              + " recorded");
+    }
+  }
 
   public record SignedOutcome(ConfirmationDispatch dispatch, UUID conflictRequestId) {
     public boolean latePaidConflict() {

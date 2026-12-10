@@ -1873,16 +1873,18 @@ public final class AccountHostingSubscriptionLifecycleRepository {
       throw new FenceRejectedException(
           "ENTITLEMENT_UNAVAILABLE: provider facts differ from the committed receipt");
     }
+    var operationPolicy = retainedPolicy(operation);
+    boolean naturalExpiry =
+        retainedIncompleteExpiredCancellation(
+            current, original, receipt, operation, observation, observed);
+    Instant unpaidInvoiceExpiry =
+        naturalExpiry ? committedUnpaidInvoiceExpiry(current, receipt, operation) : null;
     Instant preciseEvaluatedAt = clock.instant();
     Instant evaluatedAt = preciseEvaluatedAt.truncatedTo(ChronoUnit.MICROS);
-    var operationPolicy = retainedPolicy(operation);
     var decision =
-        retainedIncompleteExpiredCancellation(
-                current, original, receipt, operation, observation, observed)
+        naturalExpiry
             ? operationPolicy.evaluateUnpaidCancellation(
-                observed,
-                preciseEvaluatedAt,
-                committedUnpaidInvoiceExpiry(current, receipt, operation))
+                observed, preciseEvaluatedAt, unpaidInvoiceExpiry)
             : operationPolicy.evaluate(
                 observed, preciseEvaluatedAt, nullableInstant(receipt, "past_due_since"));
     if (!decision.resolved() || !decision.status().storageValue().equals(current.status())) {
@@ -1940,6 +1942,10 @@ public final class AccountHostingSubscriptionLifecycleRepository {
     boolean available =
         decision.status() != Status.SUSPENDED && decision.status() != Status.CANCELED;
     boolean admit = available && decision.status() != Status.GRACE;
+    if (naturalExpiry && !clock.instant().isBefore(decision.validUntil())) {
+      throw new FenceRejectedException(
+          "ENTITLEMENT_UNAVAILABLE: unpaid cancellation observation expired");
+    }
     return new AccountHostingSubscriptionCurrentReceipt(
         current,
         fence.receiptId,

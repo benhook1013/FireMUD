@@ -66,10 +66,16 @@ CREATE TRIGGER first_invoice_unconsented_paid_no_truncate
     FOR EACH STATEMENT EXECUTE FUNCTION account_first_invoice_unconsented_paid_guard();
 -- A new consent cannot turn an unresolved paid operator item into another provider command.
 CREATE FUNCTION account_first_invoice_unconsented_paid_confirmation_guard() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE invoice subscription_first_invoices%ROWTYPE;
 BEGIN
     PERFORM 1 FROM subscription WHERE subscription_id=NEW.subscription_id FOR UPDATE;
+    SELECT * INTO STRICT invoice FROM subscription_first_invoices
+    WHERE (subscription_id, tuple_digest) = (NEW.subscription_id, NEW.tuple_digest);
+    -- Under the owner lock, serialize with signed intake on its existing exact intent lock.
     IF EXISTS (SELECT 1 FROM subscription_first_invoice_unconsented_paid_events
-               WHERE subscription_id=NEW.subscription_id) THEN
+               WHERE subscription_id=NEW.subscription_id)
+        OR account_first_invoice_signed_success_retained(invoice.payment_intent_id, invoice.livemode)
+    THEN
         RAISE EXCEPTION 'Unconsented paid invoice requires operator resolution before confirmation' USING ERRCODE='23514';
     END IF;
     RETURN NEW;

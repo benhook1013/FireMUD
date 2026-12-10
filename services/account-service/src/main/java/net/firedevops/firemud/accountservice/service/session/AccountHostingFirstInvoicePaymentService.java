@@ -23,6 +23,7 @@ import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoi
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimBearerBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimTransportBudgetRefused;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.UnconsentedObservationExpired;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
 import net.firedevops.firemud.accountservice.repository.StripeEventInboxRepository;
 import net.firedevops.firemud.accountservice.service.AccountHostingSubscriptionLifecycleService;
@@ -169,13 +170,13 @@ public final class AccountHostingFirstInvoicePaymentService {
           return "OPERATOR_RECONCILIATION_REQUIRED";
         })
         .orElseGet(() -> {
-          if (canceled) return "CANCELED";
-          if ((confirmationRequestId != null
+          if ((!canceled
+                  && confirmationRequestId != null
                   && payments.hasQualifyingSignedSuccessIntake(invoice, confirmationRequestId))
               || payments.hasReconciliationOnlySignedSuccessIntake(invoice)) {
             return "RECONCILING";
           }
-          return "AWAITING_PAYMENT";
+          return canceled ? "CANCELED" : "AWAITING_PAYMENT";
         });
   }
 
@@ -586,7 +587,12 @@ public final class AccountHostingFirstInvoicePaymentService {
         return new Completion("RECONCILING", null, "FIRST_INVOICE_STILL_OPEN");
       }
       var paid = (SignedPaymentRead.Paid) read;
-      var outcome = retainOriginalSignedObservation(event, paid.observation());
+      AccountHostingFirstInvoicePaymentRepository.SignedOutcome outcome;
+      try {
+        outcome = retainOriginalSignedObservation(event, paid.observation());
+      } catch (UnconsentedObservationExpired expired) {
+        return new Completion("RECONCILING", null, "FIRST_INVOICE_OBSERVATION_EXPIRED");
+      }
       if (!outcome.latePaidConflict()) {
         throw new IllegalStateException("Exact late-payment operator conflict is required");
       }
