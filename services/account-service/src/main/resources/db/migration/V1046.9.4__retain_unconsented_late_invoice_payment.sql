@@ -82,9 +82,13 @@ DECLARE
     checked_at TIMESTAMPTZ := clock_timestamp();
     paid_intent JSONB;
 BEGIN
-    IF NEW.observation_observed_at > checked_at OR checked_at >= NEW.observation_expires_at THEN
-        RAISE EXCEPTION 'Late first-invoice payment observation is outside its insertion window'
+    IF NEW.observation_observed_at > checked_at THEN
+        RAISE EXCEPTION 'Late first-invoice payment observation is ahead of the insertion clock'
             USING ERRCODE = '23514';
+    END IF;
+    IF checked_at >= NEW.observation_expires_at THEN
+        RAISE EXCEPTION 'Late first-invoice payment observation expired at the insertion recheck'
+            USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_primary_paid_observation_expired';
     END IF;
     SELECT account_stripe_event_evidence(intake)::jsonb #> '{data,object}' INTO STRICT paid_intent
         FROM stripe_event_inbox intake WHERE provider_event_id = NEW.provider_event_id;

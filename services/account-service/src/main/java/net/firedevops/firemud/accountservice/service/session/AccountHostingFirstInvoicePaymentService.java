@@ -171,10 +171,12 @@ public final class AccountHostingFirstInvoicePaymentService {
           return "OPERATOR_RECONCILIATION_REQUIRED";
         })
         .orElseGet(() -> {
-          if (!canceled
-              && ((confirmationRequestId != null
-                      && payments.hasQualifyingSignedSuccessIntake(invoice, confirmationRequestId))
-                  || payments.hasReconciliationOnlySignedSuccessIntake(invoice))) {
+          // A canceled invoice can receive a later exact paid event while its operator record
+          // is still being reconciled. An unproven pre-consent replay is not such an event.
+          if ((confirmationRequestId != null
+                  && payments.hasQualifyingSignedSuccessIntake(invoice, confirmationRequestId))
+              || ((!canceled || confirmationRequestId == null)
+                  && payments.hasReconciliationOnlySignedSuccessIntake(invoice))) {
             return "RECONCILING";
           }
           return canceled ? "CANCELED" : "AWAITING_PAYMENT";
@@ -703,7 +705,7 @@ public final class AccountHostingFirstInvoicePaymentService {
     try {
       waitForSignedObservationClock(observed);
     } catch (RuntimeException waitFailure) {
-      boolean interrupted = Thread.currentThread().isInterrupted();
+      boolean interrupted = Thread.interrupted();
       try {
         var recovered = recoverSignedConflictAfterFailure(event, waitFailure);
         if (recovered == null) throw waitFailure;

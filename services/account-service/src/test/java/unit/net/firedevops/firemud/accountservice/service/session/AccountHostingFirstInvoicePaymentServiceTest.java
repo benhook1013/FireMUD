@@ -534,9 +534,11 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     assertThat(service.describeOwner("bearer", subscriptionId).state()).isEqualTo("CANCELED");
     when(payments.confirmationRequestId(subscriptionId)).thenReturn(null);
     var canceledWithoutConsent = service.describeOwner("bearer", subscriptionId);
-    assertThat(canceledWithoutConsent.state()).isEqualTo("CANCELED");
+    assertThat(canceledWithoutConsent.state()).isEqualTo("RECONCILING");
     assertThat(canceledWithoutConsent.openingRequestId()).isNull();
     when(payments.confirmationRequestId(subscriptionId)).thenReturn(confirmationId);
+    when(payments.hasQualifyingSignedSuccessIntake(invoice, confirmationId)).thenReturn(true);
+    assertThat(service.describeOwner("bearer", subscriptionId).state()).isEqualTo("RECONCILING");
     when(payments.hasRetainedLatePaidConflict(invoice, confirmationId)).thenReturn(true);
     var latePaidConflict = service.describeOwner("bearer", subscriptionId);
     assertThat(latePaidConflict.state()).isEqualTo("OPERATOR_RECONCILIATION_REQUIRED");

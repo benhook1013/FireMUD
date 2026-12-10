@@ -3609,7 +3609,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   }
 
   @Test
-  void signedPaymentPredatingCaptureStaysUnqualifiedAndPreventsNewConsent() throws Exception {
+  void firstAuthenticatedReceiptBeforeCaptureStaysUnqualifiedAfterRedelivery() throws Exception {
     Context c = context("latest");
     Fixture f = fixture(c);
     var checkout =
@@ -3623,6 +3623,14 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             f.providerId(),
             f.clock(),
             f.owner());
+    var capturedAt =
+        one(
+                c,
+                "SELECT captured_at FROM subscription_first_invoices WHERE subscription_id = ?",
+                checkout.invoice().subscriptionId())
+            .get("captured_at", java.time.OffsetDateTime.class)
+            .toInstant();
+    var receiptClock = new MutableClock(capturedAt.minusMillis(1));
     var owner =
         new net.firedevops.firemud.accountservice.service.session
             .AccountHostingFirstInvoicePaymentService(
@@ -3635,21 +3643,15 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             checkout.payments(),
             new StripeEventInboxRepository(c.dsl()),
             checkout.provider(),
-            checkout.verifier(),
+            checkout.verifierForReadback(receiptClock),
             f.service(),
             new DataSourceTransactionManager(c.source()));
     var before = firstInvoiceImage(c);
-    var capturedAt =
-        one(
-                c,
-                "SELECT captured_at FROM subscription_first_invoices WHERE subscription_id = ?",
-                checkout.invoice().subscriptionId())
-            .get("captured_at", java.time.OffsetDateTime.class)
-            .toInstant();
     advanceWithDatabaseTime(c, f.clock(), Duration.ZERO);
     var signed = checkout.syntheticSignedSuccessAt(capturedAt.minusSeconds(1));
     assertThat(owner.completeSigned(signed.payload(), signed.signature()).state())
         .isEqualTo("RECONCILING");
+    receiptClock.advanceToAtLeast(f.clock().instant());
     assertThat(owner.completeSigned(signed.payload(), signed.signature()).state())
         .isEqualTo("RECONCILING");
     assertThat(firstInvoiceImage(c)).isEqualTo(before);
@@ -3678,14 +3680,20 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             Instant.ofEpochSecond(verified.eventCreatedAtEpochSeconds()).plusSeconds(2));
     var providerReads = checkout.providerReads();
     long version =
-        in(c, () -> checkout.payments().ownerRowVersion(
-            checkout.invoice().subscriptionId(), checkout.invoice().ownerAccountId()));
+        in(
+            c,
+            () ->
+                checkout
+                    .payments()
+                    .ownerRowVersion(
+                        checkout.invoice().subscriptionId(), checkout.invoice().ownerAccountId()));
     assertThatThrownBy(() ->
             checkout.prepareConfirmationDispatch(
                 CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD))
         .isInstanceOf(org.jooq.exception.IntegrityConstraintViolationException.class)
-        .hasStackTraceContaining("Unconsented paid invoice requires operator resolution before confirmation");
-    assertThat(originalReceivedAt).isNotNull();
+        .hasStackTraceContaining(
+            "Unconsented paid invoice requires operator resolution before confirmation");
+    assertThat(originalReceivedAt.toInstant()).isBefore(capturedAt);
     assertThat(checkout.confirmations()).isZero();
     assertThat(checkout.providerReads()).isEqualTo(providerReads);
 
@@ -3717,10 +3725,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     assertThat(
             f.service()
                 .reconcileUnpaidFirstInvoiceCancellation(
-                    UUID.randomUUID(),
-                    f.creation().requestId(),
-                    version,
-                    f.providerId())
+                    UUID.randomUUID(), f.creation().requestId(), version, f.providerId())
                 .outcome())
         .isEqualTo(Outcome.RECONCILING);
     assertThat(firstInvoiceImage(c)).isEqualTo(before);
@@ -4403,12 +4408,12 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     Context c = context("latest");
     Fixture f = fixture(c);
     var checkout = prepareFirstInvoice(f);
-    // Use the original database capture and the database receipt clock for pre-consent delivery.
-    Instant receivedAt =
-        c.dsl().fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
+    // Keep the receipt on the same clock as capture before testing the independent consent race.
+    f.clock().advanceToAtLeast(checkout.invoice().capturedAt());
+    advanceWithDatabaseTime(c, f.clock(), Duration.ZERO);
     var signed = checkout.syntheticSignedSuccessAt(checkout.invoice().capturedAt());
     checkout.status("succeeded");
-    var verifier = checkout.verifierForReadback(Clock.fixed(receivedAt, ZoneOffset.UTC));
+    var verifier = checkout.verifier();
     var verified = verifier.verify(signed.payload(), signed.signature());
     var payments = org.mockito.Mockito.spy(checkout.payments());
     var injected = new java.util.concurrent.atomic.AtomicBoolean();
@@ -4482,8 +4487,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                         checkout.invoice().subscriptionId(), checkout.invoice().ownerAccountId()));
     checkout.status("succeeded");
     // The provider's clock can lag local capture; first authenticated intake is still later.
-    var signed =
-        checkout.syntheticSignedSuccessAt(checkout.invoice().capturedAt().minusSeconds(1));
+    var signed = checkout.syntheticSignedSuccessAt(checkout.invoice().capturedAt().minusSeconds(1));
     var owner =
         new net.firedevops.firemud.accountservice.service.session
             .AccountHostingFirstInvoicePaymentService(

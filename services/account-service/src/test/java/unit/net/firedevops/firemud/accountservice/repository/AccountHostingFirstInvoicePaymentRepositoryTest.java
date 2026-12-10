@@ -1268,7 +1268,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                   return 1;
                 }
                 if (sql.contains("INSERT INTO subscription_first_invoice_command_claims")) {
-                  assertThat(sql)
+                  assertThat(sql.replaceAll("\\s+", " "))
                       .contains(
                           "claimed_at, transport_budget_millis",
                           "WITH claim_time AS MATERIALIZED (SELECT clock_timestamp() AS claimed_at)",
