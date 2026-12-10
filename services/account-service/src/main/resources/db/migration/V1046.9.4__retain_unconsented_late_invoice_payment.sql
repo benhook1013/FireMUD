@@ -62,6 +62,15 @@ $next$;
     IF length(definition) - length(replace(definition, previous_clause, '')) <> length(previous_clause) THEN
         RAISE EXCEPTION 'Expected one late-payment chronology guard';
     END IF;
+    definition := replace(definition, previous_clause, next_clause);
+
+    previous_clause := $previous$RAISE EXCEPTION 'Late first-invoice payment observation expired before conflict insertion'
+                USING ERRCODE = '23514';$previous$;
+    next_clause := $next$RAISE EXCEPTION 'Late first-invoice payment observation expired before conflict insertion'
+                USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_primary_paid_observation_expired';$next$;
+    IF length(definition) - length(replace(definition, previous_clause, '')) <> length(previous_clause) THEN
+        RAISE EXCEPTION 'Expected one primary late-payment expiry guard';
+    END IF;
     EXECUTE replace(definition, previous_clause, next_clause);
 END;
 $migration$;

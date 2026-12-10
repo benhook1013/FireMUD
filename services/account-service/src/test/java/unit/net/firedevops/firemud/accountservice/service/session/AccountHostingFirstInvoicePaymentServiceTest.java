@@ -7,6 +7,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -46,6 +47,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.postgresql.util.PSQLException;
+import org.postgresql.util.ServerErrorMessage;
 import org.springframework.dao.TransientDataAccessResourceException;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.AbstractPlatformTransactionManager;
@@ -516,7 +519,13 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     assertThat(canceled.openingRequestId()).isNull();
 
     when(payments.retainedSuccess(subscriptionId)).thenReturn(Optional.empty());
+    lenient().when(payments.hasReconciliationOnlySignedSuccessIntake(invoice)).thenReturn(true);
     assertThat(service.describeOwner("bearer", subscriptionId).state()).isEqualTo("CANCELED");
+    when(payments.confirmationRequestId(subscriptionId)).thenReturn(null);
+    var canceledWithoutConsent = service.describeOwner("bearer", subscriptionId);
+    assertThat(canceledWithoutConsent.state()).isEqualTo("CANCELED");
+    assertThat(canceledWithoutConsent.openingRequestId()).isNull();
+    when(payments.confirmationRequestId(subscriptionId)).thenReturn(confirmationId);
     when(payments.hasRetainedLatePaidConflict(invoice, confirmationId)).thenReturn(true);
     var latePaidConflict = service.describeOwner("bearer", subscriptionId);
     assertThat(latePaidConflict.state()).isEqualTo("OPERATOR_RECONCILIATION_REQUIRED");
@@ -667,8 +676,16 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     verifyNoInteractions(provider, lifecycle, actors, reauthentication);
   }
 
-  @Test
-  void verifiedUnconsentedLatePaymentRecordsOnlyOperatorConflict() throws Exception {
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "",
+        "first_invoice_primary_paid_observation_expired",
+        "first_invoice_related_paid_observation_expired",
+        "unrelated_constraint"
+      })
+  void verifiedUnconsentedLatePaymentRecordsOnlyOperatorConflict(String firstFailureConstraint)
+      throws Exception {
     var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
     var invoice = mock(AccountHostingFirstInvoicePayment.class);
     var observed = mock(StripeHostingFirstInvoicePaymentClient.Observation.class);
@@ -680,17 +697,39 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(payments.unconsentedCanceledInvoice(event)).thenReturn(invoice);
     when(provider.observeSignedPayment(invoice)).thenReturn(new SignedPaymentRead.Paid(observed));
     when(payments.signedSuccessObservationClockDelay(observed)).thenReturn(Duration.ZERO);
-    when(payments.retainSignedOutcome(event, observed))
-        .thenReturn(
-            new AccountHostingFirstInvoicePaymentRepository.SignedOutcome(null, cancellationId));
+    var retained =
+        new AccountHostingFirstInvoicePaymentRepository.SignedOutcome(null, cancellationId);
+    if (firstFailureConstraint.isEmpty()) {
+      when(payments.retainSignedOutcome(event, observed)).thenReturn(retained);
+    } else {
+      var postgres = mock(PSQLException.class);
+      var detail = mock(ServerErrorMessage.class);
+      when(postgres.getSQLState()).thenReturn("23514");
+      when(postgres.getServerErrorMessage()).thenReturn(detail);
+      when(detail.getConstraint()).thenReturn(firstFailureConstraint);
+      var wrapped = new IllegalStateException(postgres);
+      when(payments.retainSignedOutcome(event, observed)).thenThrow(wrapped).thenReturn(retained);
+      if ("unrelated_constraint".equals(firstFailureConstraint)) {
+        assertThatThrownBy(() -> service.completeSigned("signed", "header")).isSameAs(wrapped);
+        verify(inbox).retainOrReplay(event);
+        verify(provider, never()).confirm(any(), any(), any());
+        verifyNoInteractions(lifecycle, actors, reauthentication);
+        return;
+      }
+      assertThat(service.completeSigned("signed", "header"))
+          .isEqualTo(
+              new AccountHostingFirstInvoicePaymentService.Completion(
+                  "RECONCILING", null, "FIRST_INVOICE_OBSERVATION_EXPIRED"));
+    }
 
     assertThat(service.completeSigned("signed", "header"))
         .isEqualTo(
             new AccountHostingFirstInvoicePaymentService.Completion(
                 "OPERATOR_RECONCILIATION_REQUIRED", cancellationId));
 
-    verify(inbox).retainOrReplay(event);
-    verify(provider).observeSignedPayment(invoice);
+    int attempts = firstFailureConstraint.isEmpty() ? 1 : 2;
+    verify(inbox, times(attempts)).retainOrReplay(event);
+    verify(provider, times(attempts)).observeSignedPayment(invoice);
     verify(provider, times(0)).confirm(any(), any(), any());
     verifyNoInteractions(lifecycle, actors, reauthentication);
   }
