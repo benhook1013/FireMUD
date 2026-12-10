@@ -146,6 +146,7 @@ function ActiveAccountCheckoutRoute({
         api={api}
         sessionStore={sessionStore}
         notice={signoutNotice}
+        onSignedIn={() => setSignoutNotice('')}
       />
     );
   }
@@ -315,9 +316,15 @@ interface LoginFormProps {
   api: AccountControlUiApi;
   sessionStore: ControlUiSessionStore;
   notice: string;
+  onSignedIn: () => void;
 }
 
-function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
+function AccountLoginForm({
+  api,
+  sessionStore,
+  notice,
+  onSignedIn,
+}: LoginFormProps) {
   const [email, setEmail] = useState('');
   const [secret, setSecret] = useState('');
   const [busy, setBusy] = useState(false);
@@ -345,22 +352,22 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
         ? expiredSignInInstruction
         : message;
   const locked = useRef(false);
-  const secretIsForRecovery = useRef(false);
+  const recoverySecretRequestId = useRef<string | null>(null);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (locked.current || busy) return;
     if (
-      secretIsForRecovery.current &&
+      recoverySecretRequestId.current !== null &&
       !sessionStore.canRetrySignIn(email.trim())
     ) {
-      secretIsForRecovery.current = false;
+      recoverySecretRequestId.current = null;
       setSecret('');
       setSameRequestRecovery(true);
       return;
     }
-    const recoveryOnly = secretIsForRecovery.current;
-    secretIsForRecovery.current = false;
+    const recoveryRequestId = recoverySecretRequestId.current;
+    recoverySecretRequestId.current = null;
     locked.current = true;
     setBusy(true);
     setMessage('');
@@ -372,7 +379,8 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
     setSecret('');
     try {
       sessionStore.discardLoginRecoveryIfEmailChanged(credentials.email);
-      await sessionStore.signIn(api, credentials, recoveryOnly);
+      await sessionStore.signIn(api, credentials, recoveryRequestId);
+      onSignedIn();
     } catch (error) {
       if (
         error instanceof ControlUiSessionError &&
@@ -428,10 +436,10 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
           onChange={(event) => {
             const nextEmail = event.target.value;
             if (
-              secretIsForRecovery.current &&
+              recoverySecretRequestId.current !== null &&
               !sessionStore.canRetrySignIn(nextEmail.trim())
             ) {
-              secretIsForRecovery.current = false;
+              recoverySecretRequestId.current = null;
               setSecret('');
             }
             sessionStore.discardExpiredLoginRecoveryIfEmailChanged(nextEmail);
@@ -454,10 +462,11 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
           disabled={busy}
           onChange={(event) => {
             const value = event.target.value;
-            secretIsForRecovery.current =
-              value !== '' &&
-              (secretIsForRecovery.current ||
-                sessionStore.canRetrySignIn(email.trim()));
+            recoverySecretRequestId.current =
+              value === ''
+                ? null
+                : (recoverySecretRequestId.current ??
+                  sessionStore.getLoginRecoveryRequestId(email.trim()));
             setSecret(value);
           }}
           slotProps={{ htmlInput: { maxLength: 1024 } }}
@@ -477,7 +486,7 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
               if (locked.current || busy) return;
               sessionStore.discardLoginRecovery();
               setSameRequestRecovery(false);
-              secretIsForRecovery.current = false;
+              recoverySecretRequestId.current = null;
               setSecret('');
               setMessage(
                 'Start a new sign-in. If you use email codes, request a fresh code before entering it.'

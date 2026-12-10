@@ -57,7 +57,8 @@ const ownerPath =
   /^\/api\/account\/billing\/hosting\/subscriptions\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/first-invoice(?:\/(reauthenticate|confirm|renew))?$/i;
 const maxOwnerRequestBytes = 16 * 1024;
 const maxOwnerResponseBytes = 64 * 1024;
-const loginRecoveryWindowMs = 60_000;
+// Account rounds issuance down to whole seconds before adding 60 seconds.
+const loginRecoveryWindowMs = 59_000;
 
 type LoginRecovery = Pick<
   AccountControlUiLoginRequest,
@@ -430,8 +431,7 @@ export class ControlUiSessionStore {
           } catch {
             assertCurrent();
             assertWithinDeadline();
-            this.clearIfCurrent(session.identity, revision);
-            throw new ControlUiSessionError('AUTH_REJECTED');
+            throw new ControlUiSessionError('REQUEST_FAILED');
           }
           assertCurrent();
           assertWithinDeadline();
@@ -496,12 +496,12 @@ export class ControlUiSessionStore {
   async signIn(
     api: AccountControlUiApi,
     credentials: ControlUiCredentials,
-    recoveryOnly = false
+    recoveryRequestId: string | null = null
   ): Promise<ControlUiSessionView> {
     const retry = this.canRetrySignIn(credentials.email)
       ? this.loginRecovery
       : null;
-    if (recoveryOnly && retry === null) {
+    if (recoveryRequestId !== null && retry?.requestId !== recoveryRequestId) {
       throw new ControlUiSessionError('LOGIN_RECOVERY_EXPIRED');
     }
     // Account starts its recovery window at issuance, which follows the initial submission.
@@ -591,6 +591,12 @@ export class ControlUiSessionStore {
     } finally {
       request.secret = '';
     }
+  }
+
+  getLoginRecoveryRequestId(email: string): string | null {
+    return this.canRetrySignIn(email)
+      ? (this.loginRecovery?.requestId ?? null)
+      : null;
   }
 
   canRetrySignIn(email?: string): boolean {
