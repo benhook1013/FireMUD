@@ -66,6 +66,20 @@ class MembershipAuthorityEventV1CodecTest {
   }
 
   @Test
+  void authorityCheckpointRequiresItsOwnTenantBillingGeneration() {
+    ObjectNode missing = authorityCheckpointPreimage();
+    ((ObjectNode) missing.path("authorityTuple")).remove("tenantBillingCutoff");
+    assertThatThrownBy(() -> seal(missing)).hasMessageContaining("tenantBillingCutoff");
+
+    ObjectNode mismatched = authorityCheckpointPreimage();
+    String tenantId = mismatched.path("tenantId").asText();
+    ((ObjectNode)
+            mismatched.path("authorityTuple").path("tenantBillingCutoff").path(tenantId))
+        .put("tenantAuthorityGeneration", "13");
+    assertThatThrownBy(() -> seal(mismatched)).hasMessageContaining("tenantBillingCutoff");
+  }
+
+  @Test
   void authorityCheckpointRetainsV1ShapeAndMayRefreshOnlyCurrentAuthority() {
     MembershipEvent retainedVector =
         MembershipAuthorityEventV1Codec.verify(

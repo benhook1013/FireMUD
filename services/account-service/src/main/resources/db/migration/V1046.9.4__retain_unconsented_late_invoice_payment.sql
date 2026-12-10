@@ -74,4 +74,26 @@ $next$;
     EXECUTE replace(definition, previous_clause, next_clause);
 END;
 $migration$;
+
+-- Preserve the same typed window refusal after the INSERT recheck.
+CREATE OR REPLACE FUNCTION account_first_invoice_late_paid_observation_at_insert()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE
+    checked_at TIMESTAMPTZ := clock_timestamp();
+    paid_intent JSONB;
+BEGIN
+    IF NEW.observation_observed_at > checked_at OR checked_at >= NEW.observation_expires_at THEN
+        RAISE EXCEPTION 'Late first-invoice payment observation is outside its insertion window'
+            USING ERRCODE = '23514';
+    END IF;
+    SELECT account_stripe_event_evidence(intake)::jsonb #> '{data,object}' INTO STRICT paid_intent
+        FROM stripe_event_inbox intake WHERE provider_event_id = NEW.provider_event_id;
+    IF jsonb_typeof(paid_intent->'amount') IS DISTINCT FROM 'number'
+        OR jsonb_typeof(paid_intent->'amount_received') IS DISTINCT FROM 'number' THEN
+        RAISE EXCEPTION 'Late first-invoice payment requires numeric signed amounts'
+            USING ERRCODE = '23514';
+    END IF;
+    RETURN NULL;
+END;
+$$;
 -- [jooq ignore stop]

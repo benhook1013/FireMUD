@@ -646,7 +646,9 @@ public final class AccountHostingFirstInvoicePaymentService {
         AccountHostingFirstInvoicePaymentRepository.SignedOutcome signed;
         try {
           signed = retainOriginalSignedObservation(event, paid.observation());
-        } catch (LatePaidReplayObservationUnavailable unavailable) {
+        } catch (RuntimeException unavailable) {
+          if (!(unavailable instanceof LatePaidReplayObservationUnavailable)
+              && !isLatePaidObservationExpired(unavailable)) throw unavailable;
           return new Completion(
               "RECONCILING", candidate.requestId(), "FIRST_INVOICE_OBSERVATION_EXPIRED");
         }

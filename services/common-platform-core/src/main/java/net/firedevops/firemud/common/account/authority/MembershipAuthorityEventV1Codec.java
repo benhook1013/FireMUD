@@ -197,7 +197,18 @@ public final class MembershipAuthorityEventV1Codec {
     }
 
     validateRoles(event.get("roles"));
-    validateAuthorityTuple(event.get("authorityTuple"), accountId, tenantId, membershipGeneration);
+    JsonNode tuple = event.get("authorityTuple");
+    validateAuthorityTuple(tuple, accountId, tenantId, membershipGeneration);
+    if (authorityCheckpoint) {
+      String currentGeneration = tuple.path("tenantAuthorityGeneration").path(tenantId).asText();
+      JsonNode billingGeneration =
+          tuple.path("tenantBillingCutoff").path(tenantId).path("tenantAuthorityGeneration");
+      if (!billingGeneration.isTextual() || !currentGeneration.equals(billingGeneration.asText())) {
+        throw invalid(
+            "authorityTuple.tenantBillingCutoff",
+            "must match the checkpoint tenant authority generation");
+      }
+    }
   }
 
   private static void validateRoles(JsonNode rolesNode) {
