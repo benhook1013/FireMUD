@@ -134,6 +134,11 @@ function ActiveAccountCheckoutRoute({
   const previousIdentity = useRef<string | null>(session?.identity ?? null);
   const heading = useRef<HTMLHeadingElement>(null);
   const [signoutNotice, setSignoutNotice] = useState('');
+  const authRejected = useSyncExternalStore(
+    sessionStore.subscribe,
+    sessionStore.hasRejectedSession,
+    () => false
+  );
 
   useLayoutEffect(() => {
     const nextIdentity = session?.identity ?? null;
@@ -153,7 +158,12 @@ function ActiveAccountCheckoutRoute({
       <AccountLoginForm
         api={api}
         sessionStore={sessionStore}
-        notice={signoutNotice}
+        notice={
+          signoutNotice ||
+          (authRejected
+            ? 'Account no longer accepts this session. Sign in again to check Account status.'
+            : '')
+        }
         headingRef={heading}
         onSignedIn={() => setSignoutNotice('')}
       />
@@ -342,11 +352,16 @@ function AccountLoginForm({
   const [secret, setSecret] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
-  const [definitiveDenial, setDefinitiveDenial] = useState(false);
   const [sameRequestRecovery, setSameRequestRecovery] = useState(false);
-  const [rateLimitedRecoveryId, setRateLimitedRecoveryId] = useState<
-    string | null
-  >(null);
+  const [recoveryRefusal, setRecoveryRefusal] = useState<{
+    requestId: string;
+    status: 409 | 429;
+  } | null>(null);
+  const signInFailure = useSyncExternalStore(
+    sessionStore.subscribe,
+    sessionStore.getSignInFailure,
+    () => null
+  );
   const canRetrySignIn = useSyncExternalStore(
     sessionStore.subscribe,
     () => sessionStore.canRetrySignIn(email.trim()),
@@ -372,21 +387,29 @@ function AccountLoginForm({
     sessionStore.isLoginRecoveryPending,
     () => false
   );
-  const rateLimitedRecovery =
-    rateLimitedRecoveryId !== null &&
-    rateLimitedRecoveryId ===
-      sessionStore.getLoginRecoveryRequestId(email.trim());
+  const recoveryRefusalStatus =
+    recoveryRefusal !== null &&
+    recoveryRefusal.requestId ===
+      sessionStore.getLoginRecoveryRequestId(email.trim())
+      ? recoveryRefusal.status
+      : null;
   const visibleMessage = loginPending
     ? recoveryPending
       ? 'Recovering the original sign-in. You can wait or start over.'
       : 'Signing in to Account. You can wait or start over.'
-    : rateLimitedRecovery
+    : recoveryRefusalStatus === 429
       ? 'Account rate-limited this sign-in. Wait and re-enter the same secret or code before the recovery window expires.'
-      : canRetrySignIn || (!email.trim() && hasLoginRecovery)
-        ? retrySignInInstruction
-        : sameRequestRecovery || hasExpiredLoginRecovery
-          ? expiredSignInInstruction
-          : message;
+      : recoveryRefusalStatus === 409
+        ? 'Account refused this retry. Check your secret, or select Start over. If you use email codes, you may need a fresh code.'
+        : canRetrySignIn || (!email.trim() && hasLoginRecovery)
+          ? retrySignInInstruction
+          : sameRequestRecovery || hasExpiredLoginRecovery
+            ? expiredSignInInstruction
+            : signInFailure === 'denied'
+              ? 'Sign-in could not be completed. Check your email and primary authentication secret.'
+              : signInFailure === 'unavailable'
+                ? 'Account sign-in is temporarily unavailable. Try again later.'
+                : message;
   const locked = useRef(false);
   const submissionGeneration = useRef(0);
   const recoverySecretRequestId = useRef<
@@ -429,8 +452,7 @@ function AccountLoginForm({
     locked.current = true;
     setBusy(true);
     setMessage('');
-    setDefinitiveDenial(false);
-    setRateLimitedRecoveryId(null);
+    setRecoveryRefusal(null);
     setSameRequestRecovery(false);
     const credentials: ControlUiCredentials = {
       email: email.trim(),
@@ -448,10 +470,13 @@ function AccountLoginForm({
       );
       if (
         error instanceof AccountControlUiApiError &&
-        error.status === 429 &&
+        (error.status === 409 || error.status === 429) &&
         currentRecoveryId !== null
       ) {
-        setRateLimitedRecoveryId(currentRecoveryId);
+        setRecoveryRefusal({
+          requestId: currentRecoveryId,
+          status: error.status,
+        });
         setSameRequestRecovery(true);
       } else if (
         error instanceof ControlUiSessionError &&
@@ -464,20 +489,6 @@ function AccountLoginForm({
         sessionStore.canRetrySignIn(credentials.email)
       ) {
         setSameRequestRecovery(true);
-      } else if (
-        error instanceof AccountControlUiApiError &&
-        (error.uncertain || error.status === 429)
-      ) {
-        setMessage(
-          'Account sign-in is temporarily unavailable. Try again later.'
-        );
-      } else if (!(
-        error instanceof ControlUiSessionError && error.code === 'LOGIN_PENDING'
-      )) {
-        setDefinitiveDenial(true);
-        setMessage(
-          'Sign-in could not be completed. Check your email and primary authentication secret.'
-        );
       }
     } finally {
       credentials.secret = '';
@@ -510,10 +521,7 @@ function AccountLoginForm({
           value={email}
           disabled={busy || loginPending}
           onChange={(event) => {
-            if (definitiveDenial) {
-              setDefinitiveDenial(false);
-              setMessage('');
-            }
+            if (signInFailure === 'denied') sessionStore.clearSignInFailure();
             const nextEmail = event.target.value;
             const nextRecoveryId = sessionStore.getLoginRecoveryRequestId(
               nextEmail.trim()
@@ -552,10 +560,7 @@ function AccountLoginForm({
           value={secret}
           disabled={busy || loginPending}
           onChange={(event) => {
-            if (definitiveDenial) {
-              setDefinitiveDenial(false);
-              setMessage('');
-            }
+            if (signInFailure === 'denied') sessionStore.clearSignInFailure();
             const value = event.target.value;
             if (
               recoverySecretRequestId.current !== null &&
@@ -594,7 +599,7 @@ function AccountLoginForm({
               setBusy(false);
               sessionStore.discardLoginRecovery();
               setSameRequestRecovery(false);
-              setRateLimitedRecoveryId(null);
+              setRecoveryRefusal(null);
               recoverySecretRequestId.current = null;
               setSecret('');
               setMessage('Start a new sign-in. ' + freshEmailCodeHint);

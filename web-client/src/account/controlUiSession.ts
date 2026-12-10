@@ -277,6 +277,8 @@ export class ControlUiSessionStore {
   private bearer: string | null = null;
   private revision = 0;
   private loginController: AbortController | null = null;
+  private rejectedSession = false;
+  private signInFailure: 'denied' | 'unavailable' | null = null;
   private loginRecovery: LoginRecovery | null = null;
   private pendingLoginRecovery: LoginRecovery | null = null;
   private expiredLoginRecoveryEmailKey: string | null = null;
@@ -299,6 +301,8 @@ export class ControlUiSessionStore {
     }
     return this.snapshot;
   };
+
+  readonly hasRejectedSession = (): boolean => this.rejectedSession;
 
   readonly getGatewayOrigin = (): string => secureOrigin(this.origin()).origin;
 
@@ -451,13 +455,13 @@ export class ControlUiSessionStore {
             return boundedResponse;
           }
           this.requests.delete(controller);
-          this.clearIfCurrent(session.identity, revision);
+          this.clearIfCurrent(session.identity, revision, true);
           throw new ControlUiSessionError('AUTH_REJECTED');
         }
         if (response.status === 401 || response.status === 403) {
           discardResponse(response);
           this.requests.delete(controller);
-          this.clearIfCurrent(session.identity, revision);
+          this.clearIfCurrent(session.identity, revision, true);
           throw new ControlUiSessionError('AUTH_REJECTED');
         }
         if (!response.ok) {
@@ -604,12 +608,25 @@ export class ControlUiSessionStore {
         this.emitChange();
         throw new ControlUiSessionError('LOGIN_RECOVERY_EXPIRED');
       } else {
+        // Only a closed, sanitized result outlives the mounted form.
+        this.signInFailure =
+          error instanceof AccountControlUiApiError && error.status === 429
+            ? 'unavailable'
+            : 'denied';
         this.emitChange();
       }
       throw error;
     } finally {
       request.secret = '';
     }
+  }
+
+  readonly getSignInFailure = () => this.signInFailure;
+
+  clearSignInFailure(): void {
+    if (this.signInFailure === null) return;
+    this.signInFailure = null;
+    this.emitChange();
   }
 
   isLoginPending = (): boolean => this.loginController !== null;
@@ -661,6 +678,7 @@ export class ControlUiSessionStore {
     this.expiredLoginRecoveryEmailKey = null;
     this.clearLoginRecovery();
     if (hadExpiredRecovery) this.emitChange();
+    this.clearSignInFailure();
   }
 
   discardLoginRecoveryIfEmailChanged(email: string): void {
@@ -702,7 +720,8 @@ export class ControlUiSessionStore {
 
   private beginReplacement(
     nextController: AbortController | null = null,
-    pendingRecovery: LoginRecovery | null = null
+    pendingRecovery: LoginRecovery | null = null,
+    rejectedSession = false
   ): number {
     const revision = ++this.revision;
     const hadSession = this.snapshot !== null || this.bearer !== null;
@@ -711,9 +730,13 @@ export class ControlUiSessionStore {
       this.pendingLoginRecovery !== null ||
       this.expiredLoginRecoveryEmailKey !== null;
     const previousLogin = this.loginController;
+    const noticeChanged =
+      this.signInFailure !== null || this.rejectedSession !== rejectedSession;
     const previousRequests = [...this.requests];
     this.requests.clear();
     this.loginController = nextController;
+    this.signInFailure = null;
+    this.rejectedSession = rejectedSession;
     this.pendingLoginRecovery = pendingRecovery;
     this.expiredLoginRecoveryEmailKey = null;
     this.clearLoginRecovery(false);
@@ -726,7 +749,7 @@ export class ControlUiSessionStore {
     // Publish the complete replacement first and never adopt their revision.
     try {
       if (hadSession) this.emitSessionChange();
-      else if (hadRecovery || nextController || previousLogin)
+      else if (hadRecovery || noticeChanged || nextController || previousLogin)
         this.emitChange();
     } finally {
       previousLogin?.abort();
@@ -753,11 +776,15 @@ export class ControlUiSessionStore {
     else this.scheduleExpiry(identity, revision, expiry);
   }
 
-  private clearIfCurrent(identity: string, revision: number): void {
+  private clearIfCurrent(
+    identity: string,
+    revision: number,
+    rejectedSession = false
+  ): void {
     if (this.revision !== revision || this.snapshot?.identity !== identity) {
       return;
     }
-    this.beginReplacement();
+    this.beginReplacement(null, null, rejectedSession);
   }
 
   private scheduleExpiry(
