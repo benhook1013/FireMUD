@@ -2,6 +2,7 @@ package net.firedevops.firemud.accountservice.service.auth;
 
 import io.lettuce.core.RedisCommandExecutionException;
 import io.lettuce.core.RedisFuture;
+import io.lettuce.core.RedisNoScriptException;
 import io.lettuce.core.ScriptOutputType;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.api.async.RedisAsyncCommands;
@@ -277,7 +278,8 @@ public final class AccountCredentialAbuseRedisStore
       if (!nonMutating
           && failure instanceof ExecutionException completed
           && completed.getCause() instanceof RedisCommandExecutionException serverRefusal
-          && PRE_EVAL_OOM.equals(serverRefusal.getMessage())) {
+          && (serverRefusal instanceof RedisNoScriptException
+              || PRE_EVAL_OOM.equals(serverRefusal.getMessage()))) {
         // Deny this attempt; earlier known script effects are retained, with no refund or replay.
         attempt.inFlight = false;
         return null;

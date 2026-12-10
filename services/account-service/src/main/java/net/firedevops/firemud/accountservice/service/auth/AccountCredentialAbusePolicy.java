@@ -37,8 +37,8 @@ public record AccountCredentialAbusePolicy(
     if (!validFrom.isBefore(validUntil)) throw invalid();
     long windowMillis = positiveMillis(window);
     long ttlMillis = positiveMillis(timeToLive);
-    long decisionMillis = positiveMillis(decisionTimeout);
-    long skewMillis = positiveMillis(maximumSignalSkew);
+    long decisionMillis = positiveMillisWithNanosecondBound(decisionTimeout);
+    long skewMillis = positiveMillisWithNanosecondBound(maximumSignalSkew);
     long retryMillis = positiveMillis(maximumRetry);
     long unavailableMillis = positiveMillis(unavailableRetry);
     if (maximumLiveWindows <= 0
@@ -48,6 +48,8 @@ public record AccountCredentialAbusePolicy(
         || skewMillis >= windowMillis
         || retryMillis > ttlMillis
         || unavailableMillis > retryMillis) throw invalid();
+    // One standalone admission needs pressure, source and candidate keys.
+    if (maximumActiveSubjects < 3) throw invalid();
     positiveExact(maximumActiveSubjects);
     positiveExact(maximumMemoryBytes);
     positiveExact(maximumBucketMemoryBytes);
@@ -168,6 +170,16 @@ public record AccountCredentialAbusePolicy(
       long milliseconds = value.toMillis();
       positiveExact(milliseconds);
       if (!Duration.ofMillis(milliseconds).equals(value)) throw invalid();
+      return milliseconds;
+    } catch (ArithmeticException overflow) {
+      throw invalid();
+    }
+  }
+
+  private static long positiveMillisWithNanosecondBound(Duration value) {
+    long milliseconds = positiveMillis(value);
+    try {
+      value.toNanos();
       return milliseconds;
     } catch (ArithmeticException overflow) {
       throw invalid();

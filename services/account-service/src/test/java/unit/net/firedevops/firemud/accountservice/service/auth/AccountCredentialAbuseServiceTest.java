@@ -42,7 +42,10 @@ class AccountCredentialAbuseServiceTest {
     try (var key = key()) {
       var owner =
           new AccountCredentialAbuseService(
-              AccountCredentialAbusePolicySource.controlled(policy(), key), backend, clock);
+              AccountCredentialAbusePolicySource.controlled(policy(), key),
+              backend,
+              clock,
+              () -> 0L);
       var other = service(key, backend);
       var permit = owner.admit(source(Transport.HTTP), "player@example.test").permit();
       assertThat(owner.isUsable(permit)).isTrue();
@@ -224,7 +227,7 @@ class AccountCredentialAbuseServiceTest {
   private static AccountCredentialAbuseService service(
       AccountCredentialAbuseSubjectKeys.DigestKey key, Backend backend) {
     return new AccountCredentialAbuseService(
-        AccountCredentialAbusePolicySource.controlled(policy(), key), backend, CLOCK);
+        AccountCredentialAbusePolicySource.controlled(policy(), key), backend, CLOCK, () -> 0L);
   }
 
   private static CredentialSourceContext source(Transport transport) {

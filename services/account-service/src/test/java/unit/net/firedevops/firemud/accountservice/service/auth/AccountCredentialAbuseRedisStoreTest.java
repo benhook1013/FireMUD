@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisCommandExecutionException;
 import io.lettuce.core.RedisFuture;
+import io.lettuce.core.RedisNoScriptException;
 import io.lettuce.core.ScriptOutputType;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.api.async.RedisAsyncCommands;
@@ -145,8 +146,8 @@ class AccountCredentialAbuseRedisStoreTest {
         (command, evaluation, reply, timeout, unit) -> {
           if (command.equals("EVAL") && evaluation == 1) {
             holderEntered.countDown();
-            if (!releaseHolder.await(timeout, unit))
-              throw new TimeoutException("Fixture holder expired");
+            if (!releaseHolder.await(10, TimeUnit.SECONDS))
+              throw new AssertionError("Fixture holder was not released");
           }
           return reply;
         };
@@ -317,6 +318,29 @@ class AccountCredentialAbuseRedisStoreTest {
       assertThat(store.admit(fixture.policy, fixture.buckets, fixture.now)).isNotNull();
       assertThat(fixture.calls).hasSize(failedCommand.equals("WHOAMI") ? 8 : 9);
     }
+  }
+
+  @Test
+  void confirmedCacheMissRefusesOnlyThisAttemptWithoutReplayOrRefund() {
+    var fixture = new AsyncFixture();
+    var store = fixture.store();
+    fixture.completion =
+        (command, evaluation, reply, timeout, unit) -> {
+          if (command.equals("EVAL") && evaluation == 2)
+            throw new RedisNoScriptException("NOSCRIPT controlled cache miss");
+          return reply;
+        };
+
+    assertThat(store.admit(fixture.policy, fixture.buckets, fixture.now)).isNull();
+    assertThat(fixture.calls).containsExactly("WHOAMI", "LOAD", "EVAL:ADMIT", "LOAD", "EVAL:READ");
+    assertThat(fixture.cancellations.get()).isZero();
+
+    // The fake keys are indexed within a decision, not across refused decisions.
+    fixture.evaluations = 0;
+    fixture.completion = AsyncFixture.IMMEDIATE;
+    assertThat(store.admit(fixture.policy, fixture.buckets, fixture.now)).isNotNull();
+    assertThat(fixture.calls.subList(5, 12))
+        .containsExactly("WHOAMI", "LOAD", "EVAL:ADMIT", "LOAD", "EVAL:READ", "LOAD", "EVAL:READ");
   }
 
   @Test

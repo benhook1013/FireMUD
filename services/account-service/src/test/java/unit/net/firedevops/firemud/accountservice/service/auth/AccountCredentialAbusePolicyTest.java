@@ -47,6 +47,36 @@ class AccountCredentialAbusePolicyTest {
   }
 
   @Test
+  void requiresEnoughStandaloneKeySlotsForOneAdmission() {
+    assertThatThrownBy(() -> fixture(rules(), 2, 65_536, 1_024))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThat(fixture(rules(), 3, 65_536, 1_024).maximumActiveSubjects()).isEqualTo(3);
+  }
+
+  @Test
+  void rejectsTimeoutAndSkewThatCannotBeMeasuredInMonotonicNanoseconds() {
+    var p = fixture(rules());
+    var overNanoBound = Duration.ofDays(110_000);
+    var largeWindow = overNanoBound.plusSeconds(1);
+    for (Duration timeout : List.of(p.decisionTimeout(), overNanoBound)) {
+      assertThatThrownBy(() ->
+              withTiming(
+                  p,
+                  START,
+                  p.validUntil(),
+                  largeWindow,
+                  largeWindow,
+                  1,
+                  timeout,
+                  overNanoBound,
+                  p.maximumRetry(),
+                  p.unavailableRetry()))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessage("Invalid explicit credential-abuse policy");
+    }
+  }
+
+  @Test
   void rejectsMalformedCounterAndRetryRules() {
     assertThatThrownBy(() -> new Signals(-1, 0, 0)).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> new Rule(1, 1, 1, Duration.ofNanos(1)))
