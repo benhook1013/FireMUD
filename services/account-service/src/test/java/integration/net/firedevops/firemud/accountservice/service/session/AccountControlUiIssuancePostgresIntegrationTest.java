@@ -71,6 +71,28 @@ class AccountControlUiIssuancePostgresIntegrationTest {
       new PostgreSQLContainer<>(TestContainerImages.postgres());
 
   @Test
+  void replayLockPreservesTheCallerTimeoutAndRemainsHeldUntilCommit() {
+    Context c = context();
+    for (String lockTimeout : java.util.List.of("0", "100ms", "3s")) {
+      c.tx(() -> {
+        c.dsl.fetch("SELECT set_config('lock_timeout', ?, true)", lockTimeout);
+        var requestId = UUID.randomUUID();
+        c.operations.lockReplayRequest(requestId);
+        assertThat(c.dsl.fetchSingle("SHOW lock_timeout").get(0, String.class))
+            .isEqualTo(lockTimeout);
+        assertThat(
+                c.dsl
+                    .fetchSingle(
+                        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'"
+                            + " AND pid = pg_backend_pid() AND granted")
+                    .get(0, Long.class))
+            .isEqualTo(1L);
+        return null;
+      });
+    }
+  }
+
+  @Test
   void originalPreparedCandidateCommittedAndLostResponseReadBackExactOwnerBytes() {
     Context c = context();
     Fixture f = new Fixture(c);

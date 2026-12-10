@@ -24,6 +24,7 @@ import tools.jackson.databind.json.JsonMapper;
 /** Genuine durable control-ui owner state. No caller-provided registry or evidence is accepted. */
 public class AccountControlUiIssuanceRepository {
   private static final String TABLE = "account_control_ui_issuance_operations";
+  private static final int REPLAY_LOCK_TIMEOUT_MILLIS = 750;
   static final long MAX_REDIS_SAFE_INTEGER = 9_007_199_254_740_991L;
   private static final JsonMapper JSON =
       JsonMapper.builder()
@@ -51,10 +52,26 @@ public class AccountControlUiIssuanceRepository {
   /** Serialize the bounded credential-replay budget without locking an Account source row. */
   void lockReplayRequest(UUID requestId) {
     requireTransaction();
+    Objects.requireNonNull(requestId);
+    Integer previous =
+        dsl.fetchSingle(
+                "SELECT setting::integer FROM pg_catalog.pg_settings"
+                    + " WHERE name = 'lock_timeout' AND unit = 'ms'")
+            .get(0, Integer.class);
+    if (previous == null || previous < 0) throw denied();
+    boolean override = previous == 0 || previous > REPLAY_LOCK_TIMEOUT_MILLIS;
+    if (override) setReplayLockTimeout(REPLAY_LOCK_TIMEOUT_MILLIS);
     dsl.fetch(
         "SELECT pg_advisory_xact_lock(hashtextextended(?::text, ?))",
-        Objects.requireNonNull(requestId),
+        requestId,
         "control-ui-issuance-replay".hashCode());
+    // A failed lock statement aborts this transaction, clearing the local setting on rollback.
+    // On success restore the prior budget without releasing the transaction-owned lock.
+    if (override) setReplayLockTimeout(previous);
+  }
+
+  private void setReplayLockTimeout(int milliseconds) {
+    dsl.fetch("SELECT set_config('lock_timeout', ?, true)", milliseconds + "ms");
   }
 
   int countReplayFailures(Stored original) {
