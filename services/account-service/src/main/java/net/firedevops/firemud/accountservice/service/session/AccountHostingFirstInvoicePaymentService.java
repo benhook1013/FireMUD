@@ -12,21 +12,22 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
+import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountAuthorityUnavailable;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountRestrictionRefused;
+import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.BearerExpiredBeforePost;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.Handoff;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.NoSendBeforePost;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.SignedPaymentRead;
-import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimBearerBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimTransportBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.LatePaidReplayObservationUnavailable;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.UnconsentedObservationExpired;
-import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
 import net.firedevops.firemud.accountservice.repository.AccountPlatformRestrictionOperationRepository.RestrictionProjectionUnavailableException;
 import net.firedevops.firemud.accountservice.repository.StripeEventInboxRepository;
@@ -284,14 +285,20 @@ public final class AccountHostingFirstInvoicePaymentService {
                   actor.accountId(),
                   AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
                   requestId);
-              var consent =
-                  payments.prepareConfirmation(
-                      actor.accountId(),
-                      requestId,
-                      subscriptionId,
-                      expectedRowVersion,
-                      acceptedTupleDigest,
-                      evidence);
+              AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch consent;
+              try {
+                consent =
+                    payments.prepareConfirmation(
+                        actor.accountId(),
+                        requestId,
+                        subscriptionId,
+                        expectedRowVersion,
+                        acceptedTupleDigest,
+                        evidence);
+              } catch (SignedSuccessAlreadyRetained refused) {
+                requireCurrentCheckoutBearer(actor);
+                throw refused;
+              }
               // The owner transaction must not retain consent under a bearer that elapsed while
               // waiting for the billing locks.
               requireCurrentCheckoutBearer(actor);
@@ -529,6 +536,7 @@ public final class AccountHostingFirstInvoicePaymentService {
 
   private static boolean isAuthenticationRefusal(RuntimeException failure) {
     return failure instanceof AccountBearerCurrentnessRefused
+        || failure instanceof AccountAuthorityUnavailable
         || failure instanceof AccountRestrictionRefused
         || failure instanceof RestrictionProjectionUnavailableException
         || failure instanceof RegistryRefusedException

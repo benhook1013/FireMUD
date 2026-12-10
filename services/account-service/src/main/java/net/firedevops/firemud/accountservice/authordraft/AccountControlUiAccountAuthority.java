@@ -281,7 +281,15 @@ public sealed class AccountControlUiAccountAuthority permits AccountControlUiAut
     }
   }
 
-  private static IllegalStateException unavailable() {
-    return new IllegalStateException("Current Account-only control-ui authority is unavailable");
+  public static final class AccountAuthorityUnavailable extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    private AccountAuthorityUnavailable() {
+      super("Current Account-only control-ui authority is unavailable");
+    }
+  }
+
+  private static AccountAuthorityUnavailable unavailable() {
+    return new AccountAuthorityUnavailable();
   }
 }

@@ -8,6 +8,7 @@ import java.util.Arrays;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAuthority;
 import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository;
@@ -234,6 +235,7 @@ public final class AccountControlUiIssuanceService {
         if (!Arrays.equals(original.claims, AccountControlUiAuthority.canonical(spec.claims()))) {
           throw denied();
         }
+        var bindingDenied = new AtomicBoolean();
         signers.sign(
             preparation.signer,
             spec,
@@ -247,13 +249,22 @@ public final class AccountControlUiIssuanceService {
               }
               byte[] binding = envelopeBinding(original, tokenHash);
               byte[] encrypted = cryptography.seal(credential, binding, original.recoveryExpiry);
-              transaction.execute(ignored -> {
-                var stillCurrent = current(original, environment);
-                operations.bindCandidate(
-                    stillCurrent.stored, tokenHash, encrypted, binding, stillCurrent.signer);
-                return null;
-              });
+              try {
+                transaction.execute(ignored -> {
+                  var stillCurrent = current(original, environment);
+                  operations.bindCandidate(
+                      stillCurrent.stored, tokenHash, encrypted, binding, stillCurrent.signer);
+                  return null;
+                });
+              } catch (PermanentRecoveryDenialException denial) {
+                // The transaction has rolled back. Carry only the typed result out of the
+                // signer callback; the signer's own failures must still propagate unchanged.
+                bindingDenied.set(true);
+              }
             });
+        if (bindingDenied.get()) {
+          throw new PermanentRecoveryDenialException();
+        }
       }
       var candidate = transaction.execute(ignored -> current(original, environment).stored);
       if (candidate == null) {
@@ -322,7 +333,10 @@ public final class AccountControlUiIssuanceService {
           }
         }
         return new IssuedCredential(
-            credential, committed.stored.accountId, committed.stored.expiresAt, committed.stored.recoveryExpiry);
+            credential,
+            committed.stored.accountId,
+            committed.stored.expiresAt,
+            committed.stored.recoveryExpiry);
       } finally {
         Arrays.fill(credential, (byte) 0);
       }
@@ -596,7 +610,8 @@ public final class AccountControlUiIssuanceService {
     private final UUID accountId;
     private final Instant expiresAt, recoveryExpiresAt;
 
-    private IssuedCredential(byte[] bytes, UUID accountId, Instant expiresAt, Instant recoveryExpiresAt) {
+    private IssuedCredential(
+        byte[] bytes, UUID accountId, Instant expiresAt, Instant recoveryExpiresAt) {
       this.bytes = bytes.clone();
       this.accountId = Objects.requireNonNull(accountId);
       this.expiresAt = expiresAt;

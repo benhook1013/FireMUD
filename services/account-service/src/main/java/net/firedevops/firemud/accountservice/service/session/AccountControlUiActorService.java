@@ -209,6 +209,9 @@ public final class AccountControlUiActorService {
     byte[] exactRegistry = registry.readActive(tokenHash);
     return transaction.execute(ignored -> {
       var stored = operations.findToken(tokenHash);
+      if (scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT) {
+        requireNotRevokedAccountBearer(stored, tokenHash, null);
+      }
       if (stored == null
           || stored.scopeKind() != scopeKind
           || (scopeKind == AccountControlUiAuthority.ScopeKind.TENANT
@@ -237,12 +240,24 @@ public final class AccountControlUiActorService {
         }
         throw denied();
       }
-      var committed = operations.requireCommitted(stored);
+      AccountControlUiIssuanceRepository.Committed committed;
+      try {
+        committed = operations.requireCommitted(stored);
+      } catch (IllegalStateException refused) {
+        // A concurrent durable revocation can win while the exact row is being locked.
+        // Only affirmative evidence from that original Account issuance changes the status.
+        if (scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT) {
+          requireNotRevokedAccountBearer(
+              operations.findToken(tokenHash), tokenHash, stored.operationId);
+        }
+        throw refused;
+      }
       if (!committed.tokenHash().equals(tokenHash)) {
         throw denied();
       }
       if (scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT) {
         var original = operations.findToken(tokenHash);
+        requireNotRevokedAccountBearer(original, tokenHash, stored.operationId);
         if (!sameCommittedOperation(stored, original)
             || !Arrays.equals(original.activeRegistry, exactRegistry)) throw denied();
       }
@@ -377,13 +392,25 @@ public final class AccountControlUiActorService {
     });
   }
 
+  private static void requireNotRevokedAccountBearer(
+      AccountControlUiIssuanceRepository.Stored stored, String tokenHash, UUID operationId) {
+    if (stored != null
+        && stored.scopeKind() == AccountControlUiAuthority.ScopeKind.ACCOUNT
+        && tokenHash.equals(stored.tokenHash)
+        && (operationId == null || operationId.equals(stored.operationId))
+        && ("REVOKING".equals(stored.status) || "REVOKED".equals(stored.status))) {
+      throw new AccountBearerCurrentnessRefused();
+    }
+  }
+
   private static void requireCurrentAccountClaims(
       AccountControlUiAuthority.Snapshot current, Map<String, Object> claims) {
     if (!current.actor().toString().equals(claims.get("accountId"))
         || current.scopeKind() != AccountControlUiAuthority.ScopeKind.ACCOUNT
         || current.optionalTenantId().isPresent()
         || !Map.of().equals(current.scopedRoles())
-        || !Map.of().equals(current.membershipVersion())) throw new AccountBearerCurrentnessRefused();
+        || !Map.of().equals(current.membershipVersion()))
+      throw new AccountBearerCurrentnessRefused();
     if (!Arrays.equals(
             AccountControlUiAuthority.canonical(current.authorityTuple()),
             AccountControlUiAuthority.canonical(claims.get("authorityTuple")))
@@ -397,7 +424,8 @@ public final class AccountControlUiActorService {
             AccountControlUiAuthority.canonical(current.globalRoles()),
             AccountControlUiAuthority.canonical(claims.getOrDefault("globalRoles", List.of())))
         || !Long.toString(current.issuanceFence())
-            .equals(String.valueOf(claims.get("issuanceFence")))) throw new AccountBearerCurrentnessRefused();
+            .equals(String.valueOf(claims.get("issuanceFence"))))
+      throw new AccountBearerCurrentnessRefused();
   }
 
   /**
