@@ -9,6 +9,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.HexFormat;
 import java.util.Objects;
@@ -62,28 +63,24 @@ public final class StripeHostingWebhookVerifier {
     Instant receivedAt = clock.instant().truncatedTo(ChronoUnit.MICROS);
     // The pinned SDK verifies the exact body before its v1 parser. Use that single
     // verification against the same instant recorded for receipt.
-    boolean objectEnvelope = rawPayload.stripLeading().startsWith("{");
+    Clock receiptClock = Clock.fixed(receivedAt, ZoneOffset.UTC);
     Event event;
     try {
+      if (!rawPayload.stripLeading().startsWith("{")) {
+        // Authenticate the exact bytes before refusing the shape, without passing non-objects
+        // to the SDK event parser (which cannot construct an Event for JSON null).
+        Webhook.Signature.verifyHeader(
+            rawPayload, signatureHeader, webhookSecret, Webhook.DEFAULT_TOLERANCE, receiptClock);
+        throw new IllegalArgumentException("Verified Stripe event must be a JSON object");
+      }
       event =
           Webhook.constructEvent(
-              rawPayload,
-              signatureHeader,
-              webhookSecret,
-              Webhook.DEFAULT_TOLERANCE,
-              Clock.fixed(receivedAt, java.time.ZoneOffset.UTC));
+              rawPayload, signatureHeader, webhookSecret, Webhook.DEFAULT_TOLERANCE, receiptClock);
     } catch (NumberFormatException | ArrayIndexOutOfBoundsException malformedHeader) {
       throw new SignatureVerificationException(
           "Malformed Stripe signature header", signatureHeader);
     } catch (JsonParseException | UnsupportedOperationException | IllegalStateException malformed) {
       throw new IllegalArgumentException("Verified Stripe event must be valid JSON");
-    } catch (NullPointerException malformed) {
-      // Gson represents a signed JSON null as Java null in the SDK's exact v1 parser.
-      if (objectEnvelope) throw malformed;
-      throw new IllegalArgumentException("Verified Stripe event must be a JSON object");
-    }
-    if (!objectEnvelope) {
-      throw new IllegalArgumentException("Verified Stripe event must be a JSON object");
     }
     if (event == null || event.getCreated() == null || event.getLivemode() == null) {
       throw new IllegalArgumentException("Verified Stripe event lacks required envelope fields");
