@@ -243,6 +243,26 @@ describe('memory-only control-ui session owner', () => {
     expect(clearQueryCache.mock.calls.length).toBe(clearQueryCacheCalls + 1);
   });
 
+  it('does not restore a session after expiry has already been observed', async () => {
+    let time = 1_700_000_000_000;
+    vi.useFakeTimers({ now: time });
+    const fetchImpl = vi.fn<typeof fetch>();
+    const store = makeStore({ now: () => time, fetchImpl });
+    await store.signIn(
+      loginApi(successfulLogin(new Date(time + 60_000).toISOString())),
+      { email: 'owner@example.com', secret: 'primary-secret' }
+    );
+    time += 60_000;
+    expect(store.getSession()).toBeNull();
+    time -= 10_000;
+    expect(store.getSession()).toBeNull();
+    const { url, init } = getRequest();
+    await expect(store.authenticatedRequest(url, init)).rejects.toMatchObject({
+      code: 'SESSION_EXPIRED',
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it('keeps an ordinary 503 session but clears it after an authentication rejection', async () => {
     const fetchImpl = vi
       .fn<typeof fetch>()
@@ -682,7 +702,7 @@ describe('memory-only control-ui session owner', () => {
       .fn<AccountControlUiApi['login']>()
       .mockRejectedValueOnce(new AccountControlUiApiError(0))
       .mockRejectedValueOnce(new AccountControlUiApiError(409))
-      .mockResolvedValue(successfulLogin());
+      .mockImplementation(async () => successfulLogin());
     const api = { login };
     const email = 'owner@example.com';
     const submit = () => store.signIn(api, { email, secret: '012345' });
@@ -701,9 +721,36 @@ describe('memory-only control-ui session owner', () => {
 
     vi.advanceTimersByTime(1);
     expect(store.canRetrySignIn(email)).toBe(false);
+    expect(store.hasExpiredLoginRecovery()).toBe(true);
+    expect(store.hasExpiredLoginRecovery('OWNER@example.com')).toBe(true);
+    expect(store.hasExpiredLoginRecovery('other@example.com')).toBe(false);
     await submit();
+    expect(store.hasExpiredLoginRecovery()).toBe(false);
     expect(login.mock.calls[2][0].requestId).not.toBe(
       login.mock.calls[0][0].requestId
+    );
+  });
+
+  it('keeps the exact login recovery when only the email spelling changes', async () => {
+    const store = makeStore();
+    const login = vi
+      .fn<AccountControlUiApi['login']>()
+      .mockRejectedValueOnce(new AccountControlUiApiError(0))
+      .mockImplementation(async () => successfulLogin());
+    await expect(
+      store.signIn({ login }, { email: 'owner@example.com', secret: '012345' })
+    ).rejects.toMatchObject({ status: 0 });
+    store.discardLoginRecoveryIfEmailChanged(' OWNER@example.com ');
+    expect(store.canRetrySignIn('OWNER@example.com')).toBe(true);
+    await store.signIn(
+      { login },
+      { email: 'OWNER@example.com', secret: '012345' }
+    );
+    expect(login.mock.calls[1][0].requestId).toBe(
+      login.mock.calls[0][0].requestId
+    );
+    expect(login.mock.calls[1][0].callerContextId).toBe(
+      login.mock.calls[0][0].callerContextId
     );
   });
 

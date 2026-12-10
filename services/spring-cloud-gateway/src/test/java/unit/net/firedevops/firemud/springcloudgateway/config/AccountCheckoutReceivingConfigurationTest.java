@@ -156,7 +156,8 @@ class AccountCheckoutReceivingConfigurationTest {
                 headerProperties,
                 8080,
                 java.time.Clock.systemUTC(),
-                java.util.Set.of("test")));
+                java.util.Set.of("test")),
+            true);
     var responseHolder = new AtomicReference<org.springframework.http.ResponseEntity<byte[]>>();
     trust
         .filter(

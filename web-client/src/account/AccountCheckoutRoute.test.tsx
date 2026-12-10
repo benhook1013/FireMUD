@@ -221,7 +221,9 @@ describe('App-owned first-invoice route', () => {
       .mockRejectedValue(new Error('script blocked'));
     const { fetchImpl } = setupApp({ loadStripeClient });
     await signIn();
-    await screen.findByText(/Stripe authentication is unavailable/);
+    await screen.findByText(
+      'Stripe authentication is unavailable. Account status recovery remains available.'
+    );
     fireEvent.click(
       screen.getByRole('button', { name: 'Check Account status' })
     );
@@ -288,6 +290,10 @@ describe('App-owned first-invoice route', () => {
         return read(input, init);
       });
       await signIn();
+      await act(async () => {
+        loading.resolve(stripe);
+        await loading.promise;
+      });
       fireEvent.change(screen.getByLabelText('Account email'), {
         target: { value: 'owner@example.com' },
       });
@@ -326,10 +332,6 @@ describe('App-owned first-invoice route', () => {
           </QueryClientProvider>
         );
       }
-      await act(async () => {
-        loading.resolve(stripe);
-        await loading.promise;
-      });
       if (contextChange !== 'unchanged') {
         expect(
           screen.getByText('Loading secure payment authentication.')

@@ -84,7 +84,7 @@ class HeaderTrustFilterTest {
             .build();
     var original = MockServerWebExchange.from(request);
     AtomicReference<ServerWebExchange> delegated = new AtomicReference<>();
-    legacyFilter(properties)
+    isolatedLoginFilter(properties)
         .filter(original, candidate -> {
           delegated.set(candidate);
           return Mono.empty();
@@ -141,7 +141,7 @@ class HeaderTrustFilterTest {
             new DefaultWebSessionManager(),
             ServerCodecConfigurer.create(),
             new AcceptHeaderLocaleContextResolver());
-    var canonical = filterThroughChain(legacyFilter(properties), originalExchange);
+    var canonical = filterThroughChain(isolatedLoginFilter(properties), originalExchange);
     var origin = VerifiedHttpClientOrigin.from(canonical);
 
     assertThat(canonical.getRequest().getHeaders().getFirst("X-Client-IP")).isEqualTo("192.0.2.10");
@@ -1052,6 +1052,23 @@ class HeaderTrustFilterTest {
     properties.getTcpProxy().setAllowInsecureHeadersFromTrustedCidrs(true);
     properties.getTcpProxy().setInsecureTrustedCidrs(List.of("10.0.0.0/8"));
     return legacyFilter(properties);
+  }
+
+  private static HeaderTrustFilter isolatedLoginFilter(
+      GatewayHeaderTrustProperties properties) {
+    var environment =
+        new org.springframework.mock.env.MockEnvironment()
+            .withProperty("firemud.account.checkout-receiving.enabled", "true");
+    environment.setActiveProfiles("isolated-checkout-receiving");
+    return new HeaderTrustFilter(
+        properties,
+        new TcpProxyTrustPolicy(
+            new GatewayTcpProxyListenerProperties(),
+            properties,
+            8080,
+            Clock.systemUTC(),
+            Set.of("test")),
+        environment);
   }
 
   static HeaderTrustFilter legacyFilter(GatewayHeaderTrustProperties properties) {

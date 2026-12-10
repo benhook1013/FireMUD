@@ -448,7 +448,8 @@ class AccountCheckoutGatewayControllerTest {
                 properties,
                 8080,
                 java.time.Clock.systemUTC(),
-                java.util.Set.of("test")));
+                java.util.Set.of("test")),
+            true);
     var result = new java.util.concurrent.atomic.AtomicReference<ServerWebExchange>();
     filter
         .filter(

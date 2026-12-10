@@ -62,7 +62,8 @@ const defaultLoginApi = createAccountControlUiApi(
 
 function parseSubscriptionId(pathname: string): string | null {
   const match = subscriptionRoute.exec(pathname);
-  return match?.[1].toLowerCase() ?? null;
+  const id = match?.[1].toLowerCase();
+  return !id || id === '00000000-0000-0000-0000-000000000000' ? null : id;
 }
 
 export default function AccountCheckoutRoute({
@@ -328,10 +329,15 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
     () => sessionStore.canRetrySignIn(),
     () => false
   );
+  const hasExpiredLoginRecovery = useSyncExternalStore(
+    sessionStore.subscribe,
+    () => sessionStore.hasExpiredLoginRecovery(email.trim()),
+    () => false
+  );
   const visibleMessage =
     canRetrySignIn || (!email.trim() && hasLoginRecovery)
       ? retrySignInInstruction
-      : sameRequestRecovery
+      : sameRequestRecovery || hasExpiredLoginRecovery
         ? expiredSignInInstruction
         : message;
   const locked = useRef(false);
@@ -405,6 +411,7 @@ function AccountLoginForm({ api, sessionStore, notice }: LoginFormProps) {
           disabled={busy}
           onChange={(event) => {
             const nextEmail = event.target.value;
+            sessionStore.discardExpiredLoginRecoveryIfEmailChanged(nextEmail);
             if (
               nextEmail.trim() !== email.trim() &&
               (sessionStore.canRetrySignIn(email.trim()) || sameRequestRecovery)

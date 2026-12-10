@@ -254,6 +254,15 @@ function guardedJsonResponse(
  * narrower than a general API client: only the exact first-invoice owner paths
  * can receive the bearer, and local sign-out makes no server revocation claim.
  */
+function accountEmailKey(email: string): string {
+  // Account uses Java String.trim() before root-locale case normalization.
+  let first = 0;
+  let last = email.length;
+  while (first < last && email.charCodeAt(first) <= 0x20) first++;
+  while (last > first && email.charCodeAt(last - 1) <= 0x20) last--;
+  return email.slice(first, last).toLowerCase();
+}
+
 export class ControlUiSessionStore {
   private readonly listeners = new Set<() => void>();
   private readonly requests = new Set<AbortController>();
@@ -264,10 +273,12 @@ export class ControlUiSessionStore {
   private readonly idFactory: () => string;
   private readonly clearQueryCache?: () => void;
   private snapshot: ControlUiSessionView | null = null;
+  private expiredIdentity: string | null = null;
   private bearer: string | null = null;
   private revision = 0;
   private loginController: AbortController | null = null;
   private loginRecovery: LoginRecovery | null = null;
+  private expiredLoginRecoveryEmailKey: string | null = null;
   private loginRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
   private expiryTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -281,7 +292,7 @@ export class ControlUiSessionStore {
   }
 
   readonly getSession = (): ControlUiSessionView | null => {
-    if (this.snapshot && this.now() >= Date.parse(this.snapshot.expiresAt)) {
+    if (this.snapshot && this.hasObservedExpiry(this.snapshot)) {
       return null;
     }
     return this.snapshot;
@@ -330,13 +341,13 @@ export class ControlUiSessionStore {
       this.revision === revision &&
       this.snapshot?.identity === session.identity &&
       this.bearer === bearer &&
-      this.now() < Date.parse(session.expiresAt);
+      !this.hasObservedExpiry(session);
     const assertCurrent = () => {
       if (
         this.revision === revision &&
         this.snapshot?.identity === session.identity &&
         this.bearer === bearer &&
-        this.now() >= Date.parse(session.expiresAt)
+        this.hasObservedExpiry(session)
       ) {
         this.clearIfCurrent(session.identity, revision);
         throw new ControlUiSessionError('SESSION_EXPIRED');
@@ -549,11 +560,19 @@ export class ControlUiSessionStore {
           expiresAt,
         };
         this.loginRecoveryTimer = setTimeout(
-          () => this.clearLoginRecovery(),
+          () => {
+            if (!this.loginRecovery) return;
+            this.expiredLoginRecoveryEmailKey = accountEmailKey(
+              this.loginRecovery.email
+            );
+            this.clearLoginRecovery();
+          },
           Math.max(0, expiresAt - this.monotonicNow())
         );
         this.emitChange();
       } else if (recoverable && retry !== null) {
+        this.expiredLoginRecoveryEmailKey = accountEmailKey(retry.email);
+        this.emitChange();
         throw new ControlUiSessionError('LOGIN_RECOVERY_EXPIRED');
       }
       throw error;
@@ -565,17 +584,43 @@ export class ControlUiSessionStore {
   canRetrySignIn(email?: string): boolean {
     return (
       this.loginRecovery !== null &&
-      (email === undefined || this.loginRecovery.email === email) &&
+      (email === undefined ||
+        accountEmailKey(this.loginRecovery.email) === accountEmailKey(email)) &&
       this.monotonicNow() < this.loginRecovery.expiresAt
     );
   }
 
+  hasExpiredLoginRecovery(email?: string): boolean {
+    const key =
+      this.expiredLoginRecoveryEmailKey ??
+      (this.loginRecovery && this.monotonicNow() >= this.loginRecovery.expiresAt
+        ? accountEmailKey(this.loginRecovery.email)
+        : null);
+    return key !== null && (!email || key === accountEmailKey(email));
+  }
+
+  discardExpiredLoginRecoveryIfEmailChanged(email: string): void {
+    if (
+      this.expiredLoginRecoveryEmailKey !== null &&
+      this.expiredLoginRecoveryEmailKey !== accountEmailKey(email)
+    ) {
+      this.expiredLoginRecoveryEmailKey = null;
+      this.emitChange();
+    }
+  }
+
   discardLoginRecovery(): void {
+    const hadExpiredRecovery = this.expiredLoginRecoveryEmailKey !== null;
+    this.expiredLoginRecoveryEmailKey = null;
     this.clearLoginRecovery();
+    if (hadExpiredRecovery) this.emitChange();
   }
 
   discardLoginRecoveryIfEmailChanged(email: string): void {
-    if (this.loginRecovery && this.loginRecovery.email !== email) {
+    if (
+      this.loginRecovery &&
+      accountEmailKey(this.loginRecovery.email) !== accountEmailKey(email)
+    ) {
       this.clearLoginRecovery();
     }
   }
@@ -587,8 +632,15 @@ export class ControlUiSessionStore {
     if (hadSession) this.emitSessionChange();
   }
 
+  private hasObservedExpiry(session: ControlUiSessionView): boolean {
+    if (this.expiredIdentity === session.identity) return true;
+    if (this.now() < Date.parse(session.expiresAt)) return false;
+    this.expiredIdentity = session.identity;
+    return true;
+  }
+
   private requireCurrentSession(): ControlUiSessionView {
-    if (this.snapshot && this.now() >= Date.parse(this.snapshot.expiresAt)) {
+    if (this.snapshot && this.hasObservedExpiry(this.snapshot)) {
       const { identity } = this.snapshot;
       this.clearIfCurrent(identity, this.revision);
       throw new ControlUiSessionError('SESSION_EXPIRED');
@@ -603,10 +655,11 @@ export class ControlUiSessionStore {
     this.revision += 1;
     this.loginController?.abort();
     this.loginController = null;
-    this.clearLoginRecovery();
+    this.discardLoginRecovery();
     this.abortRequests();
     this.clearExpiryTimer();
     this.snapshot = null;
+    this.expiredIdentity = null;
     this.bearer = null;
     return this.revision;
   }
@@ -624,7 +677,8 @@ export class ControlUiSessionStore {
       return;
     }
     const expiry = Date.parse(this.snapshot.expiresAt);
-    if (this.now() >= expiry) this.clearIfCurrent(identity, revision);
+    if (this.hasObservedExpiry(this.snapshot))
+      this.clearIfCurrent(identity, revision);
     else this.scheduleExpiry(identity, revision, expiry);
   }
 

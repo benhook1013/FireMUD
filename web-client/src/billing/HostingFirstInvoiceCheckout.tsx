@@ -58,12 +58,14 @@ export default function HostingFirstInvoiceCheckout({
   > | null>(null);
   const [evidenceReady, setEvidenceReady] = useState(false);
   const [held, setHeld] = useState(false);
+  const [statusOnly, setStatusOnly] = useState(false);
   const [renewing, setRenewing] = useState(false);
   const [closed, setClosed] = useState(false);
   const [now, setNow] = useState(Date.now);
   const attempt = useRef<Attempt | null>(null);
   const locked = useRef(false);
   const operation = useRef(0);
+  const mounted = useRef(true);
   const currentStripe = useRef({ context: stripeContext, stripe });
 
   useLayoutEffect(() => {
@@ -80,13 +82,18 @@ export default function HostingFirstInvoiceCheckout({
     }
   }, [stripeContext, stripe]);
 
-  useEffect(() => {
-    const tick = window.setInterval(() => setNow(Date.now()), 1000);
+  useLayoutEffect(() => {
+    mounted.current = true;
     return () => {
-      window.clearInterval(tick);
+      mounted.current = false;
       operation.current += 1;
       attempt.current = null;
     };
+  }, []);
+
+  useEffect(() => {
+    const tick = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(tick);
   }, []);
 
   const query = useQuery({
@@ -150,6 +157,7 @@ export default function HostingFirstInvoiceCheckout({
     sameCharge(dispatchedOperation.invoice, invoice)
   );
   const canRenewAuthorization = Boolean(
+    !statusOnly &&
     paymentAvailable &&
     awaitingPayment &&
     (invoice?.confirmationRequestId || preRowOriginal) &&
@@ -244,7 +252,7 @@ export default function HostingFirstInvoiceCheckout({
       if (retained && !sameCharge(retained.invoice, latest)) {
         // Never turn an uncertain old charge into a replacement confirmation.
         if (retained.dispatched) {
-          retained.evidenceId = undefined;
+          attempt.current = { ...retained, evidenceId: undefined };
           setAccepted(null);
           setEvidenceReady(false);
           setHeld(true);
@@ -261,8 +269,9 @@ export default function HostingFirstInvoiceCheckout({
         (!retained ||
           (!latest.confirmationRequestId && !latest.preRowOriginalRequestId))
       ) {
-        if (retained?.dispatched) retained.evidenceId = undefined;
-        else attempt.current = null;
+        attempt.current = retained?.dispatched
+          ? { ...retained, evidenceId: undefined }
+          : null;
         setHeld(true);
         setRenewing(false);
         setAccepted(null);
@@ -348,7 +357,8 @@ export default function HostingFirstInvoiceCheckout({
           ...credentials,
         });
         if (attempt.current !== retained) return;
-        retained.evidenceId = proof.evidenceId;
+        retained = { ...retained, evidenceId: proof.evidenceId };
+        attempt.current = retained;
         setEvidenceReady(true);
         if (!active()) return;
       }
@@ -367,7 +377,10 @@ export default function HostingFirstInvoiceCheckout({
         );
         return;
       }
-      retained.dispatched = true;
+      const evidenceId = retained.evidenceId;
+      if (!evidenceId) return;
+      retained = { ...retained, dispatched: true };
+      attempt.current = retained;
       setDispatchedOperation({
         invoice: retained.invoice,
         requestId: retained.requestId,
@@ -379,7 +392,7 @@ export default function HostingFirstInvoiceCheckout({
       const consent = {
         requestId: retained.requestId,
         expectedRowVersion: retained.invoice.expectedRowVersion,
-        reauthenticationEvidenceId: retained.evidenceId,
+        reauthenticationEvidenceId: evidenceId,
         acceptedTupleDigest: retained.invoice.tupleDigest,
         acceptCharge: true as const,
       };
@@ -390,8 +403,16 @@ export default function HostingFirstInvoiceCheckout({
             expectedAuthorizationVersion: retained.invoice.authorizationVersion,
           })
         : await client.confirm(subscriptionId, latest.paymentIntentId, consent);
-      if (!active()) return;
+      const statusOnlyOutcome =
+        handoff.status === 'AUTHORIZED_NOT_CONFIRMED' ||
+        handoff.status === 'requires_payment_method';
+      if (
+        !active() &&
+        !(mounted.current && attempt.current === retained && statusOnlyOutcome)
+      )
+        return;
       if (handoff.status === 'AUTHORIZED_NOT_CONFIRMED') {
+        setStatusOnly(true);
         setHeld(true);
         setRenewing(false);
         setAccepted(null);
@@ -399,6 +420,7 @@ export default function HostingFirstInvoiceCheckout({
           'Account retained the authorization, but provider confirmation is unresolved. Only status recovery is available. No replacement charge was requested.'
         );
       } else if (handoff.status === 'requires_payment_method') {
+        setStatusOnly(true);
         setHeld(true);
         setRenewing(false);
         setEvidenceReady(false);
@@ -515,17 +537,25 @@ export default function HostingFirstInvoiceCheckout({
         <Typography role="status">
           Checkout closed. Closing does not cancel a confirmation already sent.
         </Typography>
-        <Typography role="status">
-          {committed
-            ? 'Account confirmed and committed this first-invoice payment.'
-            : canceled
-              ? 'Account recorded this checkout as canceled.'
-              : reconciling
-                ? 'Account is reconciling this payment.'
-                : operatorReconciliation
-                  ? 'This payment requires operator reconciliation.'
-                  : 'Account has not confirmed payment completion.'}
-        </Typography>
+        {statusOnly && message && <Alert severity="warning">{message}</Alert>}
+        {query.isError ? (
+          <Alert severity="warning">
+            The latest Account status check failed. Check again before relying
+            on the previous result.
+          </Alert>
+        ) : (
+          <Typography role="status">
+            {committed
+              ? 'Account confirmed and committed this first-invoice payment.'
+              : canceled
+                ? 'Account recorded this checkout as canceled.'
+                : reconciling
+                  ? 'Account is reconciling this payment.'
+                  : operatorReconciliation
+                    ? 'This payment requires operator reconciliation.'
+                    : 'Account has not confirmed payment completion.'}
+          </Typography>
+        )}
         <Button
           disabled={query.isFetching}
           onClick={() => void query.refetch()}

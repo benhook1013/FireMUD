@@ -57,11 +57,33 @@ public final class HeaderTrustFilter implements WebFilter, Ordered {
 
   private final CidrSet trustedForwardedProxies;
   private final TcpProxyTrustPolicy tcpProxyTrustPolicy;
+  private final boolean isolatedCheckoutLogin;
 
   @Autowired
   public HeaderTrustFilter(
+      GatewayHeaderTrustProperties properties,
+      TcpProxyTrustPolicy tcpProxyTrustPolicy,
+      org.springframework.core.env.Environment environment) {
+    this(
+        properties,
+        tcpProxyTrustPolicy,
+        environment.acceptsProfiles(
+                org.springframework.core.env.Profiles.of("isolated-checkout-receiving"))
+            && environment.getProperty(
+                "firemud.account.checkout-receiving.enabled", Boolean.class, false));
+  }
+
+  public HeaderTrustFilter(
       GatewayHeaderTrustProperties properties, TcpProxyTrustPolicy tcpProxyTrustPolicy) {
+    this(properties, tcpProxyTrustPolicy, false);
+  }
+
+  public HeaderTrustFilter(
+      GatewayHeaderTrustProperties properties,
+      TcpProxyTrustPolicy tcpProxyTrustPolicy,
+      boolean isolatedCheckoutLogin) {
     Objects.requireNonNull(properties);
+    this.isolatedCheckoutLogin = isolatedCheckoutLogin;
     this.tcpProxyTrustPolicy = Objects.requireNonNull(tcpProxyTrustPolicy);
     this.trustedForwardedProxies =
         new CidrSet(properties.getForwardedClientIp().getTrustedProxyCidrs());
@@ -74,7 +96,8 @@ public final class HeaderTrustFilter implements WebFilter, Ordered {
     boolean isGameplayRoute = GameplayRouteClassifier.classify(path).gameplayRoute();
     boolean isSessionRoute = isGameplayRoute || GameplayRouteClassifier.sessionApiRoute(path);
     boolean dedicatedTcpProxyListener = tcpProxyTrustPolicy.isDedicatedListenerRequest(exchange);
-    boolean directAccountLogin = isDirectAccountLogin(exchange, dedicatedTcpProxyListener);
+    boolean directAccountLogin =
+        isolatedCheckoutLogin && isDirectAccountLogin(exchange, dedicatedTcpProxyListener);
     InetAddress remoteAddress =
         directAccountLogin
             ? socketPeerInetAddress(exchange.getRequest())
