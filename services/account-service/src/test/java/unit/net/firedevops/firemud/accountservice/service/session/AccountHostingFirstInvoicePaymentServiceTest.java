@@ -1747,9 +1747,16 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"0, 1, true", "1, 0, true", "1, 1, false"})
+  @CsvSource({
+    "0, 1, true, false",
+    "1, 0, true, false",
+    "1, 1, false, false",
+    "0, 1, true, true",
+    "0, 0, true, true"
+  })
   void secretHandoffRequiresCurrentBearerAndInvoiceAfterDisclosureTransaction(
-      long invoiceExpiryOffset, long bearerExpiryOffset, boolean expired) throws Exception {
+      long invoiceExpiryOffset, long bearerExpiryOffset, boolean expired, boolean databaseRefuses)
+      throws Exception {
     UUID account = UUID.randomUUID(),
         subscription = UUID.randomUUID(),
         requestId = UUID.randomUUID(),
@@ -1795,6 +1802,25 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             })
         .when(payments)
         .validateHandoffAuthorization(dispatch, account, proof);
+    var billingExpired = mock(AccountHostingFirstInvoicePaymentRepository.HandoffExpired.class);
+    var originalBearerExpired =
+        mock(AccountControlUiActorService.OriginalAccountBearerTimeRefused.class);
+    if (databaseRefuses) {
+      doAnswer(
+              call -> {
+                now.set(transactionReturnedAt);
+                throw billingExpired;
+              })
+          .when(payments)
+          .requireUnexpiredHandoff(dispatch);
+      doAnswer(
+              call -> {
+                if (!now.get().isBefore(bearerExpiry)) throw originalBearerExpired;
+                return null;
+              })
+          .when(actors)
+          .requireCurrentOriginalToken(actor);
+    }
     var checkout =
         new AccountHostingFirstInvoicePaymentService(
             actors,
@@ -1811,7 +1837,9 @@ class AccountHostingFirstInvoicePaymentServiceTest {
       var refusal =
           assertThatThrownBy(
               () -> checkout.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple"));
-      if (bearerExpiryOffset == 0) {
+      if (databaseRefuses) {
+        refusal.isSameAs(bearerExpiryOffset == 0 ? originalBearerExpired : billingExpired);
+      } else if (bearerExpiryOffset == 0) {
         refusal.isInstanceOf(VerificationException.class);
       } else {
         refusal
@@ -1832,7 +1860,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         .prepareConfirmation(account, requestId, subscription, 4, "tuple", proof);
     disclosure.verify(actors).requireCurrentOriginalToken(actor);
     disclosure.verify(payments).validateHandoffAuthorization(dispatch, account, proof);
-    disclosure.verify(actors).requireCurrentOriginalToken(actor);
+    disclosure.verify(actors, times(databaseRefuses ? 2 : 1)).requireCurrentOriginalToken(actor);
     assertThat(now.get()).isEqualTo(transactionReturnedAt);
   }
 
