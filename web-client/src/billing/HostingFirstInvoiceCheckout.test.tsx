@@ -290,6 +290,57 @@ describe('owner first-invoice checkout', () => {
     expect(stripe.handleNextAction).not.toHaveBeenCalled();
   });
 
+  it('can reopen status without launching another action while Stripe is outstanding', async () => {
+    const { client, stripe } = setup();
+    stripe.handleNextAction.mockReturnValue(new Promise(() => {}));
+    fireEvent.click(await consent());
+    await waitFor(() => expect(stripe.handleNextAction).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByRole('button', { name: 'Close checkout' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Reopen status' }));
+    await screen.findByText(
+      /Only Account status is available for this invoice/
+    );
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(
+      screen.queryByRole('button', { name: 'Renew exact authorization' })
+    ).toBeNull();
+    const reads = client.read.mock.calls.length;
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Check Account status' })
+    );
+    await waitFor(() => expect(client.read).toHaveBeenCalledTimes(reads + 1));
+    expect(stripe.handleNextAction).toHaveBeenCalledOnce();
+  });
+
+  it('holds a closed confirmation when the same Account attempt rejects stale evidence', async () => {
+    const { client, stripe, setCurrent } = setup();
+    let refuse!: (error: FirstInvoiceError) => void;
+    client.confirm.mockReturnValue(
+      new Promise((_, reject) => {
+        refuse = reject;
+      })
+    );
+    fireEvent.click(await consent());
+    await waitFor(() => expect(client.confirm).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByRole('button', { name: 'Close checkout' }));
+    setCurrent({
+      ...initial,
+      preRowOriginalRequestId: client.confirm.mock.calls[0][2].requestId,
+    });
+    await act(async () => {
+      refuse(new FirstInvoiceError(409));
+    });
+    const reopen = await screen.findByRole<HTMLButtonElement>('button', {
+      name: 'Resume checkout',
+    });
+    await waitFor(() => expect(reopen.disabled).toBe(false));
+    fireEvent.click(reopen);
+    await screen.findByRole('button', { name: 'Renew exact authorization' });
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(client.confirm).toHaveBeenCalledOnce();
+    expect(stripe.handleNextAction).not.toHaveBeenCalled();
+  });
+
   it('uses the same ready Stripe handle while the original confirmation is in flight', async () => {
     const { client, stripe, replaceStripe } = setup();
     const confirmation = deferred<{ status: string; clientSecret: string }>();
@@ -1216,6 +1267,20 @@ describe('Stripe.js checkout availability', () => {
     await vi.advanceTimersByTimeAsync(10_000);
     await failure;
     late.resolve(null);
+    await expect(loading).rejects.toThrow(
+      'Stripe authentication took too long to load.'
+    );
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('refuses a loader result already past its elapsed cutoff before the timer callback', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const elapsed = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const late = deferred<Stripe | null>();
+    vi.mocked(loadStripe).mockReturnValueOnce(late.promise);
+    const loading = loadHostingStripe('pk_test_checkout');
+    elapsed.mockReturnValue(10_001);
+    late.resolve({ handleNextAction: vi.fn() } as unknown as Stripe);
     await expect(loading).rejects.toThrow(
       'Stripe authentication took too long to load.'
     );

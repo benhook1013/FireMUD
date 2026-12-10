@@ -54,6 +54,7 @@ export default function HostingFirstInvoiceCheckout({
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState(false);
+  const [stripeActionPending, setStripeActionPending] = useState(false);
   const [dispatchedOperation, setDispatchedOperation] = useState<Pick<
     Attempt,
     'invoice' | 'requestId'
@@ -69,6 +70,7 @@ export default function HostingFirstInvoiceCheckout({
   const attempt = useRef<Attempt | null>(null);
   const locked = useRef(false);
   const operation = useRef(0);
+  const closedOperation = useRef<number | null>(null);
   const mounted = useRef(true);
   const currentStripe = useRef({ context: stripeContext, stripe });
 
@@ -112,6 +114,7 @@ export default function HostingFirstInvoiceCheckout({
     refetchInterval: (current) =>
       current.state.data?.state === 'RECONCILING' ||
       (current.state.data?.state === 'AWAITING_PAYMENT' &&
+        now < Date.parse(current.state.data.expiresAt) &&
         (pending ||
           (!closed &&
             (current.state.data?.confirmationRequestId ||
@@ -158,6 +161,7 @@ export default function HostingFirstInvoiceCheckout({
 
   // Reload never authorizes provider work. Renewal requires a separate explicit owner action.
   const readOnlyRecovery =
+    stripeActionPending ||
     held ||
     Boolean(
       (invoice?.confirmationRequestId || preRowOriginal) &&
@@ -174,6 +178,7 @@ export default function HostingFirstInvoiceCheckout({
   );
   const canRenewAuthorization = Boolean(
     !statusOnly &&
+    !stripeActionPending &&
     !expired &&
     paymentAvailable &&
     awaitingPayment &&
@@ -207,6 +212,7 @@ export default function HostingFirstInvoiceCheckout({
   }
 
   function close() {
+    if (locked.current) closedOperation.current = operation.current;
     operation.current += 1;
     setClosed(true);
     setSecret('');
@@ -237,6 +243,7 @@ export default function HostingFirstInvoiceCheckout({
     const submittedStripe = currentStripe.current;
     const credentials = { email, secret };
     let awaitingReauthentication = false;
+    let submittedAttempt: Attempt | null = null;
     setSecret('');
     setMessage('Checking the current Account invoice before confirmation.');
 
@@ -358,24 +365,30 @@ export default function HostingFirstInvoiceCheckout({
           'Verifying your primary authentication for this exact charge.'
         );
         awaitingReauthentication = true;
-        const proof = await client.reauthenticate(subscriptionId, {
-          requestId: retained.reauthenticationRequestId,
-          confirmationRequestId:
-            retained.authorizationRequestId ?? retained.requestId,
-          billingBinding: {
-            originalRequestId: retained.requestId,
-            expectedRowVersion: retained.invoice.expectedRowVersion,
-            expectedAuthorizationVersion: retained.invoice.authorizationVersion,
-            acceptedTupleDigest: retained.invoice.tupleDigest,
-            invoiceExpiresAt: retained.invoice.expiresAt,
-            authorizationPurpose: !retained.authorizationRequestId
-              ? 'INITIAL_CONFIRMATION'
-              : retained.invoice.authorizationVersion === 0
-                ? 'PRE_ROW_RENEWAL'
-                : 'FOLLOWUP_RENEWAL',
-          },
-          ...credentials,
-        });
+        const proof = await client
+          .reauthenticate(subscriptionId, {
+            requestId: retained.reauthenticationRequestId,
+            confirmationRequestId:
+              retained.authorizationRequestId ?? retained.requestId,
+            billingBinding: {
+              originalRequestId: retained.requestId,
+              expectedRowVersion: retained.invoice.expectedRowVersion,
+              expectedAuthorizationVersion:
+                retained.invoice.authorizationVersion,
+              acceptedTupleDigest: retained.invoice.tupleDigest,
+              invoiceExpiresAt: retained.invoice.expiresAt,
+              authorizationPurpose: !retained.authorizationRequestId
+                ? 'INITIAL_CONFIRMATION'
+                : retained.invoice.authorizationVersion === 0
+                  ? 'PRE_ROW_RENEWAL'
+                  : 'FOLLOWUP_RENEWAL',
+            },
+            ...credentials,
+          })
+          .finally(() => {
+            credentials.email = '';
+            credentials.secret = '';
+          });
         awaitingReauthentication = false;
         if (attempt.current !== retained) return;
         retained = { ...retained, evidenceId: proof.evidenceId };
@@ -400,9 +413,12 @@ export default function HostingFirstInvoiceCheckout({
         return;
       }
       const evidenceId = retained.evidenceId;
+      credentials.email = '';
+      credentials.secret = '';
       if (!evidenceId) return;
       retained = { ...retained, dispatched: true };
       attempt.current = retained;
+      submittedAttempt = retained;
       setDispatchedOperation({
         invoice: retained.invoice,
         requestId: retained.requestId,
@@ -482,6 +498,7 @@ export default function HostingFirstInvoiceCheckout({
           'Complete the Stripe authentication prompt for this invoice.'
         );
         // The server already confirmed this exact intent. Never confirm/create another.
+        setStripeActionPending(true);
         const result = await loadedStripe.handleNextAction({
           clientSecret: handoff.clientSecret,
         });
@@ -498,7 +515,15 @@ export default function HostingFirstInvoiceCheckout({
       }
       await query.refetch();
     } catch (error) {
-      if (!active()) return;
+      const staleEvidenceRefusal =
+        error instanceof FirstInvoiceError && [409, 410].includes(error.status);
+      const refusalAfterClose =
+        staleEvidenceRefusal &&
+        mounted.current &&
+        closedOperation.current === currentOperation &&
+        submittedAttempt !== null &&
+        attempt.current === submittedAttempt;
+      if (!active() && !refusalAfterClose) return;
       if (
         error instanceof FirstInvoiceError &&
         [401, 403].includes(error.status)
@@ -506,6 +531,7 @@ export default function HostingFirstInvoiceCheckout({
         setAccepted(null);
         if (attempt.current?.dispatched) setHeld(true);
         if (error.code === 'AUTH_INVALID_CREDENTIALS') {
+          setUnresolvedReauthentication(null);
           const failedAttempt = attempt.current;
           if (
             failedAttempt &&
@@ -541,7 +567,10 @@ export default function HostingFirstInvoiceCheckout({
         setAccepted(null);
         const failedAttempt = attempt.current;
         if (failedAttempt?.dispatched) {
+          attempt.current = { ...failedAttempt, evidenceId: undefined };
           setHeld(true);
+          setRenewing(false);
+          setEvidenceReady(false);
         } else if (
           error.status === 409 &&
           failedAttempt?.authorizationRequestId
@@ -578,6 +607,7 @@ export default function HostingFirstInvoiceCheckout({
       credentials.email = '';
       credentials.secret = '';
       locked.current = false;
+      setStripeActionPending(false);
       setBusy(false);
     }
   }
@@ -613,8 +643,19 @@ export default function HostingFirstInvoiceCheckout({
         >
           Check Account status
         </Button>
-        <Button disabled={busy} onClick={() => setClosed(false)}>
-          Resume checkout
+        <Button
+          disabled={busy && !stripeActionPending}
+          onClick={() => {
+            if (stripeActionPending) {
+              setHeld(true);
+              setRenewing(false);
+              setEvidenceReady(false);
+              setAccepted(null);
+            }
+            setClosed(false);
+          }}
+        >
+          {stripeActionPending ? 'Reopen status' : 'Resume checkout'}
         </Button>
       </Stack>
     );
@@ -691,7 +732,7 @@ export default function HostingFirstInvoiceCheckout({
                 )}
                 {readOnlyRecovery ? (
                   <Alert severity="warning">
-                    {statusOnly || expired ? (
+                    {statusOnly || stripeActionPending || expired ? (
                       <>
                         Only Account status is available for this invoice.
                         Authorization cannot be renewed.

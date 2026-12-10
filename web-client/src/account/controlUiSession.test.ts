@@ -369,6 +369,41 @@ describe('memory-only control-ui session owner', () => {
     expect(store.getSession()).toBeNull();
   });
 
+  it('preserves the session if a reauthentication denial body is lost', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        new ReadableStream({
+          start: (stream) =>
+            stream.error(new Error('fixture stream interruption')),
+        }),
+        {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        }
+      )
+    );
+    const store = makeStore({ fetchImpl });
+    const session = await store.signIn(loginApi(), {
+      email: 'owner@example.com',
+      secret: 'fixture',
+    });
+    const url = new URL(
+      `/api/account/billing/hosting/subscriptions/${subscriptionId}/first-invoice/reauthenticate`,
+      origin
+    );
+    await expect(
+      store.authenticatedRequest(url, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: '{}',
+      })
+    ).rejects.toMatchObject({ code: 'REQUEST_FAILED' });
+    expect(store.getSession()).toEqual(session);
+  });
+
   it('does not treat a credential code on an owner read as a reauthentication denial', async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
       new Response(
@@ -612,13 +647,13 @@ describe('memory-only control-ui session owner', () => {
     const submit = () => store.signIn({ login }, { email, secret: '012345' });
     await expect(submit()).rejects.toMatchObject({ status: 0 });
     wall += 600_000;
-    elapsed = 59_999;
+    elapsed = 58_999;
     expect(store.canRetrySignIn(email)).toBe(true);
     const retry = submit();
     const refused = expect(retry).rejects.toMatchObject({
       code: 'LOGIN_RECOVERY_EXPIRED',
     });
-    elapsed = 60_001;
+    elapsed = 59_001;
     retryReply.resolve(undefined);
     await refused;
     expect(login.mock.calls[1][0].requestId).toBe(
@@ -640,14 +675,24 @@ describe('memory-only control-ui session owner', () => {
     const login = vi
       .fn<AccountControlUiApi['login']>()
       .mockRejectedValue(new AccountControlUiApiError(0));
-    const api = { login };
+    const sent: AccountControlUiLoginRequest[] = [];
+    const api = {
+      login: (request: AccountControlUiLoginRequest, signal?: AbortSignal) => {
+        sent.push({ ...request });
+        return login(request, signal);
+      },
+    };
     const email = 'owner@example.com';
     const submit = () => store.signIn(api, { email, secret: '012345' });
 
     await expect(submit()).rejects.toMatchObject({ status: 0 });
-    vi.advanceTimersByTime(59_999);
+    vi.advanceTimersByTime(58_999);
     await expect(submit()).rejects.toMatchObject({ status: 0 });
-    expect(login.mock.calls[1][0]).toEqual(login.mock.calls[0][0]);
+    expect(sent[1]).toEqual(sent[0]);
+    expect(sent[1].secret).toBe('012345');
+    expect(login.mock.calls.every(([request]) => request.secret === '')).toBe(
+      true
+    );
 
     vi.advanceTimersByTime(1);
     expect(store.canRetrySignIn(email)).toBe(false);
@@ -671,7 +716,13 @@ describe('memory-only control-ui session owner', () => {
       .fn<AccountControlUiApi['login']>()
       .mockRejectedValueOnce(new AccountControlUiApiError(0))
       .mockResolvedValue(successfulLogin());
-    const api = { login };
+    const sent: AccountControlUiLoginRequest[] = [];
+    const api = {
+      login: (request: AccountControlUiLoginRequest, signal?: AbortSignal) => {
+        sent.push({ ...request });
+        return login(request, signal);
+      },
+    };
     const email = 'owner@example.com';
     const submit = () => store.signIn(api, { email, secret: '012345' });
 
@@ -686,7 +737,11 @@ describe('memory-only control-ui session owner', () => {
     } else {
       login.mockRejectedValueOnce(new AccountControlUiApiError(401));
       await expect(submit()).rejects.toMatchObject({ status: 401 });
-      expect(login.mock.calls[1][0]).toEqual(login.mock.calls[0][0]);
+      expect(sent[1]).toEqual(sent[0]);
+      expect(sent[1].secret).toBe('012345');
+      expect(login.mock.calls.every(([request]) => request.secret === '')).toBe(
+        true
+      );
     }
 
     expect(store.canRetrySignIn(email)).toBe(false);
@@ -713,7 +768,11 @@ describe('memory-only control-ui session owner', () => {
     });
     try {
       await expect(
-        store.signIn({ login }, credentials, true)
+        store.signIn(
+          { login },
+          credentials,
+          store.getLoginRecoveryRequestId(credentials.email)
+        )
       ).rejects.toMatchObject({ code: 'SESSION_REPLACED' });
       expect(login).toHaveBeenCalledOnce();
     } finally {
@@ -734,7 +793,7 @@ describe('memory-only control-ui session owner', () => {
     const submit = () => store.signIn(api, { email, secret: '012345' });
 
     await expect(submit()).rejects.toMatchObject({ status: 0 });
-    vi.advanceTimersByTime(59_999);
+    vi.advanceTimersByTime(58_999);
     await expect(submit()).rejects.toMatchObject({ status: 409 });
     expect(store.canRetrySignIn(email)).toBe(true);
     expect(login.mock.calls[1][0].requestId).toBe(
