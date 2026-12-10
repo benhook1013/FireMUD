@@ -623,10 +623,12 @@ paths:
       description: >-
         Requires an Account-scoped control-ui bearer issued by the isolated Gateway Account login,
         not a tenant-scoped bearer. Exact explicit consent grants one durable existing-intent command.
-        An exact retry reconciles read-only only while the invoice remains eligible and awaiting
-        payment and the billing proof is current. It never resends the provider command or creates
-        another payment. An expired-proof refusal or an invoice already committed by signed
-        fulfillment can return 409; read the retained first-invoice status with GET for the outcome.
+        An exact retry with current proof for an eligible invoice awaiting payment can complete
+        the original consent and claim the first provider confirmation for the existing intent
+        if not already claimed. Once claimed, exact replay only reconciles read-only: it never
+        resends the provider command or creates another payment. An expired-proof refusal or an
+        invoice already committed by signed fulfillment can return 409; read the retained
+        first-invoice status with GET for the outcome.
         If eligible, renew authorization for the original operation with fresh proof and unchanged
         consent.
       requestBody:

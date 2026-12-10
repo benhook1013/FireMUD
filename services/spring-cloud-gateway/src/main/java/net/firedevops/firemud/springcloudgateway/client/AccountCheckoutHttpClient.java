@@ -303,6 +303,21 @@ public final class AccountCheckoutHttpClient {
     if (expected == null) return empty;
     try {
       JsonNode root = ERROR_JSON.readTree(body);
+      if (root != null
+          && HttpMethod.POST.equals(method)
+          && path.endsWith("/reauthenticate")
+          && upstreamStatus.value() == 401
+          && "ERROR".equals(root.path("status").textValue())) {
+        String code = root.path("error").path("code").textValue();
+        if ("AUTH_INVALID_CREDENTIALS".equals(code) || "INVALID_CREDENTIALS".equals(code)) {
+          byte[] safeBody =
+              ("{\"status\":\"ERROR\",\"error\":{\"code\":\""
+                      + code
+                      + "\",\"message\":\"Invalid credentials\"}}")
+                  .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+          return new ForwardedResponse(safeStatus, MediaType.APPLICATION_JSON_VALUE, safeBody);
+        }
+      }
       if (root == null
           || !root.isObject()
           || root.size() != 1
