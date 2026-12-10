@@ -195,7 +195,12 @@ public final class AccountCheckoutHttpClient {
       var empty = new ForwardedResponse(safeStatus, null, new byte[0]);
       return responseBody
           .map(body -> closedErrorResponse(method, path, status, safeStatus, headers, body))
-          .onErrorReturn(empty)
+          .onErrorReturn(
+              HttpMethod.POST.equals(method)
+                      && path.endsWith("/reauthenticate")
+                      && status.value() == HttpStatus.UNAUTHORIZED.value()
+                  ? ForwardedResponse.gatewayError()
+                  : empty)
           .defaultIfEmpty(empty);
     }
     String contentType = oneHeader(headers, HttpHeaders.CONTENT_TYPE);
