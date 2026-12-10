@@ -42,6 +42,11 @@ paths:
     post:
       operationId: authenticateAccountControlUi
       x-runtime-status: isolated_only_default_off
+      servers:
+        - url: https://{isolatedHost}
+          description: Configured isolated fixture Gateway; not the production API.
+          variables:
+            isolatedHost: {default: localhost, description: Replace with the actual isolated Gateway TLS host and port.}
       summary: Authenticate an Account through the verified mTLS Account receiver
       description: Explicit isolated HTTPS receiving only. No automatic retries. Exact request/context identities bind the durable Account issuance.
       security: []
@@ -57,7 +62,7 @@ paths:
                 requestId: {type: string, format: uuid}
                 callerContextId: {type: string, format: uuid}
                 email: {type: string, maxLength: 254}
-                secret: {type: string, maxLength: 1024, writeOnly: true}
+                secret: {type: string, minLength: 1, maxLength: 1024, writeOnly: true}
       responses:
         '200':
           description: No-store Account identity and memory-only control-ui credential
@@ -96,6 +101,11 @@ paths:
       operationId: getAccountHostingFirstInvoice
       summary: Read the exact first-invoice checkout state
       x-runtime-status: isolated_only_default_off
+      servers:
+        - url: https://{isolatedHost}
+          description: Configured isolated fixture Gateway; not the production API.
+          variables:
+            isolatedHost: {default: localhost, description: Replace with the actual isolated Gateway TLS host and port.}
       description: Exact HTTPS Account billing-owner operation. Passes only the necessary authenticated request over verified TLS without retry; Account owns the charge tuple, reauthentication, consent and result.
       responses:
         '200': {description: No-store Account owner result under the Account first-invoice API contract}
@@ -117,6 +127,11 @@ paths:
       operationId: reauthenticateAccountHostingFirstInvoice
       summary: Reauthenticate the first-invoice billing owner
       x-runtime-status: isolated_only_default_off
+      servers:
+        - url: https://{isolatedHost}
+          description: Configured isolated fixture Gateway; not the production API.
+          variables:
+            isolatedHost: {default: localhost, description: Replace with the actual isolated Gateway TLS host and port.}
       description: Exact HTTPS Account billing-owner operation. Passes only the necessary authenticated request over verified TLS without retry; Account owns the charge tuple, reauthentication, consent and result. Account validates the typed billingBinding against the retained invoice and authorization attempt.
       requestBody:
         required: true
@@ -164,6 +179,11 @@ paths:
       operationId: confirmAccountHostingFirstInvoice
       summary: Confirm the original first-invoice payment
       x-runtime-status: isolated_only_default_off
+      servers:
+        - url: https://{isolatedHost}
+          description: Configured isolated fixture Gateway; not the production API.
+          variables:
+            isolatedHost: {default: localhost, description: Replace with the actual isolated Gateway TLS host and port.}
       description: Exact HTTPS Account billing-owner operation. Passes only the necessary authenticated request over verified TLS without retry; Account owns the charge tuple, reauthentication, consent and result.
       requestBody:
         required: true
@@ -200,6 +220,11 @@ paths:
       operationId: renewAccountHostingFirstInvoice
       summary: Renew authorization for the original first-invoice checkout
       x-runtime-status: isolated_only_default_off
+      servers:
+        - url: https://{isolatedHost}
+          description: Configured isolated fixture Gateway; not the production API.
+          variables:
+            isolatedHost: {default: localhost, description: Replace with the actual isolated Gateway TLS host and port.}
       description: Exact HTTPS Account billing-owner operation. Passes only the necessary authenticated request over verified TLS without retry; Account owns the charge tuple, reauthentication, consent and result.
       requestBody:
         required: true
@@ -233,6 +258,11 @@ paths:
       operationId: receiveAccountHostingFirstInvoiceSignedEvent
       summary: Forward an exact raw provider-signed first-invoice event
       x-runtime-status: isolated_only_default_off
+      servers:
+        - url: https://{isolatedHost}
+          description: Configured isolated fixture Gateway; not the production API.
+          variables:
+            isolatedHost: {default: localhost, description: Replace with the actual isolated Gateway TLS host and port.}
       security: []
       description: Separately authenticated exact-byte provider signed event, at most 256 KiB. Forwards one signature header over verified HTTPS without retry or redirects.
       parameters:
@@ -256,8 +286,8 @@ paths:
               additionalProperties: true
       responses:
         '200': {description: No-store Account completion state}
-        '400': {description: Invalid signed event}
-        '401': {description: Account rejected provider-event authentication}
+        '400': {description: Invalid signed event or provider signature}
+        '401': {description: Account refused transport authentication}
         '408': {description: Gateway did not receive the complete request body within five seconds}
         '409': {description: Account could not accept this event against retained state}
         '413': {description: Request exceeds the webhook body limit}
