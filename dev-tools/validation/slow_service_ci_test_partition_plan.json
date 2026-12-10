@@ -1565,6 +1565,14 @@
               "partition": 3,
               "weight_seconds": 48.6140666148708
             },
+            "net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 537.353
+            },
+            "net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 366.448
+            },
             "net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest": {
               "partition": 4,
               "weight_seconds": 0.3065134147941114
@@ -1572,6 +1580,14 @@
             "net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest": {
               "partition": 3,
               "weight_seconds": 118.43054930529631
+            },
+            "net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewRegionHandoffIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 474.721
+            },
+            "net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 541.53
             },
             "net.firedevops.firemud.gamesession.repository.CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest": {
               "partition": 3,
@@ -1592,6 +1608,14 @@
             "net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest": {
               "partition": 4,
               "weight_seconds": 2.580946855418891
+            },
+            "net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 1086.714
+            },
+            "net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionTransferSerializationIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 627.327
             },
             "net.firedevops.firemud.gamesession.repository.CanonicalGameplayRosterReferencePostgresIntegrationTest": {
               "partition": 4,
@@ -3676,6 +3700,16 @@
       "source_assessment": "R1308-independent-runner-partition-assessment",
       "source_head": "38c0da4fe656c07dad184838d8dcadf370a382c3",
       "source_option": 2,
+      "handoff_suite_placement": {
+        "artifact_id": 16317489664,
+        "artifact_partition": 2,
+        "run_id": 48363117557,
+        "run_attempt": 1,
+        "source_head": "e65e34f2189f7931eb5e4417b201dbd214837c29",
+        "workflow_sha": "acf30b4711eea309766f88d2b5b38eade9280c94",
+        "held_out_run_ids": [48078455088, 48349616317, 48446833273, 48446833687],
+        "weight_method": "Hosted JUnit elapsed seconds for the six previously unweighted outer integration classes. Whole-class placement uses observed shard completion times and the measured integration-task to JUnit elapsed ratio. The hosted weights precede fixture consolidation and the replay gives it no savings credit. Other recorded weights and deterministic fallback are retained."
+      },
       "timing_updates": [
         {
           "class": "integration.net.firedevops.firemud.gamesession.repository.GameSessionInitialPlaytestLifecyclePostgresIntegrationTest",
