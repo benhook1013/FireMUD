@@ -4180,6 +4180,28 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             + "FROM subscription_first_invoice_late_paid_conflicts conflict WHERE subscription_id = ?";
     var retainedConflict =
         one(c, conflictQuery, checkout.invoice().subscriptionId()).get(0, String.class);
+    var expiredLink =
+        checkout.signWebhookPayload(signed.payload().replace("evt_", "evt_expired_link_"));
+    var expiredEvent = checkout.verifier().verify(expiredLink.payload(), expiredLink.signature());
+    in(c, () -> new StripeEventInboxRepository(c.dsl()).retainOrReplay(expiredEvent));
+    var expiringObservation = checkout.provider().observe(checkout.invoice());
+    Instant beforeLinkExpiry = f.clock().instant();
+    f.clock().advanceToAtLeast(expiringObservation.readStartedAt().plusSeconds(20));
+    try {
+      assertThatThrownBy(() ->
+              in(
+                  c,
+                  () -> checkout.payments().retainSignedOutcome(expiredEvent, expiringObservation)))
+          .isInstanceOf(
+              AccountHostingFirstInvoicePaymentRepository.LatePaidReplayObservationUnavailable
+                  .class);
+    } finally {
+      f.clock().advance(Duration.between(f.clock().instant(), beforeLinkExpiry));
+    }
+    assertThat(count(c, "subscription_first_invoice_late_paid_event_replays")).isZero();
+    assertThat(one(c, conflictQuery, checkout.invoice().subscriptionId()).get(0, String.class))
+        .isEqualTo(retainedConflict);
+
     var distinctSuccess =
         checkout.signWebhookPayload(signed.payload().replace("evt_", "evt_second_success_"));
     var linked = checkout.verifier().verify(distinctSuccess.payload(), distinctSuccess.signature());
