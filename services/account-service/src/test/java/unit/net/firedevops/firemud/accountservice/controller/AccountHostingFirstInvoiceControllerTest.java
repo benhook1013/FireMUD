@@ -252,6 +252,18 @@ class AccountHostingFirstInvoiceControllerTest {
   }
 
   @Test
+  void consentDecoderRejectsDuplicateMembersAndKeepsLiteralConsent() {
+    var mapper = new tools.jackson.databind.ObjectMapper();
+    var type = AccountHostingFirstInvoiceController.ConfirmationRequest.class;
+    assertThat(mapper.readValue("{\"acceptCharge\":true}", type).acceptCharge()).isTrue();
+    assertThat(mapper.readValue("{\"acceptCharge\":false}", type).acceptCharge()).isFalse();
+    assertThatThrownBy(
+            () -> mapper.readValue("{\"acceptCharge\":false,\"acceptCharge\":false}", type))
+        .isInstanceOf(tools.jackson.core.JacksonException.class)
+        .hasMessageContaining("acceptCharge");
+  }
+
+  @Test
   void exactChargeConsentIsRequiredBeforeProviderWork() {
     var service = mock(AccountHostingFirstInvoicePaymentService.class);
     var controller = new AccountHostingFirstInvoiceController(service);

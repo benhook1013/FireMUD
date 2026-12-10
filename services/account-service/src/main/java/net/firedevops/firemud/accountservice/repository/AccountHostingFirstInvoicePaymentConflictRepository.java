@@ -277,21 +277,36 @@ final class AccountHostingFirstInvoicePaymentConflictRepository {
       if (candidate != null) {
         // Recheck the same payment observation at the new-link statement after intake
         // and conflict matching. An exact retained link still replays without fresh evidence.
-        dsl.execute(
-            """
-            WITH observation_clock AS MATERIALIZED (SELECT clock_timestamp() AS checked_at)
-            INSERT INTO subscription_first_invoice_late_paid_event_replays
-                (provider_event_id, subscription_id, event_payload_digest)
-            SELECT ?::text, ?::uuid, ?::text FROM observation_clock
-              WHERE checked_at >= ?::timestamptz AND checked_at < ?::timestamptz
-            ON CONFLICT (provider_event_id) DO NOTHING
-            """,
-            intake.providerEventId(),
-            invoice.subscriptionId(),
-            intake.payloadSha256(),
-            utcMicros(observed.observedAt()),
-            utcMicros(observed.readStartedAt().plusSeconds(20)));
-        if (!candidate.requestId().equals(retainedConflictRequestId(verified))) throw refused();
+        boolean observationUsable =
+            Boolean.TRUE.equals(
+                dsl.fetchOne(
+                        """
+                        WITH observation_clock AS MATERIALIZED (
+                          SELECT clock_timestamp() AS checked_at
+                        ), usable AS (
+                          SELECT checked_at >= ?::timestamptz AND checked_at < ?::timestamptz AS valid
+                          FROM observation_clock
+                        ), linked AS (
+                          INSERT INTO subscription_first_invoice_late_paid_event_replays
+                              (provider_event_id, subscription_id, event_payload_digest)
+                          SELECT ?::text, ?::uuid, ?::text FROM usable WHERE valid
+                          ON CONFLICT (provider_event_id) DO NOTHING
+                        )
+                        SELECT valid FROM usable
+                        """,
+                        utcMicros(observed.observedAt()),
+                        utcMicros(observed.readStartedAt().plusSeconds(20)),
+                        intake.providerEventId(),
+                        invoice.subscriptionId(),
+                        intake.payloadSha256())
+                    .get(0, Boolean.class));
+        UUID retainedRequestId = retainedConflictRequestId(verified);
+        if (!candidate.requestId().equals(retainedRequestId)) {
+          if (retainedRequestId == null && !observationUsable) {
+            throw new AccountHostingFirstInvoicePaymentRepository.LatePaidReplayObservationUnavailable();
+          }
+          throw refused();
+        }
         return candidate.requestId();
       }
       inserted =

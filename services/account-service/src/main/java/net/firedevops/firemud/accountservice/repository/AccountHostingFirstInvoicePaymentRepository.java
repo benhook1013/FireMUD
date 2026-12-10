@@ -1446,7 +1446,9 @@ public final class AccountHostingFirstInvoicePaymentRepository {
               WHERE completed.subscription_id = invoice.subscription_id
             )
             AND (consent.request_id IS NULL OR intake.received_at < consent.consented_at
-              OR intake.provider_created_at_epoch_seconds <= floor(EXTRACT(EPOCH FROM consent.consented_at)))
+              OR intake.provider_created_at_epoch_seconds <= floor(EXTRACT(EPOCH FROM consent.consented_at))
+              OR btrim((payment.intent->'amount')::text, E' \t\r\n') IS DISTINCT FROM invoice.amount::text
+              OR btrim((payment.intent->'amount_received')::text, E' \t\r\n') IS DISTINCT FROM invoice.amount::text)
             """
             : """
             AND consent.request_id = ?
@@ -1554,11 +1556,10 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       return null;
     }
     var invoice = Objects.requireNonNull(find(subscriptionId));
-    if (verified.eventCreatedAtEpochSeconds() < instant(row, "captured_at").getEpochSecond()) {
-      return null;
-    }
-    requireSignedTuple(verified, instant(row, "captured_at"), invoice);
+    requireSignedTuple(verified, invoice);
     var intake = new StripeEventInboxRepository(dsl).retainOrReplay(verified);
+    // Operator-only custody uses the local inbox clock, not the provider event clock.
+    if (intake.receivedAt().isBefore(instant(row, "captured_at"))) return null;
     dsl.execute(
         "INSERT INTO subscription_first_invoice_unconsented_paid_events (provider_event_id,"
             + " subscription_id, creation_request_id, tuple_digest, event_payload_digest) VALUES"
@@ -1724,6 +1725,14 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       Record authorization,
       AccountHostingFirstInvoicePayment invoice,
       AccountSubscriptionCreationRecord creation) {}
+
+  public static final class LatePaidReplayObservationUnavailable extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    LatePaidReplayObservationUnavailable() {
+      super("The original signed observation is outside the late-payment replay link window");
+    }
+  }
 
   public static final class UnconsentedObservationExpired extends IllegalStateException {
     private static final long serialVersionUID = 1L;
