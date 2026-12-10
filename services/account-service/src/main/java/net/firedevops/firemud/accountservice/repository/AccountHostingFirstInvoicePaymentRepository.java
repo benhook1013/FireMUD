@@ -1212,7 +1212,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     validateHandoffAuthorization(dispatch, actor, evidence);
     intents.lockForFirstInvoiceCommand(
         dispatch.invoice().creationRequestId(), dispatch.expectedRowVersion());
-    requireNoRetainedSignedSuccess(dispatch.invoice());
+    requireNoRetainedSignedSuccess(dispatch.invoice(), Objects.requireNonNull(bearerExpiresAt));
     Instant authorizedAt = requireClaimTransportAvailable(dispatch, claim, actor, transportBudget);
     if (!authorizedAt.isBefore(bearerExpiresAt)) throw new VerificationException();
     if (!authorizedAt.plus(transportBudget).isBefore(bearerExpiresAt)) {

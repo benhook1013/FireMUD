@@ -443,6 +443,10 @@ public final class AccountControlUiOriginalOrderFixture implements AutoCloseable
     return originalCreator;
   }
 
+  void runIssuanceRevocationMaintenance() {
+    issuance.retryDurableRevocation();
+  }
+
   /** Same-package proof reuse; returns only an actual owner-issued and authenticated credential. */
   IssuedCreator issueCreator() {
     var environment = f.terms.captureCurrentEnvironmentBoundary();

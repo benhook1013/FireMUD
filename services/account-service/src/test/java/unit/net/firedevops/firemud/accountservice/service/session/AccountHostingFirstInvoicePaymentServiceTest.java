@@ -1250,9 +1250,10 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
+  @CsvSource({"false, false", "true, false", "false, true"})
   void renewedProofIsConsumedForItsOwnIdentityAndClaimRechecksCurrentOwnerAfterProviderReads(
-      boolean bearerExpiresDuringProviderRead) throws Exception {
+      boolean bearerExpiresDuringProviderRead, boolean bearerExpiresBeforeResponse)
+      throws Exception {
     UUID account = UUID.randomUUID(),
         original = UUID.randomUUID(),
         authorization = UUID.randomUUID(),
@@ -1272,6 +1273,12 @@ class AccountHostingFirstInvoicePaymentServiceTest {
               action = call.getArgument(1);
           return action.apply(actor);
         });
+    if (bearerExpiresBeforeResponse) {
+      org.mockito.Mockito.doNothing()
+          .doThrow(mock(AccountControlUiActorService.OriginalAccountBearerTimeRefused.class))
+          .when(actors)
+          .requireCurrentOriginalToken(actor);
+    }
     var proof = mock(AccountRecentReauthenticationEvidence.class);
     when(proof.billingContext())
         .thenReturn(mock(AccountRecentReauthenticationEvidence.BillingContext.class));
@@ -1310,6 +1317,12 @@ class AccountHostingFirstInvoicePaymentServiceTest {
                   "bearer", subscription, original, authorization, 3, 1, evidenceId, "tuple"))
           .isSameAs(bearerRefusal);
       verify(payments, never()).claimCommand(any(), any(), any(), any());
+    } else if (bearerExpiresBeforeResponse) {
+      assertThatThrownBy(() ->
+              service.renew(
+                  "bearer", subscription, original, authorization, 3, 1, evidenceId, "tuple"))
+          .isInstanceOf(VerificationException.class);
+      verify(payments).claimCommand(dispatch, account, transportBudget, bearerExpiry);
     } else {
       var result =
           service.renew("bearer", subscription, original, authorization, 3, 1, evidenceId, "tuple");
@@ -1333,6 +1346,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   @ValueSource(
       strings = {
         "success",
+        "bearer expired after retention",
         "delayed success",
         "clock wait exhausted",
         "resampled success",
@@ -1355,6 +1369,13 @@ class AccountHostingFirstInvoicePaymentServiceTest {
               action = call.getArgument(1);
           return action.apply(actor);
         });
+    boolean bearerExpired = "bearer expired after retention".equals(retentionOutcome);
+    if (bearerExpired) {
+      org.mockito.Mockito.doNothing()
+          .doThrow(mock(AccountControlUiActorService.OriginalAccountBearerTimeRefused.class))
+          .when(actors)
+          .requireCurrentOriginalToken(actor);
+    }
     var proof = mock(AccountRecentReauthenticationEvidence.class);
     when(proof.billingContext())
         .thenReturn(mock(AccountRecentReauthenticationEvidence.BillingContext.class));
@@ -1438,6 +1459,13 @@ class AccountHostingFirstInvoicePaymentServiceTest {
       assertThatThrownBy(
               () -> service.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple"))
           .isSameAs(observation);
+    } else if (bearerExpired) {
+      assertThatThrownBy(
+              () -> service.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple"))
+          .isInstanceOf(VerificationException.class);
+      var response = inOrder(payments, actors);
+      response.verify(payments).retainNoSendBeforePost(observation);
+      response.verify(actors).requireCurrentOriginalToken(actor);
     } else {
       var handoff = service.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple");
       assertThat(handoff.status()).isEqualTo("AUTHORIZED_NOT_CONFIRMED");
@@ -1579,6 +1607,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
       case "final_bearer_check" ->
           org.mockito.Mockito.doNothing()
               .doThrow(originalRefusal)
+              .doNothing()
               .when(actors)
               .requireCurrentOriginalToken(actor);
       case "authorization" ->
@@ -1686,7 +1715,8 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     if (authorized || "final_bearer_check".equals(refusalPoint)) {
       finalAuthorization.verify(actors).requireCurrentOriginalToken(actor);
     } else {
-      verify(actors).requireCurrentOriginalToken(actor);
+      verify(actors, times(provedClaimExpiry && !preserveAfterNoSend ? 2 : 1))
+          .requireCurrentOriginalToken(actor);
     }
     if (authorized) {
       verify(payments, never())

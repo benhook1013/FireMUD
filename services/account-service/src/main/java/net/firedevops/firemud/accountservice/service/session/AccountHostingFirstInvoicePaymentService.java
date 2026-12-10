@@ -458,6 +458,8 @@ public final class AccountHostingFirstInvoicePaymentService {
           throw new IllegalStateException(
               "Exact current first-invoice owner/payment evidence refused");
         }
+      } else {
+        requireCurrentCheckoutBearer(bearer);
       }
       return handoff;
     } catch (StripeHostingFirstInvoicePaymentClient.ProviderResultExpired expired) {
@@ -480,10 +482,20 @@ public final class AccountHostingFirstInvoicePaymentService {
       var bearerRefusal = concurrentBearerRefusal.get();
       if (bearerRefusal != null) throw bearerRefusal;
       if (retained) {
+        requireCurrentCheckoutBearer(bearer);
         return Handoff.authorizedNotConfirmed();
       }
       throw observation;
     }
+  }
+
+  private void requireCurrentCheckoutBearer(String bearer) {
+    actors.withCurrentAccount(
+        bearer,
+        actor -> {
+          requireCurrentCheckoutBearer(actor);
+          return null;
+        });
   }
 
   private Instant authorizeDispatch(

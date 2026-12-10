@@ -66,6 +66,23 @@ class GatewayRateLimiterConfigTest {
   }
 
   @Test
+  void usesSpringBurstDefaultWhenOmitted() {
+    var raw = Map.of("redis-rate-limiter.replenishRate", "1");
+    var spring =
+        new Binder(new MapConfigurationPropertySource(raw))
+            .bind("redis-rate-limiter", Bindable.of(RedisRateLimiter.Config.class))
+            .get();
+    GatewayProperties properties = new GatewayProperties();
+    FilterDefinition limiter = new FilterDefinition("RequestRateLimiter");
+    limiter.setArgs(raw);
+    properties.setDefaultFilters(List.of(limiter));
+
+    var arguments = GatewayRateLimiterConfig.defaultRequestRateLimiterArguments(properties);
+    assertThat(arguments.burstCapacity()).isEqualTo(spring.getBurstCapacity()).isEqualTo(1L);
+    assertThat(arguments.requestedTokens()).isEqualTo(spring.getRequestedTokens()).isEqualTo(1);
+  }
+
+  @Test
   void preservesConfiguredRequestedTokensWhenPresent() {
     GatewayProperties properties = new GatewayProperties();
     FilterDefinition limiter = limiter("20", "40");

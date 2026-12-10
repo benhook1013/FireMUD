@@ -621,6 +621,7 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
         serviceClock.advance(Duration.ofSeconds(31));
         assertThatThrownBy(fixture::issueCreator)
             .isInstanceOf(AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
+        fixture.runIssuanceRevocationMaintenance();
       }
       assertThat(
               f.dsl

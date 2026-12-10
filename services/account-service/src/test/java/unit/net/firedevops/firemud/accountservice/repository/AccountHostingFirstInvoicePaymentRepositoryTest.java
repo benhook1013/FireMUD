@@ -854,15 +854,17 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {true, false})
-  void retainedSignedSuccessRefusesClaimAndFinalAuthorization(boolean retainedBeforeClaim) {
+  @CsvSource({"true, false", "false, false", "false, true"})
+  void retainedSignedSuccessRefusesClaimAndFinalAuthorization(
+      boolean retainedBeforeClaim, boolean expiredAtFinalAuthorization) {
     var f = new RenewalFixture();
     var dispatch = f.repository.readDispatch(f.renew(), f.invoice.ownerAccountId());
+    var bearerExpiry = RenewalFixture.NOW.plusSeconds(8);
     f.signedSuccessRetained = retainedBeforeClaim;
     if (retainedBeforeClaim) {
       assertThatThrownBy(() ->
               f.repository.claimCommand(
-                  dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET, TEST_BEARER_EXPIRY))
+                  dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET, bearerExpiry))
           .isInstanceOf(IllegalStateException.class)
           .hasMessage("Exact current first-invoice owner/payment evidence refused");
       assertThat(f.commandClaimed).isFalse();
@@ -870,19 +872,26 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     }
     var claim =
         f.repository.claimCommand(
-            dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET, TEST_BEARER_EXPIRY);
+            dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET, bearerExpiry);
     assertThat(claim.takePermission(dispatch)).isTrue();
     f.signedSuccessRetained = true;
-    assertThatThrownBy(() ->
+    if (expiredAtFinalAuthorization) when(f.clock.instant()).thenReturn(bearerExpiry);
+    var refusal =
+        assertThatThrownBy(() ->
             f.repository.authorizeClaimedDispatch(
                 dispatch,
                 claim,
                 f.invoice.ownerAccountId(),
                 f.evidence,
                 COMMAND_BUDGET,
-                TEST_BEARER_EXPIRY))
-        .isInstanceOf(IllegalStateException.class)
-        .hasMessage("Exact current first-invoice owner/payment evidence refused");
+                bearerExpiry));
+    if (expiredAtFinalAuthorization) {
+      refusal.isInstanceOf(VerificationException.class);
+    } else {
+      refusal
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Exact current first-invoice owner/payment evidence refused");
+    }
     assertThat(f.commandClaimed).isTrue();
   }
 

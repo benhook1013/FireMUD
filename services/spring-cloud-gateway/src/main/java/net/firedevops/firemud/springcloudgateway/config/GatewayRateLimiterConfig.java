@@ -62,7 +62,7 @@ public class GatewayRateLimiterConfig {
       }
     }
     int replenishRate = parsePositiveInt(args.get(REPLENISH_RATE));
-    long burstCapacity = parsePositiveLong(args.get(BURST_CAPACITY));
+    long burstCapacity = parsePositiveLong(args.getOrDefault(BURST_CAPACITY, "1"));
     int requestedTokens = parsePositiveInt(args.getOrDefault(REQUESTED_TOKENS, "1"));
     if (burstCapacity < replenishRate
         || requestedTokens > burstCapacity

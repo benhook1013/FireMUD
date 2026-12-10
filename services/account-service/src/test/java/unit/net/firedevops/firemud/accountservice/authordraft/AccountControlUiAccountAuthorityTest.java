@@ -71,7 +71,16 @@ class AccountControlUiAccountAuthorityTest {
     var f = new AccountControlUiAuthorityTest.AccountCaptureContext();
     var source =
         new AccountControlUiAccountAuthority(f.accounts, f.upstream, f.restrictions, f.dsl);
-    assertThatThrownBy(() -> source.captureAccount(f.id)).isInstanceOf(IllegalStateException.class);
-    verifyNoInteractions(f.accounts, f.upstream, f.restrictions);
+    assertThatThrownBy(() -> source.captureAccount(f.id))
+        .isExactlyInstanceOf(AccountControlUiAccountAuthority.AccountAuthorityUnavailable.class);
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    TransactionSynchronizationManager.setCurrentTransactionReadOnly(true);
+    try {
+      assertThatThrownBy(() -> source.captureAccount(f.id))
+          .isExactlyInstanceOf(AccountControlUiAccountAuthority.AccountAuthorityUnavailable.class);
+      verifyNoInteractions(f.accounts, f.upstream, f.restrictions);
+    } finally {
+      TransactionSynchronizationManager.clear();
+    }
   }
 }
