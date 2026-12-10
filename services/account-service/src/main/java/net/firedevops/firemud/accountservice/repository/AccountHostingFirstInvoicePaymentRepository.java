@@ -695,7 +695,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     transaction();
     AccountBillingCustomerRecord.requireUuid(requestId);
     var invoice = requireOwner(subscriptionId, actor);
-    requireCheckoutCurrent(invoice);
+    requireCheckoutCurrentForConsent(invoice);
     requireAwaitingPayment(invoice, expectedVersion);
     if (!invoice.digest().equals(acceptedTupleDigest)
         || !AccountRecentReauthenticationPolicy.BILLING_PURPOSE.equals(reauthentication.purpose())
@@ -782,7 +782,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     AccountBillingCustomerRecord.requireUuid(requestId);
     AccountBillingCustomerRecord.requireUuid(authorizationRequestId);
     var invoice = requireOwner(subscriptionId, actor);
-    requireCheckoutCurrent(invoice);
+    requireCheckoutCurrentForConsent(invoice);
     requireAwaitingPayment(invoice, expectedVersion);
     Record fence = operationFence(subscriptionId, true);
     Record original =
@@ -1334,6 +1334,11 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || !invoice
             .providerSubscriptionId()
             .equals(row.get("provider_subscription_id", String.class))) throw refused();
+  }
+
+  private void requireCheckoutCurrentForConsent(AccountHostingFirstInvoicePayment invoice) {
+    requireCurrentCheckoutPolicy(invoice);
+    if (!now().isBefore(invoice.expiresAt())) throw new BillingTimeExpired();
   }
 
   private AccountSubscriptionCreationRecord requireCheckoutCurrent(

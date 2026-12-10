@@ -1852,11 +1852,26 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
     @Override
     public void close() {
       executor.shutdown();
+      boolean interrupted = false;
       try {
-        if (!executor.awaitTermination(10, TimeUnit.SECONDS)) executor.shutdownNow();
-      } catch (InterruptedException interrupted) {
+        try {
+          if (executor.awaitTermination(10, TimeUnit.SECONDS)) return;
+        } catch (InterruptedException duringGracePeriod) {
+          interrupted = true;
+        }
         executor.shutdownNow();
-        Thread.currentThread().interrupt();
+        try {
+          if (!executor.awaitTermination(10, TimeUnit.SECONDS)) {
+            throw new AssertionError(
+                "HTTPS request workers did not terminate after forced shutdown");
+          }
+        } catch (InterruptedException duringForcedShutdown) {
+          interrupted = true;
+          throw new AssertionError(
+              "Interrupted while joining HTTPS request workers", duringForcedShutdown);
+        }
+      } finally {
+        if (interrupted) Thread.currentThread().interrupt();
       }
     }
   }
