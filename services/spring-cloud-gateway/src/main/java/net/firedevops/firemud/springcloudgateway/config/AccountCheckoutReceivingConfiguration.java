@@ -41,6 +41,7 @@ import reactor.core.publisher.Mono;
 @Import({AccountCheckoutGatewayController.class, GatewayRateLimiterConfig.class})
 public final class AccountCheckoutReceivingConfiguration {
   private static final String PROFILE = "isolated-checkout-receiving";
+  private static final String ENABLED_PROPERTY = "firemud.account.checkout-receiving.enabled";
 
   public AccountCheckoutReceivingConfiguration(
       Environment environment, AccountCheckoutReceivingProperties properties) {
@@ -52,11 +53,20 @@ public final class AccountCheckoutReceivingConfiguration {
       throw new IllegalStateException(
           "Isolated checkout receiving cannot be activated with a production profile");
     }
-    if (properties.isEnabled() && !isolatedProfile) {
+    // Keep the bound setting aligned with ConditionalOnProperty's literal opt-in.
+    String configuredEnabled = environment.getProperty(ENABLED_PROPERTY);
+    boolean canonicalEnabled = "true".equalsIgnoreCase(configuredEnabled);
+    if ((configuredEnabled != null
+            && !canonicalEnabled
+            && !"false".equalsIgnoreCase(configuredEnabled))
+        || properties.isEnabled() != canonicalEnabled) {
+      throw new IllegalStateException("Checkout receiving enabled must be true or false");
+    }
+    if (canonicalEnabled && !isolatedProfile) {
       throw new IllegalStateException(
           "Checkout receiving requires the isolated-checkout-receiving profile");
     }
-    if (properties.isEnabled()) properties.validateEnabledConfiguration();
+    if (canonicalEnabled) properties.validateEnabledConfiguration();
   }
 
   @Bean(destroyMethod = "close")
