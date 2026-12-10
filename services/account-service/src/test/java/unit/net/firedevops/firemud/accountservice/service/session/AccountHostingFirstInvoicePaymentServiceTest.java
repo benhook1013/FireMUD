@@ -1400,6 +1400,8 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     "verification_refused, false",
     "verification_refused, true",
     "verification_unavailable, true",
+    "registry_unavailable, true",
+    "bearer_currentness_refused, true",
     "authorization, false",
     "authorization, true",
     "final_bearer_check, false",
@@ -1419,14 +1421,22 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     var bearerExpiry = Instant.parse("2026-11-10T00:00:00Z");
     when(actor.expiresAt()).thenReturn(bearerExpiry);
     boolean verificationUnavailable = "verification_unavailable".equals(refusalPoint);
+    boolean registryUnavailable = "registry_unavailable".equals(refusalPoint);
+    boolean bearerCurrentnessRefused = "bearer_currentness_refused".equals(refusalPoint);
+    boolean preserveAfterNoSend =
+        verificationUnavailable || registryUnavailable || bearerCurrentnessRefused;
     boolean beforeCallback =
         "before_callback".equals(refusalPoint)
             || "verification_refused".equals(refusalPoint)
-            || verificationUnavailable;
+            || preserveAfterNoSend;
     RuntimeException originalRefusal =
         switch (refusalPoint) {
           case "verification_refused" -> new VerificationException();
           case "verification_unavailable" -> new VerificationUnavailableException();
+          case "registry_unavailable" ->
+              mock(AccountControlUiRegistryReader.RegistryUnavailableException.class);
+          case "bearer_currentness_refused" ->
+              new AccountControlUiActorService.AccountBearerCurrentnessRefused();
           default -> new IllegalStateException("final dispatch authorization refused");
         };
     var actorReads = new java.util.concurrent.atomic.AtomicInteger();
@@ -1477,7 +1487,12 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           return billingRefusalSample;
         });
     switch (refusalPoint) {
-      case "authorized", "before_callback", "verification_refused", "verification_unavailable" -> {}
+      case "authorized",
+          "before_callback",
+          "verification_refused",
+          "verification_unavailable",
+          "registry_unavailable",
+          "bearer_currentness_refused" -> {}
       case "final_bearer_check" ->
           org.mockito.Mockito.doNothing()
               .doThrow(originalRefusal)
@@ -1491,6 +1506,10 @@ class AccountHostingFirstInvoicePaymentServiceTest {
       default -> throw new AssertionError(refusalPoint);
     }
     var handoff = mock(StripeHostingFirstInvoicePaymentClient.Handoff.class);
+    var retainedNoSend = mock(StripeHostingFirstInvoicePaymentClient.ExpiredBeforePost.class);
+    if (preserveAfterNoSend) {
+      when(payments.noSendObservationClockDelay(retainedNoSend)).thenReturn(Duration.ZERO);
+    }
     when(provider.confirm(eq(dispatch), any(), any()))
         .thenAnswer(call -> {
           java.util.function.Supplier<
@@ -1504,7 +1523,13 @@ class AccountHostingFirstInvoicePaymentServiceTest {
               authorizeDispatch = call.getArgument(2);
           var exactClaim = claimCommand.get();
           assertThat(exactClaim).isSameAs(claim);
-          assertThat(authorizeDispatch.apply(exactClaim)).isEqualTo(bearerExpiry);
+          try {
+            assertThat(authorizeDispatch.apply(exactClaim)).isEqualTo(bearerExpiry);
+          } catch (ClaimTransportBudgetRefused refusal) {
+            if (!preserveAfterNoSend) throw refusal;
+            assertThat(refusal).isSameAs(exactRefusal);
+            throw retainedNoSend;
+          }
           return handoff;
         });
 
@@ -1527,7 +1552,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
                   expectedRowVersion,
                   evidenceId,
                   acceptedTupleDigest))
-          .isSameAs(provedClaimExpiry && !verificationUnavailable ? exactRefusal : originalRefusal);
+          .isSameAs(provedClaimExpiry && !preserveAfterNoSend ? exactRefusal : originalRefusal);
     }
 
     verify(payments)
@@ -1559,7 +1584,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     } else {
       verify(actors).requireCurrentOriginalToken(actor);
     }
-    if (authorized || verificationUnavailable) {
+    if (authorized) {
       verify(payments, never())
           .requireClaimTransportAvailable(dispatch, claim, account, transportBudget);
     } else {
@@ -1567,6 +1592,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           .verify(payments)
           .requireClaimTransportAvailable(dispatch, claim, account, transportBudget);
     }
+    if (preserveAfterNoSend) verify(payments).retainNoSendBeforePost(retainedNoSend);
     verify(payments, never()).validateHandoffAuthorization(dispatch, account, proof);
     verifyNoInteractions(inbox, lifecycle, verifier);
   }

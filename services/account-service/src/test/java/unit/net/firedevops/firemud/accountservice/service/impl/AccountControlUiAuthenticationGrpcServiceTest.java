@@ -14,7 +14,6 @@ import net.firedevops.firemud.account.v1.AccountControlUiAuthLoginStatus;
 import net.firedevops.firemud.account.v1.AuthLoginRequest;
 import net.firedevops.firemud.account.v1.AuthLoginResponse;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
-import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiIssuanceService;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec.SourceContext;
@@ -25,8 +24,7 @@ class AccountControlUiAuthenticationGrpcServiceTest {
   @Test
   void missingAndWrongPeerAreDeniedBeforeDecodeOrPrimaryAuthentication() {
     var issuer = mock(AccountControlUiIssuanceService.class);
-    var actors = mock(AccountControlUiActorService.class);
-    var receiver = new AccountControlUiAuthenticationGrpcService(issuer, actors, "test");
+    var receiver = new AccountControlUiAuthenticationGrpcService(issuer, "test");
     var result = new Result();
     receiver.authLogin(AuthLoginRequest.getDefaultInstance(), result);
     assertThat(result.failureCode).isEqualTo(Status.Code.PERMISSION_DENIED);
@@ -38,23 +36,20 @@ class AccountControlUiAuthenticationGrpcServiceTest {
                 .orElseThrow())
         .run(() -> receiver.authLogin(AuthLoginRequest.getDefaultInstance(), wrongPeer));
     assertThat(wrongPeer.failureCode).isEqualTo(Status.Code.PERMISSION_DENIED);
-    verifyNoInteractions(issuer, actors);
+    verifyNoInteractions(issuer);
   }
 
   @Test
-  void exactGatewayUsesCommittedIssuerAndCurrentActorAndDoesNotEchoCredentials() {
+  void exactGatewayUsesIssuerVerifiedAccountAndDoesNotEchoCredentials() {
     var issuer = mock(AccountControlUiIssuanceService.class);
-    var actors = mock(AccountControlUiActorService.class);
     var credential = mock(AccountControlUiIssuanceService.IssuedCredential.class);
     byte[] returned = "controlled.compact.jwt".getBytes(StandardCharsets.US_ASCII);
     when(credential.compactBytes()).thenReturn(returned);
     when(credential.expiresAt()).thenReturn(Instant.ofEpochSecond(2_000_000_300L));
     when(issuer.issueAccount(any())).thenReturn(credential);
-    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
     UUID accountId = UUID.randomUUID();
-    when(actor.accountId()).thenReturn(accountId);
-    when(actors.authenticateAccount("controlled.compact.jwt")).thenReturn(actor);
-    var receiver = new AccountControlUiAuthenticationGrpcService(issuer, actors, "test");
+    when(credential.accountId()).thenReturn(accountId);
+    var receiver = new AccountControlUiAuthenticationGrpcService(issuer, "test");
     var request = request("test");
     var result = new Result();
     gateway()
@@ -73,14 +68,12 @@ class AccountControlUiAuthenticationGrpcServiceTest {
     verify(issuer).issueAccount(signIn.capture());
     assertThat(signIn.getValue().sourceContext()).isEqualTo(request.sourceContext());
     verify(credential).close();
-    verify(actors).authenticateAccount("controlled.compact.jwt");
   }
 
   @Test
   void missingMalformedOrNonHttpSourceRefusesBeforeIssuance() {
     var issuer = mock(AccountControlUiIssuanceService.class);
-    var actors = mock(AccountControlUiActorService.class);
-    var receiver = new AccountControlUiAuthenticationGrpcService(issuer, actors, "test");
+    var receiver = new AccountControlUiAuthenticationGrpcService(issuer, "test");
     var wire = AccountControlUiAuthenticationGrpcCodec.toRequest(request("test"));
     for (var invalid :
         java.util.List.of(
@@ -93,14 +86,13 @@ class AccountControlUiAuthenticationGrpcServiceTest {
       gateway().run(() -> receiver.authLogin(invalid, result));
       assertThat(result.failureCode).isEqualTo(Status.Code.INVALID_ARGUMENT);
     }
-    verifyNoInteractions(issuer, actors);
+    verifyNoInteractions(issuer);
   }
 
   @Test
   void primaryDenialIsAClosedResultAndNamespaceConflictNeverAuthenticates() {
     var issuer = mock(AccountControlUiIssuanceService.class);
-    var actors = mock(AccountControlUiActorService.class);
-    var receiver = new AccountControlUiAuthenticationGrpcService(issuer, actors, "test");
+    var receiver = new AccountControlUiAuthenticationGrpcService(issuer, "test");
     var result = new Result();
     gateway()
         .run(() ->
@@ -121,16 +113,14 @@ class AccountControlUiAuthenticationGrpcServiceTest {
         .containsExactly(
             AccountControlUiAuthLoginStatus.ACCOUNT_CONTROL_UI_AUTH_LOGIN_STATUS_DENIED);
     assertThat(denied.value.toString()).doesNotContain("not disclosed", "controlled-secret");
-    verifyNoInteractions(actors);
   }
 
   @Test
   void permanentRecoveryDenialIsAClosedLoginResult() {
     var issuer = mock(AccountControlUiIssuanceService.class);
-    var actors = mock(AccountControlUiActorService.class);
     when(issuer.issueAccount(any()))
         .thenThrow(new AccountControlUiIssuanceService.PermanentRecoveryDenialException());
-    var receiver = new AccountControlUiAuthenticationGrpcService(issuer, actors, "test");
+    var receiver = new AccountControlUiAuthenticationGrpcService(issuer, "test");
     var request = request("test");
     var denied = new Result();
 
@@ -143,14 +133,12 @@ class AccountControlUiAuthenticationGrpcServiceTest {
     assertThat(denied.value.getStatusList())
         .containsExactly(
             AccountControlUiAuthLoginStatus.ACCOUNT_CONTROL_UI_AUTH_LOGIN_STATUS_DENIED);
-    verifyNoInteractions(actors);
   }
 
   @Test
   void overlongSecretIsInvalidArgumentBeforeIssuance() {
     var issuer = mock(AccountControlUiIssuanceService.class);
-    var actors = mock(AccountControlUiActorService.class);
-    var receiver = new AccountControlUiAuthenticationGrpcService(issuer, actors, "test");
+    var receiver = new AccountControlUiAuthenticationGrpcService(issuer, "test");
     var wire =
         AuthLoginRequest.newBuilder()
             .addSchemaVersion(1)
@@ -167,16 +155,15 @@ class AccountControlUiAuthenticationGrpcServiceTest {
     gateway().run(() -> receiver.authLogin(wire, result));
 
     assertThat(result.failureCode).isEqualTo(Status.Code.INVALID_ARGUMENT);
-    verifyNoInteractions(issuer, actors);
+    verifyNoInteractions(issuer);
   }
 
   @Test
   void issuanceConflictRemainsAlreadyExists() {
     var issuer = mock(AccountControlUiIssuanceService.class);
-    var actors = mock(AccountControlUiActorService.class);
     when(issuer.issueAccount(any()))
         .thenThrow(new AccountControlUiIssuanceService.IdempotencyConflictException());
-    var receiver = new AccountControlUiAuthenticationGrpcService(issuer, actors, "test");
+    var receiver = new AccountControlUiAuthenticationGrpcService(issuer, "test");
     var result = new Result();
 
     gateway()
@@ -186,16 +173,14 @@ class AccountControlUiAuthenticationGrpcServiceTest {
 
     assertThat(result.failureCode).isEqualTo(Status.Code.ALREADY_EXISTS);
     assertThat(result.failureDescription).isEqualTo("Account login request conflicts");
-    verifyNoInteractions(actors);
   }
 
   @Test
   void signerStyleIllegalArgumentIsUnavailableAndSanitized() {
     var issuer = mock(AccountControlUiIssuanceService.class);
-    var actors = mock(AccountControlUiActorService.class);
     when(issuer.issueAccount(any()))
         .thenThrow(new IllegalArgumentException("mounted signer rejected configured key material"));
-    var receiver = new AccountControlUiAuthenticationGrpcService(issuer, actors, "test");
+    var receiver = new AccountControlUiAuthenticationGrpcService(issuer, "test");
     var request = request("test");
     var result = new Result();
 
@@ -207,7 +192,6 @@ class AccountControlUiAuthenticationGrpcServiceTest {
     assertThat(result.failureDescription).isEqualTo("Account login authority unavailable");
     assertThat(result.failureDescription)
         .doesNotContain("mounted signer rejected", request.email(), request.secret());
-    verifyNoInteractions(actors);
   }
 
   private static AccountControlUiAuthenticationGrpcCodec.Request request(String namespace) {

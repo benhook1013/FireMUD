@@ -78,7 +78,7 @@ public final class StripeHostingWebhookVerifier {
       event =
           Webhook.constructEvent(
               rawPayload, signatureHeader, webhookSecret, Webhook.DEFAULT_TOLERANCE, clock);
-    } catch (JsonParseException malformed) {
+    } catch (JsonParseException | UnsupportedOperationException malformed) {
       // The authenticated payload is invalid. Do not expose parser or payload details.
       throw new IllegalArgumentException("Verified Stripe event must be valid JSON");
     }

@@ -368,6 +368,11 @@ paths:
     post:
       operationId: receiveHostingFirstInvoiceSignedEvent
       x-runtime-status: isolated_only_default_off
+      servers:
+        - url: https://{isolatedHost}
+          description: Configured isolated fixture Account HTTPS listener; not the production API.
+          variables:
+            isolatedHost: {default: localhost, description: Replace with the actual isolated Account TLS host and port.}
       summary: Receive an exact raw provider-signed first-invoice event
       description: Actual HTTPS only. Single bounded signature and exact raw UTF-8 body; provider signature is independent of user authentication. This handler is default-off and registered only for controlled-fixture source integration. Actual provider/customer data intake requires separate live-provider and customer-data qualification plus the applicable retention, custody and deployment prerequisites; production registration remains closed.
       security: []
@@ -381,8 +386,9 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              description: 'JSON object; signature verification uses exact original raw UTF-8 bytes, at most 262144 bytes'
+              type: string
+              format: binary
+              description: 'Send the original raw UTF-8 bytes of a JSON object, at most 262144 bytes; do not parse and reserialize the signed body.'
       responses:
         '200':
           description: Terminal acknowledgement of the signed event; only COMMITTED denotes payment fulfillment. No-store.
@@ -419,6 +425,11 @@ paths:
       summary: Retrieve the exact retained first invoice for its current billing owner
       operationId: getHostingFirstInvoice
       x-runtime-status: isolated_only_default_off
+      servers:
+        - url: https://{isolatedHost}
+          description: Configured isolated fixture Account HTTPS listener; not the production API.
+          variables:
+            isolatedHost: {default: localhost, description: Replace with the actual isolated Account TLS host and port.}
       description: Current HTTPS control-ui billing owner only. No-store exact existing first invoice; never a client secret.
       responses:
         '200':
@@ -456,6 +467,11 @@ paths:
       summary: Reauthenticate the current billing owner for first-invoice payment
       operationId: reauthenticateHostingFirstInvoice
       x-runtime-status: isolated_only_default_off
+      servers:
+        - url: https://{isolatedHost}
+          description: Configured isolated fixture Account HTTPS listener; not the production API.
+          variables:
+            isolatedHost: {default: localhost, description: Replace with the actual isolated Account TLS host and port.}
       description: Actual ordinary primary authentication for HOSTING_FIRST_INVOICE_PAYMENT. An exact billingBinding is required for every request. Unbound historical evidence remains retained but cannot authorize consent or be replayed through this endpoint. No gameplay or game-creation proof accepted.
       requestBody:
         required: true
@@ -513,6 +529,11 @@ paths:
       summary: Confirm explicit consent for the retained first-invoice payment
       operationId: confirmHostingFirstInvoice
       x-runtime-status: isolated_only_default_off
+      servers:
+        - url: https://{isolatedHost}
+          description: Configured isolated fixture Account HTTPS listener; not the production API.
+          variables:
+            isolatedHost: {default: localhost, description: Replace with the actual isolated Account TLS host and port.}
       description: Exact explicit consent and one durable existing-intent command; repeat requests reconcile read-only and never create or confirm another payment.
       requestBody:
         required: true
@@ -550,6 +571,11 @@ paths:
       summary: Renew authorization for the same first-invoice payment operation
       operationId: renewHostingFirstInvoiceAuthorization
       x-runtime-status: isolated_only_default_off
+      servers:
+        - url: https://{isolatedHost}
+          description: Configured isolated fixture Account HTTPS listener; not the production API.
+          variables:
+            isolatedHost: {default: localhost, description: Replace with the actual isolated Account TLS host and port.}
       description: >-
         Fresh primary reauthentication and explicit unchanged consent renew authorization on the
         original operation. For PRE_ROW_RENEWAL, use the status read's preRowOriginalRequestId as
