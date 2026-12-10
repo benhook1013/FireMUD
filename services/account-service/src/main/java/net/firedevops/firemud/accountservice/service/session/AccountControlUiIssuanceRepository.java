@@ -317,10 +317,12 @@ public class AccountControlUiIssuanceRepository {
       AccountControlUiSignerOwner.Capture signer) {
     requireTransaction();
     Stored current = lockExact(original);
-    if (!Arrays.equals(current.signerReceipt, signer.receipt())
-        || !"PREPARED".equals(current.status)) {
-      throw denied();
+    if (!Arrays.equals(current.signerReceipt, signer.receipt())) throw denied();
+    if ("CANDIDATE".equals(current.status) || "COMMITTED".equals(current.status)) {
+      // Exact retry lost the transition. Only the existing envelope may now be recovered.
+      return current;
     }
+    if (!"PREPARED".equals(current.status)) throw denied();
     byte[] pending = registry(current, signer, tokenHash, false);
     byte[] active = registry(current, signer, tokenHash, true);
     dsl.execute(
@@ -382,6 +384,11 @@ public class AccountControlUiIssuanceRepository {
       throw denied();
     }
     return requireCommitted(findRequest(current.requestId));
+  }
+
+  boolean isDurablyRevoked(Stored original) {
+    var current = lockExact(original);
+    return "REVOKING".equals(current.status) || "REVOKED".equals(current.status);
   }
 
   Committed requireCommitted(Stored original) {

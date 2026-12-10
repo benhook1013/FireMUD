@@ -443,12 +443,21 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
           Thread.sleep(25);
         } while (true);
         hosting.clock().advanceToAtLeast(databaseTime);
-        var success = hosting.syntheticSignedSuccessAt(databaseTime);
-        assertThat(JSON.readTree(success.payload()).path("created").asLong())
+        var checkout = hosting.awaitFirstInvoice();
+        var unsignedBytes = checkout.syntheticSignedSuccessAt(databaseTime).payload();
+        var success = checkout.signWebhookPayload(unsignedBytes + "\n");
+        var successEvent = JSON.readTree(success.payload());
+        assertThat(successEvent.path("created").asLong())
             .isGreaterThan(consentedAt.toEpochSecond());
+        String eventId = successEvent.path("id").asText();
+        String inboxSql = "SELECT raw_payload FROM stripe_event_inbox WHERE provider_event_id = ?";
+        assertThat(receiving.rawWebhook(unsignedBytes, success.signature()).statusCode())
+            .isEqualTo(400);
+        assertThat(source.dsl.fetchOne(inboxSql, eventId)).isNull();
         var completion = receiving.rawWebhook(success.payload(), success.signature());
         assertThat(completion.statusCode()).isEqualTo(200);
-        assertThat(JSON.readTree(completion.body()).path("state").asText()).isEqualTo("COMMITTED");
+        assertThat(JSON.readTree(completion.body()))
+            .isEqualTo(JSON.readTree("{\"state\":\"COMMITTED\"}"));
         assertThat(hosting.firstInvoiceConfirmations()).isOne();
         assertThat(
                 JSON.readTree(receiving.request("GET", path, bearer, null).body())

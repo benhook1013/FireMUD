@@ -427,16 +427,17 @@ public final class AccountHostingFirstInvoicePaymentService {
             actors.withCurrentAccount(
                 bearer,
                 actor -> {
-                  var evidence =
-                      reauthentication.requireCurrentBillingEvidenceLocked(
-                          dispatch.reauthenticationEvidenceId(),
-                          actor.accountId(),
-                          dispatch.authorizationRequestId());
                   try {
+                    var evidence =
+                        reauthentication.requireCurrentBillingEvidenceLocked(
+                            dispatch.reauthenticationEvidenceId(),
+                            actor.accountId(),
+                            dispatch.authorizationRequestId());
                     payments.validateHandoffAuthorization(dispatch, actor.accountId(), evidence);
                     actors.requireCurrentOriginalToken(actor);
                     payments.requireUnexpiredHandoff(dispatch);
-                  } catch (AccountHostingFirstInvoicePaymentRepository.HandoffExpired expired) {
+                  } catch (AccountRecentReauthenticationService.BillingProofExpired
+                      | AccountHostingFirstInvoicePaymentRepository.HandoffExpired expired) {
                     // Prefer the reauthentication response when both final clocks elapsed.
                     actors.requireCurrentOriginalToken(actor);
                     throw expired;
@@ -451,6 +452,15 @@ public final class AccountHostingFirstInvoicePaymentService {
         }
       }
       return handoff;
+    } catch (StripeHostingFirstInvoicePaymentClient.ActionHandoffExpired expired) {
+      // The provider response is already observed. Never retain a no-send marker or retry.
+      actors.withCurrentAccount(
+          bearer,
+          actor -> {
+            actors.requireCurrentOriginalToken(actor);
+            return null;
+          });
+      throw expired;
     } catch (BearerExpiredBeforePost expired) {
       NoSendBeforePost billingNoSend = expired.billingNoSend();
       if (billingNoSend != null) {

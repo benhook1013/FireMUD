@@ -49,6 +49,12 @@ components:
               error:
                 $ref: '#/components/schemas/ErrorDetail'
   schemas:
+    FirstInvoiceEvidenceRefusal:
+      type: object
+      additionalProperties: false
+      required: [code]
+      properties:
+        code: {type: string, enum: [FIRST_INVOICE_EVIDENCE_REFUSED]}
     FirstInvoiceHandoff:
       description: >-
         AUTHORIZED_NOT_CONFIRMED is not fulfillment and does not prove no provider call occurred.
@@ -460,8 +466,14 @@ paths:
                   confirmationRequestId: {type: string, format: uuid, nullable: true}
                   preRowOriginalRequestId: {type: string, format: uuid, nullable: true, description: Server-verified original operation identity before a confirmation row exists. Observational only; requires fresh explicit consent and PRE_ROW_RENEWAL authentication. Null once a confirmation exists.}
                   authorizationVersion: {type: integer, format: int64, minimum: 0}
+        '400': {description: Invalid subscriptionId; use a UUID}
         '401': {description: Protected current control-ui owner authentication required}
-        '409': {description: Exact evidence refused; prior provider outcome may remain uncertain}
+        '409':
+          description: Exact evidence refused; prior provider outcome may remain uncertain
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstInvoiceEvidenceRefusal'
         '503':
           description: >-
             Account authentication authority is temporarily unavailable. The response may be empty
@@ -541,6 +553,10 @@ paths:
         '401': {description: Current owner authentication or ordinary secret refused}
         '409':
           description: Exact binding refused or exact current evidence unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstInvoiceEvidenceRefusal'
         '503':
           description: >-
             Account authentication authority is temporarily unavailable. The response may be empty
@@ -568,7 +584,13 @@ paths:
           description: Configured isolated fixture Account HTTPS listener; not the production API.
           variables:
             isolatedHost: {default: localhost, description: Replace with the actual isolated Account TLS host and port.}
-      description: Requires an Account-scoped control-ui bearer issued by the isolated Gateway Account login, not a tenant-scoped bearer. Exact explicit consent and one durable existing-intent command; repeat requests reconcile read-only and never create or confirm another payment.
+      description: >-
+        Requires an Account-scoped control-ui bearer issued by the isolated Gateway Account login,
+        not a tenant-scoped bearer. Exact explicit consent grants one durable existing-intent command.
+        An exact retry with still-current billing proof reconciles read-only; it never resends the
+        provider command or creates another payment. If billing proof expires while the bearer remains
+        current, confirmation returns 409. Read the retained first-invoice status and, if eligible,
+        renew authorization for the original operation with fresh proof and unchanged consent.
       requestBody:
         required: true
         content:
@@ -590,9 +612,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/FirstInvoiceHandoff'
-        '400': {description: Missing explicit charge consent}
+        '400': {description: Malformed request or missing explicit charge consent}
         '401': {description: Protected current control-ui owner authentication required}
-        '409': {description: Exact evidence refused; preserve the original operation and uncertain outcome}
+        '409':
+          description: Exact evidence refused; preserve the original operation and uncertain outcome
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstInvoiceEvidenceRefusal'
         '502':
           description: >-
             FIRST_INVOICE_PROVIDER_UNCERTAIN. Preserve the original operation and poll its status.
@@ -666,9 +693,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/FirstInvoiceHandoff'
-        '400': {description: Missing explicit charge consent or authorization version; send explicit zero for pre-row renewal}
+        '400': {description: Malformed request or missing explicit charge consent or authorization version; send explicit zero for pre-row renewal}
         '401': {description: Protected current control-ui owner authentication required}
-        '409': {description: Exact evidence refused; preserve the original operation and uncertain outcome}
+        '409':
+          description: Exact evidence refused; preserve the original operation and uncertain outcome
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstInvoiceEvidenceRefusal'
         '502':
           description: >-
             FIRST_INVOICE_PROVIDER_UNCERTAIN. Preserve the original operation and poll its status.
