@@ -4483,7 +4483,9 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                     .ownerRowVersion(
                         checkout.invoice().subscriptionId(), checkout.invoice().ownerAccountId()));
     checkout.status("succeeded");
-    var signed = checkout.syntheticSignedSuccessAt(checkout.invoice().capturedAt());
+    // The provider's clock can lag local capture; first authenticated intake is still later.
+    var signed =
+        checkout.syntheticSignedSuccessAt(checkout.invoice().capturedAt().minusSeconds(1));
     var owner =
         new net.firedevops.firemud.accountservice.service.session
             .AccountHostingFirstInvoicePaymentService(

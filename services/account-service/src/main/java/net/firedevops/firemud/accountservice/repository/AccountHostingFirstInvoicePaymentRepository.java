@@ -1556,11 +1556,10 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       return null;
     }
     var invoice = Objects.requireNonNull(find(subscriptionId));
-    if (verified.eventCreatedAtEpochSeconds() < instant(row, "captured_at").getEpochSecond()) {
-      return null;
-    }
-    requireSignedTuple(verified, instant(row, "captured_at"), invoice);
+    requireSignedTuple(verified, invoice);
     var intake = new StripeEventInboxRepository(dsl).retainOrReplay(verified);
+    // Operator-only custody uses the local inbox clock, not the provider event clock.
+    if (intake.receivedAt().isBefore(instant(row, "captured_at"))) return null;
     dsl.execute(
         "INSERT INTO subscription_first_invoice_unconsented_paid_events (provider_event_id,"
             + " subscription_id, creation_request_id, tuple_digest, event_payload_digest) VALUES"
@@ -1726,6 +1725,14 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       Record authorization,
       AccountHostingFirstInvoicePayment invoice,
       AccountSubscriptionCreationRecord creation) {}
+
+  public static final class LatePaidReplayObservationUnavailable extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    LatePaidReplayObservationUnavailable() {
+      super("The original signed observation is outside the late-payment replay link window");
+    }
+  }
 
   public static final class UnconsentedObservationExpired extends IllegalStateException {
     private static final long serialVersionUID = 1L;
