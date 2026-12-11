@@ -1268,6 +1268,41 @@ class AccountControlUiIssuanceWorkflowTest {
     verifyNoInteractions(f.authority, f.signers, f.registry);
   }
 
+  @Test
+  void releasesVerifiedPrimaryReservationWhenCurrentSignerIsUnavailable() {
+    var f = new Fixture(NOW.plusSeconds(30));
+    f.allowControlledAttempt();
+    f.subjectCustody = mock(AccountCredentialAdmissionCoordinator.class);
+    var admission = mock(AccountCredentialAdmissionCoordinator.Admission.class);
+    var permit = mock(AccountCredentialAbuseService.Permit.class);
+    when(admission.permit()).thenReturn(permit);
+    when(f.subjectCustody.admit(any(), anyString())).thenReturn(admission);
+    var authenticated = mock(AccountServiceImpl.ControlUiPrimaryIdentity.class);
+    when(authenticated.accountId()).thenReturn(f.account);
+    when(f.primary.authenticateControlUiPrimaryIdentity(
+            anyString(), anyString(), any(Runnable.class)))
+        .thenReturn(authenticated);
+    var source = f.accountSource();
+    when(f.authority.captureAccount(f.account)).thenReturn(source);
+    var unavailable = new AccountControlUiSignerOwner.SignerSourceUnavailableException();
+    when(f.signers.captureCurrent()).thenThrow(unavailable);
+
+    try (var ignored = f.withPeer(ISSUER)) {
+      assertThatThrownBy(() -> f.service().issueAccount(f.accountRequest())).isSameAs(unavailable);
+    }
+
+    var order = org.mockito.Mockito.inOrder(f.transactions, f.subjectCustody, f.signers);
+    order.verify(f.subjectCustody).lockVerification(admission);
+    order.verify(f.signers).captureCurrent();
+    order.verify(f.transactions).rollback(any());
+    order.verify(f.transactions).getTransaction(any());
+    order.verify(f.subjectCustody).completeVerificationWithoutFailure(admission);
+    order.verify(f.transactions).commit(any());
+    verify(f.subjectCustody, never()).recordFailure(any());
+    verify(f.abuse, never()).recordFailure(any());
+    verifyNoInteractions(f.registry);
+  }
+
   @ParameterizedTest
   @ValueSource(ints = {0, 320})
   void replayFailureInsertUsesOnlyTheExistingOrBoundedLockBudget(int previousTimeout) {

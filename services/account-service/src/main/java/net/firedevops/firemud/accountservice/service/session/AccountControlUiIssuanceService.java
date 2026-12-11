@@ -188,6 +188,28 @@ public final class AccountControlUiIssuanceService {
         transaction.executeWithoutResult(unused -> completeVerificationWithoutFailure(admission));
       }
       throw AccountCredentialAbuseRefusal.unavailable();
+    } catch (VerifiedPrimarySignerUnavailable unavailable) {
+      // The transaction returned only after successful rollback. Release the exact reservation
+      // without charging a credential failure or committing primary authentication side effects.
+      if (admission != null && admission.custody() != null) {
+        try {
+          transaction.executeWithoutResult(unused -> completeVerificationWithoutFailure(admission));
+        } catch (RuntimeException releaseFailure) {
+          unavailable.failure.addSuppressed(releaseFailure);
+        }
+      }
+      throw unavailable.failure;
+    }
+  }
+
+  private static final class VerifiedPrimarySignerUnavailable extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+    private final AccountControlUiSignerOwner.SignerSourceUnavailableException failure;
+
+    private VerifiedPrimarySignerUnavailable(
+        AccountControlUiSignerOwner.SignerSourceUnavailableException failure) {
+      super(failure);
+      this.failure = failure;
     }
   }
 
@@ -302,7 +324,16 @@ public final class AccountControlUiIssuanceService {
                   if (source.scopeKind() == AccountControlUiAuthority.ScopeKind.ACCOUNT) {
                     fences.lockProducerSourcesNowait(source.sources());
                   }
-                  var signer = signers.captureCurrent();
+                  AccountControlUiSignerOwner.Capture signer;
+                  try {
+                    signer = signers.captureCurrent();
+                  } catch (
+                      AccountControlUiSignerOwner.SignerSourceUnavailableException unavailable) {
+                    if (selectedAdmission == null || selectedAdmission.custody() == null) {
+                      throw unavailable;
+                    }
+                    throw new VerifiedPrimarySignerUnavailable(unavailable);
+                  }
                   String macKey = cryptography.currentKeyId();
                   String requestDigest = cryptography.requestDigest(macKey, exactRequest);
                   var stored =
