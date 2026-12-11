@@ -439,10 +439,12 @@ public final class AccountControlUiActorService {
                   publicSource.load(), publicSourcePin, keyId)
               .orElseThrow(AccountControlUiActorService::denied);
       return new AcceptedSignerKey(keyId, fingerprint);
+    } catch (AccountPublicJwksCache.SourceUnavailableException unavailable) {
+      throw new net.firedevops.firemud.accountservice.repository
+          .AccountAuthoritySourceEvidenceRepository.SourceEvidenceUnavailableException();
     } catch (IllegalStateException failure) {
       if (AccountJwtJwksTrustedSource.isSourceRejected(failure)) {
-        throw new net.firedevops.firemud.accountservice.repository
-            .AccountAuthoritySourceEvidenceRepository.SourceEvidenceUnavailableException();
+        throw new AccountBearerCurrentnessRefused();
       }
       throw failure;
     }

@@ -27,7 +27,7 @@ class GatewayRateLimiterConfigTest {
     MockServerWebExchange exchange =
         MockServerWebExchange.from(
             MockServerHttpRequest.get("/api/account/auth/player-bootstrap")
-                .header("X-Client-IP", "198.51.100.10")
+                .header("X-Client-IP", "203.0.113.42")
                 .header(X_FORWARDED_FOR, "203.0.113.99")
                 .build());
 
@@ -44,6 +44,7 @@ class GatewayRateLimiterConfigTest {
         MockServerWebExchange.from(
             MockServerHttpRequest.get("/api/account/auth/player-bootstrap")
                 .header(X_FORWARDED_FOR, "203.0.113.77, 10.0.0.1")
+                .header("X-Client-IP", "203.0.113.42")
                 .remoteAddress(new InetSocketAddress("192.0.2.20", 1234))
                 .build());
 

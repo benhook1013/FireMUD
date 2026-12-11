@@ -1,3 +1,4 @@
+import { validControlUiLoginCredentials } from '../api/accountControlUi';
 import {
   useCallback,
   useEffect,
@@ -325,6 +326,9 @@ function CheckoutForSession({
         subscriptionId={subscriptionId}
         client={client}
         stripeContext={stripeContext}
+        isAccountSessionCurrent={() =>
+          sessionStore.getSession()?.identity === sessionIdentity
+        }
         stripe={
           matchingResult?.status === 'ready' ? matchingResult.stripe : null
         }
@@ -455,6 +459,12 @@ function AccountLoginForm({
     event.preventDefault();
     if (locked.current || busy || sessionStore.isLoginPending()) return;
     if (clearExpiredRecoveryDraft()) return;
+    if (!validControlUiLoginCredentials(email.trim(), secret)) {
+      setMessage(
+        'Check your email and primary authentication secret before signing in.'
+      );
+      return;
+    }
     const recoveryRequestId = recoverySecretRequestId.current;
     if (
       recoveryRequestId === recoveryEmailNotEntered ||

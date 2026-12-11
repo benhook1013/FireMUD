@@ -49,7 +49,11 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-function setup(value: FirstInvoice = initial, stripeAvailable = true) {
+function setup(
+  value: FirstInvoice = initial,
+  stripeAvailable = true,
+  isAccountSessionCurrent = () => true
+) {
   let current = value;
   let stripeContext = {};
   const client = {
@@ -89,6 +93,7 @@ function setup(value: FirstInvoice = initial, stripeAvailable = true) {
         subscriptionId={initial.subscriptionId}
         client={client}
         stripeContext={stripeContext}
+        isAccountSessionCurrent={isAccountSessionCurrent}
         stripe={stripeAvailable ? stripe : null}
       />
     </QueryClientProvider>
@@ -104,6 +109,7 @@ function setup(value: FirstInvoice = initial, stripeAvailable = true) {
             subscriptionId={initial.subscriptionId}
             client={client}
             stripeContext={stripeContext}
+            isAccountSessionCurrent={isAccountSessionCurrent}
             stripe={next}
           />
         </QueryClientProvider>
@@ -920,6 +926,16 @@ describe('owner first-invoice checkout', () => {
     );
   });
 
+  it('keeps ended Account sessions from opening a new payment prompt', async () => {
+    const { client, stripe } = setup(initial, true, () => false);
+    fireEvent.click(await consent());
+    await screen.findByText(
+      /This Account sign-in ended before payment authentication could start/
+    );
+    expect(client.confirm).toHaveBeenCalledOnce();
+    expect(stripe.handleNextAction).not.toHaveBeenCalled();
+  });
+
   it('lets the owner correct a refused primary secret with a fresh reauth request ID', async () => {
     const { client } = setup();
     client.reauthenticate.mockRejectedValueOnce(
@@ -937,6 +953,9 @@ describe('owner first-invoice checkout', () => {
     fireEvent.change(screen.getByLabelText('Primary authentication secret'), {
       target: { value: 'corrected-secret' },
     });
+    expect(
+      screen.queryByText(/Account refused the primary authentication secret/)
+    ).toBeNull();
     fireEvent.click(screen.getByRole('checkbox'));
     fireEvent.click(button);
 
@@ -1330,6 +1349,36 @@ describe('owner first-invoice checkout', () => {
       }
       expect(client.confirm).not.toHaveBeenCalled();
       expect(client.renew).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([false, true])(
+    'preserves payment identity across a pre-Account refusal (earlier uncertain: %s)',
+    async (priorUnresolved) => {
+      const { client } = setup();
+      if (priorUnresolved) {
+        client.confirm.mockRejectedValueOnce(new FirstInvoiceError(0));
+        fireEvent.click(await consent());
+        await screen.findByText(/The result is unknown/);
+      }
+      client.confirm.mockRejectedValueOnce(new FirstInvoiceError(429));
+      fireEvent.click(
+        priorUnresolved
+          ? screen.getByRole('button', { name: /Resume exact confirmation/ })
+          : await consent()
+      );
+      await screen.findByText(
+        priorUnresolved
+          ? /Too many payment requests.*earlier confirmation is still unresolved/
+          : /Too many payment requests.*This request did not reach Account/
+      );
+      if (priorUnresolved) {
+        expect(client.confirm.mock.calls[1]).toEqual(
+          client.confirm.mock.calls[0]
+        );
+      } else {
+        expect(screen.queryByText(/The result is unknown/)).toBeNull();
+      }
     }
   );
 
@@ -1872,7 +1921,13 @@ describe('owner first-invoice checkout', () => {
       expect(client.confirm).not.toHaveBeenCalled();
       expect(client.renew).not.toHaveBeenCalled();
       const renewal = await renewButton();
-      if (fresh) fireEvent.click(renewal);
+      if (fresh) {
+        renewal.focus();
+        fireEvent.click(renewal);
+        expect(document.activeElement).toBe(
+          screen.getByLabelText('Account email')
+        );
+      }
       // Exact retry retains consent; fresh renewal explicitly requires new consent.
       if (fresh) {
         fireEvent.click(await consent());

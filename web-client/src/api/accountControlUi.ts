@@ -37,6 +37,21 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const jwt = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 const timestamp =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+export function validControlUiLoginCredentials(
+  email: string,
+  secret: string
+): boolean {
+  return (
+    typeof email === 'string' &&
+    email.length >= 3 &&
+    email.length <= 254 &&
+    email.trim() === email &&
+    typeof secret === 'string' &&
+    secret.length >= 1 &&
+    secret.length <= 1024
+  );
+}
+
 const maxLoginResponseBytes = 32 * 1024;
 export const accountControlUiLoginTimeoutMs = 10_000;
 export const maxControlUiSessionLifetimeMs = 24 * 60 * 60 * 1000;
@@ -184,13 +199,7 @@ export function createAccountControlUiApi(
       if (
         !uuid.test(request.requestId) ||
         !uuid.test(request.callerContextId) ||
-        typeof request.email !== 'string' ||
-        request.email.length < 3 ||
-        request.email.length > 254 ||
-        request.email.trim() !== request.email ||
-        typeof request.secret !== 'string' ||
-        request.secret.length < 1 ||
-        request.secret.length > 1024
+        !validControlUiLoginCredentials(request.email, request.secret)
       ) {
         throw new AccountControlUiApiError(0, false);
       }

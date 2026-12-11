@@ -251,10 +251,14 @@ class AccountOriginalDraftOrderPostgresIntegrationTest {
             redis.getMappedPort(6379),
             proofDirectory,
             UUID.randomUUID(),
+            clock,
+            null,
             clock)) {
+      // This proof varies the key source and SQL context, not credential time.
+      // Issuance and immediate reauthentication use one stable fixture clock.
+      clock.freezeAt(clock.instant());
       var issued = fixture.issueCreator();
       var f = issued.sources();
-      clock.freezeAt(clock.instant());
       var originalSnapshot = fixture.publicSource.load();
       var pin = fixture.publicSource.sourceIdentity();
       String tokenHash =
@@ -326,7 +330,7 @@ class AccountOriginalDraftOrderPostgresIntegrationTest {
                               .isSynchronizationActive())
                       .isFalse();
                   protectedFailures.incrementAndGet();
-                  throw new IllegalStateException("controlled protected-source transport failure");
+                  throw new AccountJwtJwksConfigMapClient.ApiFailureException(503);
                 })
             .when(fixture.signerFixture.client)
             .observe();
@@ -415,10 +419,16 @@ class AccountOriginalDraftOrderPostgresIntegrationTest {
         assertThat(failure)
             .isInstanceOf(IllegalStateException.class)
             .hasMessage("Exact current authenticated initial creator required");
-      } else if ("SOURCE_FAILURE".equals(keyState) || "UNTRUSTED".equals(keyState)) {
+      } else if ("UNTRUSTED".equals(keyState)) {
         assertThat(failure)
-            .isInstanceOf(IllegalStateException.class)
-            .hasMessage("Account trusted public JWKS source was rejected");
+            .isExactlyInstanceOf(
+                AccountControlUiActorService.AccountBearerCurrentnessRefused.class);
+      } else if ("SOURCE_FAILURE".equals(keyState)) {
+        assertThat(failure)
+            .isExactlyInstanceOf(
+                net.firedevops.firemud.accountservice.repository
+                    .AccountAuthoritySourceEvidenceRepository.SourceEvidenceUnavailableException
+                    .class);
       } else if ("SQL".equals(keyState) || "SYNCHRONIZATION".equals(keyState)) {
         assertThat(failure)
             .isInstanceOf(IllegalStateException.class)
