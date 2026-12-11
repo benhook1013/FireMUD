@@ -416,14 +416,14 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || !retained
             .providerSubscriptionId()
             .equals(row.get("provider_subscription_id", String.class))) throw refused();
-    Boolean locked =
+    Boolean intentLocked =
         dsl.fetchSingle(
                 "SELECT account_try_lock_first_invoice_intent(?, ?)",
                 retained.paymentIntentId(),
                 retained.livemode())
             .get(0, Boolean.class);
-    if (Boolean.FALSE.equals(locked)) throw new FreshReauthenticationInvoiceBusy();
-    if (!Boolean.TRUE.equals(locked)) throw refused();
+    if (Boolean.FALSE.equals(intentLocked)) throw new FreshReauthenticationInvoiceBusy();
+    if (!Boolean.TRUE.equals(intentLocked)) throw refused();
     // The volatile veto still reads after the exact lock is held by this transaction.
     requireNoRetainedSignedSuccess(retained);
     requireBillingInvoiceUnexpired(retained);
