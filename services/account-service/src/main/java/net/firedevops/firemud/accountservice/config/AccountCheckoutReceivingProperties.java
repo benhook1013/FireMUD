@@ -2,6 +2,7 @@ package net.firedevops.firemud.accountservice.config;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 
@@ -22,6 +23,31 @@ public record AccountCheckoutReceivingProperties(
         || overlaps(controlUiKeyringRoot, publicSignerRoot)) {
       throw new IllegalArgumentException("Dedicated control-ui custody must remain separate");
     }
+    Path encryption =
+        validateCustodyChild(
+            controlUiKeyringRoot, "encryption", privateSignerRoot, publicSignerRoot);
+    Path requestMac =
+        validateCustodyChild(
+            controlUiKeyringRoot, "request-mac", privateSignerRoot, publicSignerRoot);
+    if (encryption != null && requestMac != null && overlaps(encryption, requestMac)) {
+      throw new IllegalArgumentException("Control-ui custody directories must remain separate");
+    }
+  }
+
+  private static Path validateCustodyChild(
+      Path custody, String name, Path privateRoot, Path publicRoot) {
+    Path child = custody.resolve(name);
+    // An unmounted ring still fails closed when read. A present alias must
+    // resolve within dedicated custody before either ring can be used.
+    if (Files.notExists(child, LinkOption.NOFOLLOW_LINKS)) return null;
+    Path effective = requirePath(child);
+    if (!effective.startsWith(custody)
+        || overlaps(effective, privateRoot)
+        || overlaps(effective, publicRoot)
+        || effective.equals(custody)) {
+      throw new IllegalArgumentException("Dedicated control-ui custody must remain separate");
+    }
+    return effective;
   }
 
   public String gatewayPeerUri() {

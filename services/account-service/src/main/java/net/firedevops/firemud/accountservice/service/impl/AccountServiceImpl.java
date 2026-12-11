@@ -1477,18 +1477,22 @@ public class AccountServiceImpl implements AccountService {
         throw denial;
       }
       result = authenticateAccountIdentity(account, secret, true, work, admit);
+      var challenge = result.emailLoginChallenge();
+      if (challenge.isPresent()
+          && !accountEmailLoginChallengeRepository.consumeUnexpired(
+              challenge.orElseThrow(), LocalDateTime.now())
+          && (!allowsPassword(account)
+              || !(work == null
+                  ? verifyPassword(secret, account.getPasswordHash())
+                  : work.verify(account.getPasswordHash())))) {
+        // A failed exact challenge consumption cannot authorize the request.
+        // The same secret may still independently prove the locked password.
+        throw invalidCredentials();
+      }
     } finally {
       // Rate/shield admission must precede both real and fallback work.
       if (work != null && admitted.get()) work.complete();
     }
-    result
-        .emailLoginChallenge()
-        .ifPresent(challenge -> {
-          if (!accountEmailLoginChallengeRepository.consumeUnexpired(
-              challenge, LocalDateTime.now())) {
-            throw invalidCredentials();
-          }
-        });
     UUID accountUuid = UUID.fromString(accountMapper.toDto(result.account()).id());
     return new ControlUiPrimaryIdentity(accountUuid);
   }

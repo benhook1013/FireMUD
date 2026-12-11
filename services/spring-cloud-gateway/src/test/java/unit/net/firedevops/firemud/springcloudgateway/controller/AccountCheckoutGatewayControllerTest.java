@@ -250,7 +250,9 @@ class AccountCheckoutGatewayControllerTest {
     when(authClient.login(any(), any()))
         .thenAnswer(invocation -> {
           enteredRpc.countDown();
-          releaseRpc.await(15, TimeUnit.SECONDS);
+          if (!releaseRpc.await(15, TimeUnit.SECONDS)) {
+            throw new AssertionError("Test did not release the blocked login RPC");
+          }
           return null;
         });
 

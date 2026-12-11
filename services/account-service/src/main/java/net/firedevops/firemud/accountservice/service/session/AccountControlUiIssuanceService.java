@@ -18,6 +18,7 @@ import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuse
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader.RegistryExpiryRefusedException;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader.RegistryRefusedException;
 import net.firedevops.firemud.common.EmailCanonicalization;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec.SourceContext;
@@ -380,6 +381,8 @@ public final class AccountControlUiIssuanceService {
             committed.stored.accountId,
             committed.stored.expiresAt,
             committed.stored.recoveryExpiry);
+      } catch (RegistryExpiryRefusedException conflictingExpiry) {
+        throw conflictingExpiry;
       } catch (RegistryRefusedException missing) {
         if (Boolean.TRUE.equals(
             transaction.execute(ignored -> operations.isDurablyRevoked(committed.stored)))) {

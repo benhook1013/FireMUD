@@ -40,13 +40,13 @@ class AccountCheckoutHttpClientTlsTest {
   private static final String OWNER_INVOICE =
       """
       {
-        "subscriptionId":"%s",
+        "subscriptionId":"__SUBSCRIPTION_ID__",
         "invoiceId":"in_fixture",
         "paymentIntentId":"pi_fixture",
         "paymentInstrumentId":"e40c6b26-93d2-4e8a-94f5-5f243717720a",
         "amount":"500",
         "currency":"nzd",
-        "tupleDigest":"sha256:%s",
+        "tupleDigest":"sha256:__TUPLE_DIGEST__",
         "expectedRowVersion":1,
         "state":"AWAITING_PAYMENT",
         "expiresAt":"2026-12-11T01:00:00Z",
@@ -55,7 +55,8 @@ class AccountCheckoutHttpClientTlsTest {
         "authorizationVersion":0
       }
       """
-          .formatted(SUBSCRIPTION_ID, "0".repeat(64));
+          .replace("__SUBSCRIPTION_ID__", SUBSCRIPTION_ID)
+          .replace("__TUPLE_DIGEST__", "0".repeat(64));
   private static final byte[] JSON_RESPONSE = OWNER_INVOICE.getBytes(StandardCharsets.UTF_8);
 
   @TempDir static Path temporaryDirectory;
