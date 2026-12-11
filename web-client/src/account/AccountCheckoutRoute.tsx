@@ -444,13 +444,15 @@ function AccountLoginForm({
             ? 'Account refused this retry. Check your secret, or select Start over. If you use email codes, you may need a fresh code.'
             : canRetrySignIn || (!email.trim() && hasLoginRecovery)
               ? retrySignInInstruction
-              : sameRequestRecovery || hasExpiredLoginRecovery
-                ? expiredSignInInstruction
-                : signInFailure === 'denied'
-                  ? 'Sign-in could not be completed. Check your email and primary authentication secret.'
-                  : signInFailure === 'unavailable'
-                    ? 'Account sign-in is temporarily unavailable. Try again later.'
-                    : message;
+              : sameRequestRecovery && hasLoginRecovery
+                ? 'Enter the original email to recover that sign-in, or re-enter the secret for the selected email.'
+                : sameRequestRecovery || hasExpiredLoginRecovery
+                  ? expiredSignInInstruction
+                  : signInFailure === 'denied'
+                    ? 'Sign-in could not be completed. Check your email and primary authentication secret.'
+                    : signInFailure === 'unavailable'
+                      ? 'Account sign-in is temporarily unavailable. Try again later.'
+                      : message;
   const locked = useRef(false);
   const emailInput = useRef<HTMLInputElement>(null);
   const focusEmailAfterReset = useRef(false);
