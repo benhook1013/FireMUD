@@ -538,13 +538,16 @@ class AccountHostingFirstInvoiceControllerTest {
       }
       var missingProof = request.deepCopy();
       request.put("reauthenticationEvidenceId", UUID.randomUUID().toString());
+      var missingOperation = request.deepCopy();
+      missingOperation.remove("renew".equals(operation) ? "authorizationRequestId" : "requestId");
       var missingDigest = request.deepCopy();
       missingDigest.remove("acceptedTupleDigest");
       var blankDigest = request.deepCopy().put("acceptedTupleDigest", " ");
       var malformedDigest =
           request.deepCopy().put("acceptedTupleDigest", "sha256:" + "A".repeat(64));
       for (var invalid :
-          java.util.List.of(missingProof, missingDigest, blankDigest, malformedDigest)) {
+          java.util.List.of(
+              missingProof, missingOperation, missingDigest, blankDigest, malformedDigest)) {
         mvc.perform(
                 org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(
                         "/billing/hosting/subscriptions/"

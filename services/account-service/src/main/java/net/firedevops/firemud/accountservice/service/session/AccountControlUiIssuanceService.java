@@ -308,14 +308,7 @@ public final class AccountControlUiIssuanceService {
       }
       AccountControlUiIssuanceRepository.Committed committed;
       if ("CANDIDATE".equals(candidate.status)) {
-        var pending =
-            registry.registerPending(
-                candidate.tokenHash, candidate.pendingRegistry, candidate.expiryMillis());
-        committed =
-            transaction.execute(ignored -> {
-              var observed = current(candidate, environment);
-              return operations.commit(observed.stored, pending);
-            });
+        committed = registerOrRecoverCommitted(candidate, environment);
       } else if ("COMMITTED".equals(candidate.status)) {
         committed =
             transaction.execute(ignored -> {
@@ -436,6 +429,38 @@ public final class AccountControlUiIssuanceService {
       LOGGER.debug(
           "Account control-ui revocation remains pending ({})", failure.getClass().getSimpleName());
     }
+  }
+
+  private AccountControlUiIssuanceRepository.Committed registerOrRecoverCommitted(
+      AccountControlUiIssuanceRepository.Stored candidate,
+      java.util.Optional<CapturedEnvironmentBoundary> environment) {
+    AccountControlUiCoordination.Receipt pending;
+    try {
+      pending =
+          registry.registerPending(
+              candidate.tokenHash, candidate.pendingRegistry, candidate.expiryMillis());
+    } catch (IllegalStateException registrationFailure) {
+      try {
+        var recovered =
+            transaction.execute(ignored -> {
+              var observed = current(candidate, environment);
+              return "COMMITTED".equals(observed.stored.status)
+                  ? operations.requireCommitted(observed.stored)
+                  : null;
+            });
+        if (recovered != null) return recovered;
+      } catch (PermanentRecoveryDenialException | RecoveryLost | AccountRestrictionRefused denial) {
+        throw denial;
+      } catch (RuntimeException unavailable) {
+        // An unproved read cannot authorize recovery or overwrite the original refusal.
+        throw registrationFailure;
+      }
+      throw registrationFailure;
+    }
+    return transaction.execute(ignored -> {
+      var observed = current(candidate, environment);
+      return operations.commit(observed.stored, pending);
+    });
   }
 
   private void finishRevocation(AccountControlUiIssuanceRepository.Stored pending) {
