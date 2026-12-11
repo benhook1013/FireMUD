@@ -11,6 +11,7 @@ import static org.mockito.Mockito.when;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.codec.ByteArrayCodec;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -39,6 +40,19 @@ class LettuceInitialGameplayLoginConnectionProviderTest {
           .hasMessageContaining("closed");
       verify(client, times(1)).connect(ByteArrayCodec.INSTANCE);
       factory.verify(() -> PinnedRedisClient.create(uri), times(1));
+    }
+  }
+
+  @Test
+  void pinnedClientDisablesReconnectBeforeAnyConnection() {
+    RedisURI uri = RedisURI.Builder.redis("coordination.example.invalid").build();
+    for (PinnedRedisClient client :
+        List.of(PinnedRedisClient.create(uri), PinnedRedisClient.create())) {
+      try {
+        assertThat(client.getOptions().isAutoReconnect()).isFalse();
+      } finally {
+        client.shutdown();
+      }
     }
   }
 
