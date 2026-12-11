@@ -688,8 +688,7 @@ class AccountControlUiIssuanceWorkflowTest {
     verify(replay.authority, org.mockito.Mockito.atLeastOnce()).captureAccount(replay.account);
     verify(replay.actors).authenticateAccount("test-only-account-original");
     verify(replay.operations, never()).recordReplayFailure(any());
-    verify(replay.primary, never())
-        .authenticateControlUiPrimaryIdentity(anyString(), anyString(), any(Runnable.class));
+    verifyNoInteractions(replay.primary);
     verify(replay.signers, never()).sign(any(), any(), any());
     assertThat(original.scopeKind()).isEqualTo(AccountControlUiAuthority.ScopeKind.ACCOUNT);
     assertThat(original.optionalTenantId()).isEmpty();
@@ -1107,23 +1106,36 @@ class AccountControlUiIssuanceWorkflowTest {
   @ValueSource(booleans = {false, true})
   void concurrentReplayWinnerIsRecheckedBeforePrimaryAndDoesNotSpendNewFailureBudget(
       boolean admissionUnavailable) {
+    assertConcurrentReplayWinner(admissionUnavailable, 5);
+    assertConcurrentReplayWinner(admissionUnavailable, 4);
+  }
+
+  private void assertConcurrentReplayWinner(boolean admissionUnavailable, int priorFailures) {
     var f = new Fixture(NOW.plusSeconds(30));
     f.allowControlledAttempt();
-    var original = f.storedAccount("COMMITTED", f.recoveryExpiry, "original-account-token-hash");
-    var requestLockCount = new java.util.concurrent.atomic.AtomicInteger();
-    doAnswer(
-            call -> {
-              requestLockCount.incrementAndGet();
-              return null;
-            })
-        .when(f.operations)
-        .lockReplayRequest(f.requestId);
-    when(f.operations.findRequest(f.requestId))
-        .thenAnswer(call -> requestLockCount.get() >= 2 ? original : null);
-    when(f.operations.countReplayFailures(original)).thenReturn(5);
+    byte[] credential = "test-only-concurrent-original".getBytes(StandardCharsets.US_ASCII);
+    byte[] expected = credential.clone();
+    String tokenHash = AccountControlUiIssuanceRepository.hash(credential);
+    var original = f.useAccountOwnerRepository(tokenHash);
+    var winnerRow = f.ownerRow;
+    f.ownerRow = null;
+    if (priorFailures < 5) {
+      f.accountRecoveryInputs();
+      var binding = f.envelopeBinding(original, tokenHash);
+      var envelope = new AccountControlUiIssuanceRepository.Envelope(new byte[] {9}, binding);
+      doAnswer(call -> envelope).when(f.operations).envelope(any());
+      when(f.cryptography.open(any(byte[].class), any(byte[].class), any(Instant.class)))
+          .thenReturn(credential);
+      var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+      when(actor.accountId()).thenReturn(f.account);
+      when(actor.issuanceOperationId()).thenReturn(f.operationId);
+      when(f.actors.authenticateAccount("test-only-concurrent-original")).thenReturn(actor);
+    }
+    doAnswer(call -> priorFailures).when(f.operations).countReplayFailures(any());
     when(f.abuse.admit(any(), anyString()))
         .thenAnswer(call -> {
           assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+          f.ownerRow = winnerRow;
           return new AccountCredentialAbuseService.Decision(
               admissionUnavailable
                   ? AccountCredentialAbuseService.Outcome.UNAVAILABLE
@@ -1132,10 +1144,19 @@ class AccountControlUiIssuanceWorkflowTest {
               admissionUnavailable ? null : mock(AccountCredentialAbuseService.Permit.class));
         });
     try (var ignored = f.withPeer(ISSUER)) {
-      assertThatThrownBy(() -> f.service().issueAccount(f.accountRequest()))
-          .isInstanceOf(AccountControlUiIssuanceService.IdempotencyConflictException.class);
+      if (priorFailures >= 5) {
+        assertThatThrownBy(() -> f.service().issueAccount(f.accountRequest()))
+            .isInstanceOf(AccountControlUiIssuanceService.IdempotencyConflictException.class);
+        verifyNoInteractions(f.signers, f.registry);
+      } else {
+        try (var issued = f.service().issueAccount(f.accountRequest())) {
+          assertThat(issued.compactBytes()).containsExactly(expected);
+        }
+        verify(f.signers, never()).sign(any(), any(), any());
+      }
     }
-    verifyNoInteractions(f.primary, f.signers, f.registry);
+    verifyNoInteractions(f.primary);
+    verify(f.abuse).admit(any(), anyString());
     verify(f.abuse, never()).recordFailure(any());
     verify(f.operations, never()).recordReplayFailure(any());
   }
