@@ -148,6 +148,15 @@ class AccountCredentialAdmissionCoordinatorTest {
       order
           .verify(repository)
           .releaseWithVerifiedWindow(eq(generation), eq(opaque), any(), eq(expiry));
+      var freshSettlement = AccountCredentialAbuseSettlement.capture(fresh);
+      var freshFacts =
+          new Facts(
+              freshSettlement.windowStartMillis(),
+              freshSettlement.buckets().expiryEpochMillis(),
+              freshSettlement.encode());
+      order
+          .verify(repository)
+          .tryClaim(eq(generation), eq(opaque), any(), anyLong(), eq(freshFacts));
       order.verify(abuse).admitPrepared(fresh);
     }
   }
