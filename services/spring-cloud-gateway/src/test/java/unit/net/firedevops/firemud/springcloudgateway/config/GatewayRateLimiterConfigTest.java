@@ -29,6 +29,7 @@ class GatewayRateLimiterConfigTest {
             MockServerHttpRequest.get("/api/account/auth/player-bootstrap")
                 .header("X-Client-IP", "203.0.113.42")
                 .header(X_FORWARDED_FOR, "203.0.113.99")
+                .remoteAddress(new InetSocketAddress("192.0.2.20", 1234))
                 .build());
 
     exchange.getAttributes().put(HeaderTrustFilter.VERIFIED_CLIENT_IP_ATTRIBUTE, "198.51.100.10");

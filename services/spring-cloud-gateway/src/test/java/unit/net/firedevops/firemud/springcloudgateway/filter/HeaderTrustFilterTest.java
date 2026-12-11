@@ -25,6 +25,7 @@ import net.firedevops.firemud.springcloudgateway.config.GatewayTcpProxyListenerP
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.http.HttpCookie;
 import org.springframework.http.HttpHeaders;
@@ -643,8 +644,10 @@ class HeaderTrustFilterTest {
     assertThat(canonical.getRequest().getHeaders().getFirst("X-Client-IP")).isEqualTo("127.0.0.1");
   }
 
-  @Test
-  void rejectsUntrustedAccountLoginOnDedicatedTcpProxyListener() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void rejectsUntrustedAccountLoginOnDedicatedTcpProxyListener(boolean receivingEnabled)
+      throws Exception {
     GatewayHeaderTrustProperties headerProperties = new GatewayHeaderTrustProperties();
     TcpProxyTrustPolicy policy =
         new TcpProxyTrustPolicy(
@@ -653,7 +656,7 @@ class HeaderTrustFilterTest {
             8080,
             TCP_PROXY_CERTIFICATE_CLOCK,
             Set.of("test"));
-    HeaderTrustFilter filter = new HeaderTrustFilter(headerProperties, policy);
+    HeaderTrustFilter filter = new HeaderTrustFilter(headerProperties, policy, receivingEnabled);
     var request =
         MockServerHttpRequest.post("https://localhost/api/account/auth/login")
             .localAddress(new InetSocketAddress("127.0.0.1", 8443))
