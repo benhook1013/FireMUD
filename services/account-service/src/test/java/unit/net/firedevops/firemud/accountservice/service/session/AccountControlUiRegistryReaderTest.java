@@ -168,7 +168,7 @@ class AccountControlUiRegistryReaderTest {
   }
 
   @Test
-  void deniesWhenKeyDisappearsBetweenReadAndExpiryCheck() {
+  void deniesWhenKeyDisappearsBetweenReadAndExpiryCheck() throws Exception {
     StatefulRedisConnection<byte[], byte[]> connection = mock(StatefulRedisConnection.class);
     ClientOptions options = mock(ClientOptions.class);
     @SuppressWarnings("unchecked")
