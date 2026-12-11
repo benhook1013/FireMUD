@@ -88,33 +88,14 @@ class AccountCredentialAbuseRedisIntegrationTest {
     try (var key = key();
         var connection = application.connect(ByteArrayCodec.INSTANCE);
         var inspector = admin.connect(ByteArrayCodec.INSTANCE)) {
-      Instant seedSample = freshWindowSample(inspector, policy);
-      var service = atSample(policy, key, connection, seedSample);
-      var seedSource = source("192.0.2.1");
-      String seedCandidate = "seed@example.test";
-      assertThat(service.admit(seedSource, seedCandidate).outcome()).isEqualTo(Outcome.ADMITTED);
-      var seedSubjects =
-          inspector.sync().keys(AccountCredentialAbuseSubjectKeys.PREFIX + "subject:*");
-      assertThat(seedSubjects).hasSize(2);
-      for (int i = 0; i < 24; i++) {
-        service.admit(source("192.0.2." + (i + 1)), "candidate" + i + "@example.test");
-        assertEnvelope(inspector, policy);
+      boolean completedPressureLoss = false;
+      for (int phase = 0; phase < 2 && !completedPressureLoss; phase++) {
+        if (phase > 0) inspector.sync().flushdb();
+        completedPressureLoss = provePressureLossInOneWindow(policy, key, connection, inspector);
       }
-      String pressurePattern = AccountCredentialAbuseSubjectKeys.PREFIX + "pressure:*";
-      var pressure = inspector.sync().keys(pressurePattern);
-      assertThat(pressure).hasSize(1);
-      assertThat(inspector.sync().del(pressure.toArray(byte[][]::new))).isEqualTo(1);
-      assertThat(inspector.sync().keys(pressurePattern)).isEmpty();
-      assertThat(inspector.sync().exists(seedSubjects.toArray(byte[][]::new))).isEqualTo(2);
-      Instant retrySample = redisNow(inspector);
-      assertSameWindow(seedSample, retrySample, policy);
-      service = atSample(policy, key, connection, retrySample);
-      assertThat(service.admit(seedSource, seedCandidate).outcome()).isEqualTo(Outcome.ADMITTED);
-      assertThat(inspector.sync().keys(pressurePattern)).hasSize(1);
-      for (int i = 0; i < 24; i++) {
-        service.admit(source("198.51.100." + (i + 1)), "new" + i + "@example.test");
-        assertEnvelope(inspector, policy);
-      }
+      assertThat(completedPressureLoss)
+          .as("pressure-loss proof stayed in its Redis window")
+          .isTrue();
       inspector.sync().flushdb();
       assertThat(
               inActiveWindow(policy, key, connection, inspector)
@@ -123,6 +104,58 @@ class AccountCredentialAbuseRedisIntegrationTest {
           .isEqualTo(Outcome.ADMITTED);
       assertEnvelope(inspector, policy);
     }
+  }
+
+  private static boolean provePressureLossInOneWindow(
+      AccountCredentialAbusePolicy policy,
+      AccountCredentialAbuseSubjectKeys.DigestKey key,
+      StatefulRedisConnection<byte[], byte[]> connection,
+      StatefulRedisConnection<byte[], byte[]> inspector)
+      throws InterruptedException {
+    Instant seedSample = freshWindowSample(inspector, policy);
+    long windowMillis = policy.window().toMillis();
+    long window = Math.floorDiv(seedSample.toEpochMilli(), windowMillis);
+    var seedSource = source("192.0.2.1");
+    String seedCandidate = "seed@example.test";
+    assertThat(
+            atSample(policy, key, connection, seedSample)
+                .admit(seedSource, seedCandidate)
+                .outcome())
+        .isEqualTo(Outcome.ADMITTED);
+    var seedSubjects =
+        inspector.sync().keys(AccountCredentialAbuseSubjectKeys.PREFIX + "subject:*");
+    assertThat(seedSubjects).hasSize(2);
+    String pressurePattern = AccountCredentialAbuseSubjectKeys.PREFIX + "pressure:*";
+    for (int i = 0; i < 48; i++) {
+      Instant sample = redisNow(inspector);
+      if (Math.floorDiv(sample.toEpochMilli(), windowMillis) != window) return false;
+      if (i == 24) {
+        var pressure = inspector.sync().keys(pressurePattern);
+        assertThat(pressure).hasSize(1);
+        assertThat(inspector.sync().del(pressure.toArray(byte[][]::new))).isEqualTo(1);
+        assertThat(inspector.sync().keys(pressurePattern)).isEmpty();
+        assertThat(inspector.sync().exists(seedSubjects.toArray(byte[][]::new))).isEqualTo(2);
+        Instant retrySample = redisNow(inspector);
+        if (Math.floorDiv(retrySample.toEpochMilli(), windowMillis) != window) return false;
+        assertThat(
+                atSample(policy, key, connection, retrySample)
+                    .admit(seedSource, seedCandidate)
+                    .outcome())
+            .isEqualTo(Outcome.ADMITTED);
+        assertThat(inspector.sync().keys(pressurePattern)).hasSize(1);
+        sample = redisNow(inspector);
+        if (Math.floorDiv(sample.toEpochMilli(), windowMillis) != window) return false;
+      }
+      var service = atSample(policy, key, connection, sample);
+      if (i < 24) {
+        service.admit(source("192.0.2." + (i + 1)), "candidate" + i + "@example.test");
+      } else {
+        int n = i - 24;
+        service.admit(source("198.51.100." + (n + 1)), "new" + n + "@example.test");
+      }
+      assertEnvelope(inspector, policy);
+    }
+    return Math.floorDiv(redisNow(inspector).toEpochMilli(), windowMillis) == window;
   }
 
   @Test
