@@ -330,6 +330,23 @@ raise SystemExit(0)
             raise SystemExit(f"{module}/{partition} did not reach the complete module check")
         if "-PfullCheck" not in check or any(value not in check for value in expected_check_properties):
             raise SystemExit(f"{module}/{partition} lost its full-check selector arguments")
+        exclusions = [check[i + 1] for i, arg in enumerate(check) if arg == "-x"]
+        expected_exclusions = set()
+        if partition != "1":
+            suffixes = {"Main", "Test", "IntegrationTest"}
+            if module in ("account-service", "game-session-service"):
+                suffixes.add("TestFixtures")
+            if module in ("game-session-service", "world-management-service"):
+                suffixes.add("CrossServiceTest")
+            expected_exclusions = {
+                f":{module}:{tool}{suffix}"
+                for tool in ("checkstyle", "spotbugs")
+                for suffix in suffixes
+            } | {f":{module}:spotlessCheck"}
+        if set(exclusions) != expected_exclusions or len(exclusions) != len(expected_exclusions):
+            raise SystemExit(f"{module}/{partition} has unexpected static-check exclusions: {exclusions}")
+        if "-x" in prepare:
+            raise SystemExit(f"{module}/{partition} excluded tasks while preparing the source inventory")
 
     for module in ("account-service", "game-session-service", "world-management-service", "common-security"):
         result, entries = invoke(module, "full")
@@ -339,6 +356,8 @@ raise SystemExit(0)
         python_calls = [entry["args"] for entry in entries if entry["tool"] == "python3"]
         if len(bash_calls) != 1 or f":{module}:check" not in bash_calls[0]:
             raise SystemExit(f"full check entrypoint changed for {module}")
+        if "-x" in bash_calls[0]:
+            raise SystemExit(f"full check entrypoint skipped tasks for {module}")
         if "-PfullCheck" not in bash_calls[0] or any(
             call[0].endswith("slow_service_ci_test_partition.py") for call in python_calls
         ):
