@@ -1,6 +1,5 @@
 import {
   AccountControlUiApiError,
-  accountControlUiLoginTimeoutMs,
   maxControlUiSessionLifetimeMs,
   type AccountControlUiApi,
   type AccountControlUiLoginRequest,
@@ -11,8 +10,9 @@ import {
   type ControlUiOwnerResponse,
 } from '../api/hostingFirstInvoice';
 
-// The Gateway caps the whole confirm/renew exchange at 60 s; leave bounded
-// time for delivery back to the browser without extending reads or sign-in.
+// Gateway caps total owner exchanges at 60 s including connection setup.
+// Leave a small delivery allowance; public sign-in has its own deadline.
+export const accountCheckoutOwnerTimeoutMs = 65_000;
 export const accountCheckoutPaymentTimeoutMs = 65_000;
 
 export interface ControlUiSessionView {
@@ -376,7 +376,7 @@ export class ControlUiSessionStore {
       method === 'POST' && /\/(confirm|renew)$/i.test(target.pathname);
     const timeout = paymentWrite
       ? accountCheckoutPaymentTimeoutMs
-      : accountControlUiLoginTimeoutMs;
+      : accountCheckoutOwnerTimeoutMs;
     const deadline = performance.now() + timeout;
     const deadlineTimer = setTimeout(() => {
       deadlineExpired = true;

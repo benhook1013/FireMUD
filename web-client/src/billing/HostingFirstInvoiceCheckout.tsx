@@ -537,6 +537,7 @@ export default function HostingFirstInvoiceCheckout({
         : await client.confirm(subscriptionId, latest.paymentIntentId, consent);
       const statusOnlyOutcome =
         handoff.status === 'AUTHORIZED_NOT_CONFIRMED' ||
+        handoff.status === 'requires_confirmation' ||
         handoff.status === 'requires_payment_method';
       if (
         !active() &&
@@ -554,7 +555,10 @@ export default function HostingFirstInvoiceCheckout({
         }
         return;
       }
-      if (handoff.status === 'AUTHORIZED_NOT_CONFIRMED') {
+      if (
+        handoff.status === 'AUTHORIZED_NOT_CONFIRMED' ||
+        handoff.status === 'requires_confirmation'
+      ) {
         setHeld(true);
         setRenewing(false);
         setAccepted(null);
@@ -685,7 +689,8 @@ export default function HostingFirstInvoiceCheckout({
         dispatchedAfterClose &&
         (!(error instanceof FirstInvoiceError) ||
           error.status === 0 ||
-          error.status === 502)
+          error.status === 502 ||
+          error.status === 503)
       ) {
         // Dispatch may have succeeded before the transport failed. Observe the
         // same invoice without changing its retained request or sending again.
@@ -843,6 +848,16 @@ export default function HostingFirstInvoiceCheckout({
     } finally {
       credentials.email = '';
       credentials.secret = '';
+      if (mounted.current && closedOperation.current === currentOperation) {
+        setMessage((current) =>
+          current ===
+            'Checking the current Account invoice before confirmation.' ||
+          current ===
+            'Verifying your primary authentication for this exact charge.'
+            ? ''
+            : current
+        );
+      }
       locked.current = false;
       setStripeActionPending(false);
       setBusy(false);
