@@ -393,6 +393,7 @@ function AccountLoginForm({
   const [secret, setSecret] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
+  const [invalidDraft, setInvalidDraft] = useState(false);
   const [sameRequestRecovery, setSameRequestRecovery] = useState(false);
   const signInFailure = useSyncExternalStore(
     sessionStore.subscribe,
@@ -433,21 +434,23 @@ function AccountLoginForm({
     ? recoveryPending
       ? 'Recovering the original sign-in. You can wait or start over.'
       : 'Signing in to Account. You can wait or start over.'
-    : recoveryRefusalStatus === 408
-      ? 'The sign-in upload timed out. The earlier attempt is still unresolved. Re-enter the same secret or code before the recovery window expires.'
-      : recoveryRefusalStatus === 429
-        ? 'Account rate-limited this sign-in. Wait and re-enter the same secret or code before the recovery window expires.'
-        : recoveryRefusalStatus === 409
-          ? 'Account refused this retry. Check your secret, or select Start over. If you use email codes, you may need a fresh code.'
-          : canRetrySignIn || (!email.trim() && hasLoginRecovery)
-            ? retrySignInInstruction
-            : sameRequestRecovery || hasExpiredLoginRecovery
-              ? expiredSignInInstruction
-              : signInFailure === 'denied'
-                ? 'Sign-in could not be completed. Check your email and primary authentication secret.'
-                : signInFailure === 'unavailable'
-                  ? 'Account sign-in is temporarily unavailable. Try again later.'
-                  : message;
+    : invalidDraft
+      ? 'Check your email and primary authentication secret before signing in.'
+      : recoveryRefusalStatus === 408
+        ? 'The sign-in upload timed out. The earlier attempt is still unresolved. Re-enter the same secret or code before the recovery window expires.'
+        : recoveryRefusalStatus === 429
+          ? 'Account rate-limited this sign-in. Wait and re-enter the same secret or code before the recovery window expires.'
+          : recoveryRefusalStatus === 409
+            ? 'Account refused this retry. Check your secret, or select Start over. If you use email codes, you may need a fresh code.'
+            : canRetrySignIn || (!email.trim() && hasLoginRecovery)
+              ? retrySignInInstruction
+              : sameRequestRecovery || hasExpiredLoginRecovery
+                ? expiredSignInInstruction
+                : signInFailure === 'denied'
+                  ? 'Sign-in could not be completed. Check your email and primary authentication secret.'
+                  : signInFailure === 'unavailable'
+                    ? 'Account sign-in is temporarily unavailable. Try again later.'
+                    : message;
   const locked = useRef(false);
   const emailInput = useRef<HTMLInputElement>(null);
   const focusEmailAfterReset = useRef(false);
@@ -495,11 +498,10 @@ function AccountLoginForm({
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (locked.current || busy || sessionStore.isLoginPending()) return;
+    setInvalidDraft(false);
     if (clearExpiredRecoveryDraft()) return;
     if (!validControlUiLoginCredentials(email.trim(), secret)) {
-      setMessage(
-        'Check your email and primary authentication secret before signing in.'
-      );
+      setInvalidDraft(true);
       return;
     }
     const recoveryRequestId = recoverySecretRequestId.current;
@@ -574,7 +576,8 @@ function AccountLoginForm({
           value={email}
           disabled={busy || loginPending}
           onChange={(event) => {
-            if (signInFailure === 'denied') sessionStore.clearSignInFailure();
+            setInvalidDraft(false);
+            if (signInFailure !== null) sessionStore.clearSignInFailure();
             const nextEmail = event.target.value;
             const nextRecoveryId = sessionStore.getLoginRecoveryRequestId(
               nextEmail.trim()
@@ -598,9 +601,6 @@ function AccountLoginForm({
                 recoverySecretRequestId.current = nextRecoveryId;
                 freshSecretAfterExpiry.current = false;
               } else if (
-                (currentRecoveryId === recoveryEmailNotEntered &&
-                  nextEmail.trim() !== '' &&
-                  nextRecoveryId === null) ||
                 (currentRecoveryId !== null &&
                   currentRecoveryId !== recoveryEmailNotEntered &&
                   currentRecoveryId !== nextRecoveryId) ||
@@ -630,12 +630,17 @@ function AccountLoginForm({
           value={secret}
           disabled={busy || loginPending}
           onChange={(event) => {
-            if (signInFailure === 'denied') sessionStore.clearSignInFailure();
+            setInvalidDraft(false);
+            if (signInFailure !== null) sessionStore.clearSignInFailure();
             const value = event.target.value;
             if (clearExpiredRecoveryDraft()) return;
             if (value !== '' && sessionStore.canRetrySignIn()) {
               const key = email.trim().toLowerCase();
-              if (!key || sessionStore.canRetrySignIn(email.trim())) {
+              if (
+                !key ||
+                recoverySecretRequestId.current === recoveryEmailNotEntered ||
+                sessionStore.canRetrySignIn(email.trim())
+              ) {
                 draftRecoveryState.current = 'live';
               } else {
                 distinctDraftEmail.current = key;
@@ -684,6 +689,7 @@ function AccountLoginForm({
               setBusy(false);
               sessionStore.discardLoginRecovery();
               setSameRequestRecovery(false);
+              setInvalidDraft(false);
               recoverySecretRequestId.current = null;
               setSecret('');
               setMessage('Start a new sign-in. ' + freshEmailCodeHint);

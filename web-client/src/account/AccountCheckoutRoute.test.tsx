@@ -790,6 +790,42 @@ describe('App-owned first-invoice route', () => {
     }
   );
 
+  it('puts current draft validation ahead of an earlier sign-in refusal and clears it on edit', async () => {
+    const { api, sessionStore } = setupApp();
+    const login = vi.mocked(api.login);
+    login.mockRejectedValueOnce(new AccountControlUiApiError(429));
+    const email = screen.getByLabelText('Account email');
+    const secret = screen.getByLabelText('Primary authentication secret');
+    const submit = () =>
+      fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    fireEvent.change(email, { target: { value: 'owner@example.com' } });
+    fireEvent.change(secret, { target: { value: 'fixture' } });
+    submit();
+    await screen.findByText(/Account sign-in is temporarily unavailable/);
+    expect(sessionStore.getSignInFailure()).toBe('unavailable');
+
+    fireEvent.change(email, { target: { value: 'not-an-email' } });
+    fireEvent.change(secret, { target: { value: 'fixture' } });
+    submit();
+    await screen.findByText(
+      /Check your email and primary authentication secret before signing in/
+    );
+    expect(
+      screen.queryByText(/Account sign-in is temporarily unavailable/)
+    ).toBeNull();
+    expect(login).toHaveBeenCalledTimes(1);
+
+    fireEvent.change(email, { target: { value: 'owner@example.com' } });
+    expect(
+      screen.queryByText(
+        /Check your email and primary authentication secret before signing in/
+      )
+    ).toBeNull();
+    submit();
+    await screen.findByText('in_existing');
+    expect(login).toHaveBeenCalledTimes(2);
+  });
+
   it('clears a resolved credential denial on edit and submits the corrected international address', async () => {
     const { api } = setupApp();
     const login = vi.mocked(api.login);
@@ -847,7 +883,18 @@ describe('App-owned first-invoice route', () => {
       loseFirstReply();
     });
     await screen.findByText(/re-enter the same secret and select Sign in/);
-    fillSignIn();
+    const recoverySecret = screen.getByLabelText(
+      'Primary authentication secret'
+    ) as HTMLInputElement;
+    const recoveryEmail = screen.getByLabelText('Account email');
+    fireEvent.change(recoverySecret, { target: { value: 'fixture' } });
+    const originalEmail = 'owner@example.com';
+    for (let i = 1; i <= originalEmail.length; i += 1) {
+      fireEvent.change(recoveryEmail, {
+        target: { value: originalEmail.slice(0, i) },
+      });
+      expect(recoverySecret.value).toBe('fixture');
+    }
     fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
     await screen.findByText('in_existing');
     expect(login.mock.calls[1][0].requestId).toBe(
