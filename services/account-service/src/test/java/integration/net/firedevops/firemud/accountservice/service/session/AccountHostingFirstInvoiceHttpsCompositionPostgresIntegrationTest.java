@@ -378,11 +378,16 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
               hosting.service(),
               issued.sources().manager);
       var renewalGate = new OwnerEntryGate("/first-invoice/renew");
+      var exactRetryGate = new OwnerEntryGate("/first-invoice/confirm", 2, false);
       try (var https =
               new HttpsReceiver(
-                  temporary, new AccountHostingFirstInvoiceController(payments), renewalGate);
+                  temporary,
+                  new AccountHostingFirstInvoiceController(payments),
+                  renewalGate,
+                  exactRetryGate);
           var requestExecutor = new TestRequestExecutor();
-          var releaseRenewalGate = renewalGate) {
+          var releaseRenewalGate = renewalGate;
+          var releaseExactRetryGate = exactRetryGate) {
         String path =
             "/billing/hosting/subscriptions/"
                 + hosting.creation().subscriptionId()
@@ -595,26 +600,19 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
         assertThat(hosting.firstInvoiceConfirmations()).isEqualTo(1);
         assertThat(count(hosting, "SELECT count(*) FROM subscription_first_invoice_command_claims"))
             .isOne();
-        var retryStart = new CountDownLatch(1);
+        exactRetryGate.arm();
         var exactRetryOne =
             asyncRequest(
-                https,
-                "POST",
-                path + "/confirm",
-                issued.compact(),
-                consent,
-                retryStart,
-                requestExecutor);
+                https, "POST", path + "/confirm", issued.compact(), consent, null, requestExecutor);
         var exactRetryTwo =
             asyncRequest(
-                https,
-                "POST",
-                path + "/confirm",
-                issued.compact(),
-                consent,
-                retryStart,
-                requestExecutor);
-        retryStart.countDown();
+                https, "POST", path + "/confirm", issued.compact(), consent, null, requestExecutor);
+        assertThat(exactRetryGate.arrived.await(30, TimeUnit.SECONDS))
+            .as("both exact retries reached the Account owner while still in flight")
+            .isTrue();
+        assertThat(exactRetryOne.isDone()).isFalse();
+        assertThat(exactRetryTwo.isDone()).isFalse();
+        releaseExactRetryGate.releaseNow();
         var handoff = exactRetryOne.get(60, TimeUnit.SECONDS);
         var duplicateHandoff = exactRetryTwo.get(60, TimeUnit.SECONDS);
         for (var retryHandoff : List.of(handoff, duplicateHandoff)) {
