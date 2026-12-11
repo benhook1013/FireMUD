@@ -74,13 +74,12 @@ public final class AccountHostingFirstInvoiceController {
         || binding.expectedRowVersion() <= 0
         || binding.expectedAuthorizationVersion() == null
         || binding.expectedAuthorizationVersion() < 0
-        || binding.acceptedTupleDigest() == null
-        || binding.acceptedTupleDigest().isBlank()
         || binding.invoiceExpiresAt() == null
         || binding.authorizationPurpose() == null) {
       throw new ResponseStatusException(
           HttpStatus.BAD_REQUEST, "Explicit invoice binding required");
     }
+    requireAcceptedTupleDigest(binding.acceptedTupleDigest());
     return noStore(
         new ReauthenticationResponse(
             payments.reauthenticate(

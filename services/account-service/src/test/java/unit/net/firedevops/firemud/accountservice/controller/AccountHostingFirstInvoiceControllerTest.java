@@ -216,6 +216,19 @@ class AccountHostingFirstInvoiceControllerTest {
         .isInstanceOfSatisfying(
             ResponseStatusException.class,
             failure -> assertThat(failure.getStatusCode().value()).isEqualTo(400));
+    var noncanonical = completeBinding.deepCopy().put("acceptedTupleDigest", "not-canonical");
+    var noncanonicalRequest =
+        new AccountHostingFirstInvoiceController.ReauthenticationRequest(
+            proofRequest,
+            original,
+            mapper.treeToValue(noncanonical, bindingType),
+            "owner@example.test",
+            "controlled-secret");
+    assertThatThrownBy(() ->
+            controller.reauthenticate(
+                transport, "Bearer controlled", subscription, noncanonicalRequest))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("canonical accepted tuple digest");
     verifyNoInteractions(service);
     assertThat(
             mapper

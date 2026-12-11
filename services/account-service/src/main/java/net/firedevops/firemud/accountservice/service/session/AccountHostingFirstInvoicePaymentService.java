@@ -21,6 +21,7 @@ import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePay
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.SignedPaymentRead;
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier;
+import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidenceRepository.SourceEvidenceUnavailableException;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.BillingTimeExpired;
@@ -573,6 +574,7 @@ public final class AccountHostingFirstInvoicePaymentService {
   private static boolean isAuthenticationRefusal(RuntimeException failure) {
     return failure instanceof AccountBearerCurrentnessRefused
         || failure instanceof AccountAuthorityUnavailable
+        || failure instanceof SourceEvidenceUnavailableException
         || failure instanceof AccountRestrictionRefused
         || failure instanceof RestrictionProjectionUnavailableException
         || failure instanceof RegistryRefusedException
