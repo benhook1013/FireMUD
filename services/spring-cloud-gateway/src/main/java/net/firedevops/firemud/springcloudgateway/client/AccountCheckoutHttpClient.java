@@ -3,8 +3,17 @@ package net.firedevops.firemud.springcloudgateway.client;
 import io.netty.channel.ChannelOption;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
-import java.io.File;
+import io.netty.handler.ssl.SslProvider;
+import java.io.IOException;
+import java.net.Socket;
 import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.GeneralSecurityException;
+import java.security.KeyStore;
+import java.security.cert.CertificateException;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.List;
@@ -12,7 +21,11 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
+import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLParameters;
+import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509ExtendedTrustManager;
+import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.springcloudgateway.config.AccountCheckoutReceivingProperties;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
@@ -85,14 +98,18 @@ public final class AccountCheckoutHttpClient {
     this.confirmationResponseTimeoutMs = confirmationResponseTimeoutMs;
   }
 
-  /** Builds a client that trusts only the explicitly configured Account HTTPS CA. */
+  /** Builds a client that verifies the configured Account CA, host, and workload identity. */
   public static AccountCheckoutHttpClient create(AccountCheckoutReceivingProperties properties) {
     Objects.requireNonNull(properties);
     properties.validateEnabledConfiguration();
     try {
       SslContext sslContext =
           SslContextBuilder.forClient()
-              .trustManager(new File(properties.getAccountCaCertPath()))
+              .sslProvider(SslProvider.JDK)
+              .trustManager(
+                  accountTrustManager(
+                      Path.of(properties.getAccountCaCertPath()),
+                      properties.getWorkloadNamespace()))
               .build();
       HttpClient httpClient =
           HttpClient.newConnection()
@@ -126,6 +143,94 @@ public final class AccountCheckoutHttpClient {
     } catch (Exception invalidTls) {
       throw new IllegalStateException(
           "Checkout receiving could not initialize verified Account HTTPS", invalidTls);
+    }
+  }
+
+  private static X509ExtendedTrustManager accountTrustManager(Path caPath, String namespace)
+      throws GeneralSecurityException, IOException {
+    var anchors = KeyStore.getInstance(KeyStore.getDefaultType());
+    anchors.load(null, null);
+    try (var input = Files.newInputStream(caPath)) {
+      int index = 0;
+      for (var certificate : CertificateFactory.getInstance("X.509").generateCertificates(input)) {
+        anchors.setCertificateEntry("account-ca-" + index++, certificate);
+      }
+      if (index == 0) {
+        throw new CertificateException("Account HTTPS has no configured trust anchors");
+      }
+    }
+    var factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+    factory.init(anchors);
+    for (var manager : factory.getTrustManagers()) {
+      if (manager instanceof X509ExtendedTrustManager delegate) {
+        return new AccountWorkloadTrustManager(delegate, namespace);
+      }
+    }
+    throw new CertificateException("Account HTTPS requires an extended X.509 trust manager");
+  }
+
+  private static final class AccountWorkloadTrustManager extends X509ExtendedTrustManager {
+    private final X509ExtendedTrustManager delegate;
+    private final String namespace;
+
+    private AccountWorkloadTrustManager(X509ExtendedTrustManager delegate, String namespace) {
+      this.delegate = delegate;
+      this.namespace = namespace;
+    }
+
+    private void checkAccount(X509Certificate[] chain) throws CertificateException {
+      if (chain == null
+          || chain.length == 0
+          || GrpcPeerIdentity.fromCertificate(chain[0])
+              .filter(peer -> peer.isInNamespace(namespace) && peer.isService("account-service"))
+              .isEmpty()) {
+        throw new CertificateException(
+            "Account HTTPS peer workload identity could not be verified");
+      }
+    }
+
+    @Override
+    public void checkServerTrusted(X509Certificate[] chain, String type, SSLEngine engine)
+        throws CertificateException {
+      delegate.checkServerTrusted(chain, type, engine);
+      checkAccount(chain);
+    }
+
+    @Override
+    public void checkServerTrusted(X509Certificate[] chain, String type, Socket socket)
+        throws CertificateException {
+      delegate.checkServerTrusted(chain, type, socket);
+      checkAccount(chain);
+    }
+
+    @Override
+    public void checkServerTrusted(X509Certificate[] chain, String type)
+        throws CertificateException {
+      delegate.checkServerTrusted(chain, type);
+      checkAccount(chain);
+    }
+
+    @Override
+    public void checkClientTrusted(X509Certificate[] chain, String type, SSLEngine engine)
+        throws CertificateException {
+      delegate.checkClientTrusted(chain, type, engine);
+    }
+
+    @Override
+    public void checkClientTrusted(X509Certificate[] chain, String type, Socket socket)
+        throws CertificateException {
+      delegate.checkClientTrusted(chain, type, socket);
+    }
+
+    @Override
+    public void checkClientTrusted(X509Certificate[] chain, String type)
+        throws CertificateException {
+      delegate.checkClientTrusted(chain, type);
+    }
+
+    @Override
+    public X509Certificate[] getAcceptedIssuers() {
+      return delegate.getAcceptedIssuers();
     }
   }
 
