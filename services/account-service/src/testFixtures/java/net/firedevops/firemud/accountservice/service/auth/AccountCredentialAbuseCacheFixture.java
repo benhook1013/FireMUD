@@ -96,7 +96,8 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
         RedisURI.Builder.redis(cache.getHost(), cache.getMappedPort(6379))
             .withTimeout(Duration.ofSeconds(2));
     requireAuthentication(address.build());
-    var admin = RedisClient.create(address.withAuthentication("default", cache.adminPassword).build());
+    var admin =
+        RedisClient.create(address.withAuthentication("default", cache.adminPassword).build());
     try (var adminConnection = admin.connect(ByteArrayCodec.INSTANCE)) {
       if (!adminConnection.sync().info("server").contains(QUALIFIED_REDIS_VERSION_LINE))
         throw new IllegalStateException("Exact Redis fixture version required");
@@ -247,7 +248,8 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
       }
       // One final bounded TIME read after the sleep may observe the new window.
       Thread.sleep(
-          Duration.ofNanos(Math.min(remaining, Duration.ofSeconds(secondsUntilRollover).toNanos())));
+          Duration.ofNanos(
+              Math.min(remaining, Duration.ofSeconds(secondsUntilRollover).toNanos())));
     }
   }
 

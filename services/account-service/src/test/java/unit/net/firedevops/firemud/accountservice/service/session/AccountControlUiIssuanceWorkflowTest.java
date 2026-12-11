@@ -1216,11 +1216,12 @@ class AccountControlUiIssuanceWorkflowTest {
           return null;
         });
     if (rollbackFailed) {
-      doAnswer(call -> {
-            TransactionSynchronizationManager.clear();
-            throw new org.springframework.transaction.TransactionSystemException(
-                "synthetic rollback unavailable");
-          })
+      doAnswer(
+              call -> {
+                TransactionSynchronizationManager.clear();
+                throw new org.springframework.transaction.TransactionSystemException(
+                    "synthetic rollback unavailable");
+              })
           .when(f.transactions)
           .rollback(any());
     }

@@ -196,13 +196,15 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
               "6379");
 
   @Container
-  static final AccountCredentialAbuseCacheFixture.CacheContainer credentialCache = AccountCredentialAbuseCacheFixture.container();
+  static final AccountCredentialAbuseCacheFixture.CacheContainer credentialCache =
+      AccountCredentialAbuseCacheFixture.container();
 
   @org.junit.jupiter.api.AfterAll
   static void closeOwnedNetwork() {
     Throwable failure = null;
     for (Runnable cleanup :
-        List.<Runnable>of(credentialCache::stop, replica::stop, redis::stop, postgres::stop, NETWORK::close)) {
+        List.<Runnable>of(
+            credentialCache::stop, replica::stop, redis::stop, postgres::stop, NETWORK::close)) {
       try {
         cleanup.run();
       } catch (RuntimeException | Error cleanupFailure) {
