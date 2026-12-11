@@ -22,10 +22,7 @@ export class AccountControlUiApiError extends Error {
   readonly status: number;
   readonly uncertain: boolean;
 
-  constructor(
-    status: number,
-    uncertain = status < 400 || status === 408 || status >= 500
-  ) {
+  constructor(status: number, uncertain = status < 400 || status >= 500) {
     super('Account sign-in could not be completed.');
     this.name = 'AccountControlUiApiError';
     this.status = status;
@@ -241,6 +238,8 @@ export function createAccountControlUiApi(
         try {
           assertWithinDeadline();
           if (response.status !== 200) {
+            // The receiving Gateway emits HTTP 408 before calling Account.
+            // A browser timeout with no response remains uncertain (status 0).
             throw new AccountControlUiApiError(response.status);
           }
         } catch (error) {

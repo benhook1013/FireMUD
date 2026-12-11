@@ -1063,7 +1063,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     if (!databaseWallTime().isBefore(dispatch.validUntil())) throw new HandoffExpired();
   }
 
-  /** The final billing clock gate expired, distinct from other handoff refusals. */
+  /** The billing clock gate expired, distinct from other owner or handoff refusals. */
   public static final class HandoffExpired extends IllegalStateException {
     private static final long serialVersionUID = 1L;
 
@@ -1112,7 +1112,8 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     long budgetMillis = requireTransportBudgetMillis(transportBudget);
     var invoice = requireOwner(dispatch.invoice().subscriptionId(), actor);
     requireCurrentReservedInstrument(invoice);
-    requireCheckoutCurrent(invoice);
+    requireCurrentCheckoutPolicy(invoice);
+    if (!now().isBefore(invoice.expiresAt())) throw new HandoffExpired();
     requireAwaitingPayment(invoice, dispatch.expectedRowVersion());
     intents.lockForFirstInvoiceCommand(invoice.creationRequestId(), dispatch.expectedRowVersion());
     Record auth = Objects.requireNonNull(authorization(dispatch.authorizationRequestId()));

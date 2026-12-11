@@ -72,7 +72,7 @@ const maximumElapsedSessionMs = 299_000;
 type LoginRecovery = Pick<
   AccountControlUiLoginRequest,
   'requestId' | 'callerContextId' | 'email'
-> & { expiresAt: number; startedAt: number; refusal?: 409 | 429 };
+> & { expiresAt: number; startedAt: number; refusal?: 408 | 409 | 429 };
 
 function secureOrigin(value: string): URL {
   let parsed: URL;
@@ -281,6 +281,7 @@ export class ControlUiSessionStore {
   private readonly clearQueryCache?: () => void;
   private snapshot: ControlUiSessionView | null = null;
   private expiredIdentity: string | null = null;
+  private queuedExpiry: { identity: string; revision: number } | null = null;
   private bearer: string | null = null;
   private revision = 0;
   private loginController: AbortController | null = null;
@@ -303,16 +304,39 @@ export class ControlUiSessionStore {
   }
 
   readonly getSession = (): ControlUiSessionView | null => {
-    if (this.snapshot && this.hasObservedExpiry(this.snapshot)) {
+    const session = this.snapshot;
+    if (session && this.hasObservedExpiry(session)) {
+      this.queueObservedExpiry(session.identity);
       return null;
     }
-    return this.snapshot;
+    return session;
   };
 
-  readonly getSessionEndReason = (): SessionEndReason =>
-    this.snapshot && this.hasObservedExpiry(this.snapshot)
-      ? 'expired'
-      : this.sessionEndReason;
+  readonly getSessionEndReason = (): SessionEndReason => {
+    const session = this.snapshot;
+    if (session && this.hasObservedExpiry(session)) {
+      this.queueObservedExpiry(session.identity);
+      return 'expired';
+    }
+    return this.sessionEndReason;
+  };
+
+  private queueObservedExpiry(identity: string): void {
+    const revision = this.revision;
+    if (
+      this.queuedExpiry?.identity === identity &&
+      this.queuedExpiry.revision === revision
+    )
+      return;
+    const expiry = { identity, revision };
+    this.queuedExpiry = expiry;
+    // External-store getters may run while React renders. Publish separately.
+    queueMicrotask(() => {
+      if (this.queuedExpiry !== expiry) return;
+      this.queuedExpiry = null;
+      this.clearIfCurrent(identity, revision, 'expired');
+    });
+  }
 
   readonly hasRejectedSession = (): boolean =>
     this.getSessionEndReason() === 'rejected';
@@ -628,10 +652,15 @@ export class ControlUiSessionStore {
         this.emitChange();
         throw new ControlUiSessionError('LOGIN_RECOVERY_EXPIRED');
       }
+      const retryRefusal =
+        error instanceof AccountControlUiApiError &&
+        (error.status === 408 || error.status === 409 || error.status === 429)
+          ? error.status
+          : undefined;
       const recoverable =
         !(error instanceof AccountControlUiApiError) ||
         error.uncertain ||
-        (retry !== null && (error.status === 409 || error.status === 429));
+        (retry !== null && retryRefusal !== undefined);
       if (recoverable && observedFailureAt < expiresAt) {
         this.loginRecovery = {
           requestId: request.requestId,
@@ -639,12 +668,7 @@ export class ControlUiSessionStore {
           email: request.email,
           expiresAt,
           startedAt,
-          refusal:
-            retry !== null &&
-            error instanceof AccountControlUiApiError &&
-            (error.status === 409 || error.status === 429)
-              ? error.status
-              : undefined,
+          refusal: retry !== null ? retryRefusal : undefined,
         };
         this.loginRecoveryTimer = setTimeout(
           () => {
@@ -664,7 +688,8 @@ export class ControlUiSessionStore {
       } else {
         // Only a closed, sanitized result outlives the mounted form.
         this.signInFailure =
-          error instanceof AccountControlUiApiError && error.status === 429
+          error instanceof AccountControlUiApiError &&
+          (error.status === 408 || error.status === 429)
             ? 'unavailable'
             : 'denied';
         this.emitChange();
@@ -693,7 +718,7 @@ export class ControlUiSessionStore {
       : null;
   }
 
-  getLoginRecoveryRefusal(email?: string): 409 | 429 | null {
+  getLoginRecoveryRefusal(email?: string): 408 | 409 | 429 | null {
     return !this.isLoginPending() && this.canRetrySignIn(email)
       ? (this.loginRecovery?.refusal ?? null)
       : null;

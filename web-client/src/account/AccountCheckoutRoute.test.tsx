@@ -161,6 +161,31 @@ afterEach(() => {
 });
 
 describe('App-owned first-invoice route', () => {
+  it('labels the checkout tab and restores the previous title when leaving', async () => {
+    const priorTitle = document.title;
+    document.title = 'FireMUD';
+    setupApp();
+    try {
+      expect(document.title).toBe('Hosting checkout | FireMUD');
+      act(() => {
+        window.history.replaceState({}, '', '/');
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      });
+      expect(document.title).toBe('FireMUD');
+      act(() => {
+        window.history.replaceState({}, '', checkoutPath);
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      });
+      expect(document.title).toBe('Hosting checkout | FireMUD');
+    } finally {
+      act(() => {
+        window.history.replaceState({}, '', '/');
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      });
+      document.title = priorTitle;
+    }
+  });
+
   it('reads the latest pathname when navigation happens before listener registration', () => {
     window.history.replaceState({}, '', '/');
     const addListener = window.addEventListener.bind(window);
@@ -718,7 +743,7 @@ describe('App-owned first-invoice route', () => {
     }
   );
 
-  it.each([401, 429])(
+  it.each([401, 408, 429])(
     'keeps definitive sign-in status %i across Back and Forward',
     async (status) => {
       window.history.replaceState({}, '', '/');

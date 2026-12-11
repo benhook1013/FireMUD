@@ -154,6 +154,8 @@ class HeaderTrustFilterTest {
     assertThat(canonical.getRequest().getHeaders().getFirst("X-Client-IP")).isEqualTo("192.0.2.10");
     assertThat(origin).isNotNull();
     assertThat(origin.sourceContext().canonicalClientAddress()).isEqualTo("192.0.2.10");
+    assertThat((String) canonical.getAttribute(HeaderTrustFilter.VERIFIED_CLIENT_IP_ATTRIBUTE))
+        .isEqualTo("192.0.2.10");
   }
 
   @Test

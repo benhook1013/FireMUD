@@ -81,6 +81,7 @@ export default function HostingFirstInvoiceCheckout({
   const checkoutHeading = useRef<HTMLHeadingElement>(null);
   const focusCheckoutHeading = useRef(false);
   const renewalEmail = useRef<HTMLInputElement>(null);
+  const lastAuthorizationFocus = useRef<HTMLElement | null>(null);
   const [renewalFocusRequest, setRenewalFocusRequest] = useState(0);
   useLayoutEffect(() => {
     if (renewalFocusRequest > 0) renewalEmail.current?.focus();
@@ -219,6 +220,21 @@ export default function HostingFirstInvoiceCheckout({
       !canRetryExactReauthentication &&
       !renewing
     );
+  const authorizationFormVisible =
+    !closed &&
+    invoice !== undefined &&
+    !query.isError &&
+    awaitingPayment &&
+    paymentAvailable &&
+    !readOnlyRecovery;
+  useLayoutEffect(() => {
+    const focused = lastAuthorizationFocus.current;
+    if (authorizationFormVisible || !focused) return;
+    lastAuthorizationFocus.current = null;
+    if (!focused.isConnected && document.activeElement === document.body)
+      checkoutHeading.current?.focus();
+  }, [authorizationFormVisible]);
+
   const retainedOperationMatchesAttempt = Boolean(
     dispatchedOperation &&
     invoice &&
@@ -873,6 +889,34 @@ export default function HostingFirstInvoiceCheckout({
           error.status === 409 &&
           (failedAttempt?.authorizationRequestId || openingProofRetry)
         ) {
+          if (openingProofRetry && failedAttempt) {
+            const refreshed = await query.refetch();
+            if (
+              (!active() && !locallyClosed()) ||
+              attempt.current !== failedAttempt
+            )
+              return;
+            const current = refreshed.data;
+            if (
+              refreshed.isSuccess &&
+              current?.state === 'AWAITING_PAYMENT' &&
+              current.authorizationVersion === 0 &&
+              current.confirmationRequestId === null &&
+              current.preRowOriginalRequestId === null &&
+              sameCharge(current, failedAttempt.invoice) &&
+              Date.now() < Date.parse(current.expiresAt)
+            ) {
+              // Keep both request IDs. Any new authorization stays explicit.
+              setUnresolvedReauthentication(null);
+              setHeld(false);
+              setRenewing(false);
+              setEvidenceReady(false);
+              setMessage(
+                'Account did not retain this opening authentication. Review the same charge and explicitly retry.'
+              );
+              return;
+            }
+          }
           attempt.current = null;
           setUnresolvedReauthentication(null);
           setHeld(true);
@@ -883,7 +927,7 @@ export default function HostingFirstInvoiceCheckout({
               ? 'Account refused this exact authentication retry. Check Account status and explicitly renew the same operation if it is still available.'
               : 'Account refused this renewal. Check the invoice status and explicitly renew the current authorization.'
           );
-          await query.refetch();
+          if (!openingProofRetry) await query.refetch();
           return;
         }
         setMessage(
@@ -1096,7 +1140,20 @@ export default function HostingFirstInvoiceCheckout({
                     )}
                   </Alert>
                 ) : (
-                  <>
+                  <Stack
+                    spacing={2}
+                    onFocusCapture={(event) => {
+                      if (event.target instanceof HTMLElement)
+                        lastAuthorizationFocus.current = event.target;
+                    }}
+                    onBlurCapture={(event) => {
+                      if (
+                        event.relatedTarget instanceof Node &&
+                        !event.currentTarget.contains(event.relatedTarget)
+                      )
+                        lastAuthorizationFocus.current = null;
+                    }}
+                  >
                     <TextField
                       label="Account email"
                       inputRef={renewalEmail}
@@ -1155,7 +1212,7 @@ export default function HostingFirstInvoiceCheckout({
                           ? 'Resume exact confirmation'
                           : 'Authorize first-invoice charge'}
                     </Button>
-                  </>
+                  </Stack>
                 )}
               </>
             ) : null}
