@@ -24,7 +24,7 @@ class CanonicalGameplayRegionHandoffDeadlineTest {
     long wallDeadline = renewalStartedAt + 5_000L;
     Deadline renewalCutoff = Deadline.after(3, TimeUnit.SECONDS);
     Clock rewound = Clock.fixed(Instant.ofEpochMilli(renewalStartedAt - 60_000L), ZoneOffset.UTC);
-    var sql = sqlWithoutStorage();
+    var sql = sqlWithoutStorage(new AtomicInteger());
     var tags = new CanonicalGameplayTenantGameplayTagRepository(sql, "test", 1);
     var repository = new CanonicalGameplayRegionOwnerTransferRepository(sql, rewound, tags);
 
@@ -40,7 +40,9 @@ class CanonicalGameplayRegionHandoffDeadlineTest {
 
   @Test
   void transferInventoryReadDoesNotStartAfterTheEnclosingMonotonicDeadline() {
-    var inventory = new CanonicalGameplayBindingInventoryRepository(sqlWithoutStorage());
+    var acquisitions = new AtomicInteger();
+    var inventory =
+        new CanonicalGameplayBindingInventoryRepository(sqlWithoutStorage(acquisitions));
     var clock = Clock.systemUTC();
     var operations = new AtomicInteger();
     assertThatThrownBy(() ->
@@ -51,13 +53,15 @@ class CanonicalGameplayRegionHandoffDeadlineTest {
                 unused -> operations.incrementAndGet()))
         .isInstanceOf(IllegalStateException.class);
     assertThat(operations).hasValue(0);
+    assertThat(acquisitions).as("no SQL connection is requested after the cutoff").hasValue(0);
   }
 
-  private static DSLContext sqlWithoutStorage() {
+  private static DSLContext sqlWithoutStorage(AtomicInteger acquisitions) {
     return DSL.using(
         new ConnectionProvider() {
           @Override
           public Connection acquire() {
+            acquisitions.incrementAndGet();
             throw new AssertionError("Deadline admission must not acquire a SQL connection");
           }
 

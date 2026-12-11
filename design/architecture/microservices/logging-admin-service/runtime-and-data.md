@@ -12,7 +12,7 @@ Logging & Admin is the operator-facing policy, audit, and observability coordina
 
 Local receipt/projection storage preparation and authenticated readback are recorded in [Player Access and Session](../../../project-management/implementation-tracking/player-access-and-session.md#logging-account-audit-receiving-preparation). The live Create RPC remains unavailable before storage, Account delivery is not automatically scheduled, and this preparation supplies no retention cleanup, historical provenance upgrade or Account recovery authority.
 
-Migration `V1005` validates its constraints, builds an ordinary unique index, and backfills the audit projection in one Flyway transaction; acquired table locks remain held until commit. The current migration proof uses quiescent fixtures and does not establish an online-rollout guarantee.
+Migration `V1005` validates its constraints, builds an ordinary unique index, and backfills the audit projection in one Flyway transaction; acquired table locks remain held until commit. Under [ADR 0185](../../decisions/adr-0185-no-data-carry-over-before-v1.md) no test seeds pre-`V1005` rows any more; current tests check the resulting constraints on a fresh schema, and nothing establishes an online-rollout guarantee.
 
 ### Audit envelope and receipt retention
 

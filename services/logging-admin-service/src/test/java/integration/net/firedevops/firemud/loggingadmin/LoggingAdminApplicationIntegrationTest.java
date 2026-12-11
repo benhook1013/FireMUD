@@ -154,21 +154,25 @@ class LoggingAdminApplicationIntegrationTest {
     assertThat(logQueryService.queryLogs(new QueryLogsRequest(42L, eventId)))
         .containsExactly("Account audit event " + eventId);
 
-    assertThatThrownBy(() ->
-            dsl.update(ACCOUNT_AUDIT_RECEIPTS)
-                .set(ACCOUNT_AUDIT_RECEIPTS.PAYLOAD_DIGEST, "sha256:" + "z".repeat(64))
-                .where(ACCOUNT_AUDIT_RECEIPTS.RECEIPT_ID.eq(receipt.getReceiptId()))
-                .execute())
-        .isInstanceOf(DataIntegrityViolationException.class)
-        .hasMessageContaining("chk_account_audit_receipt_digest_format");
-    assertThatThrownBy(() ->
-            dsl.update(LOG_EVENTS)
-                .set(LOG_EVENTS.TENANT_ID, 0L)
-                .set(LOG_EVENTS.TENANT_KEY, 0L)
-                .where(LOG_EVENTS.ID.eq(projection.getId()))
-                .execute())
-        .isInstanceOf(DataIntegrityViolationException.class)
-        .hasMessageContaining("chk_log_events_tenant_audit_positive_tenant_id");
+    for (String invalidDigest : List.of("sha256:" + "z".repeat(64), "sha256:" + "A".repeat(64))) {
+      assertThatThrownBy(() ->
+              dsl.update(ACCOUNT_AUDIT_RECEIPTS)
+                  .set(ACCOUNT_AUDIT_RECEIPTS.PAYLOAD_DIGEST, invalidDigest)
+                  .where(ACCOUNT_AUDIT_RECEIPTS.RECEIPT_ID.eq(receipt.getReceiptId()))
+                  .execute())
+          .isInstanceOf(DataIntegrityViolationException.class)
+          .hasMessageContaining("chk_account_audit_receipt_digest_format");
+    }
+    for (long invalidTenant : List.of(0L, -9L)) {
+      assertThatThrownBy(() ->
+              dsl.update(LOG_EVENTS)
+                  .set(LOG_EVENTS.TENANT_ID, invalidTenant)
+                  .set(LOG_EVENTS.TENANT_KEY, invalidTenant)
+                  .where(LOG_EVENTS.ID.eq(projection.getId()))
+                  .execute())
+          .isInstanceOf(DataIntegrityViolationException.class)
+          .hasMessageContaining("chk_log_events_tenant_audit_positive_tenant_id");
+    }
   }
 
   @Test
