@@ -124,6 +124,7 @@ public final class HeaderTrustFilter implements WebFilter, Ordered {
     if (directAccountLogin) {
       canonicalClientIp = canonicalSocketPeer(remoteAddress);
       if (canonicalClientIp == null) {
+        LOG.debug("Refusing isolated Account login: direct socket origin not qualified");
         exchange.getResponse().setStatusCode(HttpStatus.SERVICE_UNAVAILABLE);
         exchange.getResponse().getHeaders().setCacheControl("no-store");
         return exchange.getResponse().setComplete();

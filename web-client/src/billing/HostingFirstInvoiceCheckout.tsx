@@ -52,7 +52,7 @@ export default function HostingFirstInvoiceCheckout({
   const [email, setEmail] = useState('');
   const [secret, setSecret] = useState('');
   const [notice, setMessage] = useState<
-    string | { failedPreflightRead: number }
+    string | { failedPreflightRead: number; afterAuthentication?: true }
   >('');
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState(false);
@@ -70,6 +70,10 @@ export default function HostingFirstInvoiceCheckout({
   const [closed, setClosed] = useState(false);
   const checkoutHeading = useRef<HTMLHeadingElement>(null);
   const focusCheckoutHeading = useRef(false);
+  const renewalEmail = useRef<HTMLInputElement>(null);
+  useLayoutEffect(() => {
+    if (renewing && !closed) renewalEmail.current?.focus();
+  }, [renewing, closed]);
   useLayoutEffect(() => {
     if (!focusCheckoutHeading.current) return;
     focusCheckoutHeading.current = false;
@@ -123,10 +127,13 @@ export default function HostingFirstInvoiceCheckout({
     networkMode: 'always',
     refetchOnWindowFocus: true,
     enabled: (current) =>
-      !closed || pending || current.state.data?.state === 'RECONCILING',
+      !closed ||
+      (pending && !statusOnly) ||
+      current.state.data?.state === 'RECONCILING',
     refetchInterval: (current) =>
       current.state.data?.state === 'RECONCILING' ||
-      (current.state.data?.state === 'AWAITING_PAYMENT' &&
+      (!statusOnly &&
+        current.state.data?.state === 'AWAITING_PAYMENT' &&
         now < Date.parse(current.state.data.expiresAt) &&
         (pending ||
           (!closed &&
@@ -141,7 +148,9 @@ export default function HostingFirstInvoiceCheckout({
     typeof notice === 'string'
       ? notice
       : query.isError && query.errorUpdateCount === notice.failedPreflightRead
-        ? 'The latest Account status check failed. Check Account status before authorizing. No new confirmation was sent.'
+        ? notice.afterAuthentication
+          ? 'The Account status check did not finish successfully. Check status before resuming this confirmation. No new confirmation was sent.'
+          : 'The latest Account status check failed. Check Account status before authorizing. No new confirmation was sent.'
         : '';
   const invoice = query.data;
   const committed = invoice?.state === 'COMMITTED' && !query.isError;
@@ -451,9 +460,10 @@ export default function HostingFirstInvoiceCheckout({
         paymentStatus?.status !== 'success' ||
         paymentStatus.fetchStatus !== 'idle'
       ) {
-        setMessage(
-          'The Account status check did not finish successfully. Check status before resuming this confirmation. No new confirmation was sent.'
-        );
+        setMessage({
+          failedPreflightRead: paymentStatus?.errorUpdateCount ?? 0,
+          afterAuthentication: true,
+        });
         return;
       }
       if (Date.now() >= Date.parse(latest.expiresAt)) {
@@ -1030,6 +1040,7 @@ export default function HostingFirstInvoiceCheckout({
                   <>
                     <TextField
                       label="Account email"
+                      inputRef={renewalEmail}
                       type="email"
                       autoComplete="off"
                       value={email}
