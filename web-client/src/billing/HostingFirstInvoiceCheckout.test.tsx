@@ -586,8 +586,8 @@ describe('owner first-invoice checkout', () => {
     ).toBeTruthy();
   });
 
-  it.each([2, 3])(
-    'binds a delayed version-2 handoff to the authorization Account still exposes (observed %s)',
+  it.each(['failed', 2, 3] as const)(
+    'waits for an in-flight Account read before using a version-2 handoff (observed %s)',
     async (authorizationVersion) => {
       const requestId = '44444444-4444-4444-8444-444444444444';
       const original = {
@@ -607,22 +607,38 @@ describe('owner first-invoice checkout', () => {
         requestId,
         expectedAuthorizationVersion: 1,
       });
-      setCurrent({ ...original, authorizationVersion });
+      const status = deferred<void>();
+      client.read.mockImplementationOnce(async () => {
+        await status.promise;
+        if (authorizationVersion === 'failed') throw new FirstInvoiceError(503);
+        return { ...original, authorizationVersion };
+      });
       const check = screen.getByRole<HTMLButtonElement>('button', {
         name: 'Check Account status',
       });
       fireEvent.click(check);
       await waitFor(() => expect(client.read).toHaveBeenCalledTimes(3));
-      await waitFor(() => expect(check.disabled).toBe(false));
       await act(async () => {
         reply.resolve({ status: 'requires_action', clientSecret: 'fixture' });
         await reply.promise;
       });
+      expect(stripe.handleNextAction).not.toHaveBeenCalled();
+      if (authorizationVersion === 'failed') {
+        await act(async () => status.resolve());
+        await screen.findByText(
+          /Stripe authentication did not start because the Account status check failed/
+        );
+        expect(stripe.handleNextAction).not.toHaveBeenCalled();
+      } else {
+        const observed = { ...original, authorizationVersion };
+        setCurrent(observed);
+        await act(async () => status.resolve());
+      }
       if (authorizationVersion === 2) {
         await waitFor(() =>
           expect(stripe.handleNextAction).toHaveBeenCalledOnce()
         );
-      } else {
+      } else if (authorizationVersion === 3) {
         await screen.findByText(/Account authorization changed/);
         expect(stripe.handleNextAction).not.toHaveBeenCalled();
       }
@@ -798,9 +814,15 @@ describe('owner first-invoice checkout', () => {
       clientSecret: string | null;
     }>();
     client.confirm.mockReturnValue(confirmation.promise);
-    fireEvent.click(button);
-    fireEvent.click(button);
+    const readsBeforeSubmit = client.read.mock.calls.length;
+    act(() => {
+      fireEvent.click(button);
+      expect((button as HTMLButtonElement).disabled).toBe(false);
+      fireEvent.click(button);
+    });
     await waitFor(() => expect(client.confirm).toHaveBeenCalledTimes(1));
+    expect(client.read).toHaveBeenCalledTimes(readsBeforeSubmit + 1);
+    expect(client.reauthenticate).toHaveBeenCalledTimes(1);
     const reauth = client.reauthenticate.mock.calls[0][1];
     const request = client.confirm.mock.calls[0][2];
     expect(reauth).toMatchObject({
@@ -1226,18 +1248,30 @@ describe('owner first-invoice checkout', () => {
     expect(client.confirm.mock.calls[1]).toEqual(client.confirm.mock.calls[0]);
   });
 
-  it('does not convert Stripe dismissal/error into success or expose provider text', async () => {
-    const { stripe } = setup();
-    stripe.handleNextAction.mockResolvedValue({
-      error: { type: 'api_error', message: 'private client secret' },
-    });
-    fireEvent.click(await consent());
-    await screen.findByText(
-      'Stripe authentication was not completed. Check Account status or resume the same confirmation.'
-    );
-    expect(screen.queryByText(/Account confirmed and committed/)).toBeNull();
-    expect(document.body.textContent).not.toContain('private client secret');
-  });
+  it.each([false, true])(
+    'refreshes Account without exposing returned or thrown Stripe failure (throws %s)',
+    async (throws) => {
+      const { client, stripe } = setup();
+      if (throws) {
+        stripe.handleNextAction.mockRejectedValue(
+          new Error('private client secret')
+        );
+      } else {
+        stripe.handleNextAction.mockResolvedValue({
+          error: { type: 'api_error', message: 'private client secret' },
+        });
+      }
+      fireEvent.click(await consent());
+      await screen.findByText(
+        'Stripe authentication was not completed. Check Account status or resume the same confirmation.'
+      );
+      await waitFor(() => expect(client.read).toHaveBeenCalledTimes(3));
+      expect(client.confirm).toHaveBeenCalledOnce();
+      expect(client.renew).not.toHaveBeenCalled();
+      expect(screen.queryByText(/Account confirmed and committed/)).toBeNull();
+      expect(document.body.textContent).not.toContain('private client secret');
+    }
+  );
 
   it('keeps reload of a retained confirmation read-only without a fresh payment or proof', async () => {
     const retainedId = '44444444-4444-4444-8444-444444444444';

@@ -203,6 +203,11 @@ describe('App-owned first-invoice route', () => {
     expect(document.activeElement).not.toBe(
       screen.getByRole('heading', { name: 'Sign in to Account' })
     );
+    const secretField = screen.getByLabelText('Primary authentication secret');
+    const hintId = secretField.getAttribute('aria-describedby');
+    expect(hintId && document.getElementById(hintId)?.textContent).toContain(
+      'use WORLDS, then LOGIN <email>'
+    );
     await signIn();
     expect(document.activeElement).toBe(
       screen.getByRole('heading', { name: 'Hosting checkout' })
@@ -847,7 +852,9 @@ describe('App-owned first-invoice route', () => {
       fireEvent.change(secret, { target: { value: 'old-fixture' } });
       await act(async () => vi.advanceTimersByTime(60_000));
       expect(
-        screen.getByText(/The sign-in recovery window expired/)
+        screen.getByText(
+          /This browser can no longer retry the original sign-in/
+        )
       ).toBeTruthy();
       expect(secret.value).toBe('');
       fireEvent.change(secret, { target: { value: 'fresh-fixture' } });
@@ -905,7 +912,7 @@ describe('App-owned first-invoice route', () => {
 
       expect(secret.value).toBe('');
       expect(screen.getByRole('status').textContent).toBe(
-        'The sign-in recovery window expired. Start a new sign-in. If you use email codes, request a fresh code in a connected text game client with a public world available: use WORLDS, then LOGIN <email>.'
+        'This browser can no longer retry the original sign-in. Start a new sign-in. If you use email codes, request a fresh code in a connected text game client with a public world available: use WORLDS, then LOGIN <email>.'
       );
       expect(login).toHaveBeenCalledOnce();
       expect(login.mock.calls[0][0]).toMatchObject({
@@ -1063,10 +1070,12 @@ describe('App-owned first-invoice route', () => {
     ).toBe(false);
   });
 
-  it('preserves Account recovery and ignores replaced Stripe context without confirming', async () => {
+  it('keeps the current Stripe handle after an older load resolves without auto-authorizing', async () => {
     const stripeA: HostingStripe = { handleNextAction: vi.fn() };
     const stripeB: HostingStripe = { handleNextAction: vi.fn() };
-    const stripeC: HostingStripe = { handleNextAction: vi.fn() };
+    const stripeC: HostingStripe = {
+      handleNextAction: vi.fn().mockResolvedValue({}),
+    };
     const loadCDeferred = deferred<HostingStripe>();
     const loadA = vi
       .fn()
@@ -1074,6 +1083,27 @@ describe('App-owned first-invoice route', () => {
       .mockReturnValueOnce(loadCDeferred.promise);
     const { api, fetchImpl, queries, rerender, sessionStore } = setupApp({
       loadStripeClient: loadA,
+    });
+    const read = fetchImpl.getMockImplementation()!;
+    fetchImpl.mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/reauthenticate')) {
+        return new Response(
+          JSON.stringify({
+            evidenceId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+          }),
+          { status: 200 }
+        );
+      }
+      if (String(input).endsWith('/confirm')) {
+        return new Response(
+          JSON.stringify({
+            status: 'requires_action',
+            clientSecret: 'pi_existing_secret_ephemeral',
+          }),
+          { status: 200 }
+        );
+      }
+      return read(input, init);
     });
     await signIn();
     expect(screen.getByText('Hosting first invoice')).toBeTruthy();
@@ -1130,6 +1160,24 @@ describe('App-owned first-invoice route', () => {
     expect(stripeA.handleNextAction).not.toHaveBeenCalled();
     expect(stripeB.handleNextAction).not.toHaveBeenCalled();
     expect(stripeC.handleNextAction).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText('Account email'), {
+      target: { value: 'owner@example.com' },
+    });
+    fireEvent.change(screen.getByLabelText('Primary authentication secret'), {
+      target: { value: 'primary-secret' },
+    });
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Authorize first-invoice charge' })
+    );
+    await waitFor(() =>
+      expect(stripeC.handleNextAction).toHaveBeenCalledExactlyOnceWith({
+        clientSecret: 'pi_existing_secret_ephemeral',
+      })
+    );
+    expect(stripeA.handleNextAction).not.toHaveBeenCalled();
+    expect(stripeB.handleNextAction).not.toHaveBeenCalled();
   });
 
   it('unmounts the checkout and returns to login when Account rejects the current bearer', async () => {

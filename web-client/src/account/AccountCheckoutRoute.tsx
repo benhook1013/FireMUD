@@ -42,7 +42,7 @@ const retrySignInInstruction =
 const freshEmailCodeHint =
   'If you use email codes, request a fresh code in a connected text game client with a public world available: use WORLDS, then LOGIN <email>.';
 const expiredSignInInstruction =
-  'The sign-in recovery window expired. Start a new sign-in. ' +
+  'This browser can no longer retry the original sign-in. Start a new sign-in. ' +
   freshEmailCodeHint;
 
 export interface AccountCheckoutRouteProps {
@@ -542,6 +542,7 @@ function AccountLoginForm({
         />
         <TextField
           label="Primary authentication secret"
+          helperText={visibleMessage ? undefined : freshEmailCodeHint}
           type="password"
           autoComplete="current-password"
           value={secret}
