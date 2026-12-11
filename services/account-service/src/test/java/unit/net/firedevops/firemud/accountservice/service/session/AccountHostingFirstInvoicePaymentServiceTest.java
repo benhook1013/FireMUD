@@ -2007,6 +2007,78 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     verify(payments, never()).validateHandoffAuthorization(dispatch, account, proof);
   }
 
+  @ParameterizedTest
+  @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+  void preclaimBillingExpiryPrefersExpiredBearerWithoutAuthorizingDispatch(
+      boolean invoiceExpired, boolean bearerElapsed) throws Exception {
+    UUID account = UUID.randomUUID(),
+        subscription = UUID.randomUUID(),
+        requestId = UUID.randomUUID(),
+        evidenceId = UUID.randomUUID();
+    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+    when(actor.accountId()).thenReturn(account);
+    when(actors.withCurrentAccount(eq("bearer"), any()))
+        .thenAnswer(call -> {
+          java.util.function.Function<
+                  AccountControlUiActorService.AccountAuthenticatedActor, Object>
+              action = call.getArgument(1);
+          return action.apply(actor);
+        });
+    var proof = mock(AccountRecentReauthenticationEvidence.class);
+    when(proof.recentAgeSeconds()).thenReturn(8L);
+    var dispatch = mock(ConfirmationDispatch.class);
+    when(dispatch.reauthenticationEvidenceId()).thenReturn(evidenceId);
+    when(dispatch.authorizationRequestId()).thenReturn(requestId);
+    when(payments.prepareConfirmation(account, requestId, subscription, 4, "tuple", proof))
+        .thenReturn(dispatch);
+    when(payments.readDispatch(dispatch, account)).thenReturn(dispatch);
+    var transportBudget = Duration.ofSeconds(2);
+    when(provider.confirmationTransportBudget()).thenReturn(transportBudget);
+
+    RuntimeException refusal;
+    var lockedProof =
+        when(reauthentication.requireCurrentBillingEvidenceLocked(evidenceId, account, requestId));
+    if (invoiceExpired) {
+      refusal = mock(AccountHostingFirstInvoicePaymentRepository.HandoffExpired.class);
+      lockedProof.thenReturn(proof);
+      when(proof.billingContext())
+          .thenReturn(mock(AccountRecentReauthenticationEvidence.BillingContext.class));
+      Instant bearerExpiry = Instant.parse("2026-01-01T00:00:00Z");
+      when(actor.expiresAt()).thenReturn(bearerExpiry);
+      when(payments.claimCommand(dispatch, account, transportBudget, bearerExpiry))
+          .thenThrow(refusal);
+    } else {
+      refusal = mock(AccountRecentReauthenticationService.BillingProofExpired.class);
+      lockedProof.thenReturn(proof, proof).thenThrow(refusal);
+    }
+    if (bearerElapsed) {
+      org.mockito.Mockito.doNothing()
+          .doThrow(mock(AccountControlUiActorService.OriginalAccountBearerTimeRefused.class))
+          .when(actors)
+          .requireCurrentOriginalToken(actor);
+    }
+    when(provider.confirm(eq(dispatch), any(), any()))
+        .thenAnswer(call -> {
+          java.util.function.Supplier<AccountHostingFirstInvoicePaymentRepository.CommandClaim>
+              claim = call.getArgument(1);
+          claim.get();
+          throw new AssertionError("expired billing evidence must not permit dispatch");
+        });
+
+    var failure =
+        assertThatThrownBy(
+            () -> service.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple"));
+    if (bearerElapsed) {
+      failure.isExactlyInstanceOf(VerificationException.class);
+    } else {
+      failure.isSameAs(refusal);
+    }
+    verify(actors, times(2)).requireCurrentOriginalToken(actor);
+    verify(payments, times(invoiceExpired ? 1 : 0)).claimCommand(any(), any(), any(), any());
+    verify(payments, never()).authorizeClaimedDispatch(any(), any(), any(), any(), any(), any());
+    verify(payments, never()).retainNoSendBeforePost(any());
+  }
+
   private static ConfirmationDispatch signedCandidate() {
     var invoice =
         new AccountHostingFirstInvoicePayment(
