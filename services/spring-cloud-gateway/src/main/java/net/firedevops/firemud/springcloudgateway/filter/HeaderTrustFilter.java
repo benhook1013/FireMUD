@@ -3,6 +3,7 @@ package net.firedevops.firemud.springcloudgateway.filter;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
+import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.IllformedLocaleException;
 import java.util.List;
@@ -239,9 +240,16 @@ public final class HeaderTrustFilter implements WebFilter, Ordered {
   }
 
   private static String canonicalSocketPeer(InetAddress remoteAddress) {
-    return remoteAddress == null
-        ? null
-        : CidrBlock.normalizeIpLiteral(remoteAddress.getHostAddress());
+    if (remoteAddress == null) {
+      return null;
+    }
+    try {
+      // The peer bytes come from the socket. Interface scope is local metadata.
+      return CidrBlock.normalizeIpLiteral(
+          InetAddress.getByAddress(remoteAddress.getAddress()).getHostAddress());
+    } catch (UnknownHostException invalidAddress) {
+      return null;
+    }
   }
 
   private static RoutingBundle validateRoutingBundle(HttpHeaders headers) {

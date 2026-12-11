@@ -7,6 +7,8 @@ import static org.mockito.Mockito.withSettings;
 
 import io.netty.channel.Channel;
 import java.io.InputStream;
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.security.cert.CertificateFactory;
@@ -390,19 +392,52 @@ class HeaderTrustFilterTest {
     var builder =
         MockServerHttpRequest.get("/").remoteAddress(new InetSocketAddress("192.0.2.1", 0));
     if (sourceHeader == GatewayHeaderTrustProperties.ForwardedClientIp.SourceHeader.FORWARDED) {
-      builder.header("Forwarded", "for=198.51.100.7", "for=192.0.2.10");
+      builder.header("Forwarded", "for=198.51.100.7", "for=203.0.113.8", "for=192.0.2.10");
     } else {
-      builder.header("X-Forwarded-For", "198.51.100.7", "192.0.2.10");
+      builder.header("X-Forwarded-For", "198.51.100.7", "203.0.113.8", "192.0.2.10");
     }
 
     ServerWebExchange mutatedExchange =
         filterThroughChain(filter, MockServerWebExchange.from(builder.build()));
 
     assertThat(mutatedExchange.getRequest().getHeaders().getFirst("X-Client-IP"))
-        .isEqualTo("198.51.100.7");
+        .isEqualTo("203.0.113.8");
     assertThat(
             (String) mutatedExchange.getAttribute(HeaderTrustFilter.VERIFIED_CLIENT_IP_ATTRIBUTE))
-        .isEqualTo("198.51.100.7");
+        .isEqualTo("203.0.113.8");
+  }
+
+  @Test
+  void directLoginUsesCanonicalBytesFromAScopedIpv6SocketPeer() throws Exception {
+    var scoped = Inet6Address.getByAddress(null, InetAddress.getByName("fe80::10").getAddress(), 3);
+    var socketPeer = new InetSocketAddress(scoped, 443);
+    HttpServerRequest nativeRequest =
+        mock(HttpServerRequest.class, withSettings().extraInterfaces(Connection.class));
+    Channel channel = mock(Channel.class);
+    when(((Connection) nativeRequest).channel()).thenReturn(channel);
+    when(channel.remoteAddress()).thenReturn(socketPeer);
+    var request =
+        new NativeSocketServerHttpRequest(
+            URI.create("https://localhost/api/account/auth/login"),
+            new HttpHeaders(),
+            socketPeer,
+            mock(SslInfo.class),
+            nativeRequest);
+    var exchange =
+        new DefaultServerWebExchange(
+            request,
+            new MockServerHttpResponse(),
+            new DefaultWebSessionManager(),
+            ServerCodecConfigurer.create(),
+            new AcceptHeaderLocaleContextResolver());
+
+    var canonical =
+        filterThroughChain(isolatedLoginFilter(new GatewayHeaderTrustProperties()), exchange);
+    var origin = VerifiedHttpClientOrigin.from(canonical);
+    assertThat(origin).isNotNull();
+    assertThat(origin.sourceContext().canonicalClientAddress()).isEqualTo("fe80:0:0:0:0:0:0:10");
+    assertThat(canonical.getRequest().getHeaders().getFirst("X-Client-IP"))
+        .isEqualTo("fe80:0:0:0:0:0:0:10");
   }
 
   @Test
