@@ -275,6 +275,8 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         assertThat(owner.statusCode()).isEqualTo(200);
         JsonNode tuple = JSON.readTree(owner.body());
         assertThat(tuple.path("amount").asText()).isEqualTo("2400");
+        assertThat(tuple.path("confirmationRequestId").isNull()).isTrue();
+        assertThat(tuple.path("preRowOriginalRequestId").isNull()).isTrue();
         abuse.awaitAdmissionWindowHeadroom();
         var otherLogin =
             receiving.request(
@@ -713,6 +715,7 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
             () -> new JwtUtil("test-only-legacy-secret-at-least-thirty-two-bytes", 300_000L));
         var http = new HttpAuthProperties();
         http.setEnabled(true);
+        http.setIncludePathPatterns(java.util.List.of("/accounts/**"));
         account.registerBean(HttpAuthProperties.class, () -> http);
         account.registerBean(GrpcAuthProperties.class, GrpcAuthProperties::new);
         account.registerBean(ReceiverMvc.class);

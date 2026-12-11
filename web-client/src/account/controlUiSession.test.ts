@@ -727,15 +727,15 @@ describe('memory-only control-ui session owner', () => {
     }
   );
 
-  it('keeps an exact payment write open beyond the ordinary owner deadline', async () => {
+  it('keeps a payment write open through a supported slow Gateway response', async () => {
     vi.useFakeTimers();
     const pending = deferred<Response>();
     const fetchImpl = vi.fn<typeof fetch>().mockReturnValue(pending.promise);
     const store = makeStore({ fetchImpl });
-    await store.signIn(loginApi(), {
-      email: 'owner@example.com',
-      secret: 'primary-secret',
-    });
+    await store.signIn(
+      loginApi(successfulLogin(new Date(Date.now() + 200_000).toISOString())),
+      { email: 'owner@example.com', secret: 'primary-secret' }
+    );
     const url = new URL(
       `/api/account/billing/hosting/subscriptions/${subscriptionId}/first-invoice/confirm`,
       origin
@@ -748,7 +748,7 @@ describe('memory-only control-ui session owner', () => {
       },
       body: JSON.stringify({ acceptCharge: true }),
     });
-    await vi.advanceTimersByTimeAsync(12_000);
+    await vi.advanceTimersByTimeAsync(92_000);
     expect(fetchImpl.mock.calls[0][1]?.signal?.aborted).toBe(false);
     pending.resolve(
       new Response(

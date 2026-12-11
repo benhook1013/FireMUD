@@ -83,20 +83,48 @@ class AccountCheckoutReceivingConfigurationTest {
   }
 
   @Test
-  void isolatedLegacyLoginFenceHasItsOwnExactMapping() {
+  void isolatedCheckoutGuardRegistersOnceWithNarrowOrDefaultSharedPaths() {
     var interceptor =
         org.mockito.Mockito.mock(
             net.firedevops.firemud.common.security.HttpJwtAuthInterceptor.class);
-    var fence =
-        new AccountCheckoutReceivingConfiguration().accountCheckoutLegacyLoginFence(interceptor);
-    var login = new org.springframework.mock.web.MockHttpServletRequest("POST", "/auth/login");
-    var other =
-        new org.springframework.mock.web.MockHttpServletRequest("POST", "/auth/player-bootstrap");
-    org.springframework.web.util.ServletRequestPathUtils.parseAndCache(login);
-    org.springframework.web.util.ServletRequestPathUtils.parseAndCache(other);
-    assertThat(fence.matches(login)).isTrue();
-    assertThat(fence.matches(other)).isFalse();
-    assertThat(fence.getInterceptor()).isSameAs(interceptor);
+    var properties = new net.firedevops.firemud.common.security.HttpAuthProperties();
+    for (var paths :
+        java.util.List.of(java.util.List.of("/accounts/**"), java.util.List.of("/**"))) {
+      properties.setIncludePathPatterns(paths);
+      class TestInterceptorRegistry
+          extends org.springframework.web.servlet.config.annotation.InterceptorRegistry {
+        java.util.List<Object> entries() {
+          return getInterceptors();
+        }
+      }
+      var registry = new TestInterceptorRegistry();
+      new AccountCheckoutReceivingConfiguration()
+          .firemudHttpAuthWebMvcConfigurer(interceptor, properties)
+          .addInterceptors(registry);
+      assertThat(registry.entries()).hasSize(1);
+      var mapping =
+          (org.springframework.web.servlet.handler.MappedInterceptor) registry.entries().getFirst();
+      for (String path :
+          java.util.List.of(
+              "/auth/login",
+              "/billing/hosting/subscriptions/test/first-invoice",
+              "/billing/hosting/subscriptions/test/first-invoice/reauthenticate",
+              "/billing/hosting/subscriptions/test/first-invoice/confirm",
+              "/billing/hosting/subscriptions/test/first-invoice/renew",
+              "/billing/hosting/webhook",
+              "/accounts/me")) {
+        assertThat(matches(mapping, path)).as(path).isTrue();
+      }
+      assertThat(matches(mapping, "/auth/player-bootstrap")).isEqualTo(paths.contains("/**"));
+      assertThat(mapping.getInterceptor()).isSameAs(interceptor);
+    }
+  }
+
+  private static boolean matches(
+      org.springframework.web.servlet.handler.MappedInterceptor mapping, String path) {
+    var request = new org.springframework.mock.web.MockHttpServletRequest("POST", path);
+    org.springframework.web.util.ServletRequestPathUtils.parseAndCache(request);
+    return mapping.matches(request);
   }
 
   @Test

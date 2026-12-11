@@ -441,6 +441,7 @@ class AccountCheckoutHttpClientTlsTest {
     return Stream.of(
         Arguments.of(HttpMethod.POST, "/reauthenticate", 400, "FIRST_INVOICE_INVALID_REQUEST"),
         Arguments.of(HttpMethod.GET, "", 401, "AUTH_SESSION_REVOKED"),
+        Arguments.of(HttpMethod.POST, "/reauthenticate", 401, "AUTH_SESSION_REVOKED"),
         Arguments.of(HttpMethod.POST, "/confirm", 409, "FIRST_INVOICE_EVIDENCE_REFUSED"),
         Arguments.of(HttpMethod.POST, "/confirm", 502, "FIRST_INVOICE_PROVIDER_UNCERTAIN"),
         Arguments.of(HttpMethod.POST, "/renew", 502, "FIRST_INVOICE_PROVIDER_UNCERTAIN"),

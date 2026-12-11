@@ -37,6 +37,11 @@ interface Attempt {
 const credentialRefusalNotice =
   'Account refused the primary authentication secret. Check the email and secret, then review and authorize this exact charge again.';
 
+const paymentRateLimitNotice =
+  'Too many payment requests. Wait before retrying the same operation. This request did not reach Account.';
+const paymentRateLimitWithUncertaintyNotice =
+  'Too many payment requests. Wait before retrying the same operation. The earlier confirmation is still unresolved.';
+
 /**
  * Mount under QueryClientProvider only from the App-owned account checkout
  * route, after its memory-only control-ui session is active. The route keys
@@ -734,17 +739,20 @@ export default function HostingFirstInvoiceCheckout({
         setPending(pending);
         setMessage(
           attemptBeforeDispatch.dispatched || dispatchedOperation !== null
-            ? 'Too many payment requests. Wait before retrying the same operation. The earlier confirmation is still unresolved.'
-            : 'Too many payment requests. Wait before retrying the same operation. This request did not reach Account.'
+            ? paymentRateLimitWithUncertaintyNotice
+            : paymentRateLimitNotice
         );
         return;
       }
+      const ambiguousPaymentResponse =
+        !(error instanceof FirstInvoiceError) ||
+        error.status === 0 ||
+        error.status === 408 ||
+        error.status >= 500;
       if (
         dispatchedAfterClose &&
-        (!(error instanceof FirstInvoiceError) ||
-          error.status === 0 ||
-          error.status === 502 ||
-          error.status === 503)
+        awaitingPaymentResponse &&
+        ambiguousPaymentResponse
       ) {
         // Dispatch may have succeeded before the transport failed. Observe the
         // same invoice without changing its retained request or sending again.
@@ -895,7 +903,13 @@ export default function HostingFirstInvoiceCheckout({
             ? 'Account may have saved your primary authentication. To retry, re-enter the same secret or code. If you no longer have it, check Account status and explicitly renew the original operation if available.'
             : 'The result is unknown. Check Account status or retry this same confirmation. Do not start another payment.'
         );
-        if (unresolvedAfterClose) await query.refetch();
+        if (
+          unresolvedAfterClose ||
+          (active() && awaitingPaymentResponse && ambiguousPaymentResponse)
+        ) {
+          // Polling may have stopped at invoice expiry; observe once, never resend.
+          await query.refetch();
+        }
       }
     } finally {
       credentials.email = '';
@@ -927,7 +941,10 @@ export default function HostingFirstInvoiceCheckout({
         >
           Checkout closed. Closing does not cancel a confirmation already sent.
         </Typography>
-        {statusOnly && message && <Alert severity="warning">{message}</Alert>}
+        {(statusOnly ||
+          message === paymentRateLimitNotice ||
+          message === paymentRateLimitWithUncertaintyNotice) &&
+          message && <Alert severity="warning">{message}</Alert>}
         {query.isError ? (
           <Alert severity="warning">
             The latest Account status check failed. Check again before relying
