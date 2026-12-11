@@ -179,6 +179,8 @@ public final class AccountHostingFirstInvoiceController {
         .VerificationUnavailableException.class,
     RestrictionProjectionUnavailableException.class,
     AccountAuthorityUnavailable.class,
+    net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidenceRepository
+        .SourceEvidenceUnavailableException.class,
     org.springframework.dao.DataAccessException.class,
     org.springframework.transaction.TransactionException.class
   })
@@ -240,7 +242,7 @@ public final class AccountHostingFirstInvoiceController {
     if (transport == null
         || !transport.isSecure()
         || authorization == null
-        || !authorization.startsWith("Bearer ")
+        || !authorization.regionMatches(true, 0, "Bearer ", 0, 7)
         || authorization.length() <= 7
         || authorization.substring(7).isBlank()) {
       throw new ResponseStatusException(

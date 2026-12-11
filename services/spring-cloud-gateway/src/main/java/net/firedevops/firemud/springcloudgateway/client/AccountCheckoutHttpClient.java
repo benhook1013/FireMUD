@@ -23,6 +23,7 @@ import org.springframework.http.client.reactive.ReactorClientHttpConnector;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Mono;
 import reactor.netty.http.client.HttpClient;
+import reactor.netty.http.client.HttpClientRequest;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JsonNode;
@@ -69,13 +70,19 @@ public final class AccountCheckoutHttpClient {
   private final URI accountBaseUri;
   private final int connectTimeoutMs;
   private final int responseTimeoutMs;
+  private final int confirmationResponseTimeoutMs;
 
   private AccountCheckoutHttpClient(
-      WebClient webClient, URI accountBaseUri, int connectTimeoutMs, int responseTimeoutMs) {
+      WebClient webClient,
+      URI accountBaseUri,
+      int connectTimeoutMs,
+      int responseTimeoutMs,
+      int confirmationResponseTimeoutMs) {
     this.webClient = Objects.requireNonNull(webClient);
     this.accountBaseUri = Objects.requireNonNull(accountBaseUri);
     this.connectTimeoutMs = connectTimeoutMs;
     this.responseTimeoutMs = responseTimeoutMs;
+    this.confirmationResponseTimeoutMs = confirmationResponseTimeoutMs;
   }
 
   /** Builds a client that trusts only the explicitly configured Account HTTPS CA. */
@@ -114,7 +121,8 @@ public final class AccountCheckoutHttpClient {
           webClient,
           properties.accountHttpsBaseUri(),
           properties.getConnectTimeoutMs(),
-          properties.getResponseTimeoutMs());
+          properties.getResponseTimeoutMs(),
+          properties.getConfirmationResponseTimeoutMs());
     } catch (Exception invalidTls) {
       throw new IllegalStateException(
           "Checkout receiving could not initialize verified Account HTTPS", invalidTls);
@@ -155,16 +163,21 @@ public final class AccountCheckoutHttpClient {
     }
 
     URI target = accountBaseUri.resolve(accountPath);
+    boolean confirmation = isConfirmationRoute(method, accountPath);
+    int responseBudget = confirmation ? confirmationResponseTimeoutMs : responseTimeoutMs;
     Duration totalTimeout =
-        Duration.ofMillis((long) connectTimeoutMs + responseTimeoutMs)
-                    .compareTo(TOTAL_TIMEOUT_CEILING)
-                > 0
-            ? TOTAL_TIMEOUT_CEILING
-            : Duration.ofMillis((long) connectTimeoutMs + responseTimeoutMs);
+        Duration.ofMillis(
+            Math.min(TOTAL_TIMEOUT_CEILING.toMillis(), (long) connectTimeoutMs + responseBudget));
     var outbound =
         webClient
             .method(method)
             .uri(target)
+            .httpRequest(request -> {
+              if (confirmation) {
+                HttpClientRequest nativeRequest = request.getNativeRequest();
+                nativeRequest.responseTimeout(Duration.ofMillis(responseBudget));
+              }
+            })
             .headers(outgoing -> {
               if (contentType != null) outgoing.set(HttpHeaders.CONTENT_TYPE, contentType);
               if (authorization != null) outgoing.set(HttpHeaders.AUTHORIZATION, authorization);
@@ -330,8 +343,7 @@ public final class AccountCheckoutHttpClient {
         || body.length == 0
         || body.length > MAX_ERROR_RESPONSE_BYTES
         || !isJsonContentType(oneHeader(headers, HttpHeaders.CONTENT_TYPE))) return empty;
-    boolean confirmation =
-        HttpMethod.POST.equals(method) && (path.endsWith("/confirm") || path.endsWith("/renew"));
+    boolean confirmation = isConfirmationRoute(method, path);
     String expected =
         switch (upstreamStatus.value()) {
           case 400 -> "FIRST_INVOICE_INVALID_REQUEST";
@@ -373,6 +385,10 @@ public final class AccountCheckoutHttpClient {
     }
   }
 
+  private static boolean isConfirmationRoute(HttpMethod method, String path) {
+    return HttpMethod.POST.equals(method) && (path.endsWith("/confirm") || path.endsWith("/renew"));
+  }
+
   private static boolean isWebhook(HttpMethod method, String path) {
     return HttpMethod.POST.equals(method) && WEBHOOK_PATH.equals(path);
   }
@@ -405,7 +421,7 @@ public final class AccountCheckoutHttpClient {
   private static boolean validAuthorization(String authorization) {
     return authorization != null
         && authorization.length() <= 16_400
-        && authorization.startsWith("Bearer ")
+        && authorization.regionMatches(true, 0, "Bearer ", 0, 7)
         && authorization.length() > "Bearer ".length()
         && !authorization.contains("\r")
         && !authorization.contains("\n");

@@ -119,6 +119,8 @@ class AccountCheckoutHttpAuthInterceptorTest {
   static Stream<RuntimeException> unavailableAuthorities() {
     return Stream.of(
         mock(AccountAuthorityUnavailable.class),
+        new net.firedevops.firemud.accountservice.repository
+            .AccountAuthoritySourceEvidenceRepository.SourceEvidenceUnavailableException(),
         new org.jooq.exception.DataAccessException("private database connection detail"),
         new net.firedevops.firemud.accountservice.repository
             .AccountPlatformRestrictionOperationRepository

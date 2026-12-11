@@ -1,5 +1,6 @@
 package net.firedevops.firemud.accountservice.repository;
 
+import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -1382,6 +1383,12 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             payment.id());
     if (row == null) return new SignedClassification(null, false);
     var invoice = Objects.requireNonNull(find(row.get("original_subscription_id", UUID.class)));
+    if (Boolean.TRUE.equals(row.get("original_checkout_held", Boolean.class))
+        && (!Objects.equals(invoice.amount(), payment.amount())
+            || !Objects.equals(invoice.amount(), payment.amountReceived()))
+        && matchesSignedTuple(verified, invoice, true)) {
+      return new SignedClassification(null, true, true);
+    }
     var consent = row.get("consented_at", OffsetDateTime.class);
     var firstReceivedAt = row.get("first_received_at", OffsetDateTime.class);
     if (consent != null
@@ -1419,7 +1426,12 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     return true;
   }
 
-  public record SignedClassification(ConfirmationDispatch candidate, boolean reconciliationOnly) {}
+  public record SignedClassification(
+      ConfirmationDispatch candidate, boolean reconciliationOnly, boolean vetoOnly) {
+    public SignedClassification(ConfirmationDispatch candidate, boolean reconciliationOnly) {
+      this(candidate, reconciliationOnly, false);
+    }
+  }
 
   /**
    * Keeps fresh local authority behind signed intake. Call only after locking the owner. The
@@ -1800,19 +1812,31 @@ public final class AccountHostingFirstInvoicePaymentRepository {
 
   private static void requireSignedTuple(
       VerifiedEvent verified, AccountHostingFirstInvoicePayment invoice) {
+    if (!matchesSignedTuple(verified, invoice, false)) throw refused();
+  }
+
+  private static boolean matchesSignedTuple(
+      VerifiedEvent verified, AccountHostingFirstInvoicePayment invoice, boolean numericVeto) {
     var payment = verified.successfulPaymentIntent();
-    if (!"payment_intent.succeeded".equals(verified.eventType())
-        || payment == null
-        || !"payment_intent".equals(payment.object())
-        || !"succeeded".equals(payment.status())
-        || !invoice.paymentIntentId().equals(payment.id())
-        || !invoice.providerCustomerId().equals(payment.customer())
-        || !invoice.providerPaymentMethodId().equals(payment.paymentMethod())
-        || !Objects.equals(invoice.amount(), payment.amount())
-        || !Objects.equals(invoice.amount(), payment.amountReceived())
-        || !invoice.currency().equals(payment.currency())
-        || !Objects.equals(invoice.livemode(), payment.livemode())
-        || invoice.livemode() != verified.livemode()) throw refused();
+    return "payment_intent.succeeded".equals(verified.eventType())
+        && payment != null
+        && "payment_intent".equals(payment.object())
+        && "succeeded".equals(payment.status())
+        && invoice.paymentIntentId().equals(payment.id())
+        && invoice.providerCustomerId().equals(payment.customer())
+        && invoice.providerPaymentMethodId().equals(payment.paymentMethod())
+        && amountMatches(invoice.amount(), payment.amount(), numericVeto)
+        && amountMatches(invoice.amount(), payment.amountReceived(), numericVeto)
+        && invoice.currency().equals(payment.currency())
+        && Objects.equals(invoice.livemode(), payment.livemode())
+        && invoice.livemode() == verified.livemode();
+  }
+
+  private static boolean amountMatches(long expected, Number actual, boolean numericVeto) {
+    return Objects.equals(expected, actual)
+        || numericVeto
+            && actual instanceof BigDecimal decimal
+            && decimal.compareTo(BigDecimal.valueOf(expected)) == 0;
   }
 
   private static void requireSignedTuple(

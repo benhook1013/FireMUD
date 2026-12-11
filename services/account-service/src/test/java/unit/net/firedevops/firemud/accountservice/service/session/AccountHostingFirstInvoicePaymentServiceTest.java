@@ -457,6 +457,9 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     UUID requestId = candidate.requestId();
     when(payments.confirmationRequestId(invoice.subscriptionId())).thenReturn(requestId);
     when(payments.hasQualifyingSignedSuccessIntake(invoice, requestId)).thenReturn(true);
+    org.mockito.Mockito.lenient()
+        .when(payments.preRowOriginalRequestId(invoice.subscriptionId(), invoice.ownerAccountId()))
+        .thenReturn(UUID.randomUUID());
 
     var status = service.describeOwner("bearer", invoice.subscriptionId());
 
@@ -669,6 +672,19 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     verifyNoInteractions(provider);
     verify(payments, never()).retainSignedSuccess(any(), any());
     verify(payments, never()).retainSignedOutcome(any(), any());
+  }
+
+  @Test
+  void vetoOnlyExactIntakeReconcilesWithoutProviderOrLifecycleWork() throws Exception {
+    var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
+    when(verifier.verify("signed", "header")).thenReturn(event);
+    when(payments.classifySignedEvent(event))
+        .thenReturn(
+            new AccountHostingFirstInvoicePaymentRepository.SignedClassification(null, true, true));
+    assertThat(service.completeSigned("signed", "header").state()).isEqualTo("RECONCILING");
+    verify(inbox).retainOrReplay(event);
+    verifyNoInteractions(provider, lifecycle);
+    verify(payments, never()).hasPreConsentLatePaidReplay(any());
   }
 
   @Test

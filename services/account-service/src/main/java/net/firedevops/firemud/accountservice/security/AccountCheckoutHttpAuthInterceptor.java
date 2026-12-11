@@ -8,6 +8,7 @@ import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccount
 import net.firedevops.firemud.accountservice.controller.AccountHostingFirstInvoiceController;
 import net.firedevops.firemud.accountservice.controller.AccountHostingFirstInvoiceWebhookController;
 import net.firedevops.firemud.accountservice.controller.AuthController;
+import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidenceRepository.SourceEvidenceUnavailableException;
 import net.firedevops.firemud.accountservice.repository.AccountPlatformRestrictionOperationRepository.RestrictionProjectionUnavailableException;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService;
 import net.firedevops.firemud.common.security.HttpAuthProperties;
@@ -56,7 +57,7 @@ public final class AccountCheckoutHttpAuthInterceptor extends HttpJwtAuthInterce
           return true; // The separate raw adapter requires the actual provider signature.
         String authorization = request.getHeader("Authorization");
         if (authorization == null
-            || !authorization.startsWith("Bearer ")
+            || !authorization.regionMatches(true, 0, "Bearer ", 0, 7)
             || authorization.length() <= 7
             || authorization.length() > 16_391) {
           response.setStatus(401);
@@ -72,6 +73,7 @@ public final class AccountCheckoutHttpAuthInterceptor extends HttpJwtAuthInterce
         } catch (org.springframework.dao.DataAccessException
             | org.jooq.exception.DataAccessException
             | AccountAuthorityUnavailable
+            | SourceEvidenceUnavailableException
             | RestrictionProjectionUnavailableException
             | org.springframework.transaction.TransactionException
             | io.lettuce.core.RedisException
