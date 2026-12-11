@@ -100,8 +100,11 @@ public final class AccountControlUiRegistryReader {
           checkedCleanupDeadlineMillis(
               record.get("exp"), record.get("registryCleanupDeadlineEpochMillis"));
       Long physicalExpiry = commands.pexpiretime(key);
-      if (physicalExpiry == null || physicalExpiry.longValue() != expiresAtMillis) {
+      if (physicalExpiry == null || physicalExpiry.longValue() == -2L) {
         throw denied();
+      }
+      if (physicalExpiry.longValue() != expiresAtMillis) {
+        throw new RegistryExpiryRefusedException();
       }
       return exact.clone();
     } catch (RegistryRefusedException | RegistryUnavailableException classified) {
@@ -225,7 +228,10 @@ public final class AccountControlUiRegistryReader {
     }
   }
 
-  public static final class RegistryRefusedException extends IllegalStateException {
+  /** A readable record contradicted its physical expiry, not merely absent evidence. */
+  public static final class RegistryExpiryRefusedException extends RegistryRefusedException {}
+
+  public static class RegistryRefusedException extends IllegalStateException {
     public RegistryRefusedException() {
       super("Exact Account active control-ui registry evidence unavailable");
     }
