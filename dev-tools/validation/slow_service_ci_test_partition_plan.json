@@ -1661,10 +1661,6 @@
               "partition": 2,
               "weight_seconds": 3.9109033670679167
             },
-            "net.firedevops.firemud.gamesession.repository.GameplayCommandAccountUuidMigrationIntegrationTest": {
-              "partition": 1,
-              "weight_seconds": 2.6349763387046323
-            },
             "net.firedevops.firemud.gamesession.repository.GameplayCommandRepositoryIntegrationTest": {
               "partition": 4,
               "weight_seconds": 4.2007923254664155
