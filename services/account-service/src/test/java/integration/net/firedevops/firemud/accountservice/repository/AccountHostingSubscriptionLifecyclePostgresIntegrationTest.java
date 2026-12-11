@@ -16,6 +16,7 @@ import com.stripe.net.BaseAddress;
 import com.stripe.net.RequestOptions;
 import com.stripe.net.StripeResponseGetter;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import integration.net.firedevops.firemud.accountservice.repository.AccountPostgresIntegrationFixture;
 import integration.net.firedevops.firemud.accountservice.repository.CanonicalHostingSubscriptionTestFixture;
 import integration.net.firedevops.firemud.accountservice.repository.CanonicalHostingSubscriptionTestFixture.ControlledFirstInvoiceTransport;
 import integration.net.firedevops.firemud.accountservice.repository.CanonicalHostingSubscriptionTestFixture.MutableClock;
@@ -72,6 +73,7 @@ import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -99,6 +101,10 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 @Testcontainers(disabledWithoutDocker = true)
 class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   @TempDir Path invoiceCheckoutDirectory;
+
+  @RegisterExtension
+  final AccountPostgresIntegrationFixture.ForkDatabaseCases databases =
+      new AccountPostgresIntegrationFixture.ForkDatabaseCases();
 
   private static final String DIGEST = "sha256:" + "a".repeat(64);
   private static final AtomicLong ROWS = new AtomicLong(10_000);
@@ -5466,7 +5472,7 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     }
   }
 
-  private static FailedResolution failedResolution() {
+  private FailedResolution failedResolution() {
     Context c = context("latest");
     Fixture f = fixture(c);
     var claim = dispatchedClaim(f);
@@ -5926,12 +5932,21 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   }
 
   // Runtime fixtures use the latest schema; upgrade witnesses pin their historical targets.
-  private static Context context(String target) {
+  private Context context(String target) {
+    if ("latest".equals(target)) {
+      return context(databases.checkout(), AccountPostgresIntegrationFixture.FORK_CURRENT_SCHEMA);
+    }
     String schema = "hosting_lifecycle_" + UUID.randomUUID().toString().replace("-", "");
     var source =
         new DriverManagerDataSource(
             POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
     source.setSchema(schema);
+    Context c = context(source, schema);
+    configuration(c).target(target).load().migrate();
+    return c;
+  }
+
+  private static Context context(DriverManagerDataSource source, String schema) {
     var setup = DSL.using(source, SQLDialect.POSTGRES);
     var dsl = DSL.using(new TransactionAwareDataSourceProxy(source), SQLDialect.POSTGRES);
     var tx = new TransactionTemplate(new DataSourceTransactionManager(source));
@@ -5940,11 +5955,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
             List.of(
                 new AccountHostingPlanCatalog.ConfiguredPlan(
                     "hosting", "price_controlled", "1", "100", "2", "1048576")));
-    var c =
-        new Context(
-            source, schema, setup, dsl, tx, new AccountSubscriptionIntentRepository(dsl, catalog));
-    configuration(c).target(target).load().migrate();
-    return c;
+    return new Context(
+        source, schema, setup, dsl, tx, new AccountSubscriptionIntentRepository(dsl, catalog));
   }
 
   private static FluentConfiguration configuration(Context c) {
