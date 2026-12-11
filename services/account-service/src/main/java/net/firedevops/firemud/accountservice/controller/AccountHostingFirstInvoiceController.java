@@ -306,7 +306,8 @@ public final class AccountHostingFirstInvoiceController {
   public static final class BillingPurposeDeserializer
       extends ValueDeserializer<BillingAuthorizationPurpose> {
     @Override
-    public BillingAuthorizationPurpose deserialize(JsonParser parser, DeserializationContext context) {
+    public BillingAuthorizationPurpose deserialize(
+        JsonParser parser, DeserializationContext context) {
       if (parser.currentToken() == JsonToken.VALUE_STRING) {
         try {
           return BillingAuthorizationPurpose.valueOf(parser.getText());
