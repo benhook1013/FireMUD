@@ -1481,10 +1481,6 @@
               "partition": 1,
               "weight_seconds": 14.014416741501611
             },
-            "net.firedevops.firemud.gamesession.repository.CanonicalGameplayAccountAdmissionIntentMigrationPostgresIntegrationTest": {
-              "partition": 2,
-              "weight_seconds": 2.0645496786301676
-            },
             "net.firedevops.firemud.gamesession.repository.CanonicalGameplayAccountClosedBarrierRedisOwnerIntegrationTest": {
               "partition": 3,
               "weight_seconds": 29.59776655533918
