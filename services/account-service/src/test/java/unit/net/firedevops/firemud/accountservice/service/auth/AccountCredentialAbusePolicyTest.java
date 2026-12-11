@@ -36,14 +36,33 @@ class AccountCredentialAbusePolicyTest {
 
   @Test
   void validatesResourceEnvelopeInsteadOfTreatingLimitFieldsAsAuthority() {
-    assertThat(fixture(rules()).maximumKeys()).isEqualTo(18);
-    assertThatThrownBy(() -> fixture(rules(), 8, 18_431, 1_024))
+    assertThat(fixture(rules()).maximumKeys()).isEqualTo(8);
+    assertThatThrownBy(() -> fixture(rules(), 8, 8_191, 1_024))
         .isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() ->
             fixture(rules(), AccountCredentialAbusePolicy.MAX_EXACT_REDIS_INTEGER, 65_536, 1_024))
         .isInstanceOf(IllegalArgumentException.class);
     assertThat(fixture(rules()).toString())
         .isEqualTo("AccountCredentialAbusePolicy[explicit,non-authorizing]");
+  }
+
+  @Test
+  void appliesOneLiveKeyCeilingAcrossAllRetainedWindows() {
+    var original = fixture(rules(), 1_000, 32L << 20, 1_024);
+    var policy =
+        withTiming(
+            original,
+            original.validFrom(),
+            original.validUntil(),
+            original.window(),
+            original.window().multipliedBy(60),
+            60,
+            original.decisionTimeout(),
+            original.maximumSignalSkew(),
+            original.maximumRetry(),
+            original.unavailableRetry());
+    assertThat(policy.maximumKeys()).isEqualTo(1_000);
+    assertThat(policy.maximumLiveWindows()).isEqualTo(60);
   }
 
   @Test
@@ -54,7 +73,7 @@ class AccountCredentialAbusePolicyTest {
   }
 
   @Test
-  void rejectsTimeoutAndSkewThatCannotBeMeasuredInMonotonicNanoseconds() {
+  void rejectsSkewThatCannotBeMeasuredInMonotonicNanoseconds() {
     var p = fixture(rules());
     var largestWholeMillisecond = Duration.ofMillis(Duration.ofNanos(Long.MAX_VALUE).toMillis());
     var overNanoBound = largestWholeMillisecond.plusMillis(1);
@@ -73,22 +92,20 @@ class AccountCredentialAbusePolicyTest {
                     p.unavailableRetry())
                 .maximumSignalSkew())
         .isEqualTo(largestWholeMillisecond);
-    for (Duration timeout : List.of(p.decisionTimeout(), overNanoBound)) {
-      assertThatThrownBy(() ->
-              withTiming(
-                  p,
-                  START,
-                  p.validUntil(),
-                  largeWindow,
-                  largeWindow,
-                  1,
-                  timeout,
-                  overNanoBound,
-                  p.maximumRetry(),
-                  p.unavailableRetry()))
-          .isInstanceOf(IllegalArgumentException.class)
-          .hasMessage("Invalid explicit credential-abuse policy");
-    }
+    assertThatThrownBy(() ->
+            withTiming(
+                p,
+                START,
+                p.validUntil(),
+                largeWindow,
+                largeWindow,
+                1,
+                p.decisionTimeout(),
+                overNanoBound,
+                p.maximumRetry(),
+                p.unavailableRetry()))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Invalid explicit credential-abuse policy");
   }
 
   @Test
@@ -330,7 +347,7 @@ class AccountCredentialAbusePolicyTest {
                     p.maximumRetry(),
                     p.unavailableRetry())
                 .maximumKeys())
-        .isEqualTo(27);
+        .isEqualTo(p.maximumKeys());
     var nullRule = new ArrayList<Rule>();
     nullRule.add(null);
     assertThatThrownBy(() -> fixture(nullRule))

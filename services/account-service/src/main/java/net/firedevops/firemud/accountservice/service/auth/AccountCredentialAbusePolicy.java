@@ -57,11 +57,10 @@ public record AccountCredentialAbusePolicy(
     positiveExact(maximumCounter);
     if (maximumAdmissionsPerWindow > maximumCounter) throw invalid();
     try {
-      // Each active subject has one bucket per live window; pressure adds one per window.
-      long maximumKeys =
-          Math.multiplyExact(Math.addExact(maximumActiveSubjects, 1L), maximumLiveWindows);
-      long declaredBucketEnvelope = Math.multiplyExact(maximumKeys, maximumBucketMemoryBytes);
-      if (maximumKeys > MAX_EXACT_REDIS_INTEGER || declaredBucketEnvelope > maximumMemoryBytes) {
+      // The dedicated store charges every live key, including pressure and retained windows,
+      // against this single database ceiling.
+      if (Math.multiplyExact(maximumActiveSubjects, maximumBucketMemoryBytes)
+          > maximumMemoryBytes) {
         throw invalid();
       }
     } catch (ArithmeticException overflow) {
@@ -113,8 +112,9 @@ public record AccountCredentialAbusePolicy(
     return Optional.ofNullable(result);
   }
 
+  /** Total enforced live-key ceiling, including retained-window and pressure keys. */
   public long maximumKeys() {
-    return Math.multiplyExact(Math.addExact(maximumActiveSubjects, 1L), maximumLiveWindows);
+    return maximumActiveSubjects;
   }
 
   /** Fixed-window expiration never extends when a bucket is retried or its counter changes. */
