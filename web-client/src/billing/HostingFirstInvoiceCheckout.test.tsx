@@ -49,7 +49,11 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-function setup(value: FirstInvoice = initial, stripeAvailable = true) {
+function setup(
+  value: FirstInvoice = initial,
+  stripeAvailable = true,
+  isAccountSessionCurrent = () => true
+) {
   let current = value;
   let stripeContext = {};
   const client = {
@@ -89,6 +93,7 @@ function setup(value: FirstInvoice = initial, stripeAvailable = true) {
         subscriptionId={initial.subscriptionId}
         client={client}
         stripeContext={stripeContext}
+        isAccountSessionCurrent={isAccountSessionCurrent}
         stripe={stripeAvailable ? stripe : null}
       />
     </QueryClientProvider>
@@ -104,6 +109,7 @@ function setup(value: FirstInvoice = initial, stripeAvailable = true) {
             subscriptionId={initial.subscriptionId}
             client={client}
             stripeContext={stripeContext}
+            isAccountSessionCurrent={isAccountSessionCurrent}
             stripe={next}
           />
         </QueryClientProvider>
@@ -918,6 +924,16 @@ describe('owner first-invoice checkout', () => {
     expect(document.body.textContent).not.toContain(
       'pi_existing_secret_ephemeral'
     );
+  });
+
+  it('keeps ended Account sessions from opening a new payment prompt', async () => {
+    const { client, stripe } = setup(initial, true, () => false);
+    fireEvent.click(await consent());
+    await screen.findByText(
+      /This Account sign-in ended before payment authentication could start/
+    );
+    expect(client.confirm).toHaveBeenCalledOnce();
+    expect(stripe.handleNextAction).not.toHaveBeenCalled();
   });
 
   it('lets the owner correct a refused primary secret with a fresh reauth request ID', async () => {

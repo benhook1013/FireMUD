@@ -326,6 +326,9 @@ function CheckoutForSession({
         subscriptionId={subscriptionId}
         client={client}
         stripeContext={stripeContext}
+        isAccountSessionCurrent={() =>
+          sessionStore.getSession()?.identity === sessionIdentity
+        }
         stripe={
           matchingResult?.status === 'ready' ? matchingResult.stripe : null
         }

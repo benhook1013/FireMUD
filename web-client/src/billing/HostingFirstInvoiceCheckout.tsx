@@ -22,6 +22,7 @@ interface Props {
   client: FirstInvoiceClient;
   stripeContext: object;
   stripe: HostingStripe | null;
+  isAccountSessionCurrent: () => boolean;
 }
 
 interface Attempt {
@@ -47,6 +48,7 @@ export default function HostingFirstInvoiceCheckout({
   client,
   stripeContext,
   stripe,
+  isAccountSessionCurrent,
 }: Props) {
   const queryId = useId();
   const queryClient = useQueryClient();
@@ -656,6 +658,17 @@ export default function HostingFirstInvoiceCheckout({
             'Stripe authentication is unavailable. Check Account status before taking another action.'
           );
           await query.refetch();
+          return;
+        }
+        if (!isAccountSessionCurrent()) {
+          setStatusOnly(true);
+          setHeld(true);
+          setRenewing(false);
+          setEvidenceReady(false);
+          setAccepted(null);
+          setMessage(
+            'This Account sign-in ended before payment authentication could start. Sign in again to check the same invoice.'
+          );
           return;
         }
         // The server already confirmed this exact intent. Never confirm/create another.
