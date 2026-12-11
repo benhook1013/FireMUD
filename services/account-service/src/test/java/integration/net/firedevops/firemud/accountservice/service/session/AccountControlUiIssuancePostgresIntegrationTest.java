@@ -129,7 +129,9 @@ class AccountControlUiIssuancePostgresIntegrationTest {
     String staleCandidate = "rsh-v2-key-2-" + "0".repeat(64);
     UUID token = UUID.randomUUID();
     var facts = new Facts(0, 120_000, "{}");
-    assertThat(tx.<Boolean>execute(unused -> repository.tryClaim(pinned, candidate, token, 8_000, facts)))
+    assertThat(
+            tx.<Boolean>execute(
+                unused -> repository.tryClaim(pinned, candidate, token, 8_000, facts)))
         .isFalse();
     c.dsl.execute(
         "INSERT INTO account_credential_admission_generation"
@@ -138,17 +140,23 @@ class AccountControlUiIssuancePostgresIntegrationTest {
         pinned.keyId(),
         pinned.windowMillis());
     assertThat(
-            tx.<Boolean>execute(unused -> repository.tryClaim(stale, staleCandidate, token, 8_000, facts)))
+            tx.<Boolean>execute(
+                unused -> repository.tryClaim(stale, staleCandidate, token, 8_000, facts)))
         .isFalse();
-    assertThat(tx.<Boolean>execute(unused -> repository.lockForVerification(stale, staleCandidate, token)))
+    assertThat(
+            tx.<Boolean>execute(
+                unused -> repository.lockForVerification(stale, staleCandidate, token)))
         .isFalse();
     assertThat(
             tx.<Boolean>execute(
                 unused -> repository.tryClaim(changedWindow, candidate, token, 8_000, facts)))
         .isFalse();
-    assertThat(tx.<Boolean>execute(unused -> repository.tryClaim(pinned, candidate, token, 8_000, facts)))
+    assertThat(
+            tx.<Boolean>execute(
+                unused -> repository.tryClaim(pinned, candidate, token, 8_000, facts)))
         .isTrue();
-    assertThat(tx.<Boolean>execute(unused -> repository.lockForVerification(pinned, candidate, token)))
+    assertThat(
+            tx.<Boolean>execute(unused -> repository.lockForVerification(pinned, candidate, token)))
         .isTrue();
     c.dsl.execute(
         "INSERT INTO account_credential_admission_reservations"
@@ -180,13 +188,17 @@ class AccountControlUiIssuancePostgresIntegrationTest {
     UUID firstSettler = UUID.randomUUID();
     UUID secondSettler = UUID.randomUUID();
     var facts = new Facts(0, 120_000, "{}");
-    assertThat(tx.<Boolean>execute(unused -> repository.tryClaim(generation, candidate, held, 8_000, facts)))
+    assertThat(
+            tx.<Boolean>execute(
+                unused -> repository.tryClaim(generation, candidate, held, 8_000, facts)))
         .isTrue();
     assertThat(
             tx.<Facts>execute(unused ->
                 repository.claimSettlement(generation, candidate, held, firstSettler, 8_000)))
         .isEqualTo(facts);
-    assertThat(tx.<Boolean>execute(unused -> repository.releaseKnownNonFailure(generation, candidate, held)))
+    assertThat(
+            tx.<Boolean>execute(
+                unused -> repository.releaseKnownNonFailure(generation, candidate, held)))
         .isFalse();
     assertThat(
             tx.<Facts>execute(unused ->
@@ -200,10 +212,13 @@ class AccountControlUiIssuancePostgresIntegrationTest {
             tx.<Facts>execute(unused ->
                 repository.claimSettlement(generation, candidate, null, secondSettler, 8_000)))
         .isEqualTo(facts);
-    assertThat(tx.<Boolean>execute(unused -> repository.releaseSettled(generation, candidate, firstSettler)))
+    assertThat(
+            tx.<Boolean>execute(
+                unused -> repository.releaseSettled(generation, candidate, firstSettler)))
         .isFalse();
     assertThat(
-            tx.<Boolean>execute(unused -> repository.releaseSettled(generation, candidate, secondSettler)))
+            tx.<Boolean>execute(
+                unused -> repository.releaseSettled(generation, candidate, secondSettler)))
         .isTrue();
   }
 
@@ -224,7 +239,9 @@ class AccountControlUiIssuancePostgresIntegrationTest {
     UUID held = UUID.randomUUID();
     UUID settler = UUID.randomUUID();
     var facts = new Facts(0, 120_000, "{}");
-    assertThat(tx.<Boolean>execute(unused -> repository.tryClaim(generation, candidate, held, 3_000, facts)))
+    assertThat(
+            tx.<Boolean>execute(
+                unused -> repository.tryClaim(generation, candidate, held, 3_000, facts)))
         .isTrue();
     var locked = new CountDownLatch(1);
     var release = new CountDownLatch(1);
@@ -271,7 +288,9 @@ class AccountControlUiIssuancePostgresIntegrationTest {
             tx.<Facts>execute(
                 unused -> repository.claimSettlement(generation, candidate, null, settler, 8_000)))
         .isEqualTo(facts);
-    assertThat(tx.<Boolean>execute(unused -> repository.lockForVerification(generation, candidate, held)))
+    assertThat(
+            tx.<Boolean>execute(
+                unused -> repository.lockForVerification(generation, candidate, held)))
         .isFalse();
   }
 
@@ -387,7 +406,8 @@ class AccountControlUiIssuancePostgresIntegrationTest {
     UUID settler = UUID.randomUUID();
     var facts = new Facts(0, 120_000, "{}");
     Boolean claimed =
-        tx.<Boolean>execute(unused -> repository.tryClaim(generation, candidate, held, 8_000, facts));
+        tx.<Boolean>execute(
+            unused -> repository.tryClaim(generation, candidate, held, 8_000, facts));
     assertThat(claimed).isTrue();
     Facts retained =
         tx.<Facts>execute(
