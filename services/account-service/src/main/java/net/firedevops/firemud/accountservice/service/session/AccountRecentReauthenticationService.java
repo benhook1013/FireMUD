@@ -88,6 +88,7 @@ public final class AccountRecentReauthenticationService {
         request,
         action -> transaction.execute(ignored -> action.get()),
         policy -> {},
+        () -> {},
         account ->
             primaryAuthentication.authenticateControlUiPrimaryIdentity(
                 EmailCanonicalization.normalize(request.email), request.secret));
@@ -159,6 +160,7 @@ public final class AccountRecentReauthenticationService {
                       }
                     }),
             validatePolicy,
+            () -> actors.requireCurrentOriginalToken(Objects.requireNonNull(authorizedActor.get())),
             account ->
                 primaryAuthentication.applyBillingPrimaryVerification(account, verification));
     actors.requireCurrentOriginalToken(Objects.requireNonNull(authorizedActor.get()));
@@ -191,6 +193,7 @@ public final class AccountRecentReauthenticationService {
       Request request,
       Function<Supplier<Attempt>, Attempt> retainInOwnerTransaction,
       Consumer<AccountRecentReauthenticationPolicy.Effective> validatePolicy,
+      Runnable afterCommittedDenial,
       Function<Account, ControlUiPrimaryIdentity> authenticate) {
     byte[] credentialRequest = credentialRequest(request);
     Attempt attempt;
@@ -294,6 +297,7 @@ public final class AccountRecentReauthenticationService {
       }
       if (attempt.bearerTimeRefusal != null) throw attempt.bearerTimeRefusal;
       if (attempt.denial != null) {
+        afterCommittedDenial.run();
         throw new AuthenticationException(attempt.denial.code, attempt.denial.message);
       }
       var expected = Objects.requireNonNull(attempt.evidence);
