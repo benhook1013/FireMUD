@@ -130,6 +130,27 @@ class AccountControlUiPrimaryAuthenticationTest {
   }
 
   @Test
+  void matchingOtpCannotAuthenticateWhenItsExactConsumptionIsRefused() {
+    account.setLoginAuthModes("EMAIL_OTP");
+    var otp = new AccountEmailLoginChallenge();
+    otp.setId(3L);
+    otp.setAccountId(account.getId());
+    otp.setCodeHash(hash("test-only-otp"));
+    otp.setExpiresAt(LocalDateTime.now().plusMinutes(1));
+    select(account, account);
+    when(challenges.findByAccountId(account.getId())).thenReturn(Optional.of(otp));
+    when(challenges.consumeUnexpired(same(otp))).thenReturn(false);
+
+    assertThatThrownBy(
+            () -> primary.authenticateControlUiPrimaryIdentity(account.getEmail(), "test-only-otp"))
+        .isExactlyInstanceOf(AuthenticationException.class);
+
+    verify(challenges).consumeUnexpired(same(otp));
+    verify(challenges, never()).delete(otp);
+    org.mockito.Mockito.verifyNoInteractions(mapper);
+  }
+
+  @Test
   void passwordIsCheckedAgainstTheLockedCurrentRowAfterAConcurrentReset() {
     Account current = accountWithPassword("test-only-reset-password");
     select(account, current);

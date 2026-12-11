@@ -187,6 +187,13 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
     var originalSigner = f.tx(lifecycle.signer::captureCurrent);
     assertThat(f.tx(() -> lifecycle.signer.requireOriginal(originalSigner.receipt())).receipt())
         .isEqualTo(originalSigner.receipt());
+    var conflictingReceipt =
+        new java.util.LinkedHashMap<>(
+            AccountControlUiIssuanceRepository.object(originalSigner.receipt()));
+    conflictingReceipt.put("publicResourceVersion", "contradictory-retained-version");
+    byte[] conflicting = AccountControlUiAuthority.canonical(conflictingReceipt);
+    assertThatThrownBy(() -> f.tx(() -> lifecycle.signer.requireOriginal(conflicting)))
+        .isExactlyInstanceOf(AccountControlUiSignerOwner.SignerReceiptRefusedException.class);
     custody("encryption", "enc1", 11);
     custody("request-mac", "mac1", 29);
     try (var connections = new RedisFixture()) {

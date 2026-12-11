@@ -356,6 +356,11 @@ class AccountHostingFirstInvoiceControllerTest {
             401,
             "AUTH_SESSION_REVOKED"),
         Arguments.of(
+            new net.firedevops.firemud.accountservice.service.session.AccountControlUiSignerOwner
+                .SignerReceiptRefusedException(),
+            401,
+            "AUTH_SESSION_REVOKED"),
+        Arguments.of(
             new net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader
                 .RegistryRefusedException(),
             401,

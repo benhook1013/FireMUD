@@ -120,11 +120,16 @@ class AccountControlUiAuthenticationGrpcServiceTest {
     assertThat(denied.value.toString()).doesNotContain("not disclosed", "controlled-secret");
   }
 
-  @Test
-  void permanentRecoveryDenialIsAClosedLoginResult() {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void permanentRecoveryAndSignerReceiptDenialsAreClosedLoginResults(boolean signerRefusal) {
     var issuer = mock(AccountControlUiIssuanceService.class);
-    when(issuer.issueAccount(any()))
-        .thenThrow(new AccountControlUiIssuanceService.PermanentRecoveryDenialException());
+    RuntimeException refusal =
+        signerRefusal
+            ? new net.firedevops.firemud.accountservice.service.session.AccountControlUiSignerOwner
+                .SignerReceiptRefusedException()
+            : new AccountControlUiIssuanceService.PermanentRecoveryDenialException();
+    when(issuer.issueAccount(any())).thenThrow(refusal);
     var receiver = new AccountControlUiAuthenticationGrpcService(issuer, "test");
     var request = request("test");
     var denied = new Result();
