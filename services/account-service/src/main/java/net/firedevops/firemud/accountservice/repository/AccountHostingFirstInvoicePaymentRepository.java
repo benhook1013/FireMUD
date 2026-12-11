@@ -1577,7 +1577,10 @@ public final class AccountHostingFirstInvoicePaymentRepository {
               WHERE completed.subscription_id = invoice.subscription_id
             )
             AND (subscription.status <> 'canceled' OR
-              (consent.request_id IS NULL AND intake.received_at >= invoice.captured_at))
+              (consent.request_id IS NULL
+                AND intake.received_at >= invoice.captured_at
+                AND btrim((payment.intent->'amount')::text, E' \t\r\n') = invoice.amount::text
+                AND btrim((payment.intent->'amount_received')::text, E' \t\r\n') = invoice.amount::text))
             AND (consent.request_id IS NULL OR intake.received_at < consent.consented_at
               OR intake.provider_created_at_epoch_seconds <= floor(EXTRACT(EPOCH FROM consent.consented_at))
               OR btrim((payment.intent->'amount')::text, E' \t\r\n') IS DISTINCT FROM invoice.amount::text
@@ -1589,7 +1592,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             AND intake.provider_created_at_epoch_seconds > floor(EXTRACT(EPOCH FROM consent.consented_at))
             """;
     // The held owner view matches the payment veto's JSON numeric equality. The positive
-    // qualification path still requires canonical integer tokens.
+    // qualification and the canceled-work status still require canonical integer tokens.
     String amounts =
         reconciliationOnly
             ? """

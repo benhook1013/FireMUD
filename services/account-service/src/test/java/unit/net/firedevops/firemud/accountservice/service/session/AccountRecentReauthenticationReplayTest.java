@@ -31,6 +31,7 @@ import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerati
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository.AuthorityScope;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository.IssuanceFence;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository.ScopeState;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.FreshReauthenticationInvoiceBusy;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
@@ -595,6 +596,14 @@ class AccountRecentReauthenticationReplayTest {
             bound.service.reauthenticateAndBindBilling(
                 exactRequest, actors, "controlled-bearer", effective -> {}, bind))
         .isSameAs(billingExpiry);
+
+    // The fixture raises only the typed business refusal; no database or lock is involved.
+    var busy = mock(FreshReauthenticationInvoiceBusy.class);
+    org.mockito.Mockito.doThrow(busy).when(bind).accept(bound.evidence);
+    assertThatThrownBy(() ->
+            bound.service.reauthenticateAndBindBilling(
+                exactRequest, actors, "controlled-bearer", effective -> {}, bind))
+        .isSameAs(busy);
     var expired = mock(AccountControlUiActorService.OriginalAccountBearerTimeRefused.class);
     org.mockito.Mockito.doThrow(expired).when(actors).requireCurrentOriginalToken(actor);
     assertThatThrownBy(() ->

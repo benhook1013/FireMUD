@@ -26,6 +26,7 @@ import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerati
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository.IssuanceFence;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository.ScopeState;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.BillingTimeExpired;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.FreshReauthenticationInvoiceBusy;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
@@ -153,7 +154,8 @@ public final class AccountRecentReauthenticationService {
                         return attempt;
                       } catch (SignedSuccessAlreadyRetained
                           | BillingTimeExpired
-                          | BillingProofExpired refused) {
+                          | BillingProofExpired
+                          | FreshReauthenticationInvoiceBusy refused) {
                         // Eligibility and binding may wait past bearer and billing deadlines.
                         actors.requireCurrentOriginalToken(actor);
                         throw refused;
