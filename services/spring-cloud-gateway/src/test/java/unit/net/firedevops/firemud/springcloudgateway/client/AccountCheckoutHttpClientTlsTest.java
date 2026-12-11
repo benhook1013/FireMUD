@@ -36,9 +36,26 @@ class AccountCheckoutHttpClientTlsTest {
   private static final String SUBSCRIPTION_PATH =
       "/billing/hosting/subscriptions/" + SUBSCRIPTION_ID + "/first-invoice";
   private static final String WEBHOOK_PATH = "/billing/hosting/webhook";
-  private static final byte[] JSON_RESPONSE =
-      ("{\"subscriptionId\":\"" + SUBSCRIPTION_ID + "\",\"state\":\"AWAITING_PAYMENT\"}")
-          .getBytes(StandardCharsets.UTF_8);
+  private static final String OWNER_INVOICE =
+      """
+      {
+        "subscriptionId":"%s",
+        "invoiceId":"in_fixture",
+        "paymentIntentId":"pi_fixture",
+        "paymentInstrumentId":"e40c6b26-93d2-4e8a-94f5-5f243717720a",
+        "amount":"500",
+        "currency":"nzd",
+        "tupleDigest":"sha256:%s",
+        "expectedRowVersion":1,
+        "state":"AWAITING_PAYMENT",
+        "expiresAt":"2026-12-11T01:00:00Z",
+        "confirmationRequestId":null,
+        "preRowOriginalRequestId":null,
+        "authorizationVersion":0
+      }
+      """
+          .formatted(SUBSCRIPTION_ID, "0".repeat(64));
+  private static final byte[] JSON_RESPONSE = OWNER_INVOICE.getBytes(StandardCharsets.UTF_8);
 
   @TempDir static Path temporaryDirectory;
   private static LoopbackMtlsTestPki.Pki pki;
@@ -470,7 +487,13 @@ class AccountCheckoutHttpClientTlsTest {
             "{\"evidenceId\":\"e40c6b26-93d2-4e8a-94f5-5f243717720a\"}",
             200),
         Arguments.of(
-            HttpMethod.GET, "", 200, "{\"subscriptionId\":\"" + SUBSCRIPTION_ID + "\"}", 502));
+            HttpMethod.GET, "", 200, "{\"subscriptionId\":\"" + SUBSCRIPTION_ID + "\"}", 502),
+        Arguments.of(
+            HttpMethod.GET, "", 200, OWNER_INVOICE.replace("AWAITING_PAYMENT", "RECONCILING"), 200),
+        Arguments.of(
+            HttpMethod.GET, "", 200, OWNER_INVOICE.replace("AWAITING_PAYMENT", "COMMITTED"), 200),
+        Arguments.of(
+            HttpMethod.GET, "", 200, OWNER_INVOICE.replace("\"amount\":\"500\",", ""), 502));
   }
 
   @ParameterizedTest
