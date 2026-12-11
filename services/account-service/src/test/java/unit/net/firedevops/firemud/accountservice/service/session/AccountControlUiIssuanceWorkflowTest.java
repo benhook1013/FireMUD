@@ -754,6 +754,34 @@ class AccountControlUiIssuanceWorkflowTest {
     verify(fixture.operations, never()).finishRecoveryFailure(any(), any());
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"FAILED", "REVOKING", "REVOKED"})
+  void terminalRecoveryStatusFoundOnRereadIsPermanentlyDenied(String status) {
+    Fixture fixture = new Fixture(NOW.plusSeconds(30));
+    var original = fixture.existing();
+    var terminal =
+        fixture.stored(
+            status, original.recoveryExpiry, "FAILED".equals(status) ? null : original.tokenHash);
+    when(fixture.operations.findRequest(original.requestId)).thenReturn(original, terminal);
+    when(fixture.operations.beginRecoveryFailure(terminal)).thenReturn(terminal);
+    fixture.recoveryInputs();
+
+    try (var ignored = fixture.withPeer(ISSUER)) {
+      assertThatThrownBy(() ->
+              fixture
+                  .service()
+                  .issue(
+                      fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
+                      fixture.environment))
+          .isExactlyInstanceOf(
+              AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
+    }
+
+    verify(fixture.operations).beginRecoveryFailure(terminal);
+    verify(fixture.operations, never()).envelope(any());
+    verifyNoInteractions(fixture.registry, fixture.primary);
+  }
+
   @Test
   void expiredOriginalPersistsRevokingIntentAndNeverReturnsCredential() {
     Fixture fixture = new Fixture(NOW.minusSeconds(1));

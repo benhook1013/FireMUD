@@ -519,7 +519,10 @@ class AccountHostingFirstInvoiceControllerTest {
       var missingDigest = request.deepCopy();
       missingDigest.remove("acceptedTupleDigest");
       var blankDigest = request.deepCopy().put("acceptedTupleDigest", " ");
-      for (var invalid : java.util.List.of(missingProof, missingDigest, blankDigest)) {
+      var malformedDigest =
+          request.deepCopy().put("acceptedTupleDigest", "sha256:" + "A".repeat(64));
+      for (var invalid :
+          java.util.List.of(missingProof, missingDigest, blankDigest, malformedDigest)) {
         mvc.perform(
                 org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(
                         "/billing/hosting/subscriptions/"
