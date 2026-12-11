@@ -61,7 +61,8 @@ import org.springframework.core.env.Environment;
 import org.springframework.core.env.Profiles;
 import org.springframework.grpc.server.GlobalServerInterceptor;
 import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.web.servlet.handler.MappedInterceptor;
+import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
+import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
 /**
  * Real registered receiving under explicitly isolated inputs only. No provider, policy, key,
@@ -300,11 +301,29 @@ public class AccountCheckoutReceivingConfiguration {
     return new AccountCheckoutHttpAuthInterceptor(jwt, properties, actors);
   }
 
-  /** The isolated legacy-login refusal does not depend on the shared auth include paths. */
+  /** Keep the isolated checkout guard independent of shared HTTP auth path selection. */
   @Bean
-  MappedInterceptor accountCheckoutLegacyLoginFence(
-      @Qualifier("accountCheckoutHttpAuthentication") HttpJwtAuthInterceptor interceptor) {
-    return new MappedInterceptor(new String[] {"/auth/login"}, interceptor);
+  WebMvcConfigurer firemudHttpAuthWebMvcConfigurer(
+      @Qualifier("accountCheckoutHttpAuthentication") HttpJwtAuthInterceptor interceptor,
+      HttpAuthProperties properties) {
+    return new WebMvcConfigurer() {
+      @Override
+      public void addInterceptors(InterceptorRegistry registry) {
+        var registration = registry.addInterceptor(interceptor);
+        var sharedPaths = properties.getIncludePathPatterns();
+        if (!sharedPaths.isEmpty()) {
+          registration
+              .addPathPatterns(sharedPaths)
+              .addPathPatterns(
+                  "/auth/login",
+                  "/billing/hosting/subscriptions/{subscriptionId}/first-invoice",
+                  "/billing/hosting/subscriptions/{subscriptionId}/first-invoice/reauthenticate",
+                  "/billing/hosting/subscriptions/{subscriptionId}/first-invoice/confirm",
+                  "/billing/hosting/subscriptions/{subscriptionId}/first-invoice/renew",
+                  "/billing/hosting/webhook");
+        }
+      }
+    };
   }
 
   @Bean
