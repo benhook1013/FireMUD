@@ -1525,10 +1525,6 @@
               "partition": 4,
               "weight_seconds": 2.8749919279162923
             },
-            "net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerLayoutBootstrapMigrationPostgresIntegrationTest": {
-              "partition": 1,
-              "weight_seconds": 2.1320865327373446
-            },
             "net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerLayoutBootstrapRepositoryIntegrationTest": {
               "partition": 4,
               "weight_seconds": 20.31716377248832
