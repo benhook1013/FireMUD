@@ -48,6 +48,7 @@ class AccountControlUiAuthenticationGrpcServiceTest {
                   AccountControlUiAuthenticationGrpcCodec.toRequest(request), response));
       assertThat(response.completed).isTrue();
       assertThat(response.failureCode).isNull();
+      assertThat(response.emissions).isEqualTo(1);
       assertThat(response.value.getStatusList())
           .containsExactly(
               outcome.getKey() == AccountCredentialAbuseService.Outcome.RETRY_LATER
