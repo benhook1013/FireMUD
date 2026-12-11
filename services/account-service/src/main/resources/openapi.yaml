@@ -526,8 +526,9 @@ paths:
                 $ref: '#/components/schemas/FirstInvoiceEvidenceRefusal'
         '503':
           description: >-
-            Account authentication authority is temporarily unavailable. The response may be empty
-            when preauthentication cannot verify authority. An owner error body uses AUTH_UNAVAILABLE.
+            Account authentication authority or the owner transaction is temporarily unavailable.
+            The response may be empty when preauthentication cannot verify authority.
+            An owner error body uses AUTH_UNAVAILABLE.
           content:
             application/json:
               schema:
@@ -627,8 +628,9 @@ paths:
                 $ref: '#/components/schemas/FirstInvoiceEvidenceRefusal'
         '503':
           description: >-
-            Account authentication authority is temporarily unavailable. The response may be empty
-            when preauthentication cannot verify authority. An owner error body uses AUTH_UNAVAILABLE.
+            Account authentication authority or the owner transaction is temporarily unavailable.
+            The response may be empty when preauthentication cannot verify authority.
+            An owner error body uses AUTH_UNAVAILABLE.
           content:
             application/json:
               schema:
@@ -726,8 +728,9 @@ paths:
                   code: {type: string, enum: [FIRST_INVOICE_PROVIDER_UNCERTAIN]}
         '503':
           description: >-
-            Account authentication authority is temporarily unavailable. The response may be empty
-            when preauthentication cannot verify authority. An owner error body uses AUTH_UNAVAILABLE.
+            Account authentication authority or the owner transaction is temporarily unavailable.
+            The response may be empty when preauthentication cannot verify authority.
+            An owner error body uses AUTH_UNAVAILABLE.
           content:
             application/json:
               schema:
@@ -822,8 +825,9 @@ paths:
                   code: {type: string, enum: [FIRST_INVOICE_PROVIDER_UNCERTAIN]}
         '503':
           description: >-
-            Account authentication authority is temporarily unavailable. The response may be empty
-            when preauthentication cannot verify authority. An owner error body uses AUTH_UNAVAILABLE.
+            Account authentication authority or the owner transaction is temporarily unavailable.
+            The response may be empty when preauthentication cannot verify authority.
+            An owner error body uses AUTH_UNAVAILABLE.
           content:
             application/json:
               schema:

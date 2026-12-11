@@ -277,7 +277,11 @@ public final class HeaderTrustFilter implements WebFilter, Ordered {
         return normalized;
       }
     }
-    return remoteAddress != null ? remoteAddress.getHostAddress() : null;
+    if (remoteAddress == null) return null;
+    String socketLiteral = remoteAddress.getHostAddress();
+    // The local IPv6 interface scope is not part of the canonical remote source.
+    int scope = socketLiteral.indexOf('%');
+    return scope < 0 ? socketLiteral : socketLiteral.substring(0, scope);
   }
 
   private static String parseXForwardedFor(String value) {

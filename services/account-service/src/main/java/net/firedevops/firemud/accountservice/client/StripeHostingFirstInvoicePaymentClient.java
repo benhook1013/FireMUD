@@ -268,7 +268,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
       throws StripeException {
     outsideSql();
     if (!dispatch.independentlyRead() || !clock.instant().isBefore(dispatch.validUntil())) {
-      throw new IllegalStateException("Committed current billing-owner consent required");
+      throw new ConsentRefusedBeforeProviderRead();
     }
     var read = observeOriginal(dispatch.invoice(), InvoiceReadPurpose.ALLOW_UNASSIGNED);
     PaymentIntent intent =
@@ -616,6 +616,12 @@ public final class StripeHostingFirstInvoicePaymentClient {
   }
 
   /** The exact response no longer permits disclosure; it is never evidence that no POST ran. */
+  public static final class ConsentRefusedBeforeProviderRead extends IllegalStateException {
+    private ConsentRefusedBeforeProviderRead() {
+      super("Committed current billing-owner consent required");
+    }
+  }
+
   public static final class ProviderResultExpired extends IllegalStateException {
     private static final long serialVersionUID = 1L;
 

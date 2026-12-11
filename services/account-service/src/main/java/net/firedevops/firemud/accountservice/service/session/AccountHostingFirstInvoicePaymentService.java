@@ -472,6 +472,9 @@ public final class AccountHostingFirstInvoicePaymentService {
         requireCurrentCheckoutBearer(bearer);
       }
       return handoff;
+    } catch (StripeHostingFirstInvoicePaymentClient.ConsentRefusedBeforeProviderRead expired) {
+      requireCurrentCheckoutBearer(bearer);
+      throw expired;
     } catch (StripeHostingFirstInvoicePaymentClient.ProviderResultExpired expired) {
       // The provider response is already observed. Never retain a no-send marker or retry.
       actors.withCurrentAccount(
