@@ -3,17 +3,40 @@ package net.firedevops.firemud.accountservice.controller;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.service.session.AccountHostingFirstInvoicePaymentService;
+import net.firedevops.firemud.common.GlobalExceptionHandler;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.server.ResponseStatusException;
 
 class AccountHostingFirstInvoiceWebhookControllerTest {
+  @Test
+  void unsupportedMediaTypeRemainsA415BeforeWebhookDispatch() throws Exception {
+    var payments = mock(AccountHostingFirstInvoicePaymentService.class);
+    var mvc =
+        MockMvcBuilders.standaloneSetup(new AccountHostingFirstInvoiceWebhookController(payments))
+            .setControllerAdvice(new GlobalExceptionHandler())
+            .build();
+
+    mvc.perform(
+            post("/billing/hosting/webhook")
+                .secure(true)
+                .contentType(MediaType.TEXT_PLAIN)
+                .accept(MediaType.APPLICATION_JSON)
+                .content("fixture"))
+        .andExpect(status().isUnsupportedMediaType());
+    verifyNoInteractions(payments);
+  }
+
   @Test
   void exactRawBodyAndSignatureReachTheSignedCompletionOwner() throws Exception {
     var payments = mock(AccountHostingFirstInvoicePaymentService.class);
