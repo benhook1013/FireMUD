@@ -1166,7 +1166,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     private final boolean terminalReadOnly;
     private final Clock clock;
     private final Instant providerSubscriptionCreatedAt;
-    private String status = "requires_confirmation";
+    private volatile String status = "requires_confirmation";
     private String terminalInvoiceStatus = "void";
     private String terminalIntentStatus = "canceled";
     private String terminalDirectIntentId;
@@ -1177,7 +1177,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     private final AtomicReference<Runnable> duringRead = new AtomicReference<>();
     private final AtomicInteger confirmations = new AtomicInteger();
     private String confirmationIdempotencyKey;
-    private String confirmationStatus = "succeeded";
+    private volatile String confirmationStatus = "succeeded";
     private boolean loseNextConfirmationResponse;
     private String lastConfirmationIdempotencyKey;
     private final AtomicReference<String> confirmedSuccessPayload = new AtomicReference<>();
@@ -1810,7 +1810,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
   }
 
   public static final class ControlledStripeTransport implements StripeResponseGetter {
-    private String json;
+    private volatile String json;
     private int reads;
     private Runnable duringRead;
 
