@@ -1137,6 +1137,9 @@ class AccountControlUiIssuanceWorkflowTest {
     var original = f.useAccountOwnerRepository(tokenHash);
     var winnerRow = f.ownerRow;
     f.ownerRow = null;
+    doAnswer(call -> f.ownerRow == null ? null : original)
+        .when(f.operations)
+        .findRequest(f.requestId);
     if (priorFailures < 5) {
       f.accountRecoveryInputs();
       var binding = f.envelopeBinding(original, tokenHash);
