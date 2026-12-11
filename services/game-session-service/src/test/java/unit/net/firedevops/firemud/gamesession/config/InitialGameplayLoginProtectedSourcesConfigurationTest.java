@@ -9,11 +9,11 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 
-import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
 import java.time.Duration;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache;
+import net.firedevops.firemud.gamesession.repository.PinnedRedisClient;
 import net.firedevops.firemud.gamesession.service.GameSessionJwtReadinessProbeOwnerClient;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCoordinationQualification;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
@@ -165,9 +165,9 @@ class InitialGameplayLoginProtectedSourcesConfigurationTest {
 
   @Test
   void concreteRedisSourceDoesNotSupplyVerifierMaintenanceAuthorityOrLogin() {
-    var client = mock(RedisClient.class);
-    try (var factory = mockStatic(RedisClient.class)) {
-      factory.when(() -> RedisClient.create(any(RedisURI.class))).thenReturn(client);
+    var client = mock(PinnedRedisClient.class);
+    try (var factory = mockStatic(PinnedRedisClient.class)) {
+      factory.when(() -> PinnedRedisClient.create(any(RedisURI.class))).thenReturn(client);
       new ApplicationContextRunner()
           .withUserConfiguration(
               InitialGameplayLoginProtectedSourcesConfiguration.class,

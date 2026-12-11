@@ -2701,7 +2701,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
               .withTimeout(Duration.ofSeconds(5))
               .withAuthentication(REDIS_PRINCIPAL, REDIS_PASSWORD)
               .build();
-      RedisClient owner = RedisClient.create(ownerUri);
+      RedisClient owner = PinnedRedisClient.create(ownerUri);
       owner.setOptions(ClientOptions.builder().autoReconnect(false).build());
       return new RegionRedis(administrator, owner, ownerUri, adminConnection, admin);
     }

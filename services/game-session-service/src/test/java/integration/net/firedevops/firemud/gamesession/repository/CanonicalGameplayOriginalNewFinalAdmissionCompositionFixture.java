@@ -168,7 +168,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         RedisURI.Builder.redis(redis.getHost(), redis.getMappedPort(6379))
             .withAuthentication("gamesession_coord_app", password)
             .build();
-    coordination = RedisClient.create(coordinationUri);
+    coordination = PinnedRedisClient.create(coordinationUri);
     coordination.setOptions(ClientOptions.builder().autoReconnect(false).build());
     binding =
         new CanonicalGameplayAdmissionAbortCompositionFixture(
