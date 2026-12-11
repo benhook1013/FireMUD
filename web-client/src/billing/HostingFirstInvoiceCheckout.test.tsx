@@ -202,10 +202,15 @@ describe('owner first-invoice checkout', () => {
         await vi.advanceTimersByTimeAsync(9_000);
       });
       expect(client.read).toHaveBeenCalledTimes(readsBeforeClick);
+      if (closed) setCurrent({ ...initial, state: 'CANCELED' });
       fireEvent.click(statusButton);
       await waitFor(() =>
         expect(client.read).toHaveBeenCalledTimes(readsBeforeClick + 1)
       );
+      if (closed) {
+        await screen.findByText('Account recorded this checkout as canceled.');
+        expect(screen.queryByText(/The payment method was refused/)).toBeNull();
+      }
       expect(client.confirm).toHaveBeenCalledOnce();
     }
   );
@@ -611,6 +616,65 @@ describe('owner first-invoice checkout', () => {
       expect(client.renew).not.toHaveBeenCalled();
     }
   );
+
+  it('retains the exact opening attempt while the conflict status is unknown', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const { client, setCurrent, stripe } = setup();
+    client.reauthenticate.mockRejectedValueOnce(new FirstInvoiceError(0));
+    fireEvent.click(await consent());
+    await screen.findByText(
+      /Account may have saved your primary authentication/
+    );
+    const original = client.reauthenticate.mock.calls[0][1];
+    setCurrent({
+      ...initial,
+      preRowOriginalRequestId: original.confirmationRequestId,
+    });
+    let refuse!: (error: FirstInvoiceError) => void;
+    client.reauthenticate.mockReturnValueOnce(
+      new Promise((_, reject) => {
+        refuse = reject;
+      })
+    );
+    const readStatus = () =>
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Check Account status' })
+      );
+    readStatus();
+    const retry = await screen.findByRole('button', {
+      name: 'Resume exact confirmation',
+    });
+    fireEvent.change(screen.getByLabelText('Primary authentication secret'), {
+      target: { value: 'primary-secret' },
+    });
+    fireEvent.click(retry);
+    await waitFor(() => expect(client.reauthenticate).toHaveBeenCalledTimes(2));
+    expect(client.reauthenticate.mock.calls[1][1]).toEqual(original);
+
+    client.read.mockRejectedValueOnce(new FirstInvoiceError(503));
+    await act(async () => refuse(new FirstInvoiceError(409)));
+    await screen.findByText(/Account status is unknown/);
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(client.confirm).not.toHaveBeenCalled();
+
+    setCurrent(initial);
+    readStatus();
+    await screen.findByText(
+      /Account did not retain this opening authentication/
+    );
+    expect(client.reauthenticate).toHaveBeenCalledTimes(2);
+    expect(client.confirm).not.toHaveBeenCalled();
+
+    client.reauthenticate.mockRejectedValueOnce(
+      new FirstInvoiceError(401, 'AUTH_INVALID_CREDENTIALS')
+    );
+    fireEvent.click(await consent());
+    await waitFor(() => expect(client.reauthenticate).toHaveBeenCalledTimes(3));
+    expect(client.reauthenticate.mock.calls[2][1]).toEqual(original);
+    expect(client.confirm).not.toHaveBeenCalled();
+    expect(client.renew).not.toHaveBeenCalled();
+    expect(stripe.handleNextAction).not.toHaveBeenCalled();
+  });
 
   it('hides the Stripe instruction while Account is reconciling, before and after Stripe settles', async () => {
     const { client, stripe, setCurrent } = setup();
