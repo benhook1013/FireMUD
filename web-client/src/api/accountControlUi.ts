@@ -39,7 +39,7 @@ const timestamp =
 const invalidLoginEmailCharacter =
   /[\p{Cc}\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ud800-\udfff]/u;
 // The receiving codec rejects NUL and unpaired UTF-16 surrogates.
-const invalidLoginSecretCharacter = /[\u0000\ud800-\udfff]/u;
+const unpairedLoginSecretSurrogate = /[\ud800-\udfff]/u;
 const loginCredentialUtf8 = new TextEncoder();
 
 export function validControlUiLoginCredentials(
@@ -59,7 +59,8 @@ export function validControlUiLoginCredentials(
     typeof secret === 'string' &&
     secret.length >= 1 &&
     secret.length <= 1024 &&
-    !invalidLoginSecretCharacter.test(secret)
+    !secret.includes('\0') &&
+    !unpairedLoginSecretSurrogate.test(secret)
   );
 }
 
