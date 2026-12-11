@@ -552,6 +552,7 @@ function AccountLoginForm({
                 freshSecretAfterExpiry.current = false;
               } else if (
                 (currentRecoveryId !== null &&
+                  currentRecoveryId !== recoveryEmailNotEntered &&
                   currentRecoveryId !== nextRecoveryId) ||
                 (secret &&
                   !freshSecretAfterExpiry.current &&
@@ -589,6 +590,10 @@ function AccountLoginForm({
               } else {
                 distinctDraftEmail.current = key;
               }
+            }
+            if (value !== '' && sessionStore.hasExpiredLoginRecovery()) {
+              const key = email.trim().toLowerCase();
+              if (key) distinctDraftEmail.current = key;
             }
             // Only a draft started from an empty field after expiry can
             // survive selecting the expired email. Edits to an older draft

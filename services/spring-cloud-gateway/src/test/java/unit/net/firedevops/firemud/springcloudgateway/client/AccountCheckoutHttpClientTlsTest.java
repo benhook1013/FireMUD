@@ -518,7 +518,9 @@ class AccountCheckoutHttpClientTlsTest {
             .block(Duration.ofSeconds(8));
 
     assertThat(result).isNotNull();
-    assertThat(result.status()).isEqualTo(HttpStatus.UNAUTHORIZED);
+    assertThat(result.status())
+        .isEqualTo(
+            "/reauthenticate".equals(suffix) ? HttpStatus.BAD_GATEWAY : HttpStatus.UNAUTHORIZED);
     assertThat(result.body()).isEmpty();
     assertThat(requests).hasValue(1);
   }

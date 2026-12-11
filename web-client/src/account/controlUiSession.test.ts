@@ -2,12 +2,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AccountControlUiApiError,
-  accountControlUiLoginTimeoutMs,
   type AccountControlUiApi,
   type AccountControlUiLoginRequest,
 } from '../api/accountControlUi';
 import { authenticationErrorCode } from '../api/hostingFirstInvoice';
 import {
+  accountCheckoutOwnerTimeoutMs,
   accountCheckoutPaymentTimeoutMs,
   ControlUiSessionError,
   createControlUiSessionStore,
@@ -612,17 +612,20 @@ describe('memory-only control-ui session owner', () => {
         })
       );
     const store = makeStore({ fetchImpl });
-    const session = await store.signIn(loginApi(), {
-      email: 'owner@example.com',
-      secret: 'primary-secret',
-    });
+    const session = await store.signIn(
+      loginApi(successfulLogin(new Date(Date.now() + 120_000).toISOString())),
+      {
+        email: 'owner@example.com',
+        secret: 'primary-secret',
+      }
+    );
     const { url, init } = getRequest();
     const request = store.authenticatedRequest(url, init);
     const failure = expect(request).rejects.toMatchObject({
       code: 'REQUEST_FAILED',
     });
 
-    await vi.advanceTimersByTimeAsync(accountControlUiLoginTimeoutMs);
+    await vi.advanceTimersByTimeAsync(accountCheckoutOwnerTimeoutMs);
     await failure;
     expect(fetchImpl.mock.calls[0][1]?.signal?.aborted).toBe(true);
     expect(store.getSession()).toEqual(session);
@@ -656,10 +659,13 @@ describe('memory-only control-ui session owner', () => {
     );
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(response);
     const store = makeStore({ fetchImpl });
-    const session = await store.signIn(loginApi(), {
-      email: 'owner@example.com',
-      secret: 'primary-secret',
-    });
+    const session = await store.signIn(
+      loginApi(successfulLogin(new Date(Date.now() + 120_000).toISOString())),
+      {
+        email: 'owner@example.com',
+        secret: 'primary-secret',
+      }
+    );
     const { url, init } = getRequest();
     const request = store.authenticatedRequest(url, init);
     const failure = expect(request).rejects.toMatchObject({
@@ -668,7 +674,7 @@ describe('memory-only control-ui session owner', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(response.body?.locked).toBe(true);
 
-    await vi.advanceTimersByTimeAsync(accountControlUiLoginTimeoutMs);
+    await vi.advanceTimersByTimeAsync(accountCheckoutOwnerTimeoutMs);
     await failure;
     expect(fetchImpl.mock.calls[0][1]?.signal?.aborted).toBe(true);
     expect(cancel).toHaveBeenCalledOnce();
