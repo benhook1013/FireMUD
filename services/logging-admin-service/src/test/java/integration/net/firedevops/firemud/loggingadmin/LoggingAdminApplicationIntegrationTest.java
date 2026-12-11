@@ -173,6 +173,13 @@ class LoggingAdminApplicationIntegrationTest {
           .isInstanceOf(DataIntegrityViolationException.class)
           .hasMessageContaining("chk_log_events_tenant_audit_positive_tenant_id");
     }
+    assertThatThrownBy(() ->
+            dsl.update(LOG_EVENTS)
+                .set(LOG_EVENTS.TENANT_KEY, 43L)
+                .where(LOG_EVENTS.ID.eq(projection.getId()))
+                .execute())
+        .isInstanceOf(DataIntegrityViolationException.class)
+        .hasMessageContaining("chk_log_events_scope_tenant");
   }
 
   @Test
