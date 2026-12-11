@@ -21,6 +21,8 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec.Authenticated;
@@ -234,6 +236,38 @@ class AccountCheckoutGatewayControllerTest {
     assertThat(response).isNotNull();
     assertThat(response.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
     assertThat(response.getHeaders().getCacheControl()).contains("no-store");
+    verify(authClient).login(any(), any());
+    verifyNoCheckoutCalls(checkoutClient);
+  }
+
+  @Test
+  void mapsExpiredLoginResponseTimerToNoStoreUnavailable() throws Exception {
+    var authClient = mock(AccountControlUiAuthenticationClient.class);
+    var checkoutClient = mock(AccountCheckoutHttpClient.class);
+    var controller = new AccountCheckoutGatewayController(authClient, checkoutClient, properties());
+    var enteredRpc = new CountDownLatch(1);
+    var releaseRpc = new CountDownLatch(1);
+    when(authClient.login(any(), any()))
+        .thenAnswer(invocation -> {
+          enteredRpc.countDown();
+          releaseRpc.await(15, TimeUnit.SECONDS);
+          return null;
+        });
+
+    try {
+      StepVerifier.create(controller.login(secureExchange("/api/account/auth/login", loginJson())))
+          .assertNext(response -> {
+            assertThat(enteredRpc.getCount()).isZero();
+            assertThat(response.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+            assertThat(response.getHeaders().getCacheControl()).contains("no-store");
+            assertThat(new String(response.getBody(), StandardCharsets.UTF_8))
+                .isEqualTo("{\"status\":\"ERROR\"}");
+          })
+          .expectComplete()
+          .verify(AccountControlUiAuthenticationClient.LOGIN_CALL_BUDGET.plusSeconds(5));
+    } finally {
+      releaseRpc.countDown();
+    }
     verify(authClient).login(any(), any());
     verifyNoCheckoutCalls(checkoutClient);
   }

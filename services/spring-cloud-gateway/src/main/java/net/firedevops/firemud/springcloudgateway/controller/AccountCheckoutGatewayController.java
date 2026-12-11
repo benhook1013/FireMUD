@@ -6,6 +6,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec;
@@ -172,8 +173,10 @@ public final class AccountCheckoutGatewayController {
                   AccountControlUiAuthenticationClient.AuthenticationConflictException.class,
                   conflict -> Mono.just(jsonResponse(HttpStatus.CONFLICT, errorJson("CONFLICT"))))
               .onErrorResume(
-                  TimeoutException.class,
-                  expired ->
+                  failure ->
+                      failure instanceof TimeoutException
+                          || failure instanceof RejectedExecutionException,
+                  unavailable ->
                       Mono.just(jsonResponse(HttpStatus.SERVICE_UNAVAILABLE, errorJson("ERROR"))))
               .onErrorResume(
                   AccountControlUiAuthenticationClient.AuthenticationUnavailableException.class,

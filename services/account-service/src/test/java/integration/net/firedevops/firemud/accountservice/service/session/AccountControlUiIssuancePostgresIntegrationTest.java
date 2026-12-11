@@ -50,6 +50,7 @@ import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -71,25 +72,39 @@ class AccountControlUiIssuancePostgresIntegrationTest {
       new PostgreSQLContainer<>(TestContainerImages.postgres());
 
   @Test
-  void replayLockPreservesTheCallerTimeoutAndRemainsHeldUntilCommit() {
+  void replayLockPreservesTheCallerTimeoutAndRemainsHeldUntilCommit() throws Exception {
     Context c = context();
-    for (String lockTimeout : java.util.List.of("0", "100ms", "3s")) {
-      c.tx(() -> {
-        c.dsl.fetch("SELECT set_config('lock_timeout', ?, true)", lockTimeout);
-        var requestId = UUID.randomUUID();
-        c.operations.lockReplayRequest(requestId);
-        assertThat(c.dsl.fetchSingle("SHOW lock_timeout").get(0, String.class))
-            .isEqualTo(lockTimeout);
-        assertThat(
-                c.dsl
-                    .fetchSingle(
-                        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'"
-                            + " AND pid = pg_backend_pid() AND granted")
-                    .get(0, Long.class))
-            .isEqualTo(1L);
-        return null;
-      });
+    try (var owner = c.dataSource.getConnection();
+        var observer = c.dataSource.getConnection()) {
+      var source = new SingleConnectionDataSource(owner, true);
+      var dsl = DSL.using(new TransactionAwareDataSourceProxy(source), SQLDialect.POSTGRES);
+      var ownerDsl = DSL.using(owner, SQLDialect.POSTGRES);
+      var observerDsl = DSL.using(observer, SQLDialect.POSTGRES);
+      var operations = new AccountControlUiIssuanceRepository(dsl);
+      var transaction = new TransactionTemplate(new DataSourceTransactionManager(source));
+      transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+      int ownerPid = ownerDsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+      for (String lockTimeout : List.of("0", "100ms", "3s")) {
+        transaction.executeWithoutResult(ignored -> {
+          dsl.fetch("SELECT set_config('lock_timeout', ?, true)", lockTimeout);
+          operations.lockReplayRequest(UUID.randomUUID());
+          assertThat(dsl.fetchSingle("SHOW lock_timeout").get(0, String.class))
+              .isEqualTo(lockTimeout);
+          assertThat(advisoryLockCount(observerDsl, ownerPid)).isEqualTo(1L);
+        });
+        assertThat(ownerDsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class))
+            .isEqualTo(ownerPid);
+        assertThat(advisoryLockCount(observerDsl, ownerPid)).isZero();
+      }
     }
+  }
+
+  private static long advisoryLockCount(DSLContext observer, int ownerPid) {
+    return observer
+        .fetchSingle(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = ? AND granted",
+            ownerPid)
+        .get(0, Long.class);
   }
 
   @Test
