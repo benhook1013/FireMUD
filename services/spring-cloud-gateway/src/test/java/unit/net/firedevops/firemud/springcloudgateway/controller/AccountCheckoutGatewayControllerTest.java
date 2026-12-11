@@ -413,12 +413,17 @@ class AccountCheckoutGatewayControllerTest {
     assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
     assertThat(response.getHeaders().getCacheControl()).contains("no-store");
     assertThat(response.getBody()).isEqualTo(payload);
+    var forwardedHeaders = org.mockito.ArgumentCaptor.forClass(HttpHeaders.class);
+    var forwardedBody = org.mockito.ArgumentCaptor.forClass(byte[].class);
     verify(checkoutClient)
         .forward(
             eq(HttpMethod.POST),
             eq("/billing/hosting/subscriptions/" + SUBSCRIPTION_ID + "/first-invoice/confirm"),
-            any(),
-            any());
+            forwardedHeaders.capture(),
+            forwardedBody.capture());
+    assertThat(forwardedHeaders.getValue().getFirst(HttpHeaders.AUTHORIZATION))
+        .isEqualTo("Bearer caller-token");
+    assertThat(forwardedBody.getValue()).containsExactly(payload);
     verify(authClient, never()).login(any(), any());
   }
 
