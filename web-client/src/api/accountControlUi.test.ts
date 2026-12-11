@@ -63,6 +63,9 @@ describe('control-ui login draft validation', () => {
     'owner name@example.com',
     'owner@',
     'owner\u2003name@example.com',
+    'owner\u00a0name@example.com',
+    'owner\u2007name@example.com',
+    'owner\u202fname@example.com',
     '\u754c'.repeat(103) + '@example.com',
   ])('refuses a draft the Gateway would reject: %s', (email) => {
     expect(validControlUiLoginCredentials(email, 'fixture')).toBe(false);
