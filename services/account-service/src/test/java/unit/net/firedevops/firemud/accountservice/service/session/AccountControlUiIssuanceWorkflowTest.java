@@ -229,11 +229,12 @@ class AccountControlUiIssuanceWorkflowTest {
   void unavailableReplayCustodyRollsBackWithoutCountingACredentialFailure() {
     Fixture fixture = new Fixture(NOW.plusSeconds(30));
     fixture.accountExisting();
+    var custodyFailure = new IllegalStateException("custody unavailable");
     when(fixture.cryptography.requestDigest(anyString(), any(byte[].class)))
-        .thenThrow(new IllegalStateException("custody unavailable"));
+        .thenThrow(custodyFailure);
     try (var ignored = fixture.withPeer(ISSUER)) {
       assertThatThrownBy(() -> fixture.service().issueAccount(fixture.accountRequest()))
-          .isInstanceOf(IllegalStateException.class);
+          .isSameAs(custodyFailure);
     }
     verify(fixture.operations, never()).recordReplayFailure(any());
     verify(fixture.transactions).rollback(any());
@@ -604,6 +605,7 @@ class AccountControlUiIssuanceWorkflowTest {
     assertThat(result).isNotNull();
     assertThat(result.status).isEqualTo(winningStatus);
     assertThat(result.tokenHash).isEqualTo("original-token-hash");
+    verify(f.ownerDsl, never()).execute(anyString(), any(Object[].class));
   }
 
   @ParameterizedTest
@@ -1059,6 +1061,7 @@ class AccountControlUiIssuanceWorkflowTest {
     final UUID context = UUID.randomUUID();
     final AccountServiceImpl primary = mock(AccountServiceImpl.class);
     AccountControlUiIssuanceRepository operations = mock(AccountControlUiIssuanceRepository.class);
+    DSLContext ownerDsl;
     final AccountControlUiAuthority authority = mock(AccountControlUiAuthority.class);
     final DraftAuthorizationFenceRepository fences = mock(DraftAuthorizationFenceRepository.class);
     final AccountControlUiSignerOwner signers = mock(AccountControlUiSignerOwner.class);
@@ -1156,6 +1159,7 @@ class AccountControlUiIssuanceWorkflowTest {
         String tokenHash, AccountControlUiAuthority.ScopeKind scopeKind, UUID tenantId) {
       var stored = stored("COMMITTED", recoveryExpiry, tokenHash, ISSUER, scopeKind, tenantId);
       var dsl = mock(DSLContext.class);
+      ownerDsl = dsl;
       var connection = mock(java.sql.Connection.class);
       try {
         when(connection.getTransactionIsolation())

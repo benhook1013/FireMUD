@@ -17,17 +17,21 @@ import net.firedevops.firemud.common.security.JwtUtil;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.web.method.HandlerMethod;
 
 class AccountCheckoutHttpAuthInterceptorTest {
-  @Test
-  void exactOwnerUsesActualAccountActorAndDoesNotInvokeHmacMiddleware() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void exactOwnerUsesActualAccountActorAndDoesNotInvokeHmacMiddleware(boolean sharedAuthEnabled)
+      throws Exception {
     var legacy = mock(JwtUtil.class);
     var actors = mock(AccountControlUiActorService.class);
-    var interceptor =
-        new AccountCheckoutHttpAuthInterceptor(legacy, new HttpAuthProperties(), actors);
+    var properties = new HttpAuthProperties();
+    properties.setEnabled(sharedAuthEnabled);
+    var interceptor = new AccountCheckoutHttpAuthInterceptor(legacy, properties, actors);
     var request =
         new MockHttpServletRequest(
             "GET", "/billing/hosting/subscriptions/" + UUID.randomUUID() + "/first-invoice");

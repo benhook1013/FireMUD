@@ -214,7 +214,7 @@ class AccountGameplayPrimaryCredentialVerifierTest {
     ownerOrder.verify(accounts).findByEmail("player@example.com");
     ownerOrder.verify(accounts).findByIdForUpdate(account.getId());
     ownerOrder.verify(challenges).lockAccountChallenge(account.getId());
-    if (secret.equals("246810")) verify(challenges).consumeUnexpired(challenge);
+    if (secret.equals("246810")) ownerOrder.verify(challenges).consumeUnexpired(challenge);
     else verify(challenges, never()).consumeUnexpired(any());
     verify(challenges, never()).delete(any());
   }
