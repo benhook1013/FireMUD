@@ -1432,7 +1432,7 @@ public class AccountServiceImpl implements AccountService {
         || TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
       throw new IllegalStateException("Writable Account issuance transaction required");
     }
-    Account account = lockSelectedAccountForPrimaryAuthentication(selector, emailOnly);
+    Account account = lockSelectedAccountForPrimaryAuthentication(selector, secret, emailOnly);
     PrimaryAuthentication result = authenticateAccountIdentity(account, secret, true);
     result.emailLoginChallenge().ifPresent(accountEmailLoginChallengeRepository::delete);
     UUID accountUuid = UUID.fromString(accountMapper.toDto(result.account()).id());
@@ -1571,13 +1571,19 @@ public class AccountServiceImpl implements AccountService {
     }
   }
 
-  private Account lockSelectedAccountForPrimaryAuthentication(String selector, boolean emailOnly) {
+  private Account lockSelectedAccountForPrimaryAuthentication(
+      String selector, String secret, boolean emailOnly) {
     String normalizedSelector = EmailCanonicalization.normalize(selector);
     Account selectedAccount =
         (emailOnly
                 ? accountRepository.findByEmail(normalizedSelector)
                 : findAccountForAuthentication(selector))
-            .orElseThrow(this::invalidCredentials);
+            .orElseThrow(() -> {
+              if (emailOnly) {
+                verifyAbsentGameplayPrimaryCredential(secret);
+              }
+              return invalidCredentials();
+            });
     if (selectedAccount.getId() == null || selectedAccount.getId() <= 0L) {
       throw invalidCredentials();
     }

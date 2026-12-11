@@ -47,7 +47,7 @@ public final class AccountControlUiSignerOwner {
   public Capture requireOriginal(byte[] originalReceipt) {
     var observed = capture(Objects.requireNonNull(originalReceipt));
     if (!java.util.Arrays.equals(originalReceipt, observed.receipt())) {
-      throw unavailable();
+      throw new SignerSourceUnavailableException();
     }
     return observed;
   }
@@ -67,7 +67,7 @@ public final class AccountControlUiSignerOwner {
             .expectedClusterIncarnationUid()
             .equals(publicApi.expectedClusterIncarnationUid())
         || !materializer.expectedNamespaceUid().equals(publicApi.expectedNamespaceUid())) {
-      throw unavailable();
+      throw new SignerSourceUnavailableException();
     }
     var binding =
         new AccountJwtSignerDesiredStateRepository.Binding(
@@ -90,7 +90,7 @@ public final class AccountControlUiSignerOwner {
           repository
               .readCurrentCommittedSigner(
                   binding, fence, publicApi.bindingDigest(), publicApi.configRevision())
-              .orElseThrow(AccountControlUiSignerOwner::unavailable);
+              .orElseThrow(SignerSourceUnavailableException::new);
       generation = evidence.generationResult();
       promotion = evidence.promotion();
       privateReceipt = evidence.privateReceipt();
@@ -106,7 +106,7 @@ public final class AccountControlUiSignerOwner {
                   publicApi.configRevision(),
                   java.util.UUID.fromString((String) original.get("promotionOperationId")),
                   java.util.UUID.fromString((String) original.get("generationOperationId")))
-              .orElseThrow(AccountControlUiSignerOwner::unavailable);
+              .orElseThrow(SignerSourceUnavailableException::new);
       generation = evidence.generationResult();
       promotion = evidence.promotion();
       privateReceipt = evidence.privateReceipt();
@@ -121,7 +121,7 @@ public final class AccountControlUiSignerOwner {
         || !"RS256".equals(promotion.targetAlgorithm())
         || !"RS256".equals(generation.targetAlgorithm())
         || !promotion.targetPublicKeyFingerprint().equals(generation.publicKeyFingerprint())) {
-      throw unavailable();
+      throw new SignerSourceUnavailableException();
     }
     var expected =
         new AccountMountedJwtSignerBundle.ExpectedIdentity(
@@ -198,10 +198,6 @@ public final class AccountControlUiSignerOwner {
     public String toString() {
       return "AccountControlUiSignerOwner.Capture[redacted]";
     }
-  }
-
-  private static IllegalStateException unavailable() {
-    return new IllegalStateException("Existing committed control-ui signer unavailable");
   }
 
   public static final class SignerSourceUnavailableException extends IllegalStateException {
