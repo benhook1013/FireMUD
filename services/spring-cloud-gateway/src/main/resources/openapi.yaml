@@ -16,6 +16,18 @@ servers:
 security:
   - bearerAuth: []
 components:
+  parameters:
+    FirstInvoiceSubscriptionId:
+      name: subscriptionId
+      in: path
+      required: true
+      description: Full non-nil subscription UUID. Nil and shortened UUIDs are rejected with HTTP 400.
+      schema:
+        type: string
+        format: uuid
+        pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+        not:
+          enum: ['00000000-0000-0000-0000-000000000000']
   securitySchemes:
     bearerAuth:
       type: http
@@ -157,10 +169,7 @@ paths:
         '503': {description: Account authentication or receiving rate-limit authority unavailable}
   /api/account/billing/hosting/subscriptions/{subscriptionId}/first-invoice:
     parameters:
-      - name: subscriptionId
-        in: path
-        required: true
-        schema: {type: string, format: uuid}
+      - $ref: '#/components/parameters/FirstInvoiceSubscriptionId'
     get:
       operationId: getAccountHostingFirstInvoice
       summary: Read the exact first-invoice checkout state
@@ -193,10 +202,7 @@ paths:
         '503': {description: Account authentication/reconciliation or Gateway rate-limit authority unavailable; no automatic retry}
   /api/account/billing/hosting/subscriptions/{subscriptionId}/first-invoice/reauthenticate:
     parameters:
-      - name: subscriptionId
-        in: path
-        required: true
-        schema: {type: string, format: uuid}
+      - $ref: '#/components/parameters/FirstInvoiceSubscriptionId'
     post:
       operationId: reauthenticateAccountHostingFirstInvoice
       summary: Reauthenticate the first-invoice billing owner
@@ -225,8 +231,12 @@ paths:
                   additionalProperties: false
                   description: >-
                     Bind the exact retained invoice and original operation; unbound historical evidence cannot authorize new consent.
+                    For a fresh INITIAL_CONFIRMATION, choose and retain one non-nil operation UUID.
+                    Send it as confirmationRequestId, billingBinding.originalRequestId, and the future
+                    /confirm requestId. The reauthentication requestId is a separate evidence UUID.
                     PRE_ROW_RENEWAL uses the invoice response's preRowOriginalRequestId as originalRequestId.
-                    FOLLOWUP_RENEWAL uses its confirmationRequestId.
+                    FOLLOWUP_RENEWAL uses its confirmationRequestId. For either renewal, use the fresh
+                    authorization UUID as the reauthentication confirmationRequestId.
                   required: [originalRequestId, expectedRowVersion, expectedAuthorizationVersion, acceptedTupleDigest, invoiceExpiresAt, authorizationPurpose]
                   properties:
                     originalRequestId: {type: string, format: uuid}
@@ -267,10 +277,7 @@ paths:
         '503': {description: Account authentication/reconciliation or Gateway rate-limit authority unavailable; no automatic retry}
   /api/account/billing/hosting/subscriptions/{subscriptionId}/first-invoice/confirm:
     parameters:
-      - name: subscriptionId
-        in: path
-        required: true
-        schema: {type: string, format: uuid}
+      - $ref: '#/components/parameters/FirstInvoiceSubscriptionId'
     post:
       operationId: confirmAccountHostingFirstInvoice
       summary: Confirm the original first-invoice payment
@@ -318,10 +325,7 @@ paths:
         '503': {description: Account authentication/reconciliation or Gateway rate-limit authority unavailable; no automatic retry}
   /api/account/billing/hosting/subscriptions/{subscriptionId}/first-invoice/renew:
     parameters:
-      - name: subscriptionId
-        in: path
-        required: true
-        schema: {type: string, format: uuid}
+      - $ref: '#/components/parameters/FirstInvoiceSubscriptionId'
     post:
       operationId: renewAccountHostingFirstInvoice
       summary: Renew authorization for the original first-invoice checkout
@@ -341,8 +345,14 @@ paths:
               additionalProperties: false
               required: [requestId, authorizationRequestId, expectedAuthorizationVersion, expectedRowVersion, reauthenticationEvidenceId, acceptedTupleDigest, acceptCharge]
               properties:
-                requestId: {type: string, format: uuid}
-                authorizationRequestId: {type: string, format: uuid}
+                requestId:
+                  type: string
+                  format: uuid
+                  description: Retained original operation ID; use preRowOriginalRequestId for pre-row renewal or confirmationRequestId for follow-up renewal.
+                authorizationRequestId:
+                  type: string
+                  format: uuid
+                  description: Distinct fresh authorization UUID sent as confirmationRequestId to /reauthenticate for this renewal.
                 expectedAuthorizationVersion: {type: integer, format: int64, minimum: 0}
                 expectedRowVersion: {type: integer, format: int64, minimum: 1}
                 reauthenticationEvidenceId: {type: string, format: uuid}
@@ -398,8 +408,8 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              additionalProperties: true
+              type: string
+              format: binary
       responses:
         '200':
           description: No-store terminal Account acknowledgement. Only COMMITTED denotes payment fulfillment.

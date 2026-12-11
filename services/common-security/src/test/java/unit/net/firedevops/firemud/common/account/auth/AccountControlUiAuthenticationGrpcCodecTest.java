@@ -144,6 +144,11 @@ class AccountControlUiAuthenticationGrpcCodecTest {
         request.toBuilder().setRequestId(0, REQUEST_ID.toString().toUpperCase()).build());
     assertRejected(request.toBuilder().setTargetNamespace(0, "../namespace").build());
     assertRejected(request.toBuilder().setEmail(0, "not-an-email").build());
+    for (String email :
+        java.util.List.of(
+            "alice\u00a0@example.test", "alice\u2007@example.test", "alice\u202f@example.test")) {
+      assertRejected(request.toBuilder().setEmail(0, email).build());
+    }
     assertRejected(request.toBuilder().setSecret(0, "").build());
   }
 
@@ -196,6 +201,8 @@ class AccountControlUiAuthenticationGrpcCodecTest {
 
     assertResponseRejected(
         success.toBuilder().setCallerContextId(0, ACCOUNT_ID.toString()).build());
+    assertResponseRejected(success.toBuilder().setRequestId(0, ACCOUNT_ID.toString()).build());
+    assertResponseRejected(success.toBuilder().setTargetNamespace(0, "another-namespace").build());
     assertResponseRejected(success.toBuilder().addAuthToken(TOKEN).build());
     assertResponseRejected(success.toBuilder().setUnknownFields(unknown).build());
     assertResponseRejected(success.toBuilder().setAccountId(0, "not-a-uuid").build());

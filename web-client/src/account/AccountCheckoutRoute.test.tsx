@@ -800,12 +800,12 @@ describe('App-owned first-invoice route', () => {
     fireEvent.change(secret, { target: { value: 'fixture' } });
     fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
     await screen.findByText(/Sign-in could not be completed/);
-    fireEvent.change(email, { target: { value: 'josé@example.com' } });
+    fireEvent.change(email, { target: { value: 'jos├®@example.com' } });
     expect(screen.queryByText(/Sign-in could not be completed/)).toBeNull();
     fireEvent.change(secret, { target: { value: 'corrected-fixture' } });
     fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
     await screen.findByText('in_existing');
-    expect(login.mock.calls[1][0].email).toBe('josé@example.com');
+    expect(login.mock.calls[1][0].email).toBe('jos├®@example.com');
   });
 
   it('shows the first pending sign-in across route remount and recovers its original IDs', async () => {
@@ -888,15 +888,23 @@ describe('App-owned first-invoice route', () => {
   });
 
   it('keeps recovery IDs after a locally rejected switch of sign-in draft', async () => {
+    const originalSecret = 'original\u00a0fixture\u{1f642}';
     const { api } = setupApp();
     const login = vi.mocked(api.login);
+    const defaultLogin = login.getMockImplementation();
+    if (!defaultLogin) throw new Error('fixture login missing');
+    let submittedSecret: string | undefined;
     login.mockRejectedValueOnce(new AccountControlUiApiError(0));
+    login.mockImplementationOnce(async (...args) => {
+      submittedSecret = args[0].secret;
+      return defaultLogin(...args);
+    });
     const email = screen.getByLabelText('Account email');
     const secret = screen.getByLabelText('Primary authentication secret');
     const submit = () =>
       fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
     fireEvent.change(email, { target: { value: 'owner@example.com' } });
-    fireEvent.change(secret, { target: { value: 'original-fixture' } });
+    fireEvent.change(secret, { target: { value: originalSecret } });
     submit();
     await screen.findByText(/re-enter the same secret and select Sign in/);
 
@@ -908,11 +916,20 @@ describe('App-owned first-invoice route', () => {
     );
     expect(login).toHaveBeenCalledTimes(1);
 
+    fireEvent.change(email, { target: { value: 'other\u00a0@example.com' } });
+    fireEvent.change(secret, { target: { value: originalSecret } });
+    submit();
+    await screen.findByText(
+      /Check your email and primary authentication secret/
+    );
+    expect(login).toHaveBeenCalledTimes(1);
+
     fireEvent.change(email, { target: { value: 'owner@example.com' } });
-    fireEvent.change(secret, { target: { value: 'original-fixture' } });
+    fireEvent.change(secret, { target: { value: originalSecret } });
     submit();
     await screen.findByRole('heading', { name: 'Hosting checkout' });
     expect(login).toHaveBeenCalledTimes(2);
+    expect(submittedSecret).toBe(originalSecret);
     expect(login.mock.calls[1][0].requestId).toBe(
       login.mock.calls[0][0].requestId
     );

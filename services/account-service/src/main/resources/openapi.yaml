@@ -577,10 +577,14 @@ paths:
                   additionalProperties: false
                   description: >-
                     Binds the exact retained invoice and original operation.
-                    INITIAL_CONFIRMATION requires confirmationRequestId to equal originalRequestId
-                    and expectedAuthorizationVersion to be zero. PRE_ROW_RENEWAL requires a distinct
-                    confirmationRequestId and version zero. FOLLOWUP_RENEWAL requires a distinct
-                    confirmationRequestId and the currently retained positive authorization version.
+                    For a fresh INITIAL_CONFIRMATION, choose and retain one non-nil operation UUID.
+                    Use it as confirmationRequestId, billingBinding.originalRequestId, and the
+                    future /confirm requestId. Use a separate UUID for reauthentication requestId,
+                    and set expectedAuthorizationVersion to zero.
+                    PRE_ROW_RENEWAL uses the retained preRowOriginalRequestId at version zero.
+                    FOLLOWUP_RENEWAL uses the retained confirmationRequestId at the current positive
+                    authorization version. Both renewals use a fresh confirmationRequestId distinct
+                    from the retained original operation UUID.
                   required: [originalRequestId, expectedRowVersion, expectedAuthorizationVersion, acceptedTupleDigest, invoiceExpiresAt, authorizationPurpose]
                   properties:
                     originalRequestId: {type: string, format: uuid}

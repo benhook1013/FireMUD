@@ -482,10 +482,15 @@ class AccountControlUiSigningAndActorTest {
     f.owner(compact, "REVOKING");
     var revoking = f.stored;
     when(f.operations.findToken(committed.tokenHash)).thenReturn(committed, revoking);
-    when(f.operations.requireCommitted(committed))
-        .thenThrow(new IllegalStateException("test-only durable owner refusal"));
+    var ownerRefusal = new IllegalStateException("test-only durable owner refusal");
+    when(f.operations.requireCommitted(committed)).thenThrow(ownerRefusal);
     assertThatThrownBy(() -> f.actors.authenticateAccount(compact))
         .isInstanceOf(AccountControlUiActorService.AccountBearerCurrentnessRefused.class);
+
+    f.owner(compact, "REVOKING", UUID.randomUUID());
+    var unrelatedRevoking = f.stored;
+    when(f.operations.findToken(committed.tokenHash)).thenReturn(committed, unrelatedRevoking);
+    assertThatThrownBy(() -> f.actors.authenticateAccount(compact)).isSameAs(ownerRefusal);
 
     when(f.operations.findToken(committed.tokenHash)).thenReturn(committed);
     assertThatThrownBy(() -> f.actors.authenticateAccount(compact))
@@ -850,11 +855,15 @@ class AccountControlUiSigningAndActorTest {
     }
 
     void owner(String compact, String status) {
+      owner(compact, status, operationId);
+    }
+
+    void owner(String compact, String status, UUID storedOperationId) {
       String hash =
           AccountControlUiIssuanceRepository.hash(compact.getBytes(StandardCharsets.US_ASCII));
       Map<String, Object> values = new HashMap<>();
       values.put("request_id", requestId);
-      values.put("operation_id", operationId);
+      values.put("operation_id", storedOperationId);
       values.put("token_jti", jti);
       values.put("account_uuid", actor);
       values.put("authorization_scope", snapshot.scopeKind().name());

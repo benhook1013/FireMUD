@@ -575,6 +575,7 @@ public final class AccountCheckoutHttpClient {
 
   private static boolean validStripeSignature(String signature) {
     return signature != null
+        && !signature.isBlank()
         && signature.length() <= 4_096
         && !signature.contains("\r")
         && !signature.contains("\n");

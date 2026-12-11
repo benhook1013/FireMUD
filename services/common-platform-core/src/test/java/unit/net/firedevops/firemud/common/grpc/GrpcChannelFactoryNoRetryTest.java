@@ -59,6 +59,7 @@ class GrpcChannelFactoryNoRetryTest {
     ManagedChannel channel = factory.buildChannel("localhost:6565", 6565, properties, false);
     try {
       verify(builder, never()).disableRetry();
+      verify(builder, never()).disableServiceConfigLookUp();
       verify(builder).build();
     } finally {
       channel.shutdownNow();
@@ -105,6 +106,7 @@ class GrpcChannelFactoryNoRetryTest {
 
     assertThat(built).isSameAs(channel);
     verify(builder, never()).disableRetry();
+    verify(builder, never()).disableServiceConfigLookUp();
     verify(builder).build();
   }
 

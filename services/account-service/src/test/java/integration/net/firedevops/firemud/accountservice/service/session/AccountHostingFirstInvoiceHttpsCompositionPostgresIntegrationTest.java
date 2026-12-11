@@ -623,7 +623,7 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
           var body = JSON.readTree(retryHandoff.body());
           assertThat(body.path("status").asText()).isEqualTo("requires_action");
           assertThat(body.path("clientSecret").asText())
-              .startsWith(hosting.firstInvoice().paymentIntentId() + "_secret_");
+              .isEqualTo(hosting.firstInvoice().paymentIntentId() + "_secret_testOnly");
         }
         assertThat(hosting.firstInvoiceConfirmations()).isEqualTo(1);
         assertThat(

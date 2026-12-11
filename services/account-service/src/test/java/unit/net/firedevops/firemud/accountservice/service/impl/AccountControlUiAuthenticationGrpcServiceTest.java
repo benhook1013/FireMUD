@@ -226,11 +226,16 @@ class AccountControlUiAuthenticationGrpcServiceTest {
     assertThat(result.failureDescription).isEqualTo("Account login request conflicts");
   }
 
-  @Test
-  void signerStyleIllegalArgumentIsUnavailableAndSanitized() {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void internalSignerOrTokenVerificationFailureIsUnavailableAndSanitized(boolean verifyFailure) {
     var issuer = mock(AccountControlUiIssuanceService.class);
-    when(issuer.issueAccount(any()))
-        .thenThrow(new IllegalArgumentException("mounted signer rejected configured key material"));
+    RuntimeException fault =
+        verifyFailure
+            ? new net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier
+                .VerificationException()
+            : new IllegalArgumentException("mounted signer rejected configured key material");
+    when(issuer.issueAccount(any())).thenThrow(fault);
     var receiver = new AccountControlUiAuthenticationGrpcService(issuer, "test");
     var request = request("test");
     var result = new Result();
