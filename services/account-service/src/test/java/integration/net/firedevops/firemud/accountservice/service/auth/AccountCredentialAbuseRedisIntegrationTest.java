@@ -374,11 +374,15 @@ class AccountCredentialAbuseRedisIntegrationTest {
               }));
         for (var future : futures) assertThat(future.get(10, TimeUnit.SECONDS)).isTrue();
       }
-      String candidate =
-          new String(
-              inspector.sync().get(bytes(buckets.candidate().redisKey())),
-              StandardCharsets.US_ASCII);
-      assertThat(candidate).endsWith("|0000000000000012|0000000000000000");
+      for (var subject : List.of(buckets.source(), buckets.candidate())) {
+        String value =
+            new String(inspector.sync().get(bytes(subject.redisKey())), StandardCharsets.US_ASCII);
+        assertThat(value).endsWith("|0000000000000012|0000000000000000");
+      }
+      String pressure =
+          new String(inspector.sync().get(bytes(buckets.pressure())), StandardCharsets.US_ASCII);
+      // Pressure stores admissions first and failures second; the single seed admitted here.
+      assertThat(pressure).endsWith("|0000000000000001|0000000000000012");
       assertEnvelope(inspector, policy);
     }
   }
