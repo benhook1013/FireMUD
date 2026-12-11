@@ -40,7 +40,8 @@ class AccountGlobalControlUiIssuancePostgresIntegrationTest {
       new PostgreSQLContainer<>(TestContainerImages.postgres());
 
   @Container
-  static AccountCredentialAbuseCacheFixture.CacheContainer credentialCache = AccountCredentialAbuseCacheFixture.container();
+  static AccountCredentialAbuseCacheFixture.CacheContainer credentialCache =
+      AccountCredentialAbuseCacheFixture.container();
 
   @TempDir Path temporary;
 
