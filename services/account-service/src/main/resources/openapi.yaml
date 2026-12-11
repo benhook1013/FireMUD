@@ -467,7 +467,7 @@ paths:
         '500': {description: 'Delivery was not acknowledged and completion is unknown. Intake may already be retained; recovery uses the same signed event.'}
         '502': {description: Provider outcome remains uncertain}
         '503':
-          description: Retained completion is still reconciling; the same signed event may be redelivered.
+          description: The signed event was retained, but completion is not established; the same signed event may be redelivered.
           content:
             application/json:
               schema:

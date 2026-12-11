@@ -889,7 +889,8 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
       refusal.isInstanceOf(VerificationException.class);
     } else {
       refusal
-          .isInstanceOf(IllegalStateException.class)
+          .isExactlyInstanceOf(
+              AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained.class)
           .hasMessage("Exact current first-invoice owner/payment evidence refused");
     }
     assertThat(f.commandClaimed).isTrue();
@@ -900,7 +901,8 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     var f = new RenewalFixture();
     f.signedSuccessRetained = true;
     assertThatThrownBy(f::renew)
-        .isInstanceOf(IllegalStateException.class)
+        .isExactlyInstanceOf(
+            AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained.class)
         .hasMessage("Exact current first-invoice owner/payment evidence refused");
     assertThat(f.authorizations).isEmpty();
 
