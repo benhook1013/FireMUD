@@ -95,13 +95,19 @@ public final class AccountControlUiRegistryReader {
       }
       byte[] key = (TOKEN_KEY_PREFIX + tokenHash).getBytes(StandardCharsets.US_ASCII);
       byte[] exact = commands.get(key);
+      if (exact == null) {
+        throw new RegistryAbsentException();
+      }
       Map<String, Object> record = parseActiveRecord(exact, tokenHash);
       long expiresAtMillis =
           checkedCleanupDeadlineMillis(
               record.get("exp"), record.get("registryCleanupDeadlineEpochMillis"));
       Long physicalExpiry = commands.pexpiretime(key);
-      if (physicalExpiry == null || physicalExpiry.longValue() == -2L) {
-        throw denied();
+      if (physicalExpiry == null) {
+        throw new RegistryUnavailableException();
+      }
+      if (physicalExpiry.longValue() == -2L) {
+        throw new RegistryAbsentException();
       }
       if (physicalExpiry.longValue() != expiresAtMillis) {
         throw new RegistryExpiryRefusedException();
@@ -227,6 +233,9 @@ public final class AccountControlUiRegistryReader {
       super("Account control-ui registry transport unavailable");
     }
   }
+
+  /** The active record was absent, rather than present but unusable. */
+  public static final class RegistryAbsentException extends RegistryRefusedException {}
 
   /** A readable record contradicted its physical expiry, not merely absent evidence. */
   public static final class RegistryExpiryRefusedException extends RegistryRefusedException {}
