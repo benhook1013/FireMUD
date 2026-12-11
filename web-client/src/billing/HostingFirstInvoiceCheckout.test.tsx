@@ -1669,7 +1669,10 @@ describe('owner first-invoice checkout', () => {
     await screen.findByText(/resume only this same operation/);
     expect(client.confirm).toHaveBeenCalledOnce();
     const original = client.confirm.mock.calls[0][2];
-    client.confirm.mockResolvedValueOnce({ status: 'processing', clientSecret: null });
+    client.confirm.mockResolvedValueOnce({
+      status: 'processing',
+      clientSecret: null,
+    });
     fireEvent.click(
       screen.getByRole('button', { name: 'Resume exact confirmation' })
     );
