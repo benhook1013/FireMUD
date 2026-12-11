@@ -636,10 +636,13 @@ function AccountLoginForm({
             if (signInFailure !== null) sessionStore.clearSignInFailure();
             const value = event.target.value;
             if (clearExpiredRecoveryDraft()) return;
+            const key = email.trim().toLowerCase();
+            // Classify only the email against the existing submission format;
+            // the draft secret is intentionally irrelevant to identity binding.
+            const completeEmail = validControlUiLoginCredentials(key, 'x');
             if (value !== '' && sessionStore.canRetrySignIn()) {
-              const key = email.trim().toLowerCase();
               if (
-                !key ||
+                !completeEmail ||
                 recoverySecretRequestId.current === recoveryEmailNotEntered ||
                 sessionStore.canRetrySignIn(email.trim())
               ) {
@@ -665,7 +668,7 @@ function AccountLoginForm({
                 ? null
                 : (recoverySecretRequestId.current ??
                   sessionStore.getLoginRecoveryRequestId(email.trim()) ??
-                  (!email.trim() && sessionStore.canRetrySignIn()
+                  (!completeEmail && sessionStore.canRetrySignIn()
                     ? recoveryEmailNotEntered
                     : null));
             setSecret(value);

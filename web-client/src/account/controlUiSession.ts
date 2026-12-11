@@ -236,19 +236,12 @@ function validateOwnerRequest(
 function guardedJsonResponse(
   status: number,
   bytes: Uint8Array,
-  assertCurrent: () => void,
-  callerSignal?: AbortSignal | null
+  assertReadable: () => void
 ): ControlUiOwnerResponse {
   // The body and alternate body readers never cross the session boundary.
   const body = new ArrayBuffer(bytes.byteLength);
   new Uint8Array(body).set(bytes);
   const response = new Response(body);
-  const assertReadable = () => {
-    assertCurrent();
-    if (callerSignal?.aborted) {
-      throw new ControlUiSessionError('REQUEST_CANCELLED');
-    }
-  };
   return Object.freeze({
     status,
     ok: status >= 200 && status < 300,
@@ -407,6 +400,13 @@ export class ControlUiSessionStore {
       }
     };
 
+    const assertReadable = () => {
+      assertCurrent();
+      if (externalSignal?.aborted) {
+        throw new ControlUiSessionError('REQUEST_CANCELLED');
+      }
+    };
+
     const paymentWrite =
       method === 'POST' && /\/(confirm|renew)$/i.test(target.pathname);
     const timeout = paymentWrite
@@ -493,7 +493,7 @@ export class ControlUiSessionStore {
           const boundedResponse = guardedJsonResponse(
             response.status,
             bytes,
-            assertCurrent
+            assertReadable
           );
           let body: { code?: unknown; error?: { code?: unknown } } | null =
             null;
@@ -516,7 +516,7 @@ export class ControlUiSessionStore {
             credentialCode === 'INVALID_CREDENTIALS'
           ) {
             registerGuardedAuthenticationErrorCode(boundedResponse, () => {
-              assertCurrent();
+              assertReadable();
               return credentialCode;
             });
             return boundedResponse;
@@ -557,12 +557,7 @@ export class ControlUiSessionStore {
         }
         assertCurrent();
         assertWithinDeadline();
-        return guardedJsonResponse(
-          response.status,
-          bytes,
-          assertCurrent,
-          externalSignal
-        );
+        return guardedJsonResponse(response.status, bytes, assertReadable);
       };
 
       return await Promise.race([interrupted, receive()]);

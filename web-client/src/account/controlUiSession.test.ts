@@ -358,7 +358,9 @@ describe('memory-only control-ui session owner', () => {
         origin
       );
 
+      const caller = new AbortController();
       const response = await store.authenticatedRequest(url, {
+        signal: caller.signal,
         method: 'POST',
         headers: {
           Accept: 'application/json',
@@ -373,6 +375,15 @@ describe('memory-only control-ui session owner', () => {
       expect(
         new Headers(fetchImpl.mock.calls[0][1]?.headers).get('authorization')
       ).toBe(`Bearer ${authToken}`);
+      caller.abort();
+      await expect(authenticationErrorCode(response)).rejects.toMatchObject({
+        code: 'REQUEST_CANCELLED',
+      });
+      await expect(response.json()).rejects.toMatchObject({
+        code: 'REQUEST_CANCELLED',
+      });
+      expect(store.getSession()).toEqual(session);
+
       store.signOut();
       await expect(authenticationErrorCode(response)).rejects.toMatchObject({
         code: 'SESSION_REPLACED',

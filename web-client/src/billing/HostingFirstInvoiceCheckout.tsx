@@ -27,7 +27,7 @@ interface Props {
 
 interface Attempt {
   invoice: FirstInvoice;
-  stripeStartDeadline: number;
+  attemptDeadline: number;
   requestId: string;
   reauthenticationRequestId: string;
   evidenceId?: string;
@@ -35,7 +35,7 @@ interface Attempt {
   authorizationRequestId?: string;
 }
 
-function stripeStartDeadline(invoice: FirstInvoice): number {
+function attemptDeadline(invoice: FirstInvoice): number {
   return (
     performance.now() + Math.max(0, Date.parse(invoice.expiresAt) - Date.now())
   );
@@ -313,7 +313,7 @@ export default function HostingFirstInvoiceCheckout({
     setUnresolvedReauthentication(null);
     attempt.current = {
       invoice,
-      stripeStartDeadline: stripeStartDeadline(invoice),
+      attemptDeadline: attemptDeadline(invoice),
       requestId,
       authorizationRequestId: crypto.randomUUID(),
       reauthenticationRequestId: crypto.randomUUID(),
@@ -459,7 +459,7 @@ export default function HostingFirstInvoiceCheckout({
         }
         retained = {
           invoice: latest,
-          stripeStartDeadline: stripeStartDeadline(latest),
+          attemptDeadline: attemptDeadline(latest),
           requestId: crypto.randomUUID(),
           reauthenticationRequestId: crypto.randomUUID(),
           dispatched: false,
@@ -560,7 +560,10 @@ export default function HostingFirstInvoiceCheckout({
         });
         return;
       }
-      if (Date.now() >= Date.parse(latest.expiresAt)) {
+      if (
+        Date.now() >= Date.parse(latest.expiresAt) ||
+        !(performance.now() < retained.attemptDeadline)
+      ) {
         setAccepted(null);
         setMessage('The invoice expired. No new confirmation was sent.');
         return;
@@ -739,7 +742,7 @@ export default function HostingFirstInvoiceCheckout({
         // The original deadline still applies if Account responded before it.
         if (
           Date.now() >= Date.parse(retained.invoice.expiresAt) ||
-          !(performance.now() < retained.stripeStartDeadline)
+          !(performance.now() < retained.attemptDeadline)
         ) {
           setStatusOnly(true);
           setHeld(true);

@@ -1081,29 +1081,40 @@ describe('App-owned first-invoice route', () => {
     }
   );
 
-  it('guides an unbound recovery draft to the original email without submitting it for another account', async () => {
-    const { api, sessionStore } = setupApp();
-    const login = vi.mocked(api.login);
-    login.mockRejectedValueOnce(new AccountControlUiApiError(0));
-    const email = screen.getByLabelText('Account email');
-    const secret = screen.getByLabelText(
-      'Primary authentication secret'
-    ) as HTMLInputElement;
-    fireEvent.change(email, { target: { value: 'owner@example.com' } });
-    fireEvent.change(secret, { target: { value: 'fixture' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
-    await screen.findByText(/re-enter the same secret and select Sign in/);
+  it.each([
+    ['', 'other@example.com'],
+    ['o', 'other@example.com'],
+    ['o', 'owner@example.com'],
+  ])(
+    'keeps an unbound recovery draft entered at %s scoped to the original address when selecting %s',
+    async (partialEmail, selectedEmail) => {
+      const { api, sessionStore } = setupApp();
+      const login = vi.mocked(api.login);
+      login.mockRejectedValueOnce(new AccountControlUiApiError(0));
+      const email = screen.getByLabelText('Account email');
+      const secret = screen.getByLabelText(
+        'Primary authentication secret'
+      ) as HTMLInputElement;
+      fireEvent.change(email, { target: { value: 'owner@example.com' } });
+      fireEvent.change(secret, { target: { value: 'fixture' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+      await screen.findByText(/re-enter the same secret and select Sign in/);
 
-    fireEvent.change(email, { target: { value: '' } });
-    fireEvent.change(secret, { target: { value: 'fixture' } });
-    fireEvent.change(email, { target: { value: 'other@example.com' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
-
-    await screen.findByText(/Enter the original email to recover that sign-in/);
-    expect(secret.value).toBe('');
-    expect(sessionStore.canRetrySignIn('owner@example.com')).toBe(true);
-    expect(login).toHaveBeenCalledOnce();
-  });
+      fireEvent.change(email, { target: { value: partialEmail } });
+      fireEvent.change(secret, { target: { value: 'fixture' } });
+      fireEvent.change(email, { target: { value: selectedEmail } });
+      expect(secret.value).toBe('fixture');
+      if (selectedEmail === 'other@example.com') {
+        fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+        await screen.findByText(
+          /Enter the original email to recover that sign-in/
+        );
+        expect(secret.value).toBe('');
+      }
+      expect(sessionStore.canRetrySignIn('owner@example.com')).toBe(true);
+      expect(login).toHaveBeenCalledOnce();
+    }
+  );
 
   it('clears an unbound recovery draft before an email edit can drop the expiry marker', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
