@@ -22,7 +22,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.cloud.gateway.config.GatewayProperties;
 import org.springframework.cloud.gateway.filter.FilterDefinition;
 import org.springframework.cloud.gateway.filter.ratelimit.RateLimiter;
@@ -174,12 +174,13 @@ class AccountCheckoutReceivingRateLimiterTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void configuredFilterPreservesTokenBucketArgumentsAndNormalAllowOr429(boolean allowed) {
+  @CsvSource({"true,38", "false,0", "false,1"})
+  void configuredFilterPreservesTokenBucketArgumentsAndNormalAllowOr429(
+      boolean allowed, long remaining) {
     var redis = mock(ReactiveStringRedisTemplate.class);
     var script = tokenBucketScript();
     when(redis.execute(eq(script), anyList(), anyList()))
-        .thenReturn(Flux.just(List.of(allowed ? 1L : 0L, allowed ? 38L : 0L)));
+        .thenReturn(Flux.just(List.of(allowed ? 1L : 0L, remaining)));
 
     assertDecision(
         configuredFilter(redis, script), allowed ? null : HttpStatus.TOO_MANY_REQUESTS, allowed);
