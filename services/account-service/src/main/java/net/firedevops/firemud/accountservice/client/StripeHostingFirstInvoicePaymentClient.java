@@ -284,6 +284,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
         dispatch.invoice().paymentIntentId().equals(intent.getId())
             && Long.valueOf(dispatch.invoice().amount()).equals(intent.getAmount())
             && dispatch.invoice().currency().equals(intent.getCurrency()));
+    Instant bearerExpiresAt = null;
     if (preConfirmation(intent.getStatus())) {
       require(
           preConfirmation(read.observation().status())
@@ -319,7 +320,6 @@ public final class StripeHostingFirstInvoicePaymentClient {
               .toBuilderFullCopy()
               .setIdempotencyKey(dispatch.providerIdempotencyId().toString())
               .build();
-      Instant bearerExpiresAt;
       try {
         bearerExpiresAt = Objects.requireNonNull(authorizeDispatch.apply(claim));
       } catch (ClaimBearerBudgetRefused refused) {
@@ -361,12 +361,16 @@ public final class StripeHostingFirstInvoicePaymentClient {
         dispatch.invoice().paymentIntentId().equals(intent.getId())
             && Long.valueOf(dispatch.invoice().amount()).equals(intent.getAmount())
             && dispatch.invoice().currency().equals(intent.getCurrency()));
+    Instant observedAt = clock.instant();
+    if (!observedAt.isBefore(dispatch.validUntil())
+        || (bearerExpiresAt != null && !observedAt.isBefore(bearerExpiresAt))) {
+      // A bound provider result exists; let the service prioritize bearer expiry
+      // without creating a no-send witness or replaying confirmation.
+      throw new ProviderResultExpired();
+    }
     boolean requiresAction = "requires_action".equals(intent.getStatus());
     String secret = requiresAction ? intent.getClientSecret() : null;
     require(!requiresAction || (secret != null && secret.startsWith(intent.getId() + "_secret_")));
-    if (!clock.instant().isBefore(dispatch.validUntil())) {
-      throw new ProviderResultExpired();
-    }
     return new Handoff(intent.getStatus(), secret);
   }
 

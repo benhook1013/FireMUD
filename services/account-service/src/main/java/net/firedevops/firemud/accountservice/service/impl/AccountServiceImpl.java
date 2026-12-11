@@ -1443,7 +1443,14 @@ public class AccountServiceImpl implements AccountService {
       // or a real credential check refuses the request.
       if (work != null) work.complete();
     }
-    result.emailLoginChallenge().ifPresent(accountEmailLoginChallengeRepository::delete);
+    result
+        .emailLoginChallenge()
+        .ifPresent(challenge -> {
+          if (!accountEmailLoginChallengeRepository.consumeUnexpired(
+              challenge, LocalDateTime.now())) {
+            throw invalidCredentials();
+          }
+        });
     UUID accountUuid = UUID.fromString(accountMapper.toDto(result.account()).id());
     return new ControlUiPrimaryIdentity(accountUuid);
   }

@@ -23,11 +23,13 @@ public final class AccountCheckoutHttpAuthInterceptor extends HttpJwtAuthInterce
   private static final Set<String> OWNER_METHODS =
       Set.of("read", "reauthenticate", "confirm", "renew");
   private final AccountControlUiActorService actors;
+  private final boolean sharedHttpAuthEnabled;
 
   public AccountCheckoutHttpAuthInterceptor(
       JwtUtil legacy, HttpAuthProperties properties, AccountControlUiActorService actors) {
     super(legacy, properties);
     this.actors = Objects.requireNonNull(actors);
+    this.sharedHttpAuthEnabled = properties.isEnabled();
   }
 
   @Override
@@ -98,6 +100,8 @@ public final class AccountCheckoutHttpAuthInterceptor extends HttpJwtAuthInterce
         }
       }
     }
-    return super.preHandle(request, response, handler);
+    // The isolated interceptor exists regardless of the shared auth switch,
+    // but may not impose shared authentication on unrelated handlers.
+    return !sharedHttpAuthEnabled || super.preHandle(request, response, handler);
   }
 }

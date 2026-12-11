@@ -35,7 +35,7 @@ public class AccountCheckoutReceivingProperties {
     } catch (RuntimeException malformed) {
       throw new IllegalStateException("Checkout receiving requires an HTTPS Account upstream");
     }
-    if (!"https".equals(upstream.getScheme())
+    if (!"https".equalsIgnoreCase(upstream.getScheme())
         || upstream.getHost() == null
         || upstream.getHost().isBlank()
         || upstream.getUserInfo() != null
@@ -78,7 +78,10 @@ public class AccountCheckoutReceivingProperties {
   }
 
   public URI accountHttpsBaseUri() {
-    return URI.create(accountHttpsBaseUrl);
+    URI upstream = URI.create(accountHttpsBaseUrl);
+    return "https".equalsIgnoreCase(upstream.getScheme())
+        ? URI.create("https:" + upstream.getRawSchemeSpecificPart())
+        : upstream;
   }
 
   public Path accountCaCertPathAsPath() {
