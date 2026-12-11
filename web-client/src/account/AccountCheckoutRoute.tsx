@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -133,10 +134,10 @@ function ActiveAccountCheckoutRoute({
   const previousIdentity = useRef<string | null>(session?.identity ?? null);
   const heading = useRef<HTMLHeadingElement>(null);
   const [signoutNotice, setSignoutNotice] = useState('');
-  const authRejected = useSyncExternalStore(
+  const sessionEndReason = useSyncExternalStore(
     sessionStore.subscribe,
-    sessionStore.hasRejectedSession,
-    () => false
+    sessionStore.getSessionEndReason,
+    () => null
   );
 
   useLayoutEffect(() => {
@@ -159,9 +160,11 @@ function ActiveAccountCheckoutRoute({
         sessionStore={sessionStore}
         notice={
           signoutNotice ||
-          (authRejected
+          (sessionEndReason === 'rejected'
             ? 'Account no longer accepts this session. Sign in again to check Account status.'
-            : '')
+            : sessionEndReason === 'expired'
+              ? 'Your Account session expired. Sign in again to check Account status.'
+              : '')
         }
         headingRef={heading}
         onSignedIn={() => setSignoutNotice('')}
@@ -410,16 +413,22 @@ function AccountLoginForm({
     string | typeof recoveryEmailNotEntered | null
   >(null);
   const freshSecretAfterExpiry = useRef(false);
+  const draftRecoveryState = useRef<'live' | 'expired' | null>(null);
+  const clearExpiredRecoveryDraft = useCallback(() => {
+    if (
+      draftRecoveryState.current === 'expired' ||
+      (draftRecoveryState.current === 'live' &&
+        sessionStore.hasExpiredLoginRecovery())
+    ) {
+      draftRecoveryState.current = 'expired';
+      setSecret('');
+      return true;
+    }
+    return false;
+  }, [sessionStore]);
   useEffect(
-    () =>
-      sessionStore.subscribe(() => {
-        if (
-          recoverySecretRequestId.current !== null &&
-          sessionStore.hasExpiredLoginRecovery()
-        )
-          setSecret('');
-      }),
-    [sessionStore]
+    () => sessionStore.subscribe(clearExpiredRecoveryDraft),
+    [sessionStore, clearExpiredRecoveryDraft]
   );
 
   useLayoutEffect(() => {
@@ -427,6 +436,7 @@ function AccountLoginForm({
     // the old draft. Keep its provenance until that render completes.
     if (secret === '') {
       recoverySecretRequestId.current = null;
+      draftRecoveryState.current = null;
       freshSecretAfterExpiry.current = false;
     }
   }, [secret]);
@@ -434,6 +444,7 @@ function AccountLoginForm({
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (locked.current || busy || sessionStore.isLoginPending()) return;
+    if (clearExpiredRecoveryDraft()) return;
     const recoveryRequestId = recoverySecretRequestId.current;
     if (
       recoveryRequestId === recoveryEmailNotEntered ||
@@ -511,22 +522,24 @@ function AccountLoginForm({
               nextEmail.trim()
             );
             const currentRecoveryId = recoverySecretRequestId.current;
-            if (
-              secret &&
-              nextRecoveryId !== null &&
-              (currentRecoveryId === null ||
-                currentRecoveryId === recoveryEmailNotEntered)
-            ) {
-              recoverySecretRequestId.current = nextRecoveryId;
-              freshSecretAfterExpiry.current = false;
-            } else if (
-              (currentRecoveryId !== null &&
-                currentRecoveryId !== nextRecoveryId) ||
-              (secret &&
-                !freshSecretAfterExpiry.current &&
-                sessionStore.hasExpiredLoginRecovery(nextEmail.trim()))
-            ) {
-              setSecret('');
+            if (!clearExpiredRecoveryDraft()) {
+              if (
+                secret &&
+                nextRecoveryId !== null &&
+                (currentRecoveryId === null ||
+                  currentRecoveryId === recoveryEmailNotEntered)
+              ) {
+                recoverySecretRequestId.current = nextRecoveryId;
+                freshSecretAfterExpiry.current = false;
+              } else if (
+                (currentRecoveryId !== null &&
+                  currentRecoveryId !== nextRecoveryId) ||
+                (secret &&
+                  !freshSecretAfterExpiry.current &&
+                  sessionStore.hasExpiredLoginRecovery(nextEmail.trim()))
+              ) {
+                setSecret('');
+              }
             }
             sessionStore.discardExpiredLoginRecoveryIfEmailChanged(nextEmail);
             if (
@@ -550,12 +563,9 @@ function AccountLoginForm({
           onChange={(event) => {
             if (signInFailure === 'denied') sessionStore.clearSignInFailure();
             const value = event.target.value;
-            if (
-              recoverySecretRequestId.current !== null &&
-              sessionStore.hasExpiredLoginRecovery()
-            ) {
-              setSecret('');
-              return;
+            if (clearExpiredRecoveryDraft()) return;
+            if (value !== '' && sessionStore.canRetrySignIn()) {
+              draftRecoveryState.current = 'live';
             }
             // Only a draft started from an empty field after expiry can
             // survive selecting the expired email. Edits to an older draft

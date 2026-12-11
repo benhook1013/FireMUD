@@ -252,6 +252,29 @@ describe('App-owned first-invoice route', () => {
     ).toBe(false);
   });
 
+  it('explains a naturally expired local session without implying payment cancellation', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const { api, sessionStore } = setupApp();
+    await act(async () => {
+      await sessionStore.signIn(api, {
+        email: 'owner@example.com',
+        secret: 'fixture',
+      });
+    });
+    expect(
+      screen.getByRole('heading', { name: 'Hosting checkout' })
+    ).toBeTruthy();
+    await act(async () => vi.advanceTimersByTime(60 * 60 * 1000));
+    expect(
+      screen.getByText(
+        'Your Account session expired. Sign in again to check Account status.'
+      )
+    ).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Sign in to Account' })).toBe(
+      document.activeElement
+    );
+  });
+
   it('explains why a rejected Account session returns to sign-in', async () => {
     const { fetchImpl } = setupApp({ invoiceStatus: 401 });
     fireEvent.change(screen.getByLabelText('Account email'), {
@@ -801,6 +824,27 @@ describe('App-owned first-invoice route', () => {
     });
     await screen.findByText(/Start a new sign-in.*request a fresh code/);
     expect(screen.queryByText(/This sign-in attempt was replaced/)).toBeNull();
+  });
+
+  it('allows a deliberate fresh sign-in for another email during recovery', async () => {
+    const { api } = setupApp();
+    const login = vi.mocked(api.login);
+    login.mockRejectedValueOnce(new AccountControlUiApiError(0));
+    const email = screen.getByLabelText('Account email');
+    const secret = screen.getByLabelText('Primary authentication secret');
+    fireEvent.change(email, { target: { value: 'owner@example.com' } });
+    fireEvent.change(secret, { target: { value: 'original-fixture' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await screen.findByText(/re-enter the same secret and select Sign in/);
+    fireEvent.change(email, { target: { value: 'other@example.com' } });
+    fireEvent.change(secret, { target: { value: 'other-fixture' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await screen.findByRole('heading', { name: 'Hosting checkout' });
+    expect(login).toHaveBeenCalledTimes(2);
+    expect(login.mock.calls[1][0].email).toBe('other@example.com');
+    expect(login.mock.calls[1][0].requestId).not.toBe(
+      login.mock.calls[0][0].requestId
+    );
   });
 
   it('clears an unbound recovery draft before an email edit can drop the expiry marker', async () => {

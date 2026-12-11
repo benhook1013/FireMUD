@@ -263,6 +263,8 @@ function accountEmailKey(email: string): string {
   return email.slice(first, last).toLowerCase();
 }
 
+type SessionEndReason = 'expired' | 'rejected' | null;
+
 export class ControlUiSessionStore {
   private readonly listeners = new Set<() => void>();
   private readonly requests = new Set<AbortController>();
@@ -277,7 +279,7 @@ export class ControlUiSessionStore {
   private bearer: string | null = null;
   private revision = 0;
   private loginController: AbortController | null = null;
-  private rejectedSession = false;
+  private sessionEndReason: SessionEndReason = null;
   private signInFailure: 'denied' | 'unavailable' | null = null;
   private loginRecovery: LoginRecovery | null = null;
   private pendingLoginRecovery: LoginRecovery | null = null;
@@ -302,7 +304,13 @@ export class ControlUiSessionStore {
     return this.snapshot;
   };
 
-  readonly hasRejectedSession = (): boolean => this.rejectedSession;
+  readonly getSessionEndReason = (): SessionEndReason =>
+    this.snapshot && this.hasObservedExpiry(this.snapshot)
+      ? 'expired'
+      : this.sessionEndReason;
+
+  readonly hasRejectedSession = (): boolean =>
+    this.getSessionEndReason() === 'rejected';
 
   readonly getGatewayOrigin = (): string => secureOrigin(this.origin()).origin;
 
@@ -355,7 +363,7 @@ export class ControlUiSessionStore {
         this.bearer === bearer &&
         this.hasObservedExpiry(session)
       ) {
-        this.clearIfCurrent(session.identity, revision);
+        this.clearIfCurrent(session.identity, revision, 'expired');
         throw new ControlUiSessionError('SESSION_EXPIRED');
       }
       if (!isCurrent()) throw new ControlUiSessionError('SESSION_REPLACED');
@@ -455,13 +463,13 @@ export class ControlUiSessionStore {
             return boundedResponse;
           }
           this.requests.delete(controller);
-          this.clearIfCurrent(session.identity, revision, true);
+          this.clearIfCurrent(session.identity, revision, 'rejected');
           throw new ControlUiSessionError('AUTH_REJECTED');
         }
         if (response.status === 401 || response.status === 403) {
           discardResponse(response);
           this.requests.delete(controller);
-          this.clearIfCurrent(session.identity, revision, true);
+          this.clearIfCurrent(session.identity, revision, 'rejected');
           throw new ControlUiSessionError('AUTH_REJECTED');
         }
         if (!response.ok) {
@@ -728,7 +736,7 @@ export class ControlUiSessionStore {
   private requireCurrentSession(): ControlUiSessionView {
     if (this.snapshot && this.hasObservedExpiry(this.snapshot)) {
       const { identity } = this.snapshot;
-      this.clearIfCurrent(identity, this.revision);
+      this.clearIfCurrent(identity, this.revision, 'expired');
       throw new ControlUiSessionError('SESSION_EXPIRED');
     }
     if (!this.snapshot || !this.bearer) {
@@ -740,7 +748,7 @@ export class ControlUiSessionStore {
   private beginReplacement(
     nextController: AbortController | null = null,
     pendingRecovery: LoginRecovery | null = null,
-    rejectedSession = false
+    sessionEndReason: SessionEndReason = null
   ): number {
     const revision = ++this.revision;
     const hadSession = this.snapshot !== null || this.bearer !== null;
@@ -750,12 +758,12 @@ export class ControlUiSessionStore {
       this.expiredLoginRecoveryEmailKey !== null;
     const previousLogin = this.loginController;
     const noticeChanged =
-      this.signInFailure !== null || this.rejectedSession !== rejectedSession;
+      this.signInFailure !== null || this.sessionEndReason !== sessionEndReason;
     const previousRequests = [...this.requests];
     this.requests.clear();
     this.loginController = nextController;
     this.signInFailure = null;
-    this.rejectedSession = rejectedSession;
+    this.sessionEndReason = sessionEndReason;
     this.pendingLoginRecovery = pendingRecovery;
     this.expiredLoginRecoveryEmailKey = null;
     this.clearLoginRecovery(false);
@@ -791,19 +799,19 @@ export class ControlUiSessionStore {
     }
     const expiry = Date.parse(this.snapshot.expiresAt);
     if (this.hasObservedExpiry(this.snapshot))
-      this.clearIfCurrent(identity, revision);
+      this.clearIfCurrent(identity, revision, 'expired');
     else this.scheduleExpiry(identity, revision, expiry);
   }
 
   private clearIfCurrent(
     identity: string,
     revision: number,
-    rejectedSession = false
+    sessionEndReason: SessionEndReason = null
   ): void {
     if (this.revision !== revision || this.snapshot?.identity !== identity) {
       return;
     }
-    this.beginReplacement(null, null, rejectedSession);
+    this.beginReplacement(null, null, sessionEndReason);
   }
 
   private scheduleExpiry(
