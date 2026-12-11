@@ -4,6 +4,7 @@ import {
   accountControlUiLoginTimeoutMs,
   createAccountControlUiApi,
   maxControlUiSessionLifetimeMs,
+  validControlUiLoginCredentials,
   type AccountControlUiLoginRequest,
 } from './accountControlUi';
 
@@ -34,6 +35,28 @@ const loginRequest: AccountControlUiLoginRequest = {
   email: 'owner@example.com',
   secret: 'primary-secret',
 };
+
+describe('control-ui login draft validation', () => {
+  it('allows international email text inside the Gateway bounds', () => {
+    expect(
+      validControlUiLoginCredentials('jos\u00e9@example.com', 'fixture')
+    ).toBe(true);
+    expect(
+      validControlUiLoginCredentials('\u{1f642}@example.com', 'fixture')
+    ).toBe(true);
+  });
+
+  it.each([
+    'owner.example.com',
+    'owner@@example.com',
+    'owner name@example.com',
+    'owner@',
+    'owner\u2003name@example.com',
+    '\u754c'.repeat(103) + '@example.com',
+  ])('refuses a draft the Gateway would reject: %s', (email) => {
+    expect(validControlUiLoginCredentials(email, 'fixture')).toBe(false);
+  });
+});
 
 const invalidResponses: Array<[string, () => unknown]> = [
   [

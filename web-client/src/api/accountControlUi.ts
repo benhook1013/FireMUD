@@ -34,15 +34,26 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const jwt = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 const timestamp =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+// Match the Account gRPC email boundary before a draft can replace recovery IDs.
+// These ranges cover Java whitespace and ISO controls; permit international text.
+const invalidLoginEmailCharacter =
+  /[\p{Cc}\u0020\u1680\u2000-\u2006\u2008-\u200a\u2028\u2029\u205f\u3000\ud800-\udfff]/u;
+const loginCredentialUtf8 = new TextEncoder();
+
 export function validControlUiLoginCredentials(
   email: string,
   secret: string
 ): boolean {
+  const at = typeof email === 'string' ? email.indexOf('@') : -1;
   return (
     typeof email === 'string' &&
     email.length >= 3 &&
     email.length <= 254 &&
-    email.trim() === email &&
+    at > 0 &&
+    at < email.length - 1 &&
+    at === email.lastIndexOf('@') &&
+    !invalidLoginEmailCharacter.test(email) &&
+    loginCredentialUtf8.encode(email).byteLength <= 320 &&
     typeof secret === 'string' &&
     secret.length >= 1 &&
     secret.length <= 1024

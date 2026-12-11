@@ -599,7 +599,7 @@ describe('App-owned first-invoice route', () => {
     ).toBe(true);
 
     fireEvent.change(screen.getByLabelText('Account email'), {
-      target: { value: 'x' },
+      target: { value: 'owner.example.com' },
     });
     fireEvent.change(secret, { target: { value: 'unrelated-draft' } });
     fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
@@ -616,6 +616,12 @@ describe('App-owned first-invoice route', () => {
     await screen.findByText('in_existing');
     expect(login).toHaveBeenCalledTimes(2);
     expect(login.mock.calls[1][0].secret).toBe('');
+    expect(login.mock.calls[1][0].requestId).toBe(
+      login.mock.calls[0][0].requestId
+    );
+    expect(login.mock.calls[1][0].callerContextId).toBe(
+      login.mock.calls[0][0].callerContextId
+    );
   });
 
   it('reports rate limiting on an exact recovery and preserves both original IDs', async () => {
