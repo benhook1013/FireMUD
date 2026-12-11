@@ -958,7 +958,7 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
             .withAuthentication("gamesession_coord_app", password)
             .build();
     uri.setTimeout(Duration.ofSeconds(5));
-    memberRedisApplication = RedisClient.create(uri);
+    memberRedisApplication = PinnedRedisClient.create(uri);
     memberRedisApplication.setOptions(
         ClientOptions.builder()
             .autoReconnect(false)

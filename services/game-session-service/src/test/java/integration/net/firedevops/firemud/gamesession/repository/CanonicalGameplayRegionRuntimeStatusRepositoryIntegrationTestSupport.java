@@ -541,7 +541,7 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
               .withAuthentication("gamesession_coord_app", password)
               .withTimeout(Duration.ofSeconds(5))
               .build();
-      redis = RedisClient.create(coordinationUri);
+      redis = PinnedRedisClient.create(coordinationUri);
       CanonicalGameplayAdmissionAbortCompositionFixture acquiredFixture = null;
       CanonicalGameplayOriginalNewFinalAdmissionTestFixture.ControlledRegionSources
           acquiredUpstream = null;

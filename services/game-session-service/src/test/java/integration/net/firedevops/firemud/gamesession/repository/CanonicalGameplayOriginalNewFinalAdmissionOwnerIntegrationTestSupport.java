@@ -97,7 +97,7 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSup
             .addCommand(CommandType.PEXPIRE)
             .addCommand(CommandType.TIME));
     ownerUri = redisUri(PRINCIPAL, password);
-    ownerClient = RedisClient.create(ownerUri);
+    ownerClient = PinnedRedisClient.create(ownerUri);
     ownerClient.setOptions(ClientOptions.builder().autoReconnect(false).build());
     DriverManagerDataSource dataSource = new DriverManagerDataSource();
     dataSource.setDriverClassName("org.postgresql.Driver");
@@ -734,7 +734,7 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSup
   }
 
   RedisClient client(String username, String password) {
-    var client = RedisClient.create(redisUri(username, password));
+    var client = PinnedRedisClient.create(redisUri(username, password));
     client.setOptions(ClientOptions.builder().autoReconnect(false).build());
     return client;
   }
