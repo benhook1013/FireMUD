@@ -389,26 +389,22 @@ export class ControlUiSessionStore {
       });
     this.requests.add(controller);
 
-    const isCurrent = () =>
-      this.revision === revision &&
-      this.snapshot?.identity === session.identity &&
-      this.bearer === bearer &&
-      !this.hasObservedExpiry(session);
     let detectedSessionExpiry = false;
     const assertCurrent = () => {
       if (detectedSessionExpiry)
         throw new ControlUiSessionError('SESSION_EXPIRED');
       if (
-        this.revision === revision &&
-        this.snapshot?.identity === session.identity &&
-        this.bearer === bearer &&
-        this.hasObservedExpiry(session)
+        this.revision !== revision ||
+        this.snapshot?.identity !== session.identity ||
+        this.bearer !== bearer
       ) {
+        throw new ControlUiSessionError('SESSION_REPLACED');
+      }
+      if (this.hasObservedExpiry(session)) {
         detectedSessionExpiry = true;
         this.clearIfCurrent(session.identity, revision, 'expired');
         throw new ControlUiSessionError('SESSION_EXPIRED');
       }
-      if (!isCurrent()) throw new ControlUiSessionError('SESSION_REPLACED');
     };
 
     const paymentWrite =

@@ -248,10 +248,14 @@ export function createFirstInvoiceClient(
     }
     if (!response.ok) {
       // Retain only Account's two known reauthentication codes, never the error message/body.
-      const code =
-        response.status === 401
-          ? await authenticationErrorCode(response)
-          : null;
+      let code: FirstInvoiceError['code'] = null;
+      if (response.status === 401) {
+        try {
+          code = await authenticationErrorCode(response);
+        } catch {
+          throw new FirstInvoiceError(0);
+        }
+      }
       throw new FirstInvoiceError(response.status, code);
     }
     try {
