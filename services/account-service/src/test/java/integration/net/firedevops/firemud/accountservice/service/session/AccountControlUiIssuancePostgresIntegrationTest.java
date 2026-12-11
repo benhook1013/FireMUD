@@ -145,19 +145,17 @@ class AccountControlUiIssuancePostgresIntegrationTest {
         .isFalse();
     assertThat(
             tx.<Boolean>execute(
-                unused -> repository.lockForVerification(stale, staleCandidate, token)))
-        .isFalse();
-    assertThat(
-            tx.<Boolean>execute(
                 unused -> repository.tryClaim(changedWindow, candidate, token, 8_000, facts)))
         .isFalse();
     assertThat(
             tx.<Boolean>execute(
                 unused -> repository.tryClaim(pinned, candidate, token, 8_000, facts)))
         .isTrue();
-    assertThat(
-            tx.<Boolean>execute(unused -> repository.lockForVerification(pinned, candidate, token)))
-        .isTrue();
+    tx.executeWithoutResult(unused -> {
+      // The same persisted candidate and lease must fail only with a different generation.
+      assertThat(repository.lockForVerification(changedWindow, candidate, token)).isFalse();
+      assertThat(repository.lockForVerification(pinned, candidate, token)).isTrue();
+    });
     c.dsl.execute(
         "INSERT INTO account_credential_admission_reservations"
             + " (slot,candidate_key,lease_token,state,lease_until,window_start_ms,bucket_expiry_ms,settlement_facts,generation_scope,generation_key_id,generation_window_millis)"
