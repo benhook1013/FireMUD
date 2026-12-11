@@ -46,6 +46,17 @@ describe('control-ui login draft validation', () => {
     ).toBe(true);
   });
 
+  it('rejects malformed secrets without rejecting complete Unicode characters', () => {
+    for (const secret of ['code\u0000suffix', '\ud800', '\udfff']) {
+      expect(validControlUiLoginCredentials('owner@example.com', secret)).toBe(
+        false
+      );
+    }
+    expect(
+      validControlUiLoginCredentials('owner@example.com', 'code\u{1f642}')
+    ).toBe(true);
+  });
+
   it.each([
     'owner.example.com',
     'owner@@example.com',

@@ -38,6 +38,8 @@ const timestamp =
 // These ranges cover Java whitespace and ISO controls; permit international text.
 const invalidLoginEmailCharacter =
   /[\p{Cc}\u0020\u1680\u2000-\u2006\u2008-\u200a\u2028\u2029\u205f\u3000\ud800-\udfff]/u;
+// The receiving codec rejects NUL and unpaired UTF-16 surrogates.
+const invalidLoginSecretCharacter = /[\u0000\ud800-\udfff]/u;
 const loginCredentialUtf8 = new TextEncoder();
 
 export function validControlUiLoginCredentials(
@@ -56,7 +58,8 @@ export function validControlUiLoginCredentials(
     loginCredentialUtf8.encode(email).byteLength <= 320 &&
     typeof secret === 'string' &&
     secret.length >= 1 &&
-    secret.length <= 1024
+    secret.length <= 1024 &&
+    !invalidLoginSecretCharacter.test(secret)
   );
 }
 

@@ -142,6 +142,11 @@ function ActiveAccountCheckoutRoute({
   );
   const previousIdentity = useRef<string | null>(session?.identity ?? null);
   const heading = useRef<HTMLHeadingElement>(null);
+  const previousSubscription = useRef(subscriptionId);
+  const outgoingCheckoutHadFocus = useRef(false);
+  const recordOutgoingCheckoutFocus = useCallback((hadFocus: boolean) => {
+    outgoingCheckoutHadFocus.current = hadFocus;
+  }, []);
   const [signoutNotice, setSignoutNotice] = useState('');
   const sessionEndReason = useSyncExternalStore(
     sessionStore.subscribe,
@@ -161,6 +166,18 @@ function ActiveAccountCheckoutRoute({
       if (changedView) heading.current?.focus();
     }
   }, [queryClient, session?.identity]);
+
+  useLayoutEffect(() => {
+    if (previousSubscription.current === subscriptionId) return;
+    previousSubscription.current = subscriptionId;
+    if (
+      outgoingCheckoutHadFocus.current &&
+      document.activeElement === document.body
+    ) {
+      heading.current?.focus();
+    }
+    outgoingCheckoutHadFocus.current = false;
+  }, [subscriptionId]);
 
   if (!session) {
     return (
@@ -217,6 +234,7 @@ function ActiveAccountCheckoutRoute({
           subscriptionId={subscriptionId}
           sessionStore={sessionStore}
           sessionIdentity={session.identity}
+          onCheckoutUnmount={recordOutgoingCheckoutFocus}
           stripePublishableKey={stripePublishableKey}
           loadStripeClient={loadStripeClient}
         />
@@ -229,6 +247,7 @@ interface CheckoutProps {
   subscriptionId: string;
   sessionStore: ControlUiSessionStore;
   sessionIdentity: string;
+  onCheckoutUnmount: (hadFocus: boolean) => void;
   stripePublishableKey: string;
   loadStripeClient: (publishableKey: string) => Promise<HostingStripe>;
 }
@@ -253,9 +272,17 @@ function CheckoutForSession({
   subscriptionId,
   sessionStore,
   sessionIdentity,
+  onCheckoutUnmount,
   stripePublishableKey,
   loadStripeClient,
 }: CheckoutProps) {
+  const checkoutRoot = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const scope = checkoutRoot.current;
+    return () => {
+      onCheckoutUnmount(scope?.contains(document.activeElement) ?? false);
+    };
+  }, [onCheckoutUnmount]);
   const [stripeLoadResult, setStripeLoadResult] =
     useState<StripeLoadResult | null>(null);
   const stripeContext = useMemo<StripeLoadContext>(
@@ -308,7 +335,7 @@ function CheckoutForSession({
     stripeLoadResult?.context === stripeContext ? stripeLoadResult : null;
 
   return (
-    <Stack spacing={2}>
+    <Stack spacing={2} ref={checkoutRoot}>
       {!publishableKeyPattern.test(stripePublishableKey) ? (
         <Alert severity="error">
           Stripe authentication is unavailable because the publishable key is

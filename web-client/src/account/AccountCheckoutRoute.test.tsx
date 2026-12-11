@@ -887,6 +887,69 @@ describe('App-owned first-invoice route', () => {
     expect(screen.queryByText(/This sign-in attempt was replaced/)).toBeNull();
   });
 
+  it('keeps recovery IDs after a locally rejected switch of sign-in draft', async () => {
+    const { api } = setupApp();
+    const login = vi.mocked(api.login);
+    login.mockRejectedValueOnce(new AccountControlUiApiError(0));
+    const email = screen.getByLabelText('Account email');
+    const secret = screen.getByLabelText('Primary authentication secret');
+    const submit = () =>
+      fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    fireEvent.change(email, { target: { value: 'owner@example.com' } });
+    fireEvent.change(secret, { target: { value: 'original-fixture' } });
+    submit();
+    await screen.findByText(/re-enter the same secret and select Sign in/);
+
+    fireEvent.change(email, { target: { value: 'other@example.com' } });
+    fireEvent.change(secret, { target: { value: 'invalid\u0000draft' } });
+    submit();
+    await screen.findByText(
+      /Check your email and primary authentication secret/
+    );
+    expect(login).toHaveBeenCalledTimes(1);
+
+    fireEvent.change(email, { target: { value: 'owner@example.com' } });
+    fireEvent.change(secret, { target: { value: 'original-fixture' } });
+    submit();
+    await screen.findByRole('heading', { name: 'Hosting checkout' });
+    expect(login).toHaveBeenCalledTimes(2);
+    expect(login.mock.calls[1][0].requestId).toBe(
+      login.mock.calls[0][0].requestId
+    );
+    expect(login.mock.calls[1][0].callerContextId).toBe(
+      login.mock.calls[0][0].callerContextId
+    );
+  });
+
+  it('restores focus only if subscription navigation removes the focused checkout control', async () => {
+    const { api, sessionStore } = setupApp();
+    await act(async () => {
+      await sessionStore.signIn(api, {
+        email: 'owner@example.com',
+        secret: 'fixture',
+      });
+    });
+    const heading = screen.getByRole('heading', { name: 'Hosting checkout' });
+    const navigate = (pathname: string) => {
+      act(() => {
+        window.history.pushState({}, '', pathname);
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      });
+    };
+    const status = await screen.findByRole('button', {
+      name: /Check Account status/i,
+    });
+    status.focus();
+    navigate(
+      '/account/subscriptions/22222222-2222-4222-8222-222222222222/checkout'
+    );
+    expect(document.activeElement).toBe(heading);
+    const signOut = screen.getByRole('button', { name: 'Sign out' });
+    signOut.focus();
+    navigate(checkoutPath);
+    expect(document.activeElement).toBe(signOut);
+  });
+
   it('allows a deliberate fresh sign-in for another email during recovery', async () => {
     const { api } = setupApp();
     const login = vi.mocked(api.login);
