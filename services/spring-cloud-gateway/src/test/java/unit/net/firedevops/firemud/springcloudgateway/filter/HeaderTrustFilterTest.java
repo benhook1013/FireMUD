@@ -21,12 +21,12 @@ import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.springcloudgateway.config.GatewayHeaderTrustProperties;
 import net.firedevops.firemud.springcloudgateway.config.GatewayTcpProxyListenerProperties;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.http.HttpCookie;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.codec.ServerCodecConfigurer;
 import org.springframework.http.server.reactive.AbstractServerHttpRequest;
@@ -400,7 +400,8 @@ class HeaderTrustFilterTest {
 
     assertThat(mutatedExchange.getRequest().getHeaders().getFirst("X-Client-IP"))
         .isEqualTo("198.51.100.7");
-    assertThat((String) mutatedExchange.getAttribute(HeaderTrustFilter.VERIFIED_CLIENT_IP_ATTRIBUTE))
+    assertThat(
+            (String) mutatedExchange.getAttribute(HeaderTrustFilter.VERIFIED_CLIENT_IP_ATTRIBUTE))
         .isEqualTo("198.51.100.7");
   }
 
@@ -408,6 +409,9 @@ class HeaderTrustFilterTest {
   void directLoginOverrideIsLimitedToExactPostHttpsRoute() {
     GatewayHeaderTrustProperties props = new GatewayHeaderTrustProperties();
     props.getForwardedClientIp().setTrustedProxyCidrs(List.of("192.0.2.0/24"));
+    props
+        .getForwardedClientIp()
+        .setSourceHeader(GatewayHeaderTrustProperties.ForwardedClientIp.SourceHeader.FORWARDED);
     HeaderTrustFilter filter = isolatedLoginFilter(props);
 
     for (MockServerHttpRequest request :

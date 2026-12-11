@@ -3,9 +3,9 @@ package net.firedevops.firemud.springcloudgateway.config;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.Map;
-import java.net.InetSocketAddress;
 import net.firedevops.firemud.springcloudgateway.filter.HeaderTrustFilter;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.context.properties.bind.Bindable;

@@ -1,11 +1,11 @@
 package net.firedevops.firemud.springcloudgateway.config;
 
 import java.net.InetSocketAddress;
-import net.firedevops.firemud.springcloudgateway.filter.HeaderTrustFilter;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import net.firedevops.firemud.springcloudgateway.filter.HeaderTrustFilter;
 import org.springframework.boot.context.properties.source.ConfigurationPropertyName;
 import org.springframework.cloud.gateway.config.GatewayProperties;
 import org.springframework.cloud.gateway.filter.FilterDefinition;
@@ -114,5 +114,4 @@ public class GatewayRateLimiterConfig {
     }
     return UNKNOWN_CLIENT_KEY;
   }
-
 }
