@@ -551,6 +551,9 @@ function AccountLoginForm({
                 recoverySecretRequestId.current = nextRecoveryId;
                 freshSecretAfterExpiry.current = false;
               } else if (
+                (currentRecoveryId === recoveryEmailNotEntered &&
+                  nextEmail.trim() !== '' &&
+                  nextRecoveryId === null) ||
                 (currentRecoveryId !== null &&
                   currentRecoveryId !== recoveryEmailNotEntered &&
                   currentRecoveryId !== nextRecoveryId) ||

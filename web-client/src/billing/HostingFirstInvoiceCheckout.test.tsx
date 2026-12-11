@@ -192,6 +192,10 @@ describe('owner first-invoice checkout', () => {
       await waitFor(() => expect(client.read).toHaveBeenCalledTimes(3));
       await waitFor(() => expect(statusButton.disabled).toBe(false));
       const readsBeforeClick = client.read.mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(9_000);
+      });
+      expect(client.read).toHaveBeenCalledTimes(readsBeforeClick);
       fireEvent.click(statusButton);
       await waitFor(() =>
         expect(client.read).toHaveBeenCalledTimes(readsBeforeClick + 1)
@@ -209,6 +213,7 @@ describe('owner first-invoice checkout', () => {
     fireEvent.click(
       await screen.findByRole('button', { name: 'Renew exact authorization' })
     );
+    expect(document.activeElement).toBe(screen.getByLabelText('Account email'));
     fireEvent.click(await consent());
     await screen.findByText(/could not match this reauthentication retry/);
     const oldRequest = client.reauthenticate.mock.calls[0][1].requestId;
