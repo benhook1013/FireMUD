@@ -83,6 +83,33 @@ class AccountCheckoutReceivingConfigurationTest {
   }
 
   @Test
+  void checkoutAndGameplayUseSeparatePhysicalKeyringRoots() throws Exception {
+    var config = new AccountCheckoutReceivingConfiguration();
+    Path custody = Files.createDirectory(keys.resolve("checkout-custody"));
+    Path encryption = Files.createDirectory(custody.resolve("encryption"));
+    Path gameplay = Files.createDirectory(keys.resolve("gameplay-custody"));
+    var environment =
+        new MockEnvironment()
+            .withProperty("firemud.grpc.workload-namespace", "test")
+            .withProperty(
+                "firemud.account.checkout-receiving.private-signer-root",
+                Files.createDirectory(keys.resolve("checkout-private")).toString())
+            .withProperty(
+                "firemud.account.checkout-receiving.public-signer-root",
+                Files.createDirectory(keys.resolve("checkout-public")).toString())
+            .withProperty(
+                "firemud.account.checkout-receiving.control-ui-keyring-root", custody.toString())
+            .withProperty("firemud.account.response-envelope.keyring-path", gameplay.toString());
+    assertThat(config.accountCheckoutReceivingProperties(environment).controlUiKeyringRoot())
+        .isEqualTo(custody.toRealPath());
+    environment.setProperty(
+        "firemud.account.response-envelope.keyring-path", encryption.toString());
+    assertThatThrownBy(() -> config.accountCheckoutReceivingProperties(environment))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Dedicated control-ui custody must remain separate");
+  }
+
+  @Test
   void isolatedCheckoutGuardRegistersOnceWithNarrowOrDefaultSharedPaths() {
     var interceptor =
         org.mockito.Mockito.mock(

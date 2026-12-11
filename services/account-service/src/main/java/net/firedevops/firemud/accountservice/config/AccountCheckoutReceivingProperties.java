@@ -50,6 +50,20 @@ public record AccountCheckoutReceivingProperties(
     return effective;
   }
 
+  void requireSeparateGameplayKeyring(Path configuredGameplayRoot) {
+    Path gameplayRoot = requirePath(configuredGameplayRoot);
+    if (overlaps(controlUiKeyringRoot, gameplayRoot)) {
+      throw new IllegalArgumentException("Dedicated control-ui custody must remain separate");
+    }
+    for (String ring : java.util.List.of("encryption", "request-mac")) {
+      Path effective =
+          validateCustodyChild(controlUiKeyringRoot, ring, privateSignerRoot, publicSignerRoot);
+      if (effective != null && overlaps(effective, gameplayRoot)) {
+        throw new IllegalArgumentException("Dedicated control-ui custody must remain separate");
+      }
+    }
+  }
+
   public String gatewayPeerUri() {
     return "spiffe://firemud/ns/" + namespace + "/sa/spring-cloud-gateway";
   }

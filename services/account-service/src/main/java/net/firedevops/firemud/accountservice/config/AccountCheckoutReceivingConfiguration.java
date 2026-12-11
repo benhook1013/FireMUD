@@ -89,18 +89,25 @@ public class AccountCheckoutReceivingConfiguration {
     if (environment.acceptsProfiles(Profiles.of("prod", "production"))) {
       throw new IllegalArgumentException("Checkout receiving is restricted to isolated inputs");
     }
-    return new AccountCheckoutReceivingProperties(
-        environment.getRequiredProperty("firemud.grpc.workload-namespace"),
-        Path.of(
-            environment.getRequiredProperty(
-                "firemud.account.checkout-receiving.private-signer-root")),
-        Path.of(
-            environment.getRequiredProperty(
-                "firemud.account.checkout-receiving.public-signer-root")),
-        Path.of(
-            environment.getRequiredProperty(
-                "firemud.account.checkout-receiving.control-ui-keyring-root")),
-        environment.getProperty("firemud.auth.session-safety-margin-ms", Long.class, 300_000L));
+    var properties =
+        new AccountCheckoutReceivingProperties(
+            environment.getRequiredProperty("firemud.grpc.workload-namespace"),
+            Path.of(
+                environment.getRequiredProperty(
+                    "firemud.account.checkout-receiving.private-signer-root")),
+            Path.of(
+                environment.getRequiredProperty(
+                    "firemud.account.checkout-receiving.public-signer-root")),
+            Path.of(
+                environment.getRequiredProperty(
+                    "firemud.account.checkout-receiving.control-ui-keyring-root")),
+            environment.getProperty("firemud.auth.session-safety-margin-ms", Long.class, 300_000L));
+    String gameplayKeyring =
+        environment.getProperty("firemud.account.response-envelope.keyring-path", "");
+    if (!gameplayKeyring.isBlank()) {
+      properties.requireSeparateGameplayKeyring(Path.of(gameplayKeyring));
+    }
+    return properties;
   }
 
   @Bean
