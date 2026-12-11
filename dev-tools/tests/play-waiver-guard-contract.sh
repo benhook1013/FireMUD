@@ -46,6 +46,22 @@ assert gate["env"] == {
     "CONTROLLER_SMOKE_REQUIRED": "${{ needs.image-meta.outputs.controller_smoke_required }}",
 }, gate["env"]
 Path(sys.argv[2], "gate.sh").write_text(gate["run"])
+
+metadata = workflow["jobs"]["image-meta"]
+election, = (step for step in metadata["steps"] if step.get("id") == "smoke_admission")
+assert metadata["outputs"]["smoke_owner"] == "${{ steps.smoke_admission.outputs.owner }}"
+assert election["if"] == "${{ github.event_name == 'pull_request' && steps.meta.outputs.head_current == 'true' }}"
+assert metadata["steps"][-1]["name"] == "Admit native Smoke ${{ steps.smoke_admission.outputs.identity }}"
+assert metadata["steps"][-1]["if"] == "${{ steps.smoke_admission.outputs.identity != '' && steps.smoke_admission.outputs.owner == '' }}"
+follower, = (step for step in workflow["jobs"]["smoke-gate"]["steps"] if step.get("id") == "smoke_follower")
+assert workflow["jobs"]["smoke-gate"]["name"] == follower["if"][:-3] + " && 'Smoke duplicate follower' || 'Smoke Gate' }}"
+assert follower["env"]["SMOKE_OWNER"] == "${{ needs.image-meta.outputs.smoke_owner }}"
+assert "$SMOKE_OWNER" in follower["run"]
+for job_id in ("pr-local-smoke", "pr-controller-smoke"):
+    condition = workflow["jobs"][job_id]["if"]
+    assert "&& (github.run_attempt != '1' || needs.image-meta.outputs.smoke_owner == '')" in condition
+    assert "(github.event_name == 'repository_dispatch' && needs.image-meta.outputs.skip_build == 'false')" in condition
+Path(sys.argv[2], "smoke-admission.js").write_text(election["with"]["script"])
 PY
 
 # The marker attests only the exact failure code and cleanup; labels are not read there.
@@ -75,6 +91,107 @@ for args in "success failure success true" "success success skipped true" "failu
   # shellcheck disable=SC2086
   if gate $args; then echo "Smoke Gate must fail for: $args" >&2; exit 1; fi
 done
+
+node - "$work/smoke-admission.js" <<'NODE'
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+const elect = new AsyncFunction("github", "context", "core", "process", "require", fs.readFileSync(process.argv[2], "utf8"));
+
+const repo = {full_name: "o/r"};
+const base = {ref: "Stack/Base", sha: "a".repeat(40), repo};
+const head = {ref: "stack/child", sha: "b".repeat(40), repo};
+const merge = "c".repeat(40);
+const path = ".github/workflows/runtime-images.yml";
+const ref = "refs/pull/42/merge";
+const pr = {number: 42, state: "open", base, head, merge_commit_sha: merge, labels: []};
+const context = {
+  eventName: "pull_request", ref, sha: merge, repo: {owner: "o", repo: "r"}, runId: 100,
+  payload: {repository: repo, pull_request: pr, action: "synchronize"},
+};
+const env = {
+  VERIFIED_MERGE_SHA: merge, WORKFLOW_SHA: merge, WORKFLOW_REF: `o/r/${path}@${ref}`,
+  RUNTIME_SMOKE_REQUIRED: "true", CONTROLLER_SMOKE_REQUIRED: "false", GITHUB_RUN_ATTEMPT: "1",
+};
+const current = {
+  id: 100, workflow_id: 14, path, repository: repo, head_repository: repo,
+  head_branch: head.ref, head_sha: head.sha, event: "pull_request", run_attempt: 1,
+  display_title: `Build Runtime Images pr-42 base-${base.sha} head-${head.sha} merge-${merge} mode-required`,
+  created_at: "2026-12-10T12:10:00Z", status: "in_progress", conclusion: null,
+};
+const earlier = {...current, id: 90, created_at: "2026-12-10T12:09:00Z"};
+const earliest = {...earlier, id: 91, created_at: "2026-12-10T12:08:00Z"};
+
+function attested(run, identity) {
+  return {
+    name: "Derive Runtime Image Metadata", run_id: run.id, run_attempt: 1, head_sha: head.sha,
+    status: "completed", conclusion: "success",
+    steps: [{name: `Admit native Smoke ${identity}`, status: "completed", conclusion: "success"}],
+  };
+}
+
+async function decide(options = {}) {
+  const outputs = {};
+  const matched = options.runs ?? [current];
+  const actions = {
+    listWorkflowRuns: async () => ({data: {workflow_runs: matched, total_count: options.total ?? matched.length}}),
+    listJobsForWorkflowRunAttempt: async ({run_id: id}) => {
+      if (options.failLookup) throw new Error("unavailable");
+      const jobs = options.jobs?.[id] ?? [];
+      return {data: {jobs, total_count: jobs.length}};
+    },
+    getWorkflowRun: async ({run_id: id}) => ({data: options.fresh?.[id] ?? matched.find(run => run.id === id)}),
+  };
+  const github = {rest: {actions, pulls: {get: async () => ({data: options.live ?? pr})}}};
+  await elect(github, options.context ?? context,
+    {setOutput: (name, value) => { outputs[name] = value; }, warning: () => {}},
+    {env: {...env, ...options.env}}, require);
+  return outputs;
+}
+
+(async () => {
+  const {identity} = await decide();
+  assert.match(identity, /^[0-9a-f]{64}$/);
+  const later = {...current, id: 101, created_at: "2026-12-10T12:11:00Z"};
+  const second = {runs: [current, earlier], jobs: {[earlier.id]: [attested(earlier, identity)]}};
+  assert.equal((await decide(second)).owner, "90");
+  assert.equal((await decide({runs: [later, earlier, current, earliest],
+    jobs: {...second.jobs, [earliest.id]: [attested(earliest, identity)]}})).owner, "91");
+  assert.equal((await decide({runs: [later, current], jobs: {[later.id]: [attested(later, identity)]}})).owner, undefined);
+  assert.equal((await decide({...second, total: 101})).owner, undefined);
+  assert.equal((await decide({...second, failLookup: true})).owner, undefined);
+  assert.equal((await decide({...second, jobs: {[earlier.id]: [{...attested(earlier, identity), status: "in_progress"}]}})).owner, undefined);
+  assert.equal((await decide({...second, jobs: {[earlier.id]: [{...attested(earlier, identity), steps: []}]}})).owner, undefined);
+  for (const conclusion of ["cancelled", "failure", "timed_out", "success"]) {
+    const completed = {...earlier, status: "completed", conclusion};
+    assert.equal((await decide({...second, runs: [current, completed]})).owner, undefined, `terminal owner ${conclusion}`);
+    assert.equal((await decide({...second, fresh: {[earlier.id]: completed}})).owner, undefined, `owner completed during lookup ${conclusion}`);
+  }
+  for (const name of ["Smoke Gate", "PR Hosted Identity Controller Smoke", "PR Full-Stack Smoke (runtime-required=true)"]) {
+    assert.equal((await decide({...second, jobs: {[earlier.id]: [
+      ...second.jobs[earlier.id], {name, status: "completed", conclusion: "failure"},
+    ]}})).owner, undefined, name);
+  }
+  for (const envChange of [
+    {CONTROLLER_SMOKE_REQUIRED: "true"}, {WORKFLOW_SHA: head.sha},
+    {VERIFIED_MERGE_SHA: head.sha}, {GITHUB_RUN_ATTEMPT: "2"}, {RUNTIME_SMOKE_REQUIRED: ""},
+  ]) assert.equal((await decide({...second, env: envChange})).owner, undefined);
+  const changedRef = {...pr, base: {...base, ref: "stack/base"}};
+  assert.equal((await decide({...second, context: {...context, payload: {...context.payload, pull_request: changedRef}},
+    live: changedRef})).owner, undefined, "case-only aliases must not share proof");
+  assert.equal((await decide({...second, context: {...context, payload: {...context.payload, action: "edited"}}})).owner,
+    undefined, "different raw actions must not share proof");
+  for (const live of [{...pr, merge_commit_sha: head.sha}, {...pr, state: "closed"},
+    {...pr, labels: [{name: "canonical-play-transition"}]}]) {
+    assert.equal((await decide({...second, live})).owner, undefined, "stale comparison or changed PLAY label");
+  }
+  const labelled = {...pr, labels: [{name: "canonical-play-transition"}]};
+  const {identity: labelledIdentity} = await decide({live: labelled});
+  const eligible = {...second, jobs: {[earlier.id]: [attested(earlier, labelledIdentity)]}};
+  assert.equal((await decide({...eligible, live: labelled})).owner, "90");
+  assert.equal((await decide(eligible)).owner, undefined, "live label removal requires fresh proof");
+})().catch(error => { console.error(error); process.exitCode = 1; });
+NODE
 
 node - "$work/guard.js" <<'NODE'
 const assert = require("node:assert/strict");

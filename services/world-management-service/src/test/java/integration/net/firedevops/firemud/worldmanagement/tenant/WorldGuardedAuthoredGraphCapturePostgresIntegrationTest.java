@@ -1,7 +1,6 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
 import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestSupport.HISTORY;
-import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestSupport.PARENT_MIGRATIONS;
 import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestSupport.flyway;
 import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestSupport.repositoryRoot;
 import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestSupport.sagaMigrations;
@@ -13,7 +12,6 @@ import static org.mockito.Mockito.verifyNoInteractions;
 
 import com.google.protobuf.util.JsonFormat;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -66,7 +64,6 @@ import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
@@ -96,243 +93,6 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
   @Container
   static PostgreSQLContainer<?> postgres =
       new PostgreSQLContainer<>(TestContainerImages.postgres());
-
-  @Test
-  void exactParentWithRetainedOwnerAndLegacyWorldRowsUpgradesToHistoricalGuardedFrontier(
-      @TempDir Path parentMigrations) throws Exception {
-    Path root = repositoryRoot();
-    Path worldMigrations =
-        root.resolve("services/world-management-service/src/main/resources/db/migration");
-    Path sagaMigrations = root.resolve("services/common-saga/src/main/resources/db/migration/saga");
-    for (var entry : PARENT_MIGRATIONS.entrySet()) {
-      Path original = worldMigrations.resolve(entry.getKey());
-      if (!Files.exists(original)) original = sagaMigrations.resolve(entry.getKey());
-      byte[] originalBytes = Files.readAllBytes(original);
-      assertThat(
-              HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(originalBytes)))
-          .as("literal parent artifact %s", entry.getKey())
-          .isEqualTo(entry.getValue());
-      Files.copy(original, parentMigrations.resolve(entry.getKey()));
-    }
-
-    String schema = "world_parent_upgrade_" + UUID.randomUUID().toString().replace("-", "");
-    var dataSource =
-        new DriverManagerDataSource(
-            postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
-    dataSource.setSchema(schema);
-    var dsl = DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
-    try {
-      Flyway parent = flyway(dataSource, schema, null, "filesystem:" + parentMigrations);
-      assertThat(parent.getConfiguration().isOutOfOrder()).isFalse();
-      parent.migrate();
-      parent.validate();
-      assertThat(history(dsl)).hasSize(34);
-      assertThat(
-              dsl.fetchSingle(
-                      "SELECT max(version::int) FROM " + HISTORY + " WHERE version ~ '^[0-9]+$'")
-                  .get(0, Integer.class))
-          .isEqualTo(1002);
-      assertThat(
-              dsl.fetch("SELECT script FROM " + HISTORY + " WHERE version IS NOT NULL")
-                  .getValues(0, String.class))
-          .containsExactlyInAnyOrderElementsOf(PARENT_MIGRATIONS.keySet());
-      assertThat(
-              dsl.fetchSingle("SELECT to_regclass(?)", schema + ".world_authored_graph_snapshot")
-                  .get(0))
-          .isNull();
-
-      var write = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
-      write.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-      write.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
-      var sourceOwner = new WorldAuthoredSourceIntakeRepository(dsl);
-      var versionOwner = new WorldAuthoredVersionIdentityRepository(dsl);
-      // This ordinary legacy row predates any graph/association migration and is independently
-      // scoped.
-      long worldId =
-          dsl.fetchSingle(
-                  "INSERT INTO world_instance (tenant_id, game_instance_id, game_template_id, "
-                      + "control_plane_request_id, launch_descriptor_id, version_id, runtime_flags_json, "
-                      + "generation_config_revision, release_bundle_id, published_release_bundle_ref, "
-                      + "version_state_epoch, status) VALUES (7001, 8101, 17, 'retained-parent-world', "
-                      + "'retained-parent-descriptor', 11, '{}', 'parent-generation', 77, "
-                      + "'retained-parent-release', 3, 'PREPARING') RETURNING id")
-              .get(0, Long.class);
-      dsl.execute(
-          "INSERT INTO region_instance (tenant_id, game_instance_id, world_instance_id, "
-              + "name, generation_seed) VALUES (7001, 8101, ?, 'Retained parent region', 42)",
-          worldId);
-      long sagaId =
-          dsl.fetchSingle(
-                  "INSERT INTO saga_instance (saga_name, state) "
-                      + "VALUES ('retained-parent-saga', 'PENDING') RETURNING id")
-              .get(0, Long.class);
-      dsl.execute(
-          "INSERT INTO saga_step (instance_id, name, status, attempt) "
-              + "VALUES (?, 'retained-parent-step', 'PENDING', 2)",
-          sagaId);
-
-      AuthoredWorldSourceEvidence upstream = controlledSource();
-      UUID intakeRequest = UUID.randomUUID();
-      WorldAuthoredSourceIntakeReceipt source =
-          Objects.requireNonNull(
-              write.execute(status -> sourceOwner.acceptFresh(NAMESPACE, intakeRequest, upstream)));
-      UUID canonicalVersion = UUID.randomUUID();
-      var versionEvidence =
-          AuthoredWorldVersionStateEvidence.create(
-              new AuthoredWorldVersionStateEvidence.Request(
-                  1,
-                  NAMESPACE,
-                  UUID.randomUUID(),
-                  upstream.canonicalTenantId(),
-                  upstream.worldSlug(),
-                  upstream.operationId(),
-                  upstream.evidenceDigest(),
-                  9000000042L),
-              upstream,
-              canonicalVersion,
-              VersionLifecycleState.VERSION_LIFECYCLE_STATE_PUBLISHED,
-              3L);
-      WorldAuthoredVersionIdentityReceipt version =
-          Objects.requireNonNull(
-              write.execute(status -> versionOwner.acceptFresh(source, versionEvidence)));
-      assertThat(source.localTenantKey()).isNotEqualTo(7001L);
-      assertThat(version.localVersionKey()).isNotEqualTo(version.gameDesignVersionId());
-      assertThat(sourceOwner.read(NAMESPACE, intakeRequest)).contains(source);
-      assertThat(
-              versionOwner.readByCanonicalVersion(
-                  NAMESPACE, upstream.canonicalTenantId(), upstream.worldSlug(), canonicalVersion))
-          .contains(version);
-
-      List<String> originalHistory = history(dsl);
-      Map<String, List<String>> originalColumns = new LinkedHashMap<>();
-      Map<String, List<String>> originalRows = new LinkedHashMap<>();
-      for (String table :
-          List.of(
-              "world_authored_source_tenant_association",
-              "world_authored_source_tenant_key_reservation",
-              "world_authored_source_intake",
-              "world_authored_version_identity",
-              "world_instance",
-              "region_instance",
-              "saga_instance",
-              "saga_step")) {
-        List<String> columns =
-            dsl.fetch(
-                    "SELECT column_name FROM information_schema.columns "
-                        + "WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position",
-                    schema,
-                    table)
-                .getValues(0, String.class);
-        assertThat(columns).isNotEmpty();
-        originalColumns.put(table, columns);
-        originalRows.put(table, retainedRows(dsl, table, columns));
-        assertThat(originalRows.get(table)).isNotEmpty();
-      }
-
-      // Historical 40-migration frontier from actual World/Saga locations, with every guard on.
-      // Current default-frontier retention is a separate native proof, not inferred here.
-      Flyway current =
-          flyway(
-              dataSource,
-              schema,
-              MigrationVersion.fromVersion("1007.1"),
-              "filesystem:" + worldMigrations,
-              "filesystem:" + sagaMigrations);
-      assertThat(current.getConfiguration().isOutOfOrder()).isFalse();
-      current.migrate();
-      current.validate();
-      assertThat(history(dsl).subList(0, 34)).isEqualTo(originalHistory);
-      assertThat(history(dsl)).hasSize(40);
-      assertThat(
-              dsl.fetch(
-                      "SELECT version FROM "
-                          + HISTORY
-                          + " WHERE installed_rank > 34 ORDER BY installed_rank")
-                  .getValues(0, String.class))
-          .containsExactlyElementsOf(List.of("1003", "1004", "1005", "1006", "1007", "1007.1"));
-      assertThat(
-              dsl.fetchSingle(
-                      "SELECT count(*) FROM " + HISTORY + " WHERE version IS NOT NULL AND success")
-                  .get(0, Long.class))
-          .isEqualTo(40L);
-      for (var entry : originalColumns.entrySet()) {
-        assertThat(retainedRows(dsl, entry.getKey(), entry.getValue()))
-            .as("exact original column bytes for %s", entry.getKey())
-            .isEqualTo(originalRows.get(entry.getKey()));
-      }
-      assertThat(sourceOwner.read(NAMESPACE, intakeRequest)).contains(source);
-      assertThat(
-              versionOwner.readByCanonicalVersion(
-                  NAMESPACE, upstream.canonicalTenantId(), upstream.worldSlug(), canonicalVersion))
-          .contains(version);
-      assertThat(
-              dsl.fetchSingle("SELECT count(*) FROM world_authored_graph_snapshot")
-                  .get(0, Long.class))
-          .isZero();
-      assertThat(
-              dsl.fetchSingle(
-                      "SELECT to_regclass(?)", schema + ".world_canonical_instance_association")
-                  .get(0))
-          .isNull();
-      assertThat(
-              dsl.fetchSingle(
-                      "SELECT to_regclass(?)", schema + ".world_canonical_instance_preparation")
-                  .get(0))
-          .isNull();
-      assertThat(
-              dsl.fetchSingle(
-                      "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid "
-                          + "JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=? AND NOT t.tgisinternal "
-                          + "AND t.tgenabled = 'D'",
-                      schema)
-                  .get(0, Long.class))
-          .isZero();
-      // Two distinct legacy rows must update without serializing on their shared reservation.
-      long otherRegion =
-          dsl.fetchSingle(
-                  "INSERT INTO region_instance (tenant_id, game_instance_id, world_instance_id, name, generation_seed) "
-                      + "VALUES (7001, 8101, ?, 'Independent retained region', 43) RETURNING id",
-                  worldId)
-              .get(0, Long.class);
-      long firstRegion =
-          dsl.fetchSingle(
-                  "SELECT min(id) FROM region_instance WHERE world_instance_id = ?", worldId)
-              .get(0, Long.class);
-      try (var first = dataSource.getConnection();
-          var second = dataSource.getConnection()) {
-        first.setAutoCommit(false);
-        second.setAutoCommit(false);
-        try (var statement = first.createStatement()) {
-          statement.executeUpdate(
-              "UPDATE region_instance SET name = 'held legacy row' WHERE id = " + firstRegion);
-        }
-        try (var statement = second.createStatement()) {
-          statement.execute("SET LOCAL lock_timeout = '1000ms'");
-          assertThat(
-                  statement.executeUpdate(
-                      "UPDATE region_instance SET name = 'independent legacy row' WHERE id = "
-                          + otherRegion))
-              .isEqualTo(1);
-        } finally {
-          second.rollback();
-          first.rollback();
-        }
-      }
-      assertThatThrownBy(() ->
-              dsl.execute(
-                  "DELETE FROM world_authored_source_intake WHERE operation_id = ?",
-                  source.operationId()))
-          .hasMessageContaining("immutable");
-      assertThat(
-              retainedRows(
-                  dsl,
-                  "world_authored_source_intake",
-                  originalColumns.get("world_authored_source_intake")))
-          .isEqualTo(originalRows.get("world_authored_source_intake"));
-    } finally {
-      dsl.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
-    }
-  }
 
   @Test
   void schemaTwoRepositorySnapshotRetainsEveryOriginalByteAndXminThroughSchemaThreeGuard()

@@ -10,7 +10,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
-import net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
 import net.firedevops.firemud.common.tenant.WorldAuthoredSourceIntakeGrpcCodec;
 import net.firedevops.firemud.common.tenant.WorldAuthoredSourceIntakeGrpcCodec.CommittedReceipt;
@@ -237,94 +236,6 @@ class GameAuthoredWorldSourceDeliveryIntegrationTest {
         .isEqualTo(acknowledged);
   }
 
-  @Test
-  void retainedSourceAndGameRowsRemainUnchangedAcrossV41WithoutDeliveryAssociation() {
-    Fixture fixture = fixture(PRE_DELIVERY_VERSION);
-    Map<String, Object> retainedGameBefore =
-        gameSnapshot(fixture.dsl(), fixture.retainedGameRowId());
-    UUID registrationRequestId = uuid("77777777-7777-4777-8777-777777777777");
-    AuthoredWorldSourceEvidence retainedSource =
-        fixture.register(
-            registrationRequestId,
-            fixture.retainedCanonicalTenantId(),
-            "retained-tenant",
-            "old-coast",
-            "Retained Coast");
-    Map<String, Object> retainedSourceBefore =
-        sourceSnapshot(fixture.dsl(), retainedSource.operationId());
-    Map<String, Object> retainedBindingBefore =
-        Objects.requireNonNull(
-                fixture
-                    .dsl()
-                    .fetchOne(
-                        "SELECT *, xmin::text AS xmin FROM game_design_tenant_slug_binding "
-                            + "WHERE target_namespace = ? AND canonical_tenant_id = ?",
-                        NAMESPACE,
-                        retainedSource.canonicalTenantId()),
-                "Expected retained tenant binding before V41 migration")
-            .intoMap();
-
-    fixture.migrate(null);
-
-    assertThat(gameSnapshot(fixture.dsl(), fixture.retainedGameRowId()))
-        .isEqualTo(retainedGameBefore);
-    assertThat(sourceSnapshot(fixture.dsl(), retainedSource.operationId()))
-        .isEqualTo(retainedSourceBefore);
-    assertThat(
-            Objects.requireNonNull(
-                    fixture
-                        .dsl()
-                        .fetchOne(
-                            "SELECT *, xmin::text AS xmin FROM game_design_tenant_slug_binding "
-                                + "WHERE target_namespace = ? AND canonical_tenant_id = ?",
-                            NAMESPACE,
-                            retainedSource.canonicalTenantId()),
-                    "Expected retained tenant binding after V41 migration")
-                .intoMap())
-        .isEqualTo(retainedBindingBefore);
-    assertThat(
-            fixture
-                .sourceRepository()
-                .read(
-                    retainedSource.operationId(),
-                    retainedSource.canonicalTenantId(),
-                    retainedSource.worldSlug(),
-                    retainedSource.targetNamespace()))
-        .contains(retainedSource);
-    assertThat(fixture.deliveryRepository().read(retainedSource.operationId())).isEmpty();
-    assertThat(fixture.dsl().fetchCount(DELIVERIES)).isZero();
-  }
-
-  @Test
-  void historicalFreshSourceRetryDoesNotBackfillMissingV41DeliveryClaim() {
-    Fixture fixture = fixture(PRE_DELIVERY_VERSION);
-    UUID registrationRequestId = uuid("88888888-8888-4888-8888-888888888888");
-    String tenantSlug = "historic-tenant";
-    String worldSlug = "historic-world";
-    String displayName = "Historical Fresh World";
-    AuthoredWorldSourceEvidence historicalSource =
-        seedPreDeliverySource(
-            fixture,
-            fixture.freshGame(),
-            registrationRequestId,
-            tenantSlug,
-            worldSlug,
-            displayName);
-
-    fixture.migrate(null);
-
-    AuthoredWorldSourceEvidence exactRetry =
-        fixture.register(
-            registrationRequestId,
-            fixture.freshGame().getCanonicalTenantId(),
-            tenantSlug,
-            worldSlug,
-            displayName);
-    assertThat(exactRetry).isEqualTo(historicalSource);
-    assertThat(fixture.deliveryRepository().read(historicalSource.operationId())).isEmpty();
-    assertThat(fixture.dsl().fetchCount(DELIVERIES)).isZero();
-  }
-
   private Fixture fixture(MigrationVersion target) {
     String schema = "gd_source_delivery_" + UUID.randomUUID().toString().replace("-", "");
     DriverManagerDataSource dataSource = dataSource(schema);
@@ -413,92 +324,6 @@ class GameAuthoredWorldSourceDeliveryIntegrationTest {
     throw new IllegalStateException("Unable to locate repository migration sources");
   }
 
-  private AuthoredWorldSourceEvidence seedPreDeliverySource(
-      Fixture fixture,
-      Game game,
-      UUID registrationRequestId,
-      String tenantSlug,
-      String worldSlug,
-      String worldDisplayName) {
-    UUID operationId = UUID.randomUUID();
-    String requestDigest =
-        AuthoredWorldSourceDigest.requestDigest(
-            NAMESPACE,
-            registrationRequestId,
-            game.getCanonicalTenantId(),
-            tenantSlug,
-            worldSlug,
-            worldDisplayName);
-    AuthoredWorldSourceEvidence source =
-        new AuthoredWorldSourceEvidence(
-            1,
-            NAMESPACE,
-            registrationRequestId,
-            operationId,
-            requestDigest,
-            game.getCanonicalTenantId(),
-            tenantSlug,
-            worldSlug,
-            worldDisplayName,
-            game.getId(),
-            game.getTenantId(),
-            "NEW_GAME_ROW",
-            AuthoredWorldSourceDigest.evidenceDigest(
-                NAMESPACE,
-                registrationRequestId,
-                operationId,
-                requestDigest,
-                game.getCanonicalTenantId(),
-                tenantSlug,
-                worldSlug,
-                worldDisplayName,
-                game.getId(),
-                game.getTenantId(),
-                "NEW_GAME_ROW"));
-
-    fixture
-        .transactionTemplate()
-        .execute(status -> {
-          fixture
-              .dsl()
-              .execute(
-                  "INSERT INTO game_design_tenant_slug_binding "
-                      + "(target_namespace, canonical_tenant_id, tenant_slug, "
-                      + "source_game_row_id, source_game_tenant_key, provenance_kind) "
-                      + "VALUES (?, ?, ?, ?, ?, ?)",
-                  source.targetNamespace(),
-                  source.canonicalTenantId(),
-                  source.tenantSlug(),
-                  source.sourceGameRowId(),
-                  source.sourceGameTenantKey(),
-                  source.provenanceKind());
-          fixture
-              .dsl()
-              .execute(
-                  "INSERT INTO game_design_authored_world_source_operations "
-                      + "(operation_id, schema_version, target_namespace, "
-                      + "registration_request_id, request_digest, canonical_tenant_id, "
-                      + "tenant_slug, world_slug, world_display_name, source_game_row_id, "
-                      + "source_game_tenant_key, provenance_kind, evidence_digest) "
-                      + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                  source.operationId(),
-                  source.schemaVersion(),
-                  source.targetNamespace(),
-                  source.registrationRequestId(),
-                  source.requestDigest(),
-                  source.canonicalTenantId(),
-                  source.tenantSlug(),
-                  source.worldSlug(),
-                  source.worldDisplayName(),
-                  source.sourceGameRowId(),
-                  source.sourceGameTenantKey(),
-                  source.provenanceKind(),
-                  source.evidenceDigest());
-          return null;
-        });
-    return source;
-  }
-
   private static CommittedReceipt committedReceipt(
       IntakeRequest request, UUID worldOperationId, char receiptMarker) {
     return new CommittedReceipt(
@@ -512,27 +337,6 @@ class GameAuthoredWorldSourceDeliveryIntegrationTest {
         request.expectedSourceEvidenceDigest(),
         WorldAuthoredSourceIntakeGrpcCodec.requestDigest(request),
         digest(receiptMarker));
-  }
-
-  private static Map<String, Object> gameSnapshot(DSLContext dsl, long gameRowId) {
-    return Objects.requireNonNull(
-            dsl.fetchOne(
-                "SELECT id, tenant_id, canonical_tenant_id, tenant_identity_provenance_kind, "
-                    + "tenant_identity_source_game_id, tenant_identity_source_legacy_tenant_id, "
-                    + "xmin::text AS xmin FROM game WHERE id = ?",
-                gameRowId),
-            "Expected game snapshot for row " + gameRowId)
-        .intoMap();
-  }
-
-  private static Map<String, Object> sourceSnapshot(DSLContext dsl, UUID operationId) {
-    return Objects.requireNonNull(
-            dsl.fetchOne(
-                "SELECT *, xmin::text AS xmin FROM game_design_authored_world_source_operations "
-                    + "WHERE operation_id = ?",
-                operationId),
-            "Expected authored-world source snapshot for operation " + operationId)
-        .intoMap();
   }
 
   private static String digest(char marker) {

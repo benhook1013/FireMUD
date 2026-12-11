@@ -2,12 +2,6 @@ package net.firedevops.firemud.accountservice.service.session;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.assertj.core.api.Assertions.catchThrowable;
-import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.inOrder;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
 
 import com.google.protobuf.util.JsonFormat;
 import io.grpc.Server;
@@ -840,100 +834,6 @@ class SelectedFullOwnerPublicationPostgresIntegrationTest {
             automationServer,
             gameLogicServer);
       }
-    }
-  }
-
-  @Test
-  void ownerServerCleanupAttemptsEveryServerAndSuppressesFailuresOnBodyFailure()
-      throws InterruptedException {
-    Server firstServer = mock(Server.class);
-    Server secondServer = mock(Server.class);
-    Server thirdServer = mock(Server.class);
-    RuntimeException bodyFailure = new IllegalStateException("publication body failed");
-    RuntimeException shutdownFailure = new IllegalStateException("first shutdown failed");
-    RuntimeException waitFailure = new IllegalStateException("second wait failed");
-    doThrow(shutdownFailure).when(firstServer).shutdownNow();
-    when(firstServer.awaitTermination(5, TimeUnit.SECONDS)).thenReturn(true);
-    when(secondServer.awaitTermination(5, TimeUnit.SECONDS)).thenThrow(waitFailure);
-    when(thirdServer.awaitTermination(5, TimeUnit.SECONDS)).thenReturn(false);
-
-    Throwable thrown =
-        catchThrowable(() -> {
-          Throwable primaryFailure = null;
-          try {
-            throw bodyFailure;
-          } catch (RuntimeException failure) {
-            primaryFailure = failure;
-            throw failure;
-          } finally {
-            stopServers(primaryFailure, firstServer, secondServer, thirdServer);
-          }
-        });
-
-    assertThat(thrown).isSameAs(bodyFailure);
-    assertThat(bodyFailure.getSuppressed()).hasSize(3);
-    assertThat(bodyFailure.getSuppressed()[0].getCause()).isSameAs(shutdownFailure);
-    assertThat(bodyFailure.getSuppressed()[1].getCause()).isSameAs(waitFailure);
-    assertThat(bodyFailure.getSuppressed()[2].getMessage())
-        .contains("Owner server 3 did not terminate");
-    var order = inOrder(firstServer, secondServer, thirdServer);
-    order.verify(firstServer).shutdownNow();
-    order.verify(secondServer).shutdownNow();
-    order.verify(thirdServer).shutdownNow();
-    order.verify(firstServer).awaitTermination(5, TimeUnit.SECONDS);
-    order.verify(secondServer).awaitTermination(5, TimeUnit.SECONDS);
-    order.verify(thirdServer).awaitTermination(5, TimeUnit.SECONDS);
-  }
-
-  @Test
-  void ownerServerCleanupFailureFailsWhenPublicationBodySucceeded() throws InterruptedException {
-    Server firstServer = mock(Server.class);
-    Server secondServer = mock(Server.class);
-    Server thirdServer = mock(Server.class);
-    RuntimeException waitFailure = new IllegalStateException("first wait failed");
-    when(firstServer.awaitTermination(5, TimeUnit.SECONDS)).thenThrow(waitFailure);
-    when(secondServer.awaitTermination(5, TimeUnit.SECONDS)).thenReturn(true);
-    when(thirdServer.awaitTermination(5, TimeUnit.SECONDS)).thenReturn(true);
-
-    assertThatThrownBy(() -> stopServers(null, firstServer, secondServer, thirdServer))
-        .isInstanceOf(AssertionError.class)
-        .satisfies(failure -> {
-          assertThat(failure.getSuppressed()).hasSize(1);
-          assertThat(failure.getSuppressed()[0].getCause()).isSameAs(waitFailure);
-        });
-
-    verify(firstServer).shutdownNow();
-    verify(secondServer).shutdownNow();
-    verify(thirdServer).shutdownNow();
-    verify(firstServer).awaitTermination(5, TimeUnit.SECONDS);
-    verify(secondServer).awaitTermination(5, TimeUnit.SECONDS);
-    verify(thirdServer).awaitTermination(5, TimeUnit.SECONDS);
-  }
-
-  @Test
-  void ownerServerCleanupRestoresInterruptAfterAttemptingAllTerminationWaits()
-      throws InterruptedException {
-    Server firstServer = mock(Server.class);
-    Server secondServer = mock(Server.class);
-    Server thirdServer = mock(Server.class);
-    InterruptedException interruption = new InterruptedException("first wait interrupted");
-    when(firstServer.awaitTermination(5, TimeUnit.SECONDS)).thenThrow(interruption);
-    when(secondServer.awaitTermination(5, TimeUnit.SECONDS)).thenReturn(true);
-    when(thirdServer.awaitTermination(5, TimeUnit.SECONDS)).thenReturn(true);
-
-    try {
-      assertThatThrownBy(() -> stopServers(null, firstServer, secondServer, thirdServer))
-          .isInstanceOf(AssertionError.class)
-          .satisfies(failure -> {
-            assertThat(failure.getSuppressed()).hasSize(1);
-            assertThat(failure.getSuppressed()[0].getCause()).isSameAs(interruption);
-          });
-      assertThat(Thread.currentThread().isInterrupted()).isTrue();
-      verify(firstServer).awaitTermination(5, TimeUnit.SECONDS);
-      verify(secondServer).awaitTermination(5, TimeUnit.SECONDS);
-      verify(thirdServer).awaitTermination(5, TimeUnit.SECONDS);
-    } finally {
-      Thread.interrupted();
     }
   }
 

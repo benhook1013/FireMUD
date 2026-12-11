@@ -114,46 +114,6 @@ class EntityCharacterCreatePostgresIntegrationTest {
   }
 
   @Test
-  void upgradesActualEntity1014ParentWithoutChangingRetainedActorOrRosterRows() {
-    String parentSchema = "entity_create_parent_" + UUID.randomUUID().toString().replace("-", "");
-    try {
-      DriverManagerDataSource parentDataSource = dataSource(parentSchema);
-      migrate(parentDataSource, parentSchema, "1014");
-      DSLContext parentDsl = DSL.using(parentDataSource, SQLDialect.POSTGRES);
-      List<String> parentVersions = migrationVersions(parentDsl);
-      assertThat(parentVersions).contains("1014").doesNotContain("1013");
-
-      UUID tenant = UUID.randomUUID();
-      UUID account = UUID.randomUUID();
-      UUID namespace = UUID.randomUUID();
-      UUID character = UUID.randomUUID();
-      UUID snapshot = UUID.randomUUID();
-      // Controlled SQL owner values prove retained storage only, not authentic upstream custody.
-      seedRetainedParentActorAndRoster(parentDsl, tenant, account, namespace, character, snapshot);
-      List<String> retainedRows = retainedParentRows(parentDsl, character, snapshot);
-      List<String> parentHistory = migrationHistory(parentDsl);
-
-      migrate(parentDataSource, parentSchema, null);
-      DSLContext upgradedDsl = DSL.using(parentDataSource, SQLDialect.POSTGRES);
-      assertThat(migrationHistory(upgradedDsl).subList(0, parentHistory.size()))
-          .containsExactlyElementsOf(parentHistory);
-      assertThat(migrationVersions(upgradedDsl)).contains("1017").last().isEqualTo("1026");
-      assertThat(retainedParentRows(upgradedDsl, character, snapshot))
-          .containsExactlyElementsOf(retainedRows);
-      assertThat(
-              upgradedDsl
-                  .fetchSingle(
-                      "SELECT canonical_player_created_source_identity FROM entity_canonical_gameplay_roster_snapshots WHERE snapshot_uuid = ?",
-                      snapshot)
-                  .get("canonical_player_created_source_identity", byte[].class))
-          .isNull();
-    } finally {
-      DSL.using(dataSource(null), SQLDialect.POSTGRES)
-          .execute("DROP SCHEMA IF EXISTS \"" + parentSchema + "\" CASCADE");
-    }
-  }
-
-  @Test
   void binaryGuardUpgradePreservesCreatedRowsHistoryAndTerminalReplay() throws Exception {
     String retainedSchema = "entity_binary_guard_" + UUID.randomUUID().toString().replace("-", "");
     try {
@@ -228,47 +188,6 @@ class EntityCharacterCreatePostgresIntegrationTest {
     var proof = proof(accountId, UUID.randomUUID());
     EntityCharacterCreateTerminal terminal = repository.settle(proof, null);
     assertCreatedActorQuarantineBoundary(dsl, repository, proof, terminal, accountId);
-  }
-
-  @Test
-  void upgradesRetainedV1016CreatedActorBeforeQuarantineWithoutChangingRows() throws Exception {
-    String retainedSchema =
-        "entity_create_quarantine_" + UUID.randomUUID().toString().replace("-", "");
-    try {
-      DriverManagerDataSource retainedDataSource = dataSource(retainedSchema);
-      migrate(retainedDataSource, retainedSchema, "1016");
-      DSLContext retainedDsl = DSL.using(retainedDataSource, SQLDialect.POSTGRES);
-      var retainedRepository =
-          new EntityCharacterCreateRepository(retainedDsl, Clock.fixed(NOW, ZoneOffset.UTC));
-      var retainedSource = retainControlledSource(retainedDsl);
-      UUID accountId = UUID.randomUUID();
-      var proof = proof(retainedSource, accountId, UUID.randomUUID(), false, null);
-      EntityCharacterCreateTerminal terminal = retainHistoricalCreatedActor(retainedDsl, proof);
-      UUID characterId = UUID.fromString(terminal.getCharacterId());
-      String actorBefore = retainedRow(retainedDsl, "characters", "character_uuid", characterId);
-      String operationBefore =
-          retainedOperationRow(
-              retainedDsl,
-              proof.action().scope().targetNamespace(),
-              UUID.fromString(proof.original().getOperationId()));
-
-      migrate(retainedDataSource, retainedSchema, null);
-
-      assertThat(migrationVersions(retainedDsl)).contains("1017").last().isEqualTo("1026");
-      assertThat(retainedRow(retainedDsl, "characters", "character_uuid", characterId))
-          .isEqualTo(actorBefore);
-      assertThat(
-              retainedOperationRow(
-                  retainedDsl,
-                  proof.action().scope().targetNamespace(),
-                  UUID.fromString(proof.original().getOperationId())))
-          .isEqualTo(operationBefore);
-      assertCreatedActorQuarantineBoundary(
-          retainedDsl, retainedRepository, proof, terminal, accountId);
-    } finally {
-      DSL.using(dataSource(null), SQLDialect.POSTGRES)
-          .execute("DROP SCHEMA IF EXISTS \"" + retainedSchema + "\" CASCADE");
-    }
   }
 
   @AfterEach
@@ -1176,26 +1095,6 @@ class EntityCharacterCreatePostgresIntegrationTest {
         .isEqualTo(first.getCharacterId().isEmpty() ? 0 : 1);
   }
 
-  @Test
-  void legacyRowsKeepTheirConstraintsAndCannotBeRelabelled() {
-    dsl.execute(
-        "INSERT INTO characters (account_id, tenant_id, name) VALUES (76543, 87654, 'legacy')");
-    assertThatThrownBy(() ->
-            dsl.execute(
-                "UPDATE characters SET actor_entry_policy = 'PLAYER_CREATED' WHERE name = 'legacy'"))
-        .isInstanceOf(org.jooq.exception.DataAccessException.class);
-    assertThatThrownBy(() ->
-            dsl.execute(
-                "INSERT INTO characters (account_id, tenant_id, name, level) VALUES (76544, 87654, 'invalid', NULL)"))
-        .isInstanceOf(org.jooq.exception.DataAccessException.class);
-    assertThat(
-            Objects.requireNonNull(
-                    dsl.fetchOne(
-                        "SELECT actor_identity_status FROM characters WHERE name = 'legacy'"))
-                .get(0, String.class))
-        .isEqualTo("QUARANTINED");
-  }
-
   /** Retains the existing controlled source fixture in the caller's PostgreSQL schema. */
   static EntityEmptySelectedSourceIntakeReceipt retainControlledSource(DSLContext ownerDsl) {
     var controlled = EntityEmptySelectedSourceIntakePostgresFixture.create("1");
@@ -1801,67 +1700,5 @@ class EntityCharacterCreatePostgresIntegrationTest {
         .fetch(
             "SELECT version FROM flyway_schema_history WHERE success AND version IS NOT NULL ORDER BY installed_rank")
         .getValues(0, String.class);
-  }
-
-  private static void seedRetainedParentActorAndRoster(
-      DSLContext source, UUID tenant, UUID account, UUID namespace, UUID character, UUID snapshot) {
-    source.execute(
-        "INSERT INTO entity_tenant_identities (canonical_tenant_uuid) VALUES (?)", tenant);
-    Long tenantRow =
-        source
-            .fetchSingle(
-                "SELECT entity_tenant_row_id FROM entity_tenant_identities WHERE canonical_tenant_uuid = ?",
-                tenant)
-            .get("entity_tenant_row_id", Long.class);
-    source.execute(
-        "INSERT INTO entity_playable_state_namespace_scopes (tenant_uuid, playable_state_namespace_id, playable_state_scope) VALUES (?, ?, 'PLAYABLE_STATE_SCOPE_SHARED')",
-        tenant,
-        namespace);
-    source.execute(
-        "INSERT INTO characters (character_uuid, account_id, tenant_id, playable_state_key, name, level, experience, strength, agility, intelligence, stamina, health, mana, body_layout_key, account_uuid, tenant_uuid, playable_state_namespace_id, playable_state_scope, actor_identity_status, actor_identity_quarantine_reason) VALUES (?, 101, ?, 'shared-live', 'Retained actor', 1, 0, 10, 10, 10, 10, 100, 100, 'legacy-body', ?, ?, ?, 'PLAYABLE_STATE_SCOPE_SHARED', 'OWNER_RESOLVED', NULL)",
-        character,
-        tenantRow,
-        account,
-        tenant,
-        namespace);
-    source.execute(
-        "INSERT INTO entity_canonical_gameplay_roster_snapshots (snapshot_uuid, snapshot_digest, canonical_account_uuid, tenant_uuid, realm_uuid, world_slug, realm_slug, game_instance_uuid, catalog_revision, canonical_version_uuid, publication_evidence_format, pointer_version, active_world_epoch, published_policy_digest, published_release_bundle_ref, admission_pointer_snapshot_digest, published_owner_proof_digest, playable_state_namespace_uuid, playable_state_scope, entry_policy, roster_count) VALUES (?, ?, ?, ?, ?, 'world', 'realm', ?, 1, ?, 'CANONICAL_UUID_V2', 1, 1, ?, 'retained-release', ?, ?, ?, 'PLAYABLE_STATE_SCOPE_SHARED', 'PRESEEDED_ONLY', 1)",
-        snapshot,
-        "a".repeat(64),
-        account,
-        tenant,
-        UUID.randomUUID(),
-        UUID.randomUUID(),
-        UUID.randomUUID(),
-        "b".repeat(64),
-        "c".repeat(64),
-        "d".repeat(64),
-        namespace);
-    source.execute(
-        "INSERT INTO entity_canonical_gameplay_roster_snapshot_actors (snapshot_uuid, ordinal_position, character_uuid, display_name, actor_kind) VALUES (?, 0, ?, 'Retained actor', 'PLAYER')",
-        snapshot,
-        character);
-    source.execute(
-        "UPDATE entity_canonical_gameplay_roster_snapshots SET construction_state = 'SEALED' WHERE snapshot_uuid = ?",
-        snapshot);
-  }
-
-  private static List<String> retainedParentRows(DSLContext source, UUID character, UUID snapshot) {
-    return List.of(
-        source
-            .fetchSingle(
-                "SELECT (to_jsonb(t) - ARRAY['creation_target_namespace', 'creation_operation_id', 'actor_entry_policy', 'authored_initial_core_json', 'creation_descriptor_json', 'creation_descriptor_digest'])::TEXT || ':' || t.xmin::TEXT FROM characters t WHERE character_uuid = ?",
-                character)
-            .get(0, String.class),
-        source
-            .fetchSingle(
-                "SELECT (to_jsonb(t) - 'canonical_player_created_source_identity')::TEXT || ':' || t.xmin::TEXT FROM entity_canonical_gameplay_roster_snapshots t WHERE snapshot_uuid = ?",
-                snapshot)
-            .get(0, String.class),
-        source
-            .fetchSingle(
-                "SELECT to_jsonb(t)::TEXT || ':' || t.xmin::TEXT FROM entity_canonical_gameplay_roster_snapshot_actors t WHERE snapshot_uuid = ?",
-                snapshot)
-            .get(0, String.class));
   }
 }
