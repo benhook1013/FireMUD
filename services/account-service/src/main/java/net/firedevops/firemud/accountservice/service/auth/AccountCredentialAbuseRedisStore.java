@@ -13,11 +13,11 @@ import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -45,11 +45,15 @@ public final class AccountCredentialAbuseRedisStore
   private static final Pattern PRESSURE =
       Pattern.compile(
           Pattern.quote(PREFIX) + "pressure:" + IDENTIFIER + ":" + IDENTIFIER + ":([0-9]{1,16})");
-  private final StatefulRedisConnection<byte[], byte[]> connection;
+  private final Supplier<CompletableFuture<StatefulRedisConnection<byte[], byte[]>>> reopen;
+  // The invocation lock owns all connection and lifecycle state.
+  private StatefulRedisConnection<byte[], byte[]> connection;
+  private boolean fenced;
+  private CompletableFuture<Void> retirement;
+  private CompletableFuture<StatefulRedisConnection<byte[], byte[]>> opening;
   private final RedisScriptCatalog catalog;
   private final LongSupplier monotonicNanos;
   private final ReentrantLock invocation = new ReentrantLock();
-  private final AtomicBoolean uncertain = new AtomicBoolean();
 
   /**
    * The composition must supply a private connection and retain its lifecycle, never an ambient
@@ -62,6 +66,26 @@ public final class AccountCredentialAbuseRedisStore
   /** Package-local monotonic clock seam for deterministic deadline tests, not policy input. */
   AccountCredentialAbuseRedisStore(
       StatefulRedisConnection<byte[], byte[]> connection, LongSupplier monotonicNanos) {
+    this(connection, monotonicNanos, null);
+  }
+
+  /**
+   * Recover only via the explicit owner of the initial dedicated connection. The nonblocking
+   * supplier opens a new pinned physical connection to the same qualified authority; its owner
+   * retains lifecycle responsibility for initial and replacement connections.
+   */
+  public static AccountCredentialAbuseRedisStore recovering(
+      StatefulRedisConnection<byte[], byte[]> connection,
+      Supplier<CompletableFuture<StatefulRedisConnection<byte[], byte[]>>> reopen) {
+    return new AccountCredentialAbuseRedisStore(
+        connection, System::nanoTime, Objects.requireNonNull(reopen));
+  }
+
+  AccountCredentialAbuseRedisStore(
+      StatefulRedisConnection<byte[], byte[]> connection,
+      LongSupplier monotonicNanos,
+      Supplier<CompletableFuture<StatefulRedisConnection<byte[], byte[]>>> reopen) {
+    this.reopen = reopen;
     this.monotonicNanos = Objects.requireNonNull(monotonicNanos);
     this.connection =
         Objects.requireNonNull(connection, "Explicit credential-abuse connection required");
@@ -97,11 +121,10 @@ public final class AccountCredentialAbuseRedisStore
       validate(policy, buckets, now);
       attempt = new Attempt(policy.decisionTimeout().toNanos());
       locked = invocation.tryLock(attempt.remainingNanos(), TimeUnit.NANOSECONDS);
-      if (!locked
-          || uncertain.get()
-          || !connection.isOpen()
-          || connection.getOptions() == null
-          || connection.getOptions().isAutoReconnect()) return null;
+      if (!locked || !recoverIfFenced(attempt)) return null;
+      if (!connection.isOpen()) return null;
+      var options = connection.getOptions();
+      if (options == null || options.isAutoReconnect()) return null;
       attempt.remainingNanos();
       attempt.commands = connection.async();
       attempt.remainingNanos();
@@ -152,15 +175,45 @@ public final class AccountCredentialAbuseRedisStore
       return signals;
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
-      if (attempt != null && attempt.inFlight) uncertain.set(true);
+      if (attempt != null && attempt.inFlight) fenced = true;
       return null;
     } catch (Exception unavailable) {
       // Fence a dispatched command with an unknown outcome, never a queued/pre-dispatch refusal.
-      if (attempt != null && attempt.inFlight) uncertain.set(true);
+      if (attempt != null && attempt.inFlight) fenced = true;
       return null;
     } finally {
       if (locked) invocation.unlock();
     }
+  }
+
+  private boolean recoverIfFenced(Attempt attempt) throws Exception {
+    if (!fenced) return true;
+    if (reopen == null) return false;
+    // Start recovery on a fresh invocation only. Retirement proves local transport custody,
+    // not whether Redis applied the old command. Never replay, refund or settle that command.
+    attempt.remainingNanos();
+    if (retirement == null) retirement = Objects.requireNonNull(connection.closeAsync());
+    retirement.get(attempt.remainingNanos(), TimeUnit.NANOSECONDS);
+    if (connection.isOpen()) return false;
+    attempt.remainingNanos();
+    if (opening == null) opening = Objects.requireNonNull(reopen.get());
+    StatefulRedisConnection<byte[], byte[]> replacement;
+    try {
+      replacement = opening.get(attempt.remainingNanos(), TimeUnit.NANOSECONDS);
+    } catch (ExecutionException failure) {
+      // No connection was delivered. Later independent requests may try opening again.
+      opening = null;
+      throw failure;
+    }
+    if (replacement == null || replacement == connection) {
+      opening = null;
+      return false;
+    }
+    connection = replacement;
+    retirement = null;
+    opening = null;
+    fenced = false;
+    return true;
   }
 
   private String loadVerifiedScript(String id, Attempt attempt) throws Exception {

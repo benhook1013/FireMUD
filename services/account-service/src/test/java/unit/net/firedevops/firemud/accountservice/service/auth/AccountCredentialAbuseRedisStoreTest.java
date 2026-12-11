@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptDescriptor;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -136,6 +137,44 @@ class AccountCredentialAbuseRedisStoreTest {
         .containsExactly("WHOAMI", "LOAD", "EVAL:FAIL", "LOAD", "EVAL:FAIL", "EVAL:FAIL");
     assertThat(fixture.asyncAccesses.get()).isEqualTo(2);
     assertThat(fixture.cancellations.get()).isZero();
+  }
+
+  @Test
+  void aFreshRequestUsesReplacementOnlyAfterFencedConnectionRetires() {
+    var old = new AsyncFixture(Duration.ofMillis(100), Duration.ofSeconds(1));
+    var replacement = new AsyncFixture();
+    var retirement = new CompletableFuture<Void>();
+    var opened = new AtomicInteger();
+    old.close = () -> retirement;
+    old.completion =
+        (command, evaluation, reply, timeout, unit) -> {
+          if (command.equals("EVAL") && evaluation == 1) throw new TimeoutException();
+          return reply;
+        };
+    var store =
+        new AccountCredentialAbuseRedisStore(
+            old.connection,
+            old.nanos::get,
+            () -> {
+              opened.incrementAndGet();
+              return CompletableFuture.completedFuture(replacement.connection);
+            });
+    assertThat(store.admit(old.policy, old.buckets, old.now)).isNull();
+    assertThat(old.calls).containsExactly("WHOAMI", "LOAD", "EVAL:ADMIT");
+
+    // A new request still fails while retirement is in progress.
+    assertThat(store.admit(old.policy, old.buckets, old.now)).isNull();
+    assertThat(opened).hasValue(0);
+    assertThat(old.calls).hasSize(3);
+    assertThat(replacement.calls).isEmpty();
+
+    old.open.set(false);
+    retirement.complete(null);
+    assertThat(store.admit(old.policy, old.buckets, old.now)).isNotNull();
+    assertThat(opened).hasValue(1);
+    assertThat(old.calls).hasSize(3);
+    assertThat(replacement.calls)
+        .containsExactly("WHOAMI", "LOAD", "EVAL:ADMIT", "LOAD", "EVAL:READ", "EVAL:READ");
   }
 
   @Test
@@ -487,6 +526,8 @@ class AccountCredentialAbuseRedisStoreTest {
     final ClientOptions options = ClientOptions.builder().autoReconnect(false).build();
     Completion completion = IMMEDIATE;
     BeforeWait beforeWait = (command, evaluation, reply, future) -> {};
+    final AtomicBoolean open = new AtomicBoolean(true);
+    Supplier<CompletableFuture<Void>> close = () -> CompletableFuture.completedFuture(null);
     Runnable optionsHook = () -> {};
     Runnable asyncHook = () -> {};
     int evaluations;
@@ -567,7 +608,8 @@ class AccountCredentialAbuseRedisStoreTest {
                   new Class<?>[] {StatefulRedisConnection.class},
                   (proxy, method, arguments) ->
                       switch (method.getName()) {
-                        case "isOpen" -> true;
+                        case "isOpen" -> open.get();
+                        case "closeAsync" -> close.get();
                         case "getOptions" -> {
                           optionsHook.run();
                           yield options;

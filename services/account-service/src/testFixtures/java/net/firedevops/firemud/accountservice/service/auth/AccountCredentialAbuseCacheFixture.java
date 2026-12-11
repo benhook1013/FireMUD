@@ -108,12 +108,12 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
       admin.shutdown();
     }
     try {
-      client =
-          RedisClient.create(
-              RedisURI.Builder.redis(cache.getHost(), cache.getMappedPort(6379))
-                  .withAuthentication(principal, password)
-                  .withTimeout(Duration.ofSeconds(2))
-                  .build());
+      var ownerEndpoint =
+          RedisURI.Builder.redis(cache.getHost(), cache.getMappedPort(6379))
+              .withAuthentication(principal, password)
+              .withTimeout(Duration.ofSeconds(2))
+              .build();
+      client = RedisClient.create(ownerEndpoint);
       client.setOptions(ClientOptions.builder().autoReconnect(false).build());
       connection = client.connect(ByteArrayCodec.INSTANCE);
       key = new AccountCredentialAbuseSubjectKeys.DigestKey("test-key", new byte[32]);
@@ -140,9 +140,11 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
                   new AccountCredentialAbusePolicy.Rule(3, 2, 0, Duration.ofSeconds(1)),
                   new AccountCredentialAbusePolicy.Rule(3, 2, 10, Duration.ofSeconds(5))));
       service =
-          AccountCredentialAbuseConfiguration.controlled(
+          AccountCredentialAbuseConfiguration.controlledRecovering(
               AccountCredentialAbusePolicySource.controlled(policy, key),
               connection,
+              () ->
+                  client.connectAsync(ByteArrayCodec.INSTANCE, ownerEndpoint).toCompletableFuture(),
               Clock.systemUTC());
     } catch (RuntimeException | Error failure) {
       try {
