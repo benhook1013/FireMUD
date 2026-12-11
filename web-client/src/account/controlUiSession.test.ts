@@ -8,6 +8,7 @@ import {
 } from '../api/accountControlUi';
 import { authenticationErrorCode } from '../api/hostingFirstInvoice';
 import {
+  accountCheckoutPaymentTimeoutMs,
   ControlUiSessionError,
   createControlUiSessionStore,
 } from './controlUiSession';
@@ -720,15 +721,58 @@ describe('memory-only control-ui session owner', () => {
     }
   );
 
+  it('keeps an exact payment write open beyond the ordinary owner deadline', async () => {
+    vi.useFakeTimers();
+    const pending = deferred<Response>();
+    const fetchImpl = vi.fn<typeof fetch>().mockReturnValue(pending.promise);
+    const store = makeStore({ fetchImpl });
+    await store.signIn(loginApi(), {
+      email: 'owner@example.com',
+      secret: 'primary-secret',
+    });
+    const url = new URL(
+      `/api/account/billing/hosting/subscriptions/${subscriptionId}/first-invoice/confirm`,
+      origin
+    );
+    const request = store.authenticatedRequest(url, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ acceptCharge: true }),
+    });
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(fetchImpl.mock.calls[0][1]?.signal?.aborted).toBe(false);
+    pending.resolve(
+      new Response(
+        JSON.stringify({
+          status: 'requires_action',
+          clientSecret: 'ordinary fixture',
+        }),
+        { status: 200 }
+      )
+    );
+    expect(await (await request).json()).toMatchObject({
+      status: 'requires_action',
+    });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
   it('does not retry a timed-out payment write or deliver its late success', async () => {
     vi.useFakeTimers();
     const pending = deferred<Response>();
     const fetchImpl = vi.fn<typeof fetch>().mockReturnValue(pending.promise);
     const store = makeStore({ fetchImpl });
-    const session = await store.signIn(loginApi(), {
-      email: 'owner@example.com',
-      secret: 'primary-secret',
-    });
+    const session = await store.signIn(
+      loginApi(
+        successfulLogin(new Date(Date.now() + 5 * 60_000).toISOString())
+      ),
+      {
+        email: 'owner@example.com',
+        secret: 'primary-secret',
+      }
+    );
     const url = new URL(
       `/api/account/billing/hosting/subscriptions/${subscriptionId}/first-invoice/confirm`,
       origin
@@ -745,7 +789,7 @@ describe('memory-only control-ui session owner', () => {
       code: 'REQUEST_FAILED',
     });
 
-    await vi.advanceTimersByTimeAsync(accountControlUiLoginTimeoutMs);
+    await vi.advanceTimersByTimeAsync(accountCheckoutPaymentTimeoutMs);
     await failure;
     expect(fetchImpl).toHaveBeenCalledOnce();
     expect(fetchImpl.mock.calls[0][1]?.signal?.aborted).toBe(true);

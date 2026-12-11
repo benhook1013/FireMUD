@@ -48,6 +48,12 @@ class AccountControlUiAuthenticationGrpcServiceTest {
                   AccountControlUiAuthenticationGrpcCodec.toRequest(request), response));
       assertThat(response.completed).isTrue();
       assertThat(response.failureCode).isNull();
+      assertThat(response.value.getStatusList())
+          .containsExactly(
+              outcome.getKey() == AccountCredentialAbuseService.Outcome.RETRY_LATER
+                  ? AccountControlUiAuthLoginStatus.ACCOUNT_CONTROL_UI_AUTH_LOGIN_STATUS_RETRY_LATER
+                  : AccountControlUiAuthLoginStatus
+                      .ACCOUNT_CONTROL_UI_AUTH_LOGIN_STATUS_ABUSE_UNAVAILABLE);
       var parsed = AccountControlUiAuthenticationGrpcCodec.requireResponse(request, response.value);
       assertThat(parsed.outcome()).isEqualTo(outcome.getValue());
       assertThat(parsed.retryAfterMillis()).isEqualTo(1501L);

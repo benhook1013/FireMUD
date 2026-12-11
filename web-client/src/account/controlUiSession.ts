@@ -11,6 +11,10 @@ import {
   type ControlUiOwnerResponse,
 } from '../api/hostingFirstInvoice';
 
+// The Gateway caps the whole confirm/renew exchange at 60 s; leave bounded
+// time for delivery back to the browser without extending reads or sign-in.
+export const accountCheckoutPaymentTimeoutMs = 65_000;
+
 export interface ControlUiSessionView {
   readonly identity: string;
   readonly accountId: string;
@@ -368,11 +372,16 @@ export class ControlUiSessionStore {
       if (!isCurrent()) throw new ControlUiSessionError('SESSION_REPLACED');
     };
 
-    const deadline = performance.now() + accountControlUiLoginTimeoutMs;
+    const paymentWrite =
+      method === 'POST' && /\/(confirm|renew)$/i.test(target.pathname);
+    const timeout = paymentWrite
+      ? accountCheckoutPaymentTimeoutMs
+      : accountControlUiLoginTimeoutMs;
+    const deadline = performance.now() + timeout;
     const deadlineTimer = setTimeout(() => {
       deadlineExpired = true;
       controller.abort();
-    }, accountControlUiLoginTimeoutMs);
+    }, timeout);
     const assertWithinDeadline = () => {
       if (performance.now() >= deadline) {
         deadlineExpired = true;
@@ -701,16 +710,6 @@ export class ControlUiSessionStore {
         ? accountEmailKey(this.loginRecovery.email)
         : null);
     return key !== null && (!email || key === accountEmailKey(email));
-  }
-
-  discardExpiredLoginRecoveryIfEmailChanged(email: string): void {
-    if (
-      this.expiredLoginRecoveryEmailKey !== null &&
-      this.expiredLoginRecoveryEmailKey !== accountEmailKey(email)
-    ) {
-      this.expiredLoginRecoveryEmailKey = null;
-      this.emitChange();
-    }
   }
 
   /** Explicitly abandon any pending or retained sign-in from this browser. */

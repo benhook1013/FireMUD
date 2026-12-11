@@ -1446,32 +1446,41 @@ public class AccountServiceImpl implements AccountService {
       throw new IllegalStateException("Writable Account issuance transaction required");
     }
     Objects.requireNonNull(beforePrimaryCredentialVerification);
-    String normalizedSelector = EmailCanonicalization.normalize(selector);
-    var selected =
-        emailOnly
-            ? accountRepository.findByEmail(normalizedSelector)
-            : findAccountForAuthentication(selector);
-    if (selected.isEmpty()) {
-      beforePrimaryCredentialVerification.run();
-      if (emailOnly) {
-        verifyAbsentGameplayPrimaryCredential(secret);
-      }
-      throw invalidCredentials();
-    }
-    Account account;
+    GameplayCredentialVerificationWork work =
+        emailOnly ? new GameplayCredentialVerificationWork(secret) : null;
+    var admitted = new java.util.concurrent.atomic.AtomicBoolean();
+    Runnable admit =
+        () -> {
+          beforePrimaryCredentialVerification.run();
+          admitted.set(true);
+        };
+    PrimaryAuthentication result;
     try {
-      account =
-          lockSelectedAccountForPrimaryAuthentication(
-              selector, normalizedSelector, selected.orElseThrow(), emailOnly);
-    } catch (AuthenticationException denial) {
-      if (AuthenticationErrorCodes.INVALID_CREDENTIALS.equals(denial.getCode())) {
-        beforePrimaryCredentialVerification.run();
+      String normalizedSelector = EmailCanonicalization.normalize(selector);
+      var selected =
+          emailOnly
+              ? accountRepository.findByEmail(normalizedSelector)
+              : findAccountForAuthentication(selector);
+      if (selected.isEmpty()) {
+        admit.run();
+        throw invalidCredentials();
       }
-      throw denial;
+      Account account;
+      try {
+        account =
+            lockSelectedAccountForPrimaryAuthentication(
+                selector, normalizedSelector, selected.orElseThrow(), emailOnly);
+      } catch (AuthenticationException denial) {
+        if (AuthenticationErrorCodes.INVALID_CREDENTIALS.equals(denial.getCode())) {
+          admit.run();
+        }
+        throw denial;
+      }
+      result = authenticateAccountIdentity(account, secret, true, work, admit);
+    } finally {
+      // Rate/shield admission must precede both real and fallback work.
+      if (work != null && admitted.get()) work.complete();
     }
-    PrimaryAuthentication result =
-        authenticateAccountIdentity(
-            account, secret, true, null, beforePrimaryCredentialVerification);
     result.emailLoginChallenge().ifPresent(accountEmailLoginChallengeRepository::delete);
     UUID accountUuid = UUID.fromString(accountMapper.toDto(result.account()).id());
     return new ControlUiPrimaryIdentity(accountUuid);
@@ -1717,15 +1726,20 @@ public class AccountServiceImpl implements AccountService {
           "Each instance is confined to one synchronous credential-verification call; this counter is not shared")
   private final class GameplayCredentialVerificationWork {
     private final String secret;
-    private final String decoyVerifier;
+    private String decoyVerifier;
     private int completedVerifications;
 
     private GameplayCredentialVerificationWork(String secret) {
       this.secret = secret == null ? "" : secret;
-      this.decoyVerifier = gameplayDecoyPasswordVerifier();
+    }
+
+    private String decoyVerifier() {
+      if (decoyVerifier == null) decoyVerifier = gameplayDecoyPasswordVerifier();
+      return decoyVerifier;
     }
 
     private boolean verify(String verifier) {
+      decoyVerifier();
       try {
         return verifyPassword(secret, verifier);
       } finally {
@@ -1735,7 +1749,7 @@ public class AccountServiceImpl implements AccountService {
 
     private void complete() {
       while (completedVerifications < 2) {
-        verify(decoyVerifier);
+        verify(decoyVerifier());
       }
     }
   }

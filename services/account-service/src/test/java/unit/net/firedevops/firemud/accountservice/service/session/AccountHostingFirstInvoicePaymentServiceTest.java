@@ -1527,6 +1527,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     "registry_unavailable, true",
     "bearer_currentness_refused, true",
     "authority_unavailable, true",
+    "source_evidence_unavailable, true",
     "authorization, false",
     "authorization, true",
     "final_bearer_check, false",
@@ -1552,6 +1553,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         "verification_refused".equals(refusalPoint)
             || verificationUnavailable
             || "authority_unavailable".equals(refusalPoint)
+            || "source_evidence_unavailable".equals(refusalPoint)
             || registryUnavailable
             || bearerCurrentnessRefused;
     boolean beforeCallback = "before_callback".equals(refusalPoint) || preserveAfterNoSend;
@@ -1560,6 +1562,9 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           case "verification_refused" -> new VerificationException();
           case "verification_unavailable" -> new VerificationUnavailableException();
           case "authority_unavailable" -> mock(AccountAuthorityUnavailable.class);
+          case "source_evidence_unavailable" ->
+              new net.firedevops.firemud.accountservice.repository
+                  .AccountAuthoritySourceEvidenceRepository.SourceEvidenceUnavailableException();
           case "registry_unavailable" ->
               mock(AccountControlUiRegistryReader.RegistryUnavailableException.class);
           case "bearer_currentness_refused" ->
@@ -1620,6 +1625,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           "verification_unavailable",
           "registry_unavailable",
           "authority_unavailable",
+          "source_evidence_unavailable",
           "bearer_currentness_refused" -> {}
       case "final_bearer_check" ->
           org.mockito.Mockito.doNothing()

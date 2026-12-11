@@ -118,10 +118,8 @@ class AccountCredentialAbuseRedisIntegrationTest {
     try (var key = key();
         var connection = application.connect(ByteArrayCodec.INSTANCE);
         var inspector = admin.connect(ByteArrayCodec.INSTANCE)) {
-      var service = service(policy, key, connection);
-      var first =
-          inActiveWindow(policy, key, connection, inspector)
-              .admit(source("192.0.2.1"), "player@example.test");
+      var service = inActiveWindow(policy, key, connection, inspector);
+      var first = service.admit(source("192.0.2.1"), "player@example.test");
       assertThat(first.outcome()).isEqualTo(Outcome.ADMITTED);
       byte[] candidate = onlyCandidateKey(inspector);
       Long expiry = inspector.sync().pexpiretime(candidate);

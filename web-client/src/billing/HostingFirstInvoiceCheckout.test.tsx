@@ -378,6 +378,22 @@ describe('owner first-invoice checkout', () => {
     expect(stripe.handleNextAction).toHaveBeenCalledOnce();
   });
 
+  it('keeps the open Stripe prompt instruction alongside a failed status read', async () => {
+    const { client, stripe } = setup();
+    stripe.handleNextAction.mockReturnValue(new Promise(() => {}));
+    fireEvent.click(await consent());
+    await screen.findByText(/Complete the Stripe authentication prompt/);
+    client.read.mockRejectedValueOnce(new FirstInvoiceError(503));
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Check Account status' })
+    );
+    await screen.findByText(/The owner invoice is unavailable/);
+    expect(
+      screen.getByText(/Complete the Stripe authentication prompt/)
+    ).toBeTruthy();
+    expect(stripe.handleNextAction).toHaveBeenCalledOnce();
+  });
+
   it('distinguishes expiry from an authentication prompt already open', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     const { client, stripe } = setup();
@@ -1566,7 +1582,8 @@ describe('owner first-invoice checkout', () => {
     fireEvent.click(await consent());
     await waitFor(() => expect(client.reauthenticate).toHaveBeenCalledOnce());
     const readCount = client.read.mock.calls.length;
-    setCurrent({ ...retained, authorizationVersion: 3 });
+    const nextStatus = deferred<FirstInvoice>();
+    client.read.mockReturnValueOnce(nextStatus.promise);
     const check = screen.getByRole<HTMLButtonElement>('button', {
       name: 'Check Account status',
     });
@@ -1574,10 +1591,15 @@ describe('owner first-invoice checkout', () => {
     await waitFor(() =>
       expect(client.read).toHaveBeenCalledTimes(readCount + 1)
     );
-    await waitFor(() => expect(check.disabled).toBe(false));
     await act(async () => {
       proof.resolve({ evidenceId: '33333333-3333-4333-8333-333333333333' });
       await proof.promise;
+    });
+    expect(client.renew).not.toHaveBeenCalled();
+    setCurrent({ ...retained, authorizationVersion: 3 });
+    await act(async () => {
+      nextStatus.resolve({ ...retained, authorizationVersion: 3 });
+      await nextStatus.promise;
     });
     await screen.findByText(
       /Account status changed while authentication was in progress/
@@ -1646,6 +1668,14 @@ describe('owner first-invoice checkout', () => {
     await screen.findByText('in_existing');
     await screen.findByText(/resume only this same operation/);
     expect(client.confirm).toHaveBeenCalledOnce();
+    const original = client.confirm.mock.calls[0][2];
+    client.confirm.mockResolvedValueOnce({ status: 'processing' });
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Resume exact confirmation' })
+    );
+    await waitFor(() => expect(client.confirm).toHaveBeenCalledTimes(2));
+    expect(client.confirm.mock.calls[1][2]).toEqual(original);
+    expect(client.reauthenticate).toHaveBeenCalledOnce();
     expect(client.renew).not.toHaveBeenCalled();
     expect(stripe.handleNextAction).not.toHaveBeenCalled();
   });

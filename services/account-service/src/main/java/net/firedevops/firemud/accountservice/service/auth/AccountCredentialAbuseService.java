@@ -54,9 +54,11 @@ public final class AccountCredentialAbuseService {
               policy.expiryEpochMillis(window));
       long started = nanoTime.getAsLong();
       var signals = store.admit(policy, buckets, now);
+      Instant observedAt = clock.instant();
       if (signals == null
           || !signalWithinSkew(started, policy)
-          || !policy.isEffectiveAt(clock.instant())) return unavailable(policy);
+          || !policy.isEffectiveAt(observedAt)
+          || observedAt.toEpochMilli() >= buckets.expiryEpochMillis()) return unavailable(policy);
       Optional<Duration> retry = policy.retryAfter(signals);
       if (retry.isPresent()) return new Decision(Outcome.RETRY_LATER, retry.get(), null);
       return new Decision(Outcome.ADMITTED, null, new Permit(this, policy, buckets, started));

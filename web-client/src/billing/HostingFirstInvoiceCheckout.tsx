@@ -441,6 +441,21 @@ export default function HostingFirstInvoiceCheckout({
         setUnresolvedReauthentication(null);
         if (!active()) return;
       }
+      // Cached success is not current while the Account read is in flight.
+      if (queryClient.getQueryState(queryKey)?.fetchStatus === 'fetching') {
+        await query.refetch({ cancelRefetch: false });
+        if (!active() || attempt.current !== retained) return;
+      }
+      const paymentStatus = queryClient.getQueryState(queryKey);
+      if (
+        paymentStatus?.status !== 'success' ||
+        paymentStatus.fetchStatus !== 'idle'
+      ) {
+        setMessage(
+          'The Account status check did not finish successfully. Check status before resuming this confirmation. No new confirmation was sent.'
+        );
+        return;
+      }
       if (Date.now() >= Date.parse(latest.expiresAt)) {
         setAccepted(null);
         setMessage('The invoice expired. No new confirmation was sent.');
@@ -471,7 +486,6 @@ export default function HostingFirstInvoiceCheckout({
         observed?.confirmationRequestId === retained.requestId &&
         observed.authorizationVersion === handoffAuthorizationVersion;
       if (
-        queryClient.getQueryState(queryKey)?.status !== 'success' ||
         !observed ||
         observed.state !== 'AWAITING_PAYMENT' ||
         !sameCharge(observed, retained.invoice) ||
@@ -1053,8 +1067,7 @@ export default function HostingFirstInvoiceCheckout({
           </>
         )}
         {awaitingPayment &&
-          !query.isError &&
-          (stripeActionPending || message) && (
+          (stripeActionPending || (!query.isError && message)) && (
             <Typography role="status">
               {stripeActionPending
                 ? expired
@@ -1063,9 +1076,11 @@ export default function HostingFirstInvoiceCheckout({
                 : message}
             </Typography>
           )}
-        {query.isError && message && !committed && !canceled && (
-          <Typography role="status">{message}</Typography>
-        )}
+        {query.isError &&
+          !stripeActionPending &&
+          message &&
+          !committed &&
+          !canceled && <Typography role="status">{message}</Typography>}
         <Stack direction="row" spacing={1}>
           {(readOnlyRecovery ||
             canRetryExactReauthentication ||
