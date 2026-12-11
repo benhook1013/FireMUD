@@ -795,6 +795,23 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
             f.invoice.subscriptionId(),
             f.invoice.creationRequestId());
 
+    var intentLock = mock(Record.class);
+    when(intentLock.get(0, Boolean.class)).thenReturn(false, true);
+    when(f.dsl.fetchSingle(
+            "SELECT account_try_lock_first_invoice_intent(?, ?)",
+            f.invoice.paymentIntentId(),
+            f.invoice.livemode()))
+        .thenReturn(intentLock);
+
+    assertThatThrownBy(() ->
+            f.repository.requireReauthenticationEligible(f.invoice, f.invoice.ownerAccountId()))
+        .isExactlyInstanceOf(
+            AccountHostingFirstInvoicePaymentRepository.FreshReauthenticationInvoiceBusy.class);
+    verify(f.dsl, never()).fetchSingle(
+        "SELECT account_first_invoice_signed_success_retained(?, ?)",
+        f.invoice.paymentIntentId(),
+        f.invoice.livemode());
+
     f.repository.requireReauthenticationEligible(f.invoice, f.invoice.ownerAccountId());
     verify(f.dsl).fetchSingle("SELECT clock_timestamp()");
 

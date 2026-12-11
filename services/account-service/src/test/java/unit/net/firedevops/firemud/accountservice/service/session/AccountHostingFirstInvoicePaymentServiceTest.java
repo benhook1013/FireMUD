@@ -967,7 +967,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"payable", "settled", "exact replay", "renewal"})
+  @ValueSource(strings = {"payable", "settled", "busy", "exact replay", "renewal"})
   void typedBillingReauthenticationChecksCheckoutOnlyForFreshProof(String checkout)
       throws com.stripe.exception.StripeException {
     var invoice = signedCandidate().invoice();
@@ -1004,8 +1004,10 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           return evidence;
         });
     var refusal = new IllegalStateException("First invoice is no longer payable");
-    if ("settled".equals(checkout)) {
-      org.mockito.Mockito.doThrow(refusal)
+    var busy = mock(
+        AccountHostingFirstInvoicePaymentRepository.FreshReauthenticationInvoiceBusy.class);
+    if ("settled".equals(checkout) || "busy".equals(checkout)) {
+      org.mockito.Mockito.doThrow("busy".equals(checkout) ? busy : refusal)
           .when(payments)
           .requireReauthenticationEligible(invoice, invoice.ownerAccountId());
     }
@@ -1046,7 +1048,12 @@ class AccountHostingFirstInvoicePaymentServiceTest {
                 purpose,
                 "person@example.test",
                 "test-only-secret");
-    if ("settled".equals(checkout)) {
+    if ("busy".equals(checkout)) {
+      assertThatThrownBy(request::get)
+          .isExactlyInstanceOf(org.springframework.dao.CannotAcquireLockException.class)
+          .hasCause(busy);
+      verify(payments, never()).bindReauthenticationContext(any(), any(), any(), any());
+    } else if ("settled".equals(checkout)) {
       assertThatThrownBy(request::get).isSameAs(refusal);
       verify(payments, never()).bindReauthenticationContext(any(), any(), any(), any());
     } else {

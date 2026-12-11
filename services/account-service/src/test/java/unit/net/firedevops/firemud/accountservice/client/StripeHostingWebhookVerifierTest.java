@@ -137,8 +137,7 @@ class StripeHostingWebhookVerifierTest {
     return Stream.of(
         PAYLOAD.replace("\"livemode\":false", "\"livemode\":\"not-a-boolean\""),
         PAYLOAD.replace(
-            "\"created\":" + NOW.getEpochSecond(),
-            "\"created\":\"" + NOW.getEpochSecond() + "\""),
+            "\"created\":" + NOW.getEpochSecond(), "\"created\":\"" + NOW.getEpochSecond() + "\""),
         PAYLOAD.replace("\"api_version\":\"2025-02-24.acacia\"", "\"api_version\":15"),
         PAYLOAD.replace("\"type\":\"customer.subscription.updated\"", "\"type\":5"));
   }
