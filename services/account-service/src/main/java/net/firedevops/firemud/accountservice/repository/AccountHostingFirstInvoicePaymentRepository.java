@@ -324,6 +324,11 @@ public final class AccountHostingFirstInvoicePaymentRepository {
   }
 
   public AccountHostingFirstInvoicePayment requireOwner(UUID subscriptionId, UUID actor) {
+    return requireOwner(subscriptionId, actor, false);
+  }
+
+  private AccountHostingFirstInvoicePayment requireOwner(
+      UUID subscriptionId, UUID actor, boolean freshCheckoutProof) {
     transaction();
     var invoice = find(subscriptionId);
     if (invoice == null) throw refused();
@@ -334,7 +339,12 @@ public final class AccountHostingFirstInvoicePaymentRepository {
             subscriptionId,
             actor);
     if (!invoice.ownerAccountId().equals(actor) || row == null) throw refused();
-    intents.lockForLifecycle(invoice.creationRequestId(), row.get("row_version", Long.class));
+    long rowVersion = row.get("row_version", Long.class);
+    if (freshCheckoutProof) {
+      intents.lockForFreshCheckoutProof(invoice.creationRequestId(), rowVersion);
+    } else {
+      intents.lockForLifecycle(invoice.creationRequestId(), rowVersion);
+    }
     return invoice;
   }
 
@@ -343,7 +353,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       AccountHostingFirstInvoicePayment invoice, UUID actor) {
     transaction();
     Objects.requireNonNull(invoice);
-    var retained = requireOwner(invoice.subscriptionId(), actor);
+    var retained = requireOwner(invoice.subscriptionId(), actor, true);
     if (!retained.equals(invoice)) throw refused();
     // Owner binding already locks the subscription, fencing a first confirmation insert.
     // An existing confirmation uses the same row lock as signed-success retention.
@@ -1473,7 +1483,7 @@ public final class AccountHostingFirstInvoicePaymentRepository {
   public static final class FreshReauthenticationInvoiceBusy extends RuntimeException {
     private static final long serialVersionUID = 1L;
 
-    private FreshReauthenticationInvoiceBusy() {
+    FreshReauthenticationInvoiceBusy() {
       super("First-invoice billing proof is temporarily busy");
     }
   }

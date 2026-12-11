@@ -780,9 +780,81 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
         .isNull();
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"55P03", "57014"})
+  void freshCheckoutInstrumentReadPreservesBindingAndOnlyMapsLockRefusal(String sqlState) {
+    var f = new RenewalFixture();
+    UUID account = f.invoice.ownerAccountId();
+    UUID instrument = f.invoice.paymentInstrumentId();
+    String accountSql = "SELECT account_uuid FROM accounts WHERE account_uuid = ? FOR UPDATE";
+    String customerSql = "SELECT * FROM billing_customer WHERE account_uuid = ? FOR UPDATE";
+    String walletSql =
+        "SELECT * FROM payment_instrument WHERE account_uuid = ? AND instrument_uuid = ? FOR UPDATE";
+    doReturn(row(Map.of("account_uuid", account))).when(f.dsl).fetchOne(accountSql, account);
+    var timestamp = f.invoice.capturedAt().atOffset(ZoneOffset.UTC);
+    doReturn(
+            row(
+                Map.of(
+                    "account_uuid",
+                    account,
+                    "customer_provisioning_request_id",
+                    UUID.randomUUID(),
+                    "provider_idempotency_id",
+                    UUID.randomUUID(),
+                    "row_version",
+                    1L,
+                    "state",
+                    "UNCONFIRMED",
+                    "change_request_id",
+                    UUID.randomUUID(),
+                    "observation",
+                    "NONE",
+                    "created_at",
+                    timestamp,
+                    "updated_at",
+                    timestamp)))
+        .when(f.dsl)
+        .fetchOne(customerSql, account);
+    var synthetic =
+        new org.jooq.exception.DataAccessException(
+            "synthetic wallet read refusal", new java.sql.SQLException("fixture", sqlState));
+    org.mockito.Mockito.doThrow(synthetic)
+        .when(f.dsl)
+        .fetchOne(walletSql + " NOWAIT", account, instrument);
+    var wallet = new AccountPaymentInstrumentRepository(f.dsl);
+
+    var refusal = assertThatThrownBy(() -> wallet.findForFreshCheckoutProof(account, instrument));
+    if ("55P03".equals(sqlState)) {
+      refusal.isExactlyInstanceOf(
+          AccountHostingFirstInvoicePaymentRepository.FreshReauthenticationInvoiceBusy.class);
+    } else {
+      refusal.isSameAs(synthetic);
+    }
+    var order = org.mockito.Mockito.inOrder(f.dsl);
+    order.verify(f.dsl).fetchOne(accountSql, account);
+    order.verify(f.dsl).fetchOne(customerSql, account);
+    order.verify(f.dsl).fetchOne(walletSql + " NOWAIT", account, instrument);
+    verify(f.dsl, never()).fetchOne(walletSql, account, instrument);
+
+    doReturn((Record) null).when(f.dsl).fetchOne(walletSql, account, instrument);
+    wallet.findByOwnerForUpdate(account, instrument);
+    verify(f.dsl).fetchOne(walletSql, account, instrument);
+  }
+
   @Test
   void freshBillingProofRequiresTheOriginalReservedInstrument() {
     var f = new RenewalFixture();
+    doReturn(f.invoice).when(f.repository).find(f.invoice.subscriptionId());
+    doReturn(row(Map.of("row_version", 3L)))
+        .when(f.dsl)
+        .fetchOne(
+            "SELECT row_version FROM subscription WHERE subscription_id = ? AND account_uuid = ?"
+                + " AND superseded_at IS NULL",
+            f.invoice.subscriptionId(),
+            f.invoice.ownerAccountId());
+    org.mockito.Mockito.doCallRealMethod()
+        .when(f.repository)
+        .requireOwner(f.invoice.subscriptionId(), f.invoice.ownerAccountId());
     doReturn(
             row(
                 Map.of(
@@ -807,10 +879,11 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
             f.repository.requireReauthenticationEligible(f.invoice, f.invoice.ownerAccountId()))
         .isExactlyInstanceOf(
             AccountHostingFirstInvoicePaymentRepository.FreshReauthenticationInvoiceBusy.class);
-    verify(f.dsl, never()).fetchSingle(
-        "SELECT account_first_invoice_signed_success_retained(?, ?)",
-        f.invoice.paymentIntentId(),
-        f.invoice.livemode());
+    verify(f.dsl, never())
+        .fetchSingle(
+            "SELECT account_first_invoice_signed_success_retained(?, ?)",
+            f.invoice.paymentIntentId(),
+            f.invoice.livemode());
 
     f.repository.requireReauthenticationEligible(f.invoice, f.invoice.ownerAccountId());
     verify(f.dsl).fetchSingle("SELECT clock_timestamp()");
@@ -822,6 +895,9 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
         .hasMessage("Exact current first-invoice owner/payment evidence refused");
     assertThat(f.repository.requireOwner(f.invoice.subscriptionId(), f.invoice.ownerAccountId()))
         .isEqualTo(f.invoice);
+    verify(f.intents, org.mockito.Mockito.times(3))
+        .lockForFreshCheckoutProof(f.invoice.creationRequestId(), 3L);
+    verify(f.intents).lockForLifecycle(f.invoice.creationRequestId(), 3L);
     verify(f.dsl, never()).execute(anyString(), any(Object[].class));
   }
 
@@ -1148,9 +1224,9 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     when(f.evidence.issuedAt()).thenReturn(RenewalFixture.NOW.minusSeconds(115));
     assertThatThrownBy(f::renew).isInstanceOf(IllegalStateException.class);
     when(f.evidence.issuedAt()).thenReturn(RenewalFixture.NOW);
-    f.currentRowVersion = 4;
+    3L = 4;
     assertThatThrownBy(f::renew).isInstanceOf(IllegalStateException.class);
-    f.currentRowVersion = 3;
+    3L = 3;
     f.latestVersion = 2;
     assertThatThrownBy(f::renew).isInstanceOf(IllegalStateException.class);
     assertThat(f.authorizations).isEmpty();
@@ -1219,7 +1295,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                 f.invoice.ownerAccountId(),
                 f.originalId,
                 f.invoice.subscriptionId(),
-                f.currentRowVersion,
+                3L,
                 f.invoice.digest(),
                 f.evidence))
         .isExactlyInstanceOf(AccountHostingFirstInvoicePaymentRepository.BillingTimeExpired.class);
