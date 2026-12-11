@@ -1,6 +1,8 @@
 package net.firedevops.firemud.accountservice.service.impl;
 
+import com.google.protobuf.Any;
 import io.grpc.Status;
+import io.grpc.protobuf.StatusProto;
 import io.grpc.stub.StreamObserver;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -17,6 +19,7 @@ import net.firedevops.firemud.accountservice.service.session.AccountControlUiReg
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationException;
+import net.firedevops.firemud.shared.v1.ErrorDetail;
 
 /** Exact Gateway workload receiving. Primary authentication and issuance remain Account-owned. */
 public final class AccountControlUiAuthenticationGrpcService
@@ -39,10 +42,11 @@ public final class AccountControlUiAuthenticationGrpcService
   public void authLogin(AuthLoginRequest wire, StreamObserver<AuthLoginResponse> response) {
     var peer = GrpcPeerIdentity.current();
     if (peer == null || !gatewayPeer.equals(peer.uri())) {
-      response.onError(
-          Status.PERMISSION_DENIED
-              .withDescription("Authenticated Gateway workload required")
-              .asRuntimeException());
+      fail(
+          response,
+          Status.PERMISSION_DENIED,
+          "AUTH_WORKLOAD_REFUSED",
+          "Authenticated Gateway workload required");
       return;
     }
     AccountControlUiAuthenticationGrpcCodec.Request request;
@@ -58,10 +62,11 @@ public final class AccountControlUiAuthenticationGrpcService
               request.callerContextId(),
               request.sourceContext());
     } catch (IllegalArgumentException invalid) {
-      response.onError(
-          Status.INVALID_ARGUMENT
-              .withDescription("Invalid Account login request")
-              .asRuntimeException());
+      fail(
+          response,
+          Status.INVALID_ARGUMENT,
+          "AUTH_INVALID_REQUEST",
+          "Invalid Account login request");
       return;
     }
     try (var credential = issuance.issueAccount(signInRequest)) {
@@ -87,15 +92,25 @@ public final class AccountControlUiAuthenticationGrpcService
       response.onNext(AccountControlUiAuthenticationGrpcCodec.toResponse(request, null));
       response.onCompleted();
     } catch (AccountControlUiIssuanceService.IdempotencyConflictException conflict) {
-      response.onError(
-          Status.ALREADY_EXISTS
-              .withDescription("Account login request conflicts")
-              .asRuntimeException());
+      fail(
+          response,
+          Status.ALREADY_EXISTS,
+          "AUTH_REQUEST_CONFLICT",
+          "Account login request conflicts");
     } catch (RuntimeException unavailable) {
-      response.onError(
-          Status.UNAVAILABLE
-              .withDescription("Account login authority unavailable")
-              .asRuntimeException());
+      fail(response, Status.UNAVAILABLE, "AUTH_UNAVAILABLE", "Account login authority unavailable");
     }
+  }
+
+  private static void fail(
+      StreamObserver<AuthLoginResponse> response, Status status, String code, String message) {
+    response.onError(
+        StatusProto.toStatusRuntimeException(
+            com.google.rpc.Status.newBuilder()
+                .setCode(status.getCode().value())
+                .setMessage(message)
+                .addDetails(
+                    Any.pack(ErrorDetail.newBuilder().setCode(code).setMessage(message).build()))
+                .build()));
   }
 }

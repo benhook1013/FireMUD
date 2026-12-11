@@ -76,8 +76,7 @@ public final class AccountHostingFirstInvoiceController {
         || binding.expectedAuthorizationVersion() < 0
         || binding.invoiceExpiresAt() == null
         || binding.authorizationPurpose() == null) {
-      throw new ResponseStatusException(
-          HttpStatus.BAD_REQUEST, "Explicit invoice binding required");
+      throw new IllegalArgumentException("Explicit invoice binding required");
     }
     requireAcceptedTupleDigest(binding.acceptedTupleDigest());
     return noStore(
@@ -106,8 +105,7 @@ public final class AccountHostingFirstInvoiceController {
       throws StripeException {
     String token = bearer(transport, authorization);
     if (!request.acceptCharge())
-      throw new ResponseStatusException(
-          HttpStatus.BAD_REQUEST, "Explicit exact charge consent required");
+      throw new IllegalArgumentException("Explicit exact charge consent required");
     if (request.reauthenticationEvidenceId() == null) {
       throw new IllegalArgumentException("Explicit reauthentication evidence ID required");
     }
@@ -136,12 +134,10 @@ public final class AccountHostingFirstInvoiceController {
       throws StripeException {
     String token = bearer(transport, authorization);
     if (request.expectedAuthorizationVersion() == null) {
-      throw new ResponseStatusException(
-          HttpStatus.BAD_REQUEST, "Explicit authorization version required");
+      throw new IllegalArgumentException("Explicit authorization version required");
     }
     if (!request.acceptCharge())
-      throw new ResponseStatusException(
-          HttpStatus.BAD_REQUEST, "Explicit exact charge consent required");
+      throw new IllegalArgumentException("Explicit exact charge consent required");
     if (request.reauthenticationEvidenceId() == null) {
       throw new IllegalArgumentException("Explicit reauthentication evidence ID required");
     }

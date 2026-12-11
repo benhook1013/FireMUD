@@ -19,7 +19,8 @@ public class AccountCheckoutReceivingProperties {
   private int responseTimeoutMs = 5_000;
   // Confirmation can make an invoice read, intent read and a confirmation
   // request, each with a five-second Account transport budget.
-  private int confirmationResponseTimeoutMs = 20_000;
+  // Completion can include three sequential provider calls at up to 7 s each.
+  private int confirmationResponseTimeoutMs = 25_000;
   private int rateLimitDecisionTimeoutMs = 2_000;
 
   /** Rejects any enabled configuration that cannot establish a verified HTTPS upstream. */
