@@ -400,11 +400,17 @@ public final class AccountHostingFirstInvoicePaymentService {
         actors.withCurrentAccount(
             bearer,
             actor -> {
-              reauthentication.requireCurrentBillingEvidenceLocked(
-                  prepared.reauthenticationEvidenceId(),
-                  actor.accountId(),
-                  prepared.authorizationRequestId());
-              return payments.readDispatch(prepared, actor.accountId());
+              try {
+                reauthentication.requireCurrentBillingEvidenceLocked(
+                    prepared.reauthenticationEvidenceId(),
+                    actor.accountId(),
+                    prepared.authorizationRequestId());
+                return payments.readDispatch(prepared, actor.accountId());
+              } catch (AccountRecentReauthenticationService.BillingProofExpired
+                  | AccountHostingFirstInvoicePaymentRepository.HandoffExpired expired) {
+                requireCurrentCheckoutBearer(actor);
+                throw expired;
+              }
             });
     outsideSql();
     // The provider callback may translate a same-claim billing refusal into a

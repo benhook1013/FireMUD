@@ -2,7 +2,6 @@ package unit.net.firedevops.firemud.accountservice.service.session;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -111,8 +110,8 @@ class AccountControlUiPrimaryAuthenticationTest {
     assertThatThrownBy(
             () -> primary.authenticateControlUiPrimaryIdentity(account.getEmail(), "wrong-secret"))
         .isInstanceOf(RuntimeException.class);
-    verify(challenges, never()).consumeUnexpired(same(otp), any());
-    when(challenges.consumeUnexpired(same(otp), any())).thenReturn(true);
+    verify(challenges, never()).consumeUnexpired(same(otp));
+    when(challenges.consumeUnexpired(same(otp))).thenReturn(true);
     when(mapper.toDto(account))
         .thenReturn(
             new AccountDto(
@@ -126,7 +125,7 @@ class AccountControlUiPrimaryAuthenticationTest {
                 .authenticateControlUiPrimaryIdentity(account.getEmail(), "test-only-otp")
                 .accountId())
         .isEqualTo(account.getAccountUuid());
-    verify(challenges).consumeUnexpired(same(otp), any());
+    verify(challenges).consumeUnexpired(same(otp));
     verify(challenges, never()).delete(otp);
   }
 

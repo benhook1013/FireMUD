@@ -41,6 +41,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -664,7 +665,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     }
 
     public void loseNextConfirmationResponse() {
-      transport.loseNextConfirmationResponse = true;
+      transport.loseNextConfirmationResponse.set(true);
     }
 
     public String lastConfirmationIdempotencyKey() {
@@ -1161,7 +1162,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     private final AtomicInteger confirmations = new AtomicInteger();
     private String confirmationIdempotencyKey;
     private volatile String confirmationStatus = "succeeded";
-    private boolean loseNextConfirmationResponse;
+    private final AtomicBoolean loseNextConfirmationResponse = new AtomicBoolean();
     private String lastConfirmationIdempotencyKey;
     private final AtomicReference<String> confirmedSuccessPayload = new AtomicReference<>();
 
@@ -1326,8 +1327,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
         if ("succeeded".equals(status)) {
           retainProviderSuccess(json);
         }
-        if (loseNextConfirmationResponse) {
-          loseNextConfirmationResponse = false;
+        if (loseNextConfirmationResponse.getAndSet(false)) {
           throw new com.stripe.exception.ApiConnectionException(
               "Controlled accepted confirmation response was lost");
         }

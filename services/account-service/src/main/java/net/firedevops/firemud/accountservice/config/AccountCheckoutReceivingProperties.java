@@ -58,10 +58,17 @@ public record AccountCheckoutReceivingProperties(
     if (custody.startsWith(signer) || signer.startsWith(custody)) return true;
     try {
       // Resolved paths can still be different aliases for the same mounted directory.
-      return Files.isSameFile(custody, signer);
+      return sameDirectoryInAncestors(custody, signer) || sameDirectoryInAncestors(signer, custody);
     } catch (IOException | SecurityException unavailable) {
       throw new IllegalArgumentException("Protected Account source root identity is unavailable");
     }
+  }
+
+  private static boolean sameDirectoryInAncestors(Path root, Path leaf) throws IOException {
+    for (Path candidate = leaf; candidate != null; candidate = candidate.getParent()) {
+      if (Files.isSameFile(root, candidate)) return true;
+    }
+    return false;
   }
 
   private static Path requirePath(Path path) {

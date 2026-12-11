@@ -1440,8 +1440,7 @@ public class AccountServiceImpl implements AccountService {
       result = authenticateAccountIdentity(account, secret, true, work);
       var challenge = result.emailLoginChallenge();
       if (challenge.isPresent()
-          && !accountEmailLoginChallengeRepository.consumeUnexpired(
-              challenge.orElseThrow(), LocalDateTime.now())
+          && !accountEmailLoginChallengeRepository.consumeUnexpired(challenge.orElseThrow())
           && (!allowsPassword(account)
               || !(work == null
                   ? verifyPassword(secret, account.getPasswordHash())
