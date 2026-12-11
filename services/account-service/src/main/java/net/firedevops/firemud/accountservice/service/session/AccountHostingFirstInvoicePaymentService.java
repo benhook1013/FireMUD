@@ -494,6 +494,11 @@ public final class AccountHostingFirstInvoicePaymentService {
       // An evidence refusal may follow read-only provider I/O and proves nothing about a send.
       requireCurrentCheckoutBearer(bearer);
       throw refusal;
+    } catch (StripeException providerFailure) {
+      // Dispatch may already have run. Keep its claim held; rechecking authority does not prove no
+      // send.
+      requireCurrentCheckoutBearer(bearer);
+      throw providerFailure;
     } catch (StripeHostingFirstInvoicePaymentClient.ProviderResultExpired expired) {
       // The provider response is already observed. Never retain a no-send marker or retry.
       actors.withCurrentAccount(
