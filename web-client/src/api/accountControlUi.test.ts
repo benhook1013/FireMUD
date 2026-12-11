@@ -145,6 +145,23 @@ describe('account control-ui login transport', () => {
     expect((error as Error).message).not.toContain('primary-secret');
   });
 
+  it('keeps one login request open through the Gateway admission and reply budget', async () => {
+    vi.useFakeTimers();
+    let resolveFetch!: (value: Response) => void;
+    const fetchImpl = vi.fn<typeof fetch>().mockReturnValue(
+      new Promise<Response>((resolve) => {
+        resolveFetch = resolve;
+      })
+    );
+    const api = createAccountControlUiApi(origin, fetchImpl, () => now);
+    const result = api.login(loginRequest);
+    await vi.advanceTimersByTimeAsync(39_000);
+    expect(fetchImpl.mock.calls[0][1]?.signal?.aborted).toBe(false);
+    resolveFetch(successfulLogin());
+    await expect(result).resolves.toMatchObject({ accountId });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
   it('times out stalled fetch and discards a late successful response', async () => {
     vi.useFakeTimers();
     let resolveFetch!: (response: Response) => void;

@@ -53,7 +53,8 @@ export function validControlUiLoginCredentials(
 }
 
 const maxLoginResponseBytes = 32 * 1024;
-export const accountControlUiLoginTimeoutMs = 10_000;
+// Gateway allows 30 s for admission, 5 s for the body and 5 s for AuthLogin.
+export const accountControlUiLoginTimeoutMs = 45_000;
 export const maxControlUiSessionLifetimeMs = 24 * 60 * 60 * 1000;
 
 function requireSecureOrigin(value: string): URL {

@@ -12,8 +12,10 @@ import {
 
 // Gateway caps total owner exchanges at 60 s including connection setup.
 // Leave a small delivery allowance; public sign-in has its own deadline.
-export const accountCheckoutOwnerTimeoutMs = 65_000;
-export const accountCheckoutPaymentTimeoutMs = 65_000;
+// Gateway allows 30 s for admission, 5 s for a POST body and up to 60 s
+// for the Account exchange. Allow another 5 s for browser delivery.
+export const accountCheckoutOwnerTimeoutMs = 100_000;
+export const accountCheckoutPaymentTimeoutMs = 100_000;
 
 export interface ControlUiSessionView {
   readonly identity: string;

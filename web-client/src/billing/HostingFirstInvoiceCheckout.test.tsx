@@ -1382,6 +1382,66 @@ describe('owner first-invoice checkout', () => {
     }
   );
 
+  it.each([false, true])(
+    'shows a payment rate-limit refusal while closed (earlier uncertain: %s)',
+    async (priorUnresolved) => {
+      const { client } = setup();
+      if (priorUnresolved) {
+        client.confirm.mockRejectedValueOnce(new FirstInvoiceError(0));
+        fireEvent.click(await consent());
+        await screen.findByText(/The result is unknown/);
+      }
+      let refuse!: (error: FirstInvoiceError) => void;
+      client.confirm.mockReturnValueOnce(
+        new Promise((_, reject) => {
+          refuse = reject;
+        })
+      );
+      fireEvent.click(
+        priorUnresolved
+          ? screen.getByRole('button', { name: /Resume exact confirmation/ })
+          : await consent()
+      );
+      const expectedCalls = priorUnresolved ? 2 : 1;
+      await waitFor(() =>
+        expect(client.confirm).toHaveBeenCalledTimes(expectedCalls)
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Close checkout' }));
+      await act(async () => refuse(new FirstInvoiceError(429)));
+      await screen.findByText(
+        priorUnresolved
+          ? /Too many payment requests.*earlier confirmation is still unresolved/
+          : /Too many payment requests.*This request did not reach Account/
+      );
+      expect(client.confirm).toHaveBeenCalledTimes(expectedCalls);
+      expect(client.renew).not.toHaveBeenCalled();
+    }
+  );
+
+  it('observes Account once after an ambiguous open-checkout reply at invoice expiry', async () => {
+    const now = vi.spyOn(Date, 'now');
+    const { client, setCurrent, stripe } = setup();
+    let loseReply!: (error: FirstInvoiceError) => void;
+    client.confirm.mockReturnValueOnce(
+      new Promise((_, reject) => {
+        loseReply = reject;
+      })
+    );
+    fireEvent.click(await consent());
+    await waitFor(() => expect(client.confirm).toHaveBeenCalledOnce());
+    const priorReads = client.read.mock.calls.length;
+    now.mockReturnValue(Date.parse(initial.expiresAt));
+    setCurrent({ ...initial, state: 'COMMITTED' });
+    await act(async () => loseReply(new FirstInvoiceError(0)));
+    await screen.findByText(
+      /Account confirmed and committed this first-invoice payment/
+    );
+    expect(client.read).toHaveBeenCalledTimes(priorReads + 1);
+    expect(client.confirm).toHaveBeenCalledOnce();
+    expect(client.renew).not.toHaveBeenCalled();
+    expect(stripe.handleNextAction).not.toHaveBeenCalled();
+  });
+
   it('close after dispatch does not imply cancellation, and resumes the same operation', async () => {
     const { client, stripe } = setup();
     const reply = deferred<{ status: string; clientSecret: string | null }>();

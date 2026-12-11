@@ -253,7 +253,9 @@ describe('App-owned first-invoice route', () => {
   });
 
   it('explains a naturally expired local session without implying payment cancellation', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'],
+    });
     const { api, sessionStore } = setupApp();
     await act(async () => {
       await sessionStore.signIn(api, {
@@ -264,7 +266,11 @@ describe('App-owned first-invoice route', () => {
     expect(
       screen.getByRole('heading', { name: 'Hosting checkout' })
     ).toBeTruthy();
-    await act(async () => vi.advanceTimersByTime(60 * 60 * 1000));
+    await act(async () => vi.advanceTimersByTime(298_999));
+    expect(
+      screen.getByRole('heading', { name: 'Hosting checkout' })
+    ).toBeTruthy();
+    await act(async () => vi.advanceTimersByTime(1));
     expect(
       screen.getByText(
         'Your Account session expired. Sign in again to check Account status.'
