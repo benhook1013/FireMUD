@@ -914,6 +914,7 @@ describe('App-owned first-invoice route', () => {
     await act(async () => {
       vi.advanceTimersByTime(60_000);
       fireEvent.change(email, { target: { value: 'other@example.com' } });
+      fireEvent.change(email, { target: { value: 'o' } });
       fireEvent.change(email, { target: { value: 'owner@example.com' } });
     });
     expect(secret.value).toBe('');

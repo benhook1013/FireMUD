@@ -560,7 +560,6 @@ function AccountLoginForm({
                 setSecret('');
               }
             }
-            sessionStore.discardExpiredLoginRecoveryIfEmailChanged(nextEmail);
             if (
               nextEmail.trim() !== email.trim() &&
               (sessionStore.canRetrySignIn(email.trim()) || sameRequestRecovery)
