@@ -991,6 +991,19 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
   }
 
   @Test
+  void expiredInvoiceRefusesBeforeCreatingAnOriginalCommandClaim() {
+    var f = new RenewalFixture();
+    var actor = f.invoice.ownerAccountId();
+    var dispatch = f.repository.readDispatch(f.renew(), actor);
+    when(f.clock.instant()).thenReturn(f.invoice.expiresAt());
+
+    assertThatThrownBy(
+            () -> f.repository.claimCommand(dispatch, actor, COMMAND_BUDGET, TEST_BEARER_EXPIRY))
+        .isExactlyInstanceOf(AccountHostingFirstInvoicePaymentRepository.HandoffExpired.class);
+    assertThat(f.commandClaimed).isFalse();
+  }
+
+  @Test
   void finalAuthorizationRequiresBearerHeadroomWithoutReleasingTheOriginalClaim() {
     var f = new RenewalFixture();
     var actor = f.invoice.ownerAccountId();
