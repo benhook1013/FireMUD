@@ -168,7 +168,7 @@ class AccountControlUiIssuancePostgresIntegrationTest {
     var primary = mock(AccountServiceImpl.class);
     var cryptography = mock(AccountControlUiResponseCryptography.class);
     when(cryptography.requestDigest(anyString(), any(byte[].class))).thenReturn("a".repeat(64));
-    var service = replayService(c, primary, cryptography);
+    var service = replayService(c, c.operations, primary, cryptography);
     var request =
         new AccountControlUiIssuanceService.Request(
             original.requestId,
@@ -283,7 +283,22 @@ class AccountControlUiIssuancePostgresIntegrationTest {
     var primary = mock(AccountServiceImpl.class);
     var cryptography = mock(AccountControlUiResponseCryptography.class);
     when(cryptography.requestDigest(anyString(), any(byte[].class))).thenReturn("a".repeat(64));
-    var service = replayService(c, primary, cryptography);
+    var replayOperations =
+        new AccountControlUiIssuanceRepository(c.dsl) {
+          @Override
+          void lockReplayRequest(UUID requestId) {
+            try {
+              super.lockReplayRequest(requestId);
+            } catch (DataAccessException failure) {
+              // Only this pre-credential acquisition is safe to retry after transaction rollback.
+              if ("55P03".equals(failure.sqlState())) {
+                throw new ReplayLockAcquisitionTimedOut(failure);
+              }
+              throw failure;
+            }
+          }
+        };
+    var service = replayService(c, replayOperations, primary, cryptography);
     var request =
         new AccountControlUiIssuanceService.Request(
             original.requestId,
@@ -301,10 +316,7 @@ class AccountControlUiIssuancePostgresIntegrationTest {
               try (var peer = AccountControlUiOwnerSourcesFixture.withPeer(original.caller)) {
                 if (!start.await(10, TimeUnit.SECONDS))
                   throw new AssertionError("Replay start timed out");
-                assertThatThrownBy(
-                        () -> service.issue(request, mock(CapturedEnvironmentBoundary.class)))
-                    .isInstanceOf(
-                        AccountControlUiIssuanceService.IdempotencyConflictException.class);
+                requireReplayCredentialConflict(service, request);
               }
               return null;
             }));
@@ -324,6 +336,32 @@ class AccountControlUiIssuancePostgresIntegrationTest {
         .isEqualTo(issuanceBefore);
   }
 
+  private static void requireReplayCredentialConflict(
+      AccountControlUiIssuanceService service, AccountControlUiIssuanceService.Request request) {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    while (true) {
+      try {
+        service.issue(request, mock(CapturedEnvironmentBoundary.class));
+        throw new AssertionError("Expected the replay request to end in a credential conflict");
+      } catch (AccountControlUiIssuanceService.IdempotencyConflictException expected) {
+        return;
+      } catch (ReplayLockAcquisitionTimedOut contention) {
+        // TransactionTemplate has already rolled back. A rollback failure cannot reach this catch.
+        if (System.nanoTime() - deadline >= 0) {
+          throw new AssertionError("Replay lock acquisition retry budget expired", contention);
+        }
+      }
+    }
+  }
+
+  private static final class ReplayLockAcquisitionTimedOut extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+
+    private ReplayLockAcquisitionTimedOut(DataAccessException failure) {
+      super(failure);
+    }
+  }
+
   private static java.util.Map<String, Object> issuanceRow(Context c, UUID requestId) {
     return Objects.requireNonNull(
             c.dsl.fetchOne(
@@ -333,10 +371,13 @@ class AccountControlUiIssuancePostgresIntegrationTest {
   }
 
   private static AccountControlUiIssuanceService replayService(
-      Context c, AccountServiceImpl primary, AccountControlUiResponseCryptography cryptography) {
+      Context c,
+      AccountControlUiIssuanceRepository operations,
+      AccountServiceImpl primary,
+      AccountControlUiResponseCryptography cryptography) {
     return new AccountControlUiIssuanceService(
         primary,
-        c.operations,
+        operations,
         mock(AccountControlUiAuthority.class),
         mock(DraftAuthorizationFenceRepository.class),
         mock(AccountControlUiSignerOwner.class),
