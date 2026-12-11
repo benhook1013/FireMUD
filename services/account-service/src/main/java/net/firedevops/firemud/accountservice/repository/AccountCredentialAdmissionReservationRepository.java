@@ -100,9 +100,10 @@ public final class AccountCredentialAdmissionReservationRepository {
   /**
    * A known failure may switch its exact HELD reservation to a distinct settler. A later
    * independent claimant may take over an expired row, but never one physically locked by active
-   * verification. Neither path may modify the retained facts or the original Redis window.
+   * verification. Only a transition from HELD authorizes sending the failure update. A prior
+   * SETTLING row only authorizes read-only expiry qualification. Neither changes retained facts.
    */
-  public Facts claimSettlement(
+  public SettlementClaim claimSettlement(
       Generation generation,
       String candidate,
       UUID heldToken,
@@ -116,35 +117,42 @@ public final class AccountCredentialAdmissionReservationRepository {
     var row =
         heldToken == null
             ? dsl.fetchOne(
-                "SELECT lease_token FROM "
+                "SELECT lease_token,state FROM "
                     + CLAIM_TABLE
                     + " WHERE candidate_key=? AND NOT ("
                     + LIVE
                     + ") FOR UPDATE NOWAIT",
                 candidate)
             : dsl.fetchOne(
-                "SELECT lease_token FROM "
+                "SELECT lease_token,state FROM "
                     + CLAIM_TABLE
                     + " WHERE candidate_key=? AND lease_token=? AND state='HELD' FOR UPDATE NOWAIT",
                 candidate,
                 heldToken);
     if (row == null) return null;
+    String priorState = row.get(1, String.class);
+    boolean firstSend = "HELD".equals(priorState);
+    if (!firstSend && !"SETTLING".equals(priorState)) return null;
     var result =
         dsl.fetchOne(
             "UPDATE "
                 + CLAIM_TABLE
                 + " SET lease_token=?, state='SETTLING',"
                 + " lease_until=clock_timestamp() + (? * interval '1 millisecond')"
-                + " WHERE candidate_key=? AND lease_token=?"
+                + " WHERE candidate_key=? AND lease_token=? AND state=?"
                 + " RETURNING window_start_ms,bucket_expiry_ms,settlement_facts",
             settler,
             settlementMillis,
             candidate,
-            row.get(0, UUID.class));
+            row.get(0, UUID.class),
+            priorState);
     return result == null
         ? null
-        : new Facts(
-            result.get(0, Long.class), result.get(1, Long.class), result.get(2, String.class));
+        : new SettlementClaim(
+            candidate,
+            new Facts(
+                result.get(0, Long.class), result.get(1, Long.class), result.get(2, String.class)),
+            firstSend);
   }
 
   /**
@@ -166,8 +174,7 @@ public final class AccountCredentialAdmissionReservationRepository {
                 + ") ORDER BY lease_until, slot LIMIT 1 FOR UPDATE SKIP LOCKED");
     if (oldest == null) return null;
     String candidate = oldest.get(0, String.class);
-    Facts facts = claimSettlement(generation, candidate, null, settler, settlementMillis);
-    return facts == null ? null : new SettlementClaim(candidate, facts);
+    return claimSettlement(generation, candidate, null, settler, settlementMillis);
   }
 
   /** Safe only for exact known outcomes that did not create a failure obligation. */
@@ -293,7 +300,7 @@ public final class AccountCredentialAdmissionReservationRepository {
     }
   }
 
-  public record SettlementClaim(String opaqueCandidate, Facts facts) {
+  public record SettlementClaim(String opaqueCandidate, Facts facts, boolean firstSend) {
     @Override
     public String toString() {
       return "CredentialAdmissionSettlementClaim[redacted]";

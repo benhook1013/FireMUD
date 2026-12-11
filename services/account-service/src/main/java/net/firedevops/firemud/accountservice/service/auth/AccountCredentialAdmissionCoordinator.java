@@ -123,7 +123,8 @@ public final class AccountCredentialAdmissionCoordinator {
                   admission.token,
                   settler,
                   admission.budgetMillis));
-      if (claimed == null) throw AccountCredentialAbuseRefusal.unavailable();
+      if (claimed == null || !claimed.firstSend())
+        throw AccountCredentialAbuseRefusal.unavailable();
       var result = abuse.recordFailure(admission.permit);
       if (result == null
           || result.outcome() != Outcome.FAILURE_RECORDED
@@ -137,19 +138,17 @@ public final class AccountCredentialAdmissionCoordinator {
 
   private boolean resolveOneDebt(Generation generation, String requested, long budgetMillis) {
     UUID settler = UUID.randomUUID();
-    var requestedFacts =
+    var claim =
         transaction.execute(unused ->
             repository.claimSettlement(generation, requested, null, settler, budgetMillis));
-    String candidate = requested;
-    Facts facts = requestedFacts;
-    if (facts == null) {
-      var oldest =
+    if (claim == null) {
+      claim =
           transaction.execute(
               unused -> repository.claimOldestExpired(generation, settler, budgetMillis));
-      if (oldest == null) return false;
-      candidate = oldest.opaqueCandidate();
-      facts = oldest.facts();
     }
+    if (claim == null) return false;
+    String candidate = claim.opaqueCandidate();
+    Facts facts = claim.facts();
     var exact = AccountCredentialAbuseSettlement.decode(facts.settlementJson());
     if (!exact.opaqueCandidate().equals(candidate)
         || !exact.scope().equals(generation.scope())
@@ -157,14 +156,16 @@ public final class AccountCredentialAdmissionCoordinator {
         || exact.windowMillis() != generation.windowMillis()
         || exact.windowStartMillis() != facts.windowStartMillis()
         || exact.buckets().expiryEpochMillis() != facts.bucketExpiryMillis()) return false;
-    if (retained.settle(exact)) return releaseSettled(generation, candidate, settler);
+    // An expired SETTLING lease never proves the previous send did not happen.
+    if (claim.firstSend() && retained.settle(exact)) {
+      return releaseSettled(generation, candidate, settler);
+    }
     var window = abuse.observeRetainedWindow(exact);
     if (window.isEmpty() || window.getAsLong() < facts.bucketExpiryMillis()) return false;
-    String selectedCandidate = candidate;
     return Boolean.TRUE.equals(
         transaction.execute(unused ->
             repository.releaseWithVerifiedWindow(
-                generation, selectedCandidate, settler, window.getAsLong())));
+                generation, candidate, settler, window.getAsLong())));
   }
 
   private boolean claim(
@@ -198,7 +199,7 @@ public final class AccountCredentialAdmissionCoordinator {
 
   @FunctionalInterface
   public interface RetainedFailureSettlement {
-    /** True only for acknowledged accounting or proven expired, non-reenterable window. */
+    /** One allowed attempt; false does not authorize another send. */
     boolean settle(AccountCredentialAbuseSettlement facts);
   }
 

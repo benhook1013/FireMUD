@@ -38,6 +38,7 @@ import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsServi
 import net.firedevops.firemud.accountservice.repository.AccountCredentialAdmissionReservationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountCredentialAdmissionReservationRepository.Facts;
 import net.firedevops.firemud.accountservice.repository.AccountCredentialAdmissionReservationRepository.Generation;
+import net.firedevops.firemud.accountservice.repository.AccountCredentialAdmissionReservationRepository.SettlementClaim;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbusePolicy;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbusePolicySource;
@@ -191,15 +192,15 @@ class AccountControlUiIssuancePostgresIntegrationTest {
                 unused -> repository.tryClaim(generation, candidate, held, 8_000, facts)))
         .isTrue();
     assertThat(
-            tx.<Facts>execute(unused ->
+            tx.<SettlementClaim>execute(unused ->
                 repository.claimSettlement(generation, candidate, held, firstSettler, 8_000)))
-        .isEqualTo(facts);
+        .isEqualTo(new SettlementClaim(candidate, facts, true));
     assertThat(
             tx.<Boolean>execute(
                 unused -> repository.releaseKnownNonFailure(generation, candidate, held)))
         .isFalse();
     assertThat(
-            tx.<Facts>execute(unused ->
+            tx.<SettlementClaim>execute(unused ->
                 repository.claimSettlement(generation, candidate, null, secondSettler, 8_000)))
         .isNull();
     c.dsl.execute(
@@ -207,16 +208,17 @@ class AccountControlUiIssuancePostgresIntegrationTest {
             + " SET lease_until=clock_timestamp()-interval '1 second' WHERE lease_token=?",
         firstSettler);
     assertThat(
-            tx.<Facts>execute(unused ->
+            tx.<SettlementClaim>execute(unused ->
                 repository.claimSettlement(generation, candidate, null, secondSettler, 8_000)))
-        .isEqualTo(facts);
+        .isEqualTo(new SettlementClaim(candidate, facts, false));
     assertThat(
             tx.<Boolean>execute(
                 unused -> repository.releaseSettled(generation, candidate, firstSettler)))
         .isFalse();
     assertThat(
-            tx.<Boolean>execute(
-                unused -> repository.releaseSettled(generation, candidate, secondSettler)))
+            tx.<Boolean>execute(unused ->
+                repository.releaseWithVerifiedWindow(
+                    generation, candidate, secondSettler, 120_000)))
         .isTrue();
   }
 
@@ -273,7 +275,7 @@ class AccountControlUiIssuancePostgresIntegrationTest {
         } while (!expired && System.nanoTime() < deadline);
         assertThat(expired).isTrue();
         assertThatThrownBy(() ->
-                tx.<Facts>execute(unused ->
+                tx.<SettlementClaim>execute(unused ->
                     repository.claimSettlement(generation, candidate, null, settler, 8_000)))
             .isInstanceOfSatisfying(
                 DataAccessException.class, e -> assertThat(e.sqlState()).isEqualTo("55P03"));
@@ -283,9 +285,9 @@ class AccountControlUiIssuancePostgresIntegrationTest {
       verifier.get(3, TimeUnit.SECONDS);
     }
     assertThat(
-            tx.<Facts>execute(
+            tx.<SettlementClaim>execute(
                 unused -> repository.claimSettlement(generation, candidate, null, settler, 8_000)))
-        .isEqualTo(facts);
+        .isEqualTo(new SettlementClaim(candidate, facts, true));
     assertThat(
             tx.<Boolean>execute(
                 unused -> repository.lockForVerification(generation, candidate, held)))
@@ -415,10 +417,10 @@ class AccountControlUiIssuancePostgresIntegrationTest {
         tx.<Boolean>execute(
             unused -> repository.tryClaim(generation, candidate, held, 8_000, facts));
     assertThat(claimed).isTrue();
-    Facts retained =
-        tx.<Facts>execute(
+    SettlementClaim retained =
+        tx.<SettlementClaim>execute(
             unused -> repository.claimSettlement(generation, candidate, held, settler, 8_000));
-    assertThat(retained).isEqualTo(facts);
+    assertThat(retained).isEqualTo(new SettlementClaim(candidate, facts, true));
     Boolean overlapping =
         tx.<Boolean>execute(
             unused -> repository.releaseWithVerifiedWindow(generation, candidate, settler, 60_000));
