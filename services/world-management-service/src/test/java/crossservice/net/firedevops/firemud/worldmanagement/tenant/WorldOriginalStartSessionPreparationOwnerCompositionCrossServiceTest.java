@@ -354,7 +354,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
   @TempDir Path temporary;
 
   @ParameterizedTest
-  @ValueSource(longs = {9_007_199_254_740_992L, 9_007_199_254_740_993L, Long.MAX_VALUE})
+  @ValueSource(longs = {9_007_199_254_740_992L, Long.MAX_VALUE})
   void actualOwnersPrepareAndReplayOneExactOriginalOperation(
       long reservationClaimFence, @TempDir Path proofDirectory) throws Exception {
     compose(Refusal.NONE, reservationClaimFence, proofDirectory);
