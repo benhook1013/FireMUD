@@ -163,8 +163,9 @@ public final class AccountCheckoutHttpClient {
     }
 
     URI target = accountBaseUri.resolve(accountPath);
-    boolean confirmation = isConfirmationRoute(method, accountPath);
-    int responseBudget = confirmation ? confirmationResponseTimeoutMs : responseTimeoutMs;
+    // Both completion routes may perform multiple bounded owner-side provider reads.
+    boolean completion = webhook || isConfirmationRoute(method, accountPath);
+    int responseBudget = completion ? confirmationResponseTimeoutMs : responseTimeoutMs;
     Duration totalTimeout =
         Duration.ofMillis(
             Math.min(TOTAL_TIMEOUT_CEILING.toMillis(), (long) connectTimeoutMs + responseBudget));
@@ -173,7 +174,7 @@ public final class AccountCheckoutHttpClient {
             .method(method)
             .uri(target)
             .httpRequest(request -> {
-              if (confirmation) {
+              if (completion) {
                 HttpClientRequest nativeRequest = request.getNativeRequest();
                 nativeRequest.responseTimeout(Duration.ofMillis(responseBudget));
               }

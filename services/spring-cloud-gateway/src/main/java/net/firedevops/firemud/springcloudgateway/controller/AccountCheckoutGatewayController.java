@@ -176,7 +176,11 @@ public final class AccountCheckoutGatewayController {
   public Mono<ResponseEntity<byte[]>> getFirstInvoice(
       @PathVariable String subscriptionId, ServerWebExchange exchange) {
     if (!HttpMethod.GET.equals(exchange.getRequest().getMethod())) {
-      return Mono.just(jsonResponse(HttpStatus.METHOD_NOT_ALLOWED, errorJson("ERROR")));
+      var response = jsonResponse(HttpStatus.METHOD_NOT_ALLOWED, errorJson("ERROR"));
+      var headers = new HttpHeaders();
+      headers.putAll(response.getHeaders());
+      headers.setAllow(java.util.Set.of(HttpMethod.GET));
+      return Mono.just(new ResponseEntity<>(response.getBody(), headers, response.getStatusCode()));
     }
     UUID subscription = fullUuidOrNull(subscriptionId);
     if (!isSecureRequest(exchange) || hasQuery(exchange) || subscription == null) {

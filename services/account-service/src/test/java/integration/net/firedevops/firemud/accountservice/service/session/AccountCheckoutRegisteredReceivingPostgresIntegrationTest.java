@@ -380,7 +380,7 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         assertThat(successEvent.path("created").asLong())
             .isGreaterThan(consentedAt.toEpochSecond());
         String eventId = successEvent.path("id").asText();
-        String inboxSql = "SELECT raw_payload FROM stripe_event_inbox WHERE provider_event_id = ?";
+        String inboxSql = "SELECT 1 FROM stripe_event_inbox WHERE provider_event_id = ?";
         assertThat(receiving.rawWebhook(unsignedBytes, success.signature()).statusCode())
             .isEqualTo(400);
         assertThat(source.dsl.fetchOne(inboxSql, eventId)).isNull();
