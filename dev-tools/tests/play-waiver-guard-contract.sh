@@ -37,7 +37,7 @@ gate, = (s for s in workflow["jobs"]["smoke-gate"]["steps"] if s.get("name") == 
 if set(workflow["jobs"]["smoke-gate"]["needs"]) != {"changes", "image-meta", "pr-local-smoke", "pr-controller-smoke"}:
     raise SystemExit("Smoke Gate must directly need changes, image-meta and both smoke jobs")
 # The enforcement runs whenever the gate executes for a runtime-scoped change.
-assert gate["if"] == "${{ steps.smoke_gate_context.outputs.execute == 'true' && needs.changes.outputs.run_smoke_full == 'true' }}", gate["if"]
+assert gate["if"] == "${{ needs.changes.result == 'success' && needs.changes.outputs.run_smoke_full == 'true' }}", gate["if"]
 assert str(gate.get("continue-on-error", "false")).lower() == "false"
 assert gate["env"] == {
     "IMAGE_META_RESULT": "${{ needs.image-meta.result }}",
