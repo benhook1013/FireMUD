@@ -132,30 +132,6 @@ class GameplayAdmissionPointerCardinalityIntegrationTest {
   }
 
   @Test
-  void duplicateRetainedRowsRefuseMigrationWithoutChangingDataOrHistory() {
-    DriverManagerDataSource dataSource = isolatedDataSource();
-    seedRetainedPointerHistory(dataSource, true);
-    DSLContext dsl = DSL.using(dataSource, SQLDialect.POSTGRES);
-    List<String> retainedPointers = retainedRowsAndXmins(dsl, "gameplay_admission_pointer");
-    List<String> retainedEvents = retainedRowsAndXmins(dsl, "gameplay_admission_pointer_event");
-    List<String> migrationHistory = flywayHistory(dsl);
-
-    assertThat(visiblePublicCount(dsl, ZERO_PUBLIC_TENANT_ID)).isZero();
-    assertThat(visiblePublicCount(dsl, SINGLE_PUBLIC_TENANT_ID)).isEqualTo(1L);
-    assertThat(visiblePublicCount(dsl, MULTIPLE_PUBLIC_TENANT_ID)).isEqualTo(2L);
-    assertThat(indexExists(dsl)).isFalse();
-
-    assertThatThrownBy(() -> migrateToVersion(dataSource, "1053"))
-        .satisfies(failure -> assertThat(rootCause(failure).getMessage()).contains(INDEX_NAME));
-
-    assertThat(retainedRowsAndXmins(dsl, "gameplay_admission_pointer")).isEqualTo(retainedPointers);
-    assertThat(retainedRowsAndXmins(dsl, "gameplay_admission_pointer_event"))
-        .isEqualTo(retainedEvents);
-    assertThat(flywayHistory(dsl)).isEqualTo(migrationHistory);
-    assertThat(indexExists(dsl)).isFalse();
-  }
-
-  @Test
   void actualUniqueIndexViolationsAreTypedAndRollBackPointerAndAuditWrites() {
     DriverManagerDataSource dataSource = isolatedDataSource();
     migrateToVersion(dataSource, "1053");

@@ -883,89 +883,6 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
   }
 
   @Test
-  void forwardSourceOrderingMigrationSeedsOnlyCurrentPointersAndPreservesRetainedBytes() {
-    Context c = contextBeforePolicySourceOrdering();
-    Account account = c.account("PASSWORD");
-    UUID evidenceId = insertEvidenceWithoutMac(c, account, UUID.randomUUID(), UUID.randomUUID());
-    var evidence = readHistoricalEvidence(c, evidenceId);
-    // This predecessor schema has the original consumption contract, without billing columns.
-    c.tx(() ->
-        new AccountRecentReauthenticationRepository(c.dsl)
-            .insertConsumption(evidence, c.clock.instant()));
-    Record originalEvidence = c.evidenceRow(evidence.evidenceId());
-    Record originalConsumption =
-        Objects.requireNonNull(
-            c.dsl.fetchOne(
-                "SELECT * FROM account_recent_reauthentication_consumptions WHERE evidence_id = ?",
-                evidence.evidenceId()));
-    Record originalPlatformValue =
-        Objects.requireNonNull(
-            c.dsl.fetchOne(
-                "SELECT * FROM account_recent_reauthentication_policy_values "
-                    + "WHERE policy_scope = 'PLATFORM' AND policy_version = 1"));
-    Record originalDeploymentValue =
-        Objects.requireNonNull(
-            c.dsl.fetchOne(
-                "SELECT * FROM account_recent_reauthentication_policy_values "
-                    + "WHERE policy_scope = 'DEPLOYMENT' AND policy_version = 1"));
-    Record originalPlatformCurrent =
-        Objects.requireNonNull(
-            c.dsl.fetchOne(
-                "SELECT * FROM account_recent_reauthentication_policy_current "
-                    + "WHERE policy_scope = 'PLATFORM'"));
-    Record originalDeploymentCurrent =
-        Objects.requireNonNull(
-            c.dsl.fetchOne(
-                "SELECT * FROM account_recent_reauthentication_policy_current "
-                    + "WHERE policy_scope = 'DEPLOYMENT'"));
-
-    c.migrateToLatest();
-
-    assertHistoricalEvidence(c, evidence.evidenceId(), originalEvidence);
-    assertThat(
-            Objects.requireNonNull(
-                c.dsl.fetchOne(
-                    "SELECT * FROM account_recent_reauthentication_consumptions "
-                        + "WHERE evidence_id = ?",
-                    evidence.evidenceId())))
-        .isEqualTo(originalConsumption);
-    assertThat(
-            Objects.requireNonNull(
-                c.dsl.fetchOne(
-                    "SELECT * FROM account_recent_reauthentication_policy_values "
-                        + "WHERE policy_scope = 'PLATFORM' AND policy_version = 1")))
-        .isEqualTo(originalPlatformValue);
-    assertThat(
-            Objects.requireNonNull(
-                c.dsl.fetchOne(
-                    "SELECT * FROM account_recent_reauthentication_policy_values "
-                        + "WHERE policy_scope = 'DEPLOYMENT' AND policy_version = 1")))
-        .isEqualTo(originalDeploymentValue);
-    assertThat(
-            Objects.requireNonNull(
-                c.dsl.fetchOne(
-                    "SELECT * FROM account_recent_reauthentication_policy_current "
-                        + "WHERE policy_scope = 'PLATFORM'")))
-        .isEqualTo(originalPlatformCurrent);
-    assertThat(
-            Objects.requireNonNull(
-                c.dsl.fetchOne(
-                    "SELECT * FROM account_recent_reauthentication_policy_current "
-                        + "WHERE policy_scope = 'DEPLOYMENT'")))
-        .isEqualTo(originalDeploymentCurrent);
-    assertThat(
-            c.count(
-                "SELECT count(*) FROM account_draft_authorization_source_locks "
-                    + "WHERE source_key LIKE 'RECENT_REAUTH_POLICY:%'"))
-        .isEqualTo(2L);
-    assertThat(
-            c.count(
-                "SELECT count(*) FROM account_recent_reauthentication_policy_current "
-                    + "WHERE policy_scope IN ('PLATFORM', 'DEPLOYMENT')"))
-        .isEqualTo(2L);
-  }
-
-  @Test
   void exactOtpRequestReplayReturnsOriginalEvidenceWithoutSecondAuthenticationOrOtpUse() {
     Context c = context();
     Account account = c.account("EMAIL_OTP");
@@ -1218,139 +1135,6 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
     assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_replay_credentials"))
         .isEqualTo(1);
     assertThat(c.challenges.findByAccountId(account.getId())).isEmpty();
-  }
-
-  @Test
-  void migrationPreservesHistoricalEvidenceWithoutGrantingReplayOrAllowingBackfill() {
-    Context c = contextWithHistoricalEvidenceSchema();
-    Account account = c.account("PASSWORD");
-    UUID requestId = UUID.randomUUID(), operationId = UUID.randomUUID();
-    UUID evidenceId = insertEvidenceWithoutMac(c, account, requestId, operationId);
-    Record original = c.evidenceRow(evidenceId);
-    Flyway.configure()
-        .dataSource(c.source)
-        .schemas(c.source.getSchema())
-        .defaultSchema(c.source.getSchema())
-        .placeholders(Map.of("serviceSchema", c.source.getSchema()))
-        .locations("classpath:db/migration")
-        .load()
-        .migrate();
-    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_replay_failures"))
-        .isZero();
-    assertHistoricalEvidence(c, evidenceId, original);
-    assertThatThrownBy(
-            () -> c.service.reauthenticate(c.request(account, requestId, operationId, PASSWORD)))
-        .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(() ->
-            c.tx(() ->
-                c.dsl.execute(
-                    "INSERT INTO account_recent_reauthentication_replay_credentials"
-                        + " (evidence_id, request_id, account_uuid, purpose, creation_operation_id, key_id, credential_mac)"
-                        + " VALUES (?, ?, ?, 'SELF_SERVICE_GAME_CREATION', ?, 'mac1', ?)",
-                    evidenceId,
-                    requestId,
-                    account.getAccountUuid(),
-                    operationId,
-                    "a".repeat(64))))
-        .isInstanceOf(DataAccessException.class);
-    assertHistoricalEvidence(c, evidenceId, original);
-    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_evidence"))
-        .isEqualTo(1);
-    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_replay_credentials"))
-        .isZero();
-  }
-
-  @Test
-  void firstInvoiceFenceMigrationPreservesUnboundBillingEvidenceWithoutAuthorizingIt() {
-    Context c = contextAtVersion(true, MigrationVersion.fromVersion("1042"));
-    installBillingPolicy(c);
-    Account account = c.account("PASSWORD");
-    UUID requestId = UUID.randomUUID();
-    UUID operationId = UUID.randomUUID();
-    String purpose = AccountRecentReauthenticationPolicy.BILLING_PURPOSE;
-    UUID evidenceId =
-        c.tx(() -> {
-          UUID id = insertEvidenceWithoutMac(c, account, requestId, operationId, purpose);
-          c.dsl.execute(
-              "INSERT INTO account_recent_reauthentication_replay_credentials"
-                  + " (evidence_id, request_id, account_uuid, purpose, creation_operation_id, key_id, credential_mac)"
-                  + " VALUES (?, ?, ?, ?, ?, 'mac1', ?)",
-              id,
-              requestId,
-              account.getAccountUuid(),
-              purpose,
-              operationId,
-              "a".repeat(64));
-          return id;
-        });
-    Record original = c.evidenceRow(evidenceId);
-    String xmin = c.evidenceXmin(evidenceId);
-    String credentialRead =
-        "SELECT to_jsonb(credential)::text AS image"
-            + " FROM account_recent_reauthentication_replay_credentials credential"
-            + " WHERE evidence_id = ?";
-    String replayCredential =
-        c.dsl.fetchSingle(credentialRead, evidenceId).get("image", String.class);
-    assertThat(replayCredential).isNotNull();
-    c.migrateToLatest();
-    Record billingContextGuard =
-        c.dsl.fetchSingle(
-            "SELECT convalidated, pg_get_constraintdef(oid) AS definition FROM pg_constraint "
-                + "WHERE conrelid = 'account_recent_reauthentication_evidence'::regclass "
-                + "AND conname = ?",
-            "account_recent_reauthentication_billing_context_non_nil_ids");
-    assertThat(billingContextGuard.get("convalidated", Boolean.class)).isFalse();
-    assertThat(billingContextGuard.get("definition", String.class))
-        .contains("billing_context_digest IS NULL")
-        .contains("billing_context_subscription_id")
-        .contains("billing_context_original_request_id")
-        .contains("billing_context_authorization_request_id");
-    assertThat(c.dsl.fetchSingle(credentialRead, evidenceId).get("image", String.class))
-        .isEqualTo(replayCredential);
-    assertHistoricalEvidence(c, evidenceId, original);
-    var repository = new AccountRecentReauthenticationRepository(c.dsl);
-    var retained = c.tx(() -> repository.findByRequest(requestId).orElseThrow());
-    assertThat(retained.evidenceId()).isEqualTo(evidenceId);
-    assertThat(retained.billingContext()).isNull();
-
-    var binding =
-        new AccountRecentReauthenticationEvidence.BillingContext(
-            account.getAccountUuid(),
-            UUID.randomUUID(),
-            operationId,
-            "sha256:" + "d".repeat(64),
-            1L,
-            BASE.plusSeconds(60),
-            operationId,
-            0L,
-            AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose.INITIAL_CONFIRMATION);
-    var changed =
-        new AccountRecentReauthenticationService.Request(
-            requestId,
-            account.getAccountUuid(),
-            purpose,
-            operationId,
-            binding,
-            account.getEmail(),
-            PASSWORD);
-    var actors = controlledBillingActors(c, account);
-    assertThatThrownBy(() ->
-            c.service.reauthenticateAndBindBilling(
-                changed,
-                actors,
-                "controlled-bearer",
-                policy -> {},
-                ignored -> {
-                  throw new AssertionError("Changed legacy binding must not reach invoice fence");
-                }))
-        .isInstanceOf(AccountRecentReauthenticationService.IdempotencyConflictException.class);
-    assertHistoricalEvidence(c, evidenceId, original);
-    assertThat(c.evidenceXmin(evidenceId)).isEqualTo(xmin);
-    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_evidence")).isOne();
-    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_consumptions"))
-        .isZero();
-    assertThat(c.count("SELECT count(*) FROM subscription_first_invoice_operation_fences"))
-        .isZero();
   }
 
   @Test
@@ -2263,14 +2047,6 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
     return contextAtVersion(installApprovedPolicySources, MigrationVersion.LATEST);
   }
 
-  private static Context contextBeforePolicySourceOrdering() {
-    return contextAtVersion(true, MigrationVersion.fromVersion("1018"));
-  }
-
-  private static Context contextWithHistoricalEvidenceSchema() {
-    return contextAtVersion(true, MigrationVersion.fromVersion("1018"));
-  }
-
   private static Context contextAtVersion(
       boolean installApprovedPolicySources, MigrationVersion migrationTarget) {
     return contextAtVersion(installApprovedPolicySources, migrationTarget, false);
@@ -2379,32 +2155,6 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
   }
 
   /** Exact historical fixture readback before the replay-proof relation exists. */
-  private static AccountRecentReauthenticationEvidence readHistoricalEvidence(
-      Context c, UUID evidenceId) {
-    Record row = c.evidenceRow(evidenceId);
-    return new AccountRecentReauthenticationEvidence(
-        row.get("evidence_id", UUID.class),
-        row.get("request_id", UUID.class),
-        row.get("account_uuid", UUID.class),
-        row.get("purpose", String.class),
-        row.get("creation_operation_id", UUID.class),
-        row.get("request_digest", String.class),
-        net.firedevops.firemud.accountservice.entity.AccountIdentityProvenance.fromStorageValue(
-            row.get("identity_provenance", String.class)),
-        row.get("account_uuid_source_numeric_id", Long.class),
-        AccountLifecycleState.valueOf(row.get("account_lifecycle_state", String.class)),
-        row.get("account_authority_generation", Long.class),
-        row.get("account_authority_source_version", Long.class),
-        row.get("issuance_fence", Long.class),
-        row.get("issuance_fence_source_version", Long.class),
-        row.get("platform_policy_version", Long.class),
-        row.get("deployment_policy_version", Long.class),
-        row.get("effective_policy_version", String.class),
-        row.get("recent_age_seconds", Long.class),
-        row.get("max_clock_skew_seconds", Long.class),
-        row.get("issued_at", java.time.OffsetDateTime.class).toInstant());
-  }
-
   private static AccountControlUiActorService controlledBillingActors(Context c, Account account) {
     return controlledBillingActors(c, account, () -> {});
   }

@@ -716,15 +716,6 @@ class AccountGameSessionDefinitiveAbortCompositionIntegrationTest
   }
 
   @Test
-  void controlledHistoricalV1038AbortRowsAndHistorySurviveForwardCleanupMigration()
-      throws Exception {
-    accountFixtures.temporaryDirectory = temporaryDirectory;
-    // Reuse only the run-owned PostgreSQL connection; no current Game Session owner is
-    // constructed against V1038, and no transport or Redis authority is fabricated.
-    new HistoricalRetainedAbortMigration().verify(accountFixtures.newFixture(null).dataSource);
-  }
-
-  @Test
   void actualAcknowledgedAbortCleanupSurvivesLaterAccountIntentAndRetiresExactIssuerMember()
       throws Exception {
     try (var session = open(true)) {

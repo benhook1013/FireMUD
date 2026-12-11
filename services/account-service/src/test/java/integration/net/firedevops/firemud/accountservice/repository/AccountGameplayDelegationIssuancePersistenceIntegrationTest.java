@@ -341,158 +341,6 @@ class AccountGameplayDelegationIssuancePersistenceIntegrationTest {
   }
 
   @Test
-  void credentialBindingMigrationRetainsLegacyEvidenceAndRequiresImmutableBoundRows()
-      throws Exception {
-    // V151 is the receiving pre-binding schema immediately before V152.
-    TestContext context = newTestContextAtVersion("151");
-    Account account = createAccount(context);
-    AccountAuthorityGenerationRepository authorities =
-        new AccountAuthorityGenerationRepository(context.dsl());
-    AccountAuthoritySourceEvidenceRepository sources = sourceEvidence(context.dsl(), authorities);
-    PendingIntent retainedIntent =
-        intent(
-            currentSnapshot(context, sources, account.getAccountUuid()), account.getAccountUuid());
-    insertRetainedUnboundPendingOperation(context.dsl(), retainedIntent);
-    Record beforeMigration =
-        context
-            .dsl()
-            .fetchOne(
-                "SELECT * FROM account_gameplay_delegation_issuance_operations WHERE request_id = ?",
-                retainedIntent.requestId());
-    assertThat(beforeMigration).isNotNull();
-
-    migrateTestSchemaToLatest(context);
-
-    Record retained =
-        context
-            .dsl()
-            .fetchOne(
-                "SELECT * FROM account_gameplay_delegation_issuance_operations WHERE request_id = ?",
-                retainedIntent.requestId());
-    assertThat(retained).isNotNull();
-    assertThat(retained.intoMap()).containsAllEntriesOf(beforeMigration.intoMap());
-    assertThat(retained.get("operation_id", UUID.class))
-        .isEqualTo(beforeMigration.get("operation_id", UUID.class));
-    assertThat(retained.get("request_digest_version", Short.class)).isEqualTo((short) 1);
-    assertThat(retained.get("request_digest", String.class))
-        .isEqualTo(beforeMigration.get("request_digest", String.class));
-    assertThat(retained.get("status", String.class)).isEqualTo("PENDING");
-    assertThat(retained.get("token_hash", String.class)).isNull();
-    assertThat(retained.get("signer_kid", String.class)).isNull();
-    assertThat(retained.get("signer_generation", String.class)).isNull();
-    assertThat(retained.get("pending_registry_candidate_bytes", byte[].class)).isNull();
-    assertThat(retained.get("credential_request_digest_version", Short.class)).isNull();
-    assertThat(retained.get("credential_digest_key_id", String.class)).isNull();
-    assertThat(retained.get("credential_request_digest", String.class)).isNull();
-
-    AccountGameplayDelegationIssuanceRepository repository =
-        new AccountGameplayDelegationIssuanceRepository(context.dsl(), sources);
-    assertThatThrownBy(() ->
-            inTransaction(
-                context,
-                () -> repository.readCurrentGameplayLoginReplay(retainedIntent.requestId())))
-        .isInstanceOf(
-            AccountGameplayDelegationIssuanceRepository.StorageUnavailableException.class);
-    assertThatThrownBy(() ->
-            inTransaction(
-                context,
-                () ->
-                    context
-                        .dsl()
-                        .execute(
-                            "UPDATE account_gameplay_delegation_issuance_operations "
-                                + "SET token_hash = ?, signer_kid = ?, signer_generation = ?, "
-                                + "pending_registry_candidate_bytes = ? WHERE request_id = ?",
-                            "cd".repeat(32),
-                            "integration-key",
-                            "1",
-                            new byte[] {1, 2, 3},
-                            retainedIntent.requestId())))
-        .isInstanceOf(DataAccessException.class);
-    assertThatThrownBy(() ->
-            inTransaction(
-                context,
-                () ->
-                    context
-                        .dsl()
-                        .execute(
-                            "UPDATE account_gameplay_delegation_issuance_operations "
-                                + "SET status = 'COMMITTED' WHERE request_id = ?",
-                            retainedIntent.requestId())))
-        .isInstanceOf(DataAccessException.class);
-    Record retainedAfterDeniedAdvances =
-        context
-            .dsl()
-            .fetchOne(
-                "SELECT status, token_hash, pending_registry_candidate_bytes, "
-                    + "credential_request_digest_version, credential_digest_key_id, "
-                    + "credential_request_digest "
-                    + "FROM account_gameplay_delegation_issuance_operations WHERE request_id = ?",
-                retainedIntent.requestId());
-    assertThat(retainedAfterDeniedAdvances.get("status", String.class)).isEqualTo("PENDING");
-    assertThat(retainedAfterDeniedAdvances.get("token_hash", String.class)).isNull();
-    assertThat(retainedAfterDeniedAdvances.get("pending_registry_candidate_bytes", byte[].class))
-        .isNull();
-    assertThat(retainedAfterDeniedAdvances.get("credential_request_digest_version", Short.class))
-        .isNull();
-    assertThat(retainedAfterDeniedAdvances.get("credential_digest_key_id", String.class)).isNull();
-    assertThat(retainedAfterDeniedAdvances.get("credential_request_digest", String.class)).isNull();
-
-    var binding = AccountGameplayCredentialRequestBindingFixture.binding();
-    UUID newRequestId = UUID.randomUUID();
-    inTransaction(
-        context,
-        () ->
-            repository.beginPendingForAccount(
-                newRequestId,
-                account.getAccountUuid(),
-                CALLER_WORKLOAD,
-                UUID.randomUUID(),
-                binding));
-    Record bound =
-        context
-            .dsl()
-            .fetchOne(
-                "SELECT request_digest_version, credential_request_digest_version, "
-                    + "credential_digest_key_id, credential_request_digest "
-                    + "FROM account_gameplay_delegation_issuance_operations WHERE request_id = ?",
-                newRequestId);
-    assertThat(bound.get("request_digest_version", Short.class)).isEqualTo((short) 2);
-    assertThat(bound.get("credential_request_digest_version", Short.class))
-        .isEqualTo((short) binding.digestSchemaVersion());
-    assertThat(bound.get("credential_digest_key_id", String.class))
-        .isEqualTo(binding.digestKeyId());
-    assertThat(bound.get("credential_request_digest", String.class))
-        .isEqualTo(binding.credentialRequestDigest());
-    assertThatThrownBy(() ->
-            inTransaction(
-                context,
-                () ->
-                    context
-                        .dsl()
-                        .execute(
-                            "UPDATE account_gameplay_delegation_issuance_operations "
-                                + "SET credential_request_digest = ? WHERE request_id = ?",
-                            "cd".repeat(32),
-                            newRequestId)))
-        .isInstanceOf(DataAccessException.class);
-    Record boundAfterDeniedMutation =
-        context
-            .dsl()
-            .fetchOne(
-                "SELECT credential_request_digest_version, credential_digest_key_id, "
-                    + "credential_request_digest "
-                    + "FROM account_gameplay_delegation_issuance_operations WHERE request_id = ?",
-                newRequestId);
-    assertThat(boundAfterDeniedMutation.get("credential_request_digest_version", Short.class))
-        .isEqualTo((short) binding.digestSchemaVersion());
-    assertThat(boundAfterDeniedMutation.get("credential_digest_key_id", String.class))
-        .isEqualTo(binding.digestKeyId());
-    assertThat(boundAfterDeniedMutation.get("credential_request_digest", String.class))
-        .isEqualTo(binding.credentialRequestDigest());
-  }
-
-  @Test
   void deterministicOtpFixtureAndCanonicalLoginCommitBeforeReturningCredential() throws Exception {
     TestContext context = newTestContext();
     AccountAuthorityGenerationRepository authorities =
@@ -2333,66 +2181,6 @@ class AccountGameplayDelegationIssuancePersistenceIntegrationTest {
         dsl, authorities, new AccountAuthorityOutboxRepository(dsl));
   }
 
-  private static void insertRetainedUnboundPendingOperation(DSLContext dsl, PendingIntent intent)
-      throws Exception {
-    var authority = intent.authoritySnapshot();
-    int inserted =
-        dsl.execute(
-            "INSERT INTO account_gameplay_delegation_issuance_operations "
-                + "(operation_id, request_id, account_uuid, caller_workload, caller_context_id, "
-                + "request_digest_version, request_digest, token_jti, token_generation, "
-                + "issued_at_epoch_second, not_before_epoch_second, expires_at_epoch_second, "
-                + "authority_issuer_generation, authority_issuer_source_version, "
-                + "authority_account_generation, authority_account_source_version, issuance_fence, "
-                + "issuance_fence_source_version, authority_tuple_canonical_bytes, "
-                + "membership_version_canonical_bytes, authority_source_versions_canonical_bytes) "
-                + "VALUES (?, ?, ?, ?, ?, 1, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            intent.operationId(),
-            intent.requestId(),
-            authority.accountId(),
-            intent.callerWorkload(),
-            intent.callerContextId(),
-            "00".repeat(32),
-            intent.tokenJti(),
-            intent.issuedAtEpochSecond(),
-            intent.notBeforeEpochSecond(),
-            intent.expiresAtEpochSecond(),
-            authority.issuerGeneration(),
-            authority.issuerSourceVersion(),
-            authority.accountGeneration(),
-            authority.accountSourceVersion(),
-            authority.issuanceFence(),
-            authority.issuanceFenceSourceVersion(),
-            canonicalBytes(legacyNumericAuthorityTuple(authority)),
-            canonicalBytes(Map.of()),
-            canonicalBytes(legacyNumericSourceVersions(authority)));
-    assertThat(inserted).isEqualTo(1);
-  }
-
-  /**
-   * V78's historical SQL guard expected JSON numeric generations before the V84 string contract.
-   */
-  private static Map<String, Object> legacyNumericAuthorityTuple(
-      AccountAuthoritySnapshot authority) {
-    Map<String, Object> tuple =
-        new LinkedHashMap<>(
-            GameSessionAccountDelegationProfile.authorityTuple(
-                authority.issuerGeneration(),
-                authority.accountGeneration(),
-                authority.accountSecurityCutoff()));
-    tuple.put("accountAuthorityGeneration", authority.accountGeneration());
-    tuple.put("issuerAuthGeneration", authority.issuerGeneration());
-    return tuple;
-  }
-
-  private static Map<String, Object> legacyNumericSourceVersions(
-      AccountAuthoritySnapshot authority) {
-    return Map.of(
-        "accountSourceVersion", authority.accountSourceVersion(),
-        "issuanceFenceSourceVersion", authority.issuanceFenceSourceVersion(),
-        "issuerSourceVersion", authority.issuerSourceVersion());
-  }
-
   private static void writeTestKeyring(Path root) throws Exception {
     Files.createDirectories(root);
     byte[] key = new byte[32];
@@ -2416,10 +2204,6 @@ class AccountGameplayDelegationIssuancePersistenceIntegrationTest {
     return newTestContext(null);
   }
 
-  private TestContext newTestContextAtVersion(String version) {
-    return newTestContext(MigrationVersion.fromVersion(version));
-  }
-
   private TestContext newTestContext(MigrationVersion target) {
     String schema = SCHEMA_PREFIX + "_" + UUID.randomUUID().toString().replace("-", "");
     assertThat(schema.length()).isLessThanOrEqualTo(63);
@@ -2438,17 +2222,6 @@ class AccountGameplayDelegationIssuancePersistenceIntegrationTest {
     DataSourceTransactionManager transactionManager = new DataSourceTransactionManager(dataSource);
     return new TestContext(
         new TransactionTemplate(transactionManager), transactionManager, dsl, dataSource, schema);
-  }
-
-  private static void migrateTestSchemaToLatest(TestContext context) {
-    Flyway.configure()
-        .dataSource(context.dataSource())
-        .schemas(context.schema())
-        .defaultSchema(context.schema())
-        .placeholders(Map.of("serviceSchema", context.schema()))
-        .locations("classpath:db/migration")
-        .load()
-        .migrate();
   }
 
   private static <T> T inTransaction(

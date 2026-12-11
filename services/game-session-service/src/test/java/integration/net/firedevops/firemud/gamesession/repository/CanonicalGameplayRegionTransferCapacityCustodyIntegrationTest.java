@@ -50,7 +50,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.postgresql.util.PSQLException;
 import org.testcontainers.containers.GenericContainer;
-import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
@@ -60,27 +59,23 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
     extends CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupport {
   @Container
-  static final PostgreSQLContainer<?> POSTGRES =
-      new PostgreSQLContainer<>(TestContainerImages.postgres());
-
-  @Container
   static final GenericContainer<?> REDIS =
       new GenericContainer<>(TestContainerImages.redis()).withExposedPorts(6379);
 
   private DSLContext boundedWorkerSql(TransferSqlProof proof) {
     var dataSource = new org.springframework.jdbc.datasource.DriverManagerDataSource();
     dataSource.setDriverClassName("org.postgresql.Driver");
-    String jdbcUrl = postgresContainer().getJdbcUrl();
-    String schema = proof.sql.fetchSingle("SELECT current_schema()").get(0, String.class);
-    dataSource.setUrl(
-        jdbcUrl
-            + (jdbcUrl.contains("?") ? "&" : "?")
-            + "currentSchema="
-            + schema
-            + "&socketTimeout=20");
-    dataSource.setUsername(postgresContainer().getUsername());
-    dataSource.setPassword(postgresContainer().getPassword());
+    var settings = proof.fixture.databaseSettings();
+    String jdbcUrl = settings.url();
+    dataSource.setUrl(jdbcUrl + (jdbcUrl.contains("?") ? "&" : "?") + "socketTimeout=20");
+    dataSource.setUsername(proof.fixture.databaseSettings().username());
+    dataSource.setPassword(proof.fixture.databaseSettings().password());
     return DSL.using(dataSource, proof.sql.dialect());
+  }
+
+  private static String boundedControlUrl(TransferSqlProof proof) {
+    String url = proof.fixture.databaseSettings().url();
+    return url + (url.contains("?") ? "&" : "?") + "connectTimeout=3&socketTimeout=10";
   }
 
   private static CanonicalGameplayOriginalNewFinalAdmissionCoordinator denialCoordinator(
@@ -1154,8 +1149,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
   }
 
   @Override
-  PostgreSQLContainer<?> postgresContainer() {
-    return POSTGRES;
+  boolean usesForkDatabaseForTransfers() {
+    return true;
   }
 
   @Override
@@ -1569,9 +1564,9 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                 TransferSqlProof.InitialCharge.DEFERRED);
         var lock =
             java.sql.DriverManager.getConnection(
-                postgresContainer().getJdbcUrl(),
-                postgresContainer().getUsername(),
-                postgresContainer().getPassword());
+                proof.fixture.databaseSettings().url(),
+                proof.fixture.databaseSettings().username(),
+                proof.fixture.databaseSettings().password());
         var worker = java.util.concurrent.Executors.newSingleThreadExecutor()) {
       lock.setSchema(proof.sql.fetchSingle("SELECT current_schema()").get(0, String.class));
       lock.setAutoCommit(false);
@@ -1740,9 +1735,9 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
 
       try (var lock =
           java.sql.DriverManager.getConnection(
-              postgresContainer().getJdbcUrl(),
-              postgresContainer().getUsername(),
-              postgresContainer().getPassword())) {
+              proof.fixture.databaseSettings().url(),
+              proof.fixture.databaseSettings().username(),
+              proof.fixture.databaseSettings().password())) {
         lock.setSchema(proof.sql.fetchSingle("SELECT current_schema()").get(0, String.class));
         lock.setAutoCommit(false);
         var lockingSql = DSL.using(lock, proof.sql.dialect());
@@ -3423,17 +3418,17 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                 && observeStatement.compareAndSet(true, false)) observationEntered.countDown();
           }
         };
-    var postgres = postgresContainer();
-    String url = postgres.getJdbcUrl();
-    String boundedControlUrl =
-        url + (url.contains("?") ? "&" : "?") + "connectTimeout=3&socketTimeout=10";
     try (var proof = new TransferSqlProof(listener);
         var lock =
             java.sql.DriverManager.getConnection(
-                boundedControlUrl, postgres.getUsername(), postgres.getPassword());
+                boundedControlUrl(proof),
+                proof.fixture.databaseSettings().username(),
+                proof.fixture.databaseSettings().password());
         var observer =
             java.sql.DriverManager.getConnection(
-                boundedControlUrl, postgres.getUsername(), postgres.getPassword())) {
+                boundedControlUrl(proof),
+                proof.fixture.databaseSettings().username(),
+                proof.fixture.databaseSettings().password())) {
       proof.seedUndeliveredDispatch(proof.execution);
       UUID id = proof.begin();
       var captured =

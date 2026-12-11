@@ -11,7 +11,6 @@ import java.security.NoSuchAlgorithmException;
 import java.time.LocalDateTime;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -50,14 +49,12 @@ import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.Ow
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceEvidence;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceKind;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
-import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
-import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
@@ -65,22 +62,13 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 class PasswordResetAuthorityProducerPostgresIntegrationTest {
-  private static final String SCHEMA_PREFIX = "password_reset_source_proof";
   private static final String STREAM_PREFIX = "account:auth-authority:v1:account/";
   private static final String REQUEST_PREFIX = "account-password-reset-request-v1:";
   private static final String EVENT_PREFIX = "account-password-reset-event-v1:";
-  private static final AccountPostgresIntegrationFixture POSTGRES =
-      new AccountPostgresIntegrationFixture();
 
-  @BeforeAll
-  static void startPostgres() {
-    POSTGRES.start();
-  }
-
-  @AfterAll
-  static void stopPostgres() {
-    POSTGRES.stop();
-  }
+  @RegisterExtension
+  final AccountPostgresIntegrationFixture.ForkDatabaseCases databases =
+      new AccountPostgresIntegrationFixture.ForkDatabaseCases();
 
   @Test
   void commitsPasswordTokenAuthorityFenceClosedEventAndImmutableReceiptTogether() {
@@ -229,16 +217,20 @@ class PasswordResetAuthorityProducerPostgresIntegrationTest {
     CountDownLatch ready = new CountDownLatch(2);
     CountDownLatch start = new CountDownLatch(1);
     ExecutorService executor = Executors.newFixedThreadPool(2);
-    try {
+    try (AutoCloseable terminateWorkers =
+        () -> {
+          start.countDown();
+          executor.shutdownNow();
+          assertThat(executor.awaitTermination(20, TimeUnit.SECONDS))
+              .as("password reset test workers terminated before database cleanup")
+              .isTrue();
+        }) {
       var first = executor.submit(() -> concurrentReset(fixture, seed, ready, start));
       var second = executor.submit(() -> concurrentReset(fixture, seed, ready, start));
       assertThat(ready.await(20, TimeUnit.SECONDS)).isTrue();
       start.countDown();
       first.get(45, TimeUnit.SECONDS);
       second.get(45, TimeUnit.SECONDS);
-    } finally {
-      start.countDown();
-      executor.shutdownNow();
     }
 
     StoredState state = snapshot(fixture, seed);
@@ -690,16 +682,7 @@ class PasswordResetAuthorityProducerPostgresIntegrationTest {
   }
 
   private Fixture newFixture() {
-    String schema = SCHEMA_PREFIX + "_" + UUID.randomUUID().toString().replace("-", "");
-    DriverManagerDataSource dataSource = POSTGRES.dataSource(schema);
-    Flyway.configure()
-        .dataSource(dataSource)
-        .schemas(schema)
-        .defaultSchema(schema)
-        .placeholders(Map.of("serviceSchema", schema))
-        .locations("classpath:db/migration")
-        .load()
-        .migrate();
+    DriverManagerDataSource dataSource = databases.checkout();
 
     DSLContext setupDsl = DSL.using(dataSource, SQLDialect.POSTGRES);
     DSLContext transactionDsl =

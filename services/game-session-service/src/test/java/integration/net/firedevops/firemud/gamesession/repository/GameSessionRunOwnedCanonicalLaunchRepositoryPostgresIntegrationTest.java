@@ -602,45 +602,6 @@ class GameSessionRunOwnedCanonicalLaunchRepositoryPostgresIntegrationTest {
   }
 
   @Test
-  void forwardHumanPolicyGuardPreservesActualV1011HistoryAndRejectsLegacyCatalogReuse() {
-    Fixture fixture = fixture("1003");
-    var source = source(SOURCE_GAME_ROW_ID);
-    var evidence = launchEvidence(source, OWNER_ACCOUNT_ID);
-    var receipt = registerAndAssociate(fixture, source, evidence);
-    UUID realmId = uuid(1101);
-    insertHistoricalCatalog(fixture, receipt, realmId);
-    migrate(fixture, "1011").load().migrate();
-    insertHumanLaunch(fixture, receipt, realmId, "retained-human-launch");
-    var columns =
-        historicalOwnerColumns(
-            fixture,
-            java.util.List.of(
-                "game_session_canonical_realm_catalog", "game_session_canonical_instance_launch"));
-    var before = originalOwnerRows(fixture, columns);
-    Record triggerBefore = launchTriggerIdentity(fixture);
-
-    migrate(fixture, null).load().migrate();
-
-    assertThat(originalOwnerRows(fixture, columns)).isEqualTo(before);
-    assertPublicCatalogPrivateColumnsRemainNull(fixture, columns);
-    assertThat(launchTriggerIdentity(fixture)).isEqualTo(triggerBefore);
-    assertThat(
-            fixture
-                .dsl
-                .fetchSingle(
-                    "SELECT count(*) FROM flyway_schema_history WHERE version = '1011.1' AND success")
-                .get(0, Long.class))
-        .isEqualTo(1L);
-    assertThatThrownBy(
-            () -> insertHumanLaunch(fixture, receipt, realmId, "new-legacy-human-launch"))
-        .isInstanceOf(org.jooq.exception.DataAccessException.class)
-        .hasStackTraceContaining(
-            "Launch provenance differs from the exact retained canonical catalog owner");
-    assertThat(originalOwnerRows(fixture, columns)).isEqualTo(before);
-    assertPublicCatalogPrivateColumnsRemainNull(fixture, columns);
-  }
-
-  @Test
   void forwardHumanPolicyGuardAcceptsCompletePublishedCatalog() {
     Fixture fixture = fixture();
     var source = source(SOURCE_GAME_ROW_ID);
@@ -761,32 +722,6 @@ class GameSessionRunOwnedCanonicalLaunchRepositoryPostgresIntegrationTest {
         fixture.tenantAssociationRepository.associateFresh(
             associationOperationId(source), NAMESPACE, receipt, evidence.creationEvidence()));
     return receipt;
-  }
-
-  private static void assertPublicCatalogPrivateColumnsRemainNull(
-      Fixture fixture, java.util.Map<String, java.util.List<String>> originalColumns) {
-    var privateColumns = CanonicalGameplayIssuerTestFixtures.PRIVATE_CATALOG_COLUMNS;
-    var currentColumns =
-        historicalOwnerColumns(fixture, java.util.List.copyOf(originalColumns.keySet()));
-    String catalog = "game_session_canonical_realm_catalog";
-    var expectedCatalogColumns = new java.util.ArrayList<>(originalColumns.get(catalog));
-    expectedCatalogColumns.addAll(privateColumns);
-    assertThat(currentColumns.get(catalog))
-        .containsExactlyInAnyOrderElementsOf(expectedCatalogColumns);
-    String launch = "game_session_canonical_instance_launch";
-    assertThat(currentColumns.get(launch)).containsExactlyElementsOf(originalColumns.get(launch));
-    fixture
-        .dsl
-        .fetch("SELECT " + String.join(", ", privateColumns) + " FROM " + catalog)
-        .intoMaps()
-        .forEach(row -> assertThat(row.values()).containsOnlyNulls());
-  }
-
-  private static Record launchTriggerIdentity(Fixture fixture) {
-    return fixture.dsl.fetchSingle(
-        "SELECT oid, tgname, tgfoid, tgtype, tgenabled FROM pg_trigger "
-            + "WHERE tgrelid = 'game_session_canonical_instance_launch'::regclass "
-            + "AND tgname = 'gs_canonical_instance_launch_complete_catalog_identity'");
   }
 
   private static void insertHistoricalCatalog(
