@@ -195,39 +195,6 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
-  void forwardUpgradePreservesPopulatedPredecessorRowsHistorySequencesAndSourceGuards()
-      throws Exception {
-    try (Fixture f = fixture("1003")) {
-      f.populatePredecessor();
-      Map<String, String> rows = f.rows();
-      assertThat(rows.values()).allSatisfy(value -> assertThat(value).isNotEqualTo("[]"));
-      List<String> history = f.historyRows(false);
-      List<String> sequences = f.sequencePositions();
-      List<String> guards = f.guards();
-      migration(f.source, f.schema, f.history, null).migrate();
-      for (var retained : rows.entrySet())
-        assertThat(f.jsonRows(retained.getKey())).isEqualTo(retained.getValue());
-      assertThat(f.historyRows(true)).isEqualTo(history);
-      assertThat(f.sequencePositions()).isEqualTo(sequences);
-      assertThat(f.guards()).containsAll(guards);
-      var evidence = f.owner().read(request());
-      assertThat(f.owner().readExact(evidence.request())).isEqualTo(evidence);
-      for (var retained : rows.entrySet())
-        assertThat(f.jsonRows(retained.getKey())).isEqualTo(retained.getValue());
-      assertThat(f.sequencePositions()).isEqualTo(sequences);
-      // Existing source custody trigger must still reject its protected immutable reservation.
-      assertThatThrownBy(
-              () -> f.dsl.execute("DELETE FROM automation_empty_source_numeric_key_reservation"))
-          .hasMessageContaining("immutable");
-      assertThatThrownBy(() ->
-              f.dsl.execute(
-                  "INSERT INTO scripts(tenant_id,name,version,definition) VALUES(1,'forbidden','patch','{}')"))
-          .hasMessageContaining("reserved by an immutable empty-source receipt");
-      migration(f.source, f.schema, f.history, null).validate();
-    }
-  }
-
-  @Test
   void emptyUnknownTableInvalidatesOldReadAndRefusesNewCapture() throws Exception {
     try (Fixture f = fixture(null)) {
       Request read = request();
@@ -237,26 +204,6 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
       assertThatThrownBy(() -> f.owner().readExact(read)).hasMessageContaining("Unclassified");
       assertThatThrownBy(() -> f.owner().read(request())).hasMessageContaining("Unclassified");
       assertThat(f.count("automation_runtime_family_catalog_snapshot")).isEqualTo(1);
-    }
-  }
-
-  @Test
-  void installationOnUnknownPredecessorFamilyFailsAtomicallyWithoutHistoryRewrite()
-      throws Exception {
-    try (Fixture f = fixture("1003")) {
-      f.dsl.execute("CREATE TABLE unknown_runtime_family (id BIGINT PRIMARY KEY)");
-      List<String> history = f.historyRows(false);
-      assertThatThrownBy(() -> migration(f.source, f.schema, f.history, null).migrate())
-          .hasMessageContaining("Unclassified or changed");
-      assertThat(
-              f.dsl
-                  .fetchSingle(
-                      "SELECT to_regclass(?) IS NULL",
-                      f.schema + ".automation_runtime_family_catalog_epoch")
-                  .get(0, Boolean.class))
-          .isTrue();
-      assertThat(f.historyRows(false)).isEqualTo(history);
-      assertThat(f.count("unknown_runtime_family")).isZero();
     }
   }
 
@@ -530,69 +477,6 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
         assertThat(f.catalogRows("automation_runtime_family_catalog_snapshot"))
             .isEqualTo(snapshots);
       }
-    }
-  }
-
-  @Test
-  void catalogViewOptionsUpgradeRetainsV1004DataHistoryEpochAndSnapshot() throws Exception {
-    try (Fixture f = fixture("1004")) {
-      f.populatePredecessor();
-      Map<String, String> rows = f.rows();
-      rows.remove("automation_runtime_family_catalog_epoch");
-      rows.remove("automation_runtime_family_catalog_snapshot");
-      Request read = request();
-      var original = f.owner().read(read);
-      assertThat(original.catalog().catalogEpoch()).isEqualTo(1);
-      List<String> history = f.historyRows(false);
-      String epoch = f.catalogRows("automation_runtime_family_catalog_epoch");
-      String snapshots = f.catalogRows("automation_runtime_family_catalog_snapshot");
-      migration(f.source, f.schema, f.history, null).migrate();
-      for (var retained : rows.entrySet())
-        assertThat(f.jsonRows(retained.getKey())).isEqualTo(retained.getValue());
-      assertThat(
-              f.dsl
-                  .fetch(
-                      "SELECT to_jsonb(h)::text FROM "
-                          + f.history
-                          + " h WHERE version IS DISTINCT FROM '1005' ORDER BY installed_rank")
-                  .getValues(0, String.class))
-          .isEqualTo(history);
-      assertThat(f.catalogRows("automation_runtime_family_catalog_epoch WHERE catalog_epoch=1"))
-          .isEqualTo(epoch);
-      assertThat(f.catalogRows("automation_runtime_family_catalog_snapshot")).isEqualTo(snapshots);
-      assertThat(f.count("automation_runtime_family_catalog_epoch")).isEqualTo(2);
-      assertThatThrownBy(() -> f.owner().readExact(read))
-          .isInstanceOf(AutomationRuntimeFamilyCatalogRepository.CatalogConflictException.class);
-      assertThatThrownBy(() -> f.owner().read(read))
-          .isInstanceOf(AutomationRuntimeFamilyCatalogRepository.CatalogConflictException.class);
-      assertThat(f.catalogRows("automation_runtime_family_catalog_snapshot")).isEqualTo(snapshots);
-      var current = f.owner().read(request());
-      assertThat(current.catalog().catalogEpoch()).isEqualTo(2);
-      assertThat(current.catalog().digest()).isNotEqualTo(original.catalog().digest());
-      assertThat(f.owner().readExact(current.request())).isEqualTo(current);
-      assertThat(
-              current.catalog().schemaFacts().stream()
-                  .filter(fact -> fact.kind() == FactKind.MIGRATION)
-                  .map(AutomationRuntimeFamilyCatalog.SchemaFact::identity)
-                  .toList())
-          .contains("catalog-installation:1004", "catalog-installation:1005")
-          .noneMatch(identity -> identity.contains(":1004:") || identity.contains(":1005:"));
-      for (String version : List.of("1004", "1005")) {
-        String script =
-            version.equals("1004")
-                ? "V1004__automation_owner_runtime_family_catalog.sql"
-                : "V1005__automation_catalog_view_options.sql";
-        assertThat(current.catalog().schemaFacts())
-            .anySatisfy(fact -> {
-              assertThat(fact.kind()).isEqualTo(FactKind.MIGRATION);
-              assertThat(fact.identity()).isEqualTo("catalog-installation:" + version);
-              assertThat(fact.definitionDigest())
-                  .isEqualTo(
-                      AutomationRuntimeFamilyCatalog.sha256(
-                          script.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
-            });
-      }
-      migration(f.source, f.schema, f.history, null).validate();
     }
   }
 

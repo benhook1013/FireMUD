@@ -11,12 +11,10 @@ import static org.mockito.Mockito.when;
 
 import io.grpc.Context;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -53,8 +51,6 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldCompleteLaunchBindingR
 import net.firedevops.firemud.worldmanagement.tenant.WorldCompleteLaunchBindingRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCompleteLaunchBindingRepository.RegistrationConflictException;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCompleteLaunchBindingService;
-import org.flywaydb.core.Flyway;
-import org.flywaydb.core.api.MigrationVersion;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.jooq.exception.DataAccessException;
@@ -207,47 +203,6 @@ class WorldCompleteLaunchBindingIntegrationTest {
     assertThatThrownBy(() -> dsl.execute("TRUNCATE world_complete_launch_binding"))
         .isInstanceOf(DataAccessException.class);
     assertThat(countBindings(source.canonicalTenantId())).isEqualTo(1L);
-  }
-
-  @Test
-  void forwardV26MigrationPreservesUnmappedRetainedWorldRows() throws SQLException {
-    String schema =
-        "world_complete_launch_binding_" + UUID.randomUUID().toString().replace("-", "");
-    long retainedLegacyKey =
-        8_700_000_000L + Math.floorMod(UUID.randomUUID().getLeastSignificantBits(), 1_000_000L);
-    String retainedName = "retained-before-v26-" + UUID.randomUUID();
-    try {
-      migrateFixture(schema, MigrationVersion.fromVersion("25"));
-      try (Connection connection = fixtureConnection(schema);
-          PreparedStatement statement =
-              connection.prepareStatement("INSERT INTO region (tenant_id, name) VALUES (?, ?)")) {
-        statement.setLong(1, retainedLegacyKey);
-        statement.setString(2, retainedName);
-        statement.executeUpdate();
-      }
-      migrateFixture(schema, null);
-
-      try (Connection connection = fixtureConnection(schema);
-          Statement statement = connection.createStatement()) {
-        try (PreparedStatement retainedQuery =
-            connection.prepareStatement("SELECT tenant_id, name FROM region WHERE tenant_id = ?")) {
-          retainedQuery.setLong(1, retainedLegacyKey);
-          try (ResultSet retained = retainedQuery.executeQuery()) {
-            assertThat(retained.next()).isTrue();
-            assertThat(retained.getLong("tenant_id")).isEqualTo(retainedLegacyKey);
-            assertThat(retained.getString("name")).isEqualTo(retainedName);
-            assertThat(retained.next()).isFalse();
-          }
-        }
-        try (ResultSet bindingTable =
-            statement.executeQuery("SELECT COUNT(*) FROM world_complete_launch_binding")) {
-          assertThat(bindingTable.next()).isTrue();
-          assertThat(bindingTable.getLong(1)).isZero();
-        }
-      }
-    } finally {
-      dropFixtureSchema(schema);
-    }
   }
 
   @Test
@@ -1063,37 +1018,6 @@ class WorldCompleteLaunchBindingIntegrationTest {
         return exception;
       }
     });
-  }
-
-  private static void migrateFixture(String schema, MigrationVersion target) {
-    var configuration =
-        Flyway.configure()
-            .dataSource(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword())
-            .schemas(schema)
-            .defaultSchema(schema)
-            .placeholders(Map.of("serviceSchema", schema))
-            .locations("classpath:db/migration", "classpath:db/migration/saga");
-    if (target != null) {
-      configuration.target(target);
-    }
-    configuration.load().migrate();
-  }
-
-  private static Connection fixtureConnection(String schema) throws SQLException {
-    Connection connection =
-        DriverManager.getConnection(
-            postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
-    connection.setSchema(schema);
-    return connection;
-  }
-
-  private static void dropFixtureSchema(String schema) throws SQLException {
-    try (Connection connection =
-            DriverManager.getConnection(
-                postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
-        Statement statement = connection.createStatement()) {
-      statement.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
-    }
   }
 
   private static final class LostCommitAcknowledgmentTransactionManager

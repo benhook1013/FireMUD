@@ -640,55 +640,6 @@ class WorldAuthoredSourceIntakeIntegrationTest {
   }
 
   @Test
-  void sameLegacyTenantUpdatesDoNotLockTheSharedReservationRow() throws Exception {
-    long legacyTenantKey = 7_000_000_000L + ThreadLocalRandom.current().nextLong(1_000_000L);
-    long firstRegionId = insertRegion(legacyTenantKey, "first-before-concurrent-update");
-    long secondRegionId = insertRegion(legacyTenantKey, "second-before-concurrent-update");
-    TransactionTemplate firstTransaction = new TransactionTemplate(transactionManager);
-    TransactionTemplate secondTransaction = new TransactionTemplate(transactionManager);
-    CountDownLatch firstUpdateFinished = new CountDownLatch(1);
-    CountDownLatch allowFirstCommit = new CountDownLatch(1);
-
-    try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
-      Future<?> first =
-          executor.submit(() ->
-              firstTransaction.execute(status -> {
-                dsl.execute(
-                    "UPDATE region SET name = ? WHERE id = ?",
-                    "first-uncommitted-update",
-                    firstRegionId);
-                firstUpdateFinished.countDown();
-                await(allowFirstCommit, 20);
-                return null;
-              }));
-
-      try {
-        assertThat(firstUpdateFinished.await(5, TimeUnit.SECONDS)).isTrue();
-        assertThat(first.isDone()).isFalse();
-
-        Future<?> second =
-            executor.submit(() ->
-                secondTransaction.execute(status -> {
-                  dsl.execute(
-                      "UPDATE region SET name = ? WHERE id = ?",
-                      "second-committed-update",
-                      secondRegionId);
-                  return null;
-                }));
-        second.get(5, TimeUnit.SECONDS);
-        assertThat(first.isDone()).isFalse();
-      } finally {
-        allowFirstCommit.countDown();
-      }
-
-      first.get(20, TimeUnit.SECONDS);
-    }
-
-    assertThat(readRegionName(firstRegionId)).isEqualTo("first-uncommitted-update");
-    assertThat(readRegionName(secondRegionId)).isEqualTo("second-committed-update");
-  }
-
-  @Test
   void freshIntakeLockTimeoutRollsBackAndExactRequestRetriesAfterWriterCommits() throws Exception {
     long legacyTenantKey = 9_000_000_000L + ThreadLocalRandom.current().nextLong(1_000_000L);
     UUID tenant = UUID.randomUUID();

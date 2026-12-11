@@ -59,14 +59,17 @@ import net.firedevops.firemud.gamesession.service.CanonicalGameplayIssuerBinding
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayIssuerBindingLocalReleaseRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayIssuerBindingLocalRetirementRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayIssuerBootstrapPartitionRedisScriptContribution;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.MigrationVersion;
+import org.flywaydb.core.api.configuration.FluentConfiguration;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.containers.PostgreSQLContainer;
 
 /**
  * Actual GS durable decision owner for the Account/GS abort composition test. Launch producers,
@@ -90,8 +93,28 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
               .normalize();
   private final DriverManagerDataSource connectionSettings;
   private final HikariDataSource dataSource;
-  private final String schema =
-      "gs_abort_composition_" + UUID.randomUUID().toString().replace("-", "");
+  private static final String FORK_SCHEMA = "gs_abort_composition";
+  private static List<String> forkMigrationHistory;
+  private static final ForkPostgresDatabaseTemplate FORK_TEMPLATE =
+      new ForkPostgresDatabaseTemplate(
+          new PostgreSQLContainer<>(TestContainerImages.postgres()),
+          connection -> {
+            var source = jdbcSource(connection, FORK_SCHEMA);
+            var flyway =
+                migrationConfiguration(source, FORK_SCHEMA).failOnMissingLocations(true).load();
+            flyway.migrate();
+            flyway.validate();
+            var history =
+                migrationHistoryImage(DSL.using(source, SQLDialect.POSTGRES), FORK_SCHEMA);
+            if (history.isEmpty() || flyway.info().pending().length != 0) {
+              throw new IllegalStateException(
+                  "Game Session PostgreSQL template has incomplete migrations");
+            }
+            forkMigrationHistory = List.copyOf(history);
+          });
+
+  private final String schema;
+  private final ForkPostgresDatabaseTemplate.Database forkDatabase;
   private final CanonicalGameplayBindingInventoryRepository repository;
   private final CanonicalPlayableTarget target;
   private final CanonicalGameplayBindingIdentity identity;
@@ -173,7 +196,8 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
         migrationTarget,
         afterBootstrap,
         false,
-        MigrationVersion.LATEST);
+        MigrationVersion.LATEST,
+        null);
   }
 
   /** Genuine original preparation precedes the actual installed bootstrap; no local row is made. */
@@ -190,7 +214,8 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
         null,
         (data, intent) -> {},
         originalInBootstrap,
-        MigrationVersion.LATEST);
+        MigrationVersion.LATEST,
+        null);
   }
 
   private CanonicalGameplayAdmissionAbortCompositionFixture(
@@ -202,7 +227,8 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
       BiConsumer<DriverManagerDataSource, CanonicalGameplayIssuerLayoutBootstrapIntent>
           afterBootstrap,
       boolean originalInBootstrap,
-      MigrationVersion targetAfterBootstrap) {
+      MigrationVersion targetAfterBootstrap,
+      ForkPostgresDatabaseTemplate.Database forkDatabase) {
     long phaseStartedAt;
     if (seedBootstrapMemberCount < 0 || seedBootstrapMemberCount > 256) {
       throw new IllegalArgumentException("Bootstrap fixture member count must be within [0, 256]");
@@ -210,6 +236,11 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
     phaseStartedAt = System.nanoTime();
     this.issuerRedisClient =
         java.util.Objects.requireNonNull(issuerRedisClient, "issuerRedisClient");
+    this.forkDatabase = forkDatabase;
+    schema =
+        forkDatabase == null
+            ? "gs_abort_composition_" + UUID.randomUUID().toString().replace("-", "")
+            : FORK_SCHEMA;
     connectionSettings = new DriverManagerDataSource();
     connectionSettings.setDriverClassName("org.postgresql.Driver");
     connectionSettings.setUrl(
@@ -228,18 +259,17 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
       dataSource.setAutoCommit(true);
       dataSource.setMinimumIdle(1);
       dataSource.setMaximumPoolSize(8);
-      var migration =
-          Flyway.configure()
-              .dataSource(dataSource)
-              .schemas(schema)
-              .defaultSchema(schema)
-              .placeholders(java.util.Map.of("serviceSchema", schema))
-              .locations(SERVICE_MIGRATIONS, SHARED_SAGA_MIGRATIONS);
-      if (migrationTarget != null) migration.target(migrationTarget);
-      migration.load().migrate();
-      logElapsedPhase("schema_migration", phaseStartedAt);
-      phaseStartedAt = System.nanoTime();
       dsl = DSL.using(dataSource, SQLDialect.POSTGRES);
+      if (forkDatabase == null) {
+        var migration = migrationConfiguration(dataSource, schema);
+        if (migrationTarget != null) migration.target(migrationTarget);
+        migration.load().migrate();
+        logElapsedPhase("schema_migration", phaseStartedAt);
+      } else if (!schema.equals(dsl.fetchSingle("SELECT current_schema()").get(0, String.class))
+          || !forkMigrationHistory.equals(migrationHistoryImage(dsl, schema))) {
+        throw new IllegalStateException("Game Session PostgreSQL clone differs from its template");
+      }
+      phaseStartedAt = System.nanoTime();
       var runtime =
           CanonicalGameplayBindingRuntimeTestFixtures.seedRunningLaunch(
               dataSource, accountCandidate.tenantId(), "test");
@@ -419,6 +449,59 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
       }
       throw failure;
     }
+  }
+
+  static void prepareForkDatabase() {
+    FORK_TEMPLATE.prepare();
+  }
+
+  static CanonicalGameplayAdmissionAbortCompositionFixture usingForkCurrentDatabase(
+      Candidate candidate, RedisClient redis) {
+    var database = FORK_TEMPLATE.checkout();
+    try {
+      return new CanonicalGameplayAdmissionAbortCompositionFixture(
+          jdbcSource(database.connectionSettings(), FORK_SCHEMA),
+          candidate,
+          redis,
+          0,
+          null,
+          (data, intent) -> {},
+          false,
+          MigrationVersion.LATEST,
+          database);
+    } catch (RuntimeException | Error failure) {
+      try (database) {
+        throw failure;
+      }
+    }
+  }
+
+  private static DriverManagerDataSource jdbcSource(
+      ForkPostgresDatabaseTemplate.ConnectionSettings settings, String schema) {
+    var source = new DriverManagerDataSource();
+    source.setDriverClassName("org.postgresql.Driver");
+    String url = settings.url();
+    source.setUrl(url + (url.contains("?") ? "&" : "?") + "currentSchema=" + schema);
+    source.setUsername(settings.username());
+    source.setPassword(settings.password());
+    return source;
+  }
+
+  private static FluentConfiguration migrationConfiguration(DataSource dataSource, String schema) {
+    return Flyway.configure()
+        .dataSource(dataSource)
+        .schemas(schema)
+        .defaultSchema(schema)
+        .placeholders(Map.of("serviceSchema", schema))
+        .locations(SERVICE_MIGRATIONS, SHARED_SAGA_MIGRATIONS);
+  }
+
+  /** Returns the exact database holding this fixture's SQL proof. */
+  ForkPostgresDatabaseTemplate.ConnectionSettings databaseSettings() {
+    return new ForkPostgresDatabaseTemplate.ConnectionSettings(
+        connectionSettings.getUrl(),
+        connectionSettings.getUsername(),
+        connectionSettings.getPassword());
   }
 
   static void logElapsedPhase(String phase, long startedAtNanos) {
@@ -1031,9 +1114,14 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
 
   /** Captures exact existing Flyway rows so a forward upgrade can prove append-only history. */
   public List<String> migrationHistoryImage() {
+    return migrationHistoryImage(dsl, schema);
+  }
+
+  private static List<String> migrationHistoryImage(DSLContext dsl, String schema) {
     return dsl.fetch(
-            "SELECT to_jsonb(history_row)::text AS row_json FROM flyway_schema_history"
-                + " history_row ORDER BY installed_rank")
+            "SELECT to_jsonb(history_row)::text AS row_json FROM {0} history_row"
+                + " ORDER BY installed_rank",
+            DSL.name(schema, "flyway_schema_history"))
         .getValues("row_json", String.class);
   }
 
@@ -2234,10 +2322,9 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
       try {
         if (memberRedis != null) memberRedis.stop();
       } finally {
-        try {
-          dsl.execute("DROP SCHEMA \"" + schema + "\" CASCADE");
-        } finally {
-          dataSource.close();
+        try (var ownedDatabase = forkDatabase;
+            var pool = dataSource) {
+          if (ownedDatabase == null) dsl.execute("DROP SCHEMA \"" + schema + "\" CASCADE");
         }
       }
     }

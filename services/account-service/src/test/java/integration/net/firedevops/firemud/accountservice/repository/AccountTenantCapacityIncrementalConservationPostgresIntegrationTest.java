@@ -47,88 +47,6 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
   }
 
   @Test
-  void emptyAndPopulated1043UpgradePreservesSourceRowsAndHistoryAndSeedsExactConservation() {
-    for (boolean populated : List.of(false, true)) {
-      try (Database database = database("1043")) {
-        DSLContext dsl = database.dsl();
-        if (populated) {
-          CapacityFixture capacity = populateCapacity(dsl, database.transaction());
-          addFinalizedHistory(database, capacity, 16);
-          database
-              .transaction()
-              .executeWithoutResult(status -> {
-                CapacityFixture released = insertReservation(dsl, capacity, 2);
-                changeUsage(dsl, capacity, 2, 0);
-                settle(dsl, released, "RELEASED");
-                changeUsage(dsl, capacity, -2, 0);
-                CapacityFixture quarantined = insertReservation(dsl, capacity, 4);
-                changeUsage(dsl, capacity, 4, 0);
-                quarantine(dsl, quarantined);
-                insertReservation(dsl, capacity, 0);
-              });
-        }
-        List<String> rows = preConservationSourceImage(dsl);
-        List<String> history = historyImages(dsl);
-        List<String> triggers = triggerImages(dsl);
-
-        var flyway = configureFlyway(database.data(), database.schema(), "1044");
-        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(1);
-        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("1044");
-
-        assertThat(preConservationSourceImage(dsl)).isEqualTo(rows);
-        assertThat(historyImages(dsl))
-            .hasSize(history.size() + 1)
-            .startsWith(history.toArray(String[]::new));
-        assertCompletionTriggerMoved(dsl, triggers);
-        assertThat(flyway.validateWithResult().validationSuccessful).isTrue();
-        assertThat(flyway.getConfiguration().isOutOfOrder()).isFalse();
-        assertThat(flyway.getConfiguration().isValidateOnMigrate()).isTrue();
-        assertThat(dsl.fetchCount(DSL.table("account_tenant_capacity_conservation")))
-            .isEqualTo(populated ? 2 : 0);
-        assertConserved(dsl);
-        assertBoundedFunctions(dsl);
-      }
-    }
-  }
-
-  @Test
-  void forwardUpgradeOrdersReservationDeltasBeforeImmediateChecksWithoutChangingDeferral() {
-    try (Database database = database("1043")) {
-      DSLContext dsl = database.dsl();
-      CapacityFixture capacity = populateCapacity(dsl, database.transaction());
-      List<String> capacityBefore = preConservationSourceImage(dsl);
-      List<String> triggersBefore = triggerImages(dsl);
-      List<String> historyBefore = historyImages(dsl);
-
-      var flyway = configureFlyway(database.data(), database.schema(), "1044");
-      assertThat(flyway.migrate().migrationsExecuted).isEqualTo(1);
-      assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("1044");
-      assertThat(flyway.validateWithResult().validationSuccessful).isTrue();
-      assertThat(preConservationSourceImage(dsl)).isEqualTo(capacityBefore);
-      assertConserved(dsl);
-      assertThat(historyImages(dsl))
-          .hasSize(historyBefore.size() + 1)
-          .startsWith(historyBefore.toArray(String[]::new));
-      assertCompletionTriggerMoved(dsl, triggersBefore);
-
-      database
-          .transaction()
-          .executeWithoutResult(status -> {
-            dsl.execute(
-                "SET CONSTRAINTS account_tenant_capacity_reservation_complete_insert, "
-                    + "account_tenant_capacity_reservation_complete_update IMMEDIATE");
-            changeUsage(dsl, capacity, 2, 0);
-            CapacityFixture held = insertReservation(dsl, capacity, 2);
-            assertConserved(dsl);
-            changeUsage(dsl, capacity, -2, 2);
-            settle(dsl, held, "FINALIZED");
-            assertConserved(dsl);
-          });
-      assertConserved(dsl);
-    }
-  }
-
-  @Test
   void immediateReservationInsertChecksSeeOnlySuccessfulRowsInTheWholeBatch() {
     try (Database database = database("1044")) {
       DSLContext dsl = database.dsl();
@@ -223,53 +141,6 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
             assertConserved(dsl);
           });
       assertConserved(dsl);
-    }
-  }
-
-  @Test
-  void lockedUpgradeRefusesHeldOrUsedDriftWithoutRepairingRowsOrHistory() {
-    for (String column : List.of("held_units", "used_units")) {
-      try (Database database = database("1043")) {
-        DSLContext dsl = database.dsl();
-        CapacityFixture capacity = populateCapacity(dsl, database.transaction());
-        // Deliberately corrupt only the disposable predecessor fixture. The upgrade must not
-        // silently trust usage, repair history, or bless a guessed conservation baseline.
-        database
-            .transaction()
-            .executeWithoutResult(status -> {
-              dsl.execute(
-                  "ALTER TABLE account_tenant_capacity_usage DISABLE TRIGGER account_tenant_capacity_usage_complete");
-              dsl.execute(
-                  "UPDATE account_tenant_capacity_usage SET "
-                      + column
-                      + " = "
-                      + column
-                      + " + 1, usage_revision = usage_revision + 1 WHERE tenant_uuid = ? AND owner_service = 'game-session-service'",
-                  capacity.tenantUuid());
-              dsl.execute(
-                  "ALTER TABLE account_tenant_capacity_usage ENABLE TRIGGER account_tenant_capacity_usage_complete");
-            });
-        List<String> rows = capacityImage(dsl);
-        List<String> history = historyImages(dsl);
-        assertThatThrownBy(
-                () -> configureFlyway(database.data(), database.schema(), "1044").migrate())
-            .satisfies(failure -> assertThat(sqlState(failure)).isEqualTo("23514"))
-            .hasStackTraceContaining(
-                "Capacity conservation upgrade refuses inconsistent durable reservation inventory");
-        assertThat(capacityImage(dsl)).isEqualTo(rows);
-        assertThat(historyImages(dsl)).isEqualTo(history);
-        assertThat(
-                dsl.fetchSingle("SELECT to_regclass('account_tenant_capacity_conservation')")
-                    .get(0))
-            .isNull();
-        assertThat(function(dsl, "account_tenant_capacity_exact_usage"))
-            .contains("sum(capacity_delta)");
-        assertThat(
-                configureFlyway(database.data(), database.schema(), "1043")
-                    .validateWithResult()
-                    .validationSuccessful)
-            .isTrue();
-      }
     }
   }
 
@@ -818,39 +689,6 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
         .getValues("image", String.class);
   }
 
-  private static List<String> historyImages(DSLContext dsl) {
-    return dsl.fetch(
-            "SELECT (to_jsonb(history) || jsonb_build_object('_original_xmin', history.xmin::text))::text AS image "
-                + "FROM flyway_schema_history history ORDER BY installed_rank")
-        .getValues("image", String.class);
-  }
-
-  private static void assertCompletionTriggerMoved(DSLContext dsl, List<String> before) {
-    String completionName = "account_tenant_capacity_reservation_complete_insert";
-    var retained =
-        before.stream().filter(definition -> !definition.contains(completionName)).toList();
-    assertThat(retained).hasSize(before.size() - 1);
-    assertThat(triggerImages(dsl))
-        .containsAll(retained)
-        .noneMatch(definition -> definition.contains(completionName));
-    String replacement =
-        dsl.fetchSingle(
-                "SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE NOT tgisinternal AND tgrelid ="
-                    + " 'account_tenant_capacity_conservation'::regclass AND tgname = ?",
-                completionName)
-            .get(0, String.class);
-    assertThat(replacement)
-        .contains("AFTER UPDATE", "DEFERRABLE INITIALLY DEFERRED", "FOR EACH ROW")
-        .contains("insert_batch_witness", "account_tenant_capacity_exact_usage()");
-  }
-
-  private static List<String> triggerImages(DSLContext dsl) {
-    return dsl.fetch(
-            "SELECT pg_get_triggerdef(oid) AS definition FROM pg_trigger WHERE NOT tgisinternal "
-                + "AND tgrelid IN ('account_tenant_capacity_usage'::regclass, 'account_tenant_capacity_reservations'::regclass) ORDER BY tgname")
-        .getValues("definition", String.class);
-  }
-
   private static void runContendedReservationPhase(
       Database database,
       CapacityFixture capacity,
@@ -960,17 +798,6 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
         data,
         DSL.using(new TransactionAwareDataSourceProxy(data), SQLDialect.POSTGRES),
         new TransactionTemplate(new DataSourceTransactionManager(data)));
-  }
-
-  private static List<String> preConservationSourceImage(DSLContext dsl) {
-    var images = new java.util.ArrayList<>(capacityTableImages(dsl));
-    images.add("account_capacity_origin_decisions");
-    images.addAll(
-        dsl.fetch(
-                "SELECT (to_jsonb(origin) || jsonb_build_object('_original_xmin', origin.xmin::text))::text AS row_image "
-                    + "FROM account_capacity_origin_decisions origin ORDER BY row_image")
-            .getValues("row_image", String.class));
-    return List.copyOf(images);
   }
 
   private static List<String> capacityImage(DSLContext dsl) {

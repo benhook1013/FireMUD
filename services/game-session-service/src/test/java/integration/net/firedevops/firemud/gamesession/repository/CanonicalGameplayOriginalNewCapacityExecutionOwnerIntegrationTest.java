@@ -60,7 +60,6 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.testcontainers.containers.GenericContainer;
-import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
@@ -76,17 +75,8 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     extends CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSupport {
   @Container
-  static final PostgreSQLContainer<?> POSTGRES =
-      new PostgreSQLContainer<>(TestContainerImages.postgres());
-
-  @Container
   static final GenericContainer<?> REDIS =
       new GenericContainer<>(TestContainerImages.redis()).withExposedPorts(6379);
-
-  @Override
-  PostgreSQLContainer<?> postgresContainer() {
-    return POSTGRES;
-  }
 
   @Override
   GenericContainer<?> redisContainer() {
@@ -130,9 +120,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     HikariDataSource pool = new HikariDataSource();
     pool.setPoolName("capacity-retirement-" + UUID.randomUUID());
     pool.setDriverClassName("org.postgresql.Driver");
-    pool.setJdbcUrl(POSTGRES.getJdbcUrl());
-    pool.setUsername(POSTGRES.getUsername());
-    pool.setPassword(POSTGRES.getPassword());
+    pool.setJdbcUrl(databaseSettings().url());
+    pool.setUsername(databaseSettings().username());
+    pool.setPassword(databaseSettings().password());
     pool.setMaximumPoolSize(1);
     pool.setMinimumIdle(1);
     pool.setAutoCommit(true);
@@ -205,7 +195,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                 assertThat(pid).isPositive();
                 try (Connection observer =
                         java.sql.DriverManager.getConnection(
-                            POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+                            databaseSettings().url(),
+                            databaseSettings().username(),
+                            databaseSettings().password());
                     var statement =
                         observer.prepareStatement(
                             "SELECT state, query FROM pg_stat_activity WHERE pid = ?")) {
@@ -754,7 +746,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
         "SELECT * FROM game_session_capacity_evidence_charge WHERE admission_attempt_id = ?";
     try (var inventoryLock =
             java.sql.DriverManager.getConnection(
-                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+                databaseSettings().url(),
+                databaseSettings().username(),
+                databaseSettings().password());
         var client =
             new AccountTenantCapacityClient(
                 endpoints,
@@ -1718,13 +1712,12 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     bridge(false);
     var source = inventory.readOriginalNewFinalAdmissionSource(decision);
     authorizeKnownAccountSend(source);
-    String schema = fixture.dsl().fetchSingle("SELECT current_schema()").get(0, String.class);
+    var settings = databaseSettings();
     DriverManagerDataSource raw = new DriverManagerDataSource();
     raw.setDriverClassName("org.postgresql.Driver");
-    String jdbcUrl = POSTGRES.getJdbcUrl();
-    raw.setUrl(jdbcUrl + (jdbcUrl.contains("?") ? "&" : "?") + "currentSchema=" + schema);
-    raw.setUsername(POSTGRES.getUsername());
-    raw.setPassword(POSTGRES.getPassword());
+    raw.setUrl(settings.url());
+    raw.setUsername(settings.username());
+    raw.setPassword(settings.password());
     var stoppedAfterCommit = new java.util.concurrent.atomic.AtomicBoolean();
     var stoppingDataSource =
         new org.springframework.jdbc.datasource.DelegatingDataSource(raw) {

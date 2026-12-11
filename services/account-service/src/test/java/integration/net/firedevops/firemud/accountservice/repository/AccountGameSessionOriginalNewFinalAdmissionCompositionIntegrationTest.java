@@ -87,7 +87,6 @@ import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -97,7 +96,6 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
-import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -123,25 +121,17 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   private static final String FAULT_FUNCTION = "actual_final_test_fail_confirmation";
   private static final String FAULT_TRIGGER = "actual_final_test_confirmation_fault";
   private static final String FAULT_SEQUENCE = "actual_final_test_confirmation_calls";
-  private static final AccountPostgresIntegrationFixture POSTGRES =
-      new AccountPostgresIntegrationFixture(true);
-  private static final String ACCOUNT_SCHEMA = "gameplay_admission_current_template";
-  private static AccountPostgresIntegrationFixture.OwnedDatabase accountTemplate;
+  private static final String ACCOUNT_SCHEMA =
+      AccountPostgresIntegrationFixture.FORK_CURRENT_SCHEMA;
   private static List<Map<String, Object>> accountTemplateHistory;
   private static LoopbackMtlsTestPki.Pki pki;
   private final AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest accountFixtures =
-      AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest.withPostgres(POSTGRES);
+      new AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest();
   @TempDir Path temporaryDirectory;
 
   @BeforeAll
   static void startFixtures(@TempDir Path classTemporaryDirectory) throws Exception {
-    POSTGRES.start();
-    accountTemplate = POSTGRES.createDatabase();
-    var templateSource = accountTemplate.dataSource(ACCOUNT_SCHEMA);
-    AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest.migrateFixture(
-        templateSource, ACCOUNT_SCHEMA, "latest");
-    accountTemplateHistory = migrationHistory(templateSource);
-    accountTemplate.sealAsTemplate();
+    accountTemplateHistory = AccountPostgresIntegrationFixture.prepareForkCurrentTemplate();
     // Sessions use the fixed workload identities with their own PEM files, key/trust managers,
     // channels, and servers.
     pki =
@@ -154,61 +144,42 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
             new LoopbackMtlsTestPki.IdentitySpec("gs-client", GS, false));
   }
 
-  @AfterAll
-  static void stopPostgres() throws Exception {
-    closeFixtureResources(
-        () -> {
-          if (accountTemplate != null) accountTemplate.close();
-        },
-        POSTGRES::stop);
-  }
-
   @Test
   void clonedAccountDatabasesRetainMigrationHistoryAndIsolateCommittedState() {
     assertThat(accountTemplateHistory).isNotEmpty();
-    String firstName;
-    String secondName;
-    try (var first = accountTemplate.cloneDatabase()) {
+    var first = AccountPostgresIntegrationFixture.checkoutForkCurrentDatabase();
+    AccountPostgresIntegrationFixture.OwnedDatabase second;
+    try (first) {
       var firstSource = first.dataSource(ACCOUNT_SCHEMA);
       var firstSql = new JdbcTemplate(firstSource);
-      firstName = firstSql.queryForObject("SELECT current_database()", String.class);
+      String firstName = firstSql.queryForObject("SELECT current_database()", String.class);
       assertThat(firstSql.queryForObject("SELECT pg_is_in_recovery()", Boolean.class)).isFalse();
       assertThat(firstSql.queryForObject("SHOW fsync", String.class)).isEqualTo("on");
       assertThat(firstSql.queryForObject("SHOW synchronous_commit", String.class)).isEqualTo("on");
-      assertThat(migrationHistory(firstSource)).isEqualTo(accountTemplateHistory);
+      assertThat(AccountPostgresIntegrationFixture.migrationHistory(firstSource))
+          .isEqualTo(accountTemplateHistory);
       firstSql.execute("CREATE SEQUENCE account_template_isolation_probe");
       assertThat(
               firstSql.queryForObject(
                   "SELECT nextval('account_template_isolation_probe')", Long.class))
           .isEqualTo(1L);
 
-      try (var second = accountTemplate.cloneDatabase()) {
+      second = AccountPostgresIntegrationFixture.checkoutForkCurrentDatabase();
+      try (second) {
         var secondSource = second.dataSource(ACCOUNT_SCHEMA);
         var secondSql = new JdbcTemplate(secondSource);
-        secondName = secondSql.queryForObject("SELECT current_database()", String.class);
+        String secondName = secondSql.queryForObject("SELECT current_database()", String.class);
         assertThat(secondName).isNotEqualTo(firstName);
-        assertThat(migrationHistory(secondSource)).isEqualTo(accountTemplateHistory);
+        assertThat(AccountPostgresIntegrationFixture.migrationHistory(secondSource))
+            .isEqualTo(accountTemplateHistory);
         assertThat(
                 secondSql.queryForObject(
                     "SELECT to_regclass('account_template_isolation_probe')::text", String.class))
             .isNull();
       }
     }
-    assertThat(
-            new JdbcTemplate(POSTGRES.dataSource())
-                .queryForList(
-                    "SELECT datname FROM pg_database WHERE datname IN (?, ?)",
-                    String.class,
-                    firstName,
-                    secondName))
-        .isEmpty();
-  }
-
-  private static List<Map<String, Object>> migrationHistory(DriverManagerDataSource dataSource) {
-    return new JdbcTemplate(dataSource)
-        .queryForList(
-            "SELECT installed_rank, version, script, checksum, success"
-                + " FROM flyway_schema_history ORDER BY installed_rank");
+    assertThat(first.exists()).isFalse();
+    assertThat(second.exists()).isFalse();
   }
 
   @Test
@@ -2385,7 +2356,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         boolean allowSecondAdmission)
         throws Exception {
       try {
-        database = accountTemplate.cloneDatabase();
+        database = AccountPostgresIntegrationFixture.checkoutForkCurrentDatabase();
         accountFixtures.temporaryDirectory = temporaryDirectory;
         account =
             accountFixtures.newCapacityPlayerEntitlementFixture(

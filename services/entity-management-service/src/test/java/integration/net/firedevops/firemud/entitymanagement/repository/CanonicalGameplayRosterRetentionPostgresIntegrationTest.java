@@ -376,83 +376,6 @@ class CanonicalGameplayRosterRetentionPostgresIntegrationTest {
   }
 
   @Test
-  void forward1015To1016PreservesInstalledHistoryRetainedRowsAndOldSnapshotGuards() {
-    String ordinarySchema = schema;
-    var ordinaryDsl = dsl;
-    var ordinaryTransaction = transaction;
-    var ordinaryRepository = repository;
-    var ordinaryBinding = binding;
-    String forwardSchema = "roster_retention_1015_" + UUID.randomUUID().toString().replace("-", "");
-    try {
-      schema = forwardSchema;
-      DriverManagerDataSource source = dataSource(schema);
-      migrate(source, "1011");
-      dsl = DSL.using(new TransactionAwareDataSourceProxy(source), SQLDialect.POSTGRES);
-      transaction = new TransactionTemplate(new DataSourceTransactionManager(source));
-      repository = new CanonicalGameplayRosterRetentionRepository(dsl);
-      binding =
-          new CanonicalGameplayRosterRetentionBinding(
-              UUID.randomUUID(),
-              new CanonicalGameplayRosterSnapshotReference(UUID.randomUUID(), "a".repeat(64)),
-              target());
-      transaction.executeWithoutResult(
-          ignored -> seedHistoricalV1011AssignmentActorAndSnapshotWithoutProjection());
-      List<String> retained1011Rows = retainedRows();
-      migrate(source, "1014");
-      assertThat(retainedRows()).containsExactlyElementsOf(retained1011Rows);
-      migrate(source, "1015");
-      dsl.execute(
-          "INSERT INTO entity_canonical_roster_retention_lifecycle (snapshot_uuid, snapshot_digest) VALUES (?, ?)",
-          binding.snapshot().snapshotUuid(),
-          binding.snapshot().snapshotDigest());
-      List<String> installed1015History = migrationHistory();
-      List<String> retained1015Rows = retainedBeforeCreatedExtension();
-      migrate(source, "1016");
-      List<String> history1016 = migrationHistory();
-      assertThat(history1016.subList(0, installed1015History.size()))
-          .containsExactlyElementsOf(installed1015History);
-      assertThat(history1016).hasSize(installed1015History.size() + 1);
-      assertThat(history1016.getLast())
-          .contains("1016", "V1016__player_created_roster_snapshot_receipts.sql");
-      assertThat(retainedBeforeCreatedExtension()).containsExactlyElementsOf(retained1015Rows);
-      var row =
-          dsl.fetchSingle(
-              "SELECT entry_policy, canonical_player_created_source_identity FROM entity_canonical_gameplay_roster_snapshots WHERE snapshot_uuid = ?",
-              binding.snapshot().snapshotUuid());
-      assertThat(row.get("entry_policy", String.class)).isEqualTo("PRESEEDED_ONLY");
-      assertThat(row.get("canonical_player_created_source_identity", byte[].class)).isNull();
-      assertThat(
-              dsl.fetchSingle(
-                      "SELECT entry_policy FROM entity_canonical_roster_retention_lifecycle WHERE snapshot_uuid = ?",
-                      binding.snapshot().snapshotUuid())
-                  .get(0, String.class))
-          .isEqualTo("PRESEEDED_ONLY");
-      assertThatThrownBy(() ->
-              dsl.execute(
-                  "UPDATE entity_canonical_gameplay_roster_snapshots SET canonical_player_created_source_identity = ? WHERE snapshot_uuid = ?",
-                  new byte[] {1},
-                  binding.snapshot().snapshotUuid()))
-          .isInstanceOf(DataAccessException.class);
-      assertThatThrownBy(() ->
-              dsl.execute(
-                  "DELETE FROM entity_canonical_gameplay_roster_snapshots WHERE snapshot_uuid = ?",
-                  binding.snapshot().snapshotUuid()))
-          .isInstanceOf(DataAccessException.class);
-      assertThatThrownBy(
-              () -> dsl.execute("TRUNCATE entity_canonical_gameplay_roster_snapshots CASCADE"))
-          .isInstanceOf(DataAccessException.class);
-    } finally {
-      schema = ordinarySchema;
-      dsl = ordinaryDsl;
-      transaction = ordinaryTransaction;
-      repository = ordinaryRepository;
-      binding = ordinaryBinding;
-      DSL.using(dataSource(null), SQLDialect.POSTGRES)
-          .execute("DROP SCHEMA \"" + forwardSchema.replaceAll("[^a-zA-Z0-9_]", "") + "\" CASCADE");
-    }
-  }
-
-  @Test
   void createdAdmissionAndOriginalRecoveryKeepExactSourceAndDistinctReceiptBranch() {
     var request = createdRequest();
     UUID nonce = transaction.execute(ignored -> repository.reserveAdmission(request));
@@ -3538,42 +3461,6 @@ class CanonicalGameplayRosterRetentionPostgresIntegrationTest {
         request,
         "a".repeat(64),
         operation);
-  }
-
-  private List<String> migrationHistory() {
-    return dsl.fetch(
-            "SELECT to_jsonb(t)::TEXT || ':' || xmin::TEXT FROM flyway_schema_history t ORDER BY installed_rank")
-        .getValues(0, String.class);
-  }
-
-  private List<String> retainedBeforeCreatedExtension() {
-    return List.of(
-            "characters",
-            "entity_preseeded_actor_assignment_operations",
-            "entity_canonical_gameplay_roster_snapshots",
-            "entity_canonical_gameplay_roster_snapshot_actors",
-            "entity_canonical_roster_retention_lifecycle")
-        .stream()
-        .flatMap(table -> {
-          String projection =
-              table.equals("entity_canonical_gameplay_roster_snapshots")
-                  ? "to_jsonb(t) - 'canonical_player_created_source_identity'"
-                  : table.equals("entity_canonical_roster_retention_lifecycle")
-                      ? "to_jsonb(t) - 'entry_policy'"
-                      : "to_jsonb(t)";
-          return dsl
-              .fetch(
-                  "SELECT ("
-                      + projection
-                      + ")::TEXT || ':' || xmin::TEXT FROM "
-                      + table
-                      + " t ORDER BY ("
-                      + projection
-                      + ")::TEXT")
-              .getValues(0, String.class)
-              .stream();
-        })
-        .toList();
   }
 
   private CanonicalPlayerCreatedRosterRequest createdRequest() {

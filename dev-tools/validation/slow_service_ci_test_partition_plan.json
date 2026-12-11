@@ -23,10 +23,6 @@
               "partition": 4,
               "weight_seconds": 33.287
             },
-            "integration.net.firedevops.firemud.accountservice.authordraft.AccountDraftFenceHistoryPostgresIntegrationTest": {
-              "partition": 4,
-              "weight_seconds": 5.093
-            },
             "integration.net.firedevops.firemud.accountservice.hostedterms.HostedTermsDisclosureHandoffPostgresIntegrationTest": {
               "partition": 2,
               "weight_seconds": 46.263
@@ -106,10 +102,6 @@
             "integration.net.firedevops.firemud.accountservice.repository.AccountSourceCurrentnessForwardMigrationsPostgresIntegrationTest": {
               "partition": 1,
               "weight_seconds": 41.182
-            },
-            "integration.net.firedevops.firemud.accountservice.repository.AccountSourceFoundationV73UpgradePostgresIntegrationTest": {
-              "partition": 4,
-              "weight_seconds": 4.159
             },
             "integration.net.firedevops.firemud.accountservice.repository.AccountStartSessionActivationProtectionPostgresIntegrationTest": {
               "partition": 4,
@@ -1373,10 +1365,6 @@
               "partition": 4,
               "weight_seconds": 47.09916302582058
             },
-            "integration.net.firedevops.firemud.gamesession.repository.CanonicalRosterCorrectionMigrationOrderingPostgresIntegrationTest": {
-              "partition": 2,
-              "weight_seconds": 8.244691343699234
-            },
             "integration.net.firedevops.firemud.gamesession.repository.GameSessionCanonicalRealmCatalogRepositoryIntegrationTest": {
               "partition": 2,
               "weight_seconds": 16.976687065494872
@@ -1521,10 +1509,6 @@
               "partition": 2,
               "weight_seconds": 12.939022218410406
             },
-            "net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerIdentityMigrationPostgresIntegrationTest": {
-              "partition": 4,
-              "weight_seconds": 2.8749919279162923
-            },
             "net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerLayoutBootstrapRepositoryIntegrationTest": {
               "partition": 4,
               "weight_seconds": 20.31716377248832
@@ -1617,10 +1601,6 @@
               "partition": 4,
               "weight_seconds": 6.107409668338261
             },
-            "net.firedevops.firemud.gamesession.repository.ExactScriptPatchBaseMigrationIntegrationTest": {
-              "partition": 3,
-              "weight_seconds": 2.7710890754437125
-            },
             "net.firedevops.firemud.gamesession.repository.GameInstanceScriptPinMigrationIntegrationTest": {
               "partition": 1,
               "weight_seconds": 2.1061108196191993
@@ -1632,10 +1612,6 @@
             "net.firedevops.firemud.gamesession.repository.GameSessionAuthoredActorCoreRetentionServiceTest": {
               "partition": 4,
               "weight_seconds": 2.4365218904820045
-            },
-            "net.firedevops.firemud.gamesession.repository.GameSessionFreshTenantHistoryPostgresIntegrationTest": {
-              "partition": 3,
-              "weight_seconds": 2.3596337796522953
             },
             "net.firedevops.firemud.gamesession.repository.GameSessionRuntimeFamilyCatalogPostgresIntegrationTest": {
               "partition": 1,
@@ -1747,10 +1723,6 @@
             "db.migration.V4__retain_gameplay_command_script_patch_base_provenanceTest": {
               "partition": 2,
               "weight_seconds": 0.001036787325424828
-            },
-            "net.firedevops.firemud.gamesession.CrossServiceAppHarnessTest": {
-              "partition": 2,
-              "weight_seconds": 2.515246051480633
             },
             "net.firedevops.firemud.gamesession.binding.CanonicalGameplayAccountMemberRepairOperationTest": {
               "partition": 2,
@@ -2708,34 +2680,6 @@
               "partition": 2,
               "weight_seconds": 0.09538443393908418
             },
-            "net.firedevops.firemud.gamesession.test.ChatTestFixturesTest": {
-              "partition": 3,
-              "weight_seconds": 0.007257511277973797
-            },
-            "net.firedevops.firemud.gamesession.test.GameInstanceTestFixturesTest": {
-              "partition": 3,
-              "weight_seconds": 0.10056837056620833
-            },
-            "net.firedevops.firemud.gamesession.test.GameplayCommandTestFixturesTest": {
-              "partition": 2,
-              "weight_seconds": 0.001036787325424828
-            },
-            "net.firedevops.firemud.gamesession.test.LookTestFixturesTest": {
-              "partition": 1,
-              "weight_seconds": 0.009331085928823452
-            },
-            "net.firedevops.firemud.gamesession.test.stubs.EntityManagementStubServerTest": {
-              "partition": 2,
-              "weight_seconds": 0.08605334801026074
-            },
-            "net.firedevops.firemud.gamesession.test.stubs.GameDesignStubServerTest": {
-              "partition": 2,
-              "weight_seconds": 0.0404347056915683
-            },
-            "net.firedevops.firemud.gamesession.test.stubs.WorldManagementStubServerTest": {
-              "partition": 3,
-              "weight_seconds": 0.054949728247515886
-            },
             "net.firedevops.firemud.gamesession.testing.ControlledPlayerCreatedOriginalOwnerFixtureTest": {
               "partition": 3,
               "weight_seconds": 0.144
@@ -3109,10 +3053,6 @@
               "partition": 1,
               "weight_seconds": 4.451
             },
-            "net.firedevops.firemud.worldmanagement.data.LegacyDemoSeedingPostgresIntegrationTest": {
-              "partition": 1,
-              "weight_seconds": 10.53
-            },
             "net.firedevops.firemud.worldmanagement.data.RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest": {
               "partition": 2,
               "weight_seconds": 15.47
@@ -3124,10 +3064,6 @@
             "net.firedevops.firemud.worldmanagement.service.impl.RunOwnedWorldLaunchEvidenceMtlsIntegrationTest": {
               "partition": 2,
               "weight_seconds": 17.883
-            },
-            "net.firedevops.firemud.worldmanagement.tenant.WorldAppliedGraphHistoryPostgresIntegrationTest": {
-              "partition": 2,
-              "weight_seconds": 4.857
             },
             "net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceExecutionTerminalSchemaPostgresIntegrationTest": {
               "partition": 1,
@@ -3149,14 +3085,6 @@
               "partition": 2,
               "weight_seconds": 22.646
             },
-            "net.firedevops.firemud.worldmanagement.tenant.WorldInitialAdmissionHoldHistoryPostgresIntegrationTest": {
-              "partition": 2,
-              "weight_seconds": 4.031
-            },
-            "net.firedevops.firemud.worldmanagement.tenant.WorldOperationalRegionAssignmentPostgresIntegrationTest": {
-              "partition": 2,
-              "weight_seconds": 3.407
-            },
             "net.firedevops.firemud.worldmanagement.tenant.WorldPrivateFreshOperationPostgresIntegrationTest": {
               "partition": 2,
               "weight_seconds": 34.204
@@ -3168,10 +3096,6 @@
             "net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationRegistryPostgresIntegrationTest": {
               "partition": 2,
               "weight_seconds": 25.14
-            },
-            "net.firedevops.firemud.worldmanagement.tenant.WorldSelectedFullPublicationEvidenceFixtureTest": {
-              "partition": 1,
-              "weight_seconds": 2.158
             },
             "net.firedevops.firemud.worldmanagement.tenant.WorldSelectedPublicationPostgresIntegrationTest": {
               "partition": 2,

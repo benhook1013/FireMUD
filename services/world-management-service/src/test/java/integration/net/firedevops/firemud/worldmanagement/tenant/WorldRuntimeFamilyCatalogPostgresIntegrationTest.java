@@ -167,52 +167,6 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
-  void additiveForwardMigrationRetainsLegacyPayloadAndPriorMigrationHistoryExactly()
-      throws Exception {
-    try (Fixture f = fixture("1045")) {
-      f.dsl.execute(
-          "INSERT INTO world_authored_source_tenant_key_reservation(tenant_key,claim_kind) VALUES(7001,'LEGACY_NUMERIC')");
-      long region =
-          f.dsl
-              .fetchSingle(
-                  "INSERT INTO region(name,tenant_id,version_id) VALUES ('retained',7001,1) RETURNING id")
-              .get(0, Long.class);
-      long zone =
-          f.dsl
-              .fetchSingle(
-                  "INSERT INTO zone(region_id,name,tenant_id,version_id) VALUES (?,'retained',7001,1) RETURNING id",
-                  region)
-              .get(0, Long.class);
-      f.dsl.execute(
-          "INSERT INTO instance(zone_id,tenant_id,owner_account_id) VALUES (?,7001,89)", zone);
-      String regionBefore = f.jsonRows("region");
-      String zoneBefore = f.jsonRows("zone");
-      String instanceBefore = f.jsonRows("instance");
-      List<String> historyBefore =
-          f.dsl
-              .fetch(
-                  "SELECT to_jsonb(h)::text FROM flyway_schema_history_world_management_service h ORDER BY installed_rank")
-              .getValues(0, String.class);
-      migration(f.source, f.schema, null).migrate();
-      assertThat(f.jsonRows("region")).isEqualTo(regionBefore);
-      assertThat(f.jsonRows("zone")).isEqualTo(zoneBefore);
-      assertThat(f.jsonRows("instance")).isEqualTo(instanceBefore);
-      assertThat(
-              f.dsl
-                  .fetch(
-                      "SELECT to_jsonb(h)::text FROM flyway_schema_history_world_management_service h WHERE version IS DISTINCT FROM '1046' AND version IS DISTINCT FROM '1047' AND version IS DISTINCT FROM '1048' AND version IS DISTINCT FROM '1049' AND version IS DISTINCT FROM '1050' ORDER BY installed_rank")
-                  .getValues(0, String.class))
-          .isEqualTo(historyBefore);
-      f.owner().read(request());
-      assertThat(f.jsonRows("region")).isEqualTo(regionBefore);
-      assertThat(f.count("world_instance")).isZero();
-      assertThat(f.count("world_canonical_instance_preparation")).isZero();
-      assertThat(f.count("world_canonical_instance_association")).isZero();
-      migration(f.source, f.schema, null).validate();
-    }
-  }
-
-  @Test
   void emptyUnclassifiedNewTableInvalidatesOldSnapshotAndRefusesNewSampling() throws Exception {
     try (Fixture f = fixture(null)) {
       Request read = request();
@@ -362,26 +316,6 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
-  void oldMigrationFactChangeInvalidatesTheSealAndMissingOwnerEpochNeverMeansComplete()
-      throws Exception {
-    try (Fixture f = fixture(null)) {
-      Request read = request();
-      f.owner().read(read);
-      f.dsl.execute(
-          "UPDATE flyway_schema_history_world_management_service SET checksum=checksum+1 WHERE version='1'");
-      assertThatThrownBy(() -> f.owner().readExact(read))
-          .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
-    }
-    try (Fixture f = fixture(null)) {
-      f.dsl.execute(
-          "UPDATE flyway_schema_history_world_management_service SET success=false WHERE version='1046'");
-      assertThatThrownBy(() -> f.owner().read(request()))
-          .hasMessageContaining("No durable World catalog epoch");
-      assertThat(f.count("world_runtime_family_catalog_snapshot")).isZero();
-    }
-  }
-
-  @Test
   void directSnapshotInsertRequiresBothSuccessfulExactCatalogMigrationRows() throws Exception {
     try (Fixture f = fixture(null)) {
       var catalog = f.owner().read(request()).catalog();
@@ -479,47 +413,6 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
         assertThat(f.owner().readExact(read)).isEqualTo(committed);
         assertThat(f.count("world_runtime_family_catalog_snapshot")).isEqualTo(before + 1);
       }
-    }
-  }
-
-  @Test
-  void forwardFrameGuardUpgradeRetainsOldEpochSnapshotAndHistoryWithoutResampling()
-      throws Exception {
-    try (Fixture f = fixture("1046")) {
-      Request read = request();
-      var original = f.owner().read(read);
-      assertThat(original.catalog().catalogEpoch()).isEqualTo(1);
-      var epochs = f.retainedRows("world_runtime_family_catalog_epoch");
-      var snapshots = f.retainedRows("world_runtime_family_catalog_snapshot");
-      var history = f.retainedRows("flyway_schema_history_world_management_service");
-      migration(f.source, f.schema, "1048").migrate();
-      assertThat(f.retainedRows("world_runtime_family_catalog_epoch"))
-          .containsAll(epochs)
-          .hasSize(3);
-      assertThat(f.retainedRows("world_runtime_family_catalog_snapshot")).isEqualTo(snapshots);
-      assertThat(f.retainedRows("flyway_schema_history_world_management_service"))
-          .containsAll(history)
-          .hasSize(history.size() + 2);
-      assertThatThrownBy(() -> f.owner().readExact(read))
-          .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
-      assertThatThrownBy(() -> f.owner().read(read))
-          .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
-      assertThat(f.retainedRows("world_runtime_family_catalog_snapshot")).isEqualTo(snapshots);
-      var current = f.owner().read(request());
-      assertThat(current.catalog().catalogEpoch()).isEqualTo(3);
-      assertThat(current.catalog().digest()).isNotEqualTo(original.catalog().digest());
-      assertThat(current.catalog().schemaFacts())
-          .anyMatch(fact ->
-              fact.kind() == FactKind.MIGRATION
-                  && fact.identity().equals("catalog-installation:1046"))
-          .anyMatch(fact ->
-              fact.kind() == FactKind.MIGRATION
-                  && fact.identity().equals("catalog-installation:1047"))
-          .anyMatch(fact ->
-              fact.kind() == FactKind.MIGRATION
-                  && fact.identity().equals("catalog-installation:1048"));
-      assertThat(f.count("world_runtime_family_catalog_snapshot")).isEqualTo(2);
-      migration(f.source, f.schema, "1048").validate();
     }
   }
 

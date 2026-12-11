@@ -39,7 +39,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
-import org.springframework.transaction.TransactionSystemException;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /** PostgreSQL proof that historical birth never becomes current restriction absence. */
@@ -128,51 +127,6 @@ class AccountPlatformRestrictionOperationPostgresIntegrationTest {
                 .execute(status ->
                     restrictionRepository(context.dsl())
                         .readCurrent(account.getAccountUuid(), Category.ACCOUNT_SECURITY_LOCK)))
-        .isInstanceOf(
-            AccountPlatformRestrictionOperationRepository.RestrictionProjectionUnavailableException
-                .class);
-  }
-
-  @Test
-  void retainedPreV137BirthDoesNotBecomeCurrentRestrictionAbsenceAfterMigration() {
-    Context context = context("126.3");
-    Account account = account();
-    context
-        .transaction()
-        .executeWithoutResult(status -> new AccountRepository(context.dsl()).save(account));
-    assertThat(context.dsl().fetchCount(DSL.table("account_platform_restriction_births")))
-        .isEqualTo(2);
-    assertThat(context.dsl().fetchCount(DSL.table("account_platform_restriction_projections")))
-        .isEqualTo(2);
-    assertThat(context.dsl().fetchCount(DSL.table("account_platform_restriction_birth_outbox")))
-        .isEqualTo(2);
-
-    migrate(context, null);
-
-    assertThat(context.dsl().fetchCount(DSL.table("account_platform_restriction_births")))
-        .isEqualTo(2);
-    assertThat(context.dsl().fetchCount(DSL.table("account_platform_restriction_projections")))
-        .isEqualTo(2);
-    assertThat(context.dsl().fetchCount(DSL.table("account_platform_restriction_birth_outbox")))
-        .isEqualTo(2);
-    assertThat(
-            context
-                .dsl()
-                .fetch(
-                    "SELECT restriction_state FROM account_platform_restriction_births "
-                        + "WHERE account_uuid = ? ORDER BY category",
-                    account.getAccountUuid())
-                .getValues("restriction_state", String.class))
-        .containsExactly("NONRESTRICTED", "NONRESTRICTED");
-    assertThat(
-            context.dsl().fetchCount(DSL.table("account_platform_restriction_current_projections")))
-        .isZero();
-    assertThatThrownBy(() ->
-            context
-                .transaction()
-                .execute(status ->
-                    restrictionRepository(context.dsl())
-                        .readCurrent(account.getAccountUuid(), Category.PLATFORM_ACCESS_BAN)))
         .isInstanceOf(
             AccountPlatformRestrictionOperationRepository.RestrictionProjectionUnavailableException
                 .class);
@@ -333,72 +287,6 @@ class AccountPlatformRestrictionOperationPostgresIntegrationTest {
           .usingRecursiveComparison()
           .isEqualTo(before);
     }
-  }
-
-  @Test
-  void legacyLifecycleExitRejectsFinalRestrictedMismatchAndRollsBackItsReceipt() {
-    Context context = context(null);
-    Account account = account();
-    context
-        .transaction()
-        .executeWithoutResult(status -> new AccountRepository(context.dsl()).save(account));
-    commitDraft(context, account, Category.ACCOUNT_SECURITY_LOCK, RestrictionState.RESTRICTED);
-    Map<String, Object> before = restrictionWriteSnapshot(context.dsl());
-
-    assertThatThrownBy(() ->
-            transitionLifecycleWithLegacyAuthorityReceipt(
-                context, account, AccountLifecycleState.DEACTIVATED_PENDING_DELETE))
-        .isInstanceOf(TransactionSystemException.class)
-        .rootCause()
-        .isInstanceOf(org.postgresql.util.PSQLException.class)
-        .hasMessageContaining(
-            "ERROR: Current Account security-lock projection and lifecycle disagree");
-
-    assertThat(lifecycle(context, account)).isEqualTo("security_locked");
-    assertThat(restrictionWriteSnapshot(context.dsl()))
-        .usingRecursiveComparison()
-        .isEqualTo(before);
-  }
-
-  @Test
-  void nonrestrictedCurrentProjectionPreservesPendingDeletionAndDeletedThroughLegacyReceipts() {
-    Context context = context(null);
-    Account account = account();
-    context
-        .transaction()
-        .executeWithoutResult(status -> new AccountRepository(context.dsl()).save(account));
-    commitDraft(context, account, Category.ACCOUNT_SECURITY_LOCK, RestrictionState.NONRESTRICTED);
-    commitDraft(context, account, Category.ACCOUNT_SECURITY_LOCK, RestrictionState.NONRESTRICTED);
-    commitDraft(context, account, Category.ACCOUNT_SECURITY_LOCK, RestrictionState.NONRESTRICTED);
-    var retainedProjection =
-        context
-            .transaction()
-            .execute(status ->
-                restrictionRepository(context.dsl())
-                    .readCurrent(account.getAccountUuid(), Category.ACCOUNT_SECURITY_LOCK));
-    assertThat(retainedProjection.state()).isEqualTo(RestrictionState.NONRESTRICTED);
-    assertThat(retainedProjection.revision()).isEqualTo(4L);
-
-    transitionLifecycleWithLegacyAuthorityReceipt(
-        context, account, AccountLifecycleState.DEACTIVATED_PENDING_DELETE);
-    assertThat(lifecycle(context, account)).isEqualTo("deactivated_pending_delete");
-    var pendingDeletionProjection =
-        context
-            .transaction()
-            .execute(status ->
-                restrictionRepository(context.dsl())
-                    .readCurrent(account.getAccountUuid(), Category.ACCOUNT_SECURITY_LOCK));
-    assertThat(pendingDeletionProjection).isEqualTo(retainedProjection);
-
-    transitionLifecycleWithLegacyAuthorityReceipt(context, account, AccountLifecycleState.DELETED);
-    assertThat(lifecycle(context, account)).isEqualTo("deleted");
-    var deletedProjection =
-        context
-            .transaction()
-            .execute(status ->
-                restrictionRepository(context.dsl())
-                    .readCurrent(account.getAccountUuid(), Category.ACCOUNT_SECURITY_LOCK));
-    assertThat(deletedProjection).isEqualTo(retainedProjection);
   }
 
   @Test

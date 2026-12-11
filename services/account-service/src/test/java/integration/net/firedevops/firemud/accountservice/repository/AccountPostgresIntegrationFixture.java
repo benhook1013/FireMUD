@@ -1,12 +1,22 @@
 package integration.net.firedevops.firemud.accountservice.repository;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Properties;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuanceRepository;
 import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
 import net.firedevops.firemud.test.TestContainerImages;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.extension.AfterEachCallback;
+import org.junit.jupiter.api.extension.ExtensionContext;
+import org.junit.jupiter.api.function.Executable;
 import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -18,6 +28,8 @@ import org.testcontainers.containers.PostgreSQLContainer;
 
 /** Test-only PostgreSQL fixture backed by a disposable Testcontainers database. */
 public final class AccountPostgresIntegrationFixture {
+  public static final String FORK_CURRENT_SCHEMA = "gameplay_admission_current_template";
+
   /**
    * Typed Account issuance fixture composition using the actual DataSource transaction manager.
    * This honors MANDATORY owner writes and standalone REQUIRES_NEW read-only proof reads; it does
@@ -124,26 +136,53 @@ public final class AccountPostgresIntegrationFixture {
     String name = "account_fixture_" + UUID.randomUUID().toString().replace("-", "");
     var admin = new JdbcTemplate(dataSource());
     admin.execute("CREATE DATABASE " + name + (template == null ? "" : " TEMPLATE " + template));
-    return new OwnedDatabase(name);
+    return new OwnedDatabase(name, Objects.requireNonNull(databaseOid(name)));
+  }
+
+  private Long databaseOid(String name) {
+    return new JdbcTemplate(dataSource())
+        .queryForObject(
+            "SELECT (SELECT oid::bigint FROM pg_database WHERE datname = ?)", Long.class, name);
+  }
+
+  static void requireDatabaseIdentity(String name, long expected, Long actual) {
+    if (!Objects.equals(expected, actual)) {
+      throw new IllegalStateException("Test PostgreSQL database identity changed: " + name);
+    }
   }
 
   /** A fixture-owned database that may be frozen as an immutable clone source. */
   public final class OwnedDatabase implements AutoCloseable {
     private final String name;
+    private final long oid;
     private boolean sealed;
     private boolean closed;
 
-    private OwnedDatabase(String name) {
+    private OwnedDatabase(String name, long oid) {
       this.name = name;
+      this.oid = oid;
     }
 
     public DriverManagerDataSource dataSource(String schema) {
       if (sealed || closed) throw new IllegalStateException("Fixture database is not writable");
-      return AccountPostgresIntegrationFixture.this.dataSource(name, schema);
+      var source = AccountPostgresIntegrationFixture.this.dataSource(name, schema);
+      requireDatabaseIdentity(
+          name,
+          oid,
+          new JdbcTemplate(source)
+              .queryForObject(
+                  "SELECT oid::bigint FROM pg_database WHERE datname = current_database()",
+                  Long.class));
+      return source;
+    }
+
+    public boolean exists() {
+      return databaseOid(name) != null;
     }
 
     public void sealAsTemplate() {
       if (sealed || closed) throw new IllegalStateException("Fixture database is not writable");
+      requireDatabaseIdentity(name, oid, databaseOid(name));
       new JdbcTemplate(AccountPostgresIntegrationFixture.this.dataSource())
           .execute("ALTER DATABASE " + name + " ALLOW_CONNECTIONS false");
       sealed = true;
@@ -151,16 +190,104 @@ public final class AccountPostgresIntegrationFixture {
 
     public OwnedDatabase cloneDatabase() {
       if (!sealed || closed) throw new IllegalStateException("Fixture template is unavailable");
+      requireDatabaseIdentity(name, oid, databaseOid(name));
       return createDatabase(name);
     }
 
     @Override
     public void close() {
       if (!closed) {
+        requireDatabaseIdentity(name, oid, databaseOid(name));
         new JdbcTemplate(AccountPostgresIntegrationFixture.this.dataSource())
             .execute("DROP DATABASE " + name);
         closed = true;
       }
+    }
+  }
+
+  /** Prepares the fork's durable PostgreSQL and the sealed, current Account migration image. */
+  public static List<Map<String, Object>> prepareForkCurrentTemplate() {
+    return ForkCurrentAccountDatabase.prepare();
+  }
+
+  /** Checks out a private, migrated database. The caller owns its close. */
+  public static OwnedDatabase checkoutForkCurrentDatabase() {
+    return ForkCurrentAccountDatabase.checkout();
+  }
+
+  /** Registers private, freshly migrated databases for automatic cleanup after each test case. */
+  public static final class ForkDatabaseCases implements AfterEachCallback {
+    private final List<OwnedDatabase> databases = new ArrayList<>();
+
+    public DriverManagerDataSource checkout() {
+      var database = checkoutForkCurrentDatabase();
+      databases.add(database);
+      return database.dataSource(FORK_CURRENT_SCHEMA);
+    }
+
+    @Override
+    public void afterEach(ExtensionContext context) {
+      try {
+        assertAll(databases.reversed().stream().map(database -> (Executable) database::close));
+      } finally {
+        databases.clear();
+      }
+    }
+  }
+
+  public static List<Map<String, Object>> migrationHistory(DriverManagerDataSource dataSource) {
+    return new JdbcTemplate(dataSource)
+            .queryForList(
+                "SELECT installed_rank, version, script, checksum, success"
+                    + " FROM flyway_schema_history ORDER BY installed_rank")
+            .stream()
+            .map(Collections::unmodifiableMap)
+            .toList();
+  }
+
+  private static final class ForkCurrentAccountDatabase {
+    private static final AccountPostgresIntegrationFixture POSTGRES =
+        new AccountPostgresIntegrationFixture(true);
+    private static OwnedDatabase template;
+    private static List<Map<String, Object>> history;
+
+    private static synchronized List<Map<String, Object>> prepare() {
+      if (template != null) return history;
+
+      POSTGRES.start();
+      try {
+        var database = POSTGRES.createDatabase();
+        var source = database.dataSource(FORK_CURRENT_SCHEMA);
+        Flyway.configure()
+            .dataSource(source)
+            .schemas(FORK_CURRENT_SCHEMA)
+            .defaultSchema(FORK_CURRENT_SCHEMA)
+            .placeholders(Map.of("serviceSchema", FORK_CURRENT_SCHEMA))
+            .locations("classpath:db/migration")
+            .load()
+            .migrate();
+        var migrated = migrationHistory(source);
+        if (migrated.isEmpty())
+          throw new IllegalStateException("Account template was not migrated");
+        database.sealAsTemplate();
+        Runtime.getRuntime()
+            .addShutdownHook(new Thread(POSTGRES::stop, "account-fork-postgres-shutdown"));
+        history = migrated;
+        template = database;
+        return history;
+      } catch (RuntimeException | Error failure) {
+        try {
+          POSTGRES.stop();
+        } catch (RuntimeException | Error cleanup) {
+          failure.addSuppressed(cleanup);
+        }
+        throw failure;
+      }
+    }
+
+    private static synchronized OwnedDatabase checkout() {
+      prepare();
+      return template.cloneDatabase();
     }
   }
 

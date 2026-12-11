@@ -48,7 +48,6 @@ import org.postgresql.jdbc.PgConnection;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.testcontainers.containers.GenericContainer;
-import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
@@ -64,17 +63,8 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     extends CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSupport {
   @Container
-  static final PostgreSQLContainer<?> POSTGRES =
-      new PostgreSQLContainer<>(TestContainerImages.postgres());
-
-  @Container
   static final GenericContainer<?> REDIS =
       new GenericContainer<>(TestContainerImages.redis()).withExposedPorts(6379);
-
-  @Override
-  PostgreSQLContainer<?> postgresContainer() {
-    return POSTGRES;
-  }
 
   @Override
   GenericContainer<?> redisContainer() {
@@ -672,14 +662,16 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     try (var pool = new HikariDataSource();
         var blocker =
             java.sql.DriverManager.getConnection(
-                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+                databaseSettings().url(),
+                databaseSettings().username(),
+                databaseSettings().password());
         var caller = io.grpc.Context.current().withCancellation()) {
       // A non-pooled fixture would close its connection on ordinary release, masking
       // a missing retirement. Pin one driver loan from a real single-entry Hikari pool.
       pool.setPoolName("predecessor-denial-" + UUID.randomUUID());
-      pool.setJdbcUrl(POSTGRES.getJdbcUrl());
-      pool.setUsername(POSTGRES.getUsername());
-      pool.setPassword(POSTGRES.getPassword());
+      pool.setJdbcUrl(databaseSettings().url());
+      pool.setUsername(databaseSettings().username());
+      pool.setPassword(databaseSettings().password());
       pool.setSchema(schema);
       pool.setMaximumPoolSize(1);
       pool.setMinimumIdle(1);
@@ -1981,7 +1973,9 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     String schema = fixture.dsl().fetchSingle("SELECT current_schema()").get(0, String.class);
     try (var blocker =
         java.sql.DriverManager.getConnection(
-            POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
+            databaseSettings().url(),
+            databaseSettings().username(),
+            databaseSettings().password())) {
       blocker.setSchema(schema);
       blocker.setAutoCommit(false);
       var worker = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();

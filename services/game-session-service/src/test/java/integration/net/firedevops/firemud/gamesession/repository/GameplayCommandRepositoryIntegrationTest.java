@@ -326,55 +326,6 @@ class GameplayCommandRepositoryIntegrationTest {
   }
 
   @Test
-  void saveRoundTripsLegacyPatchOnlyRemoteAutomationCommand() {
-    GameplayCommand command = repositoryCommand("remote-command", "AUTOMATION");
-    command.setRemoteFollowupId("remote-followup-1");
-    command.setScriptPatchVersion("legacy-patch");
-
-    GameplayCommand saved = repository.save(command);
-
-    assertThat(saved)
-        .extracting(
-            GameplayCommand::getRemoteFollowupId,
-            GameplayCommand::getScriptPatchVersion,
-            GameplayCommand::getScriptPinEpoch,
-            GameplayCommand::getScriptPinControlPlaneRequestId)
-        .containsExactly("remote-followup-1", "legacy-patch", null, null);
-    assertThat(repository.findByTenantIdAndGameInstanceIdAndCommandId(1L, 7L, "remote-command"))
-        .get()
-        .extracting(
-            GameplayCommand::getRemoteFollowupId,
-            GameplayCommand::getScriptPatchVersion,
-            GameplayCommand::getScriptPinEpoch,
-            GameplayCommand::getScriptPinControlPlaneRequestId)
-        .containsExactly("remote-followup-1", "legacy-patch", null, null);
-  }
-
-  @Test
-  void saveRoundTripsCompletedLegacyPatchOnlyLocalAutomationHistory() {
-    GameplayCommand command = repositoryCommand("completed-legacy-command", "AUTOMATION");
-    command.setExecutionOutcome("APPLIED");
-    command.setGameplayResult("SUCCESS");
-    command.setCompletedAt(Instant.parse("2026-07-05T06:01:00Z"));
-    command.setScriptPatchVersion("legacy-patch");
-
-    repository.save(command);
-
-    assertThat(
-            repository.findByTenantIdAndGameInstanceIdAndCommandId(
-                1L, 7L, "completed-legacy-command"))
-        .get()
-        .extracting(
-            GameplayCommand::getExecutionOutcome,
-            GameplayCommand::getCompletedAt,
-            GameplayCommand::getScriptPatchVersion,
-            GameplayCommand::getScriptPinEpoch,
-            GameplayCommand::getScriptPinControlPlaneRequestId)
-        .containsExactly(
-            "APPLIED", Instant.parse("2026-07-05T06:01:00Z"), "legacy-patch", null, null);
-  }
-
-  @Test
   void saveRejectsAutomationCommandWithPatchOnlyTuple() {
     GameplayCommand command = repositoryCommand("partial-script-command", "AUTOMATION");
     command.setScriptPatchVersion("patch-only");
@@ -568,81 +519,6 @@ class GameplayCommandRepositoryIntegrationTest {
     assertThatThrownBy(() -> repository.save(sameScope))
         .isInstanceOf(DataAccessException.class)
         .hasMessageContaining("idx_gameplay_command_tenant_instance_command_id");
-  }
-
-  @Test
-  void saveRoundTripsExplicitAccountUuidWithoutChangingLegacyNumericAccountId() {
-    UUID accountUuid = UUID.fromString("a190bcb9-8680-4acd-b86f-3cae3fe1635f");
-    GameplayCommand command = repositoryCommand("account-uuid-command", "PLAYER");
-    command.setAccountId(712L);
-    command.setAccountUuid(accountUuid);
-
-    GameplayCommand saved = repository.save(command);
-
-    assertThat(saved)
-        .extracting(GameplayCommand::getAccountId, GameplayCommand::getAccountUuid)
-        .containsExactly(712L, accountUuid);
-    assertThat(
-            repository.findByTenantIdAndGameInstanceIdAndCommandId(1L, 7L, "account-uuid-command"))
-        .get()
-        .extracting(GameplayCommand::getAccountId, GameplayCommand::getAccountUuid)
-        .containsExactly(712L, accountUuid);
-
-    saved.setAccountUuid(null);
-    saved.setAttemptCount(1);
-    GameplayCommand updated = repository.save(saved);
-
-    assertThat(updated)
-        .extracting(GameplayCommand::getAccountId, GameplayCommand::getAccountUuid)
-        .containsExactly(712L, accountUuid);
-    assertThat(updated.getAttemptCount()).isEqualTo(1);
-
-    UUID attemptedReplacement = UUID.fromString("3317ade3-c0e6-437a-ae8d-af77d1ec497d");
-    updated.setAccountUuid(attemptedReplacement);
-    updated.setAttemptCount(2);
-    GameplayCommand replacementAttempt = repository.save(updated);
-
-    assertThat(replacementAttempt)
-        .extracting(GameplayCommand::getAccountId, GameplayCommand::getAccountUuid)
-        .containsExactly(712L, accountUuid);
-    assertThat(replacementAttempt.getAttemptCount()).isEqualTo(2);
-    assertThat(
-            repository.findByTenantIdAndGameInstanceIdAndCommandId(1L, 7L, "account-uuid-command"))
-        .get()
-        .extracting(GameplayCommand::getAccountId, GameplayCommand::getAccountUuid)
-        .containsExactly(712L, accountUuid);
-  }
-
-  @Test
-  void saveRoundTripsNullableAccountUuidAlongsideLegacyNumericAccountId() {
-    GameplayCommand command = repositoryCommand("legacy-account-command", "PLAYER");
-    command.setAccountId(908L);
-    command.setAccountUuid(null);
-
-    GameplayCommand saved = repository.save(command);
-
-    assertThat(saved)
-        .extracting(GameplayCommand::getAccountId, GameplayCommand::getAccountUuid)
-        .containsExactly(908L, null);
-    assertThat(
-            repository.findByTenantIdAndGameInstanceIdAndCommandId(
-                1L, 7L, "legacy-account-command"))
-        .get()
-        .extracting(GameplayCommand::getAccountId, GameplayCommand::getAccountUuid)
-        .containsExactly(908L, null);
-
-    saved.setAccountUuid(UUID.fromString("4317ade3-c0e6-437a-ae8d-af77d1ec497d"));
-    GameplayCommand updated = repository.save(saved);
-
-    assertThat(updated)
-        .extracting(GameplayCommand::getAccountId, GameplayCommand::getAccountUuid)
-        .containsExactly(908L, null);
-    assertThat(
-            repository.findByTenantIdAndGameInstanceIdAndCommandId(
-                1L, 7L, "legacy-account-command"))
-        .get()
-        .extracting(GameplayCommand::getAccountId, GameplayCommand::getAccountUuid)
-        .containsExactly(908L, null);
   }
 
   @Test

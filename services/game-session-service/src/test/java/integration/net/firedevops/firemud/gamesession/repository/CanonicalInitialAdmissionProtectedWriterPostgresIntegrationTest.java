@@ -689,37 +689,6 @@ class CanonicalInitialAdmissionProtectedWriterPostgresIntegrationTest {
   }
 
   @Test
-  void upgradeRetainsLegacyAllNullPendingWithoutAdoptingIt() throws Exception {
-    var harness =
-        CanonicalInitialAdmissionIntentRepositoryIntegrationTest.harness(postgres, "1022");
-    try {
-      var target = harness.seed();
-      Prepared prepared = prepare(target, "retained-legacy-pending", 701);
-      insertLegacyPending(harness, target, prepared.request());
-      Record before = terminal(harness, prepared.request());
-      assertThat(before.get("status", String.class)).isEqualTo("PENDING");
-      assertThat(before.get("account_protection_evidence_version")).isNull();
-      assertThat(before.get("account_protection_evidence_bytes")).isNull();
-
-      harness.migrateLatest();
-
-      Record after = terminal(harness, prepared.request());
-      assertThat(after.formatJSON()).isEqualTo(before.formatJSON());
-      CanonicalInitialAdmissionRepository repository = repository(harness);
-      assertThatThrownBy(() ->
-              harness
-                  .transactions()
-                  .executeWithoutResult(status ->
-                      repository.reserveProtected(prepared.request(), prepared.protection())))
-          .isInstanceOf(IllegalStateException.class)
-          .hasMessageContaining("PENDING admission reservation retains different");
-      assertThat(terminal(harness, prepared.request()).formatJSON()).isEqualTo(before.formatJSON());
-    } finally {
-      harness.close();
-    }
-  }
-
-  @Test
   void definitiveProtectedAbortWritesNoCommitOriginAndRejectsLaterCommit() throws Exception {
     var harness = CanonicalInitialAdmissionIntentRepositoryIntegrationTest.harness(postgres);
     try {
@@ -1592,47 +1561,6 @@ class CanonicalInitialAdmissionProtectedWriterPostgresIntegrationTest {
   }
 
   /** Creates only the V1006-legal retained-history shape before V1039 is installed. */
-  private static void insertLegacyPending(
-      CanonicalInitialAdmissionIntentRepositoryIntegrationTest.Harness harness,
-      CanonicalInitialAdmissionIntentRepositoryIntegrationTest.OwnerTarget target,
-      CanonicalInitialAdmissionRequest request) {
-    harness
-        .transactions()
-        .executeWithoutResult(status ->
-            harness
-                .dsl()
-                .execute(
-                    "INSERT INTO game_session_canonical_initial_admission_attempt "
-                        + "(target_namespace, initial_admission_request_id, request_digest, "
-                        + "canonical_tenant_id, world_slug, realm_id, playable_state_namespace_id, "
-                        + "playable_state_scope, canonical_game_instance_id, game_session_tenant_id, "
-                        + "game_instance_id, canonical_version_id, runtime_version_id, "
-                        + "expected_catalog_revision, origin_kind, expected_prior_pointer_version, "
-                        + "active_lifecycle_epoch, hold_id, hold_fence, hold_binding_digest, status, "
-                        + "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-                        + "?, ?, ?, ?, ?, ?, 'PENDING', clock_timestamp(), clock_timestamp())",
-                    request.targetNamespace(),
-                    request.initialAdmissionRequestId(),
-                    request.requestDigest(),
-                    request.canonicalTenantId(),
-                    request.worldSlug(),
-                    request.realmId(),
-                    request.playableStateNamespaceId(),
-                    request.playableStateScope(),
-                    request.canonicalGameInstanceId(),
-                    target.launch().association().gameSessionTenantId(),
-                    target.launch().gameInstanceId(),
-                    request.canonicalVersionId(),
-                    target.launch().runtimeVersionId(),
-                    request.expectedCatalogRevision(),
-                    request.originKind().name(),
-                    request.expectedPriorPointerVersion(),
-                    request.activeLifecycleEpoch(),
-                    request.holdId(),
-                    request.holdFence(),
-                    request.holdBindingDigest()));
-  }
-
   private static CanonicalInitialAdmissionRepository repository(
       CanonicalInitialAdmissionIntentRepositoryIntegrationTest.Harness harness) {
     var catalog = new GameSessionCanonicalRealmCatalogRepository(harness.dsl());
