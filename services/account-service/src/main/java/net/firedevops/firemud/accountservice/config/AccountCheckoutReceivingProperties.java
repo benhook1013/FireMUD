@@ -44,7 +44,7 @@ public record AccountCheckoutReceivingProperties(
     if (!effective.startsWith(custody)
         || overlaps(effective, privateRoot)
         || overlaps(effective, publicRoot)
-        || effective.equals(custody)) {
+        || isSameDirectory(effective, custody)) {
       throw new IllegalArgumentException("Dedicated control-ui custody must remain separate");
     }
     return effective;
@@ -52,6 +52,14 @@ public record AccountCheckoutReceivingProperties(
 
   public String gatewayPeerUri() {
     return "spiffe://firemud/ns/" + namespace + "/sa/spring-cloud-gateway";
+  }
+
+  private static boolean isSameDirectory(Path left, Path right) {
+    try {
+      return Files.isSameFile(left, right);
+    } catch (IOException | SecurityException unavailable) {
+      throw new IllegalArgumentException("Protected Account source root identity is unavailable");
+    }
   }
 
   private static boolean overlaps(Path custody, Path signer) {

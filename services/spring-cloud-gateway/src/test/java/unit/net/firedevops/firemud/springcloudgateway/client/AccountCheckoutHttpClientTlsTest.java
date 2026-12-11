@@ -71,7 +71,11 @@ class AccountCheckoutHttpClientTlsTest {
         LoopbackMtlsTestPki.create(
             temporaryDirectory,
             "Checkout HTTPS test CA",
-            new LoopbackMtlsTestPki.IdentitySpec("account-server", ACCOUNT_WORKLOAD, true));
+            new LoopbackMtlsTestPki.IdentitySpec("account-server", ACCOUNT_WORKLOAD, true),
+            new LoopbackMtlsTestPki.IdentitySpec(
+                "other-workload",
+                "spiffe://firemud/ns/checkout-test/sa/entity-management-service",
+                true));
     serverIdentity = pki.identity("account-server");
   }
 
@@ -302,6 +306,30 @@ class AccountCheckoutHttpClientTlsTest {
     assertThat(response.status()).isEqualTo(HttpStatus.BAD_GATEWAY);
     assertThat(requests).hasValue(0);
     assertThat(captured.get()).isNull();
+  }
+
+  @Test
+  void verifiesWorkloadIdentityEvenWhenTheCaAndHostnameMatch() throws Exception {
+    var captured = new AtomicReference<CapturedRequest>();
+    AtomicInteger requests =
+        startServer(
+            200,
+            JSON_RESPONSE,
+            captured,
+            MediaType.APPLICATION_JSON_VALUE,
+            "127.0.0.1",
+            Duration.ZERO,
+            pki.identity("other-workload"));
+    client = newClient(pki.caCertificate(), server.port());
+
+    var response =
+        client
+            .forward(HttpMethod.GET, SUBSCRIPTION_PATH, authorizationHeaders(), new byte[0])
+            .block(Duration.ofSeconds(8));
+
+    assertThat(response).isNotNull();
+    assertThat(response.status()).isEqualTo(HttpStatus.BAD_GATEWAY);
+    assertThat(requests).hasValue(0);
   }
 
   @Test
@@ -725,8 +753,24 @@ class AccountCheckoutHttpClientTlsTest {
       String host,
       Duration delay)
       throws Exception {
-    Path cert = writeCertificate(temporaryDirectory.resolve("account-server.crt"));
-    Path key = writePrivateKey(temporaryDirectory.resolve("account-server.key"));
+    return startServer(status, responseBody, captured, contentType, host, delay, serverIdentity);
+  }
+
+  private AtomicInteger startServer(
+      int status,
+      byte[] responseBody,
+      AtomicReference<CapturedRequest> captured,
+      String contentType,
+      String host,
+      Duration delay,
+      LoopbackMtlsTestPki.Identity identity)
+      throws Exception {
+    Path cert =
+        writeCertificate(temporaryDirectory.resolve("account-server.crt"), identity.certificate());
+    Path key =
+        Files.writeString(
+            temporaryDirectory.resolve("account-server.key"),
+            pem("PRIVATE KEY", identity.privateKey().getEncoded()));
     var sslContext = SslContextBuilder.forServer(cert.toFile(), key.toFile()).build();
     AtomicInteger requests = new AtomicInteger();
     server =
