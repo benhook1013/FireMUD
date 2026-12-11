@@ -10,6 +10,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority;
+import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountAuthorityUnavailable;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountRestrictionRefused;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAuthority;
 import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository;
@@ -322,6 +323,7 @@ public final class AccountControlUiIssuanceService {
                         tenantSource.orElseGet(
                             () -> authority.captureAccount(authenticated.accountId()));
                   } catch (AccountRestrictionRefused
+                      | AccountAuthorityUnavailable
                       | RestrictionProjectionUnavailableException restriction) {
                     if (selectedAdmission == null || selectedAdmission.custody() == null) {
                       throw restriction;
