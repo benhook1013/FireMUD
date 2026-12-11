@@ -88,15 +88,25 @@ class AccountCredentialAbuseRedisIntegrationTest {
     try (var key = key();
         var connection = application.connect(ByteArrayCodec.INSTANCE);
         var inspector = admin.connect(ByteArrayCodec.INSTANCE)) {
-      var service = service(policy, key, connection);
+      var service = inActiveWindow(policy, key, connection, inspector);
+      var seedSource = source("192.0.2.1");
+      String seedCandidate = "seed@example.test";
+      assertThat(service.admit(seedSource, seedCandidate).outcome()).isEqualTo(Outcome.ADMITTED);
+      var seedSubjects =
+          inspector.sync().keys(AccountCredentialAbuseSubjectKeys.PREFIX + "subject:*");
+      assertThat(seedSubjects).hasSize(2);
       for (int i = 0; i < 24; i++) {
         service.admit(source("192.0.2." + (i + 1)), "candidate" + i + "@example.test");
         assertEnvelope(inspector, policy);
       }
-      for (byte[] pressure :
-          inspector.sync().keys(AccountCredentialAbuseSubjectKeys.PREFIX + "pressure:*")) {
-        inspector.sync().del(List.of(pressure).toArray(byte[][]::new));
-      }
+      String pressurePattern = AccountCredentialAbuseSubjectKeys.PREFIX + "pressure:*";
+      var pressure = inspector.sync().keys(pressurePattern);
+      assertThat(pressure).hasSize(1);
+      assertThat(inspector.sync().del(pressure.toArray(byte[][]::new))).isEqualTo(1);
+      assertThat(inspector.sync().keys(pressurePattern)).isEmpty();
+      assertThat(inspector.sync().exists(seedSubjects.toArray(byte[][]::new))).isEqualTo(2);
+      assertThat(service.admit(seedSource, seedCandidate).outcome()).isEqualTo(Outcome.ADMITTED);
+      assertThat(inspector.sync().keys(pressurePattern)).hasSize(1);
       for (int i = 0; i < 24; i++) {
         service.admit(source("198.51.100." + (i + 1)), "new" + i + "@example.test");
         assertEnvelope(inspector, policy);

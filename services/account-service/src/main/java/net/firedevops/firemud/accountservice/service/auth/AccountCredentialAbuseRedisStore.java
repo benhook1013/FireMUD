@@ -13,9 +13,9 @@ import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.ReentrantLock;
@@ -72,7 +72,8 @@ public final class AccountCredentialAbuseRedisStore
   /**
    * Recover only via the explicit owner of the initial dedicated connection. The nonblocking
    * supplier opens a new pinned physical connection to the same qualified authority; its owner
-   * retains lifecycle responsibility for initial and replacement connections.
+   * retains lifecycle responsibility for initial and replacement connections, including a connection
+   * delivered by an underlying transport after the owner's opening future was cancelled.
    */
   public static AccountCredentialAbuseRedisStore recovering(
       StatefulRedisConnection<byte[], byte[]> connection,
@@ -187,7 +188,7 @@ public final class AccountCredentialAbuseRedisStore
   }
 
   private boolean recoverIfFenced(Attempt attempt) throws Exception {
-    if (!fenced) return true;
+    if (!fenced && connection.isOpen()) return true;
     if (reopen == null) return false;
     // Start recovery on a fresh invocation only. Retirement proves local transport custody,
     // not whether Redis applied the old command. Never replay, refund or settle that command.
@@ -200,8 +201,8 @@ public final class AccountCredentialAbuseRedisStore
     StatefulRedisConnection<byte[], byte[]> replacement;
     try {
       replacement = opening.get(attempt.remainingNanos(), TimeUnit.NANOSECONDS);
-    } catch (ExecutionException failure) {
-      // No connection was delivered. Later independent requests may try opening again.
+    } catch (ExecutionException | CancellationException failure) {
+      // No connection was delivered to this store. Later independent requests may try opening again.
       opening = null;
       throw failure;
     }
@@ -360,10 +361,7 @@ public final class AccountCredentialAbuseRedisStore
       }
       if (!nonMutating
           && failure instanceof ExecutionException completed
-          && completed.getCause() instanceof RedisCommandExecutionException serverRefusal
-          && (serverRefusal instanceof RedisNoScriptException
-              || PRE_EVAL_OOM.equals(serverRefusal.getMessage())
-              || DISPATCH_OOM.equals(serverRefusal.getMessage()))) {
+          && isPreExecutionRefusal(completed.getCause())) {
         // Deny this attempt; earlier known script effects are retained, with no refund or replay.
         attempt.inFlight = false;
         return null;
@@ -379,10 +377,22 @@ public final class AccountCredentialAbuseRedisStore
 
   private static boolean hasCompletedReply(RedisFuture<?> future) {
     try {
-      return future.toCompletableFuture().state() == Future.State.SUCCESS;
+      var completed = future.toCompletableFuture();
+      return switch (completed.state()) {
+        case SUCCESS -> true;
+        case FAILED -> isPreExecutionRefusal(completed.exceptionNow());
+        default -> false;
+      };
     } catch (RuntimeException unavailable) {
       return false;
     }
+  }
+
+  private static boolean isPreExecutionRefusal(Throwable failure) {
+    return failure instanceof RedisCommandExecutionException refusal
+        && (refusal instanceof RedisNoScriptException
+            || PRE_EVAL_OOM.equals(refusal.getMessage())
+            || DISPATCH_OOM.equals(refusal.getMessage()));
   }
 
   private final class Attempt {

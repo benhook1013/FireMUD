@@ -15,6 +15,8 @@ import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import net.firedevops.firemud.accountservice.config.AccountCredentialAbuseConfiguration;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.utility.DockerImageName;
@@ -30,6 +32,7 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
   static final String QUALIFIED_REDIS_VERSION_LINE = "redis_version:8.10.3\r\n";
 
   private static final long PROCESS_BYTES = 256L * 1024 * 1024;
+  private final AtomicBoolean applicationAvailable = new AtomicBoolean(true);
   private RedisClient client;
   private StatefulRedisConnection<byte[], byte[]> connection;
   private AccountCredentialAbuseSubjectKeys.DigestKey key;
@@ -144,7 +147,9 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
               AccountCredentialAbusePolicySource.controlled(policy, key),
               connection,
               () ->
-                  client.connectAsync(ByteArrayCodec.INSTANCE, ownerEndpoint).toCompletableFuture(),
+                  applicationAvailable.get()
+                      ? client.connectAsync(ByteArrayCodec.INSTANCE, ownerEndpoint).toCompletableFuture()
+                      : CompletableFuture.failedFuture(new IllegalStateException("Fixture owner unavailable")),
               Clock.systemUTC());
     } catch (RuntimeException | Error failure) {
       try {
@@ -181,8 +186,9 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
     return Long.parseLong(new String(time.getFirst(), java.nio.charset.StandardCharsets.US_ASCII));
   }
 
-  /** Close only this fixture's real application connection; no cache or Coordination reset. */
-  public void disconnectApplication() {
+  /** Hold this fixture's application transport down without touching Cache or Coordination data. */
+  public void makeApplicationUnavailable() {
+    applicationAvailable.set(false);
     connection.close();
   }
 

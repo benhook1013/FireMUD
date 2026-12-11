@@ -178,6 +178,57 @@ class AccountCredentialAbuseRedisStoreTest {
   }
 
   @Test
+  void idleClosedConnectionAndClosedReplacementDoNotStrandFreshRequests() {
+    var initial = new AsyncFixture();
+    var closedReplacement = new AsyncFixture();
+    var healthyReplacement = new AsyncFixture();
+    initial.open.set(false);
+    closedReplacement.open.set(false);
+    var openings = new AtomicInteger();
+    var store =
+        new AccountCredentialAbuseRedisStore(
+            initial.connection,
+            initial.nanos::get,
+            () ->
+                CompletableFuture.completedFuture(
+                    openings.incrementAndGet() == 1
+                        ? closedReplacement.connection
+                        : healthyReplacement.connection));
+    assertThat(store.admit(initial.policy, initial.buckets, initial.now)).isNull();
+    assertThat(openings).hasValue(1);
+    assertThat(initial.calls).isEmpty();
+    assertThat(closedReplacement.calls).isEmpty();
+    assertThat(store.admit(initial.policy, initial.buckets, initial.now)).isNotNull();
+    assertThat(openings).hasValue(2);
+    assertThat(healthyReplacement.calls).hasSize(6);
+  }
+
+  @Test
+  void cancelledOpenDoesNotStrandLaterRequestsButPendingOpenIsRetained() {
+    var initial = new AsyncFixture(Duration.ofMillis(100), Duration.ofSeconds(1));
+    var replacement = new AsyncFixture();
+    initial.open.set(false);
+    var opening = new CompletableFuture<StatefulRedisConnection<byte[], byte[]>>();
+    var openings = new AtomicInteger();
+    var store =
+        new AccountCredentialAbuseRedisStore(
+            initial.connection,
+            initial.nanos::get,
+            () ->
+                openings.incrementAndGet() == 1
+                    ? opening
+                    : CompletableFuture.completedFuture(replacement.connection));
+    assertThat(store.admit(initial.policy, initial.buckets, initial.now)).isNull();
+    assertThat(store.admit(initial.policy, initial.buckets, initial.now)).isNull();
+    assertThat(openings).hasValue(1);
+    opening.cancel(false);
+    assertThat(store.admit(initial.policy, initial.buckets, initial.now)).isNull();
+    assertThat(openings).hasValue(1);
+    assertThat(store.admit(initial.policy, initial.buckets, initial.now)).isNotNull();
+    assertThat(openings).hasValue(2);
+  }
+
+  @Test
   void interruptedQueuedWaiterDoesNotPoisonConcurrentHolderOrNextRequest() throws Exception {
     // Keep the real lock budget independent of the observation and join watchdogs.
     var fixture = new AsyncFixture(Duration.ofSeconds(8), Duration.ofSeconds(9));
@@ -326,6 +377,29 @@ class AccountCredentialAbuseRedisStoreTest {
         (command, evaluation, reply, future) -> {
           if (command.equals("EVAL") && evaluation == 3) {
             future.complete(reply);
+            Thread.currentThread().interrupt();
+          }
+        };
+    try {
+      assertThat(store.admit(fixture.policy, fixture.buckets, fixture.now)).isNull();
+      assertThat(Thread.currentThread().isInterrupted()).isTrue();
+    } finally {
+      Thread.interrupted();
+    }
+    assertThat(fixture.calls).hasSize(6);
+    assertThat(fixture.cancellations.get()).isZero();
+    assertThat(store.admit(fixture.policy, fixture.buckets, fixture.now)).isNotNull();
+    assertThat(fixture.calls).hasSize(12);
+  }
+
+  @Test
+  void interruptedKnownPreExecutionRefusalDoesNotFenceStore() {
+    var fixture = new AsyncFixture();
+    var store = fixture.store();
+    fixture.beforeWait =
+        (command, evaluation, reply, future) -> {
+          if (command.equals("EVAL") && evaluation == 3) {
+            future.completeExceptionally(new RedisNoScriptException("NOSCRIPT"));
             Thread.currentThread().interrupt();
           }
         };

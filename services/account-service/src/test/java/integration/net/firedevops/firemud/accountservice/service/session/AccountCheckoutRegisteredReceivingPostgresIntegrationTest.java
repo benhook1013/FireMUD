@@ -332,7 +332,7 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         assertThat(throttled.headers().firstValue("retry-after")).contains("1");
         assertThat(throttled.body()).contains("AUTH_RETRY_LATER");
 
-        abuse.disconnectApplication();
+        abuse.makeApplicationUnavailable();
         var freshRequestId = UUID.randomUUID();
         var fresh = new HashMap<String, Object>(login);
         fresh.put("requestId", freshRequestId);
