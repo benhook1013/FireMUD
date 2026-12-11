@@ -10,6 +10,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAuthority;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl.ControlUiPrimaryIdentity;
@@ -54,6 +55,14 @@ public class AccountControlUiIssuanceRepository {
   void lockReplayRequest(UUID requestId) {
     requireTransaction();
     Objects.requireNonNull(requestId);
+    withReplayLockTimeout(() ->
+        dsl.fetch(
+            "SELECT pg_advisory_xact_lock(hashtextextended(?::text, ?))",
+            requestId,
+            "control-ui-issuance-replay".hashCode()));
+  }
+
+  private <T> T withReplayLockTimeout(Supplier<T> statement) {
     Integer previous =
         dsl.fetchSingle(
                 "SELECT setting::integer FROM pg_catalog.pg_settings"
@@ -62,13 +71,11 @@ public class AccountControlUiIssuanceRepository {
     if (previous == null || previous < 0) throw denied();
     boolean override = previous == 0 || previous > REPLAY_LOCK_TIMEOUT_MILLIS;
     if (override) setReplayLockTimeout(REPLAY_LOCK_TIMEOUT_MILLIS);
-    dsl.fetch(
-        "SELECT pg_advisory_xact_lock(hashtextextended(?::text, ?))",
-        requestId,
-        "control-ui-issuance-replay".hashCode());
+    T result = statement.get();
     // A failed lock statement aborts this transaction, clearing the local setting on rollback.
-    // On success restore the prior budget without releasing the transaction-owned lock.
+    // On success restore the prior budget without releasing transaction-owned locks.
     if (override) setReplayLockTimeout(previous);
+    return result;
   }
 
   private void setReplayLockTimeout(int milliseconds) {
@@ -91,16 +98,17 @@ public class AccountControlUiIssuanceRepository {
   void recordReplayFailure(Stored original) {
     requireTransaction();
     int next = countReplayFailures(original) + 1;
-    if (next > 5
-        || dsl.execute(
+    if (next > 5) throw denied();
+    // The foreign-key check can wait for a lock on the exact issuance row.
+    int inserted =
+        withReplayLockTimeout(() ->
+            dsl.execute(
                 "INSERT INTO account_control_ui_issuance_replay_failures"
                     + " (operation_id, request_id, failure_number) VALUES (?, ?, ?)",
                 original.operationId,
                 original.requestId,
-                next)
-            != 1) {
-      throw denied();
-    }
+                next));
+    if (inserted != 1) throw denied();
   }
 
   Stored findToken(String tokenHash) {

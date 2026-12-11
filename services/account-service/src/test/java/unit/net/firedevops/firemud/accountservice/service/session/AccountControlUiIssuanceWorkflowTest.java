@@ -1010,6 +1010,46 @@ class AccountControlUiIssuanceWorkflowTest {
     org.mockito.Mockito.verifyNoInteractions(f.primary, f.operations, f.signers, f.registry);
   }
 
+  @ParameterizedTest
+  @ValueSource(ints = {0, 320})
+  void replayFailureInsertUsesOnlyTheExistingOrBoundedLockBudget(int previousTimeout) {
+    var f = new Fixture(NOW.plusSeconds(30));
+    var original = f.storedAccount("COMMITTED", f.recoveryExpiry, "original-account-token-hash");
+    var dsl = mock(DSLContext.class);
+    var count = mock(Record.class);
+    var timeout = mock(Record.class);
+    String countSql =
+        "SELECT count(*)::integer AS failures FROM account_control_ui_issuance_replay_failures"
+            + " WHERE operation_id = ? AND request_id = ?";
+    String timeoutSql =
+        "SELECT setting::integer FROM pg_catalog.pg_settings"
+            + " WHERE name = 'lock_timeout' AND unit = 'ms'";
+    String setTimeoutSql = "SELECT set_config('lock_timeout', ?, true)";
+    String insertSql =
+        "INSERT INTO account_control_ui_issuance_replay_failures"
+            + " (operation_id, request_id, failure_number) VALUES (?, ?, ?)";
+    when(dsl.fetchOne(countSql, original.operationId, original.requestId)).thenReturn(count);
+    when(count.get("failures", Integer.class)).thenReturn(2);
+    when(dsl.fetchSingle(timeoutSql)).thenReturn(timeout);
+    when(timeout.get(0, Integer.class)).thenReturn(previousTimeout);
+    when(dsl.execute(insertSql, original.operationId, original.requestId, 3)).thenReturn(1);
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+
+    new AccountControlUiIssuanceRepository(dsl).recordReplayFailure(original);
+
+    var order = inOrder(dsl);
+    order.verify(dsl).fetchOne(countSql, original.operationId, original.requestId);
+    order.verify(dsl).fetchSingle(timeoutSql);
+    if (previousTimeout == 0) order.verify(dsl).fetch(setTimeoutSql, "750ms");
+    order.verify(dsl).execute(insertSql, original.operationId, original.requestId, 3);
+    if (previousTimeout == 0) {
+      order.verify(dsl).fetch(setTimeoutSql, "0ms");
+    } else {
+      verify(dsl, never()).fetch(org.mockito.ArgumentMatchers.eq(setTimeoutSql), anyString());
+    }
+    order.verifyNoMoreInteractions();
+  }
+
   private static final class Fixture {
     final UUID requestId = UUID.randomUUID();
     final UUID operationId = UUID.randomUUID();
