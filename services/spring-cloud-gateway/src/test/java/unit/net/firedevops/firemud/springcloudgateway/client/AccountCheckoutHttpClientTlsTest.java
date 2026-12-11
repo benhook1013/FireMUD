@@ -261,7 +261,11 @@ class AccountCheckoutHttpClientTlsTest {
   void preservesWebhookBytesAndForwardsOnlyContentTypeAndStripeSignature() throws Exception {
     var captured = new AtomicReference<CapturedRequest>();
     AtomicInteger requests =
-        startServer(200, "{\"state\":\"COMMITTED\"}".getBytes(StandardCharsets.UTF_8), captured);
+        startServer(
+            200,
+            "{\"state\":\"COMMITTED\",\"internalNote\":\"synthetic-only\"}"
+                .getBytes(StandardCharsets.UTF_8),
+            captured);
     client = newClient(pki.caCertificate(), server.port());
     byte[] rawPayload = "{\n  \"id\": \"evt_123\"\n}\n".getBytes(StandardCharsets.UTF_8);
     HttpHeaders headers = new HttpHeaders();
@@ -277,6 +281,8 @@ class AccountCheckoutHttpClientTlsTest {
 
     assertThat(response).isNotNull();
     assertThat(response.status()).isEqualTo(HttpStatus.OK);
+    assertThat(response.body())
+        .isEqualTo("{\"state\":\"COMMITTED\"}".getBytes(StandardCharsets.UTF_8));
     assertThat(requests).hasValue(1);
     assertThat(captured.get().body()).isEqualTo(rawPayload);
     assertThat(captured.get().contentType()).startsWith("application/json");

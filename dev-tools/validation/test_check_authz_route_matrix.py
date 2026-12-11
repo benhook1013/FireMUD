@@ -227,6 +227,24 @@ class AuthzRouteMatrixValidationTest(unittest.TestCase):
                     )
                 )
 
+    def test_first_invoice_routes_must_bind_the_authenticated_current_billing_owner(self):
+        for route_name in EXPECTED_FIRST_INVOICE_ROUTES:
+            with self.subTest(route=route_name):
+                document = self.validator.yaml.safe_load(
+                    MATRIX.read_text(encoding="utf-8")
+                )
+                route = route_for(document, "account-service", route_name)
+                self.assertEqual(
+                    "authenticated_current_subscription_billing_owner", route["subject_binding"]
+                )
+                route["subject_binding"] = "explicit_target_account_id"
+
+                self.assertIn(
+                    f"account-service {route_name} must declare subject_binding "
+                    "authenticated_current_subscription_billing_owner",
+                    validate_document(self.validator, document),
+                )
+
     def test_first_invoice_routes_cannot_be_promoted_while_held(self):
         for route_name in EXPECTED_FIRST_INVOICE_ROUTES:
             with self.subTest(route=route_name):

@@ -19,8 +19,7 @@ import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuse
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAdmissionCoordinator;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
-import net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader.RegistryExpiryRefusedException;
-import net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader.RegistryRefusedException;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader.RegistryAbsentException;
 import net.firedevops.firemud.common.EmailCanonicalization;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec.SourceContext;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
@@ -435,14 +434,15 @@ public final class AccountControlUiIssuanceService {
             throw denied();
           }
         }
+        if (!clock.instant().isBefore(committed.stored.recoveryExpiry)) {
+          throw new RecoveryLost(committed.stored);
+        }
         return new IssuedCredential(
             credential,
             committed.stored.accountId,
             committed.stored.expiresAt,
             committed.stored.recoveryExpiry);
-      } catch (RegistryExpiryRefusedException conflictingExpiry) {
-        throw conflictingExpiry;
-      } catch (RegistryRefusedException missing) {
+      } catch (RegistryAbsentException missing) {
         if (Boolean.TRUE.equals(
             transaction.execute(ignored -> operations.isDurablyRevoked(committed.stored)))) {
           throw new PermanentRecoveryDenialException();

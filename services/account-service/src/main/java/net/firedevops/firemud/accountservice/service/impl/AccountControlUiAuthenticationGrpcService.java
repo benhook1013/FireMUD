@@ -16,6 +16,7 @@ import net.firedevops.firemud.accountservice.service.session.AccountControlUiAct
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService.OriginalAccountBearerTimeRefused;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiIssuanceService;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader.RegistryRefusedException;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiSignerOwner.SignerReceiptRefusedException;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationException;
@@ -96,6 +97,7 @@ public final class AccountControlUiAuthenticationGrpcService
         | AccountControlUiIssuanceService.PermanentRecoveryDenialException
         | AccountBearerCurrentnessRefused
         | RegistryRefusedException
+        | SignerReceiptRefusedException
         | AccountRestrictionRefused
         | OriginalAccountBearerTimeRefused
         | VerificationException denied) {
