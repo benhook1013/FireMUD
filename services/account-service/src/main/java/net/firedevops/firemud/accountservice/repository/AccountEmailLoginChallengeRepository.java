@@ -84,6 +84,15 @@ public class AccountEmailLoginChallengeRepository {
 
   /** Confirms consumption of the exact challenge despite concurrent expired-row cleanup. */
   public boolean consumeCurrent(AccountEmailLoginChallenge entity) {
+    return consumeExact(entity, org.jooq.impl.DSL.noCondition());
+  }
+
+  /** Consumes only the still-current, unexpired login challenge for issuance. */
+  public boolean consumeUnexpired(AccountEmailLoginChallenge entity, LocalDateTime now) {
+    return consumeExact(entity, ACCOUNT_EMAIL_LOGIN_CHALLENGE.EXPIRES_AT.gt(now));
+  }
+
+  private boolean consumeExact(AccountEmailLoginChallenge entity, org.jooq.Condition extra) {
     return entity != null
         && entity.getId() != null
         && dsl.deleteFrom(ACCOUNT_EMAIL_LOGIN_CHALLENGE)
@@ -91,6 +100,7 @@ public class AccountEmailLoginChallengeRepository {
                 .and(ACCOUNT_EMAIL_LOGIN_CHALLENGE.ACCOUNT_ID.eq(entity.getAccountId()))
                 .and(ACCOUNT_EMAIL_LOGIN_CHALLENGE.CODE_HASH.eq(entity.getCodeHash()))
                 .and(ACCOUNT_EMAIL_LOGIN_CHALLENGE.EXPIRES_AT.eq(entity.getExpiresAt()))
+                .and(extra)
                 .execute()
             == 1;
   }

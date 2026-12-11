@@ -159,8 +159,9 @@ class AccountCheckoutHttpAuthInterceptorTest {
   void unrelatedBillingHandlerDoesNotInheritTheExactOwnerException() throws Exception {
     var actors = mock(AccountControlUiActorService.class);
     var legacy = mock(JwtUtil.class);
-    var interceptor =
-        new AccountCheckoutHttpAuthInterceptor(legacy, new HttpAuthProperties(), actors);
+    var properties = new HttpAuthProperties();
+    properties.setEnabled(true);
+    var interceptor = new AccountCheckoutHttpAuthInterceptor(legacy, properties, actors);
     when(legacy.parseToken("ordinary-billing-request"))
         .thenThrow(new MalformedJwtException("controlled invalid token"));
     var request = new MockHttpServletRequest("GET", "/billing/arbitrary");
@@ -173,6 +174,11 @@ class AccountCheckoutHttpAuthInterceptorTest {
     assertThat(interceptor.preHandle(request, response, handler)).isFalse();
     assertThat(response.getStatus()).isEqualTo(401);
     verify(legacy).parseToken("ordinary-billing-request");
+    var disabled = new AccountCheckoutHttpAuthInterceptor(legacy, new HttpAuthProperties(), actors);
+    var unprotectedResponse = new MockHttpServletResponse();
+    assertThat(disabled.preHandle(request, unprotectedResponse, handler)).isTrue();
+    assertThat(unprotectedResponse.getStatus()).isEqualTo(200);
+    verifyNoMoreInteractions(legacy);
     verifyNoInteractions(actors);
   }
 
