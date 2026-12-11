@@ -1180,13 +1180,39 @@ describe('owner first-invoice checkout', () => {
     expect(second.confirmationRequestId).toBe(first.confirmationRequestId);
   });
 
-  it.each(['processing', 'succeeded'])(
+  it('continues read-only status polling for a locally closed reconciliation', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const { client, stripe, setCurrent } = setup({
+      ...initial,
+      state: 'RECONCILING',
+    });
+    await screen.findByText(/Account is reconciling this payment/);
+    fireEvent.click(screen.getByRole('button', { name: 'Close checkout' }));
+    const priorReads = client.read.mock.calls.length;
+    setCurrent({ ...initial, state: 'COMMITTED' });
+    await act(async () => vi.advanceTimersByTimeAsync(3000));
+    await screen.findByText(/Account confirmed and committed/);
+    expect(client.read).toHaveBeenCalledTimes(priorReads + 1);
+    await act(async () => vi.advanceTimersByTimeAsync(6000));
+    expect(client.read).toHaveBeenCalledTimes(priorReads + 1);
+    expect(client.confirm).not.toHaveBeenCalled();
+    expect(client.renew).not.toHaveBeenCalled();
+    expect(stripe.handleNextAction).not.toHaveBeenCalled();
+  });
+
+  it.each(['processing', 'succeeded', 'lost transport reply'])(
     'refreshes closed Account status after %s settles at expiry',
     async (status) => {
       const { client, stripe, setCurrent } = setup();
       const now = vi.spyOn(Date, 'now');
       const handoff = deferred<{ status: string; clientSecret: null }>();
-      client.confirm.mockReturnValueOnce(handoff.promise);
+      client.confirm.mockReturnValueOnce(
+        status === 'lost transport reply'
+          ? handoff.promise.then(() => {
+              throw new FirstInvoiceError(0);
+            })
+          : handoff.promise
+      );
       fireEvent.click(await consent());
       await waitFor(() => expect(client.confirm).toHaveBeenCalledOnce());
       fireEvent.click(screen.getByRole('button', { name: 'Close checkout' }));
@@ -1204,6 +1230,46 @@ describe('owner first-invoice checkout', () => {
       expect(client.confirm).toHaveBeenCalledOnce();
       expect(client.renew).not.toHaveBeenCalled();
       expect(stripe.handleNextAction).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([false, true])(
+    'distinguishes rate-limit refusal from unresolved prior proof (%s)',
+    async (priorUnresolved) => {
+      const { client } = setup();
+      if (priorUnresolved) {
+        client.reauthenticate.mockRejectedValueOnce(new FirstInvoiceError(0));
+        fireEvent.click(await consent());
+        await screen.findByText(/Account may have saved/);
+        fireEvent.change(
+          screen.getByLabelText('Primary authentication secret'),
+          {
+            target: { value: 'primary-secret' },
+          }
+        );
+      }
+
+      client.reauthenticate.mockRejectedValueOnce(new FirstInvoiceError(429));
+      fireEvent.click(
+        priorUnresolved
+          ? screen.getByRole('button', {
+              name: /Authorize first-invoice charge|Resume exact confirmation/,
+            })
+          : await consent()
+      );
+      await screen.findByText(
+        priorUnresolved
+          ? /Too many authentication requests.*earlier attempt is still unresolved/
+          : /Too many authentication requests.*This request did not reach Account/
+      );
+      expect(screen.queryByText(/Account may have saved/)).toBeNull();
+      if (priorUnresolved) {
+        expect(client.reauthenticate.mock.calls[1][1]).toEqual(
+          client.reauthenticate.mock.calls[0][1]
+        );
+      }
+      expect(client.confirm).not.toHaveBeenCalled();
+      expect(client.renew).not.toHaveBeenCalled();
     }
   );
 

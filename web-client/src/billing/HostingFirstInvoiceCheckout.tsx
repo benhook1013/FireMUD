@@ -122,7 +122,8 @@ export default function HostingFirstInvoiceCheckout({
     // The session transport bounds the actual request, including network failure.
     networkMode: 'always',
     refetchOnWindowFocus: true,
-    enabled: !closed || pending,
+    enabled: (current) =>
+      !closed || pending || current.state.data?.state === 'RECONCILING',
     refetchInterval: (current) =>
       current.state.data?.state === 'RECONCILING' ||
       (current.state.data?.state === 'AWAITING_PAYMENT' &&
@@ -660,17 +661,42 @@ export default function HostingFirstInvoiceCheckout({
     } catch (error) {
       const staleEvidenceRefusal =
         error instanceof FirstInvoiceError && [409, 410].includes(error.status);
-      const refusalAfterClose =
-        staleEvidenceRefusal &&
+      const dispatchedAfterClose =
         mounted.current &&
         closedOperation.current === currentOperation &&
         submittedAttempt !== null &&
         attempt.current === submittedAttempt;
+      const refusalAfterClose = staleEvidenceRefusal && dispatchedAfterClose;
+      if (
+        dispatchedAfterClose &&
+        (!(error instanceof FirstInvoiceError) || error.status === 0)
+      ) {
+        // Dispatch may have succeeded before the transport failed. Observe the
+        // same invoice without changing its retained request or sending again.
+        await query.refetch();
+        return;
+      }
       const sameUndispatchedProof =
         awaitingReauthentication &&
         reauthenticationAttempt !== null &&
         !reauthenticationAttempt.dispatched &&
         attempt.current === reauthenticationAttempt;
+      if (
+        sameUndispatchedProof &&
+        (active() || locallyClosed()) &&
+        error instanceof FirstInvoiceError &&
+        error.status === 429
+      ) {
+        // Gateway refused this invocation before Account could receive it.
+        // Leave any uncertainty from a prior attempt exactly as it was.
+        setMessage(
+          unresolvedReauthentication?.requestId ===
+            reauthenticationAttempt?.requestId
+            ? 'Too many authentication requests. Wait before retrying with the same secret or code. The earlier attempt is still unresolved.'
+            : 'Too many authentication requests. Wait before trying again. This request did not reach Account.'
+        );
+        return;
+      }
       const openingProofRetry =
         sameUndispatchedProof &&
         reauthenticationAttempt !== null &&
