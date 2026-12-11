@@ -200,11 +200,18 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
 
   @org.junit.jupiter.api.AfterAll
   static void closeOwnedNetwork() {
-    credentialCache.stop();
-    replica.stop();
-    redis.stop();
-    postgres.stop();
-    NETWORK.close();
+    Throwable failure = null;
+    for (Runnable cleanup :
+        List.<Runnable>of(credentialCache::stop, replica::stop, redis::stop, postgres::stop, NETWORK::close)) {
+      try {
+        cleanup.run();
+      } catch (RuntimeException | Error cleanupFailure) {
+        if (failure == null) failure = cleanupFailure;
+        else if (failure != cleanupFailure) failure.addSuppressed(cleanupFailure);
+      }
+    }
+    if (failure instanceof RuntimeException runtimeFailure) throw runtimeFailure;
+    if (failure instanceof Error error) throw error;
   }
 
   @TempDir Path temporary;

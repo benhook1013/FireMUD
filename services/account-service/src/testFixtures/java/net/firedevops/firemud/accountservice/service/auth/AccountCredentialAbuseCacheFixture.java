@@ -237,13 +237,18 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
   /** Start a bounded receiving test with room before the next shared Redis window. */
   public long awaitAdmissionWindowHeadroom() throws InterruptedException {
     long stop = System.nanoTime() + Duration.ofSeconds(12).toNanos();
-    while (System.nanoTime() < stop) {
+    while (true) {
       long seconds = admissionServerSecond();
       long secondsUntilRollover = WINDOW_SECONDS - Math.floorMod(seconds, WINDOW_SECONDS);
       if (secondsUntilRollover > 10) return Math.floorDiv(seconds, WINDOW_SECONDS);
-      Thread.sleep(Duration.ofSeconds(secondsUntilRollover));
+      long remaining = stop - System.nanoTime();
+      if (remaining <= 0) {
+        throw new AssertionError("No Redis admission window with enough test headroom");
+      }
+      // One final bounded TIME read after the sleep may observe the new window.
+      Thread.sleep(
+          Duration.ofNanos(Math.min(remaining, Duration.ofSeconds(secondsUntilRollover).toNanos())));
     }
-    throw new AssertionError("No Redis admission window with enough test headroom");
   }
 
   public long admissionWindow() {

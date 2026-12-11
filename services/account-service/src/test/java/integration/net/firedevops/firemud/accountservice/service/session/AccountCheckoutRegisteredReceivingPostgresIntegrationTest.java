@@ -315,13 +315,10 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
             }
             denied.put("requestId", UUID.randomUUID());
             var response = receiving.request("POST", "/api/account/auth/login", null, denied);
+            assertThat(response.statusCode())
+                .as("unexpected abuse admission response after sending the request")
+                .isIn(401, 429);
             rolledOver = abuse.admissionWindow() != window;
-            if (response.statusCode() == 503) {
-              assertThat(rolledOver).as("unexpected same-window abuse admission refusal").isTrue();
-              assertThat(response.body()).contains("AUTH_ABUSE_CONTROL_UNAVAILABLE");
-              break;
-            }
-            assertThat(response.statusCode()).isIn(401, 429);
             if (rolledOver) break;
             if (response.statusCode() == 429) {
               throttled = response;
