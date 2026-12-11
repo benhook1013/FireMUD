@@ -1147,6 +1147,29 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
   }
 
   @Test
+  void canceledReconciliationStatusRequiresConflictEligibleAmountsWithoutNarrowingProvisioning() {
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    var invoice = invoice("in_exact", "pi_exact", 2400, "usd");
+    Record found = mock(Record.class);
+    when(found.get(0, Boolean.class)).thenReturn(true);
+    when(dsl.fetchSingle(
+            startsWith("SELECT EXISTS ("), eq(invoice.subscriptionId()), eq(invoice.digest())))
+        .thenAnswer(call -> {
+          assertThat(call.<String>getArgument(0))
+              .contains(
+                  "(payment.intent->'amount')::jsonb = to_jsonb(invoice.amount)",
+                  "(payment.intent->'amount_received')::jsonb = to_jsonb(invoice.amount)",
+                  "AND (subscription.status <> 'canceled' OR\n"
+                      + "  (consent.request_id IS NULL\n"
+                      + "    AND intake.received_at >= invoice.captured_at\n"
+                      + "    AND btrim((payment.intent->'amount')::text, E' \t\r\n') = invoice.amount::text\n"
+                      + "    AND btrim((payment.intent->'amount_received')::text, E' \t\r\n') = invoice.amount::text))");
+          return found;
+        });
+    assertThat(payments.hasReconciliationOnlySignedSuccessIntake(invoice)).isTrue();
+  }
+
+  @Test
   void ownerCancellationReadRequiresTheExactFailedOperationAndCurrentReceipt() {
     TransactionSynchronizationManager.setActualTransactionActive(true);
     var invoice = invoice("in_exact", "pi_exact", 2400, "usd");

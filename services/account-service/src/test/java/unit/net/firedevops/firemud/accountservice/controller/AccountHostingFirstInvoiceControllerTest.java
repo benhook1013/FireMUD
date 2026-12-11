@@ -204,6 +204,15 @@ class AccountHostingFirstInvoiceControllerTest {
             .put("acceptedTupleDigest", digest)
             .put("acceptCharge", true);
     var renewal = mapper.treeToValue(renewalJson, renewalType);
+    var numericExpiry = completeBinding.deepCopy().put("invoiceExpiresAt", 1_800_000_000.0);
+    assertThatThrownBy(() -> mapper.treeToValue(numericExpiry, bindingType))
+        .hasMessageContaining("invoiceExpiresAt must be a JSON date-time string");
+    var ordinalPurpose = completeBinding.deepCopy().put("authorizationPurpose", 0);
+    assertThatThrownBy(() -> mapper.treeToValue(ordinalPurpose, bindingType))
+        .hasMessageContaining("authorizationPurpose must be a named JSON string");
+    var stringOrdinalPurpose = completeBinding.deepCopy().put("authorizationPurpose", "0");
+    assertThatThrownBy(() -> mapper.treeToValue(stringOrdinalPurpose, bindingType))
+        .hasMessageContaining("authorizationPurpose must be a named JSON string");
     var missingVersion = completeBinding.deepCopy();
     missingVersion.remove("expectedAuthorizationVersion");
     var binding = mapper.treeToValue(missingVersion, bindingType);
