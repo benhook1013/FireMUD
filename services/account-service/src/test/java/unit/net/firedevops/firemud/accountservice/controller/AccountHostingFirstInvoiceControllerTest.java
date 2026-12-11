@@ -450,9 +450,12 @@ class AccountHostingFirstInvoiceControllerTest {
                 .readValue("{\"expectedRowVersion\":4,\"acceptCharge\":false}", type)
                 .acceptCharge())
         .isFalse();
-    assertThatThrownBy(() ->
-            mapper.readValue(
-                "{\"expectedRowVersion\":4,\"acceptCharge\":false,\"acceptCharge\":false}", type))
+    var duplicateConsent =
+        "{\"expectedRowVersion\":4,\"acceptCharge\":false,\"acceptCharge\":false}";
+    assertThatThrownBy(() -> mapper.readValue(duplicateConsent, type))
+        .isInstanceOf(tools.jackson.core.JacksonException.class)
+        .hasMessageContaining("acceptCharge");
+    assertThatThrownBy(() -> mapper.readValue(duplicateConsent, renewal))
         .isInstanceOf(tools.jackson.core.JacksonException.class)
         .hasMessageContaining("acceptCharge");
   }
@@ -494,7 +497,7 @@ class AccountHostingFirstInvoiceControllerTest {
   }
 
   @Test
-  void confirmationAndRenewalRejectMissingProofBeforeCallingTheOwner() throws Exception {
+  void confirmationAndRenewalRejectMissingProofOrDigestBeforeCallingTheOwner() throws Exception {
     var service = mock(AccountHostingFirstInvoicePaymentService.class);
     var mvc = registeredController(service);
     UUID subscription = UUID.randomUUID();
@@ -511,22 +514,29 @@ class AccountHostingFirstInvoiceControllerTest {
         request.put("authorizationRequestId", UUID.randomUUID().toString());
         request.put("expectedAuthorizationVersion", 1);
       }
-      mvc.perform(
-              org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(
-                      "/billing/hosting/subscriptions/"
-                          + subscription
-                          + "/first-invoice/"
-                          + operation)
-                  .secure(true)
-                  .header("Authorization", "Bearer controlled-bearer")
-                  .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
-                  .content(request.toString()))
-          .andExpect(
-              org.springframework.test.web.servlet.result.MockMvcResultMatchers.status()
-                  .isBadRequest())
-          .andExpect(
-              org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.code")
-                  .value("FIRST_INVOICE_INVALID_REQUEST"));
+      var missingProof = request.deepCopy();
+      request.put("reauthenticationEvidenceId", UUID.randomUUID().toString());
+      var missingDigest = request.deepCopy();
+      missingDigest.remove("acceptedTupleDigest");
+      var blankDigest = request.deepCopy().put("acceptedTupleDigest", " ");
+      for (var invalid : java.util.List.of(missingProof, missingDigest, blankDigest)) {
+        mvc.perform(
+                org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(
+                        "/billing/hosting/subscriptions/"
+                            + subscription
+                            + "/first-invoice/"
+                            + operation)
+                    .secure(true)
+                    .header("Authorization", "Bearer controlled-bearer")
+                    .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                    .content(invalid.toString()))
+            .andExpect(
+                org.springframework.test.web.servlet.result.MockMvcResultMatchers.status()
+                    .isBadRequest())
+            .andExpect(
+                org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.code")
+                    .value("FIRST_INVOICE_INVALID_REQUEST"));
+      }
     }
     verifyNoInteractions(service);
   }

@@ -513,15 +513,20 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
           String tokenHash =
               AccountControlUiIssuanceRepository.hash(
                   bearer.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
-          connection
-              .sync()
-              .del(
-                  ("session:auth:token:" + tokenHash)
-                      .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+          assertThat(
+                  connection
+                      .sync()
+                      .del(
+                          ("session:auth:token:" + tokenHash)
+                              .getBytes(java.nio.charset.StandardCharsets.US_ASCII)))
+              .isOne();
         } finally {
           admin.shutdown();
         }
-        assertThat(receiving.request("GET", path, bearer, null).statusCode()).isEqualTo(401);
+        var revoked = receiving.request("GET", path, bearer, null);
+        assertThat(revoked.statusCode()).isEqualTo(401);
+        // The MVC interceptor gives an empty 401; the service fallback returns a typed error.
+        assertThat(revoked.body()).isEmpty();
         assertThat(hosting.firstInvoiceConfirmations()).isOne();
         org.mockito.Mockito.verify(receiving.rateLimitRedis, org.mockito.Mockito.atLeastOnce())
             .execute(
@@ -840,8 +845,8 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
       } catch (Exception | Error failure) {
         try {
           close();
-        } catch (Exception cleanup) {
-          failure.addSuppressed(cleanup);
+        } catch (Exception | Error cleanup) {
+          if (cleanup != failure) failure.addSuppressed(cleanup);
         }
         throw failure;
       }

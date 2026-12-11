@@ -481,8 +481,8 @@ public final class AccountHostingFirstInvoicePaymentService {
       boolean retained = retainOriginalNoSendObservation(observation);
       var bearerRefusal = concurrentBearerRefusal.get();
       if (bearerRefusal != null) throw bearerRefusal;
+      requireCurrentCheckoutBearer(bearer);
       if (retained) {
-        requireCurrentCheckoutBearer(bearer);
         return Handoff.authorizedNotConfirmed();
       }
       throw observation;

@@ -556,13 +556,20 @@ export default function HostingFirstInvoiceCheckout({
           'The payment method was refused. Check Account status for this same invoice. No replacement payment or charge was requested.'
         );
       } else if (handoff.status === 'requires_action' && handoff.clientSecret) {
-        // The query cache may already hold the newer result before React
-        // commits the matching read-only state and invalidates this operation.
+        // Join a bounded in-flight status check. Its last successful data
+        // cannot authorize starting Stripe while a newer read is pending.
+        if (queryClient.getQueryState(queryKey)?.fetchStatus === 'fetching') {
+          await query.refetch({ cancelRefetch: false });
+          if (!active()) return;
+        }
         const latestBeforeStripe =
           queryClient.getQueryData<FirstInvoice>(queryKey);
-        const handoffStatus = queryClient.getQueryState(queryKey)?.status;
-        if (handoffStatus !== 'success') {
-          if (handoffStatus === 'error')
+        const handoffStatus = queryClient.getQueryState(queryKey);
+        if (
+          handoffStatus?.status !== 'success' ||
+          handoffStatus.fetchStatus !== 'idle'
+        ) {
+          if (handoffStatus?.status === 'error')
             setMessage(
               'Stripe authentication did not start because the Account status check failed. Check Account status, then resume only this same operation if it is still available.'
             );
@@ -620,6 +627,10 @@ export default function HostingFirstInvoiceCheckout({
             return await loadedStripe.handleNextAction({
               clientSecret,
             });
+          } catch {
+            // A thrown SDK result is just as unresolved as a returned error.
+            // Never expose provider details or retry the confirmation.
+            return undefined;
           } finally {
             setStripeActionPending(false);
             if (!active() && locallyClosed() && attempt.current === retained) {
@@ -636,7 +647,7 @@ export default function HostingFirstInvoiceCheckout({
         })();
         if (!active()) return;
         setMessage(
-          result.error
+          !result || result.error
             ? 'Stripe authentication was not completed. Check Account status or resume the same confirmation.'
             : 'Stripe authentication returned. Waiting for Account to verify and commit payment completion.'
         );

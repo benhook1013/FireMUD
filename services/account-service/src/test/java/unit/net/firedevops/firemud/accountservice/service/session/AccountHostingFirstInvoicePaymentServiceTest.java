@@ -1347,6 +1347,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
       strings = {
         "success",
         "bearer expired after retention",
+        "bearer expired after retention refusal",
         "delayed success",
         "clock wait exhausted",
         "resampled success",
@@ -1369,7 +1370,9 @@ class AccountHostingFirstInvoicePaymentServiceTest {
               action = call.getArgument(1);
           return action.apply(actor);
         });
-    boolean bearerExpired = "bearer expired after retention".equals(retentionOutcome);
+    boolean bearerExpired = retentionOutcome.startsWith("bearer expired");
+    boolean retentionRefused =
+        "permanent".equals(retentionOutcome) || retentionOutcome.endsWith("retention refusal");
     if (bearerExpired) {
       org.mockito.Mockito.doNothing()
           .doThrow(mock(AccountControlUiActorService.OriginalAccountBearerTimeRefused.class))
@@ -1448,24 +1451,22 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           .when(payments)
           .retainNoSendBeforePost(observation);
     }
-    if ("permanent".equals(retentionOutcome)) {
+    if (retentionRefused) {
       org.mockito.Mockito.doThrow(new IllegalStateException("exact observation refused"))
           .when(payments)
           .retainNoSendBeforePost(observation);
     }
-    if (clockWaitExhausted
-        || "permanent".equals(retentionOutcome)
-        || (transientFailure && !expectRetry)) {
-      assertThatThrownBy(
-              () -> service.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple"))
-          .isSameAs(observation);
-    } else if (bearerExpired) {
+    if (bearerExpired) {
       assertThatThrownBy(
               () -> service.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple"))
           .isInstanceOf(VerificationException.class);
       var response = inOrder(payments, actors);
       response.verify(payments).retainNoSendBeforePost(observation);
       response.verify(actors).requireCurrentOriginalToken(actor);
+    } else if (clockWaitExhausted || retentionRefused || (transientFailure && !expectRetry)) {
+      assertThatThrownBy(
+              () -> service.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple"))
+          .isSameAs(observation);
     } else {
       var handoff = service.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple");
       assertThat(handoff.status()).isEqualTo("AUTHORIZED_NOT_CONFIRMED");
