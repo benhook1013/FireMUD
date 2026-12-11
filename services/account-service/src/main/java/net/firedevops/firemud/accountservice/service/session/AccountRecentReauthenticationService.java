@@ -133,6 +133,15 @@ public final class AccountRecentReauthenticationService {
                         throw new BillingTimeExpired();
                       }
                       actors.requireCurrentOriginalToken(actor);
+                    } else {
+                      try {
+                        actors.requireCurrentOriginalToken(actor);
+                      } catch (
+                          AccountControlUiActorService.OriginalAccountBearerTimeRefused expired) {
+                        // Keep the denial as a normal transaction result so failed-attempt
+                        // accounting commits before returning the session refusal.
+                        return new Attempt(null, attempt.denial, expired);
+                      }
                     }
                     return attempt;
                   } catch (SignedSuccessAlreadyRetained
@@ -274,6 +283,7 @@ public final class AccountRecentReauthenticationService {
       if (attempt == null) {
         throw unavailable();
       }
+      if (attempt.bearerTimeRefusal != null) throw attempt.bearerTimeRefusal;
       if (attempt.denial != null) {
         throw new AuthenticationException(attempt.denial.code, attempt.denial.message);
       }
@@ -681,13 +691,22 @@ public final class AccountRecentReauthenticationService {
   private static final class Attempt {
     private final AccountRecentReauthenticationEvidence evidence;
     private final PrimaryDenial denial;
+    private final AccountControlUiActorService.OriginalAccountBearerTimeRefused bearerTimeRefusal;
 
     private Attempt(AccountRecentReauthenticationEvidence evidence, PrimaryDenial denial) {
+      this(evidence, denial, null);
+    }
+
+    private Attempt(
+        AccountRecentReauthenticationEvidence evidence,
+        PrimaryDenial denial,
+        AccountControlUiActorService.OriginalAccountBearerTimeRefused bearerTimeRefusal) {
       if ((evidence == null) == (denial == null)) {
         throw new IllegalArgumentException("Exactly one reauthentication result is required");
       }
       this.evidence = evidence;
       this.denial = denial;
+      this.bearerTimeRefusal = bearerTimeRefusal;
     }
 
     static Attempt success(AccountRecentReauthenticationEvidence evidence) {

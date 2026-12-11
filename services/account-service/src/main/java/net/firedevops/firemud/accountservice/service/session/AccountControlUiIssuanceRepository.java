@@ -368,6 +368,7 @@ public class AccountControlUiIssuanceRepository {
   Committed commit(Stored original, AccountControlUiCoordination.Receipt pending) {
     requireTransaction();
     Stored current = lockExact(original);
+    requireNotDurablyDenied(current);
     boolean alreadyCommitted = "COMMITTED".equals(current.status);
     if ((!alreadyCommitted && !"CANDIDATE".equals(current.status))
         || !Objects.equals(current.tokenHash, pending.tokenHash)
@@ -411,12 +412,13 @@ public class AccountControlUiIssuanceRepository {
   }
 
   boolean isDurablyRevoked(Stored original) {
-    var current = lockExact(original);
+    var current = readExact(original, false);
     return "REVOKING".equals(current.status) || "REVOKED".equals(current.status);
   }
 
   Committed requireCommitted(Stored original) {
     Stored current = lockExact(original);
+    requireNotDurablyDenied(current);
     if (!"COMMITTED".equals(current.status)) {
       throw denied();
     }
@@ -542,11 +544,22 @@ public class AccountControlUiIssuanceRepository {
         value.get("encrypted_response", byte[].class), value.get("owner_binding", byte[].class));
   }
 
+  private static void requireNotDurablyDenied(Stored current) {
+    if (java.util.List.of("FAILED", "REVOKING", "REVOKED").contains(current.status)) {
+      throw new AccountControlUiIssuanceService.PermanentRecoveryDenialException();
+    }
+  }
+
   private Stored lockExact(Stored original) {
+    return readExact(original, true);
+  }
+
+  private Stored readExact(Stored original, boolean lock) {
     requireTransaction();
     Record row =
         dsl.fetchOne(
-            "SELECT * FROM " + TABLE + " WHERE operation_id = ? FOR UPDATE", original.operationId);
+            "SELECT * FROM " + TABLE + " WHERE operation_id = ?" + (lock ? " FOR UPDATE" : ""),
+            original.operationId);
     if (row == null) {
       throw denied();
     }

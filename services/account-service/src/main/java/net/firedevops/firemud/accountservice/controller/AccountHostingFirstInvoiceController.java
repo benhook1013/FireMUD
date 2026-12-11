@@ -111,6 +111,9 @@ public final class AccountHostingFirstInvoiceController {
     if (request.reauthenticationEvidenceId() == null) {
       throw new IllegalArgumentException("Explicit reauthentication evidence ID required");
     }
+    if (request.requestId() == null) {
+      throw new IllegalArgumentException("Explicit confirmation request ID required");
+    }
     requireAcceptedTupleDigest(request.acceptedTupleDigest());
     var handoff =
         payments.confirm(
@@ -141,6 +144,9 @@ public final class AccountHostingFirstInvoiceController {
           HttpStatus.BAD_REQUEST, "Explicit exact charge consent required");
     if (request.reauthenticationEvidenceId() == null) {
       throw new IllegalArgumentException("Explicit reauthentication evidence ID required");
+    }
+    if (request.requestId() == null || request.authorizationRequestId() == null) {
+      throw new IllegalArgumentException("Explicit renewal operation IDs required");
     }
     requireAcceptedTupleDigest(request.acceptedTupleDigest());
     var handoff =

@@ -57,6 +57,12 @@ components:
               error:
                 $ref: '#/components/schemas/ErrorDetail'
   schemas:
+    FirstInvoiceInvalidRequest:
+      type: object
+      additionalProperties: false
+      required: [code]
+      properties:
+        code: {type: string, enum: [FIRST_INVOICE_INVALID_REQUEST]}
     FirstInvoiceOwnerSessionRefusal:
       type: object
       additionalProperties: false
@@ -577,7 +583,14 @@ paths:
                 required: [evidenceId]
                 properties:
                   evidenceId: {type: string, format: uuid}
-        '400': {description: Explicit invoice binding missing or request malformed}
+        '400':
+          description: >-
+            Explicit invoice binding missing or request malformed. Account uses the typed body below for owner input validation;
+            malformed transport bodies may use a different shape.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstInvoiceInvalidRequest'
         '401':
           description: >-
             Current owner authentication or ordinary secret refused. Preauthentication may return
@@ -659,7 +672,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/FirstInvoiceHandoff'
-        '400': {description: Malformed request or missing explicit charge consent}
+        '400':
+          description: >-
+            Malformed request or missing explicit charge consent. Account uses the typed body below for owner input validation;
+            malformed transport bodies may use a different shape.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstInvoiceInvalidRequest'
         '401':
           $ref: '#/components/responses/FirstInvoiceOwnerAuthenticationRefused'
         '409':
@@ -746,7 +766,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/FirstInvoiceHandoff'
-        '400': {description: Malformed request or missing explicit charge consent or authorization version; send explicit zero for pre-row renewal}
+        '400':
+          description: >-
+            Malformed request or missing explicit charge consent or authorization version; send explicit zero for pre-row renewal. Account uses the typed body below for owner input validation;
+            malformed transport bodies may use a different shape.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstInvoiceInvalidRequest'
         '401':
           $ref: '#/components/responses/FirstInvoiceOwnerAuthenticationRefused'
         '409':
