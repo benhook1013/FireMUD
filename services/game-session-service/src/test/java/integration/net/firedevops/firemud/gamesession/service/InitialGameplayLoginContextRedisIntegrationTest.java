@@ -98,6 +98,7 @@ import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginJournalSnapsho
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerTestFixtures;
 import net.firedevops.firemud.gamesession.repository.DirectTextAuthenticatedLobbyRepository;
 import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository;
+import net.firedevops.firemud.gamesession.repository.PinnedRedisClient;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginRedisBinding.AcknowledgementPolicy;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginRedisBinding.Profile;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyCustody;
@@ -507,7 +508,7 @@ class InitialGameplayLoginContextRedisIntegrationTest {
               .withAuthentication(PRINCIPAL, PASSWORD)
               .build();
       uri.setTimeout(Duration.ofSeconds(2));
-      var interruptedClient = RedisClient.create(uri);
+      var interruptedClient = PinnedRedisClient.create(uri);
       interruptedClient.setOptions(
           ClientOptions.builder()
               .autoReconnect(false)
@@ -1270,7 +1271,7 @@ class InitialGameplayLoginContextRedisIntegrationTest {
     if (identity != null) builder.withAuthentication(identity, password);
     var uri = builder.build();
     uri.setTimeout(Duration.ofSeconds(5));
-    var client = RedisClient.create(uri);
+    var client = PinnedRedisClient.create(uri);
     client.setOptions(
         ClientOptions.builder()
             .autoReconnect(false)

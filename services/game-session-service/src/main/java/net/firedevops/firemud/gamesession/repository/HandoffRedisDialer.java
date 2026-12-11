@@ -5,7 +5,6 @@ import io.lettuce.core.ClientOptions;
 import io.lettuce.core.ConnectionBuilder;
 import io.lettuce.core.ConnectionFuture;
 import io.lettuce.core.RedisChannelHandler;
-import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.SslVerifyMode;
 import io.lettuce.core.api.StatefulRedisConnection;
@@ -465,7 +464,7 @@ final class HandoffRedisDialer {
       }
     }
 
-    private final class AttemptClient extends RedisClient {
+    private final class AttemptClient extends PinnedRedisClient {
       private final Attempt owner;
 
       AttemptClient(Attempt owner) {

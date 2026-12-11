@@ -22,6 +22,7 @@ import java.util.Map;
 import java.util.UUID;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptDescriptor;
+import net.firedevops.firemud.gamesession.repository.PinnedRedisClient;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayAccountInitialBarrierRedisScriptContribution;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.AfterEach;
@@ -218,7 +219,7 @@ class CanonicalGameplayAccountInitialBarrierRedisScriptIntegrationTest {
   private static RedisClient createClient(String username, String password) {
     RedisURI.Builder builder = RedisURI.Builder.redis(REDIS.getHost(), REDIS.getMappedPort(6379));
     if (username != null) builder.withAuthentication(username, password);
-    RedisClient client = RedisClient.create(builder.build());
+    RedisClient client = PinnedRedisClient.create(builder.build());
     client.setOptions(
         ClientOptions.builder()
             .autoReconnect(false)
