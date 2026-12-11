@@ -5,13 +5,13 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import net.firedevops.firemud.springcloudgateway.filter.HeaderTrustFilter;
 import org.springframework.boot.context.properties.source.ConfigurationPropertyName;
 import org.springframework.cloud.gateway.config.GatewayProperties;
 import org.springframework.cloud.gateway.filter.FilterDefinition;
 import org.springframework.cloud.gateway.filter.ratelimit.KeyResolver;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.http.HttpHeaders;
 import org.springframework.util.NumberUtils;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
@@ -19,7 +19,6 @@ import reactor.core.publisher.Mono;
 /** Canonical low-cardinality key resolution for gateway-wide request rate limiting. */
 @Configuration
 public class GatewayRateLimiterConfig {
-  private static final String X_FORWARDED_FOR = "X-Forwarded-For";
   private static final String UNKNOWN_CLIENT_KEY = "unknown-client";
   private static final String RATE_LIMITER_FILTER = "RequestRateLimiter";
   private static final ConfigurationPropertyName REPLENISH_RATE =
@@ -106,33 +105,13 @@ public class GatewayRateLimiterConfig {
       int replenishRate, long burstCapacity, int requestedTokens) {}
 
   private String resolveClientKey(ServerWebExchange exchange) {
-    String clientIp = exchange.getRequest().getHeaders().getFirst("X-Client-IP");
-    if (clientIp != null && !clientIp.isBlank()) {
-      return clientIp.trim();
-    }
-
-    clientIp = firstForwardedFor(exchange.getRequest().getHeaders());
-    if (clientIp != null) {
-      return clientIp;
-    }
+    String clientIp = exchange.getAttribute(HeaderTrustFilter.VERIFIED_CLIENT_IP_ATTRIBUTE);
+    if (clientIp != null) return clientIp;
 
     InetSocketAddress remoteAddress = exchange.getRequest().getRemoteAddress();
     if (remoteAddress != null && remoteAddress.getAddress() != null) {
       return remoteAddress.getAddress().getHostAddress();
     }
     return UNKNOWN_CLIENT_KEY;
-  }
-
-  private String firstForwardedFor(HttpHeaders headers) {
-    String xff = headers.getFirst(X_FORWARDED_FOR);
-    if (xff == null || xff.isBlank()) {
-      return null;
-    }
-    String[] segments = xff.split(",");
-    if (segments.length == 0) {
-      return null;
-    }
-    String candidate = segments[0].trim();
-    return candidate.isEmpty() ? null : candidate;
   }
 }

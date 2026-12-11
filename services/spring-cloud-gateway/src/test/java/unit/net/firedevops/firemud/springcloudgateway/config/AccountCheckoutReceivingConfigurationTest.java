@@ -318,7 +318,7 @@ class AccountCheckoutReceivingConfigurationTest {
   private static MockServerWebExchange receivingExchange(HttpMethod method, String path) {
     return MockServerWebExchange.from(
         MockServerHttpRequest.method(method, URI.create("https://localhost" + path))
-            .header("X-Client-IP", "192.0.2.123")
+            .remoteAddress(new java.net.InetSocketAddress("192.0.2.123", 443))
             .build());
   }
 

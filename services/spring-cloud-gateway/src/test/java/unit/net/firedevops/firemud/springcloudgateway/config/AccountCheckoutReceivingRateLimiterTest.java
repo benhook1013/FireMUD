@@ -54,7 +54,7 @@ class AccountCheckoutReceivingRateLimiterTest {
     var exchange =
         MockServerWebExchange.from(
             MockServerHttpRequest.post("https://localhost/api/account/auth/login")
-                .header("X-Client-IP", "192.0.2.123"));
+                .remoteAddress(new java.net.InetSocketAddress("192.0.2.123", 443)));
     var forwarded = new AtomicBoolean();
     StepVerifier.withVirtualTime(() ->
             configuredFilter(redis, script)
@@ -88,7 +88,7 @@ class AccountCheckoutReceivingRateLimiterTest {
     var exchange =
         MockServerWebExchange.from(
             MockServerHttpRequest.post("https://localhost/api/account/auth/login")
-                .header("X-Client-IP", "192.0.2.123"));
+                .remoteAddress(new java.net.InetSocketAddress("192.0.2.123", 443)));
     var forwarded = new AtomicBoolean();
     StepVerifier.withVirtualTime(() ->
             configuredFilter(redis, script)
@@ -306,7 +306,7 @@ class AccountCheckoutReceivingRateLimiterTest {
     var exchange =
         MockServerWebExchange.from(
             MockServerHttpRequest.method(method, "https://localhost" + path)
-                .header("X-Client-IP", "192.0.2.123"));
+                .remoteAddress(new java.net.InetSocketAddress("192.0.2.123", 443)));
     var forwarded = new AtomicBoolean();
 
     filter

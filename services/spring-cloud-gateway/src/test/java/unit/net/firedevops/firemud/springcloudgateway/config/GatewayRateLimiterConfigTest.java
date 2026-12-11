@@ -3,8 +3,10 @@ package net.firedevops.firemud.springcloudgateway.config;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.Map;
+import net.firedevops.firemud.springcloudgateway.filter.HeaderTrustFilter;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.context.properties.bind.Bindable;
 import org.springframework.boot.context.properties.bind.Binder;
@@ -20,7 +22,7 @@ class GatewayRateLimiterConfigTest {
   private static final String X_FORWARDED_FOR = "X-Forwarded-For";
 
   @Test
-  void prefersGatewayOwnedClientIpHeader() {
+  void prefersGatewayVerifiedClientIp() {
     KeyResolver resolver = new GatewayRateLimiterConfig().gatewayClientIpKeyResolver();
     MockServerWebExchange exchange =
         MockServerWebExchange.from(
@@ -29,23 +31,25 @@ class GatewayRateLimiterConfigTest {
                 .header(X_FORWARDED_FOR, "203.0.113.99")
                 .build());
 
+    exchange.getAttributes().put(HeaderTrustFilter.VERIFIED_CLIENT_IP_ATTRIBUTE, "198.51.100.10");
     String key = resolver.resolve(exchange).block();
 
     assertThat(key).isEqualTo("198.51.100.10");
   }
 
   @Test
-  void fallsBackToForwardedForWhenGatewayOwnedHeaderMissing() {
+  void fallsBackToSocketPeerWhenClientIdentityWasNotVerified() {
     KeyResolver resolver = new GatewayRateLimiterConfig().gatewayClientIpKeyResolver();
     MockServerWebExchange exchange =
         MockServerWebExchange.from(
             MockServerHttpRequest.get("/api/account/auth/player-bootstrap")
                 .header(X_FORWARDED_FOR, "203.0.113.77, 10.0.0.1")
+                .remoteAddress(new InetSocketAddress("192.0.2.20", 1234))
                 .build());
 
     String key = resolver.resolve(exchange).block();
 
-    assertThat(key).isEqualTo("203.0.113.77");
+    assertThat(key).isEqualTo("192.0.2.20");
   }
 
   @Test

@@ -21,6 +21,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.springcloudgateway.config.GatewayHeaderTrustProperties;
 import net.firedevops.firemud.springcloudgateway.config.GatewayTcpProxyListenerProperties;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.http.HttpCookie;
 import org.springframework.http.HttpHeaders;
@@ -377,22 +379,29 @@ class HeaderTrustFilterTest {
     }
   }
 
-  @Test
-  void derivesClientIpFromForwardedHeadersOnlyWhenRemoteIsTrusted() {
+  @ParameterizedTest
+  @EnumSource(GatewayHeaderTrustProperties.ForwardedClientIp.SourceHeader.class)
+  void derivesClientIpFromConfiguredProxyChain(
+      GatewayHeaderTrustProperties.ForwardedClientIp.SourceHeader sourceHeader) {
     GatewayHeaderTrustProperties props = new GatewayHeaderTrustProperties();
-    props.getForwardedClientIp().setTrustedProxyCidrs(List.of("1.2.3.4/32"));
+    props.getForwardedClientIp().setSourceHeader(sourceHeader);
+    props.getForwardedClientIp().setTrustedProxyCidrs(List.of("192.0.2.0/24"));
     HeaderTrustFilter filter = legacyFilter(props);
-
-    MockServerHttpRequest request =
-        MockServerHttpRequest.get("/")
-            .header("X-Forwarded-For", "198.51.100.7, 203.0.113.10")
-            .remoteAddress(new InetSocketAddress("1.2.3.4", 0))
-            .build();
+    var builder =
+        MockServerHttpRequest.get("/").remoteAddress(new InetSocketAddress("192.0.2.1", 0));
+    if (sourceHeader == GatewayHeaderTrustProperties.ForwardedClientIp.SourceHeader.FORWARDED) {
+      builder.header("Forwarded", "for=198.51.100.7", "for=192.0.2.10");
+    } else {
+      builder.header("X-Forwarded-For", "198.51.100.7", "192.0.2.10");
+    }
 
     ServerWebExchange mutatedExchange =
-        filterThroughChain(filter, MockServerWebExchange.from(request));
+        filterThroughChain(filter, MockServerWebExchange.from(builder.build()));
 
     assertThat(mutatedExchange.getRequest().getHeaders().getFirst("X-Client-IP"))
+        .isEqualTo("198.51.100.7");
+    assertThat(
+            (String) mutatedExchange.getAttribute(HeaderTrustFilter.VERIFIED_CLIENT_IP_ATTRIBUTE))
         .isEqualTo("198.51.100.7");
   }
 
@@ -400,6 +409,9 @@ class HeaderTrustFilterTest {
   void directLoginOverrideIsLimitedToExactPostHttpsRoute() {
     GatewayHeaderTrustProperties props = new GatewayHeaderTrustProperties();
     props.getForwardedClientIp().setTrustedProxyCidrs(List.of("192.0.2.0/24"));
+    props
+        .getForwardedClientIp()
+        .setSourceHeader(GatewayHeaderTrustProperties.ForwardedClientIp.SourceHeader.FORWARDED);
     HeaderTrustFilter filter = isolatedLoginFilter(props);
 
     for (MockServerHttpRequest request :
