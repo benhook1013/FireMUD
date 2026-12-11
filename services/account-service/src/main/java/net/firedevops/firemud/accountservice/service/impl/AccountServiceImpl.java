@@ -1432,8 +1432,17 @@ public class AccountServiceImpl implements AccountService {
         || TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
       throw new IllegalStateException("Writable Account issuance transaction required");
     }
-    Account account = lockSelectedAccountForPrimaryAuthentication(selector, secret, emailOnly);
-    PrimaryAuthentication result = authenticateAccountIdentity(account, secret, true);
+    GameplayCredentialVerificationWork work =
+        emailOnly ? new GameplayCredentialVerificationWork(secret) : null;
+    PrimaryAuthentication result;
+    try {
+      Account account = lockSelectedAccountForPrimaryAuthentication(selector, emailOnly);
+      result = authenticateAccountIdentity(account, secret, true, work);
+    } finally {
+      // Checkout uses the same bounded verification budget even when selection
+      // or a real credential check refuses the request.
+      if (work != null) work.complete();
+    }
     result.emailLoginChallenge().ifPresent(accountEmailLoginChallengeRepository::delete);
     UUID accountUuid = UUID.fromString(accountMapper.toDto(result.account()).id());
     return new ControlUiPrimaryIdentity(accountUuid);
@@ -1571,19 +1580,13 @@ public class AccountServiceImpl implements AccountService {
     }
   }
 
-  private Account lockSelectedAccountForPrimaryAuthentication(
-      String selector, String secret, boolean emailOnly) {
+  private Account lockSelectedAccountForPrimaryAuthentication(String selector, boolean emailOnly) {
     String normalizedSelector = EmailCanonicalization.normalize(selector);
     Account selectedAccount =
         (emailOnly
                 ? accountRepository.findByEmail(normalizedSelector)
                 : findAccountForAuthentication(selector))
-            .orElseThrow(() -> {
-              if (emailOnly) {
-                verifyAbsentGameplayPrimaryCredential(secret);
-              }
-              return invalidCredentials();
-            });
+            .orElseThrow(this::invalidCredentials);
     if (selectedAccount.getId() == null || selectedAccount.getId() <= 0L) {
       throw invalidCredentials();
     }
