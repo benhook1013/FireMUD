@@ -1,5 +1,6 @@
 package net.firedevops.firemud.accountservice.repository;
 
+import java.sql.SQLException;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Objects;
@@ -141,14 +142,20 @@ public final class AccountPaymentInstrumentRepository {
                   + (freshCheckoutProof ? " NOWAIT" : ""),
               accountUuid,
               instrumentUuid);
-    } catch (DataAccessException failure) {
+    } catch (DataAccessException | org.springframework.dao.DataAccessException failure) {
       // The preceding Account/customer acquisitions and all non-instrument errors stay unchanged.
-      if (freshCheckoutProof && "55P03".equals(failure.sqlState())) {
+      if (freshCheckoutProof && isLockNotAvailable(failure)) {
         throw new FreshReauthenticationInvoiceBusy();
       }
       throw failure;
     }
     return row == null ? Optional.empty() : Optional.of(decode(row));
+  }
+
+  private static boolean isLockNotAvailable(RuntimeException failure) {
+    if (failure instanceof DataAccessException jooq) return "55P03".equals(jooq.sqlState());
+    // Spring Boot's jOOQ listener preserves the original SQLException as the translated cause.
+    return failure.getCause() instanceof SQLException sql && "55P03".equals(sql.getSQLState());
   }
 
   /** Provider-approved availability/display observation only; never erasure or detach. */
