@@ -5,10 +5,12 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.FreshReauthenticationInvoiceBusy;
 import net.firedevops.firemud.accountservice.repository.AccountPaymentInstrumentRecord.DisplayMetadata;
 import net.firedevops.firemud.accountservice.repository.AccountPaymentInstrumentRecord.State;
 import org.jooq.DSLContext;
 import org.jooq.Record;
+import org.jooq.exception.DataAccessException;
 import org.jooq.exception.IntegrityConstraintViolationException;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -114,17 +116,38 @@ public final class AccountPaymentInstrumentRepository {
    */
   public Optional<AccountPaymentInstrumentRecord> findByOwnerForUpdate(
       UUID accountUuid, UUID instrumentUuid) {
+    return findByOwnerForUpdate(accountUuid, instrumentUuid, false);
+  }
+
+  /** Fresh checkout proof must not wait for the read of its exact reserved instrument row. */
+  Optional<AccountPaymentInstrumentRecord> findForFreshCheckoutProof(
+      UUID accountUuid, UUID instrumentUuid) {
+    return findByOwnerForUpdate(accountUuid, instrumentUuid, true);
+  }
+
+  private Optional<AccountPaymentInstrumentRecord> findByOwnerForUpdate(
+      UUID accountUuid, UUID instrumentUuid, boolean freshCheckoutProof) {
     requireWritableTransaction();
     AccountBillingCustomerRecord.requireUuid(accountUuid);
     AccountBillingCustomerRecord.requireUuid(instrumentUuid);
     if (customers.findByAccountForUpdate(accountUuid).isEmpty()) {
       return Optional.empty();
     }
-    Record row =
-        dsl.fetchOne(
-            "SELECT * FROM payment_instrument WHERE account_uuid = ? AND instrument_uuid = ? FOR UPDATE",
-            accountUuid,
-            instrumentUuid);
+    Record row;
+    try {
+      row =
+          dsl.fetchOne(
+              "SELECT * FROM payment_instrument WHERE account_uuid = ? AND instrument_uuid = ? FOR UPDATE"
+                  + (freshCheckoutProof ? " NOWAIT" : ""),
+              accountUuid,
+              instrumentUuid);
+    } catch (DataAccessException failure) {
+      // The preceding Account/customer acquisitions and all non-instrument errors stay unchanged.
+      if (freshCheckoutProof && "55P03".equals(failure.sqlState())) {
+        throw new FreshReauthenticationInvoiceBusy();
+      }
+      throw failure;
+    }
     return row == null ? Optional.empty() : Optional.of(decode(row));
   }
 
