@@ -156,10 +156,15 @@ class WorldGraphApplicationReceiptDigestPostgresIntegrationTest {
     assertThat(receipt.configuration()).contains("search_path=pg_catalog");
     assertThat(graph.publicExecuteGrant()).isFalse();
     assertThat(receipt.publicExecuteGrant()).isFalse();
+    // Each entry is name:oid:function-oid:type:enabled:deferrable:initially-deferred:definition.
     assertThat(graphTriggers)
-        .anyMatch(value -> value.contains("trg_world_graph_application_guard"));
+        .anyMatch(value ->
+            value.startsWith("trg_world_graph_application_guard:")
+                && value.split(":")[4].equals("O"));
     assertThat(receiptTriggers)
-        .anyMatch(value -> value.contains("trg_world_start_location_receipt_guard"));
+        .anyMatch(value ->
+            value.startsWith("trg_world_start_location_receipt_guard:")
+                && value.split(":")[4].equals("O"));
   }
 
   private static void assertDigestPredicates(FunctionMetadata graph, FunctionMetadata receipt) {

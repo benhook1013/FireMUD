@@ -73,10 +73,14 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
       TerminalFunctionMetadata terminal = terminalFunctionMetadata(dsl, schema);
       assertThat(terminal.publicExecuteGrant()).isFalse();
       assertThat(terminal.securityDefiner()).isTrue();
+      assertThat(terminal.functionConfig()).contains("search_path=pg_catalog");
+      assertThat(terminal.triggerEnabled()).isEqualTo("O");
       exerciseTerminalAffectedUnitProbe(source, schema, terminal.functionSource());
 
       LocationFunctionMetadata location = locationFunctionMetadata(dsl, schema);
       assertThat(location.publicExecuteGrant()).isFalse();
+      assertThat(location.securityDefiner()).isTrue();
+      assertThat(location.functionConfig()).contains("search_path=pg_catalog");
       assertThat(location.triggerDeferrable()).isTrue();
       assertThat(location.triggerInitiallyDeferred()).isTrue();
       assertThat(location.triggerEnabled()).isEqualTo("O");
@@ -912,6 +916,14 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
     assertThat(truncate.enabled()).isEqualTo("O");
     assertThat(truncate.functionOid()).isEqualTo(sharedFunctionOid);
     assertThat(truncate.definition()).contains("BEFORE TRUNCATE");
+    TriggerMetadata operationTruncate =
+        triggerMetadata(
+            dsl,
+            schema,
+            "world_canonical_initial_player_location_operation",
+            OPERATION_TRUNCATE_TRIGGER);
+    assertThat(operationTruncate.enabled()).isEqualTo("O");
+    assertThat(operationTruncate.definition()).contains("BEFORE TRUNCATE");
   }
 
   private static void assertSqlState(

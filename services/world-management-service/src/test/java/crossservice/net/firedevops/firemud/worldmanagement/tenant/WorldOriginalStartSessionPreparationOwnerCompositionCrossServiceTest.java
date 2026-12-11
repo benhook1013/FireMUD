@@ -357,6 +357,22 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
   }
 
   @Test
+  void exhaustedTransientLifecycleCasLeavesPendingAndCannotBeRestarted() throws Exception {
+    compose(Refusal.NONE, ActivationFailure.TRANSIENT_ROLLBACK_ALWAYS);
+  }
+
+  @Test
+  void nontransientLifecycleCasFailureLeavesPendingAndCannotBeRestarted() throws Exception {
+    compose(Refusal.NONE, ActivationFailure.NONTRANSIENT_ROLLBACK_ONCE);
+  }
+
+  @Test
+  void actualStartingCanonicalAdmissionCompletesAndCommitsAcrossWorldGameSessionAndAccountOwners()
+      throws Exception {
+    compose(Refusal.NONE, 9_007_199_254_740_993L, temporary, ActivationFailure.NONE, false, true);
+  }
+
+  @Test
   void
       actualStartingCanonicalAdmissionAbortSettlesAndPreventsCommitAcrossWorldGameSessionAndAccountOwners()
           throws Exception {
@@ -402,6 +418,10 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     compose(refusal, 9_007_199_254_740_993L, temporary, ActivationFailure.NONE);
   }
 
+  private void compose(Refusal refusal, ActivationFailure activationFailure) throws Exception {
+    compose(refusal, 9_007_199_254_740_993L, temporary, activationFailure);
+  }
+
   private void compose(
       Refusal refusal,
       long reservationClaimFence,
@@ -409,6 +429,24 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       ActivationFailure activationFailure)
       throws Exception {
     compose(refusal, reservationClaimFence, proofDirectory, activationFailure, false, false, false);
+  }
+
+  private void compose(
+      Refusal refusal,
+      long reservationClaimFence,
+      Path proofDirectory,
+      ActivationFailure activationFailure,
+      boolean exerciseCanonicalInitialAdmissionHold,
+      boolean exerciseCoupledCanonicalInitialAdmission)
+      throws Exception {
+    compose(
+        refusal,
+        reservationClaimFence,
+        proofDirectory,
+        activationFailure,
+        exerciseCanonicalInitialAdmissionHold,
+        exerciseCoupledCanonicalInitialAdmission,
+        false);
   }
 
   private void compose(

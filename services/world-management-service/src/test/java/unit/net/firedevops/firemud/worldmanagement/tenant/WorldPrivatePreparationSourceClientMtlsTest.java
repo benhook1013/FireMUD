@@ -231,8 +231,7 @@ class WorldPrivatePreparationSourceClientMtlsTest {
       return existing;
     }
     var issued =
-        LoopbackMtlsTestPki.create(
-            Files.createTempDirectory(directory, "loopback-mtls-issuer-"),
+        LoopbackMtlsTestPki.createInProcess(
             "Private World test CA",
             new LoopbackMtlsTestPki.IdentitySpec(
                 "world",
