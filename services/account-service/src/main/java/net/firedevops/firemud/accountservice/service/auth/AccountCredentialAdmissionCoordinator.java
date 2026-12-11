@@ -86,16 +86,21 @@ public final class AccountCredentialAdmissionCoordinator {
 
   /** Lock first in the existing writable SQL transaction, before any primary credential check. */
   public void lockVerification(Admission admission) {
+    if (admission == null) throw AccountCredentialAbuseRefusal.unavailable();
     try {
-      if (admission != null
-          && repository.lockForVerification(
-              admission.generation, admission.candidate, admission.token)) {
+      if (repository.lockForVerification(
+          admission.generation, admission.candidate, admission.token)) {
         return;
       }
     } catch (DataAccessException unavailable) {
       throw AccountCredentialAbuseRefusal.unavailable();
     }
-    throw AccountCredentialAbuseRefusal.unavailable();
+    throw new VerificationReservationNotCurrent();
+  }
+
+  /** The exact repository check was definitive and no primary verification has started. */
+  public static final class VerificationReservationNotCurrent extends RuntimeException {
+    private static final long serialVersionUID = 1L;
   }
 
   /** Retire an exact known non-failure in the writable verification transaction. */

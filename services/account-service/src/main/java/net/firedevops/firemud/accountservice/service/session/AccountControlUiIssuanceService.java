@@ -181,14 +181,15 @@ public final class AccountControlUiIssuanceService {
             : transaction;
     try {
       return verification.execute(action);
-    } catch (BeforeCredentialVerificationExpired expired) {
+    } catch (BeforeCredentialVerificationExpired
+        | AccountCredentialAdmissionCoordinator.VerificationReservationNotCurrent expired) {
       // Only the pre-credential guards can produce this marker. A failed rollback
       // propagates its transaction exception instead and cannot reach this cleanup.
       if (admission != null && admission.custody() != null) {
         transaction.executeWithoutResult(unused -> completeVerificationWithoutFailure(admission));
       }
       throw AccountCredentialAbuseRefusal.unavailable();
-    } catch (VerifiedPrimarySignerUnavailable unavailable) {
+    } catch (VerifiedPrimaryNonFailureRefusal unavailable) {
       // The transaction returned only after successful rollback. Release the exact reservation
       // without charging a credential failure or committing primary authentication side effects.
       if (admission != null && admission.custody() != null) {
@@ -202,12 +203,11 @@ public final class AccountControlUiIssuanceService {
     }
   }
 
-  private static final class VerifiedPrimarySignerUnavailable extends RuntimeException {
+  private static final class VerifiedPrimaryNonFailureRefusal extends RuntimeException {
     private static final long serialVersionUID = 1L;
-    private final AccountControlUiSignerOwner.SignerSourceUnavailableException failure;
+    private final RuntimeException failure;
 
-    private VerifiedPrimarySignerUnavailable(
-        AccountControlUiSignerOwner.SignerSourceUnavailableException failure) {
+    private VerifiedPrimaryNonFailureRefusal(RuntimeException failure) {
       super(failure);
       this.failure = failure;
     }
@@ -314,9 +314,17 @@ public final class AccountControlUiIssuanceService {
                     }
                     return new InitialPreparation(null, denial);
                   }
-                  var source =
-                      tenantSource.orElseGet(
-                          () -> authority.captureAccount(authenticated.accountId()));
+                  AccountControlUiAuthority.Snapshot source;
+                  try {
+                    source =
+                        tenantSource.orElseGet(
+                            () -> authority.captureAccount(authenticated.accountId()));
+                  } catch (AccountRestrictionRefused restriction) {
+                    if (selectedAdmission == null || selectedAdmission.custody() == null) {
+                      throw restriction;
+                    }
+                    throw new VerifiedPrimaryNonFailureRefusal(restriction);
+                  }
                   if (!source.actor().equals(authenticated.accountId())
                       || source.scopeKind() != request.scopeKind) {
                     throw denied();
@@ -332,7 +340,7 @@ public final class AccountControlUiIssuanceService {
                     if (selectedAdmission == null || selectedAdmission.custody() == null) {
                       throw unavailable;
                     }
-                    throw new VerifiedPrimarySignerUnavailable(unavailable);
+                    throw new VerifiedPrimaryNonFailureRefusal(unavailable);
                   }
                   String macKey = cryptography.currentKeyId();
                   String requestDigest = cryptography.requestDigest(macKey, exactRequest);
