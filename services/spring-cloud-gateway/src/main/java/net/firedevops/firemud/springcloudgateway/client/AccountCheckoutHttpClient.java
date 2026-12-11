@@ -6,6 +6,7 @@ import io.netty.handler.ssl.SslContextBuilder;
 import java.io.File;
 import java.net.URI;
 import java.time.Duration;
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -38,6 +39,9 @@ public final class AccountCheckoutHttpClient {
           "/billing/hosting/subscriptions/"
               + "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
               + "/first-invoice(?:/(?:reauthenticate|confirm|renew))?");
+  private static final Pattern INVOICE_AMOUNT = Pattern.compile("[1-9][0-9]*");
+  private static final Pattern INVOICE_CURRENCY = Pattern.compile("[a-z]{3}");
+  private static final Pattern INVOICE_TUPLE_DIGEST = Pattern.compile("sha256:[0-9a-f]{64}");
   private static final int MAX_ERROR_RESPONSE_BYTES = 1024;
   private static final Set<String> OWNER_STATES =
       Set.of(
@@ -231,13 +235,7 @@ public final class AccountCheckoutHttpClient {
       JsonNode result = ERROR_JSON.readTree(body);
       if (result == null || !result.isObject()) return false;
       if (HttpMethod.GET.equals(method)) {
-        String state = result.path("state").textValue();
-        String subscription = result.path("subscriptionId").textValue();
-        return state != null
-            && OWNER_STATES.contains(state)
-            && subscription != null
-            && path.equals("/billing/hosting/subscriptions/" + subscription + "/first-invoice")
-            && !result.has("clientSecret");
+        return ownerInvoice(path, result);
       }
       if (path.endsWith("/reauthenticate")) {
         String evidence = result.path("evidenceId").textValue();
@@ -258,6 +256,49 @@ public final class AccountCheckoutHttpClient {
     } catch (RuntimeException invalid) {
       return false;
     }
+  }
+
+  // Match the closed Account OwnerView contract for every state. Recovery references
+  // are required members, but null is valid when there is no corresponding operation.
+  private static boolean ownerInvoice(String path, JsonNode result) {
+    String state = result.path("state").textValue();
+    String subscription = result.path("subscriptionId").textValue();
+    JsonNode rowVersion = result.path("expectedRowVersion");
+    JsonNode authorizationVersion = result.path("authorizationVersion");
+    if (result.size() != 13
+        || state == null
+        || !OWNER_STATES.contains(state)
+        || subscription == null
+        || !path.equals("/billing/hosting/subscriptions/" + subscription + "/first-invoice")
+        || !result.path("invoiceId").isTextual()
+        || !result.path("paymentIntentId").isTextual()
+        || !invoiceUuid(result.path("paymentInstrumentId"), false)
+        || !invoiceTextMatches(result.path("amount"), INVOICE_AMOUNT)
+        || !invoiceTextMatches(result.path("currency"), INVOICE_CURRENCY)
+        || !invoiceTextMatches(result.path("tupleDigest"), INVOICE_TUPLE_DIGEST)
+        || !rowVersion.isIntegralNumber()
+        || !rowVersion.canConvertToLong()
+        || rowVersion.longValue() < 1
+        || !authorizationVersion.isIntegralNumber()
+        || !authorizationVersion.canConvertToLong()
+        || authorizationVersion.longValue() < 0
+        || !invoiceUuid(result.path("confirmationRequestId"), true)
+        || !invoiceUuid(result.path("preRowOriginalRequestId"), true)
+        || !result.path("expiresAt").isTextual()) {
+      return false;
+    }
+    OffsetDateTime.parse(result.path("expiresAt").textValue());
+    return true;
+  }
+
+  private static boolean invoiceTextMatches(JsonNode node, Pattern pattern) {
+    return node.isTextual() && pattern.matcher(node.textValue()).matches();
+  }
+
+  private static boolean invoiceUuid(JsonNode node, boolean nullable) {
+    return nullable && node.isNull()
+        || node.isTextual()
+            && UUID.fromString(node.textValue()).toString().equalsIgnoreCase(node.textValue());
   }
 
   private static ForwardedResponse terminalWebhookResponse(byte[] body) {

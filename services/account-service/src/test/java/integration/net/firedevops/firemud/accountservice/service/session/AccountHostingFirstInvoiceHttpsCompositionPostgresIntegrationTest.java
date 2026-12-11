@@ -1434,7 +1434,88 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
             .isEqualTo(expiredEvidenceBefore);
         assertNoReceipt(hosting);
       }
+      assertFreshProofRenewsSeparateInvoice(issued, reauthentication);
     }
+  }
+
+  private void assertFreshProofRenewsSeparateInvoice(
+      AccountControlUiOriginalOrderFixture.IssuedAccount issued,
+      AccountRecentReauthenticationService reauthentication)
+      throws Exception {
+    var control =
+        CanonicalHostingSubscriptionTestFixture.createAwaitingPayment(
+            Objects.requireNonNull(issued.sources().manager.getDataSource()),
+            issued.account(),
+            Files.createDirectory(temporary.resolve("fresh-renewal")));
+    var payments =
+        new AccountHostingFirstInvoicePaymentService(
+            issued.actors(),
+            reauthentication,
+            control.firstInvoiceRepository(),
+            new StripeEventInboxRepository(control.dsl()),
+            control.firstInvoiceProvider(),
+            control.webhookVerifier(),
+            control.service(),
+            issued.sources().manager);
+    var subscription = control.creation().subscriptionId();
+    var tuple = payments.describeOwner(issued.compact(), subscription);
+    UUID original = UUID.randomUUID();
+    UUID openingProof =
+        reauthenticateInitialInvoice(
+            payments, issued, tuple, UUID.randomUUID(), original, PASSWORD);
+    control.firstInvoiceConfirmationStatus("requires_action");
+    assertThat(
+            payments
+                .confirm(
+                    issued.compact(),
+                    subscription,
+                    original,
+                    tuple.expectedRowVersion(),
+                    openingProof,
+                    tuple.tupleDigest())
+                .status())
+        .isEqualTo("requires_action");
+
+    var current = payments.describeOwner(issued.compact(), subscription);
+    UUID authorization = UUID.randomUUID();
+    UUID proof =
+        payments.reauthenticate(
+            issued.compact(),
+            subscription,
+            UUID.randomUUID(),
+            authorization,
+            original,
+            current.expectedRowVersion(),
+            current.authorizationVersion(),
+            current.tupleDigest(),
+            current.expiresAt(),
+            AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose.FOLLOWUP_RENEWAL,
+            issued.account().getEmail(),
+            PASSWORD);
+    var renewed =
+        payments.renew(
+            issued.compact(),
+            subscription,
+            original,
+            authorization,
+            current.expectedRowVersion(),
+            current.authorizationVersion(),
+            proof,
+            current.tupleDigest());
+    assertThat(renewed.status()).isEqualTo("requires_action");
+    assertThat(renewed.clientSecret())
+        .isEqualTo(control.firstInvoice().paymentIntentId() + "_secret_testOnly");
+    assertThat(consumptionCount(control, proof)).isOne();
+    assertThat(control.firstInvoiceConfirmations()).isEqualTo(1);
+    assertThat(
+            control
+                .dsl()
+                .fetchSingle(
+                    "SELECT recent_age_seconds FROM account_recent_reauthentication_evidence"
+                        + " WHERE evidence_id = ?",
+                    proof)
+                .get(0, Long.class))
+        .isEqualTo(4L);
   }
 
   private static java.time.Instant billingFixtureDatabaseTime(org.jooq.DSLContext dsl) {

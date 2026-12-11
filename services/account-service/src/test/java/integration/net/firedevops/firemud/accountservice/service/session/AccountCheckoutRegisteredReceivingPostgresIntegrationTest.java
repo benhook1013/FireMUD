@@ -334,11 +334,18 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
               JSON.readTree(renewalProof.body()).path("evidenceId").asText());
         }
         hosting.firstInvoiceConfirmationStatus("requires_action");
+        org.mockito.Mockito.clearInvocations(receiving.rateLimitRedis);
         receiving.rateLimitAllows = false;
         try {
           assertThat(
                   receiving.request("POST", authorizationPath, bearer, authorization).statusCode())
               .isEqualTo(429);
+          var bucket = "request_rate_limiter.{account-checkout-receiving.127.0.0.1}.";
+          org.mockito.Mockito.verify(receiving.rateLimitRedis)
+              .execute(
+                  org.mockito.ArgumentMatchers.same(receiving.rateLimitScript),
+                  org.mockito.ArgumentMatchers.eq(List.of(bucket + "tokens", bucket + "timestamp")),
+                  org.mockito.ArgumentMatchers.<String>anyList());
           assertThat(hosting.firstInvoiceConfirmations()).isZero();
           for (String table :
               List.of(
