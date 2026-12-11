@@ -64,7 +64,8 @@ public final class LoopbackMtlsTestPki {
     var caKey = keys.generateKeyPair();
     var caName = new X500Name("CN=" + caCommonName);
     var now = Instant.now();
-    var validFrom = Date.from(now);
+    // A host clock correction between fixture issuance and the handshake can move time back.
+    var validFrom = Date.from(now.minus(Duration.ofMinutes(1)));
     var validTo = Date.from(now.plus(Duration.ofDays(30)));
     var extensions = new JcaX509ExtensionUtils();
     var converter = new JcaX509CertificateConverter();

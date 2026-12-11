@@ -48,6 +48,7 @@ import net.firedevops.firemud.gamesession.command.text.GameplayWorldCatalog.Worl
 import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionOwnerProof.Outcome;
 import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionRequest.OriginKind;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
+import net.firedevops.firemud.gamesession.repository.PinnedRedisClient;
 import net.firedevops.firemud.gamesession.service.CanonicalPlayerRouteReadService;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.AfterAll;
@@ -640,7 +641,7 @@ class DirectTextWorldMenuRedisStoreIntegrationTest {
   private static RedisClient client(String principal, String password) {
     var uri = RedisURI.builder().withHost(REDIS.getHost()).withPort(REDIS.getMappedPort(6379));
     if (principal != null) uri.withAuthentication(principal, password);
-    var client = RedisClient.create(uri.build());
+    var client = PinnedRedisClient.create(uri.build());
     client.setOptions(ClientOptions.builder().autoReconnect(false).build());
     return client;
   }

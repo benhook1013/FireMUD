@@ -503,8 +503,10 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
     boolean delayed = !paidReadDelay.isZero();
     int paidReadsBeforeIssue = paidObservationReads();
     if (delayed) delayPaidReads(4, paidReadDelay);
+    // Four paid reads use 3.2 s. The rest of issue() takes about 0.8 s locally and more on a
+    // loaded runner, so 8 s leaves room for both. The 15 s original lease is checked below.
     try (var timer = delayed ? Executors.newSingleThreadScheduledExecutor() : null;
-        var bounded = delayed ? authenticated.withDeadlineAfter(5, TimeUnit.SECONDS, timer) : null;
+        var bounded = delayed ? authenticated.withDeadlineAfter(8, TimeUnit.SECONDS, timer) : null;
         var first =
             (bounded == null ? authenticated : bounded)
                 .call(() -> owner.issue(loginJwt, originalLease))) {

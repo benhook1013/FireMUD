@@ -1411,7 +1411,7 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
             .withAuthentication(MEMBER_REPAIR_PRINCIPAL, MEMBER_REPAIR_PASSWORD)
             .build();
     applicationUri.setTimeout(Duration.ofSeconds(5));
-    RedisClient applicationClient = RedisClient.create(applicationUri);
+    RedisClient applicationClient = PinnedRedisClient.create(applicationUri);
     applicationClient.setOptions(
         ClientOptions.builder()
             .autoReconnect(false)

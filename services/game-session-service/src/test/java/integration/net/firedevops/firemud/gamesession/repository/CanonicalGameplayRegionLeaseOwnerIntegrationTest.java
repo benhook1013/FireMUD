@@ -2586,7 +2586,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
 
       var unavailableUri =
           RedisURI.Builder.redis("127.0.0.1", 1).withTimeout(Duration.ofMillis(250)).build();
-      RedisClient unavailableClient = RedisClient.create(unavailableUri);
+      RedisClient unavailableClient = PinnedRedisClient.create(unavailableUri);
       unavailableClient.setOptions(ClientOptions.builder().autoReconnect(false).build());
       try {
         var connectionFailureOwner =
@@ -4155,7 +4155,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     }
 
     private static RedisClient createClient(String username, String password) {
-      RedisClient client = RedisClient.create(clientUri(username, password));
+      RedisClient client = PinnedRedisClient.create(clientUri(username, password));
       client.setOptions(ClientOptions.builder().autoReconnect(false).build());
       return client;
     }
