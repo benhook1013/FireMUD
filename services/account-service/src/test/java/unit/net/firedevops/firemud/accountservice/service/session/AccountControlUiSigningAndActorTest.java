@@ -492,10 +492,9 @@ class AccountControlUiSigningAndActorTest {
     when(f.operations.findToken(committed.tokenHash)).thenReturn(committed, unrelatedRevoking);
     assertThatThrownBy(() -> f.actors.authenticateAccount(compact)).isSameAs(ownerRefusal);
 
-    when(f.operations.findToken(committed.tokenHash)).thenReturn(committed);
-    assertThatThrownBy(() -> f.actors.authenticateAccount(compact))
-        .isInstanceOf(IllegalStateException.class)
-        .isNotInstanceOf(AccountControlUiActorService.AccountBearerCurrentnessRefused.class);
+    when(f.operations.findToken(committed.tokenHash))
+        .thenReturn(committed, (AccountControlUiIssuanceRepository.Stored) null);
+    assertThatThrownBy(() -> f.actors.authenticateAccount(compact)).isSameAs(ownerRefusal);
   }
 
   @Test
