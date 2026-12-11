@@ -34,6 +34,25 @@ interface Attempt {
   authorizationRequestId?: string;
 }
 
+const unretainedOpeningProofNotice =
+  'Account did not retain this opening authentication. Review the same charge and explicitly retry.';
+const refusedOpeningProofNotice =
+  'Account refused this exact authentication retry. Check Account status and explicitly renew the same operation if it is still available.';
+
+function canRetryUnretainedOpeningProof(
+  invoice: FirstInvoice | undefined,
+  original: Attempt
+): boolean {
+  return (
+    invoice?.state === 'AWAITING_PAYMENT' &&
+    invoice.authorizationVersion === 0 &&
+    invoice.confirmationRequestId === null &&
+    invoice.preRowOriginalRequestId === null &&
+    sameCharge(invoice, original.invoice) &&
+    Date.now() < Date.parse(invoice.expiresAt)
+  );
+}
+
 const credentialRefusalNotice =
   'Account refused the primary authentication secret. Check the email and secret, then review and authorize this exact charge again.';
 
@@ -74,6 +93,10 @@ export default function HostingFirstInvoiceCheckout({
   const [evidenceReady, setEvidenceReady] = useState(false);
   const [unresolvedReauthentication, setUnresolvedReauthentication] =
     useState<Pick<Attempt, 'invoice' | 'requestId'> | null>(null);
+  const [openingProofConflict, setOpeningProofConflict] = useState<{
+    attempt: Attempt;
+    priorReadCount: number;
+  } | null>(null);
   const [held, setHeld] = useState(false);
   const [statusOnly, setStatusOnly] = useState(false);
   const [renewing, setRenewing] = useState(false);
@@ -155,16 +178,36 @@ export default function HostingFirstInvoiceCheckout({
         : false,
   });
 
+  const invoice = query.data;
+  const conflictRead = openingProofConflict
+    ? queryClient.getQueryState(queryKey)
+    : undefined;
+  const hasFreshConflictRead = Boolean(
+    openingProofConflict &&
+    query.isSuccess &&
+    !query.isFetching &&
+    conflictRead?.status === 'success' &&
+    conflictRead.dataUpdateCount > openingProofConflict.priorReadCount
+  );
+  const canRetryOpeningProof = Boolean(
+    openingProofConflict &&
+    hasFreshConflictRead &&
+    canRetryUnretainedOpeningProof(invoice, openingProofConflict.attempt)
+  );
   // Unlike payment/credential notices, this message belongs to one failed status read.
-  const message =
-    typeof notice === 'string'
+  const message = openingProofConflict
+    ? canRetryOpeningProof
+      ? unretainedOpeningProofNotice
+      : hasFreshConflictRead
+        ? refusedOpeningProofNotice
+        : 'Account status is unknown. Check it again before retrying your original authentication.'
+    : typeof notice === 'string'
       ? notice
       : query.isError && query.errorUpdateCount === notice.failedPreflightRead
         ? notice.afterAuthentication
           ? 'The Account status check did not finish successfully. Check status before resuming this confirmation. No new confirmation was sent.'
           : 'The latest Account status check failed. Check Account status before authorizing. No new confirmation was sent.'
         : '';
-  const invoice = query.data;
   const committed = invoice?.state === 'COMMITTED' && !query.isError;
   const canceled = invoice?.state === 'CANCELED';
   const awaitingPayment = invoice?.state === 'AWAITING_PAYMENT';
@@ -214,6 +257,7 @@ export default function HostingFirstInvoiceCheckout({
   const readOnlyRecovery =
     stripeActionPending ||
     held ||
+    (openingProofConflict !== null && !canRetryOpeningProof) ||
     Boolean(
       (invoice?.confirmationRequestId || preRowOriginal) &&
       !evidenceReady &&
@@ -258,6 +302,7 @@ export default function HostingFirstInvoiceCheckout({
     const requestId =
       preRowOriginal?.requestId ?? invoice?.confirmationRequestId;
     if (!invoice || !requestId) return;
+    setOpeningProofConflict(null);
     setUnresolvedReauthentication(null);
     attempt.current = {
       invoice,
@@ -350,6 +395,16 @@ export default function HostingFirstInvoiceCheckout({
           );
         }
         return;
+      }
+      if (openingProofConflict) {
+        if (
+          attempt.current !== openingProofConflict.attempt ||
+          !canRetryUnretainedOpeningProof(latest, openingProofConflict.attempt)
+        ) {
+          setAccepted(null);
+          return;
+        }
+        setOpeningProofConflict(null);
       }
       let retained = attempt.current;
       if (retained && !sameCharge(retained.invoice, latest)) {
@@ -896,24 +951,24 @@ export default function HostingFirstInvoiceCheckout({
               attempt.current !== failedAttempt
             )
               return;
-            const current = refreshed.data;
-            if (
-              refreshed.isSuccess &&
-              current?.state === 'AWAITING_PAYMENT' &&
-              current.authorizationVersion === 0 &&
-              current.confirmationRequestId === null &&
-              current.preRowOriginalRequestId === null &&
-              sameCharge(current, failedAttempt.invoice) &&
-              Date.now() < Date.parse(current.expiresAt)
-            ) {
+            if (!refreshed.isSuccess) {
+              setOpeningProofConflict({
+                attempt: failedAttempt,
+                priorReadCount:
+                  queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0,
+              });
+              setUnresolvedReauthentication(null);
+              setRenewing(false);
+              setEvidenceReady(false);
+              return;
+            }
+            if (canRetryUnretainedOpeningProof(refreshed.data, failedAttempt)) {
               // Keep both request IDs. Any new authorization stays explicit.
               setUnresolvedReauthentication(null);
               setHeld(false);
               setRenewing(false);
               setEvidenceReady(false);
-              setMessage(
-                'Account did not retain this opening authentication. Review the same charge and explicitly retry.'
-              );
+              setMessage(unretainedOpeningProofNotice);
               return;
             }
           }
@@ -924,7 +979,7 @@ export default function HostingFirstInvoiceCheckout({
           setEvidenceReady(false);
           setMessage(
             openingProofRetry
-              ? 'Account refused this exact authentication retry. Check Account status and explicitly renew the same operation if it is still available.'
+              ? refusedOpeningProofNotice
               : 'Account refused this renewal. Check the invoice status and explicitly renew the current authorization.'
           );
           if (!openingProofRetry) await query.refetch();
@@ -985,7 +1040,7 @@ export default function HostingFirstInvoiceCheckout({
         >
           Checkout closed. Closing does not cancel a confirmation already sent.
         </Typography>
-        {(statusOnly ||
+        {((statusOnly && (!query.isSuccess || awaitingPayment)) ||
           message === paymentRateLimitNotice ||
           message === paymentRateLimitWithUncertaintyNotice) &&
           message && <Alert severity="warning">{message}</Alert>}
