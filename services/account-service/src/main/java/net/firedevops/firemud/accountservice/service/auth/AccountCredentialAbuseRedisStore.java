@@ -49,7 +49,7 @@ public final class AccountCredentialAbuseRedisStore
   private final Supplier<CompletableFuture<StatefulRedisConnection<byte[], byte[]>>> reopen;
   // The invocation lock owns all connection and lifecycle state.
   private StatefulRedisConnection<byte[], byte[]> connection;
-  private boolean fenced;
+  private volatile boolean fenced; // State transitions still require invocation ownership.
   private CompletableFuture<Void> retirement;
   private CompletableFuture<StatefulRedisConnection<byte[], byte[]>> opening;
   private final RedisScriptCatalog catalog;
@@ -296,11 +296,11 @@ public final class AccountCredentialAbuseRedisStore
       return signals;
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
-      if (attempt != null && attempt.inFlight) fenced = true;
+      if (locked && attempt != null && attempt.inFlight) fenced = true;
       return null;
     } catch (Exception unavailable) {
       // Fence a dispatched command with an unknown outcome, never a queued/pre-dispatch refusal.
-      if (attempt != null && attempt.inFlight) fenced = true;
+      if (locked && attempt != null && attempt.inFlight) fenced = true;
       return null;
     } finally {
       if (locked) invocation.unlock();

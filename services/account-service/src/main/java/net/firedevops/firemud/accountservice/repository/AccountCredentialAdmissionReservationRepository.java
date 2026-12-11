@@ -16,6 +16,9 @@ public final class AccountCredentialAdmissionReservationRepository {
   private static final String LIVE = "lease_until > clock_timestamp()";
   private final DSLContext dsl;
 
+  @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "Use the injected owner DSL context to participate in the same transaction.")
   public AccountCredentialAdmissionReservationRepository(DSLContext dsl) {
     this.dsl = Objects.requireNonNull(dsl);
   }

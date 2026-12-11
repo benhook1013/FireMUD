@@ -18,7 +18,6 @@ import net.firedevops.firemud.common.account.auth.AccountControlUiAuthentication
 import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -41,7 +40,7 @@ class AccountGlobalControlUiIssuancePostgresIntegrationTest {
       new PostgreSQLContainer<>(TestContainerImages.postgres());
 
   @Container
-  static GenericContainer<?> credentialCache = AccountCredentialAbuseCacheFixture.container();
+  static AccountCredentialAbuseCacheFixture.CacheContainer credentialCache = AccountCredentialAbuseCacheFixture.container();
 
   @TempDir Path temporary;
 

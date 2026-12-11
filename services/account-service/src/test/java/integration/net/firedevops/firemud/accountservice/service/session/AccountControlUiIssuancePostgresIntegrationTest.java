@@ -374,8 +374,16 @@ class AccountControlUiIssuancePostgresIntegrationTest {
           new AccountCredentialAbuseService.CredentialSourceContext(
               "192.0.2.1", AccountCredentialAbuseService.Transport.HTTP);
       var successful = coordinator.admit(source, "controlled@example.test");
-      tx.executeWithoutResult(unused -> coordinator.lockVerification(successful));
-      coordinator.releaseKnownNonFailure(successful);
+      tx.executeWithoutResult(status -> {
+        coordinator.lockVerification(successful);
+        coordinator.completeVerificationWithoutFailure(successful);
+        // A rolled-back verification must not publish release of its exact held reservation.
+        status.setRollbackOnly();
+      });
+      tx.executeWithoutResult(unused -> {
+        coordinator.lockVerification(successful);
+        coordinator.completeVerificationWithoutFailure(successful);
+      });
       assertThat(acknowledgements).hasValue(0);
       var denial = coordinator.admit(source, "controlled@example.test");
       tx.executeWithoutResult(unused -> coordinator.lockVerification(denial));

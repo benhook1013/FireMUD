@@ -1,6 +1,5 @@
 package net.firedevops.firemud.accountservice.service.auth;
 
-import java.time.Duration;
 import java.util.List;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.PreparedAdmission;
 
@@ -33,6 +32,7 @@ public record AccountCredentialAbuseSettlement(
         || !positive(maximumSignalSkewMillis)
         || maximumSignalSkewMillis >= windowMillis
         || !positive(decisionTimeoutMillis)
+        || decisionTimeoutMillis > Long.MAX_VALUE / 1_000_000L
         || decisionTimeoutMillis > maximumSignalSkewMillis
         || !positive(maximumActiveSubjects)
         || !positive(maximumMemoryBytes)
@@ -46,7 +46,6 @@ public record AccountCredentialAbuseSettlement(
         || buckets.expiryEpochMillis() != Math.addExact(windowStartMillis, ttlMillis)) {
       throw invalid();
     }
-    Duration.ofMillis(decisionTimeoutMillis).toNanos();
     long window = windowStartMillis / windowMillis;
     if (!buckets
             .pressure()

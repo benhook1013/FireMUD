@@ -59,11 +59,6 @@ public final class AccountControlUiIssuanceService {
   // Rotating keyset for this node's one-item maintenance pass.
   private UUID revocationCursor;
 
-  @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
-      value = "EI_EXPOSE_REP2",
-      justification =
-          "Injected primary authentication and Draft fence services remain internal Account owner"
-              + " collaborators.")
   public AccountControlUiIssuanceService(
       AccountServiceImpl primaryAuthentication,
       AccountCredentialAbuseService credentialAbuse,
@@ -95,6 +90,9 @@ public final class AccountControlUiIssuanceService {
         null);
   }
 
+  @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "Injected Account owner services and repositories are shared collaborators.")
   public AccountControlUiIssuanceService(
       AccountServiceImpl primaryAuthentication,
       AccountCredentialAbuseService credentialAbuse,
@@ -168,6 +166,12 @@ public final class AccountControlUiIssuanceService {
             java.util.Optional.of(request.sourceContext)));
   }
 
+  private void completeVerificationWithoutFailure(GuardedAdmission admission) {
+    if (admission != null && admission.custody() != null) {
+      subjectCustody.completeVerificationWithoutFailure(admission.custody());
+    }
+  }
+
   private IssuedCredential issueInternal(Invocation request) {
     if (TransactionSynchronizationManager.isActualTransactionActive()) {
       throw new IllegalStateException("Control-ui workflow cannot inherit owner SQL locks");
@@ -225,7 +229,10 @@ public final class AccountControlUiIssuanceService {
                     subjectCustody.lockVerification(selectedAdmission.custody());
                   }
                   var replay = selectReplay(request, peer.uri(), exactRequest);
-                  if (replay != null) return replay;
+                  if (replay != null) {
+                    completeVerificationWithoutFailure(selectedAdmission);
+                    return replay;
+                  }
                   if (selectedRefusal != null) throw selectedRefusal;
                   if (request.scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT
                       && !credentialAbuse.isUsable(selectedPermit))
@@ -258,6 +265,9 @@ public final class AccountControlUiIssuanceService {
                   } catch (AuthenticationException denial) {
                     // Only primary denial commits attempt accounting. No signer/issuance work
                     // follows.
+                    if (!"AUTH_INVALID_CREDENTIALS".equals(denial.getCode())) {
+                      completeVerificationWithoutFailure(selectedAdmission);
+                    }
                     return new InitialPreparation(null, denial);
                   }
                   var source =
@@ -285,18 +295,17 @@ public final class AccountControlUiIssuanceService {
                           signer,
                           Instant.ofEpochSecond(clock.instant().getEpochSecond()),
                           sessionSafetyMarginMillis);
+                  completeVerificationWithoutFailure(selectedAdmission);
                   return new InitialPreparation(new Prepared(stored, source, signer), null);
                 });
       if (initial == null) {
         throw denied();
       }
-      if (selectedAdmission != null && selectedAdmission.custody() != null) {
-        if (initial.denial instanceof AuthenticationException failure
-            && "AUTH_INVALID_CREDENTIALS".equals(failure.getCode())) {
-          subjectCustody.recordFailure(selectedAdmission.custody());
-        } else {
-          subjectCustody.releaseKnownNonFailure(selectedAdmission.custody());
-        }
+      if (selectedAdmission != null
+          && selectedAdmission.custody() != null
+          && initial.denial instanceof AuthenticationException failure
+          && "AUTH_INVALID_CREDENTIALS".equals(failure.getCode())) {
+        subjectCustody.recordFailure(selectedAdmission.custody());
       }
       if (initial.denial != null) {
         // This runs after SQL completion. Shared-accounting failure must not become a credential

@@ -196,7 +196,7 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
               "6379");
 
   @Container
-  static final GenericContainer<?> credentialCache = AccountCredentialAbuseCacheFixture.container();
+  static final AccountCredentialAbuseCacheFixture.CacheContainer credentialCache = AccountCredentialAbuseCacheFixture.container();
 
   @org.junit.jupiter.api.AfterAll
   static void closeOwnedNetwork() {

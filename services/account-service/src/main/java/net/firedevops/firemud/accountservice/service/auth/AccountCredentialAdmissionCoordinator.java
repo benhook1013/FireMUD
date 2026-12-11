@@ -23,6 +23,9 @@ public final class AccountCredentialAdmissionCoordinator {
   private final RetainedFailureSettlement retained;
   private final TransactionTemplate transaction;
 
+  @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "Injected accounting owners are shared collaborators, not copied state.")
   public AccountCredentialAdmissionCoordinator(
       AccountCredentialAbuseService abuse,
       AccountCredentialAdmissionReservationRepository repository,
@@ -94,16 +97,17 @@ public final class AccountCredentialAdmissionCoordinator {
     throw AccountCredentialAbuseRefusal.unavailable();
   }
 
-  /**
-   * Release only after a known non-failure transaction result; unknown SQL outcomes retain debt.
-   */
-  public void releaseKnownNonFailure(Admission admission) {
-    requireOutsideSql();
+  /** Retire an exact known non-failure in the writable verification transaction. */
+  public void completeVerificationWithoutFailure(Admission admission) {
     try {
-      releaseUnused(admission.generation, admission.candidate, admission.token);
-    } catch (RuntimeException unavailable) {
+      if (repository.releaseKnownNonFailure(
+          admission.generation, admission.candidate, admission.token)) {
+        return;
+      }
+    } catch (DataAccessException unavailable) {
       throw AccountCredentialAbuseRefusal.unavailable();
     }
+    throw AccountCredentialAbuseRefusal.unavailable();
   }
 
   /** Failure acknowledgement is explicitly outside the local SQL/account transaction. */

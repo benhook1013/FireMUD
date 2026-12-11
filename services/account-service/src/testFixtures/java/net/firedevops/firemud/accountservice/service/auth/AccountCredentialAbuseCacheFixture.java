@@ -3,6 +3,7 @@ package net.firedevops.firemud.accountservice.service.auth;
 import io.lettuce.core.AclSetuserArgs;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisClient;
+import io.lettuce.core.RedisException;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.codec.ByteArrayCodec;
@@ -12,11 +13,12 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicBoolean;
 import net.firedevops.firemud.accountservice.config.AccountCredentialAbuseConfiguration;
 import org.jooq.DSLContext;
 import org.testcontainers.containers.GenericContainer;
@@ -34,44 +36,56 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
 
   private static final long PROCESS_BYTES = 256L * 1024 * 1024;
   private final String policyScope = "receiving-" + UUID.randomUUID();
-  private final AtomicBoolean applicationAvailable = new AtomicBoolean(true);
+  private final Object applicationCustody = new Object();
+  private final Set<StatefulRedisConnection<byte[], byte[]>> applicationConnections =
+      new HashSet<>();
+  private boolean applicationAvailable = true;
   private RedisClient client;
-  private StatefulRedisConnection<byte[], byte[]> connection;
+  private StatefulRedisConnection<byte[], byte[]> probeConnection;
   private AccountCredentialAbuseSubjectKeys.DigestKey key;
   private AccountCredentialAbuseService service;
 
-  public static GenericContainer<?> container() {
-    return new GenericContainer<>(QUALIFIED_REDIS_IMAGE)
-        .withLabel("firemud.proof", "account-shared-abuse")
-        .withLabel(
-            "firemud.proof.run", System.getenv().getOrDefault("GITHUB_RUN_ID", "local-unrun"))
-        .withExposedPorts(6379)
-        .withStartupTimeout(Duration.ofSeconds(30))
-        .withCreateContainerCmdModifier(command ->
-            Objects.requireNonNull(command.getHostConfig())
-                .withMemory(PROCESS_BYTES)
-                .withMemorySwap(PROCESS_BYTES)
-                .withPidsLimit(128L))
-        .withCommand(
-            "redis-server",
-            "--bind",
-            "0.0.0.0",
-            "--protected-mode",
-            "no",
-            "--save",
-            "",
-            "--appendonly",
-            "no",
-            "--maxmemory",
-            "16mb",
-            "--maxmemory-policy",
-            "allkeys-lru",
-            "--cluster-enabled",
-            "no");
+  public static CacheContainer container() {
+    return new CacheContainer();
+  }
+
+  /** The disposable administration credential belongs to this container, not the application. */
+  public static final class CacheContainer extends GenericContainer<CacheContainer> {
+    private final String adminPassword = UUID.randomUUID().toString();
+
+    private CacheContainer() {
+      super(QUALIFIED_REDIS_IMAGE);
+      withLabel("firemud.proof", "account-shared-abuse")
+          .withLabel(
+              "firemud.proof.run", System.getenv().getOrDefault("GITHUB_RUN_ID", "local-unrun"))
+          .withExposedPorts(6379)
+          .withStartupTimeout(Duration.ofSeconds(30))
+          .withCreateContainerCmdModifier(command ->
+              Objects.requireNonNull(command.getHostConfig())
+                  .withMemory(PROCESS_BYTES)
+                  .withMemorySwap(PROCESS_BYTES)
+                  .withPidsLimit(128L))
+          .withCommand(
+              "redis-server",
+              "--bind",
+              "0.0.0.0",
+              "--requirepass",
+              adminPassword,
+              "--save",
+              "",
+              "--appendonly",
+              "no",
+              "--maxmemory",
+              "16mb",
+              "--maxmemory-policy",
+              "allkeys-lru",
+              "--cluster-enabled",
+              "no");
+    }
   }
 
   /** The test owns a separate container returned by container(); nothing starts implicitly. */
-  public AccountCredentialAbuseCacheFixture(GenericContainer<?> cache) {
+  public AccountCredentialAbuseCacheFixture(CacheContainer cache) {
     if (!cache.isRunning()
         || !Long.valueOf(PROCESS_BYTES)
             .equals(cache.getContainerInfo().getHostConfig().getMemory()))
@@ -81,7 +95,8 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
     var address =
         RedisURI.Builder.redis(cache.getHost(), cache.getMappedPort(6379))
             .withTimeout(Duration.ofSeconds(2));
-    var admin = RedisClient.create(address.build());
+    requireAuthentication(address.build());
+    var admin = RedisClient.create(address.withAuthentication("default", cache.adminPassword).build());
     try (var adminConnection = admin.connect(ByteArrayCodec.INSTANCE)) {
       if (!adminConnection.sync().info("server").contains(QUALIFIED_REDIS_VERSION_LINE))
         throw new IllegalStateException("Exact Redis fixture version required");
@@ -120,7 +135,9 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
               .build();
       client = RedisClient.create(ownerEndpoint);
       client.setOptions(ClientOptions.builder().autoReconnect(false).build());
-      connection = client.connect(ByteArrayCodec.INSTANCE);
+      var connection = client.connect(ByteArrayCodec.INSTANCE);
+      applicationConnections.add(connection);
+      probeConnection = client.connect(ByteArrayCodec.INSTANCE);
       key = new AccountCredentialAbuseSubjectKeys.DigestKey("test-key", new byte[32]);
       Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
       // Synthetic receiving values only. No production policy defaults or protected delivery claim.
@@ -148,13 +165,7 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
           AccountCredentialAbuseConfiguration.controlledRecovering(
               AccountCredentialAbusePolicySource.controlled(policy, key),
               connection,
-              () ->
-                  applicationAvailable.get()
-                      ? client
-                          .connectAsync(ByteArrayCodec.INSTANCE, ownerEndpoint)
-                          .toCompletableFuture()
-                      : CompletableFuture.failedFuture(
-                          new IllegalStateException("Fixture owner unavailable")),
+              () -> openApplicationConnection(ownerEndpoint),
               Clock.systemUTC());
     } catch (RuntimeException | Error failure) {
       try {
@@ -164,6 +175,48 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
       }
       throw failure;
     }
+  }
+
+  private static void requireAuthentication(RedisURI endpoint) {
+    var unauthenticated = RedisClient.create(endpoint);
+    try (var connection = unauthenticated.connect(ByteArrayCodec.INSTANCE)) {
+      connection.sync().ping();
+      throw new IllegalStateException("Disposable Cache administrator must require authentication");
+    } catch (RedisException denied) {
+      for (Throwable cause = denied; cause != null; cause = cause.getCause()) {
+        if (cause.getMessage() != null && cause.getMessage().contains("NOAUTH")) return;
+      }
+      throw denied;
+    } finally {
+      unauthenticated.shutdown();
+    }
+  }
+
+  private CompletableFuture<StatefulRedisConnection<byte[], byte[]>> openApplicationConnection(
+      RedisURI endpoint) {
+    synchronized (applicationCustody) {
+      if (!applicationAvailable) return CompletableFuture.failedFuture(applicationUnavailable());
+    }
+    return client
+        .connectAsync(ByteArrayCodec.INSTANCE, endpoint)
+        .thenCompose(connection -> {
+          synchronized (applicationCustody) {
+            if (applicationAvailable) {
+              applicationConnections.removeIf(held -> !held.isOpen());
+              applicationConnections.add(connection);
+              return CompletableFuture.completedFuture(connection);
+            }
+          }
+          // Lettuce can complete this on its event loop. Close without blocking it.
+          return connection
+              .closeAsync()
+              .thenCompose(ignored -> CompletableFuture.failedFuture(applicationUnavailable()));
+        })
+        .toCompletableFuture();
+  }
+
+  private static IllegalStateException applicationUnavailable() {
+    return new IllegalStateException("Fixture owner unavailable");
   }
 
   public AccountCredentialAbuseService service() {
@@ -198,24 +251,36 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
   }
 
   private long admissionServerSecond() {
-    var time = connection.sync().time();
+    var time = probeConnection.sync().time();
     return Long.parseLong(new String(time.getFirst(), java.nio.charset.StandardCharsets.US_ASCII));
   }
 
   /** Hold this fixture's application transport down without touching Cache or Coordination data. */
   public void makeApplicationUnavailable() {
-    applicationAvailable.set(false);
-    connection.close();
+    List<StatefulRedisConnection<byte[], byte[]>> held;
+    synchronized (applicationCustody) {
+      applicationAvailable = false;
+      held = List.copyOf(applicationConnections);
+      applicationConnections.clear();
+    }
+    CompletableFuture<?>[] closing =
+        held.stream().map(StatefulRedisConnection::closeAsync).toArray(CompletableFuture<?>[]::new);
+    CompletableFuture.allOf(closing).join();
   }
 
+  @Override
   public void close() {
     try {
-      if (connection != null) connection.close();
+      makeApplicationUnavailable();
     } finally {
       try {
-        if (client != null) client.shutdown();
+        if (probeConnection != null) probeConnection.close();
       } finally {
-        if (key != null) key.close();
+        try {
+          if (client != null) client.shutdown();
+        } finally {
+          if (key != null) key.close();
+        }
       }
     }
   }

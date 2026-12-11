@@ -163,7 +163,8 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
               "6379");
 
   @Container
-  static final GenericContainer<?> credentialCache = AccountCredentialAbuseCacheFixture.container();
+  static final AccountCredentialAbuseCacheFixture.CacheContainer credentialCache =
+      AccountCredentialAbuseCacheFixture.container();
 
   @TempDir Path temporary;
 
@@ -336,6 +337,7 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         assertThat(throttled.body()).contains("AUTH_RETRY_LATER");
 
         abuse.makeApplicationUnavailable();
+        assertThat(abuse.admissionWindow()).isPositive();
         var freshRequestId = UUID.randomUUID();
         var fresh = new HashMap<String, Object>(login);
         fresh.put("requestId", freshRequestId);
