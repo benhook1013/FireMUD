@@ -56,6 +56,23 @@ class AccountControlUiRegistryReaderTest {
     verify(commands, org.mockito.Mockito.never()).pexpiretime(any(byte[].class));
   }
 
+  @Test
+  void classifiesAbsentAndReadableContradictoryRecordsSeparately() {
+    StatefulRedisConnection<byte[], byte[]> connection = mock(StatefulRedisConnection.class);
+    when(connection.isOpen()).thenReturn(true);
+    when(connection.getOptions()).thenReturn(ClientOptions.builder().autoReconnect(false).build());
+    RedisCommands<byte[], byte[]> commands = mock(RedisCommands.class);
+    when(connection.sync()).thenReturn(commands);
+    when(commands.aclWhoami()).thenReturn(AccountControlUiRegistryReader.REQUIRED_ACL_IDENTITY);
+    when(commands.get(any(byte[].class))).thenReturn(null, new byte[0]);
+    var reader = new AccountControlUiRegistryReader(() -> connection);
+    assertThatThrownBy(() -> reader.readActive(TOKEN_HASH))
+        .isExactlyInstanceOf(AccountControlUiRegistryReader.RegistryAbsentException.class);
+    assertThatThrownBy(() -> reader.readActive(TOKEN_HASH))
+        .isExactlyInstanceOf(AccountControlUiRegistryReader.RegistryRefusedException.class);
+    verify(commands, org.mockito.Mockito.never()).pexpiretime(any(byte[].class));
+  }
+
   private static void assertRefused(AccountControlUiRegistryReader reader) {
     assertThatThrownBy(() -> reader.readActive(TOKEN_HASH))
         .isInstanceOf(IllegalStateException.class)

@@ -262,8 +262,10 @@ class AccountControlUiIssuanceWorkflowTest {
     verifyNoInteractions(fixture.registry, fixture.primary);
   }
 
-  @Test
-  void committedRecoveryReturnsTheExactOriginalCredentialWithoutPrimaryAuthenticationOrSigning() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void committedRecoveryReturnsTheExactOriginalCredentialOnlyWithinTheRecoveryWindow(
+      boolean expiresDuringReadback) {
     Fixture fixture = new Fixture(NOW.plusSeconds(30));
     byte[] exactCredential = "test-only-original-compact-jwt".getBytes(StandardCharsets.US_ASCII);
     String tokenHash = AccountControlUiIssuanceRepository.hash(exactCredential);
@@ -275,24 +277,36 @@ class AccountControlUiIssuanceWorkflowTest {
     byte[] expectedCredential = exactCredential.clone();
     when(fixture.cryptography.open(any(byte[].class), any(byte[].class), any(Instant.class)))
         .thenReturn(exactCredential);
+    var now = new AtomicReference<>(NOW);
+    var clock = mock(Clock.class);
+    when(clock.instant()).thenAnswer(call -> now.get());
     var actor = mock(AccountControlUiActorService.AuthenticatedActor.class);
     when(actor.accountId()).thenReturn(fixture.account);
     when(actor.issuanceOperationId()).thenReturn(fixture.operationId);
     when(fixture.actors.authenticate(
             "test-only-original-compact-jwt", fixture.tenant, fixture.environment))
-        .thenReturn(actor);
+        .thenAnswer(call -> {
+          if (expiresDuringReadback) now.set(fixture.recoveryExpiry);
+          return actor;
+        });
 
+    var request = fixture.request(fixture.tenant, fixture.context, "test-only-secret");
     try (var ignored = fixture.withPeer(ISSUER)) {
-      try (var issued =
-          fixture
-              .service()
-              .issue(
-                  fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
-                  fixture.environment)) {
-        org.assertj.core.api.Assertions.assertThat(issued.compactBytes())
-            .containsExactly(expectedCredential);
-        org.assertj.core.api.Assertions.assertThat(issued.expiresAt())
-            .isEqualTo(NOW.plusSeconds(300));
+      if (expiresDuringReadback) {
+        var revoking = fixture.stored("REVOKING", original.recoveryExpiry, original.tokenHash);
+        Mockito.doReturn(revoking)
+            .when(fixture.operations)
+            .beginRecoveryFailure(argThat(actual -> sameOriginalRecord(original, actual)));
+        assertThatThrownBy(() -> fixture.serviceAt(clock).issue(request, fixture.environment))
+            .isExactlyInstanceOf(
+                AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
+        verify(fixture.operations)
+            .beginRecoveryFailure(argThat(actual -> sameOriginalRecord(original, actual)));
+      } else {
+        try (var issued = fixture.serviceAt(clock).issue(request, fixture.environment)) {
+          assertThat(issued.compactBytes()).containsExactly(expectedCredential);
+          assertThat(issued.expiresAt()).isEqualTo(NOW.plusSeconds(300));
+        }
       }
     }
     org.assertj.core.api.Assertions.assertThat(exactCredential).containsOnly((byte) 0);

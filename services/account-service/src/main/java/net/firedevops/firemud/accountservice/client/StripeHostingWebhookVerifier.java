@@ -82,17 +82,24 @@ public final class StripeHostingWebhookVerifier {
     } catch (JsonParseException | UnsupportedOperationException | IllegalStateException malformed) {
       throw new IllegalArgumentException("Verified Stripe event must be valid JSON");
     }
-    if (event == null || event.getCreated() == null || event.getLivemode() == null) {
-      throw new IllegalArgumentException("Verified Stripe event lacks required envelope fields");
+    // The SDK may coerce primitive fields. Check the authenticated JSON envelope itself
+    // for every event before projecting an immutable receipt.
+    var envelope = StripeVerifiedPaymentIntent.readVerifiedEvent(rawPayload);
+    if (event == null) {
+      throw new IllegalArgumentException("Verified Stripe event must be a JSON object");
     }
+    String eventType = requiredEventValue(envelope.path("type").textValue(), "event type");
     return new VerifiedEvent(
         rawPayload,
-        requiredEventValue(event.getId(), "event ID"),
-        requiredEventValue(event.getType(), "event type"),
-        event.getCreated(),
-        event.getApiVersion(),
-        event.getLivemode(),
-        receivedAt);
+        requiredEventValue(envelope.path("id").textValue(), "event ID"),
+        eventType,
+        envelope.path("created").longValue(),
+        envelope.path("api_version").textValue(),
+        envelope.path("livemode").booleanValue(),
+        receivedAt,
+        "payment_intent.succeeded".equals(eventType)
+            ? StripeVerifiedPaymentIntent.fromVerifiedEvent(envelope)
+            : null);
   }
 
   private static String requiredEventValue(String value, String label) {
@@ -135,14 +142,12 @@ public final class StripeHostingWebhookVerifier {
         long eventCreatedAtEpochSeconds,
         String providerApiVersion,
         boolean livemode,
-        Instant receivedAt) {
+        Instant receivedAt,
+        StripeVerifiedPaymentIntent successfulPaymentIntent) {
       this.payloadSha256 = sha256(rawPayload);
       this.providerEventId = Objects.requireNonNull(providerEventId, "event ID is required");
       this.eventType = Objects.requireNonNull(eventType, "event type is required");
-      this.successfulPaymentIntent =
-          "payment_intent.succeeded".equals(eventType)
-              ? StripeVerifiedPaymentIntent.fromVerifiedPayload(rawPayload)
-              : null;
+      this.successfulPaymentIntent = successfulPaymentIntent;
       this.eventCreatedAtEpochSeconds = eventCreatedAtEpochSeconds;
       this.providerApiVersion = providerApiVersion;
       this.livemode = livemode;

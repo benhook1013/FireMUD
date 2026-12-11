@@ -38,7 +38,7 @@ Rules for triage:
 
 ## Review Orchestration
 
-- Run focused checks of the changed behavior before requesting a Hosted review. When review is planned, start the first round after the PR leaves draft under [Branch And PR Hygiene](#branch-and-pr-hygiene). For later heads, wait for applicable CI by default, or proceed earlier on a stable candidate with a short recorded reason. Later rounds and CI can overlap.
+- Run focused checks of the changed behavior before requesting a Hosted review. Reviews start once the PR is queued and not a draft; CI runs alongside them and is not a precondition for any round.
 - Request Hosted reviews only against a stable target whose base is not about to change.
 - **While a Hosted review is active, do not push review-invalidating commits or retarget the PR.** Prepare fixes locally and publish them after the review completes.
 - A completed review covers only the comparison it saw. Re-review after new functionality, changed contracts, materially broader risk, or a retarget or base change that alters the diff, verifying the actual comparison and mergeability first. Verified direct fixes that add no independently reviewable behavior need no extra round.
@@ -62,7 +62,7 @@ GitHub `CLEAN`, zero threads, or green CI alone is not readiness. Do not describ
 Merge authority:
 
 - Implementing agents report readiness and never merge, enable auto-merge, or close PRs.
-- The Overseer may merge a specific product PR only on a traceable, explicit human instruction to merge that PR, after checking the criteria above.
+- The Overseer may merge, or enable auto-merge on, a specific product PR only on a traceable, explicit human instruction to do so for that PR, after checking the criteria above. GitHub requires no approving review, so a push after auto-merge is armed can merge unreviewed: disable auto-merge before pushing new functionality, and re-check the criteria on the new head before enabling it again.
 - Standing exceptions, for the Overseer or merge-train operator only: separately authorized FireController and private-website maintenance merges, and separately authorized closing of a PR verified as superseded, after recording its replacement and checking it preserves the intended work.
 - Merging or closing a PR never removes it from the FireController queue. Queue removal needs explicit human authorization and a recorded reason.
 
@@ -76,10 +76,8 @@ Merge authority:
 
 ## Branch And PR Hygiene
 
-- Open or update a PR when a branch reaches a coherent checkpoint so CI can run. PRs target `develop` unless stacked. Draft PRs may expose work in progress. Do not open placeholder PRs.
-- Add every PR you open to the FireController queue when it opens, drafts included (not Renovate or throwaway proof PRs).
-- Take a PR out of draft after substantive CI passes on its exact head, except as described below. A run that skips applicable jobs does not establish that proof. Apply the [Review Completion Criteria](#review-completion-criteria) before calling a PR ready to merge. PRs higher in a stack may be worked and reviewed in parallel.
-- A low-risk PR enrolled with all review channels closed may leave draft while CI is pending if no required review is outstanding, the other merge criteria are met, and GitHub enforces the applicable substantive CI on that comparison. With explicit human merge authorization for that PR, the Overseer may then enable GitHub auto-merge. The queue owner follows up if a required check fails or the merge stalls.
+- Open or update a PR when a branch reaches a coherent checkpoint so CI can run. PRs target `develop` unless stacked. Use draft only for unfinished work, never to wait for CI. Do not open placeholder PRs.
+- Add every PR you open to the FireController queue when it opens, drafts included (not Renovate or throwaway proof PRs). Enqueue tiny docs-only PRs with review closed.
 - Every PR body, draft included, follows the [PR template](../../.github/pull_request_template.md) headings. The [PR LOC Report](../../.github/workflows/pr-loc-report.yml) workflow owns the generated LOC section: keep the `firemud:cloc-report` marker block intact, never write counts by hand, and avoid needless body or title edits, since each human or agent edit starts metadata-only gate runs. The section is informational, not a readiness gate. If it is stale, re-run LOC from the latest non-metadata `CI — Validation` run on the current head and base once no Hosted review is active. When its source comparison is stale, run substantive Validation on the current comparison first.
 - Stacked PRs are fine when the base dependency is explicit. After a parent merges, retarget the child to `develop` before rebasing or pushing it.
 - When active work moves to another worktree, report its absolute path and branch.

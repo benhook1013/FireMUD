@@ -181,6 +181,40 @@ class StripeHostingFirstInvoicePaymentClientTest {
         .allSatisfy(options -> assertThat(options.getMaxNetworkRetries()).isZero());
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void bindingRefusalAfterConfirmGivesPrecedenceOnlyToAnElapsedBearer(boolean bearerElapsed) {
+    var clock = mock(Clock.class);
+    when(clock.instant()).thenReturn(NOW);
+    var transport =
+        new Transport(
+            invoice("requires_confirmation"),
+            intent("requires_confirmation"),
+            intent("requires_action").replace("\"amount\":2400", "\"amount\":2500"));
+    transport.afterProviderResponse =
+        () -> when(clock.instant()).thenReturn(bearerElapsed ? BEARER_EXPIRES_AT : NOW);
+
+    var assertion =
+        assertThatThrownBy(
+            () ->
+                client(transport, clock)
+                    .confirm(
+                        dispatch(),
+                        StripeHostingFirstInvoicePaymentClientTest::claim,
+                        ignored -> BEARER_EXPIRES_AT));
+    if (bearerElapsed) {
+      assertion
+          .isExactlyInstanceOf(StripeHostingFirstInvoicePaymentClient.ProviderResultExpired.class)
+          .hasCauseExactlyInstanceOf(
+              StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused.class);
+    } else {
+      assertion.isExactlyInstanceOf(
+          StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused.class);
+    }
+    assertThat(transport.methods)
+        .containsExactly(RequestMethod.GET, RequestMethod.GET, RequestMethod.POST);
+  }
+
   @Test
   void actionResponseArrivingAtConsentExpiryDoesNotReturnHandoff() {
     var clock = mock(Clock.class);
