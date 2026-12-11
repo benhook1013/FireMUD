@@ -345,7 +345,8 @@ public final class AccountCheckoutHttpClient {
         .defaultIfEmpty(ForwardedResponse.gatewayError());
   }
 
-  static HttpStatusCode downstreamErrorStatus(HttpMethod method, String path, HttpStatusCode status) {
+  static HttpStatusCode downstreamErrorStatus(
+      HttpMethod method, String path, HttpStatusCode status) {
     if (status.value() == HttpStatus.SERVICE_UNAVAILABLE.value()) return status;
     // An exact subscription operation has no route-missing result. This can
     // indicate that the Account listener has not registered checkout receiving.
