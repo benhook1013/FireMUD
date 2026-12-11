@@ -175,21 +175,6 @@ class AccountStartSessionAdmissionProtectionPostgresIntegrationTest {
           "V1001__saga_instance_table.sql",
           "V1002__saga_step_table.sql");
 
-  private static Flyway actualParentFlyway(Fixture fixture, String... locations) {
-    return actualParentFlyway(fixture.dataSource(), locations);
-  }
-
-  private static Flyway actualParentFlyway(DriverManagerDataSource source, String... locations) {
-    return Flyway.configure()
-        .dataSource(source)
-        .schemas(source.getSchema())
-        .defaultSchema(source.getSchema())
-        .placeholders(Map.of("serviceSchema", source.getSchema()))
-        .locations(locations)
-        .table("flyway_schema_history_account_service")
-        .load();
-  }
-
   @Test
   void fullTupleDoesNotBypassIndependentOwnerIssuanceOperationBinding() {
     Fixture fixture = fixture();

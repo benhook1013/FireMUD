@@ -564,10 +564,6 @@ class AccountStartSessionWorldParticipationPostgresIntegrationTest {
     throw new AssertionError("Guard rejection must retain its SQL exception", failure);
   }
 
-  private static String digest(byte[] bytes) throws Exception {
-    return "sha256:" + HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
-  }
-
   private record IssuedOriginal(
       AccountControlUiOwnerSourcesFixture account,
       AccountStartSessionOperatorAuthorizationService authorizer,
