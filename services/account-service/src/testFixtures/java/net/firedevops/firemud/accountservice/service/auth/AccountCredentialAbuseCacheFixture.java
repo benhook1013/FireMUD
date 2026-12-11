@@ -50,6 +50,9 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
   }
 
   /** The disposable administration credential belongs to this container, not the application. */
+  @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
+      value = "EQ_DOESNT_OVERRIDE_EQUALS",
+      justification = "Fixture credential custody does not change Testcontainers equality.")
   public static final class CacheContainer extends GenericContainer<CacheContainer> {
     private final String adminPassword = UUID.randomUUID().toString();
 
@@ -220,11 +223,17 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
     return new IllegalStateException("Fixture owner unavailable");
   }
 
+  @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
+      value = "EI_EXPOSE_REP",
+      justification = "The receiving fixture shares its single owned admission service.")
   public AccountCredentialAbuseService service() {
     return service;
   }
 
   /** Explicit disposable PostgreSQL fixture seed; runtime composition never writes the pin. */
+  @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
+      value = "EI_EXPOSE_REP",
+      justification = "The receiving fixture uses this same admission service after seeding.")
   public AccountCredentialAbuseService pinAndService(DSLContext dsl) {
     dsl.execute(
         "INSERT INTO account_credential_admission_generation"
