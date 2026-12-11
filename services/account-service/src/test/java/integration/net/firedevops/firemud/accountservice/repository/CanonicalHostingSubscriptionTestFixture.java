@@ -1794,17 +1794,18 @@ public final class CanonicalHostingSubscriptionTestFixture {
 
   public static final class ControlledStripeTransport implements StripeResponseGetter {
     private volatile String json;
-    private int reads;
-    private Runnable duringRead;
+    private final AtomicInteger reads = new AtomicInteger();
+    private final AtomicReference<Runnable> duringRead = new AtomicReference<>();
 
     public int reads() {
-      return reads;
+      return reads.get();
     }
 
     /** One-shot owner mutation while the real SDK request is outside Account SQL. */
     public void duringRead(Runnable action) {
-      if (duringRead != null) throw new IllegalStateException("A provider-read action is pending");
-      duringRead = Objects.requireNonNull(action);
+      if (!duringRead.compareAndSet(null, Objects.requireNonNull(action))) {
+        throw new IllegalStateException("A provider-read action is pending");
+      }
     }
 
     private StripeHostingSubscriptionObserver boundedObserver(Clock clock) {
@@ -1850,9 +1851,8 @@ public final class CanonicalHostingSubscriptionTestFixture {
       assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
       assertThat(method).isEqualTo(RequestMethod.GET);
       assertThat(path).startsWith("/v1/subscriptions/");
-      reads++;
-      Runnable action = duringRead;
-      duringRead = null;
+      reads.incrementAndGet();
+      Runnable action = duringRead.getAndSet(null);
       if (action != null) action.run();
       return json;
     }
