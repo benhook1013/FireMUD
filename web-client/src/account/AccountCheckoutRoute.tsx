@@ -80,6 +80,14 @@ export default function AccountCheckoutRoute({
 }: AccountCheckoutRouteProps) {
   const subscriptionId = parseSubscriptionId(pathname);
   const publishableKey = stripePublishableKey ?? '';
+  useEffect(() => {
+    if (!subscriptionId) return;
+    const previous = document.title;
+    document.title = 'Hosting checkout | FireMUD';
+    return () => {
+      document.title = previous;
+    };
+  }, [subscriptionId]);
 
   if (!subscriptionId) {
     return (
@@ -398,19 +406,21 @@ function AccountLoginForm({
     ? recoveryPending
       ? 'Recovering the original sign-in. You can wait or start over.'
       : 'Signing in to Account. You can wait or start over.'
-    : recoveryRefusalStatus === 429
-      ? 'Account rate-limited this sign-in. Wait and re-enter the same secret or code before the recovery window expires.'
-      : recoveryRefusalStatus === 409
-        ? 'Account refused this retry. Check your secret, or select Start over. If you use email codes, you may need a fresh code.'
-        : canRetrySignIn || (!email.trim() && hasLoginRecovery)
-          ? retrySignInInstruction
-          : sameRequestRecovery || hasExpiredLoginRecovery
-            ? expiredSignInInstruction
-            : signInFailure === 'denied'
-              ? 'Sign-in could not be completed. Check your email and primary authentication secret.'
-              : signInFailure === 'unavailable'
-                ? 'Account sign-in is temporarily unavailable. Try again later.'
-                : message;
+    : recoveryRefusalStatus === 408
+      ? 'The sign-in upload timed out. The earlier attempt is still unresolved. Re-enter the same secret or code before the recovery window expires.'
+      : recoveryRefusalStatus === 429
+        ? 'Account rate-limited this sign-in. Wait and re-enter the same secret or code before the recovery window expires.'
+        : recoveryRefusalStatus === 409
+          ? 'Account refused this retry. Check your secret, or select Start over. If you use email codes, you may need a fresh code.'
+          : canRetrySignIn || (!email.trim() && hasLoginRecovery)
+            ? retrySignInInstruction
+            : sameRequestRecovery || hasExpiredLoginRecovery
+              ? expiredSignInInstruction
+              : signInFailure === 'denied'
+                ? 'Sign-in could not be completed. Check your email and primary authentication secret.'
+                : signInFailure === 'unavailable'
+                  ? 'Account sign-in is temporarily unavailable. Try again later.'
+                  : message;
   const locked = useRef(false);
   const emailInput = useRef<HTMLInputElement>(null);
   const focusEmailAfterReset = useRef(false);

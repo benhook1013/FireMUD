@@ -145,6 +145,18 @@ describe('account control-ui login transport', () => {
     expect((error as Error).message).not.toContain('primary-secret');
   });
 
+  it('classifies the Gateway upload timeout as pre-dispatch', async () => {
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(new Response(null, { status: 408 }));
+    const api = createAccountControlUiApi(origin, fetchImpl, () => now);
+    await expect(api.login(loginRequest)).rejects.toMatchObject({
+      status: 408,
+      uncertain: false,
+    });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
   it('keeps one login request open through the Gateway admission and reply budget', async () => {
     vi.useFakeTimers();
     let resolveFetch!: (value: Response) => void;

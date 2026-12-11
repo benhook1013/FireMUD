@@ -247,6 +247,46 @@ describe('memory-only control-ui session owner', () => {
     expect(clearQueryCache.mock.calls.length).toBe(clearQueryCacheCalls + 1);
   });
 
+  it.each([false, true])(
+    'publishes snapshot-observed expiry asynchronously only for the same session (replacement: %s)',
+    async (replace) => {
+      let observed = 1_700_000_000_000;
+      const clearQueryCache = vi.fn();
+      const store = makeStore({ now: () => observed, clearQueryCache });
+      const credentials = { email: 'owner@example.com', secret: 'fixture' };
+      await store.signIn(
+        loginApi(successfulLogin(new Date(observed + 60_000).toISOString())),
+        credentials
+      );
+      clearQueryCache.mockClear();
+      const changed = vi.fn();
+      const unsubscribe = store.subscribe(changed);
+      try {
+        observed += 60_000;
+        expect(store.getSession()).toBeNull();
+        expect(store.getSessionEndReason()).toBe('expired');
+        expect(changed).not.toHaveBeenCalled();
+        expect(clearQueryCache).not.toHaveBeenCalled();
+        if (replace) {
+          const next = await store.signIn(
+            loginApi(
+              successfulLogin(new Date(observed + 60_000).toISOString())
+            ),
+            credentials
+          );
+          expect(store.getSession()).toEqual(next);
+        } else {
+          await Promise.resolve();
+          expect(changed).toHaveBeenCalledOnce();
+          expect(clearQueryCache).toHaveBeenCalledOnce();
+          expect(store.getSession()).toBeNull();
+        }
+      } finally {
+        unsubscribe();
+      }
+    }
+  );
+
   it('does not restore a session after expiry has already been observed', async () => {
     let time = 1_700_000_000_000;
     vi.useFakeTimers({ now: time });

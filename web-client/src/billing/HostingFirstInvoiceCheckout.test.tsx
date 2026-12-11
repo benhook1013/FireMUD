@@ -1623,6 +1623,63 @@ describe('owner first-invoice checkout', () => {
     });
   });
 
+  it.each([false, true])(
+    'moves renewal focus only when a failed status read removes the focused form (outside: %s)',
+    async (outside) => {
+      const { client } = setup({
+        ...initial,
+        confirmationRequestId: '44444444-4444-4444-8444-444444444444',
+        authorizationVersion: 1,
+      });
+      fireEvent.click(
+        await screen.findByRole('button', { name: 'Renew exact authorization' })
+      );
+      const email = screen.getByLabelText('Account email');
+      expect(document.activeElement).toBe(email);
+      const status = screen.getByRole('button', {
+        name: 'Check Account status',
+      });
+      if (outside) status.focus();
+      client.read.mockRejectedValueOnce(new FirstInvoiceError(503));
+      fireEvent.click(status);
+      await screen.findByText(/The owner invoice is unavailable/);
+      expect(screen.queryByLabelText('Account email')).toBeNull();
+      expect(document.activeElement).toBe(
+        outside
+          ? status
+          : screen.getByRole('heading', { name: 'Hosting first invoice' })
+      );
+    }
+  );
+
+  it('keeps the original opening proof identity when Account retained no operation', async () => {
+    const { client } = setup();
+    client.reauthenticate
+      .mockRejectedValueOnce(new FirstInvoiceError(0))
+      .mockRejectedValueOnce(new FirstInvoiceError(409));
+    fireEvent.click(await consent());
+    await screen.findByText(
+      /Account may have saved your primary authentication/
+    );
+    fireEvent.change(screen.getByLabelText('Primary authentication secret'), {
+      target: { value: 'primary-secret' },
+    });
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Authorize first-invoice charge' })
+    );
+    await screen.findByText(
+      /Account did not retain this opening authentication/
+    );
+    expect(client.reauthenticate).toHaveBeenCalledTimes(2);
+    expect(client.confirm).not.toHaveBeenCalled();
+    expect(client.renew).not.toHaveBeenCalled();
+    fireEvent.click(await consent());
+    await waitFor(() => expect(client.confirm).toHaveBeenCalledOnce());
+    expect(client.reauthenticate.mock.calls[2][1]).toEqual(
+      client.reauthenticate.mock.calls[0][1]
+    );
+  });
+
   it('does not present an old cancellation as current after an open status refresh fails', async () => {
     const { client } = setup({ ...initial, state: 'CANCELED' });
     await screen.findByText(/Account recorded this checkout as canceled/);
