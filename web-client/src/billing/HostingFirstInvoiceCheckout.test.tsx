@@ -768,6 +768,40 @@ describe('owner first-invoice checkout', () => {
     }
   );
 
+  it('refreshes the same closed checkout after its handoff joins an older status read', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const { client, stripe, setCurrent } = setup();
+    const handoff = deferred<{ status: string; clientSecret: string }>();
+    client.confirm.mockReturnValueOnce(handoff.promise);
+    fireEvent.click(await consent());
+    await waitFor(() => expect(client.confirm).toHaveBeenCalledOnce());
+
+    const oldStatus = deferred<FirstInvoice>();
+    const reads = client.read.mock.calls.length;
+    client.read.mockReturnValueOnce(oldStatus.promise);
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Check Account status' })
+    );
+    await waitFor(() => expect(client.read).toHaveBeenCalledTimes(reads + 1));
+    await act(async () => {
+      handoff.resolve({ status: 'requires_action', clientSecret: 'fixture' });
+      await handoff.promise;
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Close checkout' }));
+    expect(client.read).toHaveBeenCalledTimes(reads + 1);
+
+    setCurrent({ ...initial, state: 'RECONCILING' });
+    await act(async () => {
+      oldStatus.resolve(initial);
+      await oldStatus.promise;
+    });
+    await screen.findByText(/Account is reconciling this payment/);
+    expect(client.read).toHaveBeenCalledTimes(reads + 2);
+    expect(stripe.handleNextAction).not.toHaveBeenCalled();
+    expect(client.confirm).toHaveBeenCalledOnce();
+    expect(client.renew).not.toHaveBeenCalled();
+  });
+
   it('holds a closed confirmation when the same Account attempt rejects stale evidence', async () => {
     const { client, stripe, setCurrent } = setup();
     let refuse!: (error: FirstInvoiceError) => void;

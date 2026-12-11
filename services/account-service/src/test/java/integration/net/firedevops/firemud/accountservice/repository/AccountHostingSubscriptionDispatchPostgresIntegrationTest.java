@@ -260,7 +260,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
 
   @Test
   void newNoSendMarkerUsesItsActualTransactionIdentity() {
-    var source = unpaidCancellationDataSource("1043");
+    var source = unpaidCancellationDataSource("1047.0.1");
     var wallet = CanonicalHostingSubscriptionTestFixture.create(source);
     var checkout = wallet.withCheckoutDirectory(invoiceCheckoutDirectory).awaitFirstInvoice();
     var dispatch =

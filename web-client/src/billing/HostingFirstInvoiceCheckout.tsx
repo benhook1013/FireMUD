@@ -679,7 +679,17 @@ export default function HostingFirstInvoiceCheckout({
         // cannot authorize starting Stripe while a newer read is pending.
         if (queryClient.getQueryState(queryKey)?.fetchStatus === 'fetching') {
           await query.refetch({ cancelRefetch: false });
-          if (!active()) return;
+          if (!active()) {
+            if (
+              mounted.current &&
+              closedOperation.current === currentOperation &&
+              attempt.current === retained
+            ) {
+              // The joined read may have observed the invoice before handoff.
+              await query.refetch();
+            }
+            return;
+          }
         }
         const latestBeforeStripe =
           queryClient.getQueryData<FirstInvoice>(queryKey);
