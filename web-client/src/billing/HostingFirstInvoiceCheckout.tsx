@@ -33,6 +33,9 @@ interface Attempt {
   authorizationRequestId?: string;
 }
 
+const credentialRefusalNotice =
+  'Account refused the primary authentication secret. Check the email and secret, then review and authorize this exact charge again.';
+
 /**
  * Mount under QueryClientProvider only from the App-owned account checkout
  * route, after its memory-only control-ui session is active. The route keys
@@ -71,9 +74,10 @@ export default function HostingFirstInvoiceCheckout({
   const checkoutHeading = useRef<HTMLHeadingElement>(null);
   const focusCheckoutHeading = useRef(false);
   const renewalEmail = useRef<HTMLInputElement>(null);
+  const [renewalFocusRequest, setRenewalFocusRequest] = useState(0);
   useLayoutEffect(() => {
-    if (renewing && !closed) renewalEmail.current?.focus();
-  }, [renewing, closed]);
+    if (renewalFocusRequest > 0) renewalEmail.current?.focus();
+  }, [renewalFocusRequest]);
   useLayoutEffect(() => {
     if (!focusCheckoutHeading.current) return;
     focusCheckoutHeading.current = false;
@@ -243,6 +247,7 @@ export default function HostingFirstInvoiceCheckout({
     setEvidenceReady(false);
     setHeld(false);
     setRenewing(true);
+    setRenewalFocusRequest((request) => request + 1);
     setEmail('');
     setSecret('');
     setMessage(
@@ -285,6 +290,8 @@ export default function HostingFirstInvoiceCheckout({
     let preflightCompleted = false;
     let awaitingReauthentication = false;
     let submittedAttempt: Attempt | null = null;
+    let attemptBeforeDispatch: Attempt | null = null;
+    let awaitingPaymentResponse = false;
     let reauthenticationAttempt: Attempt | null = null;
     const locallyClosed = () =>
       mounted.current &&
@@ -520,6 +527,7 @@ export default function HostingFirstInvoiceCheckout({
       credentials.email = '';
       credentials.secret = '';
       if (!evidenceId) return;
+      attemptBeforeDispatch = retained;
       retained = { ...retained, dispatched: true };
       attempt.current = retained;
       submittedAttempt = retained;
@@ -538,6 +546,7 @@ export default function HostingFirstInvoiceCheckout({
         acceptedTupleDigest: retained.invoice.tupleDigest,
         acceptCharge: true as const,
       };
+      awaitingPaymentResponse = true;
       const handoff = retained.authorizationRequestId
         ? await client.renew(subscriptionId, latest.paymentIntentId, {
             ...consent,
@@ -545,6 +554,7 @@ export default function HostingFirstInvoiceCheckout({
             expectedAuthorizationVersion: retained.invoice.authorizationVersion,
           })
         : await client.confirm(subscriptionId, latest.paymentIntentId, consent);
+      awaitingPaymentResponse = false;
       const statusOnlyOutcome =
         handoff.status === 'AUTHORIZED_NOT_CONFIRMED' ||
         handoff.status === 'requires_confirmation' ||
@@ -696,6 +706,27 @@ export default function HostingFirstInvoiceCheckout({
         attempt.current === submittedAttempt;
       const refusalAfterClose = staleEvidenceRefusal && dispatchedAfterClose;
       if (
+        awaitingPaymentResponse &&
+        (active() || dispatchedAfterClose) &&
+        submittedAttempt !== null &&
+        attempt.current === submittedAttempt &&
+        attemptBeforeDispatch !== null &&
+        error instanceof FirstInvoiceError &&
+        error.status === 429
+      ) {
+        // Gateway refused this invocation before Account. Restore only the
+        // pre-send state; an earlier lost reply is still unresolved.
+        attempt.current = attemptBeforeDispatch;
+        setDispatchedOperation(dispatchedOperation);
+        setPending(pending);
+        setMessage(
+          attemptBeforeDispatch.dispatched || dispatchedOperation !== null
+            ? 'Too many payment requests. Wait before retrying the same operation. The earlier confirmation is still unresolved.'
+            : 'Too many payment requests. Wait before retrying the same operation. This request did not reach Account.'
+        );
+        return;
+      }
+      if (
         dispatchedAfterClose &&
         (!(error instanceof FirstInvoiceError) ||
           error.status === 0 ||
@@ -783,9 +814,7 @@ export default function HostingFirstInvoiceCheckout({
           ) {
             failedAttempt.reauthenticationRequestId = crypto.randomUUID();
           }
-          setMessage(
-            'Account refused the primary authentication secret. Check the email and secret, then review and authorize this exact charge again.'
-          );
+          setMessage(credentialRefusalNotice);
         } else if (error.code === 'INVALID_CREDENTIALS') {
           setUnresolvedReauthentication(null);
           if (!attempt.current?.dispatched) {
@@ -1045,7 +1074,12 @@ export default function HostingFirstInvoiceCheckout({
                       autoComplete="off"
                       value={email}
                       disabled={busy || expired || evidenceReady}
-                      onChange={(event) => setEmail(event.target.value)}
+                      onChange={(event) => {
+                        setEmail(event.target.value);
+                        setMessage((current) =>
+                          current === credentialRefusalNotice ? '' : current
+                        );
+                      }}
                       slotProps={{ htmlInput: { maxLength: 254 } }}
                     />
                     <TextField
@@ -1054,7 +1088,12 @@ export default function HostingFirstInvoiceCheckout({
                       autoComplete="off"
                       value={secret}
                       disabled={busy || expired || evidenceReady}
-                      onChange={(event) => setSecret(event.target.value)}
+                      onChange={(event) => {
+                        setSecret(event.target.value);
+                        setMessage((current) =>
+                          current === credentialRefusalNotice ? '' : current
+                        );
+                      }}
                       helperText="Use the primary factor required by your account. It is sent only to Account over HTTPS. If you use email codes, request a fresh code in a connected text game client with a public world available: use WORLDS, then LOGIN &lt;email&gt;."
                       slotProps={{ htmlInput: { maxLength: 1024 } }}
                     />

@@ -712,8 +712,8 @@ describe('memory-only control-ui session owner', () => {
         const { url, init } = getRequest();
         const request = store.authenticatedRequest(url, init);
         const failure = expect(request).rejects.toMatchObject({
-          // Expiry clears the session and aborts this in-flight owner request.
-          code: expired ? 'SESSION_REPLACED' : 'REQUEST_FAILED',
+          // This request detected expiry and retains that reason during cleanup.
+          code: expired ? 'SESSION_EXPIRED' : 'REQUEST_FAILED',
         });
         await vi.waitFor(() => expect(response.body?.locked).toBe(true));
         if (expired) observed += 60_000;

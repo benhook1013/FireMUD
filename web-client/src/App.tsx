@@ -30,8 +30,8 @@ function App({ accountCheckoutRouteProps }: AppProps = {}) {
   if (pathname.startsWith('/account/')) {
     return (
       <AccountCheckoutRoute
-        pathname={pathname}
         {...(accountCheckoutRouteProps ?? {})}
+        pathname={pathname}
       />
     );
   }

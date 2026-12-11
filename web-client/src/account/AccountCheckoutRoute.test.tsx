@@ -567,6 +567,19 @@ describe('App-owned first-invoice route', () => {
         .disabled
     ).toBe(true);
 
+    fireEvent.change(screen.getByLabelText('Account email'), {
+      target: { value: 'x' },
+    });
+    fireEvent.change(secret, { target: { value: 'unrelated-draft' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await screen.findByText(
+      /Check your email and primary authentication secret before signing in/
+    );
+    expect(login).toHaveBeenCalledOnce();
+    fireEvent.change(screen.getByLabelText('Account email'), {
+      target: { value: 'owner@example.com' },
+    });
+
     fireEvent.change(secret, { target: { value: '012345' } });
     fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
     await screen.findByText('in_existing');
