@@ -1055,6 +1055,12 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
         .rootCause()
         .isInstanceOfSatisfying(
             PSQLException.class, failure -> assertThat(failure.getSQLState()).isEqualTo("22023"));
+    assertThatThrownBy(() -> operatorRecoveryEventIds(fixture, "", 1))
+        .rootCause()
+        .isInstanceOfSatisfying(
+            PSQLException.class, failure -> assertThat(failure.getSQLState()).isEqualTo("22023"));
+    // The opaque TEXT position is valid independently of whether it names a retained row.
+    assertThat(operatorRecoveryEventIds(fixture, "evt_" + "z".repeat(252), 1)).isEmpty();
     assertThat(operatorRecoveryEventIds(fixture, null, 2)).isEmpty();
     assertThat(
             fixture
