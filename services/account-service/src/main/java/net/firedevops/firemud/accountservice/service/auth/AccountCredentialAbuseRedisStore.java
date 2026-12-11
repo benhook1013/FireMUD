@@ -199,6 +199,7 @@ public final class AccountCredentialAbuseRedisStore
           || expected > max
           || Math.abs(actual - expected) > facts.maximumSignalSkewMillis())
         return OptionalLong.empty();
+      attempt.remainingNanos();
       return OptionalLong.of(actual - actual % facts.windowMillis());
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();

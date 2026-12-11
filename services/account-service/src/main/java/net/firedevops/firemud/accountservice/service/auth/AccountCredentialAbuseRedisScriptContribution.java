@@ -1,5 +1,6 @@
 package net.firedevops.firemud.accountservice.service.auth;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptContribution;
@@ -46,6 +47,18 @@ public final class AccountCredentialAbuseRedisScriptContribution
 
   private static RedisScriptDescriptor descriptor(
       String id, String resource, String digest, String kind) {
+    var outcomes = new ArrayList<OutcomeSpec>();
+    if (BUCKET_ID.equals(id)) {
+      outcomes.add(
+          new OutcomeSpec("OBSERVED", OutcomeCategory.SUCCESS, MutationEffect.NON_MUTATING));
+    }
+    outcomes.add(new OutcomeSpec("APPLIED", OutcomeCategory.SUCCESS, MutationEffect.MUTATING));
+    outcomes.add(
+        new OutcomeSpec("UNAVAILABLE", OutcomeCategory.DEFERRAL, MutationEffect.NON_MUTATING));
+    outcomes.add(
+        new OutcomeSpec("CLEANED_UNAVAILABLE", OutcomeCategory.SUCCESS, MutationEffect.MUTATING));
+    outcomes.add(
+        new OutcomeSpec("ACCOUNTED_UNAVAILABLE", OutcomeCategory.SUCCESS, MutationEffect.MUTATING));
     return new RedisScriptDescriptor(
         id,
         resource,
@@ -75,14 +88,7 @@ public final class AccountCredentialAbuseRedisScriptContribution
             .map(ArgumentSpec::new)
             .toList(),
         ScriptCategory.RATE_LIMIT,
-        List.of(
-            new OutcomeSpec("OBSERVED", OutcomeCategory.SUCCESS, MutationEffect.NON_MUTATING),
-            new OutcomeSpec("APPLIED", OutcomeCategory.SUCCESS, MutationEffect.MUTATING),
-            new OutcomeSpec("UNAVAILABLE", OutcomeCategory.DEFERRAL, MutationEffect.NON_MUTATING),
-            new OutcomeSpec(
-                "CLEANED_UNAVAILABLE", OutcomeCategory.SUCCESS, MutationEffect.MUTATING),
-            new OutcomeSpec(
-                "ACCOUNTED_UNAVAILABLE", OutcomeCategory.SUCCESS, MutationEffect.MUTATING)),
+        List.copyOf(outcomes),
         ResetSensitivity.NONE,
         LossClass.LOSSY_TIMER_OR_ADVISORY_HINT,
         "Eviction/reset can weaken credential heuristics only. Real-key admission survives lost"
