@@ -73,9 +73,6 @@ public record AccountCredentialAbusePolicy(
     }
     rules = List.copyOf(rules);
     long previousRetry = 0;
-    boolean source = false;
-    boolean candidate = false;
-    boolean pressure = false;
     for (Rule rule : rules) {
       if (rule == null
           || rule.sourceFailures() > maximumCounter
@@ -84,12 +81,36 @@ public record AccountCredentialAbusePolicy(
       long ruleRetry = positiveMillis(rule.retryAfter());
       if (ruleRetry <= previousRetry || ruleRetry > retryMillis) throw invalid();
       previousRetry = ruleRetry;
+    }
+    requireEffectiveSignals(rules);
+  }
+
+  /** Count only rules that can win at their own minimum signal values. */
+  private static void requireEffectiveSignals(List<Rule> rules) {
+    boolean source = false;
+    boolean candidate = false;
+    boolean pressure = false;
+    for (int i = rules.size() - 1; i >= 0; i--) {
+      Rule rule = rules.get(i);
+      boolean shadowed = false;
+      for (int j = i + 1; j < rules.size(); j++) {
+        Rule later = rules.get(j);
+        // Later matching rules always win. One that matches this minimum vector
+        // matches every vector accepted by the earlier rule.
+        if (later.sourceFailures() <= rule.sourceFailures()
+            && later.candidateFailures() <= rule.candidateFailures()
+            && later.globalPressure() <= rule.globalPressure()) {
+          shadowed = true;
+          break;
+        }
+      }
+      if (shadowed) continue;
       source |= rule.sourceFailures() > 0;
       candidate |= rule.candidateFailures() > 0;
       pressure |= rule.globalPressure() > 0;
+      if (source && candidate && pressure) return;
     }
-    // A complete profile must use the three signals; it cannot silently become an IP-only policy.
-    if (!source || !candidate || !pressure) throw invalid();
+    throw invalid();
   }
 
   public boolean isEffectiveAt(Instant instant) {
