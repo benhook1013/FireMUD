@@ -7,7 +7,6 @@ import {
   type AccountControlUiLoginResult,
 } from '../api/accountControlUi';
 import {
-  authenticationErrorCode,
   registerGuardedAuthenticationErrorCode,
   type ControlUiOwnerResponse,
 } from '../api/hostingFirstInvoice';
@@ -452,15 +451,34 @@ export class ControlUiSessionStore {
             bytes,
             assertCurrent
           );
-          const credentialCode = await authenticationErrorCode(boundedResponse);
+          let body: { code?: unknown; error?: { code?: unknown } } | null =
+            null;
+          if (bytes.byteLength > 0) {
+            try {
+              body = JSON.parse(
+                new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+              );
+            } catch {
+              assertCurrent();
+              assertWithinDeadline();
+              throw new ControlUiSessionError('REQUEST_FAILED');
+            }
+          }
+          const credentialCode = body?.error?.code;
           assertCurrent();
           assertWithinDeadline();
-          if (credentialCode !== null) {
+          if (
+            credentialCode === 'AUTH_INVALID_CREDENTIALS' ||
+            credentialCode === 'INVALID_CREDENTIALS'
+          ) {
             registerGuardedAuthenticationErrorCode(boundedResponse, () => {
               assertCurrent();
               return credentialCode;
             });
             return boundedResponse;
+          }
+          if (bytes.byteLength > 0 && body?.code !== 'AUTH_SESSION_REVOKED') {
+            throw new ControlUiSessionError('REQUEST_FAILED');
           }
           this.requests.delete(controller);
           this.clearIfCurrent(session.identity, revision, 'rejected');

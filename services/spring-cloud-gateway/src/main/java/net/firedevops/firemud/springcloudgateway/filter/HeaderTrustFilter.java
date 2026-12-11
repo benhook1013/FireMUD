@@ -219,8 +219,8 @@ public final class HeaderTrustFilter implements WebFilter, Ordered {
     return !dedicatedTcpProxyListener
         && HttpMethod.POST.equals(exchange.getRequest().getMethod())
         && ACCOUNT_LOGIN_PATH.matches(exchange.getRequest().getPath().pathWithinApplication())
-        && exchange.getRequest().getSslInfo() != null
-        && "https".equalsIgnoreCase(exchange.getRequest().getURI().getScheme());
+        // Use the TLS connection, not the URI scheme exposed by request decorators.
+        && exchange.getRequest().getSslInfo() != null;
   }
 
   private static String canonicalSocketPeer(InetAddress remoteAddress) {

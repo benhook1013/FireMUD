@@ -378,6 +378,37 @@ describe('owner first-invoice checkout', () => {
     expect(stripe.handleNextAction).toHaveBeenCalledOnce();
   });
 
+  it('distinguishes expiry from an authentication prompt already open', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const { client, stripe } = setup();
+    const now = vi.spyOn(Date, 'now');
+    stripe.handleNextAction.mockReturnValue(new Promise(() => {}));
+    fireEvent.click(await consent());
+    await screen.findByText(/Complete the Stripe authentication prompt/);
+
+    now.mockReturnValue(Date.parse(initial.expiresAt));
+    await act(async () => vi.advanceTimersByTimeAsync(1000));
+    expect(
+      screen.getByText(
+        'This checkout has expired. No new authorization can start.'
+      )
+    ).toBeTruthy();
+    expect(
+      screen.getByText(
+        'Complete the Stripe authentication prompt already open for this invoice.'
+      )
+    ).toBeTruthy();
+    expect(
+      screen.getByText('Check Account status after the open prompt closes.')
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole('button', { name: 'Renew exact authorization' })
+    ).toBeNull();
+    expect(client.confirm).toHaveBeenCalledOnce();
+    expect(client.renew).not.toHaveBeenCalled();
+    expect(stripe.handleNextAction).toHaveBeenCalledOnce();
+  });
+
   it.each([false, true])(
     'clears the Stripe prompt before Account status resolves (closed: %s)',
     async (closed) => {
@@ -1200,16 +1231,24 @@ describe('owner first-invoice checkout', () => {
     expect(stripe.handleNextAction).not.toHaveBeenCalled();
   });
 
-  it.each(['processing', 'succeeded', 'lost transport reply'])(
+  it.each([
+    'processing',
+    'succeeded',
+    'lost transport reply',
+    'ambiguous Gateway response',
+  ])(
     'refreshes closed Account status after %s settles at expiry',
     async (status) => {
       const { client, stripe, setCurrent } = setup();
       const now = vi.spyOn(Date, 'now');
       const handoff = deferred<{ status: string; clientSecret: null }>();
       client.confirm.mockReturnValueOnce(
-        status === 'lost transport reply'
+        status === 'lost transport reply' ||
+          status === 'ambiguous Gateway response'
           ? handoff.promise.then(() => {
-              throw new FirstInvoiceError(0);
+              throw new FirstInvoiceError(
+                status === 'lost transport reply' ? 0 : 502
+              );
             })
           : handoff.promise
       );

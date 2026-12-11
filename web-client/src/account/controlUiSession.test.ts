@@ -339,35 +339,38 @@ describe('memory-only control-ui session owner', () => {
     }
   );
 
-  it('still clears the bearer for a reauthentication session rejection', async () => {
-    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response(JSON.stringify({ code: 'AUTH_SESSION_REVOKED' }), {
-        status: 401,
-        headers: { 'Content-Type': 'application/json' },
-      })
-    );
-    const store = makeStore({ fetchImpl });
-    await store.signIn(loginApi(), {
-      email: 'owner@example.com',
-      secret: 'primary-secret',
-    });
-    const url = new URL(
-      `/api/account/billing/hosting/subscriptions/${subscriptionId}/first-invoice/reauthenticate`,
-      origin
-    );
+  it.each([null, JSON.stringify({ code: 'AUTH_SESSION_REVOKED' })])(
+    'still clears the bearer for a reauthentication session rejection (%s)',
+    async (body) => {
+      const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
+        new Response(body, {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+      const store = makeStore({ fetchImpl });
+      await store.signIn(loginApi(), {
+        email: 'owner@example.com',
+        secret: 'primary-secret',
+      });
+      const url = new URL(
+        `/api/account/billing/hosting/subscriptions/${subscriptionId}/first-invoice/reauthenticate`,
+        origin
+      );
 
-    await expect(
-      store.authenticatedRequest(url, {
-        method: 'POST',
-        headers: {
-          Accept: 'application/json',
-          'Content-Type': 'application/json',
-        },
-        body: '{}',
-      })
-    ).rejects.toMatchObject({ code: 'AUTH_REJECTED' });
-    expect(store.getSession()).toBeNull();
-  });
+      await expect(
+        store.authenticatedRequest(url, {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+          },
+          body: '{}',
+        })
+      ).rejects.toMatchObject({ code: 'AUTH_REJECTED' });
+      expect(store.getSession()).toBeNull();
+    }
+  );
 
   it('enforces the owner POST budget on encoded UTF-8 before dispatch', async () => {
     const fetchImpl = vi.fn<typeof fetch>();
@@ -540,6 +543,29 @@ describe('memory-only control-ui session owner', () => {
           Accept: 'application/json',
           'Content-Type': 'application/json',
         },
+        body: '{}',
+      })
+    ).rejects.toMatchObject({ code: 'REQUEST_FAILED' });
+    expect(store.getSession()).toEqual(session);
+  });
+
+  it('preserves the session when a nonempty reauthentication refusal cannot be decoded', async () => {
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(new Response('{"error":', { status: 401 }));
+    const store = makeStore({ fetchImpl });
+    const session = await store.signIn(loginApi(), {
+      email: 'owner@example.com',
+      secret: 'fixture',
+    });
+    const url = new URL(
+      `/api/account/billing/hosting/subscriptions/${subscriptionId}/first-invoice/reauthenticate`,
+      origin
+    );
+    await expect(
+      store.authenticatedRequest(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: '{}',
       })
     ).rejects.toMatchObject({ code: 'REQUEST_FAILED' });

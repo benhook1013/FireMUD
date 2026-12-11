@@ -408,11 +408,20 @@ function AccountLoginForm({
                 ? 'Account sign-in is temporarily unavailable. Try again later.'
                 : message;
   const locked = useRef(false);
+  const emailInput = useRef<HTMLInputElement>(null);
+  const focusEmailAfterReset = useRef(false);
+  useLayoutEffect(() => {
+    if (focusEmailAfterReset.current && !busy && !loginPending) {
+      focusEmailAfterReset.current = false;
+      emailInput.current?.focus();
+    }
+  }, [busy, hasLoginRecovery, loginPending]);
   const submissionGeneration = useRef(0);
   const recoverySecretRequestId = useRef<
     string | typeof recoveryEmailNotEntered | null
   >(null);
   const freshSecretAfterExpiry = useRef(false);
+  const distinctDraftEmail = useRef<string | null>(null);
   const draftRecoveryState = useRef<'live' | 'expired' | null>(null);
   const clearExpiredRecoveryDraft = useCallback(() => {
     if (
@@ -437,6 +446,7 @@ function AccountLoginForm({
     if (secret === '') {
       recoverySecretRequestId.current = null;
       draftRecoveryState.current = null;
+      distinctDraftEmail.current = null;
       freshSecretAfterExpiry.current = false;
     }
   }, [secret]);
@@ -511,6 +521,7 @@ function AccountLoginForm({
         {notice && <Alert severity="info">{notice}</Alert>}
         <TextField
           label="Account email"
+          inputRef={emailInput}
           type="text"
           autoComplete="username"
           value={email}
@@ -522,7 +533,15 @@ function AccountLoginForm({
               nextEmail.trim()
             );
             const currentRecoveryId = recoverySecretRequestId.current;
-            if (!clearExpiredRecoveryDraft()) {
+            if (
+              distinctDraftEmail.current !== null &&
+              distinctDraftEmail.current !== nextEmail.trim().toLowerCase()
+            ) {
+              // A draft entered for a different account must not be rebound
+              // to the original recovery (or submitted for a third account).
+              draftRecoveryState.current = 'expired';
+              setSecret('');
+            } else if (!clearExpiredRecoveryDraft()) {
               if (
                 secret &&
                 nextRecoveryId !== null &&
@@ -565,7 +584,12 @@ function AccountLoginForm({
             const value = event.target.value;
             if (clearExpiredRecoveryDraft()) return;
             if (value !== '' && sessionStore.canRetrySignIn()) {
-              draftRecoveryState.current = 'live';
+              const key = email.trim().toLowerCase();
+              if (!key || sessionStore.canRetrySignIn(email.trim())) {
+                draftRecoveryState.current = 'live';
+              } else {
+                distinctDraftEmail.current = key;
+              }
             }
             // Only a draft started from an empty field after expiry can
             // survive selecting the expired email. Edits to an older draft
@@ -600,6 +624,7 @@ function AccountLoginForm({
             disabled={busy && !loginPending}
             onClick={() => {
               if ((locked.current || busy) && !loginPending) return;
+              focusEmailAfterReset.current = true;
               submissionGeneration.current += 1;
               locked.current = false;
               setBusy(false);
