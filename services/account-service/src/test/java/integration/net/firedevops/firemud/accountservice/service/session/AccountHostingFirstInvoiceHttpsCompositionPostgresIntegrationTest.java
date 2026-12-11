@@ -193,18 +193,20 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                   + "EXECUTE FUNCTION fixture_refuse_paused_reauthentication_binding()");
       CountDownLatch verificationPaused = new CountDownLatch(1);
       CountDownLatch releaseVerification = new CountDownLatch(1);
-      try (var requestExecutor = Executors.newSingleThreadExecutor()) {
+      try (var requestExecutor = new TestRequestExecutor()) {
         var firstAttempt =
-            requestExecutor.submit(() ->
-                reauthenticateWithPausedFirstVerification(
-                    payments,
-                    first,
-                    firstTuple,
-                    firstReauthenticationRequest,
-                    firstAuthorizationRequest,
-                    "test-only-paused-billing-otp",
-                    verificationPaused,
-                    releaseVerification));
+            requestExecutor
+                .executor()
+                .submit(() ->
+                    reauthenticateWithPausedFirstVerification(
+                        payments,
+                        first,
+                        firstTuple,
+                        firstReauthenticationRequest,
+                        firstAuthorizationRequest,
+                        "test-only-paused-billing-otp",
+                        verificationPaused,
+                        releaseVerification));
         try {
           assertThat(verificationPaused.await(30, TimeUnit.SECONDS)).isTrue();
 
