@@ -5,6 +5,7 @@ import java.util.UUID;
 import net.firedevops.firemud.accountservice.repository.AccountCredentialAdmissionReservationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountCredentialAdmissionReservationRepository.Facts;
 import net.firedevops.firemud.accountservice.repository.AccountCredentialAdmissionReservationRepository.Generation;
+import net.firedevops.firemud.accountservice.repository.AccountCredentialAdmissionReservationRepository.SettlementClaim;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.CredentialSourceContext;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Decision;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Outcome;
@@ -125,9 +126,10 @@ public final class AccountCredentialAdmissionCoordinator {
                   admission.budgetMillis));
       if (claimed == null || !claimed.firstSend())
         throw AccountCredentialAbuseRefusal.unavailable();
-      var result = abuse.recordFailure(admission.permit);
-      if (result == null
-          || result.outcome() != Outcome.FAILURE_RECORDED
+      var exact = verifySettlement(admission.generation, admission.candidate, claimed);
+      // The durable first-send authorizes accounting only, not verification under an expired
+      // policy.
+      if (!retained.settle(exact)
           || !releaseSettled(admission.generation, admission.candidate, settler)) {
         throw AccountCredentialAbuseRefusal.unavailable();
       }
@@ -149,23 +151,33 @@ public final class AccountCredentialAdmissionCoordinator {
     if (claim == null) return false;
     String candidate = claim.opaqueCandidate();
     Facts facts = claim.facts();
-    var exact = AccountCredentialAbuseSettlement.decode(facts.settlementJson());
-    if (!exact.opaqueCandidate().equals(candidate)
-        || !exact.scope().equals(generation.scope())
-        || !exact.keyId().equals(generation.keyId())
-        || exact.windowMillis() != generation.windowMillis()
-        || exact.windowStartMillis() != facts.windowStartMillis()
-        || exact.buckets().expiryEpochMillis() != facts.bucketExpiryMillis()) return false;
+    var exact = verifySettlement(generation, candidate, claim);
     // An expired SETTLING lease never proves the previous send did not happen.
     if (claim.firstSend() && retained.settle(exact)) {
       return releaseSettled(generation, candidate, settler);
     }
     var window = abuse.observeRetainedWindow(exact);
-    if (window.isEmpty() || window.getAsLong() < facts.bucketExpiryMillis()) return false;
+    if (window.isEmpty()) throw AccountCredentialAbuseRefusal.unavailable();
+    if (window.getAsLong() < facts.bucketExpiryMillis()) return false;
     return Boolean.TRUE.equals(
         transaction.execute(unused ->
             repository.releaseWithVerifiedWindow(
                 generation, candidate, settler, window.getAsLong())));
+  }
+
+  private static AccountCredentialAbuseSettlement verifySettlement(
+      Generation generation, String candidate, SettlementClaim claim) {
+    var facts = claim.facts();
+    var exact = AccountCredentialAbuseSettlement.decode(facts.settlementJson());
+    if (!claim.opaqueCandidate().equals(candidate)
+        || !exact.opaqueCandidate().equals(candidate)
+        || !exact.scope().equals(generation.scope())
+        || !exact.keyId().equals(generation.keyId())
+        || exact.windowMillis() != generation.windowMillis()
+        || exact.windowStartMillis() != facts.windowStartMillis()
+        || exact.buckets().expiryEpochMillis() != facts.bucketExpiryMillis())
+      throw AccountCredentialAbuseRefusal.unavailable();
+    return exact;
   }
 
   private boolean claim(

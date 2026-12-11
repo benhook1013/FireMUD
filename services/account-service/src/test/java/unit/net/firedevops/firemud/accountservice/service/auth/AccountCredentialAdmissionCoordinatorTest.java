@@ -16,6 +16,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.OptionalLong;
+import java.util.UUID;
 import net.firedevops.firemud.accountservice.repository.AccountCredentialAdmissionReservationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountCredentialAdmissionReservationRepository.Facts;
 import net.firedevops.firemud.accountservice.repository.AccountCredentialAdmissionReservationRepository.Generation;
@@ -31,6 +32,55 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.SimpleTransactionStatus;
 
 class AccountCredentialAdmissionCoordinatorTest {
+  @Test
+  void recordsKnownFailureUsingOnlyOriginalDurableFactsAndSettlerAcknowledgement() {
+    var repository = mock(AccountCredentialAdmissionReservationRepository.class);
+    var abuse = mock(AccountCredentialAbuseService.class);
+    var retained = mock(AccountCredentialAdmissionCoordinator.RetainedFailureSettlement.class);
+    var transactions = mock(PlatformTransactionManager.class);
+    when(transactions.getTransaction(any())).thenAnswer(unused -> new SimpleTransactionStatus());
+    var coordinator =
+        new AccountCredentialAdmissionCoordinator(abuse, repository, retained, transactions);
+    var policy = AccountCredentialAbuseServiceTest.policy();
+    var source = new CredentialSourceContext("192.0.2.1", Transport.HTTP);
+    var backend = mock(Backend.class);
+    try (var key = new AccountCredentialAbuseSubjectKeys.DigestKey("test-key", new byte[32])) {
+      var prepared =
+          new AccountCredentialAbuseService(
+                  AccountCredentialAbusePolicySource.controlled(policy, key),
+                  backend,
+                  Clock.fixed(policy.validFrom(), ZoneOffset.UTC))
+              .prepare(source, "controlled@example.test");
+      var exact = AccountCredentialAbuseSettlement.capture(prepared);
+      var generation = new Generation(exact.scope(), exact.keyId(), exact.windowMillis());
+      String candidate = exact.opaqueCandidate();
+      UUID token = UUID.randomUUID();
+      long budget = 1_000L;
+      var facts =
+          new Facts(exact.windowStartMillis(), exact.buckets().expiryEpochMillis(), exact.encode());
+      var permit = mock(Permit.class);
+      var admission =
+          new AccountCredentialAdmissionCoordinator.Admission(
+              generation, candidate, token, budget, permit);
+      when(repository.claimSettlement(eq(generation), eq(candidate), eq(token), any(), eq(budget)))
+          .thenReturn(new SettlementClaim(candidate, facts, true));
+      when(retained.settle(exact)).thenReturn(true);
+      when(repository.releaseSettled(eq(generation), eq(candidate), any())).thenReturn(true);
+
+      coordinator.recordFailure(admission);
+
+      var order = inOrder(repository, retained);
+      var settler = org.mockito.ArgumentCaptor.forClass(UUID.class);
+      order
+          .verify(repository)
+          .claimSettlement(eq(generation), eq(candidate), eq(token), settler.capture(), eq(budget));
+      order.verify(retained).settle(exact);
+      order.verify(repository).releaseSettled(generation, candidate, settler.getValue());
+      assertThat(settler.getValue()).isNotEqualTo(token);
+      verify(abuse, never()).recordFailure(any());
+    }
+  }
+
   @Test
   void permitsOneFailureUpdateThenRequiresExpiryOfTheEntireRetainedWindow() {
     var repository = mock(AccountCredentialAdmissionReservationRepository.class);
@@ -82,7 +132,7 @@ class AccountCredentialAdmissionCoordinatorTest {
       assertThatThrownBy(() -> coordinator.admit(source, candidate))
           .isInstanceOfSatisfying(
               AccountCredentialAbuseRefusal.class,
-              refusal -> assertThat(refusal.retryLater()).isTrue());
+              refusal -> assertThat(refusal.retryLater()).isFalse());
       assertThatThrownBy(() -> coordinator.admit(source, candidate))
           .isInstanceOfSatisfying(
               AccountCredentialAbuseRefusal.class,

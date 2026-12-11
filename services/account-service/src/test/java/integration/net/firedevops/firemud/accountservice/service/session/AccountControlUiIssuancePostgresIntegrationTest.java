@@ -43,6 +43,7 @@ import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbusePolicy;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbusePolicySource;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseSettlement;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseSubjectKeys;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAdmissionCoordinator;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
@@ -349,6 +350,11 @@ class AccountControlUiIssuancePostgresIntegrationTest {
               AccountCredentialAbusePolicy input,
               AccountCredentialAbuseService.Buckets keys,
               Instant at) {
+            throw new AssertionError("Controlled SQL custody must use its captured settlement");
+          }
+
+          @Override
+          public boolean settleRetainedFailure(AccountCredentialAbuseSettlement facts, Instant at) {
             assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
             Long settling =
                 c.dsl
