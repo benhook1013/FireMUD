@@ -148,8 +148,11 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
               connection,
               () ->
                   applicationAvailable.get()
-                      ? client.connectAsync(ByteArrayCodec.INSTANCE, ownerEndpoint).toCompletableFuture()
-                      : CompletableFuture.failedFuture(new IllegalStateException("Fixture owner unavailable")),
+                      ? client
+                          .connectAsync(ByteArrayCodec.INSTANCE, ownerEndpoint)
+                          .toCompletableFuture()
+                      : CompletableFuture.failedFuture(
+                          new IllegalStateException("Fixture owner unavailable")),
               Clock.systemUTC());
     } catch (RuntimeException | Error failure) {
       try {

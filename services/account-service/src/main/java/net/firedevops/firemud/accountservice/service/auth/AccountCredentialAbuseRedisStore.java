@@ -72,8 +72,8 @@ public final class AccountCredentialAbuseRedisStore
   /**
    * Recover only via the explicit owner of the initial dedicated connection. The nonblocking
    * supplier opens a new pinned physical connection to the same qualified authority; its owner
-   * retains lifecycle responsibility for initial and replacement connections, including a connection
-   * delivered by an underlying transport after the owner's opening future was cancelled.
+   * retains lifecycle responsibility for initial and replacement connections, including a
+   * connection delivered by an underlying transport after the owner's opening future was cancelled.
    */
   public static AccountCredentialAbuseRedisStore recovering(
       StatefulRedisConnection<byte[], byte[]> connection,
@@ -202,7 +202,8 @@ public final class AccountCredentialAbuseRedisStore
     try {
       replacement = opening.get(attempt.remainingNanos(), TimeUnit.NANOSECONDS);
     } catch (ExecutionException | CancellationException failure) {
-      // No connection was delivered to this store. Later independent requests may try opening again.
+      // No connection was delivered to this store. Later independent requests may try opening
+      // again.
       opening = null;
       throw failure;
     }
