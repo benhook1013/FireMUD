@@ -335,6 +335,7 @@ public class AccountControlUiIssuanceRepository {
       AccountControlUiSignerOwner.Capture signer) {
     requireTransaction();
     Stored current = lockExact(original);
+    requireNotDurablyDenied(current);
     if (!Arrays.equals(current.signerReceipt, signer.receipt())) throw denied();
     if ("CANDIDATE".equals(current.status) || "COMMITTED".equals(current.status)) {
       // Exact retry lost the transition. Only the existing envelope may now be recovered.

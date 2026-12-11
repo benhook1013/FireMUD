@@ -63,6 +63,20 @@ components:
       required: [code]
       properties:
         code: {type: string, enum: [FIRST_INVOICE_INVALID_REQUEST]}
+    FirstInvoiceMalformedTransport:
+      type: object
+      additionalProperties: false
+      required: [status, error]
+      properties:
+        status: {type: string, enum: [ERROR]}
+        data: {type: object, nullable: true, enum: [null]}
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message]
+          properties:
+            code: {type: string, enum: [INVALID_ARGUMENT]}
+            message: {type: string}
     FirstInvoiceOwnerSessionRefusal:
       type: object
       additionalProperties: false
@@ -588,11 +602,13 @@ paths:
         '400':
           description: >-
             Explicit invoice binding missing or request malformed. Account uses the typed body below for owner input validation;
-            malformed transport bodies may use a different shape.
+            malformed transport bodies use the shared INVALID_ARGUMENT envelope.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/FirstInvoiceInvalidRequest'
+                oneOf:
+                  - $ref: '#/components/schemas/FirstInvoiceInvalidRequest'
+                  - $ref: '#/components/schemas/FirstInvoiceMalformedTransport'
         '401':
           description: >-
             Current owner authentication or ordinary secret refused. Preauthentication may return
@@ -679,11 +695,13 @@ paths:
         '400':
           description: >-
             Malformed request or missing explicit charge consent. Account uses the typed body below for owner input validation;
-            malformed transport bodies may use a different shape.
+            malformed transport bodies use the shared INVALID_ARGUMENT envelope.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/FirstInvoiceInvalidRequest'
+                oneOf:
+                  - $ref: '#/components/schemas/FirstInvoiceInvalidRequest'
+                  - $ref: '#/components/schemas/FirstInvoiceMalformedTransport'
         '401':
           $ref: '#/components/responses/FirstInvoiceOwnerAuthenticationRefused'
         '409':
@@ -773,11 +791,13 @@ paths:
         '400':
           description: >-
             Malformed request or missing explicit charge consent or authorization version; send explicit zero for pre-row renewal. Account uses the typed body below for owner input validation;
-            malformed transport bodies may use a different shape.
+            malformed transport bodies use the shared INVALID_ARGUMENT envelope.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/FirstInvoiceInvalidRequest'
+                oneOf:
+                  - $ref: '#/components/schemas/FirstInvoiceInvalidRequest'
+                  - $ref: '#/components/schemas/FirstInvoiceMalformedTransport'
         '401':
           $ref: '#/components/responses/FirstInvoiceOwnerAuthenticationRefused'
         '409':
