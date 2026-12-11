@@ -547,7 +547,11 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     transaction();
     Objects.requireNonNull(context);
     Objects.requireNonNull(evidence);
-    var invoice = requireOwner(subscriptionId, actor);
+    // Exact evidence replay skips new-proof eligibility, so this may be its first wallet lock.
+    var owner = readOwnerInvoice(subscriptionId, actor);
+    if (owner == null) throw refused();
+    var invoice = owner.invoice();
+    intents.lockForFreshCheckoutProof(invoice.creationRequestId(), owner.rowVersion());
     requireCurrentCheckoutPolicy(invoice);
     requireAwaitingPayment(invoice, context.expectedRowVersion());
     requireContext(invoice, actor, context, evidence);
