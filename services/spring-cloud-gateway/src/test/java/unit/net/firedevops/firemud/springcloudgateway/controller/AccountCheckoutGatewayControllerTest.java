@@ -389,7 +389,8 @@ class AccountCheckoutGatewayControllerTest {
           assertThat(new String(response.getBody(), StandardCharsets.UTF_8))
               .isEqualTo("{\"status\":\"ERROR\"}");
         })
-        .verifyComplete();
+        .expectComplete()
+        .verify(Duration.ofSeconds(5));
 
     assertThat(sourceCancelled).isTrue();
     assertThat(((PooledDataBuffer) stalledBuffer).isAllocated()).isFalse();
@@ -447,11 +448,12 @@ class AccountCheckoutGatewayControllerTest {
     var checkoutClient = mock(AccountCheckoutHttpClient.class);
     var controller = new AccountCheckoutGatewayController(authClient, checkoutClient, properties());
     byte[] payload = "  { \n  \"id\" : \"evt_raw\" \t\n}  \n".getBytes(StandardCharsets.UTF_8);
+    byte[] outcome = "{\"state\":\"COMMITTED\"}".getBytes(StandardCharsets.UTF_8);
     when(checkoutClient.forward(eq(HttpMethod.POST), eq("/billing/hosting/webhook"), any(), any()))
         .thenReturn(
             Mono.just(
                 new AccountCheckoutHttpClient.ForwardedResponse(
-                    HttpStatus.ACCEPTED, MediaType.APPLICATION_JSON_VALUE, new byte[0])));
+                    HttpStatus.OK, MediaType.APPLICATION_JSON_VALUE, outcome)));
     var pooled = new NettyDataBufferFactory(ByteBufAllocator.DEFAULT);
     int split = payload.length / 2;
     var first = pooled.wrap(Unpooled.copiedBuffer(payload, 0, split));
@@ -468,7 +470,8 @@ class AccountCheckoutGatewayControllerTest {
     var response = controller.receiveStripeWebhook(MockServerWebExchange.from(request)).block();
 
     assertThat(response).isNotNull();
-    assertThat(response.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
+    assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+    assertThat(response.getBody()).containsExactly(outcome);
     assertThat(response.getHeaders().getCacheControl()).contains("no-store");
     var forwardedHeaders = org.mockito.ArgumentCaptor.forClass(HttpHeaders.class);
     var forwardedBody = org.mockito.ArgumentCaptor.forClass(byte[].class);

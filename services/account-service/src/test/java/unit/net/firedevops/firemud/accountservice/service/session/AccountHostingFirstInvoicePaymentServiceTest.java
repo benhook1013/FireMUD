@@ -1984,9 +1984,16 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+  @CsvSource({
+    "proof, false",
+    "proof, true",
+    "result, false",
+    "result, true",
+    "evidence, false",
+    "evidence, true"
+  })
   void finalProofAndProviderHandoffExpiryPreserveOriginalBearerRefusal(
-      boolean providerRefuses, boolean bearerElapsed) throws Exception {
+      String refusalSite, boolean bearerElapsed) throws Exception {
     UUID account = UUID.randomUUID(),
         subscription = UUID.randomUUID(),
         requestId = UUID.randomUUID(),
@@ -2017,8 +2024,12 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           .requireCurrentOriginalToken(actor);
     }
     RuntimeException refusal;
-    if (providerRefuses) {
-      refusal = mock(StripeHostingFirstInvoicePaymentClient.ProviderResultExpired.class);
+    var evidenceRefused = "evidence".equals(refusalSite);
+    if (!"proof".equals(refusalSite)) {
+      refusal =
+          evidenceRefused
+              ? new StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused()
+              : mock(StripeHostingFirstInvoicePaymentClient.ProviderResultExpired.class);
       when(reauthentication.requireCurrentBillingEvidenceLocked(evidenceId, account, requestId))
           .thenReturn(proof);
       when(provider.confirm(eq(dispatch), any(), any())).thenThrow(refusal);
@@ -2031,9 +2042,14 @@ class AccountHostingFirstInvoicePaymentServiceTest {
       when(handoff.clientSecret()).thenReturn("pi_exact_secret_controlled");
       when(provider.confirm(eq(dispatch), any(), any())).thenReturn(handoff);
     }
-    assertThatThrownBy(
-            () -> service.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple"))
-        .isSameAs(bearerElapsed ? bearerRefusal : refusal);
+    var result =
+        assertThatThrownBy(
+            () -> service.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple"));
+    if (evidenceRefused && bearerElapsed) {
+      result.isExactlyInstanceOf(VerificationException.class);
+    } else {
+      result.isSameAs(bearerElapsed ? bearerRefusal : refusal);
+    }
     verify(provider).confirm(eq(dispatch), any(), any());
     verify(payments, never()).retainNoSendBeforePost(any());
     verify(payments, never()).validateHandoffAuthorization(dispatch, account, proof);

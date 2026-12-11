@@ -30,6 +30,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -129,8 +131,9 @@ class AccountControlUiPrimaryAuthenticationTest {
     verify(challenges, never()).delete(otp);
   }
 
-  @Test
-  void matchingOtpCannotAuthenticateWhenItsExactConsumptionIsRefused() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void matchingOtpCannotAuthenticateWhenItsExactConsumptionIsRefused(boolean emailOnly) {
     account.setLoginAuthModes("EMAIL_OTP");
     var otp = new AccountEmailLoginChallenge();
     otp.setId(3L);
@@ -142,7 +145,14 @@ class AccountControlUiPrimaryAuthenticationTest {
     when(challenges.consumeUnexpired(same(otp))).thenReturn(false);
 
     assertThatThrownBy(
-            () -> primary.authenticateControlUiPrimaryIdentity(account.getEmail(), "test-only-otp"))
+            () -> {
+              if (emailOnly) {
+                primary.authenticateControlUiPrimaryIdentityByEmail(
+                    account.getEmail(), "test-only-otp");
+              } else {
+                primary.authenticateControlUiPrimaryIdentity(account.getEmail(), "test-only-otp");
+              }
+            })
         .isExactlyInstanceOf(AuthenticationException.class);
 
     verify(challenges).consumeUnexpired(same(otp));

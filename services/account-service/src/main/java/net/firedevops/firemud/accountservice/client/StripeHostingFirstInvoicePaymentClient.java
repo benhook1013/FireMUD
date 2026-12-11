@@ -626,13 +626,14 @@ public final class StripeHostingFirstInvoicePaymentClient {
     }
   }
 
-  /** The exact response no longer permits disclosure; it is never evidence that no POST ran. */
+  /** The retained consent is no longer current before the first provider read. */
   public static final class ConsentRefusedBeforeProviderRead extends IllegalStateException {
     private ConsentRefusedBeforeProviderRead() {
       super("Committed current billing-owner consent required");
     }
   }
 
+  /** The exact response no longer permits disclosure; it is never evidence that no POST ran. */
   public static final class ProviderResultExpired extends IllegalStateException {
     private static final long serialVersionUID = 1L;
 

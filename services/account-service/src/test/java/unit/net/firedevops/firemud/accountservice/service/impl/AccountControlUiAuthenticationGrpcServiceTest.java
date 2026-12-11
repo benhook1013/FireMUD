@@ -148,13 +148,18 @@ class AccountControlUiAuthenticationGrpcServiceTest {
     verifyNoInteractions(issuer);
     when(issuer.issueAccount(any()))
         .thenThrow(new AuthenticationException("AUTH_INVALID_CREDENTIALS", "not disclosed"));
+    var request = request("test");
     var denied = new Result();
     gateway()
         .run(() ->
-            receiver.authLogin(
-                AccountControlUiAuthenticationGrpcCodec.toRequest(request("test")), denied));
+            receiver.authLogin(AccountControlUiAuthenticationGrpcCodec.toRequest(request), denied));
     assertThat(denied.failureCode).isNull();
     assertThat(denied.completed).isTrue();
+    assertThat(denied.emissions).isEqualTo(1);
+    assertThat(AccountControlUiAuthenticationGrpcCodec.requireResponse(request, denied.value))
+        .isEqualTo(
+            new AccountControlUiAuthenticationGrpcCodec.Result(
+                AccountControlUiAuthenticationGrpcCodec.Outcome.DENIED, null));
     assertThat(denied.value.getStatusList())
         .containsExactly(
             AccountControlUiAuthLoginStatus.ACCOUNT_CONTROL_UI_AUTH_LOGIN_STATUS_DENIED);
@@ -181,6 +186,11 @@ class AccountControlUiAuthenticationGrpcServiceTest {
 
     assertThat(denied.failureCode).isNull();
     assertThat(denied.completed).isTrue();
+    assertThat(denied.emissions).isEqualTo(1);
+    assertThat(AccountControlUiAuthenticationGrpcCodec.requireResponse(request, denied.value))
+        .isEqualTo(
+            new AccountControlUiAuthenticationGrpcCodec.Result(
+                AccountControlUiAuthenticationGrpcCodec.Outcome.DENIED, null));
     assertThat(denied.value.getStatusList())
         .containsExactly(
             AccountControlUiAuthLoginStatus.ACCOUNT_CONTROL_UI_AUTH_LOGIN_STATUS_DENIED);
@@ -270,6 +280,7 @@ class AccountControlUiAuthenticationGrpcServiceTest {
 
   private static final class Result implements StreamObserver<AuthLoginResponse> {
     AuthLoginResponse value;
+    int emissions;
     Status.Code failureCode;
     String failureDescription;
     boolean completed;
@@ -277,6 +288,7 @@ class AccountControlUiAuthenticationGrpcServiceTest {
     @Override
     public void onNext(AuthLoginResponse value) {
       this.value = value;
+      emissions++;
     }
 
     @Override

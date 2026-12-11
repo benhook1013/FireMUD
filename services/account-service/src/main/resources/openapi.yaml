@@ -35,6 +35,12 @@ components:
       schema:
         $ref: '#/components/schemas/AccountUuidSelector'
   responses:
+    FirstInvoiceUnsupportedMediaType:
+      description: The owner POST requires an application/json request.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/FirstInvoiceUnsupportedMediaType'
     FirstInvoiceOwnerAuthenticationRefused:
       description: >-
         Current control-ui owner authentication required. Preauthentication may return an empty
@@ -63,6 +69,20 @@ components:
       required: [code]
       properties:
         code: {type: string, enum: [FIRST_INVOICE_INVALID_REQUEST]}
+    FirstInvoiceUnsupportedMediaType:
+      type: object
+      additionalProperties: false
+      required: [status, error]
+      properties:
+        status: {type: string, enum: [ERROR]}
+        data: {type: object, nullable: true, enum: [null]}
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message]
+          properties:
+            code: {type: string, enum: [UNSUPPORTED_MEDIA_TYPE]}
+            message: {type: string}
     FirstInvoiceMalformedTransport:
       type: object
       additionalProperties: false
@@ -630,6 +650,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/FirstInvoiceEvidenceRefusal'
+        '415':
+          $ref: '#/components/responses/FirstInvoiceUnsupportedMediaType'
         '503':
           description: >-
             Account authentication authority or the owner transaction is temporarily unavailable.
@@ -730,6 +752,8 @@ paths:
                 required: [code]
                 properties:
                   code: {type: string, enum: [FIRST_INVOICE_PROVIDER_UNCERTAIN]}
+        '415':
+          $ref: '#/components/responses/FirstInvoiceUnsupportedMediaType'
         '503':
           description: >-
             Account authentication authority or the owner transaction is temporarily unavailable.
@@ -827,6 +851,8 @@ paths:
                 required: [code]
                 properties:
                   code: {type: string, enum: [FIRST_INVOICE_PROVIDER_UNCERTAIN]}
+        '415':
+          $ref: '#/components/responses/FirstInvoiceUnsupportedMediaType'
         '503':
           description: >-
             Account authentication authority or the owner transaction is temporarily unavailable.
