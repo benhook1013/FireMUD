@@ -1,5 +1,6 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
+import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestSupport.HISTORY;
 import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestSupport.migration;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -19,6 +20,9 @@ import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog.FactKind;
 import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog.FreshDisposition;
 import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog.Request;
 import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalogCodec;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.ConnectionSettings;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.Database;
 import net.firedevops.firemud.test.TestContainerImages;
 import net.firedevops.firemud.worldmanagement.v1.ReadWorldRuntimeFamilyCatalogResponse;
 import org.flywaydb.core.Flyway;
@@ -42,6 +46,12 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 @Testcontainers(disabledWithoutDocker = false)
 @SuppressWarnings("resource")
 class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
+  private static final String DEFAULT_CURRENT_SCHEMA = "world_catalog_current";
+  private static final ForkPostgresDatabaseTemplate CURRENT_DATABASES =
+      new ForkPostgresDatabaseTemplate(connection ->
+          migration(source(DEFAULT_CURRENT_SCHEMA, connection), DEFAULT_CURRENT_SCHEMA, null)
+              .migrate());
+
   @Container
   static PostgreSQLContainer<?> postgres =
       new PostgreSQLContainer<>(TestContainerImages.postgres());
@@ -134,7 +144,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
   @Test
   void exactReplayRestartAndIndependentReadbackRetainBytesDigestsAndSnapshotIdentity()
       throws Exception {
-    try (Fixture f = fixture(null)) {
+    try (Fixture f = independentlyMigratedCurrentFixture()) {
       Request read = request();
       var original = f.owner().read(read);
       assertThat(f.owner().read(read)).isEqualTo(original);
@@ -317,7 +327,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
 
   @Test
   void directSnapshotInsertRequiresBothSuccessfulExactCatalogMigrationRows() throws Exception {
-    try (Fixture f = fixture(null)) {
+    try (Fixture f = independentlyMigratedCurrentFixture()) {
       var catalog = f.owner().read(request()).catalog();
       for (String version : List.of("1046", "1047", "1048", "1049", "1050")) {
         for (String column : List.of("success", "script")) {
@@ -366,7 +376,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
 
   @Test
   void directSqlPoisonFramesRefuseWithoutConsumingRequestIdentity() throws Exception {
-    try (Fixture f = fixture(null)) {
+    try (Fixture f = independentlyMigratedCurrentFixture()) {
       var catalog = f.owner().read(request()).catalog();
       for (int mismatch = 0; mismatch < 9; mismatch++) {
         Request read = request();
@@ -450,7 +460,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
 
   @Test
   void epochMetadataAndSnapshotsAreRetainedAndWrongSealsCannotBeInserted() throws Exception {
-    try (Fixture f = fixture(null)) {
+    try (Fixture f = independentlyMigratedCurrentFixture()) {
       f.owner().read(request());
       for (String table :
           List.of(
@@ -510,15 +520,25 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   private static Fixture fixture(String target) {
-    return fixture(target, "flyway_schema_history_world_management_service");
+    return fixture(target, HISTORY);
   }
 
   private static Fixture fixture(String target, String history) {
+    if (target == null && HISTORY.equals(history)) return currentFixture();
+    return migratedFixture(target, history);
+  }
+
+  private static Fixture independentlyMigratedCurrentFixture() {
+    return migratedFixture(null, HISTORY);
+  }
+
+  private static Fixture migratedFixture(String target, String history) {
     String schema = "world_catalog_" + UUID.randomUUID().toString().replace("-", "");
     var source =
-        new DriverManagerDataSource(
-            postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
-    source.setSchema(schema);
+        source(
+            schema,
+            new ConnectionSettings(
+                postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword()));
     var dsl = DSL.using(new TransactionAwareDataSourceProxy(source), SQLDialect.POSTGRES);
     try {
       Flyway.configure()
@@ -526,9 +546,33 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
           .table(history)
           .load()
           .migrate();
-      return new Fixture(schema, source, dsl, new DataSourceTransactionManager(source));
+      return new Fixture(schema, source, dsl, new DataSourceTransactionManager(source), null);
     } catch (RuntimeException failed) {
       dsl.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+      throw failed;
+    }
+  }
+
+  private static DriverManagerDataSource source(String schema, ConnectionSettings connection) {
+    var source =
+        new DriverManagerDataSource(connection.url(), connection.username(), connection.password());
+    source.setSchema(schema);
+    return source;
+  }
+
+  private static Fixture currentFixture() {
+    Database database = CURRENT_DATABASES.checkout();
+    try {
+      var source = source(DEFAULT_CURRENT_SCHEMA, database.connectionSettings());
+      var dsl = DSL.using(new TransactionAwareDataSourceProxy(source), SQLDialect.POSTGRES);
+      return new Fixture(
+          DEFAULT_CURRENT_SCHEMA, source, dsl, new DataSourceTransactionManager(source), database);
+    } catch (RuntimeException | Error failed) {
+      try {
+        database.close();
+      } catch (RuntimeException | Error cleanupFailure) {
+        failed.addSuppressed(cleanupFailure);
+      }
       throw failed;
     }
   }
@@ -537,7 +581,8 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
       String schema,
       DriverManagerDataSource source,
       DSLContext dsl,
-      DataSourceTransactionManager manager)
+      DataSourceTransactionManager manager,
+      Database database)
       implements AutoCloseable {
     WorldRuntimeFamilyCatalogRepository owner() {
       return new WorldRuntimeFamilyCatalogRepository(dsl, manager, schema, "test");
@@ -581,7 +626,11 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
 
     @Override
     public void close() {
-      dsl.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+      if (database != null) {
+        database.close();
+      } else {
+        dsl.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+      }
     }
   }
 
