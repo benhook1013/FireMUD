@@ -669,7 +669,9 @@ export default function HostingFirstInvoiceCheckout({
       const refusalAfterClose = staleEvidenceRefusal && dispatchedAfterClose;
       if (
         dispatchedAfterClose &&
-        (!(error instanceof FirstInvoiceError) || error.status === 0)
+        (!(error instanceof FirstInvoiceError) ||
+          error.status === 0 ||
+          error.status === 502)
       ) {
         // Dispatch may have succeeded before the transport failed. Observe the
         // same invoice without changing its retained request or sending again.
@@ -953,13 +955,16 @@ export default function HostingFirstInvoiceCheckout({
                 </Alert>
                 {expired && (
                   <Alert severity="warning">
-                    This checkout has expired. Only Account status recovery is
-                    available.
+                    {stripeActionPending
+                      ? 'This checkout has expired. No new authorization can start.'
+                      : 'This checkout has expired. Only Account status recovery is available.'}
                   </Alert>
                 )}
                 {readOnlyRecovery ? (
                   <Alert severity="warning">
-                    {statusOnly || stripeActionPending || expired ? (
+                    {expired && stripeActionPending ? (
+                      'Check Account status after the open prompt closes.'
+                    ) : statusOnly || stripeActionPending || expired ? (
                       <>
                         Only Account status is available for this invoice.
                         Authorization cannot be renewed.
@@ -1052,7 +1057,9 @@ export default function HostingFirstInvoiceCheckout({
           (stripeActionPending || message) && (
             <Typography role="status">
               {stripeActionPending
-                ? 'Complete the Stripe authentication prompt for this invoice.'
+                ? expired
+                  ? 'Complete the Stripe authentication prompt already open for this invoice.'
+                  : 'Complete the Stripe authentication prompt for this invoice.'
                 : message}
             </Typography>
           )}

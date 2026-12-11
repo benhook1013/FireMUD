@@ -640,9 +640,14 @@ describe('App-owned first-invoice route', () => {
     expect(ids).toEqual([ids[0], ids[0], ids[0]]);
   });
 
-  it.each([409, 429])(
-    'keeps exact-retry status %i and its request across Back and Forward',
-    async (status) => {
+  it.each([
+    [409, false],
+    [429, false],
+    [409, true],
+    [429, true],
+  ])(
+    'keeps exact-retry status %i across Back and Forward (settled while away: %s)',
+    async (status, settledWhileAway) => {
       window.history.replaceState({}, '', '/');
       window.history.pushState({}, '', checkoutPath);
       const { api } = setupApp();
@@ -669,9 +674,14 @@ describe('App-owned first-invoice route', () => {
       await screen.findByText(/Recovering the original sign-in/);
       window.history.back();
       await screen.findByRole('heading', { name: 'Vite + React' });
+      if (settledWhileAway) {
+        await act(async () => loginStatus.resolve(status));
+      }
       window.history.forward();
-      await screen.findByText(/Recovering the original sign-in/);
-      await act(async () => loginStatus.resolve(status));
+      if (!settledWhileAway) {
+        await screen.findByText(/Recovering the original sign-in/);
+        await act(async () => loginStatus.resolve(status));
+      }
       const notice =
         status === 409
           ? /Account refused this retry.*Start over/
@@ -823,6 +833,7 @@ describe('App-owned first-invoice route', () => {
       release();
     });
     await screen.findByText(/Start a new sign-in.*request a fresh code/);
+    expect(document.activeElement).toBe(screen.getByLabelText('Account email'));
     expect(screen.queryByText(/This sign-in attempt was replaced/)).toBeNull();
   });
 
@@ -846,6 +857,43 @@ describe('App-owned first-invoice route', () => {
       login.mock.calls[0][0].requestId
     );
   });
+
+  it.each([false, true])(
+    'keeps a distinct account draft after original expiry without rebinding it (switch back: %s)',
+    async (switchBack) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      const { api } = setupApp();
+      const login = vi.mocked(api.login);
+      login.mockRejectedValueOnce(new AccountControlUiApiError(0));
+      const email = screen.getByLabelText('Account email');
+      const secret = screen.getByLabelText(
+        'Primary authentication secret'
+      ) as HTMLInputElement;
+      fireEvent.change(email, { target: { value: 'owner@example.com' } });
+      fireEvent.change(secret, { target: { value: 'first-fixture' } });
+      await act(async () =>
+        fireEvent.click(screen.getByRole('button', { name: 'Sign in' }))
+      );
+      fireEvent.change(email, { target: { value: 'other@example.com' } });
+      fireEvent.change(secret, { target: { value: 'other-fixture' } });
+      act(() => vi.advanceTimersByTime(60_000));
+      expect(secret.value).toBe('other-fixture');
+      if (switchBack) {
+        fireEvent.change(email, { target: { value: 'owner@example.com' } });
+        expect(secret.value).toBe('');
+        expect(login).toHaveBeenCalledOnce();
+      } else {
+        await act(async () =>
+          fireEvent.click(screen.getByRole('button', { name: 'Sign in' }))
+        );
+        expect(login).toHaveBeenCalledTimes(2);
+        expect(login.mock.calls[1][0].email).toBe('other@example.com');
+        expect(login.mock.calls[1][0].requestId).not.toBe(
+          login.mock.calls[0][0].requestId
+        );
+      }
+    }
+  );
 
   it('clears an unbound recovery draft before an email edit can drop the expiry marker', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
