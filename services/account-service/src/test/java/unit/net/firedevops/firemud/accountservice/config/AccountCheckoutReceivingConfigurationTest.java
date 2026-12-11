@@ -88,7 +88,8 @@ class AccountCheckoutReceivingConfigurationTest {
         org.mockito.Mockito.mock(
             net.firedevops.firemud.common.security.HttpJwtAuthInterceptor.class);
     var properties = new net.firedevops.firemud.common.security.HttpAuthProperties();
-    for (var paths : java.util.List.of(java.util.List.of("/accounts/**"), java.util.List.of("/**"))) {
+    for (var paths :
+        java.util.List.of(java.util.List.of("/accounts/**"), java.util.List.of("/**"))) {
       properties.setIncludePathPatterns(paths);
       class TestInterceptorRegistry
           extends org.springframework.web.servlet.config.annotation.InterceptorRegistry {
