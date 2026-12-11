@@ -1218,6 +1218,33 @@ describe('owner first-invoice checkout', () => {
     expect(client.reauthenticate).toHaveBeenCalledOnce();
   });
 
+  it('reports a first opening-proof conflict after local close without dispatching', async () => {
+    const { client, stripe } = setup();
+    let refuse!: (error: FirstInvoiceError) => void;
+    client.reauthenticate.mockReturnValueOnce(
+      new Promise((_, reject) => {
+        refuse = reject;
+      })
+    );
+    fireEvent.click(await consent());
+    await waitFor(() => expect(client.reauthenticate).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByRole('button', { name: 'Close checkout' }));
+    const priorReads = client.read.mock.calls.length;
+    await act(async () => refuse(new FirstInvoiceError(409)));
+    expect(client.read).toHaveBeenCalledTimes(priorReads + 1);
+    const reopen = screen.getByRole<HTMLButtonElement>('button', {
+      name: 'Resume checkout',
+    });
+    await waitFor(() => expect(reopen.disabled).toBe(false));
+    fireEvent.click(reopen);
+    await screen.findByText(
+      /Account refused stale or expired checkout evidence/
+    );
+    expect(client.confirm).not.toHaveBeenCalled();
+    expect(client.renew).not.toHaveBeenCalled();
+    expect(stripe.handleNextAction).not.toHaveBeenCalled();
+  });
+
   it('reports a fresh credential refusal even if checkout closes during verification', async () => {
     const { client } = setup();
     let refuse!: (error: FirstInvoiceError) => void;
@@ -1385,6 +1412,7 @@ describe('owner first-invoice checkout', () => {
   it.each([false, true])(
     'shows a payment rate-limit refusal while closed (earlier uncertain: %s)',
     async (priorUnresolved) => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
       const { client } = setup();
       if (priorUnresolved) {
         client.confirm.mockRejectedValueOnce(new FirstInvoiceError(0));
@@ -1415,6 +1443,11 @@ describe('owner first-invoice checkout', () => {
       );
       expect(client.confirm).toHaveBeenCalledTimes(expectedCalls);
       expect(client.renew).not.toHaveBeenCalled();
+      const readsBeforeInterval = client.read.mock.calls.length;
+      await act(async () => vi.advanceTimersByTimeAsync(3_000));
+      expect(client.read).toHaveBeenCalledTimes(
+        readsBeforeInterval + (priorUnresolved ? 1 : 0)
+      );
     }
   );
 
@@ -1466,12 +1499,14 @@ describe('owner first-invoice checkout', () => {
       ).disabled
     ).toBe(true);
     expect(client.confirm).toHaveBeenCalledOnce();
+    const readsBeforeReply = client.read.mock.calls.length;
     await act(async () =>
       reply.resolve({
         status: 'requires_action',
         clientSecret: 'pi_existing_secret_ephemeral',
       })
     );
+    expect(client.read).toHaveBeenCalledTimes(readsBeforeReply + 1);
     expect(stripe.handleNextAction).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Resume checkout' }));
     await screen.findByText('in_existing');

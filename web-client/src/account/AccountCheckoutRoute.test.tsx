@@ -1049,7 +1049,7 @@ describe('App-owned first-invoice route', () => {
 
       expect(secret.value).toBe('');
       expect(screen.getByRole('status').textContent).toBe(
-        'This browser can no longer retry the original sign-in. Start a new sign-in. If you use email codes, request a fresh code in a connected text game client with a public world available: use WORLDS, then LOGIN <email>.'
+        'This browser can no longer retry the original sign-in. Start a new sign-in. If you use email codes, request a fresh code in a connected Telnet game client with a public world available: use WORLDS, then LOGIN <email>.'
       );
       expect(login).toHaveBeenCalledOnce();
       expect(login.mock.calls[0][0]).toMatchObject({

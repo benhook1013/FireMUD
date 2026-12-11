@@ -236,20 +236,29 @@ function validateOwnerRequest(
 function guardedJsonResponse(
   status: number,
   bytes: Uint8Array,
-  assertCurrent: () => void
+  assertCurrent: () => void,
+  callerSignal?: AbortSignal | null
 ): ControlUiOwnerResponse {
   // The body and alternate body readers never cross the session boundary.
   const body = new ArrayBuffer(bytes.byteLength);
   new Uint8Array(body).set(bytes);
   const response = new Response(body);
+  const assertReadable = () => {
+    assertCurrent();
+    if (callerSignal?.aborted) {
+      throw new ControlUiSessionError('REQUEST_CANCELLED');
+    }
+  };
   return Object.freeze({
     status,
     ok: status >= 200 && status < 300,
     json: async () => {
-      assertCurrent();
-      const value = await response.json();
-      assertCurrent();
-      return value;
+      assertReadable();
+      try {
+        return await response.json();
+      } finally {
+        assertReadable();
+      }
     },
   });
 }
@@ -552,7 +561,12 @@ export class ControlUiSessionStore {
         }
         assertCurrent();
         assertWithinDeadline();
-        return guardedJsonResponse(response.status, bytes, assertCurrent);
+        return guardedJsonResponse(
+          response.status,
+          bytes,
+          assertCurrent,
+          externalSignal
+        );
       };
 
       return await Promise.race([interrupted, receive()]);
