@@ -216,38 +216,39 @@ public final class AccountHostingFirstInvoicePaymentService {
       String email,
       String secret) {
     outsideSql();
-    var snapshot =
-        actors.withCurrentAccount(
-            bearer,
-            actor -> {
-              var invoice = payments.requireOwner(subscriptionId, actor.accountId());
-              long rowVersion = payments.ownerRowVersion(subscriptionId, actor.accountId());
-              if (expectedRowVersion != rowVersion
-                  || !Objects.equals(acceptedTupleDigest, invoice.digest())
-                  || !Objects.equals(invoiceExpiresAt, invoice.expiresAt())) {
-                throw new IllegalStateException(
-                    "Exact current first-invoice reauthentication binding refused");
-              }
-              try {
-                payments.requireBillingInvoiceUnexpired(invoice);
-              } catch (BillingTimeExpired expired) {
-                requireCurrentCheckoutBearer(actor);
-                throw expired;
-              }
-              return new OwnerReauthenticationSnapshot(actor.accountId(), invoice);
-            });
-    var context =
-        new AccountRecentReauthenticationEvidence.BillingContext(
-            snapshot.accountId(),
-            subscriptionId,
-            originalRequestId,
-            acceptedTupleDigest,
-            expectedRowVersion,
-            invoiceExpiresAt,
-            authorizationRequestId,
-            expectedAuthorizationVersion,
-            authorizationPurpose);
     try {
+      var snapshot =
+          actors.withCurrentAccount(
+              bearer,
+              actor -> {
+                var binding =
+                    payments.readReauthenticationOwnerBinding(subscriptionId, actor.accountId());
+                var invoice = binding.invoice();
+                if (expectedRowVersion != binding.rowVersion()
+                    || !Objects.equals(acceptedTupleDigest, invoice.digest())
+                    || !Objects.equals(invoiceExpiresAt, invoice.expiresAt())) {
+                  throw new IllegalStateException(
+                      "Exact current first-invoice reauthentication binding refused");
+                }
+                try {
+                  payments.requireBillingInvoiceUnexpired(invoice);
+                } catch (BillingTimeExpired expired) {
+                  requireCurrentCheckoutBearer(actor);
+                  throw expired;
+                }
+                return new OwnerReauthenticationSnapshot(actor.accountId(), binding);
+              });
+      var context =
+          new AccountRecentReauthenticationEvidence.BillingContext(
+              snapshot.accountId(),
+              subscriptionId,
+              originalRequestId,
+              acceptedTupleDigest,
+              expectedRowVersion,
+              invoiceExpiresAt,
+              authorizationRequestId,
+              expectedAuthorizationVersion,
+              authorizationPurpose);
       var evidence =
           reauthentication.reauthenticateAndBindBilling(
               new AccountRecentReauthenticationService.Request(
@@ -266,7 +267,7 @@ public final class AccountHostingFirstInvoicePaymentService {
                 // fences signed-success retention through the fresh proof transaction.
                 requireCompatibleBillingWindow(
                     policy.recentAgeSeconds(), policy.maxClockSkewSeconds());
-                payments.requireReauthenticationEligible(snapshot.invoice(), snapshot.accountId());
+                payments.requireReauthenticationEligible(snapshot.binding(), snapshot.accountId());
               },
               current ->
                   payments.bindReauthenticationContext(
@@ -933,5 +934,5 @@ public final class AccountHostingFirstInvoicePaymentService {
   }
 
   private record OwnerReauthenticationSnapshot(
-      UUID accountId, AccountHostingFirstInvoicePayment invoice) {}
+      UUID accountId, AccountHostingFirstInvoicePaymentRepository.ReauthenticationOwnerBinding binding) {}
 }
