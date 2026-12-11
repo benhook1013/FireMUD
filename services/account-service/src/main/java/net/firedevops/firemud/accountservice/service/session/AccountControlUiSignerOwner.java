@@ -47,7 +47,7 @@ public final class AccountControlUiSignerOwner {
   public Capture requireOriginal(byte[] originalReceipt) {
     var observed = capture(Objects.requireNonNull(originalReceipt));
     if (!java.util.Arrays.equals(originalReceipt, observed.receipt())) {
-      throw new SignerSourceUnavailableException();
+      throw new SignerReceiptRefusedException();
     }
     return observed;
   }
@@ -197,6 +197,12 @@ public final class AccountControlUiSignerOwner {
     @Override
     public String toString() {
       return "AccountControlUiSignerOwner.Capture[redacted]";
+    }
+  }
+
+  public static final class SignerReceiptRefusedException extends IllegalStateException {
+    public SignerReceiptRefusedException() {
+      super("Protected control-ui signer receipt does not match retained evidence");
     }
   }
 

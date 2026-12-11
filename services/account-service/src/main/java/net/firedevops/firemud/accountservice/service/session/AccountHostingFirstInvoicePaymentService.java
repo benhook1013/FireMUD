@@ -37,6 +37,7 @@ import net.firedevops.firemud.accountservice.service.AccountHostingSubscriptionL
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService.AccountBearerCurrentnessRefused;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader.RegistryRefusedException;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader.RegistryUnavailableException;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiSignerOwner.SignerReceiptRefusedException;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiSignerOwner.SignerSourceUnavailableException;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationException;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationUnavailableException;
@@ -591,6 +592,7 @@ public final class AccountHostingFirstInvoicePaymentService {
         || failure instanceof RestrictionProjectionUnavailableException
         || failure instanceof RegistryRefusedException
         || failure instanceof RegistryUnavailableException
+        || failure instanceof SignerReceiptRefusedException
         || failure instanceof SignerSourceUnavailableException
         || failure instanceof SourceUnavailableException
         || failure instanceof VerificationException

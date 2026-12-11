@@ -5489,6 +5489,11 @@ def validate_first_invoice_routes(
         label = f"account-service {route_name}"
         if route.get("route_status") != "target_not_currently_routable":
             append_unique_error(errors, f"{label} must remain target_not_currently_routable")
+        if route.get("subject_binding") != "authenticated_current_subscription_billing_owner":
+            append_unique_error(
+                errors,
+                f"{label} must declare subject_binding authenticated_current_subscription_billing_owner",
+            )
         checks = route_live_checks(route, label, errors, live_checks_cache)
         is_read = route_name == FIRST_INVOICE_ROUTES[0]
         binding_check = "retained_first_invoice_binding" if is_read else "exact_reserved_instrument"

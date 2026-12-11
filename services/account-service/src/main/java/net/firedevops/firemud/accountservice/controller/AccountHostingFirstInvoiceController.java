@@ -196,7 +196,9 @@ public final class AccountHostingFirstInvoiceController {
     AccountControlUiActorService.AccountBearerCurrentnessRefused.class,
     OriginalAccountBearerTimeRefused.class,
     AccountRestrictionRefused.class,
-    AccountControlUiRegistryReader.RegistryRefusedException.class
+    AccountControlUiRegistryReader.RegistryRefusedException.class,
+    net.firedevops.firemud.accountservice.service.session.AccountControlUiSignerOwner
+        .SignerReceiptRefusedException.class
   })
   public ResponseEntity<ErrorResponse> authenticationRefused() {
     return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
