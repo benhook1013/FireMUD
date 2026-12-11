@@ -19,7 +19,6 @@ import net.firedevops.firemud.accountservice.service.session.AccountControlUiReg
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiSignerOwner.SignerReceiptRefusedException;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
-import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationException;
 import net.firedevops.firemud.shared.v1.ErrorDetail;
 
 /** Exact Gateway workload receiving. Primary authentication and issuance remain Account-owned. */
@@ -89,8 +88,7 @@ public final class AccountControlUiAuthenticationGrpcService
         | RegistryRefusedException
         | SignerReceiptRefusedException
         | AccountRestrictionRefused
-        | OriginalAccountBearerTimeRefused
-        | VerificationException denied) {
+        | OriginalAccountBearerTimeRefused denied) {
       response.onNext(AccountControlUiAuthenticationGrpcCodec.toResponse(request, null));
       response.onCompleted();
     } catch (AccountControlUiIssuanceService.IdempotencyConflictException conflict) {
@@ -100,6 +98,7 @@ public final class AccountControlUiAuthenticationGrpcService
           "AUTH_REQUEST_CONFLICT",
           "Account login request conflicts");
     } catch (RuntimeException unavailable) {
+      // Raw JWT verification here concerns Account-issued bytes, not caller credentials.
       fail(response, Status.UNAVAILABLE, "AUTH_UNAVAILABLE", "Account login authority unavailable");
     }
   }
