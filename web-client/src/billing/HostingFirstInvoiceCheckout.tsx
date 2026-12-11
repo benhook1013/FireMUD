@@ -27,11 +27,18 @@ interface Props {
 
 interface Attempt {
   invoice: FirstInvoice;
+  stripeStartDeadline: number;
   requestId: string;
   reauthenticationRequestId: string;
   evidenceId?: string;
   dispatched: boolean;
   authorizationRequestId?: string;
+}
+
+function stripeStartDeadline(invoice: FirstInvoice): number {
+  return (
+    performance.now() + Math.max(0, Date.parse(invoice.expiresAt) - Date.now())
+  );
 }
 
 const unretainedOpeningProofNotice =
@@ -306,6 +313,7 @@ export default function HostingFirstInvoiceCheckout({
     setUnresolvedReauthentication(null);
     attempt.current = {
       invoice,
+      stripeStartDeadline: stripeStartDeadline(invoice),
       requestId,
       authorizationRequestId: crypto.randomUUID(),
       reauthenticationRequestId: crypto.randomUUID(),
@@ -451,6 +459,7 @@ export default function HostingFirstInvoiceCheckout({
         }
         retained = {
           invoice: latest,
+          stripeStartDeadline: stripeStartDeadline(latest),
           requestId: crypto.randomUUID(),
           reauthenticationRequestId: crypto.randomUUID(),
           dispatched: false,
@@ -728,7 +737,10 @@ export default function HostingFirstInvoiceCheckout({
           return;
         }
         // The original deadline still applies if Account responded before it.
-        if (Date.now() >= Date.parse(retained.invoice.expiresAt)) {
+        if (
+          Date.now() >= Date.parse(retained.invoice.expiresAt) ||
+          !(performance.now() < retained.stripeStartDeadline)
+        ) {
           setStatusOnly(true);
           setHeld(true);
           setRenewing(false);
