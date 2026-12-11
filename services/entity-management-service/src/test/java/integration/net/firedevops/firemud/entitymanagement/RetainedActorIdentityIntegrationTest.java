@@ -42,11 +42,9 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 class RetainedActorIdentityIntegrationTest {
   private long tenantId;
   private long accountId;
-  private String instanceId;
   private UUID tenantUuid;
   private UUID accountUuid;
   private UUID namespaceUuid;
-  private String testServiceSchema;
 
   @Container
   static PostgreSQLContainer<?> postgres =
@@ -79,7 +77,6 @@ class RetainedActorIdentityIntegrationTest {
   void allocateIsolatedFixtureIdentities() {
     tenantId = ThreadLocalRandom.current().nextLong(1L, Long.MAX_VALUE);
     accountId = ThreadLocalRandom.current().nextLong(1L, Long.MAX_VALUE);
-    instanceId = "GI-RETAINED-" + UUID.randomUUID();
     tenantUuid = UUID.randomUUID();
     accountUuid = UUID.randomUUID();
     namespaceUuid = UUID.randomUUID();

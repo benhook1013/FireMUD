@@ -11,7 +11,6 @@ import net.firedevops.firemud.test.TestContainerImages;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.MigrationVersion;
 import org.jooq.DSLContext;
-import org.jooq.Record;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
@@ -25,12 +24,6 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 class GameplayAdmissionPointerMigrationIntegrationTest {
   private static final String MIGRATION_LOCATION =
       "filesystem:" + Path.of("src/main/resources/db/migration").toAbsolutePath().normalize();
-  private static final long RETAINED_BOOTSTRAP_TENANT_ID = 2942L;
-  private static final String LEGACY_BOOTSTRAP_ACTOR = "system/bootstrap";
-  private static final String LEGACY_BOOTSTRAP_REASON = "Initial gameplay pointer bootstrap";
-  private static final String MIGRATION_ACTOR = "system/migration";
-  private static final String MIGRATION_REASON =
-      "Repair duplicate public production in retained bootstrap catalog";
 
   @Container
   static PostgreSQLContainer<?> postgres =
@@ -70,40 +63,6 @@ class GameplayAdmissionPointerMigrationIntegrationTest {
         .isEqualTo(rowsBefore);
   }
 
-  private static void assertBootstrapPairNotRepaired(LegacyBootstrapFixture fixture) {
-    assertBootstrapPairNotRepaired(fixture, 0L);
-  }
-
-  private static void assertBootstrapPairNotRepaired(
-      LegacyBootstrapFixture fixture, long expectedMigrationRequestEventCount) {
-    migrateToVersion(fixture.dataSource(), "8");
-    Record demo = pointerRecordForTenant(fixture.dsl(), RETAINED_BOOTSTRAP_TENANT_ID, "demo");
-    Record sandbox = pointerRecordForTenant(fixture.dsl(), RETAINED_BOOTSTRAP_TENANT_ID, "sandbox");
-    assertThat(demo.get("public_production_realm", Boolean.class)).isTrue();
-    assertThat(demo.get("pointer_version", Long.class)).isEqualTo(1L);
-    assertThat(demo.get("catalog_revision", Long.class)).isEqualTo(1L);
-    assertThat(sandbox.get("public_production_realm", Boolean.class)).isTrue();
-    assertThat(sandbox.get("pointer_version", Long.class)).isEqualTo(1L);
-    assertThat(sandbox.get("catalog_revision", Long.class)).isEqualTo(1L);
-    assertThat(
-            fetchTypedValue(
-                fixture.dsl(),
-                "SELECT COUNT(*) FROM gameplay_admission_pointer_event "
-                    + "WHERE control_plane_request_id = ?",
-                Long.class,
-                migrationRequestId(RETAINED_BOOTSTRAP_TENANT_ID)))
-        .isEqualTo(expectedMigrationRequestEventCount);
-    assertThat(
-            fetchTypedValue(
-                fixture.dsl(),
-                "SELECT COUNT(*) FROM gameplay_admission_pointer_event "
-                    + "WHERE control_plane_request_id = ? AND actor_principal = ?",
-                Long.class,
-                migrationRequestId(RETAINED_BOOTSTRAP_TENANT_ID),
-                MIGRATION_ACTOR))
-        .isEqualTo(0L);
-  }
-
   private static DriverManagerDataSource isolatedDataSource() {
     String schemaName = "migration_test_" + UUID.randomUUID().toString().replace("-", "");
     DSL.using(dataSource(), SQLDialect.POSTGRES).execute("CREATE SCHEMA " + schemaName);
@@ -124,32 +83,6 @@ class GameplayAdmissionPointerMigrationIntegrationTest {
     flyway.migrate();
     return flyway;
   }
-
-  private static String migrationRequestId(long tenantId) {
-    return "migration:V8:repair-legacy-bootstrap-public-realm:" + tenantId;
-  }
-
-  private static <T> T fetchTypedValue(
-      DSLContext dsl, String query, Class<T> type, Object... bindings) {
-    Record row = dsl.fetchOne(query, bindings);
-    return row == null ? null : row.get(0, type);
-  }
-
-  private static Record pointerRecordForTenant(DSLContext dsl, long tenantId, String worldSlug) {
-    Record pointer =
-        dsl.fetchOne(
-            "SELECT * FROM gameplay_admission_pointer "
-                + "WHERE tenant_id = ? AND world_slug = ? AND realm_slug = 'production'",
-            tenantId,
-            worldSlug);
-    if (pointer == null) {
-      throw new IllegalStateException(
-          "Expected bootstrap pointer row to exist: tenant=" + tenantId + ", world=" + worldSlug);
-    }
-    return pointer;
-  }
-
-  private record LegacyBootstrapFixture(DriverManagerDataSource dataSource, DSLContext dsl) {}
 
   private static void insertPointer(
       DSLContext dsl,

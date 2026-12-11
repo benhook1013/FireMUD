@@ -1117,14 +1117,6 @@ class WorldAuthoredSourceIntakeIntegrationTest {
     }
   }
 
-  private long insertRegion(long tenantKey, String name) {
-    return Objects.requireNonNull(
-            dsl.fetchOne(
-                "INSERT INTO region (tenant_id, name) VALUES (?, ?) RETURNING id", tenantKey, name),
-            "Region concurrency fixture insert returned no row")
-        .get(0, Long.class);
-  }
-
   private static void updateRegion(
       Connection connection, long regionId, long tenantKey, String name) throws SQLException {
     try (PreparedStatement statement =
@@ -1177,13 +1169,6 @@ class WorldAuthoredSourceIntakeIntegrationTest {
         return result.getString(1);
       }
     }
-  }
-
-  private String readRegionName(long regionId) {
-    return Objects.requireNonNull(
-            dsl.fetchOne("SELECT name FROM region WHERE id = ?", regionId),
-            "Region concurrency fixture read returned no row")
-        .get(0, String.class);
   }
 
   private static void assertCanonicalRegion(

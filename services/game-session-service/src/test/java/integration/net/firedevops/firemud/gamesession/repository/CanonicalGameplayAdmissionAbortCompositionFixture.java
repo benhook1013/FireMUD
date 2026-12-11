@@ -69,7 +69,6 @@ import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.testcontainers.containers.GenericContainer;
-import org.testcontainers.containers.PostgreSQLContainer;
 
 /**
  * Actual GS durable decision owner for the Account/GS abort composition test. Launch producers,
@@ -96,22 +95,19 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
   private static final String FORK_SCHEMA = "gs_abort_composition";
   private static List<String> forkMigrationHistory;
   private static final ForkPostgresDatabaseTemplate FORK_TEMPLATE =
-      new ForkPostgresDatabaseTemplate(
-          new PostgreSQLContainer<>(TestContainerImages.postgres()),
-          connection -> {
-            var source = jdbcSource(connection, FORK_SCHEMA);
-            var flyway =
-                migrationConfiguration(source, FORK_SCHEMA).failOnMissingLocations(true).load();
-            flyway.migrate();
-            flyway.validate();
-            var history =
-                migrationHistoryImage(DSL.using(source, SQLDialect.POSTGRES), FORK_SCHEMA);
-            if (history.isEmpty() || flyway.info().pending().length != 0) {
-              throw new IllegalStateException(
-                  "Game Session PostgreSQL template has incomplete migrations");
-            }
-            forkMigrationHistory = List.copyOf(history);
-          });
+      new ForkPostgresDatabaseTemplate(connection -> {
+        var source = jdbcSource(connection, FORK_SCHEMA);
+        var flyway =
+            migrationConfiguration(source, FORK_SCHEMA).failOnMissingLocations(true).load();
+        flyway.migrate();
+        flyway.validate();
+        var history = migrationHistoryImage(DSL.using(source, SQLDialect.POSTGRES), FORK_SCHEMA);
+        if (history.isEmpty() || flyway.info().pending().length != 0) {
+          throw new IllegalStateException(
+              "Game Session PostgreSQL template has incomplete migrations");
+        }
+        forkMigrationHistory = List.copyOf(history);
+      });
 
   private final String schema;
   private final ForkPostgresDatabaseTemplate.Database forkDatabase;

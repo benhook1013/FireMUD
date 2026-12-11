@@ -9,13 +9,12 @@ import org.testcontainers.containers.PostgreSQLContainer;
 
 /** A lazily migrated PostgreSQL image shared by test classes in the current JVM. */
 public final class ForkPostgresDatabaseTemplate {
-  private final PostgreSQLContainer<?> postgres;
+  private final PostgreSQLContainer<?> postgres =
+      new PostgreSQLContainer<>(TestContainerImages.postgres());
   private final Consumer<ConnectionSettings> migrate;
   private Database template;
 
-  public ForkPostgresDatabaseTemplate(
-      PostgreSQLContainer<?> postgres, Consumer<ConnectionSettings> migrate) {
-    this.postgres = postgres;
+  public ForkPostgresDatabaseTemplate(Consumer<ConnectionSettings> migrate) {
     this.migrate = migrate;
   }
 
@@ -101,7 +100,7 @@ public final class ForkPostgresDatabaseTemplate {
       this.oid = oid;
     }
 
-    private void requireIdentity() {
+    private synchronized void requireIdentity() {
       if (closed || requireOid(name) != oid) {
         throw new IllegalStateException("Test PostgreSQL database identity changed: " + name);
       }
@@ -120,7 +119,7 @@ public final class ForkPostgresDatabaseTemplate {
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
       if (!closed) {
         requireIdentity();
         // An interrupted JDBC connection can leave a backend running after its pool closes.
