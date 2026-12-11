@@ -442,7 +442,7 @@ paths:
         '409': {description: Exact retained event or billing evidence refused}
         '413': {description: Event body exceeds the bound}
         '415': {description: Content-Type must be application/json}
-        '500': {description: Storage failure; delivery was not acknowledged and retention was not established.}
+        '500': {description: 'Delivery was not acknowledged and completion is unknown. Intake may already be retained; recovery uses the same signed event.'}
         '502': {description: Provider outcome remains uncertain}
         '503':
           description: Retained completion is still reconciling; the same signed event may be redelivered.

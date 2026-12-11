@@ -175,7 +175,6 @@ class AccountHostingFirstInvoiceControllerTest {
     var mapper = new tools.jackson.databind.ObjectMapper();
     var renewalType = AccountHostingFirstInvoiceController.RenewalRequest.class;
     var bindingType = AccountHostingFirstInvoiceController.BillingReauthenticationBinding.class;
-    var renewal = mapper.readValue("{\"expectedRowVersion\":4,\"acceptCharge\":true}", renewalType);
     UUID subscription = UUID.randomUUID();
     UUID proofRequest = UUID.randomUUID();
     UUID original = UUID.randomUUID();
@@ -191,6 +190,16 @@ class AccountHostingFirstInvoiceControllerTest {
             .put("acceptedTupleDigest", digest)
             .put("invoiceExpiresAt", expiry.toString())
             .put("authorizationPurpose", purpose.name());
+    var renewalJson =
+        mapper
+            .createObjectNode()
+            .put("requestId", UUID.randomUUID().toString())
+            .put("authorizationRequestId", original.toString())
+            .put("expectedRowVersion", 4L)
+            .put("reauthenticationEvidenceId", proofRequest.toString())
+            .put("acceptedTupleDigest", digest)
+            .put("acceptCharge", true);
+    var renewal = mapper.treeToValue(renewalJson, renewalType);
     var missingVersion = completeBinding.deepCopy();
     missingVersion.remove("expectedAuthorizationVersion");
     var binding = mapper.treeToValue(missingVersion, bindingType);
