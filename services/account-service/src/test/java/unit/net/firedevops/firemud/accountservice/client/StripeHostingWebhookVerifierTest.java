@@ -108,6 +108,27 @@ class StripeHostingWebhookVerifierTest {
         .hasNoCause();
   }
 
+  @ParameterizedTest
+  @MethodSource("malformedSignedEnvelopes")
+  void refusesInvalidOuterFieldsForNonPaymentEvents(String payload) throws Exception {
+    StripeHostingWebhookVerifier verifier = new StripeHostingWebhookVerifier(SECRET, CLOCK);
+    String signature = signatureHeader(SECRET, payload, NOW.getEpochSecond());
+
+    var rejection =
+        assertThrows(IllegalArgumentException.class, () -> verifier.verify(payload, signature));
+    org.assertj.core.api.Assertions.assertThat(rejection).hasNoCause();
+  }
+
+  private static Stream<String> malformedSignedEnvelopes() {
+    return Stream.of(
+        PAYLOAD.replace("\"livemode\":false", "\"livemode\":\"not-a-boolean\""),
+        PAYLOAD.replace(
+            "\"created\":" + NOW.getEpochSecond(),
+            "\"created\":\"" + NOW.getEpochSecond() + "\""),
+        PAYLOAD.replace("\"api_version\":\"2025-02-24.acacia\"", "\"api_version\":15"),
+        PAYLOAD.replace("\"type\":\"customer.subscription.updated\"", "\"type\":5"));
+  }
+
   @Test
   void normalizesMalformedTimestampHeadersToSignatureRejection() {
     StripeHostingWebhookVerifier verifier = new StripeHostingWebhookVerifier(SECRET, CLOCK);

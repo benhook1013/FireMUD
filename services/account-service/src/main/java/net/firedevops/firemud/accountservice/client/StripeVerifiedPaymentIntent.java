@@ -29,9 +29,22 @@ public record StripeVerifiedPaymentIntent(
           .disable(JsonNodeFeature.STRIP_TRAILING_BIGDECIMAL_ZEROES)
           .build();
 
-  /** Called after the verifier authenticates the original payload. */
-  static StripeVerifiedPaymentIntent fromVerifiedPayload(String payload) {
-    JsonNode event = readJson(payload);
+  /** Validates the raw envelope after authenticating the exact signed bytes. */
+  static JsonNode readVerifiedEvent(String payload) {
+    JsonNode event;
+    try {
+      event = JSON.readTree(payload);
+    } catch (JacksonException malformed) {
+      // Do not expose any signed event content through a parser error.
+      throw new IllegalArgumentException("Verified Stripe event must be valid JSON");
+    }
+    if (event == null || !event.isObject()) {
+      throw new IllegalArgumentException("Verified Stripe event must be a JSON object");
+    }
+    JsonNode object = event.path("object");
+    if (!(object.isMissingNode() || object.isNull() || object.isTextual())) {
+      throw new IllegalArgumentException("Verified Stripe event must be valid JSON");
+    }
     JsonNode created = event.path("created");
     JsonNode apiVersion = event.path("api_version");
     if (!event.path("id").isTextual()
@@ -40,8 +53,12 @@ public record StripeVerifiedPaymentIntent(
         || !created.canConvertToLong()
         || !event.path("livemode").isBoolean()
         || !(apiVersion.isMissingNode() || apiVersion.isNull() || apiVersion.isTextual())) {
-      throw new IllegalArgumentException("Invalid Stripe signed-success event identity");
+      throw new IllegalArgumentException("Verified Stripe event lacks required envelope fields");
     }
+    return event;
+  }
+
+  static StripeVerifiedPaymentIntent fromVerifiedEvent(JsonNode event) {
     JsonNode node = event.path("data").path("object");
     return node.isObject() ? parseIntent(node) : null;
   }
