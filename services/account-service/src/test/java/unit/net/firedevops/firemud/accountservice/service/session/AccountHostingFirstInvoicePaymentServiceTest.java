@@ -880,11 +880,12 @@ class AccountHostingFirstInvoicePaymentServiceTest {
               call.getArgument(1);
           return action.apply(actor);
         });
-    when(payments.requireOwner(invoice.subscriptionId(), invoice.ownerAccountId()))
-        .thenReturn(invoice);
     long rowVersion = 4;
-    when(payments.ownerRowVersion(invoice.subscriptionId(), invoice.ownerAccountId()))
-        .thenReturn(rowVersion);
+    when(payments.readReauthenticationOwnerBinding(
+            invoice.subscriptionId(), invoice.ownerAccountId()))
+        .thenReturn(
+            new AccountHostingFirstInvoicePaymentRepository.ReauthenticationOwnerBinding(
+                invoice, rowVersion, null, 0, null));
     var skewedService = serviceAt(invoice.expiresAt().plusMillis(250));
     UUID requestId = UUID.randomUUID();
     var evidence = mock(AccountRecentReauthenticationEvidence.class);
@@ -929,11 +930,12 @@ class AccountHostingFirstInvoicePaymentServiceTest {
               call.getArgument(1);
           return action.apply(actor);
         });
-    when(payments.requireOwner(invoice.subscriptionId(), invoice.ownerAccountId()))
-        .thenReturn(invoice);
     long rowVersion = 4;
-    when(payments.ownerRowVersion(invoice.subscriptionId(), invoice.ownerAccountId()))
-        .thenReturn(rowVersion);
+    when(payments.readReauthenticationOwnerBinding(
+            invoice.subscriptionId(), invoice.ownerAccountId()))
+        .thenReturn(
+            new AccountHostingFirstInvoicePaymentRepository.ReauthenticationOwnerBinding(
+                invoice, rowVersion, null, 0, null));
     var liveService = serviceAt(invoice.expiresAt().minusSeconds(60));
     var narrowPolicy = mock(AccountRecentReauthenticationPolicy.Effective.class);
     when(narrowPolicy.recentAgeSeconds()).thenReturn(5L);
@@ -968,7 +970,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"payable", "settled", "busy", "exact replay", "renewal"})
+  @ValueSource(strings = {"payable", "settled", "busy", "exact replay", "replay busy", "renewal"})
   void typedBillingReauthenticationChecksCheckoutOnlyForFreshProof(String checkout)
       throws com.stripe.exception.StripeException {
     var invoice = signedCandidate().invoice();
@@ -981,11 +983,12 @@ class AccountHostingFirstInvoicePaymentServiceTest {
               call.getArgument(1);
           return action.apply(actor);
         });
-    when(payments.requireOwner(invoice.subscriptionId(), invoice.ownerAccountId()))
-        .thenReturn(invoice);
     long rowVersion = 2L;
-    when(payments.ownerRowVersion(invoice.subscriptionId(), invoice.ownerAccountId()))
-        .thenReturn(rowVersion);
+    when(payments.readReauthenticationOwnerBinding(
+            invoice.subscriptionId(), invoice.ownerAccountId()))
+        .thenReturn(
+            new AccountHostingFirstInvoicePaymentRepository.ReauthenticationOwnerBinding(
+                invoice, rowVersion, null, 0, null));
     when(provider.confirmationTransportBudget()).thenReturn(Duration.ofSeconds(7));
     var effective = mock(AccountRecentReauthenticationPolicy.Effective.class);
     when(effective.recentAgeSeconds()).thenReturn(60L);
@@ -994,7 +997,8 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(evidence.evidenceId()).thenReturn(evidenceId);
     var ownerTransactions = new LocalTransactions();
     var ownerTransaction = new TransactionTemplate(ownerTransactions);
-    boolean exactReplay = "exact replay".equals(checkout);
+    boolean replayBusy = "replay busy".equals(checkout);
+    boolean exactReplay = "exact replay".equals(checkout) || replayBusy;
     when(reauthentication.reauthenticateAndBindBilling(
             any(), eq(actors), eq("bearer"), any(), any()))
         .thenAnswer(call ->
@@ -1013,7 +1017,10 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     if ("settled".equals(checkout) || "busy".equals(checkout)) {
       org.mockito.Mockito.doThrow("busy".equals(checkout) ? busy : refusal)
           .when(payments)
-          .requireReauthenticationEligible(invoice, invoice.ownerAccountId());
+          .requireReauthenticationEligible(
+              new AccountHostingFirstInvoicePaymentRepository.ReauthenticationOwnerBinding(
+                  invoice, rowVersion, null, 0, null),
+              invoice.ownerAccountId());
     }
     UUID evidenceRequestId = UUID.fromString("00000000-0000-0000-0000-000000000001");
     UUID original = UUID.fromString("00000000-0000-0000-0000-000000000002");
@@ -1037,6 +1044,12 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             authorization,
             authorizationVersion,
             purpose);
+    if (replayBusy) {
+      org.mockito.Mockito.doThrow(busy)
+          .when(payments)
+          .bindReauthenticationContext(
+              invoice.ownerAccountId(), invoice.subscriptionId(), billingContext, evidence);
+    }
     java.util.function.Supplier<UUID> request =
         () ->
             liveService.reauthenticate(
@@ -1052,7 +1065,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
                 purpose,
                 "person@example.test",
                 "test-only-secret");
-    if ("busy".equals(checkout)) {
+    if ("busy".equals(checkout) || replayBusy) {
       assertThatThrownBy(request::get)
           .isExactlyInstanceOf(org.springframework.dao.CannotAcquireLockException.class)
           .hasCause(busy);
@@ -1060,7 +1073,8 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           .extracting(TransactionBoundary::outcome)
           .containsExactly("begin", "rollback");
       assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
-      verify(payments, never()).bindReauthenticationContext(any(), any(), any(), any());
+      verify(payments, org.mockito.Mockito.times(replayBusy ? 1 : 0))
+          .bindReauthenticationContext(any(), any(), any(), any());
     } else if ("settled".equals(checkout)) {
       assertThatThrownBy(request::get).isSameAs(refusal);
       verify(payments, never()).bindReauthenticationContext(any(), any(), any(), any());
@@ -1084,7 +1098,10 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             authorization,
             billingContext);
     verify(payments, org.mockito.Mockito.times(exactReplay ? 0 : 1))
-        .requireReauthenticationEligible(invoice, invoice.ownerAccountId());
+        .requireReauthenticationEligible(
+            new AccountHostingFirstInvoicePaymentRepository.ReauthenticationOwnerBinding(
+                invoice, rowVersion, null, 0, null),
+            invoice.ownerAccountId());
     verify(provider, never()).confirm(any(), any(), any());
   }
 

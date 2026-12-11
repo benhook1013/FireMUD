@@ -324,37 +324,77 @@ public final class AccountHostingFirstInvoicePaymentRepository {
   }
 
   public AccountHostingFirstInvoicePayment requireOwner(UUID subscriptionId, UUID actor) {
-    return requireOwner(subscriptionId, actor, false);
+    var owner = readOwnerInvoice(subscriptionId, actor);
+    if (owner == null) throw refused();
+    intents.lockForLifecycle(owner.invoice().creationRequestId(), owner.rowVersion());
+    return owner.invoice();
   }
 
-  private AccountHostingFirstInvoicePayment requireOwner(
-      UUID subscriptionId, UUID actor, boolean freshCheckoutProof) {
+  /** Advisory only: fresh proof must revalidate after taking the exact lifecycle binding. */
+  public ReauthenticationOwnerBinding readReauthenticationOwnerBinding(
+      UUID subscriptionId, UUID actor) {
+    var owner = readOwnerInvoice(subscriptionId, actor);
+    if (owner == null) throw refused();
+    return checkoutBinding(
+        owner,
+        intents.observeCheckoutBinding(owner.invoice().creationRequestId(), owner.rowVersion()));
+  }
+
+  public record ReauthenticationOwnerBinding(
+      AccountHostingFirstInvoicePayment invoice,
+      long rowVersion,
+      AccountSubscriptionCreateRequest.OwnerFence owner,
+      long instrumentVersion,
+      AccountPaymentInstrumentRecord.State instrumentState) {}
+
+  private record OwnerInvoice(AccountHostingFirstInvoicePayment invoice, long rowVersion) {}
+
+  private static ReauthenticationOwnerBinding checkoutBinding(
+      OwnerInvoice observed, AccountSubscriptionIntentRepository.CheckoutBinding binding) {
+    return new ReauthenticationOwnerBinding(
+        observed.invoice(),
+        observed.rowVersion(),
+        binding.subscription().owner(),
+        binding.instrumentVersion(),
+        binding.instrumentState());
+  }
+
+  private OwnerInvoice readOwnerInvoice(UUID subscriptionId, UUID actor) {
     transaction();
     var invoice = find(subscriptionId);
-    if (invoice == null) throw refused();
+    if (invoice == null) return null;
     var row =
         dsl.fetchOne(
             "SELECT row_version FROM subscription WHERE subscription_id = ? AND account_uuid = ?"
                 + " AND superseded_at IS NULL",
             subscriptionId,
             actor);
-    if (!invoice.ownerAccountId().equals(actor) || row == null) throw refused();
-    long rowVersion = row.get("row_version", Long.class);
-    if (freshCheckoutProof) {
-      intents.lockForFreshCheckoutProof(invoice.creationRequestId(), rowVersion);
-    } else {
-      intents.lockForLifecycle(invoice.creationRequestId(), rowVersion);
-    }
-    return invoice;
+    if (!invoice.ownerAccountId().equals(actor) || row == null) return null;
+    return new OwnerInvoice(invoice, row.get("row_version", Long.class));
   }
 
   /** Rechecks a fresh billing reauthentication against the exact payable original checkout. */
-  public void requireReauthenticationEligible(
-      AccountHostingFirstInvoicePayment invoice, UUID actor) {
+  public void requireReauthenticationEligible(ReauthenticationOwnerBinding observed, UUID actor) {
     transaction();
-    Objects.requireNonNull(invoice);
-    var retained = requireOwner(invoice.subscriptionId(), actor, true);
-    if (!retained.equals(invoice)) throw refused();
+    Objects.requireNonNull(observed);
+    var owner = readOwnerInvoice(observed.invoice().subscriptionId(), actor);
+    if (owner == null
+        || owner.rowVersion() != observed.rowVersion()
+        || !owner.invoice().equals(observed.invoice())) {
+      throw new FreshReauthenticationInvoiceBusy();
+    }
+    AccountSubscriptionIntentRepository.CheckoutBinding locked;
+    try {
+      locked =
+          intents.lockForFreshCheckoutProof(
+              owner.invoice().creationRequestId(), owner.rowVersion());
+    } catch (AccountSubscriptionIntentRepository.FenceRejectedException changed) {
+      throw new FreshReauthenticationInvoiceBusy();
+    }
+    if (!checkoutBinding(owner, locked).equals(observed)) {
+      throw new FreshReauthenticationInvoiceBusy();
+    }
+    var retained = owner.invoice();
     // Owner binding already locks the subscription, fencing a first confirmation insert.
     // An existing confirmation uses the same row lock as signed-success retention.
     var confirmation =
@@ -514,7 +554,11 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     transaction();
     Objects.requireNonNull(context);
     Objects.requireNonNull(evidence);
-    var invoice = requireOwner(subscriptionId, actor);
+    // Exact evidence replay skips new-proof eligibility, so this may be its first wallet lock.
+    var owner = readOwnerInvoice(subscriptionId, actor);
+    if (owner == null) throw refused();
+    var invoice = owner.invoice();
+    intents.lockForFreshCheckoutProof(invoice.creationRequestId(), owner.rowVersion());
     requireCurrentCheckoutPolicy(invoice);
     requireAwaitingPayment(invoice, context.expectedRowVersion());
     requireContext(invoice, actor, context, evidence);

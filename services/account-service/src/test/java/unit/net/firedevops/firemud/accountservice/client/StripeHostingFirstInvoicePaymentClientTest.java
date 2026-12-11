@@ -182,8 +182,8 @@ class StripeHostingFirstInvoicePaymentClientTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void bindingRefusalAfterConfirmGivesPrecedenceOnlyToAnElapsedBearer(boolean bearerElapsed) {
+  @ValueSource(longs = {0L, 120L, 240L})
+  void bindingRefusalAfterConfirmGivesPrecedenceOnlyToAnElapsedBearer(long elapsedSeconds) {
     var clock = mock(Clock.class);
     when(clock.instant()).thenReturn(NOW);
     var transport =
@@ -191,8 +191,8 @@ class StripeHostingFirstInvoicePaymentClientTest {
             invoice("requires_confirmation"),
             intent("requires_confirmation"),
             intent("requires_action").replace("\"amount\":2400", "\"amount\":2500"));
-    transport.afterProviderResponse =
-        () -> when(clock.instant()).thenReturn(bearerElapsed ? BEARER_EXPIRES_AT : NOW);
+    Instant observedAt = NOW.plusSeconds(elapsedSeconds);
+    transport.afterProviderResponse = () -> when(clock.instant()).thenReturn(observedAt);
 
     var assertion =
         assertThatThrownBy(() ->
@@ -201,7 +201,7 @@ class StripeHostingFirstInvoicePaymentClientTest {
                     dispatch(),
                     StripeHostingFirstInvoicePaymentClientTest::claim,
                     ignored -> BEARER_EXPIRES_AT));
-    if (bearerElapsed) {
+    if (!observedAt.isBefore(BEARER_EXPIRES_AT)) {
       assertion
           .isExactlyInstanceOf(StripeHostingFirstInvoicePaymentClient.ProviderResultExpired.class)
           .hasCauseExactlyInstanceOf(
