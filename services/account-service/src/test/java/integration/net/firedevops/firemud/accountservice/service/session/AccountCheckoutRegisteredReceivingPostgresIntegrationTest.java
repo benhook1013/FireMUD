@@ -279,20 +279,18 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         assertThat(tuple.path("confirmationRequestId").isNull()).isTrue();
         assertThat(tuple.path("preRowOriginalRequestId").isNull()).isTrue();
         abuse.awaitAdmissionWindowHeadroom();
+        var otherLoginRequest =
+            Map.of(
+                "requestId",
+                UUID.randomUUID(),
+                "callerContextId",
+                UUID.randomUUID(),
+                "email",
+                otherAccount.getEmail(),
+                "secret",
+                PASSWORD);
         var otherLogin =
-            receiving.request(
-                "POST",
-                "/api/account/auth/login",
-                null,
-                Map.of(
-                    "requestId",
-                    UUID.randomUUID(),
-                    "callerContextId",
-                    UUID.randomUUID(),
-                    "email",
-                    otherAccount.getEmail(),
-                    "secret",
-                    PASSWORD));
+            receiving.request("POST", "/api/account/auth/login", null, otherLoginRequest);
         assertThat(otherLogin.statusCode()).isEqualTo(200);
         String otherBearer =
             JSON.readTree(otherLogin.body()).path("data").path("authToken").asText();
@@ -333,7 +331,21 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         assertThat(throttled.headers().firstValue("retry-after")).contains("1");
         assertThat(throttled.body()).contains("AUTH_RETRY_LATER");
 
+        // Retain a fresh original just before the outage; checkout's original replay is above.
+        // This other candidate did not participate in the throttle phase.
+        abuse.awaitAdmissionWindowHeadroom();
+        var outageOriginal = new HashMap<String, Object>(otherLoginRequest);
+        outageOriginal.put("requestId", UUID.randomUUID());
+        var outageLogin =
+            receiving.request("POST", "/api/account/auth/login", null, outageOriginal);
+        assertThat(outageLogin.statusCode()).isEqualTo(200);
+        String outageBearer =
+            JSON.readTree(outageLogin.body()).path("data").path("authToken").asText();
         abuse.makeApplicationUnavailable();
+        var replay = receiving.request("POST", "/api/account/auth/login", null, outageOriginal);
+        assertThat(replay.statusCode()).isEqualTo(200);
+        assertThat(JSON.readTree(replay.body()).path("data").path("authToken").asText())
+            .isEqualTo(outageBearer);
         assertThat(abuse.admissionWindow()).isPositive();
         var freshRequestId = UUID.randomUUID();
         var fresh = new HashMap<String, Object>(login);
@@ -350,10 +362,6 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
                         freshRequestId)
                     .get(0, Long.class))
             .isZero();
-        var replay = receiving.request("POST", "/api/account/auth/login", null, login);
-        assertThat(replay.statusCode()).isEqualTo(200);
-        assertThat(JSON.readTree(replay.body()).path("data").path("authToken").asText())
-            .isEqualTo(bearer);
         assertThat(receiving.request("GET", path, bearer, null).statusCode()).isEqualTo(200);
 
         assertThat(hosting.firstInvoiceConfirmations()).isZero();
