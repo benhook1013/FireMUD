@@ -1180,7 +1180,17 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
         .isInstanceOf(IllegalStateException.class);
     when(f.clock.instant()).thenReturn(f.invoice.expiresAt());
     when(f.evidence.issuedAt()).thenReturn(f.invoice.expiresAt());
-    assertThatThrownBy(f::renew).isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(f::renew)
+        .isExactlyInstanceOf(AccountHostingFirstInvoicePaymentRepository.BillingTimeExpired.class);
+    assertThatThrownBy(() ->
+            f.repository.prepareConfirmation(
+                f.invoice.ownerAccountId(),
+                f.originalId,
+                f.invoice.subscriptionId(),
+                f.currentRowVersion,
+                f.invoice.digest(),
+                f.evidence))
+        .isExactlyInstanceOf(AccountHostingFirstInvoicePaymentRepository.BillingTimeExpired.class);
   }
 
   @Test

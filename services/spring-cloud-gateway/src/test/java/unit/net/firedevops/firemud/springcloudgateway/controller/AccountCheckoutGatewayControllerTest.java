@@ -18,6 +18,8 @@ import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec;
@@ -31,6 +33,7 @@ import net.firedevops.firemud.springcloudgateway.config.GatewayTcpProxyListenerP
 import net.firedevops.firemud.springcloudgateway.filter.HeaderTrustFilter;
 import net.firedevops.firemud.springcloudgateway.filter.TcpProxyTrustPolicy;
 import org.junit.jupiter.api.Test;
+import org.springframework.core.annotation.AnnotatedElementUtils;
 import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.core.io.buffer.NettyDataBufferFactory;
 import org.springframework.core.io.buffer.PooledDataBuffer;
@@ -41,8 +44,7 @@ import org.springframework.http.MediaType;
 import org.springframework.http.server.reactive.SslInfo;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -422,29 +424,30 @@ class AccountCheckoutGatewayControllerTest {
   }
 
   @Test
-  void exposesOnlyTheExplicitMethodAndPathAnnotations() throws Exception {
-    assertThat(
-            AccountCheckoutGatewayController.class
-                .getMethod("login", org.springframework.web.server.ServerWebExchange.class)
-                .getAnnotation(PostMapping.class)
-                .value())
-        .containsExactly("/auth/login");
-    assertThat(
-            AccountCheckoutGatewayController.class
-                .getMethod(
-                    "getFirstInvoice",
-                    String.class,
-                    org.springframework.web.server.ServerWebExchange.class)
-                .getAnnotation(GetMapping.class)
-                .value())
-        .containsExactly("/billing/hosting/subscriptions/{subscriptionId}/first-invoice");
-    assertThat(
-            AccountCheckoutGatewayController.class
-                .getMethod(
-                    "receiveStripeWebhook", org.springframework.web.server.ServerWebExchange.class)
-                .getAnnotation(PostMapping.class)
-                .value())
-        .containsExactly("/billing/hosting/webhook");
+  void exposesOnlyTheExplicitMethodAndPathAnnotations() {
+    var controller = AccountCheckoutGatewayController.class;
+    var prefix = controller.getAnnotation(RequestMapping.class);
+    assertThat(prefix.value()).containsExactly("/api/account");
+    assertThat(prefix.method()).isEmpty();
+
+    var routes =
+        Arrays.stream(controller.getDeclaredMethods())
+            .map(method -> AnnotatedElementUtils.findMergedAnnotation(method, RequestMapping.class))
+            .filter(Objects::nonNull)
+            .map(mapping -> {
+              assertThat(mapping.method()).hasSize(1);
+              assertThat(mapping.path()).hasSize(1);
+              return mapping.method()[0].name() + " " + mapping.path()[0];
+            })
+            .toList();
+    assertThat(routes)
+        .containsExactlyInAnyOrder(
+            "POST /auth/login",
+            "GET /billing/hosting/subscriptions/{subscriptionId}/first-invoice",
+            "POST /billing/hosting/subscriptions/{subscriptionId}/first-invoice/reauthenticate",
+            "POST /billing/hosting/subscriptions/{subscriptionId}/first-invoice/confirm",
+            "POST /billing/hosting/subscriptions/{subscriptionId}/first-invoice/renew",
+            "POST /billing/hosting/webhook");
   }
 
   private static AccountCheckoutReceivingProperties properties() {

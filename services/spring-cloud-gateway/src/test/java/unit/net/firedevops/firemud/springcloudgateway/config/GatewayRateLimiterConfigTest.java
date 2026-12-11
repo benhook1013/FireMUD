@@ -181,7 +181,8 @@ class GatewayRateLimiterConfigTest {
     assertThat(arguments.burstCapacity()).isEqualTo(9_007_199_254_740_991L);
     assertThat(arguments.requestedTokens()).isEqualTo(Integer.MAX_VALUE);
     GatewayProperties beyondRedisRange = new GatewayProperties();
-    beyondRedisRange.setDefaultFilters(List.of(limiter("20", "9007199254740992")));
+    beyondRedisRange.setDefaultFilters(
+        List.of(limiter(Integer.toString(Integer.MAX_VALUE), "9007199254740992")));
     assertThatThrownBy(
             () -> GatewayRateLimiterConfig.defaultRequestRateLimiterArguments(beyondRedisRange))
         .isInstanceOf(IllegalStateException.class);
