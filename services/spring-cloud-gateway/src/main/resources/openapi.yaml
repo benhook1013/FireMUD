@@ -33,6 +33,55 @@ components:
       type: http
       scheme: bearer
       bearerFormat: JWT
+  responses:
+    FirstInvoiceInvalidRequest:
+      description: >-
+        Malformed request. Preserves the typed Account owner refusal when present; Gateway-local or unrecognized
+        transport refusals may have no body.
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [code]
+            properties:
+              code: {type: string, enum: [FIRST_INVOICE_INVALID_REQUEST]}
+    FirstInvoiceEvidenceRefused:
+      description: >-
+        Exact retained evidence refused or outcome uncertain. The typed Account refusal may be absent.
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [code]
+            properties:
+              code: {type: string, enum: [FIRST_INVOICE_EVIDENCE_REFUSED]}
+    FirstInvoiceTemporarilyUnavailable:
+      description: >-
+        Account authentication/reconciliation or Gateway rate-limit authority unavailable; no automatic retry.
+        Only the typed Account owner error has a body.
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [code]
+            properties:
+              code: {type: string, enum: [AUTH_UNAVAILABLE]}
+    FirstInvoiceConfirmationUncertain:
+      description: >-
+        Gateway transport or upstream outcome uncertain. Account provider uncertainty may include the typed body;
+        a Gateway transport failure or unrecognized upstream response can have no body. Preserve and read the
+        original operation; never automatically resend or create a replacement payment.
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [code]
+            properties:
+              code: {type: string, enum: [FIRST_INVOICE_PROVIDER_UNCERTAIN]}
   schemas:
     GatewayRoute:
       type: object
@@ -93,7 +142,7 @@ components:
           required: [status, clientSecret]
           properties:
             status: {type: string, enum: [requires_action]}
-            clientSecret: {type: string, minLength: 1}
+            clientSecret: {type: string, minLength: 1, pattern: '\S', description: Nonblank Account-authorized handoff secret}
         - type: object
           additionalProperties: false
           required: [status]
@@ -187,7 +236,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/FirstInvoiceOwnerState'
-        '400': {description: Malformed request}
+        '400':
+          $ref: '#/components/responses/FirstInvoiceInvalidRequest'
         '401':
           description: Current control-ui owner authority required. Gateway may return an empty body.
           content:
@@ -195,11 +245,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/FirstInvoiceOwnerSessionRefusal'
         '408': {description: Gateway did not receive the complete request body within five seconds}
-        '409': {description: Exact retained evidence refused or outcome uncertain}
+        '409':
+          $ref: '#/components/responses/FirstInvoiceEvidenceRefused'
         '413': {description: Request exceeds the subscription-operation body limit}
         '429': {description: Receiving rate limit exceeded}
         '502': {description: Gateway transport or upstream outcome uncertain; never automatically resend}
-        '503': {description: Account authentication/reconciliation or Gateway rate-limit authority unavailable; no automatic retry}
+        '503':
+          $ref: '#/components/responses/FirstInvoiceTemporarilyUnavailable'
   /api/account/billing/hosting/subscriptions/{subscriptionId}/first-invoice/reauthenticate:
     parameters:
       - $ref: '#/components/parameters/FirstInvoiceSubscriptionId'
@@ -237,6 +289,9 @@ paths:
                     PRE_ROW_RENEWAL uses the invoice response's preRowOriginalRequestId as originalRequestId.
                     FOLLOWUP_RENEWAL uses its confirmationRequestId. For either renewal, use the fresh
                     authorization UUID as the reauthentication confirmationRequestId.
+                    For INITIAL_CONFIRMATION and PRE_ROW_RENEWAL, send expectedAuthorizationVersion 0.
+                    For FOLLOWUP_RENEWAL, use the current authorizationVersion from the retained invoice.
+                    Send that same expectedAuthorizationVersion in the corresponding /renew request.
                   required: [originalRequestId, expectedRowVersion, expectedAuthorizationVersion, acceptedTupleDigest, invoiceExpiresAt, authorizationPurpose]
                   properties:
                     originalRequestId: {type: string, format: uuid}
@@ -256,7 +311,8 @@ paths:
                 required: [evidenceId]
                 properties:
                   evidenceId: {type: string, format: uuid}
-        '400': {description: Malformed request}
+        '400':
+          $ref: '#/components/responses/FirstInvoiceInvalidRequest'
         '401':
           description: >-
             Account refused the current control-ui authority or the supplied primary credentials.
@@ -269,12 +325,14 @@ paths:
                   - $ref: '#/components/schemas/FirstInvoiceOwnerSessionRefusal'
                   - $ref: '#/components/schemas/FirstInvoiceCredentialRefusal'
         '408': {description: Gateway did not receive the complete request body within five seconds}
-        '409': {description: Exact retained evidence refused or outcome uncertain}
+        '409':
+          $ref: '#/components/responses/FirstInvoiceEvidenceRefused'
         '413': {description: Request exceeds the subscription-operation body limit}
         '415': {description: Action requires an application/json request}
         '429': {description: Receiving rate limit exceeded}
         '502': {description: Gateway transport or upstream outcome uncertain; never automatically resend}
-        '503': {description: Account authentication/reconciliation or Gateway rate-limit authority unavailable; no automatic retry}
+        '503':
+          $ref: '#/components/responses/FirstInvoiceTemporarilyUnavailable'
   /api/account/billing/hosting/subscriptions/{subscriptionId}/first-invoice/confirm:
     parameters:
       - $ref: '#/components/parameters/FirstInvoiceSubscriptionId'
@@ -309,7 +367,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/FirstInvoiceHandoff'
-        '400': {description: Malformed request}
+        '400':
+          $ref: '#/components/responses/FirstInvoiceInvalidRequest'
         '401':
           description: Current control-ui owner authority required. Gateway may return an empty body.
           content:
@@ -317,12 +376,15 @@ paths:
               schema:
                 $ref: '#/components/schemas/FirstInvoiceOwnerSessionRefusal'
         '408': {description: Gateway did not receive the complete request body within five seconds}
-        '409': {description: Exact retained evidence refused or outcome uncertain}
+        '409':
+          $ref: '#/components/responses/FirstInvoiceEvidenceRefused'
         '413': {description: Request exceeds the subscription-operation body limit}
         '415': {description: Action requires an application/json request}
         '429': {description: Receiving rate limit exceeded}
-        '502': {description: Gateway transport or upstream outcome uncertain; never automatically resend}
-        '503': {description: Account authentication/reconciliation or Gateway rate-limit authority unavailable; no automatic retry}
+        '502':
+          $ref: '#/components/responses/FirstInvoiceConfirmationUncertain'
+        '503':
+          $ref: '#/components/responses/FirstInvoiceTemporarilyUnavailable'
   /api/account/billing/hosting/subscriptions/{subscriptionId}/first-invoice/renew:
     parameters:
       - $ref: '#/components/parameters/FirstInvoiceSubscriptionId'
@@ -365,7 +427,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/FirstInvoiceHandoff'
-        '400': {description: Malformed request}
+        '400':
+          $ref: '#/components/responses/FirstInvoiceInvalidRequest'
         '401':
           description: Current control-ui owner authority required. Gateway may return an empty body.
           content:
@@ -373,12 +436,15 @@ paths:
               schema:
                 $ref: '#/components/schemas/FirstInvoiceOwnerSessionRefusal'
         '408': {description: Gateway did not receive the complete request body within five seconds}
-        '409': {description: Exact retained evidence refused or outcome uncertain}
+        '409':
+          $ref: '#/components/responses/FirstInvoiceEvidenceRefused'
         '413': {description: Request exceeds the subscription-operation body limit}
         '415': {description: Action requires an application/json request}
         '429': {description: Receiving rate limit exceeded}
-        '502': {description: Gateway transport or upstream outcome uncertain; never automatically resend}
-        '503': {description: Account authentication/reconciliation or Gateway rate-limit authority unavailable; no automatic retry}
+        '502':
+          $ref: '#/components/responses/FirstInvoiceConfirmationUncertain'
+        '503':
+          $ref: '#/components/responses/FirstInvoiceTemporarilyUnavailable'
   /api/account/billing/hosting/webhook:
     post:
       operationId: receiveAccountHostingFirstInvoiceSignedEvent
