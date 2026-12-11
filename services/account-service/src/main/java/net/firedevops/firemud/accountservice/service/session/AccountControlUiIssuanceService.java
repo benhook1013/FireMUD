@@ -14,6 +14,7 @@ import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccount
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAuthority;
 import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService.CapturedEnvironmentBoundary;
+import net.firedevops.firemud.accountservice.repository.AccountPlatformRestrictionOperationRepository.RestrictionProjectionUnavailableException;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseRefusal;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAdmissionCoordinator;
@@ -23,6 +24,7 @@ import net.firedevops.firemud.accountservice.service.session.AccountControlUiReg
 import net.firedevops.firemud.common.EmailCanonicalization;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec.SourceContext;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import org.jooq.exception.DataAccessException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -319,7 +321,8 @@ public final class AccountControlUiIssuanceService {
                     source =
                         tenantSource.orElseGet(
                             () -> authority.captureAccount(authenticated.accountId()));
-                  } catch (AccountRestrictionRefused restriction) {
+                  } catch (AccountRestrictionRefused
+                      | RestrictionProjectionUnavailableException restriction) {
                     if (selectedAdmission == null || selectedAdmission.custody() == null) {
                       throw restriction;
                     }
@@ -330,7 +333,16 @@ public final class AccountControlUiIssuanceService {
                     throw denied();
                   }
                   if (source.scopeKind() == AccountControlUiAuthority.ScopeKind.ACCOUNT) {
-                    fences.lockProducerSourcesNowait(source.sources());
+                    try {
+                      fences.lockProducerSourcesNowait(source.sources());
+                    } catch (DataAccessException lockFailure) {
+                      if (!"55P03".equals(lockFailure.sqlState())
+                          || selectedAdmission == null
+                          || selectedAdmission.custody() == null) {
+                        throw lockFailure;
+                      }
+                      throw new VerifiedPrimaryNonFailureRefusal(lockFailure);
+                    }
                   }
                   AccountControlUiSignerOwner.Capture signer;
                   try {
