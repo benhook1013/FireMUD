@@ -371,7 +371,8 @@ public final class StripeHostingFirstInvoicePaymentClient {
       }
       boolean requiresAction = "requires_action".equals(intent.getStatus());
       String secret = requiresAction ? intent.getClientSecret() : null;
-      require(!requiresAction || (secret != null && secret.startsWith(intent.getId() + "_secret_")));
+      require(
+          !requiresAction || (secret != null && secret.startsWith(intent.getId() + "_secret_")));
       return new Handoff(intent.getStatus(), secret);
     } catch (ProviderEvidenceRefused refused) {
       // A typed binding refusal from a returned POST is not evidence that no command ran.

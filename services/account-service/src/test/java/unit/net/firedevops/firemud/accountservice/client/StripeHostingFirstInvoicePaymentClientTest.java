@@ -195,13 +195,12 @@ class StripeHostingFirstInvoicePaymentClientTest {
         () -> when(clock.instant()).thenReturn(bearerElapsed ? BEARER_EXPIRES_AT : NOW);
 
     var assertion =
-        assertThatThrownBy(
-            () ->
-                client(transport, clock)
-                    .confirm(
-                        dispatch(),
-                        StripeHostingFirstInvoicePaymentClientTest::claim,
-                        ignored -> BEARER_EXPIRES_AT));
+        assertThatThrownBy(() ->
+            client(transport, clock)
+                .confirm(
+                    dispatch(),
+                    StripeHostingFirstInvoicePaymentClientTest::claim,
+                    ignored -> BEARER_EXPIRES_AT));
     if (bearerElapsed) {
       assertion
           .isExactlyInstanceOf(StripeHostingFirstInvoicePaymentClient.ProviderResultExpired.class)
