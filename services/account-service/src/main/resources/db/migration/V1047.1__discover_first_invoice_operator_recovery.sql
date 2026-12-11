@@ -6,8 +6,9 @@ CREATE FUNCTION account_first_invoice_operator_recovery(after_event_id TEXT, pag
 RETURNS TABLE (next_event_id TEXT, items JSONB)
 LANGUAGE plpgsql STABLE SECURITY INVOKER AS $$
 BEGIN
+    -- Continuation keys come from the unbounded TEXT lookup and must round-trip unchanged.
     IF page_size IS NULL OR page_size NOT BETWEEN 1 AND 64
-        OR (after_event_id IS NOT NULL AND char_length(after_event_id) NOT BETWEEN 1 AND 255) THEN
+        OR (after_event_id IS NOT NULL AND char_length(after_event_id) < 1) THEN
         RAISE EXCEPTION 'Invalid first-invoice operator recovery cursor or page size'
             USING ERRCODE = '22023';
     END IF;

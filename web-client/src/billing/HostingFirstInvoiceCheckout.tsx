@@ -590,7 +590,9 @@ export default function HostingFirstInvoiceCheckout({
           mounted.current &&
           closedOperation.current === currentOperation &&
           attempt.current === retained &&
-          (handoff.status === 'processing' || handoff.status === 'succeeded')
+          (handoff.status === 'processing' ||
+            handoff.status === 'succeeded' ||
+            handoff.status === 'requires_action')
         ) {
           // A closed checkout still needs the authoritative outcome, even when
           // the original expiry has already stopped unpaid polling.
@@ -809,9 +811,7 @@ export default function HostingFirstInvoiceCheckout({
       const definitiveProofRefusal =
         error instanceof FirstInvoiceError &&
         sameUndispatchedProof &&
-        ((error.status === 409 &&
-          (openingProofRetry ||
-            reauthenticationAttempt?.authorizationRequestId !== undefined)) ||
+        (error.status === 409 ||
           (error.status === 401 &&
             ['INVALID_CREDENTIALS', 'AUTH_INVALID_CREDENTIALS'].includes(
               error.code ?? ''

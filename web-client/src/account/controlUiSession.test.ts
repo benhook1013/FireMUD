@@ -1216,6 +1216,60 @@ describe('memory-only control-ui session owner', () => {
     );
   });
 
+  it.each([false, true])(
+    'preserves a JSON parse failure unless the session expires (expired: %s)',
+    async (expired) => {
+      const now = Date.now();
+      let observed = now;
+      const store = makeStore({
+        fetchImpl: vi.fn<typeof fetch>().mockResolvedValue(new Response('{')),
+        now: () => observed,
+      });
+      await store.signIn(
+        loginApi(successfulLogin(new Date(now + 60_000).toISOString())),
+        { email: 'owner@example.com', secret: 'fixture' }
+      );
+      const changed = vi.fn();
+      const unsubscribe = store.subscribe(changed);
+      try {
+        const { url, init } = getRequest();
+        const response = await store.authenticatedRequest(url, init);
+        const parsing = response.json();
+        if (expired) observed += 60_000;
+        if (expired) {
+          await expect(parsing).rejects.toMatchObject({
+            code: 'SESSION_EXPIRED',
+          });
+        } else {
+          await expect(parsing).rejects.toBeInstanceOf(SyntaxError);
+        }
+        expect(changed).toHaveBeenCalledTimes(expired ? 1 : 0);
+      } finally {
+        unsubscribe();
+      }
+    }
+  );
+
+  it('honors caller cancellation while a buffered JSON read settles', async () => {
+    const store = makeStore({
+      fetchImpl: vi.fn<typeof fetch>().mockResolvedValue(new Response('{}')),
+    });
+    await store.signIn(loginApi(), {
+      email: 'owner@example.com',
+      secret: 'fixture',
+    });
+    const { url, init } = getRequest();
+    const caller = new AbortController();
+    const response = await store.authenticatedRequest(url, {
+      ...init,
+      signal: caller.signal,
+    });
+    const parsing = response.json();
+    caller.abort();
+    await expect(parsing).rejects.toMatchObject({ code: 'REQUEST_CANCELLED' });
+    expect(store.getSession()).not.toBeNull();
+  });
+
   it('rejects a buffered success body if the session changes before JSON is consumed', async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockImplementation(
       async () =>

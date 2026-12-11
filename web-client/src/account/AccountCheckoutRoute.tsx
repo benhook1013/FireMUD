@@ -42,7 +42,7 @@ const publishableKeyPattern = /^pk_(test|live)_[A-Za-z0-9]+$/;
 const retrySignInInstruction =
   'Account sign-in could not be confirmed. To retry now, re-enter the same secret and select Sign in.';
 const freshEmailCodeHint =
-  'If you use email codes, request a fresh code in a connected text game client with a public world available: use WORLDS, then LOGIN <email>.';
+  'If you use email codes, request a fresh code in a connected Telnet game client with a public world available: use WORLDS, then LOGIN <email>.';
 const expiredSignInInstruction =
   'This browser can no longer retry the original sign-in. Start a new sign-in. ' +
   freshEmailCodeHint;

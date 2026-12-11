@@ -599,7 +599,7 @@ describe('App-owned first-invoice route', () => {
     ).toBe(true);
 
     fireEvent.change(screen.getByLabelText('Account email'), {
-      target: { value: 'x' },
+      target: { value: 'owner.example.com' },
     });
     fireEvent.change(secret, { target: { value: 'unrelated-draft' } });
     fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
@@ -616,6 +616,12 @@ describe('App-owned first-invoice route', () => {
     await screen.findByText('in_existing');
     expect(login).toHaveBeenCalledTimes(2);
     expect(login.mock.calls[1][0].secret).toBe('');
+    expect(login.mock.calls[1][0].requestId).toBe(
+      login.mock.calls[0][0].requestId
+    );
+    expect(login.mock.calls[1][0].callerContextId).toBe(
+      login.mock.calls[0][0].callerContextId
+    );
   });
 
   it('reports rate limiting on an exact recovery and preserves both original IDs', async () => {
@@ -1049,7 +1055,7 @@ describe('App-owned first-invoice route', () => {
 
       expect(secret.value).toBe('');
       expect(screen.getByRole('status').textContent).toBe(
-        'This browser can no longer retry the original sign-in. Start a new sign-in. If you use email codes, request a fresh code in a connected text game client with a public world available: use WORLDS, then LOGIN <email>.'
+        'This browser can no longer retry the original sign-in. Start a new sign-in. If you use email codes, request a fresh code in a connected Telnet game client with a public world available: use WORLDS, then LOGIN <email>.'
       );
       expect(login).toHaveBeenCalledOnce();
       expect(login.mock.calls[0][0]).toMatchObject({

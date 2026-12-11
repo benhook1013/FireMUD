@@ -366,6 +366,15 @@ public final class AccountHostingFirstInvoicePaymentRepository {
         || !retained
             .providerSubscriptionId()
             .equals(row.get("provider_subscription_id", String.class))) throw refused();
+    Boolean locked =
+        dsl.fetchSingle(
+                "SELECT account_try_lock_first_invoice_intent(?, ?)",
+                retained.paymentIntentId(),
+                retained.livemode())
+            .get(0, Boolean.class);
+    if (Boolean.FALSE.equals(locked)) throw new FreshReauthenticationInvoiceBusy();
+    if (!Boolean.TRUE.equals(locked)) throw refused();
+    // The volatile veto still reads after the exact lock is held by this transaction.
     requireNoRetainedSignedSuccess(retained);
     requireBillingInvoiceUnexpired(retained);
   }
@@ -1458,6 +1467,15 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     }
     if (Boolean.TRUE.equals(retained)) throw new SignedSuccessAlreadyRetained();
     if (!Boolean.FALSE.equals(retained)) throw refused();
+  }
+
+  /** Internal fresh proof contention; it must unwind the owner transaction before translation. */
+  public static final class FreshReauthenticationInvoiceBusy extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+
+    private FreshReauthenticationInvoiceBusy() {
+      super("First-invoice billing proof is temporarily busy");
+    }
   }
 
   /** Known exact signed intake veto, distinct from unavailable or contradictory evidence. */
