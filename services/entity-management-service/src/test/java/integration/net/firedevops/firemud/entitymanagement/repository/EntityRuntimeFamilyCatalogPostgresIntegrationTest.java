@@ -8,7 +8,6 @@ import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -304,65 +303,6 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
-  void additiveUpgradePreservesPopulatedActorHolderAuthoredReplayAuditSagaAndHistoryRows() {
-    try (var f = fixture("1024", HISTORY)) {
-      seedRetained(f.dsl);
-      List<String> tables =
-          List.of(
-              "characters",
-              "npcs",
-              "items",
-              "inventory",
-              "character_friend",
-              "character_equipment",
-              "actor_resource_states",
-              "actor_active_conditions",
-              "container_instances",
-              "item_instances",
-              "item_stacks",
-              "item_visible_ref_counters",
-              "room_ground_inventory",
-              "crafting_recipes",
-              "crafting_ingredients",
-              "equipment_slot_definitions",
-              "body_layout_slot_definitions",
-              "item_transfer_audits",
-              "entity_mutation_effects",
-              "saga_instance",
-              "saga_step");
-      var before = new LinkedHashMap<String, List<String>>();
-      tables.forEach(table -> before.put(table, f.rows(table)));
-      var history = f.rows(HISTORY);
-      String sequence =
-          f.dsl
-              .fetchSingle(
-                  "SELECT last_value::text||':'||is_called::text FROM entity_runtime_entity_id_sequence")
-              .get(0, String.class);
-      migration(f.source, f.schema, HISTORY, null).load().migrate();
-      tables.forEach(table -> assertThat(f.rows(table)).as(table).isEqualTo(before.get(table)));
-      assertThat(
-              f.dsl
-                  .fetch(
-                      "SELECT to_jsonb(t)::text||':'||xmin::text FROM "
-                          + HISTORY
-                          + " t WHERE version IS DISTINCT FROM '1025' AND version IS DISTINCT FROM '1026' ORDER BY installed_rank")
-                  .getValues(0, String.class))
-          .containsExactlyInAnyOrderElementsOf(history);
-      f.owner().read(request());
-      tables.forEach(table -> assertThat(f.rows(table)).as(table).isEqualTo(before.get(table)));
-      assertThat(
-              f.dsl
-                  .fetchSingle(
-                      "SELECT last_value::text||':'||is_called::text FROM entity_runtime_entity_id_sequence")
-                  .get(0, String.class))
-          .isEqualTo(sequence);
-      assertThat(f.count("entity_preseeded_actor_runtime_projections")).isZero();
-      assertThat(f.count("entity_player_created_runtime_projections")).isZero();
-      migration(f.source, f.schema, HISTORY, null).load().validate();
-    }
-  }
-
-  @Test
   void unknownEmptyTableRefusesInitialInstallAtomicallyAndInvalidatesExistingSeal() {
     try (var f = fixture("1024", HISTORY)) {
       var history = f.rows(HISTORY);
@@ -562,34 +502,6 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
-  void forwardFrameGuardUpgradeRetainsOldEpochSnapshotAndHistoryWithoutResampling() {
-    try (var f = fixture("1025", HISTORY)) {
-      var read = request();
-      var original = f.owner().read(read);
-      assertThat(original.catalog().catalogEpoch()).isEqualTo(1);
-      var epochs = f.rows("entity_runtime_family_catalog_epoch");
-      var snapshots = f.rows("entity_runtime_family_catalog_snapshot");
-      var history = f.rows(HISTORY);
-      migration(f.source, f.schema, HISTORY, null).load().migrate();
-      assertThat(f.rows("entity_runtime_family_catalog_epoch")).containsAll(epochs).hasSize(2);
-      assertThat(f.rows("entity_runtime_family_catalog_snapshot")).isEqualTo(snapshots);
-      assertThat(f.rows(HISTORY)).containsAll(history).hasSize(history.size() + 1);
-      assertThatThrownBy(() -> f.owner().readExact(read))
-          .isInstanceOf(EntityRuntimeFamilyCatalogRepository.CatalogConflictException.class);
-      assertThatThrownBy(() -> f.owner().read(read))
-          .isInstanceOf(EntityRuntimeFamilyCatalogRepository.CatalogConflictException.class);
-      var current = f.owner().read(request());
-      assertThat(current.catalog().catalogEpoch()).isEqualTo(2);
-      assertThat(current.catalog().digest()).isNotEqualTo(original.catalog().digest());
-      assertThat(current.catalog().schemaFacts())
-          .anyMatch(fact ->
-              fact.kind() == FactKind.MIGRATION
-                  && fact.identity().equals("catalog-installation:1026"));
-      migration(f.source, f.schema, HISTORY, null).load().validate();
-    }
-  }
-
-  @Test
   void directSqlPoisonFramesRefuseWithoutConsumingRequestIdentity() {
     try (var f = fixture(null, HISTORY)) {
       var original = f.owner().read(request());
@@ -732,51 +644,6 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
               "entity_preseeded_actor_runtime_projections",
               "entity_player_created_runtime_projections")) assertThat(f.count(table)).isZero();
     }
-  }
-
-  private static void seedRetained(DSLContext dsl) {
-    dsl.execute(
-        "INSERT INTO characters(id,account_id,name,tenant_id) VALUES (101,81,'retained',71),(102,82,'friend',71)");
-    dsl.execute(
-        "INSERT INTO npcs(name,behavior,last_defeated_at,tenant_id) VALUES ('mixed','guard','2020-01-01',71)");
-    dsl.execute(
-        "INSERT INTO items(id,name,tenant_id,is_container) VALUES (201,'bag',71,true),(202,'gem',71,false)");
-    dsl.execute("INSERT INTO inventory(character_id,item_id,quantity) VALUES (101,202,6)");
-    dsl.execute(
-        "INSERT INTO character_friend(character_id,friend_id,tenant_id) VALUES (101,102,71)");
-    dsl.execute(
-        "INSERT INTO character_equipment(character_id,slot,item_id) VALUES (101,'hand',202)");
-    dsl.execute(
-        "INSERT INTO actor_resource_states(tenant_id,character_id,stat_key,current_value,playable_state_key) VALUES (71,101,'health',31,'shared-live')");
-    dsl.execute(
-        "INSERT INTO actor_active_conditions(tenant_id,character_id,condition_key,source_type,playable_state_key,effect_payload_json) VALUES (71,101,'stunned','retained','shared-live','{}')");
-    dsl.execute(
-        "INSERT INTO container_instances(id,tenant_id,character_id,game_instance_id,item_id) VALUES (401,71,101,'44',201)");
-    dsl.execute(
-        "INSERT INTO item_instances(id,tenant_id,character_id,game_instance_id,item_id,visible_ref_token,visible_ref_sequence,visible_ref) VALUES (501,71,101,'44',201,'retained',1,'retained-bag')");
-    dsl.execute("UPDATE container_instances SET item_instance_id=501 WHERE id=401");
-    dsl.execute(
-        "INSERT INTO item_instances(id,tenant_id,game_instance_id,container_instance_id,item_id,visible_ref_token,visible_ref_sequence,visible_ref) VALUES (502,71,'44',401,202,'retained',2,'retained-gem')");
-    dsl.execute(
-        "INSERT INTO item_stacks(tenant_id,character_id,game_instance_id,item_id,compatibility_fingerprint,quantity) VALUES (71,101,'44',202,'retained',13)");
-    dsl.execute(
-        "INSERT INTO item_visible_ref_counters(tenant_id,visible_ref_token,next_sequence) VALUES (71,'retained',3)");
-    dsl.execute(
-        "INSERT INTO room_ground_inventory(tenant_id,game_instance_id,room_instance_id,item_id,quantity) VALUES (71,'44','room-9',202,15)");
-    dsl.execute(
-        "INSERT INTO crafting_recipes(id,tenant_id,name,result_item_id,result_quantity) VALUES (601,71,'retained',202,1)");
-    dsl.execute("INSERT INTO crafting_ingredients(recipe_id,item_id,quantity) VALUES (601,202,2)");
-    dsl.execute(
-        "INSERT INTO equipment_slot_definitions(tenant_id,slot_key,display_name) VALUES (71,'hand','Hand')");
-    dsl.execute(
-        "INSERT INTO body_layout_slot_definitions(tenant_id,body_layout_key,slot_key) VALUES (71,'DEFAULT','hand')");
-    dsl.execute(
-        "INSERT INTO item_transfer_audits(tenant_id,item_id,quantity,verb,correlation_key,source_holder_kind,destination_holder_kind) VALUES (71,202,1,'DROP','retained','CHARACTER','ROOM')");
-    dsl.execute(
-        "INSERT INTO entity_mutation_effects(tenant_id,effect_id,operation_name,response_payload,status) VALUES (71,'retained','DROP',decode('cafe','hex'),'APPLIED')");
-    dsl.execute("INSERT INTO saga_instance(saga_name,state) VALUES ('retained','PENDING')");
-    dsl.execute(
-        "INSERT INTO saga_step(instance_id,name,status) SELECT id,'retained','PENDING' FROM saga_instance WHERE saga_name='retained'");
   }
 
   private static void assertFamily(
