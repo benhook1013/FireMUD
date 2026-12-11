@@ -89,12 +89,13 @@ public final class StripeHostingWebhookVerifier {
       throw new IllegalArgumentException("Verified Stripe event must be a JSON object");
     }
     String eventType = requiredEventValue(envelope.path("type").textValue(), "event type");
+    var apiVersion = envelope.get("api_version");
     return new VerifiedEvent(
         rawPayload,
         requiredEventValue(envelope.path("id").textValue(), "event ID"),
         eventType,
         envelope.path("created").longValue(),
-        envelope.path("api_version").textValue(),
+        apiVersion != null && apiVersion.isTextual() ? apiVersion.textValue() : null,
         envelope.path("livemode").booleanValue(),
         receivedAt,
         "payment_intent.succeeded".equals(eventType)

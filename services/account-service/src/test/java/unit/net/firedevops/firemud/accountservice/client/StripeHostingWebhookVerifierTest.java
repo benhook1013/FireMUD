@@ -1,6 +1,7 @@
 package net.firedevops.firemud.accountservice.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.stripe.exception.SignatureVerificationException;
@@ -20,6 +21,7 @@ import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class StripeHostingWebhookVerifierTest {
   private static final String SECRET = "whsec_local_test_secret";
@@ -48,6 +50,18 @@ class StripeHostingWebhookVerifierTest {
     assertEquals("2025-02-24.acacia", event.providerApiVersion());
     assertEquals(false, event.livemode());
     assertEquals(NOW, event.receivedAt());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"", "\"api_version\":null,"})
+  void verifiesSignedEnvelopeWithoutATextualApiVersion(String replacement) throws Exception {
+    String payload = PAYLOAD.replace("\"api_version\":\"2025-02-24.acacia\",", replacement);
+    String signature = signatureHeader(SECRET, payload, NOW.getEpochSecond());
+
+    var event = new StripeHostingWebhookVerifier(SECRET, CLOCK).verify(payload, signature);
+
+    assertEquals("evt_local_signature_test", event.providerEventId());
+    assertNull(event.providerApiVersion());
   }
 
   @ParameterizedTest
