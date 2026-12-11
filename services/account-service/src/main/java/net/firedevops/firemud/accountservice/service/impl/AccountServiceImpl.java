@@ -1481,7 +1481,14 @@ public class AccountServiceImpl implements AccountService {
       // Rate/shield admission must precede both real and fallback work.
       if (work != null && admitted.get()) work.complete();
     }
-    result.emailLoginChallenge().ifPresent(accountEmailLoginChallengeRepository::delete);
+    result
+        .emailLoginChallenge()
+        .ifPresent(challenge -> {
+          if (!accountEmailLoginChallengeRepository.consumeUnexpired(
+              challenge, LocalDateTime.now())) {
+            throw invalidCredentials();
+          }
+        });
     UUID accountUuid = UUID.fromString(accountMapper.toDto(result.account()).id());
     return new ControlUiPrimaryIdentity(accountUuid);
   }

@@ -60,14 +60,14 @@ paths:
               additionalProperties: false
               required: [requestId, callerContextId, email, secret]
               properties:
-                requestId: {type: string, format: uuid}
-                callerContextId: {type: string, format: uuid}
+                requestId: {type: string, format: uuid, description: Full non-nil UUID.}
+                callerContextId: {type: string, format: uuid, description: Full non-nil UUID.}
                 email:
                   type: string
                   maxLength: 254
                   x-max-utf16-code-units: 254
                   x-max-utf8-bytes: 320
-                  description: The Gateway-to-Account login path requires at most 254 UTF-16 code units and 320 UTF-8 bytes.
+                  description: A nonempty local part and domain separated by one @, without whitespace or control characters. At most 254 UTF-16 code units and 320 UTF-8 bytes.
                 secret:
                   type: string
                   minLength: 1
@@ -148,7 +148,7 @@ paths:
       description: Exact HTTPS Account billing-owner operation. Passes only the necessary authenticated request over verified TLS without retry; Account owns the charge tuple, reauthentication, consent and result. Account validates the typed billingBinding against the retained invoice and authorization attempt.
       externalDocs:
         description: Canonical Account billing-purpose IDs and authorization versions
-        url: ../../../../../design/architecture/microservices/account-service/api-contracts.md#hosting-first-invoice-checkout
+        url: https://github.com/benhook1013/FireMUD/blob/develop/design/architecture/microservices/account-service/api-contracts.md#hosting-first-invoice-checkout
       requestBody:
         required: true
         content:

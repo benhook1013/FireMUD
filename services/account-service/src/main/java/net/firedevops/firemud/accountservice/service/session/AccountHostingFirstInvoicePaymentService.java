@@ -150,22 +150,25 @@ public final class AccountHostingFirstInvoicePaymentService {
           } else {
             state = uncompletedOwnerState(invoice, confirmationRequestId, canceled);
           }
-          return new OwnerView(
-              invoice.subscriptionId(),
-              invoice.invoiceId(),
-              invoice.paymentIntentId(),
-              invoice.paymentInstrumentId(),
-              Long.toString(invoice.amount()),
-              invoice.currency(),
-              invoice.digest(),
-              rowVersion,
-              state,
-              invoice.expiresAt(),
-              confirmationRequestId,
-              confirmationRequestId == null && "AWAITING_PAYMENT".equals(state)
-                  ? payments.preRowOriginalRequestId(subscriptionId, actor.accountId())
-                  : null,
-              payments.authorizationVersion(subscriptionId));
+          var view =
+              new OwnerView(
+                  invoice.subscriptionId(),
+                  invoice.invoiceId(),
+                  invoice.paymentIntentId(),
+                  invoice.paymentInstrumentId(),
+                  Long.toString(invoice.amount()),
+                  invoice.currency(),
+                  invoice.digest(),
+                  rowVersion,
+                  state,
+                  invoice.expiresAt(),
+                  confirmationRequestId,
+                  confirmationRequestId == null && "AWAITING_PAYMENT".equals(state)
+                      ? payments.preRowOriginalRequestId(subscriptionId, actor.accountId())
+                      : null,
+                  payments.authorizationVersion(subscriptionId));
+          actors.requireCurrentOriginalToken(actor);
+          return view;
         });
   }
 
