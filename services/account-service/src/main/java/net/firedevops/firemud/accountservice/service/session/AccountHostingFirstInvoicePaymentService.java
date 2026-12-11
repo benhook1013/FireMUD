@@ -425,20 +425,28 @@ public final class AccountHostingFirstInvoicePaymentService {
                   actors.withCurrentAccount(
                       bearer,
                       actor -> {
-                        var evidence =
-                            reauthentication.requireCurrentBillingEvidenceLocked(
-                                dispatch.reauthenticationEvidenceId(),
-                                actor.accountId(),
-                                dispatch.authorizationRequestId());
-                        if (evidence.billingContext() == null) {
-                          throw new IllegalStateException(
-                              "Exact first-invoice billing binding required");
+                        try {
+                          var evidence =
+                              reauthentication.requireCurrentBillingEvidenceLocked(
+                                  dispatch.reauthenticationEvidenceId(),
+                                  actor.accountId(),
+                                  dispatch.authorizationRequestId());
+                          if (evidence.billingContext() == null) {
+                            throw new IllegalStateException(
+                                "Exact first-invoice billing binding required");
+                          }
+                          return payments.claimCommand(
+                              dispatch,
+                              actor.accountId(),
+                              provider.confirmationTransportBudget(),
+                              actor.expiresAt());
+                        } catch (AccountRecentReauthenticationService.BillingProofExpired
+                            | AccountHostingFirstInvoicePaymentRepository.HandoffExpired expired) {
+                          // No claim committed. Keep billing-only refusal and never create a
+                          // no-send observation.
+                          requireCurrentCheckoutBearer(actor);
+                          throw expired;
                         }
-                        return payments.claimCommand(
-                            dispatch,
-                            actor.accountId(),
-                            provider.confirmationTransportBudget(),
-                            actor.expiresAt());
                       }),
               claim -> authorizeDispatch(bearer, dispatch, claim, concurrentBearerRefusal));
       if (handoff.clientSecret() != null) {
