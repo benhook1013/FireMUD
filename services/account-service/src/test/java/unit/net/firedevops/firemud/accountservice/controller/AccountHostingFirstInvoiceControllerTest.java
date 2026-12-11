@@ -132,9 +132,8 @@ class AccountHostingFirstInvoiceControllerTest {
             "controlled-secret");
     assertThatThrownBy(() ->
             controller.reauthenticate(transport, "Bearer controlled", UUID.randomUUID(), request))
-        .isInstanceOfSatisfying(
-            ResponseStatusException.class,
-            failure -> assertThat(failure.getStatusCode().value()).isEqualTo(400));
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Explicit invoice binding required");
     verifyNoInteractions(service);
   }
 
@@ -205,17 +204,15 @@ class AccountHostingFirstInvoiceControllerTest {
     var binding = mapper.treeToValue(missingVersion, bindingType);
     assertThatThrownBy(
             () -> controller.renew(transport, "Bearer controlled", UUID.randomUUID(), renewal))
-        .isInstanceOfSatisfying(
-            ResponseStatusException.class,
-            failure -> assertThat(failure.getStatusCode().value()).isEqualTo(400));
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Explicit authorization version required");
     var request =
         new AccountHostingFirstInvoiceController.ReauthenticationRequest(
             proofRequest, original, binding, "owner@example.test", "controlled-secret");
     assertThatThrownBy(
             () -> controller.reauthenticate(transport, "Bearer controlled", subscription, request))
-        .isInstanceOfSatisfying(
-            ResponseStatusException.class,
-            failure -> assertThat(failure.getStatusCode().value()).isEqualTo(400));
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Explicit invoice binding required");
     var noncanonical = completeBinding.deepCopy().put("acceptedTupleDigest", "not-canonical");
     var noncanonicalRequest =
         new AccountHostingFirstInvoiceController.ReauthenticationRequest(
@@ -493,7 +490,8 @@ class AccountHostingFirstInvoiceControllerTest {
             UUID.randomUUID(), 3, UUID.randomUUID(), "sha256:" + "a".repeat(64), false);
     assertThatThrownBy(
             () -> controller.confirm(transport, "Bearer controlled", UUID.randomUUID(), request))
-        .isInstanceOf(ResponseStatusException.class);
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Explicit exact charge consent required");
     verifyNoInteractions(service);
   }
 
@@ -512,9 +510,8 @@ class AccountHostingFirstInvoiceControllerTest {
     when(transport.isSecure()).thenReturn(true);
     assertThatThrownBy(() ->
             controller.renew(transport, "Bearer controlled", subscription, renewalRequest(false)))
-        .isInstanceOfSatisfying(
-            ResponseStatusException.class,
-            failure -> assertThat(failure.getStatusCode().value()).isEqualTo(400));
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Explicit exact charge consent required");
     verifyNoInteractions(service);
   }
 
@@ -540,6 +537,7 @@ class AccountHostingFirstInvoiceControllerTest {
       request.put("reauthenticationEvidenceId", UUID.randomUUID().toString());
       var missingOperation = request.deepCopy();
       missingOperation.remove("renew".equals(operation) ? "authorizationRequestId" : "requestId");
+      var refusedConsent = request.deepCopy().put("acceptCharge", false);
       var missingDigest = request.deepCopy();
       missingDigest.remove("acceptedTupleDigest");
       var blankDigest = request.deepCopy().put("acceptedTupleDigest", " ");
@@ -547,7 +545,12 @@ class AccountHostingFirstInvoiceControllerTest {
           request.deepCopy().put("acceptedTupleDigest", "sha256:" + "A".repeat(64));
       for (var invalid :
           java.util.List.of(
-              missingProof, missingOperation, missingDigest, blankDigest, malformedDigest)) {
+              missingProof,
+              missingOperation,
+              refusedConsent,
+              missingDigest,
+              blankDigest,
+              malformedDigest)) {
         mvc.perform(
                 org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(
                         "/billing/hosting/subscriptions/"
