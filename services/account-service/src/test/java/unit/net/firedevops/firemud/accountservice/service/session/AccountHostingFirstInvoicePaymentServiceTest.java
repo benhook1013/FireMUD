@@ -55,6 +55,7 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.AbstractPlatformTransactionManager;
 import org.springframework.transaction.support.DefaultTransactionStatus;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 class AccountHostingFirstInvoicePaymentServiceTest {
   private final AccountControlUiActorService actors = mock(AccountControlUiActorService.class);
@@ -991,21 +992,24 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     var evidence = mock(AccountRecentReauthenticationEvidence.class);
     var evidenceId = UUID.randomUUID();
     when(evidence.evidenceId()).thenReturn(evidenceId);
+    var ownerTransactions = new LocalTransactions();
+    var ownerTransaction = new TransactionTemplate(ownerTransactions);
     boolean exactReplay = "exact replay".equals(checkout);
     when(reauthentication.reauthenticateAndBindBilling(
             any(), eq(actors), eq("bearer"), any(), any()))
-        .thenAnswer(call -> {
-          if (!exactReplay) {
-            Consumer<AccountRecentReauthenticationPolicy.Effective> check = call.getArgument(3);
-            check.accept(effective);
-          }
-          Consumer<AccountRecentReauthenticationEvidence> bind = call.getArgument(4);
-          bind.accept(evidence);
-          return evidence;
-        });
+        .thenAnswer(call ->
+            ownerTransaction.execute(unused -> {
+              if (!exactReplay) {
+                Consumer<AccountRecentReauthenticationPolicy.Effective> check = call.getArgument(3);
+                check.accept(effective);
+              }
+              Consumer<AccountRecentReauthenticationEvidence> bind = call.getArgument(4);
+              bind.accept(evidence);
+              return evidence;
+            }));
     var refusal = new IllegalStateException("First invoice is no longer payable");
-    var busy = mock(
-        AccountHostingFirstInvoicePaymentRepository.FreshReauthenticationInvoiceBusy.class);
+    var busy =
+        mock(AccountHostingFirstInvoicePaymentRepository.FreshReauthenticationInvoiceBusy.class);
     if ("settled".equals(checkout) || "busy".equals(checkout)) {
       org.mockito.Mockito.doThrow("busy".equals(checkout) ? busy : refusal)
           .when(payments)
@@ -1052,6 +1056,10 @@ class AccountHostingFirstInvoicePaymentServiceTest {
       assertThatThrownBy(request::get)
           .isExactlyInstanceOf(org.springframework.dao.CannotAcquireLockException.class)
           .hasCause(busy);
+      assertThat(ownerTransactions.boundaries)
+          .extracting(TransactionBoundary::outcome)
+          .containsExactly("begin", "rollback");
+      assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
       verify(payments, never()).bindReauthenticationContext(any(), any(), any(), any());
     } else if ("settled".equals(checkout)) {
       assertThatThrownBy(request::get).isSameAs(refusal);

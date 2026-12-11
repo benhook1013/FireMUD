@@ -1304,7 +1304,8 @@ public final class CanonicalHostingSubscriptionTestFixture {
                 + "\"}}";
       } else if (path.equals("/v1/invoices/" + invoiceId)) {
         assertThat(method).isEqualTo(RequestMethod.GET);
-        boolean paid = "succeeded".equals(status);
+        String invoiceStatus = status;
+        boolean paid = "succeeded".equals(invoiceStatus);
         json =
             "{\"id\":\""
                 + invoiceId
@@ -1323,7 +1324,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
                 + ",\"pricing\":{\"type\":\"price_details\",\"price_details\":{\"price\":\""
                 + creation.planQuote().providerPriceId()
                 + "\"}}}]},\"payments\":{\"object\":\"list\",\"has_more\":false,\"data\":[{\"object\":\"invoice_payment\",\"is_default\":true,\"payment\":{\"type\":\"payment_intent\",\"payment_intent\":"
-                + intent(status)
+                + intent(invoiceStatus)
                 + "}}]}}";
       } else if (path.equals("/v1/payment_intents/" + intentId)) {
         assertThat(method).isEqualTo(RequestMethod.GET);

@@ -63,7 +63,8 @@ public class GatewayRateLimiterConfig {
     int replenishRate = parsePositiveInt(args.get(REPLENISH_RATE));
     long burstCapacity = parsePositiveLong(args.getOrDefault(BURST_CAPACITY, "1"));
     int requestedTokens = parsePositiveInt(args.getOrDefault(REQUESTED_TOKENS, "1"));
-    if (burstCapacity < replenishRate
+    boolean explicitBurstCapacity = args.containsKey(BURST_CAPACITY);
+    if ((explicitBurstCapacity && burstCapacity < replenishRate)
         || requestedTokens > burstCapacity
         || burstCapacity > REDIS_MAX_EXACT_BURST) {
       throw invalidRateLimiterConfiguration();
@@ -73,7 +74,8 @@ public class GatewayRateLimiterConfig {
     if (ttlSeconds < 1 || ttlSeconds > MAX_BUCKET_TTL_SECONDS) {
       throw invalidRateLimiterConfiguration();
     }
-    return new DefaultRequestRateLimiterArguments(replenishRate, burstCapacity, requestedTokens);
+    return new DefaultRequestRateLimiterArguments(
+        replenishRate, burstCapacity, requestedTokens, explicitBurstCapacity);
   }
 
   private static int parsePositiveInt(String value) {
@@ -102,7 +104,11 @@ public class GatewayRateLimiterConfig {
   }
 
   record DefaultRequestRateLimiterArguments(
-      int replenishRate, long burstCapacity, int requestedTokens) {}
+      int replenishRate, long burstCapacity, int requestedTokens, boolean explicitBurstCapacity) {
+    DefaultRequestRateLimiterArguments(int replenishRate, long burstCapacity, int requestedTokens) {
+      this(replenishRate, burstCapacity, requestedTokens, true);
+    }
+  }
 
   private String resolveClientKey(ServerWebExchange exchange) {
     String clientIp = exchange.getAttribute(HeaderTrustFilter.VERIFIED_CLIENT_IP_ATTRIBUTE);

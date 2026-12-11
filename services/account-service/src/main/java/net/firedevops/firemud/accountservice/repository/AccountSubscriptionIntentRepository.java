@@ -215,6 +215,13 @@ public final class AccountSubscriptionIntentRepository {
     return lockBinding(requestId, expectedRowVersion, true, true, InstrumentRequirement.RETAINED);
   }
 
+  /** Same lifecycle binding and order; only the fresh checkout instrument read is nonblocking. */
+  AccountSubscriptionCurrentRecord lockForFreshCheckoutProof(
+      UUID requestId, long expectedRowVersion) {
+    return lockBinding(
+        requestId, expectedRowVersion, true, true, InstrumentRequirement.RETAINED, true);
+  }
+
   /**
    * First-invoice dispatch requires the current observation of the retained method to be usable.
    */
@@ -251,6 +258,17 @@ public final class AccountSubscriptionIntentRepository {
       boolean allowProvisioning,
       boolean lifecycle,
       InstrumentRequirement instrumentRequirement) {
+    return lockBinding(
+        requestId, expectedRowVersion, allowProvisioning, lifecycle, instrumentRequirement, false);
+  }
+
+  private AccountSubscriptionCurrentRecord lockBinding(
+      UUID requestId,
+      long expectedRowVersion,
+      boolean allowProvisioning,
+      boolean lifecycle,
+      InstrumentRequirement instrumentRequirement,
+      boolean freshCheckoutProof) {
     requireWritableTransaction();
     AccountBillingCustomerRecord.requireUuid(requestId);
     if (expectedRowVersion < 1) {
@@ -260,8 +278,11 @@ public final class AccountSubscriptionIntentRepository {
         findCreation(requestId)
             .orElseThrow(() -> new ConflictException("Subscription create is absent"));
     var instrument =
-        instruments
-            .findByOwnerForUpdate(original.owner().accountUuid(), original.paymentInstrumentId())
+        (freshCheckoutProof
+                ? instruments.findForFreshCheckoutProof(
+                    original.owner().accountUuid(), original.paymentInstrumentId())
+                : instruments.findByOwnerForUpdate(
+                    original.owner().accountUuid(), original.paymentInstrumentId()))
             .orElseThrow(() -> new FenceRejectedException("Reserved instrument owner is absent"));
     lockOwner(original.tenantId(), original.owner());
     var current =
