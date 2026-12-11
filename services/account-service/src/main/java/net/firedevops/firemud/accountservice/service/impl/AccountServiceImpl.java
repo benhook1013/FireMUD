@@ -1715,6 +1715,11 @@ public class AccountServiceImpl implements AccountService {
     new GameplayCredentialVerificationWork(secret).complete();
   }
 
+  /** Prepares the non-authorizing KDF decoy before the guarded receiver accepts requests. */
+  public void warmGuardedPrimaryCredentialVerification() {
+    gameplayDecoyPasswordVerifier();
+  }
+
   private synchronized String gameplayDecoyPasswordVerifier() {
     if (gameplayDecoyPasswordVerifier == null) {
       char[] material = new char[64];

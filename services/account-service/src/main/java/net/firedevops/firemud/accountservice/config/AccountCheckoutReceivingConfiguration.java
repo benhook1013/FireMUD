@@ -204,9 +204,13 @@ public class AccountCheckoutReceivingConfiguration {
       org.springframework.beans.factory.ObjectProvider<
               net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService>
           credentialAbuse) {
+    var abuseControl = credentialAbuse.getIfAvailable();
+    if (abuseControl != null) {
+      primary.warmGuardedPrimaryCredentialVerification();
+    }
     return new AccountControlUiIssuanceService(
         primary,
-        credentialAbuse.getIfAvailable(),
+        abuseControl,
         operations,
         authority,
         fences,
