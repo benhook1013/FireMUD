@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The protected branch requires these exact check names. Each must come from
-# exactly one pull_request workflow job that always reports a result.
+# exactly one pull_request workflow job that reports a result on every
+# substantive PR event; title and body edits leave the last result alone.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -25,6 +26,19 @@ PROTECTED = {
     "Smoke Gate": "runtime-images.yml",
 }
 
+# A title or body edit is a pull_request edited event without a base change.
+# The gate job skips then, under a different check name, so the skip never
+# replaces the gate's last real result. A base change runs the gate as usual.
+EDIT = "github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null"
+SKIP_EDIT = f"!({EDIT})"
+
+def gate_name(job_name):
+    """The check name a job reports on a substantive event, or None."""
+    for name in PROTECTED:
+        if job_name == f"${{{{ {EDIT} && '{name} (title or body edit)' || '{name}' }}}}":
+            return name
+    return job_name if job_name in PROTECTED else None
+
 owners = {}
 for path in sorted([*(root / ".github/workflows").glob("*.yml"), *(root / ".github/workflows").glob("*.yaml")]):
     workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
@@ -34,17 +48,20 @@ for path in sorted([*(root / ".github/workflows").glob("*.yml"), *(root / ".gith
     if "pull_request" not in triggers:
         continue
     for job_id, job in (workflow.get("jobs") or {}).items():
-        if job.get("name") in PROTECTED:
-            owners.setdefault(job["name"], []).append((path.name, job_id, job, triggers["pull_request"] or {}))
+        name = gate_name(str(job.get("name", "")))
+        if name:
+            owners.setdefault(name, []).append((path.name, job_id, job, triggers["pull_request"] or {}))
 
 for name, expected_file in PROTECTED.items():
     found = owners.get(name, [])
     assert len(found) == 1, f"{name} must come from exactly one pull_request job, found {[(f, j) for f, j, *_ in found]}"
     filename, job_id, job, pr_trigger = found[0]
     assert filename == expected_file, f"{name} moved from {expected_file} to {filename}"
+    assert job["name"] != name, f"{name} must take another check name on title or body edits"
     condition = str(job.get("if", ""))
-    assert condition in ("${{ always() }}", "${{ always() && github.event_name == 'pull_request' }}"), \
-        f"{name} must report for every PR, not be skipped: {condition!r}"
+    assert condition in (f"${{{{ always() && {SKIP_EDIT} }}}}",
+                         "${{ always() && github.event_name == 'pull_request' && !(github.event.action == 'edited' && github.event.changes.base.ref == null) }}"), \
+        f"{name} must report for every substantive PR event and skip only title or body edits: {condition!r}"
     assert not {"paths", "paths-ignore", "branches", "branches-ignore"} & set(pr_trigger), \
         f"{name}'s workflow must not filter PR paths or branches"
     # A required gate (job or step) cannot swallow a failure.
@@ -55,18 +72,5 @@ for name, expected_file in PROTECTED.items():
     types = pr_trigger.get("types", [])
     types = [types] if isinstance(types, str) else types
     assert {"opened", "synchronize", "reopened", "edited"} <= set(types), f"{name} must run on PR retargets and updates"
-
-# The shared preservation helpers accept the runtime title's trailing merge and mode.
-assess = (root / ".github/actions/preserve-required-gate/assess-required-gate.sh").read_text()
-capture = assess.split('(.display_title | capture("', 1)[1].split('"))', 1)[0]
-import json, subprocess
-sha = lambda c: c * 40
-for title, expected in (
-    (f"Security Gate pr-7 base-{sha('b')} head-{sha('c')}", "Security Gate"),
-    (f"Build Runtime Images pr-7 base-{sha('b')} head-{sha('c')} merge-{sha('d')} mode-required", "Build Runtime Images"),
-    (f"Build Runtime Images pr-7 base-{sha('b')} head-{sha('c')} merge-{sha('d')} mode-metadata", "Build Runtime Images"),
-):
-    out = subprocess.run(["jq", "-nr", "--arg", "t", title, f'$t | capture("{capture}") | .name'], capture_output=True, text=True, check=True)
-    assert out.stdout.strip() == expected, (title, out.stdout)
 print("required gate names contract passed")
 PY

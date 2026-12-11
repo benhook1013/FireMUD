@@ -360,7 +360,7 @@ for filename in ("ci.yml", "security.yml", "license-scan.yml", "codeql.yml"):
         expected_events.add("schedule")
         if events["schedule"] != [{"cron": "0 0 * * 0"}]:
             raise SystemExit("CodeQL must retain its weekly full-analysis schedule")
-        if workflow["jobs"]["codeql-gate"]["if"] != "${{ always() && github.event_name == 'pull_request' }}":
+        if "github.event_name == 'pull_request'" not in workflow["jobs"]["codeql-gate"]["if"]:
             raise SystemExit("CodeQL Gate must cover every PR base and remain PR-only")
     if set(events) != expected_events:
         raise SystemExit(f"{filename} must retain exactly its supported events")
@@ -548,8 +548,6 @@ PYTHON
 # retain each summary's canonical name.
 # shellcheck disable=SC2016 # Assert literal GitHub expression syntax.
 assert_job_contains security.yml security-summary "name: \${{ github.event.action == 'edited' && github.event.changes.base.ref == null && 'PR Metadata Edit (Security Summary)' || 'Security Summary' }}"
-# A metadata-only edit must retain the required gate name. Its preservation
-# action verifies prior proof before reporting success for the unchanged tuple.
 
 for job in \
   changes \
@@ -587,7 +585,7 @@ runtime = yaml.load(Path(sys.argv[1]).read_text(), Loader=yaml.BaseLoader)
 assert set(runtime["on"]["pull_request"]) == {"types"}
 assert "branches" not in runtime["on"]["workflow_run"]
 gate = runtime["jobs"]["smoke-gate"]
-assert gate["name"] == "Smoke Gate" and gate["if"] == "${{ always() && github.event_name == 'pull_request' }}"
+assert gate["if"] == "${{ always() && github.event_name == 'pull_request' && !(github.event.action == 'edited' && github.event.changes.base.ref == null) }}"
 assert set(gate["needs"]) == {"changes", "image-meta", "pr-local-smoke", "pr-controller-smoke"}
 assert "needs.changes.outputs.run_smoke_full == 'true'" in runtime["jobs"]["image-meta"]["if"]
 assert "github.rest.repos.createDispatchEvent" not in str(gate)
@@ -607,9 +605,6 @@ import yaml
 
 runtime_path = Path(sys.argv[1])
 runtime = yaml.load(runtime_path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-
-if runtime["jobs"]["smoke-gate"].get("name") != "Smoke Gate":
-    raise SystemExit("metadata-only edits must retain the required Smoke Gate context")
 
 runtime_jobs = runtime["jobs"]
 metadata_guard = "github.event.action != 'edited' || github.event.changes.base.ref != null"
@@ -892,7 +887,6 @@ async function runDispatcher({
     workflow_name: "CI — Validation", name: "Validation Gate", status: "completed", conclusion: "success",
     check_run_url: `https://api.github.com/repos/${repository}/check-runs/8001`,
     steps: [
-      { name: "Preserve successful required gate on metadata-only edit", status: "completed", conclusion: "skipped" },
       { name: "Enforce validation success", status: "completed", conclusion: "success" },
     ],
     ...(ciEvidence.gate ?? {}),
@@ -1082,14 +1076,11 @@ async function runDispatcher({
   const emptyBranch = await runDispatcher({ tuples: [child], callback: { ...prCallback, head_branch: "" } });
   assert.equal(emptyBranch.dispatches.length, 0);
   assert.equal(emptyBranch.refRequests.length, 0, "empty callback branch must be rejected before ref lookup");
-  const preservationStep = { name: "Preserve successful required gate on metadata-only edit", status: "completed", conclusion: "skipped" };
   const enforcementStep = { name: "Enforce validation success", status: "completed", conclusion: "success" };
   for (const [label, ciEvidence] of [
-    ["metadata preservation executed", { gate: { steps: [{ ...preservationStep, conclusion: "success" }, { ...enforcementStep, conclusion: "skipped" }] } }],
-    ["failed metadata preservation", { gate: { steps: [{ ...preservationStep, conclusion: "failure" }, { ...enforcementStep, conclusion: "skipped" }] } }],
-    ["missing preservation", { gate: { steps: [enforcementStep] } }],
-    ["ambiguous preservation", { gate: { steps: [preservationStep, preservationStep, enforcementStep] } }],
-    ["skipped enforcement", { gate: { steps: [preservationStep, { ...enforcementStep, conclusion: "skipped" }] } }],
+    ["title or body edit gate", { gate: { name: "Validation Gate (title or body edit)", steps: [] } }],
+    ["skipped enforcement", { gate: { steps: [{ ...enforcementStep, conclusion: "skipped" }] } }],
+    ["ambiguous enforcement", { gate: { steps: [enforcementStep, enforcementStep] } }],
     ["old native attempt job", { gate: { run_attempt: 2 } }],
     ["wrong native job run", { gate: { run_id: 7002 } }],
     ["wrong native job head", { gate: { head_sha: sha("f") } }],
@@ -1109,7 +1100,7 @@ async function runDispatcher({
   }
   const failedSubstantive = await runDispatcher({
     tuples: [child], sourceTuples: [source], callback: { ...prCallback, conclusion: "failure" },
-    ciEvidence: { gate: { conclusion: "failure", steps: [preservationStep, { ...enforcementStep, conclusion: "failure" }] } },
+    ciEvidence: { gate: { conclusion: "failure", steps: [{ ...enforcementStep, conclusion: "failure" }] } },
   });
   assert.equal(runtimeDispatches(failedSubstantive).length, 2,
     "failed substantive CI remains a reconcile signal requiring each source/child's independent runtime smoke");

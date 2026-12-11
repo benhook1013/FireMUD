@@ -6,6 +6,7 @@ SUMMARY_PAYLOAD="$(python3 - "$ROOT_DIR" <<'PY'
 from pathlib import Path
 import base64
 import json
+import re
 import sys
 import yaml
 
@@ -54,7 +55,9 @@ split_markers = [step for step in ci['jobs']['validation-gate']['steps']
                  if step.get('name') == 'Declare dev tool contract split']
 if split_markers != [{'name': 'Declare dev tool contract split', 'run': ':'}]:
     raise SystemExit('Split contract inventory must retain its unconditional native source marker')
-names = [job['name'] for job in ci['jobs'].values()]
+# A required gate takes another name on title or body edits; a summary source is substantive.
+edit_name = re.compile(r"^\$\{\{ github\.event_name == 'pull_request' && github\.event\.action == 'edited' && github\.event\.changes\.base\.ref == null && '[^']+' \|\| '([^']+)' \}\}$")
+names = [(edit_name.match(job['name']) or [None, job['name']])[1] for job in ci['jobs'].values()]
 for name in names:
     if '${{' not in name and json.dumps(name, ensure_ascii=False) not in script:
         raise SystemExit(f'Detached summary is missing the CI job name {name}')
@@ -195,10 +198,7 @@ async function noWrites(config, reject = false) {
   }
   const metadataSplit = clone(jobs);
   for (const job of metadataSplit) { job.conclusion = 'skipped'; job.steps = []; }
-  const metadataGate = metadataSplit.find(job => job.name === 'Validation Gate');
-  metadataGate.conclusion = 'success';
-  metadataGate.steps = jobs.find(job => job.name === 'Validation Gate').steps.filter(
-    step => step.name === 'Declare dev tool contract split');
+  metadataSplit.find(job => job.name === 'Validation Gate').name = 'Validation Gate (title or body edit)';
   assert.equal((await noWrites({ jobs: metadataSplit })).comments.length, 0);
   // A later native run publishes first; a delayed older callback may neither rewrite it nor delete it as a duplicate.
   const newerSource = { ...clone(source), id: 71, run_number: 8 };

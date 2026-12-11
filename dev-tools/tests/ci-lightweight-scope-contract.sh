@@ -567,7 +567,7 @@ VALIDATION_DISCOVERY_COMMAND = (
     "python3 -m unittest discover -s dev-tools/validation "
     "-p 'test_*.py' --durations 0"
 )
-REQUIRED_GATE_COMMAND = "bash ./dev-tools/tests/pr-required-gate-context-contract.sh"
+REQUIRED_GATE_COMMAND = "bash ./dev-tools/tests/required-gate-names-contract.sh"
 SPLIT_JOB = "dev-tool-validation-contracts"
 SPLIT_STEP = "Validate dev tool validation contracts"
 DEV_TOOLS_TEST_DISCOVERY_COMMAND = "python3 -m unittest discover -s dev-tools/tests -p 'test_*.py'"
@@ -600,7 +600,6 @@ REMAINING_FULL_RUN_COMMANDS = (
     'bash ./dev-tools/tests/postgres-runtime-upgrade-contract.sh',
     'bash ./dev-tools/tests/preview-runner-isolation-contract.sh',
     'bash ./dev-tools/tests/privileged-workflow-policy-contract.sh',
-    'bash ./dev-tools/tests/required-gate-names-contract.sh',
     'bash ./dev-tools/tests/play-waiver-guard-contract.sh',
     'bash ./dev-tools/tests/preview-standalone-transport-certificates-contract.sh',
     'bash ./dev-tools/tests/preview-ca-recovery-contract.sh',

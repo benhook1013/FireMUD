@@ -877,8 +877,6 @@ jobs:
               );
               const gates = jobs.filter((job) => job.name === "Validation Gate");
               const gate = gates.length === 1 ? gates[0] : null;
-              const preservation = gate?.steps?.filter((step) =>
-                step.name === "Preserve successful required gate on metadata-only edit") || [];
               const enforcement = gate?.steps?.filter((step) => step.name === "Enforce validation success") || [];
               const checkPrefix = `https://api.github.com/repos/${context.payload.repository.full_name}/check-runs/`;
               if (!gate || !positiveInteger(gate.id) || gate.run_id !== source.id ||
@@ -886,8 +884,7 @@ jobs:
                 ![ciName, source.display_title].includes(gate.workflow_name) || gate.status !== "completed" ||
                 typeof gate.check_run_url !== "string" || !gate.check_run_url.startsWith(checkPrefix) ||
                 !/^[1-9][0-9]*$/.test(gate.check_run_url.slice(checkPrefix.length)) ||
-                preservation.length !== 1 || preservation[0].status !== "completed" ||
-                preservation[0].conclusion !== "skipped" || enforcement.length !== 1 ||
+                enforcement.length !== 1 ||
                 enforcement[0].status !== "completed" || !["success", "failure"].includes(enforcement[0].conclusion)) {
                 core.info("Skipping PR runtime reconciliation: exact CI attempt is metadata-only or lacks substantive native gate evidence.");
                 return;
@@ -1939,16 +1936,11 @@ jobs:
           bash ./dev-tools/hosted/controller/smoke-paused-controller-image.sh "$CONTROLLER_IMAGE" >/dev/null
 
   smoke-gate:
-    name: Smoke Gate
+    name: ${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null && 'Smoke Gate (title or body edit)' || 'Smoke Gate' }}
     runs-on: ubuntu-latest
-    permissions:
-      checks: read # Preserve a prior successful required context on metadata-only edits.
-      contents: read # Check out the shared required-gate composite action.
-      actions: read # Bind preserved proof to its exact workflow run.
-      statuses: write # Publish acknowledged supplementary metadata gate barriers.
-      pull-requests: read # Re-read the current PR during metadata preservation.
+    permissions: {}
     needs: [changes, image-meta, pr-local-smoke, pr-controller-smoke]
-    if: ${{ always() && github.event_name == 'pull_request' }}
+    if: ${{ always() && github.event_name == 'pull_request' && !(github.event.action == 'edited' && github.event.changes.base.ref == null) }}
     timeout-minutes: 15
     steps:
       - name: Harden runner
@@ -1956,65 +1948,8 @@ jobs:
         with:
           egress-policy: audit
 
-      - name: Classify smoke gate execution
-        id: smoke_gate_context
-        env:
-          SMOKE_GATE_REQUIRED: ${{ github.event.action != 'edited' || github.event.changes.base.ref != null }}
-          CHANGES_RESULT: ${{ needs.changes.result }}
-        run: |
-          echo "required=$SMOKE_GATE_REQUIRED" >> "$GITHUB_OUTPUT"
-          if [ "$SMOKE_GATE_REQUIRED" = "true" ] && [ "$CHANGES_RESULT" = "success" ]; then
-            echo "execute=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "execute=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Check out required-gate action
-        if: ${{ steps.smoke_gate_context.outputs.required != 'true' }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          persist-credentials: false
-
-      - name: Preserve successful required gate on metadata-only edit
-        id: preserved_gate
-        if: ${{ steps.smoke_gate_context.outputs.required != 'true' }}
-        uses: ./.github/actions/preserve-required-gate
-        with:
-          gate-name: Smoke Gate
-          workflow-name: Build Runtime Images
-          workflow-file: runtime-images.yml
-          workflow-path: .github/workflows/runtime-images.yml
-
-      - name: Publish pending required gate status
-        id: publish-pending-status
-        if: ${{ steps.smoke_gate_context.outputs.required != 'true' }}
-        uses: ./.github/actions/publish-required-gate-status
-        with:
-          assessment: ${{ steps.preserved_gate.outputs.assessment }}
-          gate-name: Smoke Gate
-          workflow-name: Build Runtime Images
-          workflow-file: runtime-images.yml
-          workflow-path: .github/workflows/runtime-images.yml
-
-      - name: Report dependency-deferred required gate
-        if: ${{ !cancelled() && steps.smoke_gate_context.outputs.required != 'true' }}
-        env:
-          PUBLISHER_OUTCOME: ${{ steps.publish-pending-status.outcome }}
-          ASSESSMENT: ${{ steps.preserved_gate.outputs.assessment }}
-          PUBLICATION: ${{ steps.publish-pending-status.outputs.publication }}
-        run: |
-          case "$PUBLISHER_OUTCOME/$ASSESSMENT/$PUBLICATION" in
-            success/dependency-deferred/pending-acknowledged|success/success/unchanged|success/success/success-acknowledged|success/success/pending-acknowledged)
-              ;;
-            *)
-              echo "Required-gate assessment or status acknowledgment is unavailable; dependency-deferred failure." >&2
-              exit 1
-              ;;
-          esac
-
       - name: Fail when smoke dependencies did not succeed
-        if: ${{ steps.smoke_gate_context.outputs.required == 'true' && steps.smoke_gate_context.outputs.execute != 'true' }}
+        if: ${{ needs.changes.result != 'success' }}
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
         run: |
@@ -2022,11 +1957,11 @@ jobs:
           exit 1
 
       - name: Record skipped runtime smoke
-        if: ${{ steps.smoke_gate_context.outputs.execute == 'true' && needs.changes.outputs.run_smoke_full != 'true' }}
+        if: ${{ needs.changes.result == 'success' && needs.changes.outputs.run_smoke_full != 'true' }}
         run: echo "No runtime-stack smoke proof is required for this change."
 
       - name: Require this run's runtime smoke
-        if: ${{ steps.smoke_gate_context.outputs.execute == 'true' && needs.changes.outputs.run_smoke_full == 'true' }}
+        if: ${{ needs.changes.result == 'success' && needs.changes.outputs.run_smoke_full == 'true' }}
         env:
           IMAGE_META_RESULT: ${{ needs.image-meta.result }}
           LOCAL_SMOKE_RESULT: ${{ needs.pr-local-smoke.result }}

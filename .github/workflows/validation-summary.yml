@@ -128,7 +128,7 @@ jobs:
             };
             const detector = one("Detect CI-Relevant Changes");
             if (detector === "skipped") {
-              core.info("Skipping metadata-only preservation source");
+              core.info("Skipping a title or body edit run, which validated nothing");
               return;
             }
             const fixedChecks = [
