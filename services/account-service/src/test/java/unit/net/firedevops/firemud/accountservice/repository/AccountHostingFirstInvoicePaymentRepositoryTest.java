@@ -1003,7 +1003,11 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
             dispatch, f.invoice.ownerAccountId(), COMMAND_BUDGET, bearerExpiry);
     assertThat(claim.takePermission(dispatch)).isTrue();
     f.signedSuccessRetained = true;
-    if (expiredAtFinalAuthorization) f.databaseClaimTime = bearerExpiry;
+    if (expiredAtFinalAuthorization) {
+      var dbClock = mock(Record.class);
+      when(dbClock.get(0, OffsetDateTime.class)).thenReturn(bearerExpiry.atOffset(ZoneOffset.UTC));
+      when(f.dsl.fetchSingle("SELECT clock_timestamp()")).thenReturn(dbClock);
+    }
     var refusal =
         assertThatThrownBy(() ->
             f.repository.authorizeClaimedDispatch(
