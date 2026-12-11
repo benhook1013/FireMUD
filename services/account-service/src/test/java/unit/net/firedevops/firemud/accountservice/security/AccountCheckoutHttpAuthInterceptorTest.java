@@ -191,9 +191,10 @@ class AccountCheckoutHttpAuthInterceptorTest {
   @Test
   void webhookUsesItsOwnSignatureBoundaryWithoutAcceptingUserAuthority() throws Exception {
     var actors = mock(AccountControlUiActorService.class);
-    var interceptor =
-        new AccountCheckoutHttpAuthInterceptor(
-            mock(JwtUtil.class), new HttpAuthProperties(), actors);
+    var jwt = mock(JwtUtil.class);
+    var properties = new HttpAuthProperties();
+    properties.setEnabled(true);
+    var interceptor = new AccountCheckoutHttpAuthInterceptor(jwt, properties, actors);
     var controller =
         new AccountHostingFirstInvoiceWebhookController(
             mock(AccountHostingFirstInvoicePaymentService.class));
@@ -205,6 +206,6 @@ class AccountCheckoutHttpAuthInterceptorTest {
     var request = new MockHttpServletRequest("POST", "/billing/hosting/webhook");
     request.setSecure(true);
     assertThat(interceptor.preHandle(request, new MockHttpServletResponse(), handler)).isTrue();
-    verifyNoInteractions(actors);
+    verifyNoInteractions(jwt, actors);
   }
 }

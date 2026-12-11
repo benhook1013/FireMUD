@@ -164,12 +164,11 @@ class AccountControlUiRegistryReaderTest {
     AccountControlUiRegistryReader reader = new AccountControlUiRegistryReader(() -> connection);
 
     assertThatThrownBy(() -> reader.readActive(TOKEN_HASH))
-        .isInstanceOf(IllegalStateException.class)
-        .isNotInstanceOf(AccountControlUiRegistryReader.RegistryUnavailableException.class);
+        .isExactlyInstanceOf(AccountControlUiRegistryReader.RegistryExpiryRefusedException.class);
   }
 
   @Test
-  void refusesMissingKeyWithoutReportingRegistryUnavailable() {
+  void deniesWhenKeyDisappearsBetweenReadAndExpiryCheck() {
     StatefulRedisConnection<byte[], byte[]> connection = mock(StatefulRedisConnection.class);
     ClientOptions options = mock(ClientOptions.class);
     @SuppressWarnings("unchecked")
@@ -179,13 +178,13 @@ class AccountControlUiRegistryReaderTest {
     when(options.isAutoReconnect()).thenReturn(false);
     when(connection.sync()).thenReturn(commands);
     when(commands.aclWhoami()).thenReturn(AccountControlUiRegistryReader.REQUIRED_ACL_IDENTITY);
-    when(commands.get(any(byte[].class))).thenReturn(null);
+    when(commands.get(any(byte[].class))).thenReturn(canonicalRecord());
+    when(commands.pexpiretime(any(byte[].class))).thenReturn(-2L);
 
     AccountControlUiRegistryReader reader = new AccountControlUiRegistryReader(() -> connection);
 
     assertThatThrownBy(() -> reader.readActive(TOKEN_HASH))
-        .isInstanceOf(IllegalStateException.class)
-        .isNotInstanceOf(AccountControlUiRegistryReader.RegistryUnavailableException.class);
+        .isExactlyInstanceOf(AccountControlUiRegistryReader.RegistryAbsentException.class);
     verify(commands).aclWhoami();
     verify(commands).get(any(byte[].class));
   }

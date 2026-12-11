@@ -494,7 +494,9 @@ class AccountControlUiIssuanceWorkflowTest {
             any(),
             anyLong()))
         .thenReturn(prepared);
+    when(fixture.operations.findRequest(fixture.requestId)).thenReturn(null, null, prepared);
     var signer = mock(AccountControlUiSignerOwner.Capture.class);
+    when(fixture.signers.requireOriginal(prepared.signerReceipt)).thenReturn(signer);
     when(fixture.signers.captureCurrent()).thenReturn(signer);
     when(fixture.cryptography.currentKeyId()).thenReturn("test-only-mac-key");
     when(fixture.cryptography.requestDigest(anyString(), any(byte[].class)))
@@ -660,6 +662,21 @@ class AccountControlUiIssuanceWorkflowTest {
     when(replay.actors.authenticateAccount("test-only-account-original")).thenReturn(actor);
 
     var retry = replay.accountRequest();
+    byte[] expectedMacInput =
+        AccountControlUiAuthority.canonical(
+            Map.of(
+                "schema", "account-control-ui-request/v1",
+                "requestId", retry.requestId().toString(),
+                "email", retry.email(),
+                "secret", retry.secret(),
+                "authorizationScope", "ACCOUNT",
+                "callerWorkload", ISSUER,
+                "callerContextId", retry.callerContextId().toString()));
+    when(replay.cryptography.requestDigest(anyString(), any(byte[].class)))
+        .thenAnswer(call ->
+            java.util.Arrays.equals(expectedMacInput, call.getArgument(1, byte[].class))
+                ? original.requestDigest
+                : "synthetic-mismatched-digest");
     var changedSourceRetry =
         new AccountControlUiIssuanceService.AccountSignInRequest(
             retry.requestId(),
