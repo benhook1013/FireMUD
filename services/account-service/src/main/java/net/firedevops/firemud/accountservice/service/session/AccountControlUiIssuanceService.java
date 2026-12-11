@@ -18,6 +18,7 @@ import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuse
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader.RegistryRefusedException;
 import net.firedevops.firemud.common.EmailCanonicalization;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec.SourceContext;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
@@ -386,6 +387,12 @@ public final class AccountControlUiIssuanceService {
             committed.stored.accountId,
             committed.stored.expiresAt,
             committed.stored.recoveryExpiry);
+      } catch (RegistryRefusedException missing) {
+        if (Boolean.TRUE.equals(
+            transaction.execute(ignored -> operations.isDurablyRevoked(committed.stored)))) {
+          throw new PermanentRecoveryDenialException();
+        }
+        throw new IllegalStateException("Final Account registry evidence unavailable", missing);
       } finally {
         Arrays.fill(credential, (byte) 0);
       }

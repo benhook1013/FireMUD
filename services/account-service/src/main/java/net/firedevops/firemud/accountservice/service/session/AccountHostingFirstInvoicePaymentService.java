@@ -681,6 +681,7 @@ public final class AccountHostingFirstInvoicePaymentService {
     }
     var classification =
         Objects.requireNonNull(transaction.execute(status -> payments.classifySignedEvent(event)));
+    if (classification.vetoOnly()) return new Completion("RECONCILING", null);
     var candidate = classification.candidate();
     if (candidate == null) {
       if (!classification.reconciliationOnly()) return new Completion("IGNORED", null);
