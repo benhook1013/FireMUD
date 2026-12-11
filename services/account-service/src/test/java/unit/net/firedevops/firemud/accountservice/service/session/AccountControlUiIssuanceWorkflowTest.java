@@ -32,6 +32,7 @@ import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFence
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService.CapturedEnvironmentBoundary;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseRefusal;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAdmissionCoordinator;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec.SourceContext;
@@ -1197,6 +1198,53 @@ class AccountControlUiIssuanceWorkflowTest {
     verifyNoInteractions(f.authority, f.signers, f.registry);
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void releasesOnlyKnownNonVerificationAfterSuccessfulRollback(boolean rollbackFailed) {
+    var f = new Fixture(NOW.plusSeconds(30));
+    f.allowControlledAttempt();
+    f.subjectCustody = mock(AccountCredentialAdmissionCoordinator.class);
+    var admission = mock(AccountCredentialAdmissionCoordinator.Admission.class);
+    var permit = mock(AccountCredentialAbuseService.Permit.class);
+    when(admission.permit()).thenReturn(permit);
+    when(f.subjectCustody.admit(any(), anyString())).thenReturn(admission);
+    when(f.abuse.isUsable(permit)).thenReturn(true, false);
+    when(f.primary.authenticateControlUiPrimaryIdentity(
+            anyString(), anyString(), any(Runnable.class)))
+        .thenAnswer(call -> {
+          call.getArgument(2, Runnable.class).run();
+          return null;
+        });
+    if (rollbackFailed) {
+      doAnswer(call -> {
+            TransactionSynchronizationManager.clear();
+            throw new org.springframework.transaction.TransactionSystemException(
+                "synthetic rollback unavailable");
+          })
+          .when(f.transactions)
+          .rollback(any());
+    }
+    try (var ignored = f.withPeer(ISSUER)) {
+      assertThatThrownBy(() -> f.service().issueAccount(f.accountRequest()))
+          .isInstanceOf(
+              rollbackFailed
+                  ? org.springframework.transaction.TransactionSystemException.class
+                  : AccountCredentialAbuseRefusal.class);
+    }
+    if (rollbackFailed) {
+      verify(f.subjectCustody, never()).completeVerificationWithoutFailure(any());
+    } else {
+      var order = org.mockito.Mockito.inOrder(f.transactions, f.subjectCustody);
+      order.verify(f.subjectCustody).lockVerification(admission);
+      order.verify(f.transactions).rollback(any());
+      order.verify(f.transactions).getTransaction(any());
+      order.verify(f.subjectCustody).completeVerificationWithoutFailure(admission);
+      order.verify(f.transactions).commit(any());
+    }
+    verify(f.subjectCustody, never()).recordFailure(any());
+    verifyNoInteractions(f.authority, f.signers, f.registry);
+  }
+
   private static final class Fixture {
     final UUID requestId = UUID.randomUUID();
     final UUID operationId = UUID.randomUUID();
@@ -1217,6 +1265,7 @@ class AccountControlUiIssuanceWorkflowTest {
     final PlatformTransactionManager transactions = mock(PlatformTransactionManager.class);
     AccountControlUiIssuanceService service;
     AccountCredentialAbuseService abuse;
+    AccountCredentialAdmissionCoordinator subjectCustody;
 
     void allowControlledAttempt() {
       abuse = mock(AccountCredentialAbuseService.class);
@@ -1286,7 +1335,8 @@ class AccountControlUiIssuanceWorkflowTest {
                 transactions,
                 clock,
                 300_000L,
-                ISSUER);
+                ISSUER,
+                subjectCustody);
       }
       return service;
     }

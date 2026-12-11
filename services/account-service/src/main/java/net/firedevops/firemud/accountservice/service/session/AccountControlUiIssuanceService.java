@@ -29,6 +29,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -172,6 +173,28 @@ public final class AccountControlUiIssuanceService {
     }
   }
 
+  private InitialPreparation executeVerification(
+      GuardedAdmission admission, TransactionCallback<InitialPreparation> action) {
+    var verification =
+        admission != null && admission.custody() != null
+            ? guardedVerificationTransaction
+            : transaction;
+    try {
+      return verification.execute(action);
+    } catch (BeforeCredentialVerificationExpired expired) {
+      // Only the pre-credential guards can produce this marker. A failed rollback
+      // propagates its transaction exception instead and cannot reach this cleanup.
+      if (admission != null && admission.custody() != null) {
+        transaction.executeWithoutResult(unused -> completeVerificationWithoutFailure(admission));
+      }
+      throw AccountCredentialAbuseRefusal.unavailable();
+    }
+  }
+
+  private static final class BeforeCredentialVerificationExpired extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+  }
+
   private IssuedCredential issueInternal(Invocation request) {
     if (TransactionSynchronizationManager.isActualTransactionActive()) {
       throw new IllegalStateException("Control-ui workflow cannot inherit owner SQL locks");
@@ -219,12 +242,11 @@ public final class AccountControlUiIssuanceService {
       final AccountCredentialAbuseService.Permit selectedPermit =
           selectedAdmission == null ? null : selectedAdmission.permit();
       final AccountCredentialAbuseRefusal selectedRefusal = admissionRefusal;
-      if (initial == null)
+      if (initial == null) {
         initial =
-            (selectedAdmission != null && selectedAdmission.custody() != null
-                    ? guardedVerificationTransaction
-                    : transaction)
-                .execute(ignored -> {
+            executeVerification(
+                selectedAdmission,
+                ignored -> {
                   if (selectedAdmission != null && selectedAdmission.custody() != null) {
                     subjectCustody.lockVerification(selectedAdmission.custody());
                   }
@@ -236,7 +258,7 @@ public final class AccountControlUiIssuanceService {
                   if (selectedRefusal != null) throw selectedRefusal;
                   if (request.scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT
                       && !credentialAbuse.isUsable(selectedPermit))
-                    throw AccountCredentialAbuseRefusal.unavailable();
+                    throw new BeforeCredentialVerificationExpired();
                   // Preserve canonical tenant -> Account owner order before OTP/advisory
                   // authentication.
                   java.util.Optional<AccountControlUiAuthority.Snapshot> tenantSource =
@@ -257,7 +279,7 @@ public final class AccountControlUiIssuanceService {
                                 request.secret,
                                 () -> {
                                   if (!credentialAbuse.isUsable(selectedPermit)) {
-                                    throw AccountCredentialAbuseRefusal.unavailable();
+                                    throw new BeforeCredentialVerificationExpired();
                                   }
                                 })
                             : primaryAuthentication.authenticateControlUiPrimaryIdentity(
@@ -298,6 +320,7 @@ public final class AccountControlUiIssuanceService {
                   completeVerificationWithoutFailure(selectedAdmission);
                   return new InitialPreparation(new Prepared(stored, source, signer), null);
                 });
+      }
       if (initial == null) {
         throw denied();
       }
