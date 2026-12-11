@@ -1446,9 +1446,23 @@ public class AccountServiceImpl implements AccountService {
       throw new IllegalStateException("Writable Account issuance transaction required");
     }
     Objects.requireNonNull(beforePrimaryCredentialVerification);
+    String normalizedSelector = EmailCanonicalization.normalize(selector);
+    var selected =
+        emailOnly
+            ? accountRepository.findByEmail(normalizedSelector)
+            : findAccountForAuthentication(selector);
+    if (selected.isEmpty()) {
+      beforePrimaryCredentialVerification.run();
+      if (emailOnly) {
+        verifyAbsentGameplayPrimaryCredential(secret);
+      }
+      throw invalidCredentials();
+    }
     Account account;
     try {
-      account = lockSelectedAccountForPrimaryAuthentication(selector, emailOnly);
+      account =
+          lockSelectedAccountForPrimaryAuthentication(
+              selector, normalizedSelector, selected.orElseThrow(), emailOnly);
     } catch (AuthenticationException denial) {
       if (AuthenticationErrorCodes.INVALID_CREDENTIALS.equals(denial.getCode())) {
         beforePrimaryCredentialVerification.run();
@@ -1595,13 +1609,8 @@ public class AccountServiceImpl implements AccountService {
     }
   }
 
-  private Account lockSelectedAccountForPrimaryAuthentication(String selector, boolean emailOnly) {
-    String normalizedSelector = EmailCanonicalization.normalize(selector);
-    Account selectedAccount =
-        (emailOnly
-                ? accountRepository.findByEmail(normalizedSelector)
-                : findAccountForAuthentication(selector))
-            .orElseThrow(this::invalidCredentials);
+  private Account lockSelectedAccountForPrimaryAuthentication(
+      String selector, String normalizedSelector, Account selectedAccount, boolean emailOnly) {
     if (selectedAccount.getId() == null || selectedAccount.getId() <= 0L) {
       throw invalidCredentials();
     }

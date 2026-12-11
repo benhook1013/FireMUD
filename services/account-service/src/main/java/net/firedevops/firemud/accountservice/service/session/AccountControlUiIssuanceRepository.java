@@ -368,11 +368,17 @@ public class AccountControlUiIssuanceRepository {
   Committed commit(Stored original, AccountControlUiCoordination.Receipt pending) {
     requireTransaction();
     Stored current = lockExact(original);
-    if (!Objects.equals(current.tokenHash, pending.tokenHash)
+    boolean alreadyCommitted = "COMMITTED".equals(current.status);
+    if ((!alreadyCommitted && !"CANDIDATE".equals(current.status))
+        || !Objects.equals(current.tokenHash, pending.tokenHash)
+        || current.pendingRegistry == null
         || !hash(current.pendingRegistry).equals(pending.recordDigest)
-        || current.expiryMillis() != pending.expiryMillis
-        || !"CANDIDATE".equals(current.status)) {
+        || current.expiryMillis() != pending.expiryMillis) {
       throw denied();
+    }
+    if (alreadyCommitted) {
+      // Another exact retry committed after this caller obtained its pending readback.
+      return new Committed(current);
     }
     byte[] receipt =
         AccountControlUiAuthority.canonical(

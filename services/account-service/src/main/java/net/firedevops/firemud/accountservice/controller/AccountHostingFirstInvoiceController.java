@@ -6,6 +6,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.regex.Pattern;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountAuthorityUnavailable;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountRestrictionRefused;
 import net.firedevops.firemud.accountservice.repository.AccountPlatformRestrictionOperationRepository.RestrictionProjectionUnavailableException;
@@ -44,6 +45,8 @@ import tools.jackson.databind.annotation.JsonDeserialize;
     havingValue = "true")
 @RequestMapping("/billing/hosting/subscriptions/{subscriptionId}/first-invoice")
 public final class AccountHostingFirstInvoiceController {
+  private static final Pattern TUPLE_DIGEST = Pattern.compile("sha256:[0-9a-f]{64}");
+
   private final AccountHostingFirstInvoicePaymentService payments;
 
   public AccountHostingFirstInvoiceController(AccountHostingFirstInvoicePaymentService payments) {
@@ -109,9 +112,7 @@ public final class AccountHostingFirstInvoiceController {
     if (request.reauthenticationEvidenceId() == null) {
       throw new IllegalArgumentException("Explicit reauthentication evidence ID required");
     }
-    if (request.acceptedTupleDigest() == null || request.acceptedTupleDigest().isBlank()) {
-      throw new IllegalArgumentException("Explicit accepted tuple digest required");
-    }
+    requireAcceptedTupleDigest(request.acceptedTupleDigest());
     var handoff =
         payments.confirm(
             token,
@@ -142,9 +143,7 @@ public final class AccountHostingFirstInvoiceController {
     if (request.reauthenticationEvidenceId() == null) {
       throw new IllegalArgumentException("Explicit reauthentication evidence ID required");
     }
-    if (request.acceptedTupleDigest() == null || request.acceptedTupleDigest().isBlank()) {
-      throw new IllegalArgumentException("Explicit accepted tuple digest required");
-    }
+    requireAcceptedTupleDigest(request.acceptedTupleDigest());
     var handoff =
         payments.renew(
             token,
@@ -156,6 +155,12 @@ public final class AccountHostingFirstInvoiceController {
             request.reauthenticationEvidenceId(),
             request.acceptedTupleDigest());
     return noStore(new ConfirmationResponse(handoff.status(), handoff.clientSecret()));
+  }
+
+  private static void requireAcceptedTupleDigest(String digest) {
+    if (digest == null || !TUPLE_DIGEST.matcher(digest).matches()) {
+      throw new IllegalArgumentException("Explicit canonical accepted tuple digest required");
+    }
   }
 
   /** Server-only intake adapter; not an owner browser endpoint and not registered here. */

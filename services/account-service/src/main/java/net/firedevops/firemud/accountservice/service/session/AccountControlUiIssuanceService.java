@@ -507,6 +507,9 @@ public final class AccountControlUiIssuanceService {
         || !Arrays.equals(stored.signerReceipt, original.signerReceipt)) {
       throw new PermanentRecoveryDenialException();
     }
+    if (java.util.List.of("FAILED", "REVOKING", "REVOKED").contains(stored.status)) {
+      throw new RecoveryLost(stored);
+    }
     return new Prepared(stored, source, signer);
   }
 
