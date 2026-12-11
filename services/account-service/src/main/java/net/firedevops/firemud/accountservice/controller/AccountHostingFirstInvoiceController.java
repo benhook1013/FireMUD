@@ -284,8 +284,40 @@ public final class AccountHostingFirstInvoiceController {
       @JsonDeserialize(using = AuthorizationVersionDeserializer.class)
           Long expectedAuthorizationVersion,
       String acceptedTupleDigest,
-      Instant invoiceExpiresAt,
-      BillingAuthorizationPurpose authorizationPurpose) {}
+      @JsonDeserialize(using = InvoiceExpiryDeserializer.class) Instant invoiceExpiresAt,
+      @JsonDeserialize(using = BillingPurposeDeserializer.class)
+          BillingAuthorizationPurpose authorizationPurpose) {}
+
+  public static final class InvoiceExpiryDeserializer extends ValueDeserializer<Instant> {
+    @Override
+    public Instant deserialize(JsonParser parser, DeserializationContext context) {
+      if (parser.currentToken() == JsonToken.VALUE_STRING) {
+        try {
+          return Instant.parse(parser.getText());
+        } catch (java.time.format.DateTimeParseException ignored) {
+          // Report a stable request error without echoing the submitted value.
+        }
+      }
+      return context.reportInputMismatch(
+          Instant.class, "invoiceExpiresAt must be a JSON date-time string");
+    }
+  }
+
+  public static final class BillingPurposeDeserializer
+      extends ValueDeserializer<BillingAuthorizationPurpose> {
+    @Override
+    public BillingAuthorizationPurpose deserialize(JsonParser parser, DeserializationContext context) {
+      if (parser.currentToken() == JsonToken.VALUE_STRING) {
+        try {
+          return BillingAuthorizationPurpose.valueOf(parser.getText());
+        } catch (IllegalArgumentException ignored) {
+          // Report a stable request error without echoing the submitted value.
+        }
+      }
+      return context.reportInputMismatch(
+          BillingAuthorizationPurpose.class, "authorizationPurpose must be a named JSON string");
+    }
+  }
 
   public record ReauthenticationResponse(UUID evidenceId) {}
 
