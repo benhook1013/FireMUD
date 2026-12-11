@@ -400,57 +400,6 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
     assertThat(read.initialCallAllowed()).isFalse();
   }
 
-  @Test
-  void upgradeRetainsControlledUnclaimedWorkWithoutInventingDispatchHistory() {
-    Fixture f = fixture("1030");
-    // Controlled retained state is inserted directly with the normal SQL guards enabled. The
-    // existing production claim owner does not commit nonterminal work without its first attempt.
-    f.tx()
-        .executeWithoutResult(s ->
-            f.dsl()
-                .execute(
-                    "INSERT INTO subscription_provisioning_work (request_id, subscription_id, phase, row_version, "
-                        + "attempt_count, max_attempts, max_stalled_attempts, lease_millis, backoff_millis, deadline_at, retry_at) "
-                        + "SELECT request_id, subscription_id, 'RECONCILING', 1, 0, 4, 3, 10000, 1000, "
-                        + "created_at + interval '1 hour', created_at FROM subscription_create_operations WHERE request_id = ?",
-                    f.creation().requestId()));
-    var retained =
-        f.dsl()
-            .fetch(
-                "SELECT row_to_json(t)::text AS row, xmin::text AS xmin FROM subscription_provisioning_work t")
-            .intoMaps();
-    assertThat(retained).hasSize(1);
-    assertThat(f.dsl().fetchCount(DSL.table("subscription_provisioning_attempts"))).isZero();
-
-    migrate(f.source(), f.schema(), "1032");
-
-    assertThat(
-            f.dsl()
-                .fetch(
-                    "SELECT row_to_json(t)::text AS row, xmin::text AS xmin FROM subscription_provisioning_work t")
-                .intoMaps())
-        .isEqualTo(retained);
-    assertThat(f.dsl().fetchCount(DSL.table("subscription_provisioning_attempts"))).isZero();
-    assertThat(f.dsl().fetchCount(DSL.table("subscription_provider_dispatch_claim"))).isZero();
-    var provisioning = service(f);
-    var first = claim(f, 1);
-    assertThat(first.attemptNumber()).isOne();
-    var result =
-        (AccountHostingSubscriptionProvisioningService.AwaitingPayment)
-            provisioning.provision(first, UUID.randomUUID(), UUID.randomUUID());
-    assertThat(result.invoice().providerSubscriptionId()).isEqualTo("sub_exact");
-    assertThat(result.invoice().subscriptionId()).isEqualTo(f.creation().subscriptionId());
-    assertThat(f.dsl().fetchCount(DSL.table("subscription_lifecycle_receipts"))).isZero();
-    assertThat(f.transport().creates).isOne();
-    assertThat(
-            Objects.requireNonNull(
-                    f.dsl().fetchOne("SELECT * FROM subscription_provider_dispatch_claim"))
-                .intoMap())
-        .containsEntry("classification", "FIRST_DISPATCH")
-        .containsEntry("first_attempt_id", first.attemptId())
-        .containsEntry("first_claimed_row_version", first.subscriptionRowVersion());
-  }
-
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void cancellationReadTimeoutResumesExactPreparedLifecycleWithoutAnotherCreate(

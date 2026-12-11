@@ -27,6 +27,21 @@ class AccountPostgresIntegrationFixtureTest {
     assertRejectedSettings(false, "on", "off");
   }
 
+  @Test
+  void rejectsMissingOrReplacedDatabaseIdentity() {
+    assertThatCode(
+            () -> AccountPostgresIntegrationFixture.requireDatabaseIdentity("owned", 19, 19L))
+        .doesNotThrowAnyException();
+    assertThatThrownBy(
+            () -> AccountPostgresIntegrationFixture.requireDatabaseIdentity("owned", 19, 20L))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("database identity changed");
+    assertThatThrownBy(
+            () -> AccountPostgresIntegrationFixture.requireDatabaseIdentity("owned", 19, null))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("database identity changed");
+  }
+
   private static void assertRejectedSettings(
       boolean inRecovery, String fsync, String synchronousCommit) {
     assertThatThrownBy(() ->

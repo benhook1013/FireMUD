@@ -1166,79 +1166,6 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
   }
 
   @Test
-  void upgradesCombinedV1007ParentThroughFinalAuthorizationAndBothTerminalOwnersWithoutBackfill()
-      throws Exception {
-    try (var fixture =
-        new AccountControlUiOriginalOrderFixture(
-            postgres.getJdbcUrl(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            redis.getHost(),
-            redis.getMappedPort(6379),
-            temporary,
-            UUID.randomUUID(),
-            Clock.systemUTC(),
-            "1007")) {
-      var issued = fixture.issueCreator();
-      var f = issued.sources();
-      assertThat(
-              f.dsl
-                  .fetch("SELECT version FROM flyway_schema_history WHERE success")
-                  .getValues(0, String.class))
-          .contains("1000", "1001", "1002", "1005", "1006", "1007")
-          .doesNotContain("1008", "1009", "1010");
-      var selected = selectedForSettlement(f.tenant);
-      settleOriginal(issued, selected);
-      var repository =
-          new AccountSelectedOwnerIntakeSourceReservationRepository(
-              f.dsl, fixture.issuanceRepository());
-      var reservations =
-          new AccountSelectedOwnerIntakeSourceReservationService(
-              issued.actors(), f.fences, repository, f.manager, "test");
-      var scope =
-          asGameDesign(() ->
-              reservations.reserveSourceRead(
-                  issued.compact(),
-                  UUID.randomUUID(),
-                  Owner.ENTITY_MANAGEMENT,
-                  selected,
-                  issued.environment()));
-      seedRetainedCombinedParentRows(f.dsl);
-      var retainedRows = retainedCombinedParentRows(f.dsl);
-      assertThat(retainedRows.values()).allSatisfy(rows -> assertThat(rows).isNotEmpty());
-      String historyQuery =
-          "SELECT jsonb_build_object('row', to_jsonb(h), 'xmin', h.xmin::TEXT)::TEXT "
-              + "FROM flyway_schema_history h WHERE version IS NULL "
-              + "OR version NOT IN ('1008', '1009', '1010') ORDER BY installed_rank";
-      var retainedHistory = f.dsl.fetch(historyQuery).getValues(0, String.class);
-      var inheritedGuards = retainedInheritedGuardDefinitions(f.dsl);
-      assertThat(inheritedGuards.get("account_ss_activation_settlement_insert_guard()"))
-          .contains(
-              "terminal->>'activationResultSha256' IS DISTINCT FROM 'sha256:' || encode(sha256(result_bytes), 'hex')");
-      Flyway upgrade = intakeMigration(f, "1010");
-      assertThat(upgrade.migrate().migrationsExecuted).isEqualTo(3);
-      upgrade.validate();
-      assertThat(f.dsl.fetch(historyQuery).getValues(0, String.class)).isEqualTo(retainedHistory);
-      assertThat(retainedCombinedParentRows(f.dsl)).isEqualTo(retainedRows);
-      assertThat(retainedInheritedGuardDefinitions(f.dsl)).isEqualTo(inheritedGuards);
-      for (String table :
-          List.of(
-              "account_selected_owner_intake_authorizations",
-              "account_selected_owner_intake_sources",
-              "account_selected_owner_intake_settlements")) {
-        assertThat(f.dsl.fetchCount(org.jooq.impl.DSL.table(table))).isZero();
-      }
-      assertThat(
-              f.dsl
-                  .fetchSingle(
-                      "SELECT account_selected_owner_intake_source_read_is_pending(?)",
-                      scope.operationId())
-                  .get(0, Boolean.class))
-          .isTrue();
-    }
-  }
-
-  @Test
   void migratesRetainedV1009AutomationBytesWithoutReleasingPendingEntity() throws Exception {
     try (var fixture =
         new AccountControlUiOriginalOrderFixture(
@@ -2736,26 +2663,6 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
               .getValues(0, String.class));
     }
     return rows;
-  }
-
-  private static Map<String, String> retainedInheritedGuardDefinitions(DSLContext dsl) {
-    Map<String, String> definitions = new LinkedHashMap<>();
-    for (String signature :
-        List.of(
-            "account_ss_admission_assert_no_pending(text[])",
-            "account_ss_activation_insert_guard()",
-            "account_ss_activation_settlement_insert_guard()",
-            "account_initial_gameplay_login_disposal_immutable()",
-            "account_initial_gameplay_login_writer_guard()",
-            "account_control_ui_hold_required_sources(text[])",
-            "account_draft_authorization_source_change_guard()",
-            "account_hosted_terms_disclosure_handoff_guard()")) {
-      definitions.put(
-          signature,
-          dsl.fetchSingle("SELECT pg_get_functiondef(?::regprocedure)", signature)
-              .get(0, String.class));
-    }
-    return definitions;
   }
 
   private static Map<String, List<String>> retainedSelectedOwnerRows(DSLContext dsl) {

@@ -24,13 +24,12 @@ import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -100,18 +99,15 @@ import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.service.FirstPartyConnectContext;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
-import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
@@ -130,38 +126,36 @@ import org.springframework.transaction.support.TransactionTemplate;
  * remain controlled doubles, not genuine custody or production activation.
  */
 class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
-  private static final String SCHEMA_PREFIX = "player_entitlement_";
   // Syntax-only credential for the explicitly mocked caller verifier, not a signed LOGIN.
   private static final String CONTROLLED_COMPACT_TOKEN = "e30.e30.c2lnbmF0dXJl";
   private static final String NAMESPACE = "player-entitlement-proof";
   private static final String ISSUER = "firemud-account-service";
   private static final String PEER =
       "spiffe://firemud/ns/" + NAMESPACE + "/sa/game-session-service";
-  private static final AccountPostgresIntegrationFixture POSTGRES =
-      new AccountPostgresIntegrationFixture();
   @TempDir Path certificateDirectory;
-  private final Set<String> schemas = ConcurrentHashMap.newKeySet();
+  private final List<AccountPostgresIntegrationFixture.OwnedDatabase> databases = new ArrayList<>();
 
   @BeforeAll
-  static void startPostgres() {
-    POSTGRES.start();
-  }
-
-  @AfterAll
-  static void stopPostgres() {
-    POSTGRES.stop();
+  static void preparePostgres() {
+    AccountPostgresIntegrationFixture.prepareForkCurrentTemplate();
   }
 
   @AfterEach
-  void dropOwnedSchemas() {
-    JdbcTemplate jdbc = new JdbcTemplate(POSTGRES.dataSource());
-    for (String schema : schemas) {
-      if (!schema.startsWith(SCHEMA_PREFIX) || !schema.matches("[a-z][a-z0-9_]{0,62}")) {
-        throw new IllegalStateException("Refusing cleanup of an unowned schema");
+  void dropOwnedDatabases() {
+    RuntimeException firstFailure = null;
+    for (var database : databases.reversed()) {
+      try {
+        database.close();
+      } catch (RuntimeException closeFailure) {
+        if (firstFailure == null) {
+          firstFailure = closeFailure;
+        } else if (firstFailure != closeFailure) {
+          firstFailure.addSuppressed(closeFailure);
+        }
       }
-      jdbc.execute("DROP SCHEMA IF EXISTS \"" + schema + "\" CASCADE");
     }
-    schemas.clear();
+    databases.clear();
+    if (firstFailure != null) throw firstFailure;
   }
 
   @Test
@@ -1221,17 +1215,10 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
       Clock applicationClock,
       org.jooq.ExecuteListener listener,
       boolean initializeCapacity) {
-    String schema = SCHEMA_PREFIX + UUID.randomUUID().toString().replace("-", "");
-    schemas.add(schema);
-    DriverManagerDataSource dataSource = POSTGRES.dataSource(schema);
-    Flyway.configure()
-        .dataSource(dataSource)
-        .schemas(schema)
-        .defaultSchema(schema)
-        .placeholders(Map.of("serviceSchema", schema))
-        .locations("classpath:db/migration")
-        .load()
-        .migrate();
+    var database = AccountPostgresIntegrationFixture.checkoutForkCurrentDatabase();
+    databases.add(database);
+    DriverManagerDataSource dataSource =
+        database.dataSource(AccountPostgresIntegrationFixture.FORK_CURRENT_SCHEMA);
     DSLContext setupDsl = DSL.using(dataSource, SQLDialect.POSTGRES);
     Instant baseTime = databaseNow(setupDsl).truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
     return new Fixture(dataSource, join, baseTime, applicationClock, listener, initializeCapacity);

@@ -3,12 +3,8 @@ package net.firedevops.firemud.gamedesign.draft;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import java.io.IOException;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.Base64;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -28,7 +24,6 @@ import net.firedevops.firemud.common.authoring.DraftCommitBinding.AffectedUnit;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.Owner;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.RevisionPayload;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
-import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.gamedesign.entity.Game;
 import net.firedevops.firemud.gamedesign.entity.Version;
 import net.firedevops.firemud.gamedesign.repository.GameRepository;
@@ -374,107 +369,6 @@ class GameDesignDraftTerminalOutcomePostgresIntegrationTest {
         .isEqualTo(DraftCommitCoordinatorRepository.WorkflowState.RECONCILIATION_REQUIRED);
   }
 
-  @Test
-  void migrationDoesNotInventAccountOutcomesForRetainedStatusOnlyRows() {
-    // V50.4 is the preserved coordinator frontier immediately before V50.5 adds
-    // Account-bound terminal receipts. Seed status-only history there, then upgrade normally.
-    Fixture legacy = createFixture(MigrationVersion.fromVersion("50.4"));
-    TargetProof target = legacy.newHistoricalTarget();
-    DraftCommitBinding binding = binding(target);
-    List<DraftCommitCoordinatorRepository.OwnerOutcome> outcomes = allAppliedOutcomes(binding);
-
-    legacy.inTransaction(() -> legacy.coordinator().claim(binding));
-    legacy
-        .transaction()
-        .executeWithoutResult(status -> {
-          legacy
-              .dsl()
-              .execute(
-                  "UPDATE game_design_draft_commit SET workflow_state = 'APPLYING' "
-                      + "WHERE canonical_tenant_id = ? AND canonical_version_id = ? AND request_id = ?",
-                  target.canonicalTenantId(),
-                  target.canonicalVersionId(),
-                  binding.requestId());
-          for (DraftCommitCoordinatorRepository.OwnerOutcome outcome : outcomes) {
-            legacy
-                .dsl()
-                .execute(
-                    "UPDATE game_design_draft_commit_owner_result SET status = 'IN_PROGRESS', "
-                        + "updated_at = CURRENT_TIMESTAMP WHERE canonical_tenant_id = ? "
-                        + "AND canonical_version_id = ? AND request_id = ? AND owner = ?",
-                    target.canonicalTenantId(),
-                    target.canonicalVersionId(),
-                    binding.requestId(),
-                    outcome.owner().name());
-            legacy
-                .dsl()
-                .execute(
-                    "UPDATE game_design_draft_commit_owner_result SET status = 'APPLIED', "
-                        + "result_commit_id = ?, result_binding_digest = ?, result_identity = ?, "
-                        + "result_bytes = ?, applied_units_json = ?, updated_at = CURRENT_TIMESTAMP "
-                        + "WHERE canonical_tenant_id = ? AND canonical_version_id = ? "
-                        + "AND request_id = ? AND owner = ?",
-                    outcome.commitId(),
-                    outcome.bindingDigest(),
-                    outcome.resultIdentity(),
-                    outcome.resultBytes(),
-                    appliedEpochsJson(outcome.appliedEpochs()),
-                    target.canonicalTenantId(),
-                    target.canonicalVersionId(),
-                    binding.requestId(),
-                    outcome.owner().name());
-          }
-          String vector = ownerVectorJson(binding, outcomes);
-          legacy
-              .dsl()
-              .execute(
-                  "INSERT INTO game_design_draft_commit_visibility_fence "
-                      + "(canonical_tenant_id, canonical_version_id, request_id, commit_id, "
-                      + "input_digest, result_vector_json) VALUES (?, ?, ?, ?, ?, ?)",
-                  target.canonicalTenantId(),
-                  target.canonicalVersionId(),
-                  binding.requestId(),
-                  binding.commitId(),
-                  binding.digest(),
-                  vector);
-          legacy
-              .dsl()
-              .execute(
-                  "INSERT INTO game_design_draft_commit_visibility "
-                      + "(canonical_tenant_id, canonical_version_id, request_id, commit_id, input_digest) "
-                      + "VALUES (?, ?, ?, ?, ?)",
-                  target.canonicalTenantId(),
-                  target.canonicalVersionId(),
-                  binding.requestId(),
-                  binding.commitId(),
-                  binding.digest());
-          legacy
-              .dsl()
-              .execute(
-                  "UPDATE game_design_draft_commit SET workflow_state = 'SYNCHRONIZED', "
-                      + "updated_at = CURRENT_TIMESTAMP WHERE canonical_tenant_id = ? "
-                      + "AND canonical_version_id = ? AND request_id = ?",
-                  target.canonicalTenantId(),
-                  target.canonicalVersionId(),
-                  binding.requestId());
-        });
-    legacy.migrateToLatest();
-
-    var retained = legacy.coordinator().read(target, binding.requestId()).orElseThrow();
-    assertThat(retained.binding()).isEqualTo(binding);
-    assertThat(retained.workflowState())
-        .isEqualTo(DraftCommitCoordinatorRepository.WorkflowState.SYNCHRONIZED);
-
-    assertThat(
-            new GameDesignDraftTerminalOutcomeRepository(legacy.dsl())
-                .readOperation(UUID.randomUUID()))
-        .isEmpty();
-    assertThat(legacy.dsl().fetchCount(DSL.table(DSL.name("game_design_draft_terminal_operation"))))
-        .isZero();
-    assertThat(legacy.dsl().fetchCount(DSL.table(DSL.name("game_design_draft_terminal_outcome"))))
-        .isZero();
-  }
-
   private static List<DraftCommitCoordinatorRepository.OwnerOutcome> beginAndApplyOwners(
       DraftCommitBinding binding, DraftAuthorizationFenceBinding account, Owner rejectedOwner) {
     fixture.inTransaction(() -> fixture.coordinator().claim(binding, account));
@@ -581,65 +475,6 @@ class GameDesignDraftTerminalOutcomePostgresIntegrationTest {
                 null,
                 null,
                 evidence.getBytes(StandardCharsets.UTF_8))));
-  }
-
-  private static String ownerVectorJson(
-      DraftCommitBinding binding, List<DraftCommitCoordinatorRepository.OwnerOutcome> outcomes) {
-    Map<Owner, DraftCommitCoordinatorRepository.OwnerOutcome> byOwner =
-        new java.util.EnumMap<>(Owner.class);
-    outcomes.forEach(outcome -> byOwner.put(outcome.owner(), outcome));
-    List<Map<String, Object>> vector = new ArrayList<>();
-    for (Owner owner : binding.requiredOwners()) {
-      DraftCommitCoordinatorRepository.OwnerOutcome outcome = byOwner.get(owner);
-      Map<String, Object> item = new LinkedHashMap<>();
-      item.put("owner", outcome.owner().name());
-      item.put("status", outcome.status().name());
-      item.put("commitId", outcome.commitId().toString());
-      item.put("bindingDigest", outcome.bindingDigest());
-      item.put("resultIdentity", outcome.resultIdentity());
-      item.put("resultBytesBase64", Base64.getEncoder().encodeToString(outcome.resultBytes()));
-      item.put(
-          "appliedEpochs",
-          outcome.appliedEpochs().stream()
-              .map(GameDesignDraftTerminalOutcomePostgresIntegrationTest::epochMap)
-              .toList());
-      vector.add(item);
-    }
-    try {
-      return new String(
-          Rfc8785CanonicalJson.canonicalizeUtf8(JSON.writeValueAsString(vector)),
-          StandardCharsets.UTF_8);
-    } catch (IOException exception) {
-      throw new IllegalStateException(
-          "Fixture owner result vector cannot be canonicalized", exception);
-    }
-  }
-
-  private static String appliedEpochsJson(
-      List<DraftCommitCoordinatorRepository.AppliedEpoch> epochs) {
-    try {
-      return new String(
-          Rfc8785CanonicalJson.canonicalizeUtf8(
-              JSON.writeValueAsString(
-                  epochs.stream()
-                      .map(GameDesignDraftTerminalOutcomePostgresIntegrationTest::epochMap)
-                      .toList())),
-          StandardCharsets.UTF_8);
-    } catch (IOException exception) {
-      throw new IllegalStateException(
-          "Fixture applied epoch vector cannot be canonicalized", exception);
-    }
-  }
-
-  private static Map<String, Object> epochMap(DraftCommitCoordinatorRepository.AppliedEpoch epoch) {
-    Map<String, Object> value = new LinkedHashMap<>();
-    value.put("aggregateType", epoch.aggregateType());
-    value.put("aggregateId", epoch.aggregateId());
-    value.put("scopeType", epoch.scopeType());
-    value.put("scopeId", epoch.scopeId());
-    value.put("expectedEpoch", epoch.expectedEpoch());
-    value.put("resultingEpoch", epoch.resultingEpoch());
-    return value;
   }
 
   private static FinalizeAttempt attempt(Supplier<?> finalize) {

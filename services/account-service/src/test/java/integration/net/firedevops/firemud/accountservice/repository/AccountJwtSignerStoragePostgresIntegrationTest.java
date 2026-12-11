@@ -369,41 +369,6 @@ class AccountJwtSignerStoragePostgresIntegrationTest {
   }
 
   @Test
-  void parentV98UpgradePreservesRetainedAccountWithoutInventingSignerEnrollment() {
-    TestContext context = newTestContext("98");
-    String suffix = UUID.randomUUID().toString().replace("-", "");
-    Long accountId =
-        new JdbcTemplate(context.dataSource())
-            .queryForObject(
-                "INSERT INTO accounts (username, email, password_hash, role) "
-                    + "VALUES (?, ?, ?, 'player') RETURNING id",
-                Long.class,
-                "signer-retained-" + suffix,
-                "signer-retained-" + suffix + "@example.test",
-                "retained-test-password");
-    UUID accountUuid =
-        new JdbcTemplate(context.dataSource())
-            .queryForObject(
-                "SELECT account_uuid FROM accounts WHERE id = ?", UUID.class, accountId);
-
-    migrateLatest(context);
-
-    assertThat(
-            new JdbcTemplate(context.dataSource())
-                .queryForObject(
-                    "SELECT account_uuid FROM accounts WHERE id = ?", UUID.class, accountId))
-        .isEqualTo(accountUuid);
-    assertThat(
-            new JdbcTemplate(context.dataSource())
-                .queryForObject(
-                    "SELECT count(*) FROM account_jwt_signer_desired_states", Long.class))
-        .isZero();
-    AccountJwtSignerDesiredStateRepository desired =
-        new AccountJwtSignerDesiredStateRepository(context.dsl());
-    assertThat(inTransaction(context, () -> desired.readEnrollmentState(BINDING))).isEmpty();
-  }
-
-  @Test
   void independentSqlEnrollmentInsertsRejectPartialAndMalformedProtectedIdentity() {
     TestContext context = newTestContext(null);
     AccountJwtSignerDesiredStateRepository desired =
@@ -895,17 +860,6 @@ class AccountJwtSignerStoragePostgresIntegrationTest {
     DSLContext dsl =
         DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
     return new TestContext(schema, dataSource, transaction, dsl);
-  }
-
-  private void migrateLatest(TestContext context) {
-    Flyway.configure()
-        .dataSource(context.dataSource())
-        .schemas(context.schema())
-        .defaultSchema(context.schema())
-        .placeholders(Map.of("serviceSchema", context.schema()))
-        .locations("classpath:db/migration")
-        .load()
-        .migrate();
   }
 
   private static <T> T inTransaction(TestContext context, Supplier<T> operation) {

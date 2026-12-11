@@ -14,10 +14,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
-import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
-import javax.sql.DataSource;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.Observation;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecyclePolicy;
@@ -28,10 +26,8 @@ import net.firedevops.firemud.accountservice.repository.AccountHostingSubscripti
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ReconciliationLimits;
 import net.firedevops.firemud.accountservice.repository.AccountSubscriptionIntentRepository.FenceRejectedException;
 import net.firedevops.firemud.accountservice.repository.StripeEventInboxRepository;
-import org.flywaydb.core.Flyway;
-import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -39,18 +35,9 @@ import org.mockito.ArgumentCaptor;
 import org.postgresql.util.PSQLException;
 
 class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
-  private static final AccountPostgresIntegrationFixture POSTGRES =
-      new AccountPostgresIntegrationFixture();
-
-  @BeforeAll
-  static void startPostgres() {
-    POSTGRES.start();
-  }
-
-  @AfterAll
-  static void stopPostgres() {
-    POSTGRES.stop();
-  }
+  @RegisterExtension
+  final AccountPostgresIntegrationFixture.ForkDatabaseCases databases =
+      new AccountPostgresIntegrationFixture.ForkDatabaseCases();
 
   @Test
   void awaitingPaymentWithoutInvoiceRollsBack() {
@@ -521,7 +508,7 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
 
   @Test
   void committedCheckoutAllowsLaterWalletRefresh(@TempDir Path custodyRoot) {
-    var source = newSchema();
+    var source = databases.checkout();
     var fixture = CanonicalHostingSubscriptionTestFixture.create(source);
     var lifecycle = spy(fixture.lifecycleRepository());
     var checkout =
@@ -1241,26 +1228,12 @@ class AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest {
             """);
   }
 
-  private static CanonicalHostingSubscriptionTestFixture.Fixture fixture() {
-    return CanonicalHostingSubscriptionTestFixture.create(newSchema());
+  private CanonicalHostingSubscriptionTestFixture.Fixture fixture() {
+    return CanonicalHostingSubscriptionTestFixture.create(databases.checkout());
   }
 
-  private static CanonicalHostingSubscriptionTestFixture.Fixture fixture(Path custodyRoot) {
-    return CanonicalHostingSubscriptionTestFixture.create(newSchema())
+  private CanonicalHostingSubscriptionTestFixture.Fixture fixture(Path custodyRoot) {
+    return CanonicalHostingSubscriptionTestFixture.create(databases.checkout())
         .withCheckoutDirectory(custodyRoot);
-  }
-
-  private static DataSource newSchema() {
-    String schema = "first_invoice_custody_" + UUID.randomUUID().toString().replace("-", "");
-    var source = POSTGRES.dataSource(schema);
-    Flyway.configure()
-        .dataSource(source)
-        .schemas(schema)
-        .defaultSchema(schema)
-        .placeholders(Map.of("serviceSchema", schema))
-        .locations("classpath:db/migration", "classpath:db/migration/saga")
-        .load()
-        .migrate();
-    return source;
   }
 }

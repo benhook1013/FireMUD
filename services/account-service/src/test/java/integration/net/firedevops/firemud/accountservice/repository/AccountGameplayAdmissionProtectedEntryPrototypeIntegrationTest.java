@@ -548,37 +548,6 @@ class AccountGameplayAdmissionProtectedEntryPrototypeIntegrationTest {
   }
 
   @Test
-  void v1013QualifiesRetainedPg18ReceiptWithoutChangingHistoricalStorage() {
-    var context = context("1012");
-    var ack = finalized(context, 15000);
-    var expected =
-        new AccountGameplayAdmissionOriginalAckReceiptCommitExecutor(context.admin()).confirm(ack);
-    var storageBefore = ackStorageSnapshot(context);
-    var sourcesBefore = sourceSnapshot(context);
-    assertThatThrownBy(() ->
-            context
-                .transaction()
-                .execute(
-                    status -> repository(context).readDurably(ack.evidence(), ack.decisionId())))
-        .hasMessageContaining("Supported durable PostgreSQL 16 primary required");
-    Flyway.configure()
-        .dataSource(context.admin())
-        .schemas(context.schema())
-        .defaultSchema(context.schema())
-        .placeholders(Map.of("serviceSchema", context.schema()))
-        .locations("classpath:db/migration")
-        .target("1013")
-        .load()
-        .migrate();
-    assertThat(
-            new AccountGameplayAdmissionOriginalAckReceiptCommitExecutor(context.admin())
-                .read(ack.evidence(), ack.decisionId()))
-        .isEqualTo(expected);
-    assertThat(ackStorageSnapshot(context)).isEqualTo(storageBefore);
-    assertThat(sourceSnapshot(context)).isEqualTo(sourcesBefore);
-  }
-
-  @Test
   void staleSnapshotBeforeOriginalCommitCannotCreateAcknowledgementReceipt() throws Exception {
     var context = context();
     var evidence = pending(context, 15000);

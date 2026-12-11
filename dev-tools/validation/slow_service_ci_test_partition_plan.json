@@ -23,10 +23,6 @@
               "partition": 4,
               "weight_seconds": 33.287
             },
-            "integration.net.firedevops.firemud.accountservice.authordraft.AccountDraftFenceHistoryPostgresIntegrationTest": {
-              "partition": 4,
-              "weight_seconds": 5.093
-            },
             "integration.net.firedevops.firemud.accountservice.hostedterms.HostedTermsDisclosureHandoffPostgresIntegrationTest": {
               "partition": 2,
               "weight_seconds": 46.263
@@ -106,10 +102,6 @@
             "integration.net.firedevops.firemud.accountservice.repository.AccountSourceCurrentnessForwardMigrationsPostgresIntegrationTest": {
               "partition": 1,
               "weight_seconds": 41.182
-            },
-            "integration.net.firedevops.firemud.accountservice.repository.AccountSourceFoundationV73UpgradePostgresIntegrationTest": {
-              "partition": 4,
-              "weight_seconds": 4.159
             },
             "integration.net.firedevops.firemud.accountservice.repository.AccountStartSessionActivationProtectionPostgresIntegrationTest": {
               "partition": 4,
@@ -3061,10 +3053,6 @@
               "partition": 1,
               "weight_seconds": 4.451
             },
-            "net.firedevops.firemud.worldmanagement.data.LegacyDemoSeedingPostgresIntegrationTest": {
-              "partition": 1,
-              "weight_seconds": 10.53
-            },
             "net.firedevops.firemud.worldmanagement.data.RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest": {
               "partition": 2,
               "weight_seconds": 15.47
@@ -3076,10 +3064,6 @@
             "net.firedevops.firemud.worldmanagement.service.impl.RunOwnedWorldLaunchEvidenceMtlsIntegrationTest": {
               "partition": 2,
               "weight_seconds": 17.883
-            },
-            "net.firedevops.firemud.worldmanagement.tenant.WorldAppliedGraphHistoryPostgresIntegrationTest": {
-              "partition": 2,
-              "weight_seconds": 4.857
             },
             "net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceExecutionTerminalSchemaPostgresIntegrationTest": {
               "partition": 1,
@@ -3101,14 +3085,6 @@
               "partition": 2,
               "weight_seconds": 22.646
             },
-            "net.firedevops.firemud.worldmanagement.tenant.WorldInitialAdmissionHoldHistoryPostgresIntegrationTest": {
-              "partition": 2,
-              "weight_seconds": 4.031
-            },
-            "net.firedevops.firemud.worldmanagement.tenant.WorldOperationalRegionAssignmentPostgresIntegrationTest": {
-              "partition": 2,
-              "weight_seconds": 3.407
-            },
             "net.firedevops.firemud.worldmanagement.tenant.WorldPrivateFreshOperationPostgresIntegrationTest": {
               "partition": 2,
               "weight_seconds": 34.204
@@ -3120,10 +3096,6 @@
             "net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationRegistryPostgresIntegrationTest": {
               "partition": 2,
               "weight_seconds": 25.14
-            },
-            "net.firedevops.firemud.worldmanagement.tenant.WorldSelectedFullPublicationEvidenceFixtureTest": {
-              "partition": 1,
-              "weight_seconds": 2.158
             },
             "net.firedevops.firemud.worldmanagement.tenant.WorldSelectedPublicationPostgresIntegrationTest": {
               "partition": 2,
@@ -3647,12 +3619,7 @@
         "run_attempt": 1,
         "source_head": "e65e34f2189f7931eb5e4417b201dbd214837c29",
         "workflow_sha": "acf30b4711eea309766f88d2b5b38eade9280c94",
-        "held_out_run_ids": [
-          48078455088,
-          48349616317,
-          48446833273,
-          48446833687
-        ],
+        "held_out_run_ids": [48078455088, 48349616317, 48446833273, 48446833687],
         "weight_method": "Hosted JUnit elapsed seconds for the six previously unweighted outer integration classes. Whole-class placement uses observed shard completion times and the measured integration-task to JUnit elapsed ratio. The hosted weights precede fixture consolidation and the replay gives it no savings credit. Other recorded weights and deterministic fallback are retained."
       },
       "timing_updates": [

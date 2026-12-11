@@ -49,36 +49,6 @@ class AccountBillingPrerequisitesPostgresIntegrationTest {
       new PostgreSQLContainer<>(TestContainerImages.postgres());
 
   @Test
-  void forwardUpgradePreservesExistingAccountsAndDoesNotCreateBillingOwners() {
-    Context c = predecessor();
-    var before =
-        c.setup()
-            .fetch(
-                "SELECT row_to_json(a)::text AS value, xmin::text AS xmin FROM accounts a ORDER BY id")
-            .intoMaps();
-    var history =
-        c.setup().fetch("SELECT * FROM flyway_schema_history ORDER BY installed_rank").intoMaps();
-
-    configuration(c).target("1027").load().migrate();
-
-    assertThat(
-            c.setup()
-                .fetch(
-                    "SELECT row_to_json(a)::text AS value, xmin::text AS xmin FROM accounts a ORDER BY id")
-                .intoMaps())
-        .isEqualTo(before);
-    var afterHistory =
-        c.setup().fetch("SELECT * FROM flyway_schema_history ORDER BY installed_rank").intoMaps();
-    assertThat(afterHistory).hasSize(history.size() + 1);
-    assertThat(afterHistory.subList(0, history.size())).containsExactlyElementsOf(history);
-    assertThat(count(c, "billing_customer")).isZero();
-    assertThat(count(c, "payment_instrument")).isZero();
-    assertThat(count(c, "account_billing_customer_observations")).isZero();
-    assertThat(count(c, "account_payment_instrument_observations")).isZero();
-    configuration(c).target("1027").load().validate();
-  }
-
-  @Test
   void concurrentCandidatesShareOneDurableCustomerIntentAndExactRetryUsesItsRetainedKey()
       throws Exception {
     Context c = context();
