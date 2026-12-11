@@ -1019,7 +1019,8 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           .when(payments)
           .requireReauthenticationEligible(
               new AccountHostingFirstInvoicePaymentRepository.ReauthenticationOwnerBinding(
-                  invoice, rowVersion, null, 0, null), invoice.ownerAccountId());
+                  invoice, rowVersion, null, 0, null),
+              invoice.ownerAccountId());
     }
     UUID evidenceRequestId = UUID.fromString("00000000-0000-0000-0000-000000000001");
     UUID original = UUID.fromString("00000000-0000-0000-0000-000000000002");
@@ -1098,8 +1099,9 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             billingContext);
     verify(payments, org.mockito.Mockito.times(exactReplay ? 0 : 1))
         .requireReauthenticationEligible(
-              new AccountHostingFirstInvoicePaymentRepository.ReauthenticationOwnerBinding(
-                  invoice, rowVersion, null, 0, null), invoice.ownerAccountId());
+            new AccountHostingFirstInvoicePaymentRepository.ReauthenticationOwnerBinding(
+                invoice, rowVersion, null, 0, null),
+            invoice.ownerAccountId());
     verify(provider, never()).confirm(any(), any(), any());
   }
 

@@ -934,5 +934,6 @@ public final class AccountHostingFirstInvoicePaymentService {
   }
 
   private record OwnerReauthenticationSnapshot(
-      UUID accountId, AccountHostingFirstInvoicePaymentRepository.ReauthenticationOwnerBinding binding) {}
+      UUID accountId,
+      AccountHostingFirstInvoicePaymentRepository.ReauthenticationOwnerBinding binding) {}
 }

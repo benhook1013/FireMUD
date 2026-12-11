@@ -867,21 +867,32 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
             f.invoice.subscriptionId(),
             f.invoice.creationRequestId());
 
-    var binding = new AccountSubscriptionIntentRepository.CheckoutBinding(
-        mock(AccountSubscriptionCurrentRecord.class), 3L, AccountPaymentInstrumentRecord.State.ATTACHABLE);
-    var changed = new AccountSubscriptionIntentRepository.CheckoutBinding(
-        binding.subscription(), 4L, AccountPaymentInstrumentRecord.State.UNAVAILABLE);
+    var binding =
+        new AccountSubscriptionIntentRepository.CheckoutBinding(
+            mock(AccountSubscriptionCurrentRecord.class),
+            3L,
+            AccountPaymentInstrumentRecord.State.ATTACHABLE);
+    var changed =
+        new AccountSubscriptionIntentRepository.CheckoutBinding(
+            binding.subscription(), 4L, AccountPaymentInstrumentRecord.State.UNAVAILABLE);
     when(f.intents.observeCheckoutBinding(f.invoice.creationRequestId(), 3L)).thenReturn(binding);
     when(f.intents.lockForFreshCheckoutProof(f.invoice.creationRequestId(), 3L))
         .thenReturn(changed, binding, binding, binding);
-    var observed = f.repository.readReauthenticationOwnerBinding(
-        f.invoice.subscriptionId(), f.invoice.ownerAccountId());
+    var observed =
+        f.repository.readReauthenticationOwnerBinding(
+            f.invoice.subscriptionId(), f.invoice.ownerAccountId());
     verify(f.intents, never()).lockForLifecycle(any(), org.mockito.ArgumentMatchers.anyLong());
-    verify(f.intents, never()).lockForFreshCheckoutProof(any(), org.mockito.ArgumentMatchers.anyLong());
-    assertThatThrownBy(() -> f.repository.requireReauthenticationEligible(observed, f.invoice.ownerAccountId()))
-        .isExactlyInstanceOf(AccountHostingFirstInvoicePaymentRepository.FreshReauthenticationInvoiceBusy.class);
-    verify(f.dsl, never()).fetchSingle("SELECT account_try_lock_first_invoice_intent(?, ?)",
-        f.invoice.paymentIntentId(), f.invoice.livemode());
+    verify(f.intents, never())
+        .lockForFreshCheckoutProof(any(), org.mockito.ArgumentMatchers.anyLong());
+    assertThatThrownBy(() ->
+            f.repository.requireReauthenticationEligible(observed, f.invoice.ownerAccountId()))
+        .isExactlyInstanceOf(
+            AccountHostingFirstInvoicePaymentRepository.FreshReauthenticationInvoiceBusy.class);
+    verify(f.dsl, never())
+        .fetchSingle(
+            "SELECT account_try_lock_first_invoice_intent(?, ?)",
+            f.invoice.paymentIntentId(),
+            f.invoice.livemode());
 
     var intentLock = mock(Record.class);
     when(intentLock.get(0, Boolean.class)).thenReturn(false, true);

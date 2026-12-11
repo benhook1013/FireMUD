@@ -335,8 +335,9 @@ public final class AccountHostingFirstInvoicePaymentRepository {
       UUID subscriptionId, UUID actor) {
     var owner = readOwnerInvoice(subscriptionId, actor);
     if (owner == null) throw refused();
-    return checkoutBinding(owner, intents.observeCheckoutBinding(
-        owner.invoice().creationRequestId(), owner.rowVersion()));
+    return checkoutBinding(
+        owner,
+        intents.observeCheckoutBinding(owner.invoice().creationRequestId(), owner.rowVersion()));
   }
 
   public record ReauthenticationOwnerBinding(
@@ -351,8 +352,11 @@ public final class AccountHostingFirstInvoicePaymentRepository {
   private static ReauthenticationOwnerBinding checkoutBinding(
       OwnerInvoice observed, AccountSubscriptionIntentRepository.CheckoutBinding binding) {
     return new ReauthenticationOwnerBinding(
-        observed.invoice(), observed.rowVersion(), binding.subscription().owner(),
-        binding.instrumentVersion(), binding.instrumentState());
+        observed.invoice(),
+        observed.rowVersion(),
+        binding.subscription().owner(),
+        binding.instrumentVersion(),
+        binding.instrumentState());
   }
 
   private OwnerInvoice readOwnerInvoice(UUID subscriptionId, UUID actor) {
@@ -374,13 +378,16 @@ public final class AccountHostingFirstInvoicePaymentRepository {
     transaction();
     Objects.requireNonNull(observed);
     var owner = readOwnerInvoice(observed.invoice().subscriptionId(), actor);
-    if (owner == null || owner.rowVersion() != observed.rowVersion()
+    if (owner == null
+        || owner.rowVersion() != observed.rowVersion()
         || !owner.invoice().equals(observed.invoice())) {
       throw new FreshReauthenticationInvoiceBusy();
     }
     AccountSubscriptionIntentRepository.CheckoutBinding locked;
     try {
-      locked = intents.lockForFreshCheckoutProof(owner.invoice().creationRequestId(), owner.rowVersion());
+      locked =
+          intents.lockForFreshCheckoutProof(
+              owner.invoice().creationRequestId(), owner.rowVersion());
     } catch (AccountSubscriptionIntentRepository.FenceRejectedException changed) {
       throw new FreshReauthenticationInvoiceBusy();
     }

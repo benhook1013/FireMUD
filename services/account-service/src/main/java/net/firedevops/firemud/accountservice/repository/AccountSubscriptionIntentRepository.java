@@ -217,14 +217,14 @@ public final class AccountSubscriptionIntentRepository {
 
   /** The same binding observations, without taking wallet or lifecycle row locks. */
   CheckoutBinding observeCheckoutBinding(UUID requestId, long expectedRowVersion) {
-    return checkoutBinding(requestId, expectedRowVersion, true, true,
-        InstrumentRequirement.RETAINED, false, true);
+    return checkoutBinding(
+        requestId, expectedRowVersion, true, true, InstrumentRequirement.RETAINED, false, true);
   }
 
   /** Same lifecycle binding and order; only the fresh checkout instrument read is nonblocking. */
   CheckoutBinding lockForFreshCheckoutProof(UUID requestId, long expectedRowVersion) {
-    return checkoutBinding(requestId, expectedRowVersion, true, true,
-        InstrumentRequirement.RETAINED, true, false);
+    return checkoutBinding(
+        requestId, expectedRowVersion, true, true, InstrumentRequirement.RETAINED, true, false);
   }
 
   record CheckoutBinding(
@@ -268,7 +268,15 @@ public final class AccountSubscriptionIntentRepository {
       boolean allowProvisioning,
       boolean lifecycle,
       InstrumentRequirement instrumentRequirement) {
-    return checkoutBinding(requestId, expectedRowVersion, allowProvisioning, lifecycle, instrumentRequirement, false, false).subscription();
+    return checkoutBinding(
+            requestId,
+            expectedRowVersion,
+            allowProvisioning,
+            lifecycle,
+            instrumentRequirement,
+            false,
+            false)
+        .subscription();
   }
 
   private CheckoutBinding checkoutBinding(
@@ -289,12 +297,13 @@ public final class AccountSubscriptionIntentRepository {
             .orElseThrow(() -> new ConflictException("Subscription create is absent"));
     var instrument =
         (advisory
-                ? instruments.findByOwner(original.owner().accountUuid(), original.paymentInstrumentId())
-                : freshCheckoutProof
-                ? instruments.findForFreshCheckoutProof(
+                ? instruments.findByOwner(
                     original.owner().accountUuid(), original.paymentInstrumentId())
-                : instruments.findByOwnerForUpdate(
-                    original.owner().accountUuid(), original.paymentInstrumentId()))
+                : freshCheckoutProof
+                    ? instruments.findForFreshCheckoutProof(
+                        original.owner().accountUuid(), original.paymentInstrumentId())
+                    : instruments.findByOwnerForUpdate(
+                        original.owner().accountUuid(), original.paymentInstrumentId()))
             .orElseThrow(() -> new FenceRejectedException("Reserved instrument owner is absent"));
     checkOwner(original.tenantId(), original.owner(), !advisory);
     var current =
@@ -334,7 +343,7 @@ public final class AccountSubscriptionIntentRepository {
         dsl.fetchOne(
             "SELECT r.* FROM subscription_instrument_reservations r "
                 + "JOIN subscription_create_outbox o USING (request_id, subscription_id) WHERE r.request_id = ?"
-                    + (advisory ? "" : " FOR UPDATE OF r"),
+                + (advisory ? "" : " FOR UPDATE OF r"),
             requestId);
     if (hold == null
         || (hold.get("released_at") != null
@@ -452,7 +461,8 @@ public final class AccountSubscriptionIntentRepository {
   private Optional<AccountSubscriptionCurrentRecord> current(UUID tenantId, boolean lock) {
     Record row =
         dsl.fetchOne(
-            CURRENT_SELECT + "WHERE s.tenant_id = ? AND s.superseded_at IS NULL"
+            CURRENT_SELECT
+                + "WHERE s.tenant_id = ? AND s.superseded_at IS NULL"
                 + (lock ? " FOR UPDATE OF s" : ""),
             tenantId);
     return row == null ? Optional.empty() : Optional.of(current(row));
