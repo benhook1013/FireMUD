@@ -133,6 +133,7 @@ class AccountCredentialAbuseRedisStoreTest {
     assertThat(fixture.calls)
         .containsExactly("WHOAMI", "LOAD", "EVAL:ADMIT", "LOAD", "EVAL:READ", "EVAL:READ");
     assertThat(store.recordFailure(fixture.policy, fixture.buckets, fixture.now)).isTrue();
+    assertThat(fixture.calls).hasSize(12);
     assertThat(fixture.calls.subList(6, 12))
         .containsExactly("WHOAMI", "LOAD", "EVAL:FAIL", "LOAD", "EVAL:FAIL", "EVAL:FAIL");
     assertThat(fixture.asyncAccesses.get()).isEqualTo(2);

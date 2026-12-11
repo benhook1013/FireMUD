@@ -130,6 +130,7 @@ class AccountCredentialAbuseRedisIntegrationTest {
       Instant sample = redisNow(inspector);
       if (Math.floorDiv(sample.toEpochMilli(), windowMillis) != window) return false;
       if (i == 24) {
+        assertThat(inspector.sync().dbsize()).isEqualTo(policy.maximumActiveSubjects());
         var pressure = inspector.sync().keys(pressurePattern);
         assertThat(pressure).hasSize(1);
         assertThat(inspector.sync().del(pressure.toArray(byte[][]::new))).isEqualTo(1);
@@ -143,6 +144,7 @@ class AccountCredentialAbuseRedisIntegrationTest {
                     .outcome())
             .isEqualTo(Outcome.ADMITTED);
         assertThat(inspector.sync().keys(pressurePattern)).hasSize(1);
+        assertThat(inspector.sync().dbsize()).isEqualTo(policy.maximumActiveSubjects());
         sample = redisNow(inspector);
         if (Math.floorDiv(sample.toEpochMilli(), windowMillis) != window) return false;
       }
@@ -151,7 +153,13 @@ class AccountCredentialAbuseRedisIntegrationTest {
         service.admit(source("192.0.2." + (i + 1)), "candidate" + i + "@example.test");
       } else {
         int n = i - 24;
-        service.admit(source("198.51.100." + (n + 1)), "new" + n + "@example.test");
+        var outcome = service.admit(source("198.51.100." + (n + 1)), "new" + n + "@example.test");
+        if (n == 0) {
+          if (Math.floorDiv(redisNow(inspector).toEpochMilli(), windowMillis) != window)
+            return false;
+          assertThat(outcome.outcome()).isEqualTo(Outcome.UNAVAILABLE);
+          assertThat(inspector.sync().dbsize()).isEqualTo(policy.maximumActiveSubjects());
+        }
       }
       assertEnvelope(inspector, policy);
     }
