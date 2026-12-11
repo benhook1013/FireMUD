@@ -1224,9 +1224,9 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
     when(f.evidence.issuedAt()).thenReturn(RenewalFixture.NOW.minusSeconds(115));
     assertThatThrownBy(f::renew).isInstanceOf(IllegalStateException.class);
     when(f.evidence.issuedAt()).thenReturn(RenewalFixture.NOW);
-    3L = 4;
+    f.currentRowVersion = 4;
     assertThatThrownBy(f::renew).isInstanceOf(IllegalStateException.class);
-    3L = 3;
+    f.currentRowVersion = 3;
     f.latestVersion = 2;
     assertThatThrownBy(f::renew).isInstanceOf(IllegalStateException.class);
     assertThat(f.authorizations).isEmpty();
@@ -1295,7 +1295,7 @@ class AccountHostingFirstInvoicePaymentRepositoryTest {
                 f.invoice.ownerAccountId(),
                 f.originalId,
                 f.invoice.subscriptionId(),
-                3L,
+                f.currentRowVersion,
                 f.invoice.digest(),
                 f.evidence))
         .isExactlyInstanceOf(AccountHostingFirstInvoicePaymentRepository.BillingTimeExpired.class);
