@@ -351,27 +351,37 @@ public final class StripeHostingFirstInvoicePaymentClient {
       }
       intent = stripe.paymentIntents().confirm(intent.getId(), params, confirmOptions);
     }
-    validateIntent(
-        intent,
-        dispatch.invoice().providerCustomerId(),
-        dispatch.invoice().providerPaymentMethodId(),
-        dispatch.invoice().livemode(),
-        false);
-    require(
-        dispatch.invoice().paymentIntentId().equals(intent.getId())
-            && Long.valueOf(dispatch.invoice().amount()).equals(intent.getAmount())
-            && dispatch.invoice().currency().equals(intent.getCurrency()));
-    Instant observedAt = clock.instant();
-    if (!observedAt.isBefore(dispatch.validUntil())
-        || (bearerExpiresAt != null && !observedAt.isBefore(bearerExpiresAt))) {
-      // A bound provider result exists; let the service prioritize bearer expiry
-      // without creating a no-send witness or replaying confirmation.
-      throw new ProviderResultExpired();
+    try {
+      validateIntent(
+          intent,
+          dispatch.invoice().providerCustomerId(),
+          dispatch.invoice().providerPaymentMethodId(),
+          dispatch.invoice().livemode(),
+          false);
+      require(
+          dispatch.invoice().paymentIntentId().equals(intent.getId())
+              && Long.valueOf(dispatch.invoice().amount()).equals(intent.getAmount())
+              && dispatch.invoice().currency().equals(intent.getCurrency()));
+      Instant observedAt = clock.instant();
+      if (!observedAt.isBefore(dispatch.validUntil())
+          || (bearerExpiresAt != null && !observedAt.isBefore(bearerExpiresAt))) {
+        // A bound provider result exists; let the service prioritize bearer expiry
+        // without creating a no-send witness or replaying confirmation.
+        throw new ProviderResultExpired();
+      }
+      boolean requiresAction = "requires_action".equals(intent.getStatus());
+      String secret = requiresAction ? intent.getClientSecret() : null;
+      require(!requiresAction || (secret != null && secret.startsWith(intent.getId() + "_secret_")));
+      return new Handoff(intent.getStatus(), secret);
+    } catch (ProviderEvidenceRefused refused) {
+      // A typed binding refusal from a returned POST is not evidence that no command ran.
+      if (bearerExpiresAt != null && !clock.instant().isBefore(bearerExpiresAt)) {
+        var expired = new ProviderResultExpired();
+        expired.initCause(refused);
+        throw expired;
+      }
+      throw refused;
     }
-    boolean requiresAction = "requires_action".equals(intent.getStatus());
-    String secret = requiresAction ? intent.getClientSecret() : null;
-    require(!requiresAction || (secret != null && secret.startsWith(intent.getId() + "_secret_")));
-    return new Handoff(intent.getStatus(), secret);
   }
 
   private InvoiceRead readInvoice(
