@@ -77,7 +77,7 @@ Merge authority:
 ## Branch And PR Hygiene
 
 - Open or update a PR when a branch reaches a coherent checkpoint so CI can run. PRs target `develop` unless stacked. Use draft only for unfinished work, never to wait for CI. Do not open placeholder PRs.
-- Add every PR you open to the FireController queue when it opens, drafts included (not Renovate or throwaway proof PRs).
+- Add every PR you open to the FireController queue when it opens, drafts included (not Renovate or throwaway proof PRs). Enqueue tiny docs-only PRs with review closed.
 - Every PR body, draft included, follows the [PR template](../../.github/pull_request_template.md) headings. The [PR LOC Report](../../.github/workflows/pr-loc-report.yml) workflow owns the generated LOC section: keep the `firemud:cloc-report` marker block intact, never write counts by hand, and avoid needless body or title edits, since each human or agent edit starts metadata-only gate runs. The section is informational, not a readiness gate. If it is stale, re-run LOC from the latest non-metadata `CI — Validation` run on the current head and base once no Hosted review is active. When its source comparison is stale, run substantive Validation on the current comparison first.
 - Stacked PRs are fine when the base dependency is explicit. After a parent merges, retarget the child to `develop` before rebasing or pushing it.
 - When active work moves to another worktree, report its absolute path and branch.
