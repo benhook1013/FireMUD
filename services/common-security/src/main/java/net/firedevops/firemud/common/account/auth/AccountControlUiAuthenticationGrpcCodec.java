@@ -246,7 +246,7 @@ public final class AccountControlUiAuthenticationGrpcCodec {
     int at = value.indexOf('@');
     if (at != value.lastIndexOf('@')
         || at == value.length() - 1
-        || value.chars().anyMatch(Character::isWhitespace)
+        || value.chars().anyMatch(c -> Character.isWhitespace(c) || Character.isSpaceChar(c))
         || value.chars().anyMatch(Character::isISOControl)) throw invalid();
   }
 

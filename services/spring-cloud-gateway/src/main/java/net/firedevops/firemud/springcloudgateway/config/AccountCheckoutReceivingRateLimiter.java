@@ -32,10 +32,12 @@ final class AccountCheckoutReceivingRateLimiter
     this.script = Objects.requireNonNull(script);
     this.configuration = Objects.requireNonNull(configuration);
     // Retain the installed Gateway's token-bucket configuration constraints as well as its script.
-    new RedisRateLimiter.Config()
-        .setReplenishRate(configuration.replenishRate())
-        .setBurstCapacity(configuration.burstCapacity())
-        .setRequestedTokens(configuration.requestedTokens());
+    var gatewayConfiguration =
+        new RedisRateLimiter.Config().setReplenishRate(configuration.replenishRate());
+    if (configuration.explicitBurstCapacity()) {
+      gatewayConfiguration.setBurstCapacity(configuration.burstCapacity());
+    }
+    gatewayConfiguration.setRequestedTokens(configuration.requestedTokens());
     this.arguments =
         List.of(
             Integer.toString(configuration.replenishRate()),
