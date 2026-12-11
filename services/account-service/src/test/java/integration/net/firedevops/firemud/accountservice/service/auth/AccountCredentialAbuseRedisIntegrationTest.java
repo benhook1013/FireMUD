@@ -83,7 +83,7 @@ class AccountCredentialAbuseRedisIntegrationTest {
   }
 
   @Test
-  void boundsActualKeysAfterPressureCounterLossAndFullReset() {
+  void boundsActualKeysAfterPressureCounterLossAndFullReset() throws InterruptedException {
     var policy = policy(4_096);
     try (var key = key();
         var connection = application.connect(ByteArrayCodec.INSTANCE);
@@ -102,7 +102,10 @@ class AccountCredentialAbuseRedisIntegrationTest {
         assertEnvelope(inspector, policy);
       }
       inspector.sync().flushdb();
-      assertThat(service.admit(source("192.0.2.1"), "fresh@example.test").outcome())
+      assertThat(
+              inActiveWindow(policy, key, connection, inspector)
+                  .admit(source("192.0.2.1"), "fresh@example.test")
+                  .outcome())
           .isEqualTo(Outcome.ADMITTED);
       assertEnvelope(inspector, policy);
     }
@@ -116,7 +119,9 @@ class AccountCredentialAbuseRedisIntegrationTest {
         var connection = application.connect(ByteArrayCodec.INSTANCE);
         var inspector = admin.connect(ByteArrayCodec.INSTANCE)) {
       var service = service(policy, key, connection);
-      var first = service.admit(source("192.0.2.1"), "player@example.test");
+      var first =
+          inActiveWindow(policy, key, connection, inspector)
+              .admit(source("192.0.2.1"), "player@example.test");
       assertThat(first.outcome()).isEqualTo(Outcome.ADMITTED);
       byte[] candidate = onlyCandidateKey(inspector);
       Long expiry = inspector.sync().pexpiretime(candidate);
@@ -187,11 +192,12 @@ class AccountCredentialAbuseRedisIntegrationTest {
       assertThat(inspector.sync().set(candidate, bytes(collided))).isEqualTo("OK");
       assertThat(inspector.sync().pexpireat(candidate, expiry)).isTrue();
       assertThat(inspector.sync().get(candidate)).isEqualTo(bytes(collided));
-      assertThat(collisionService.admit(source("192.0.2.1"), "player@example.test").outcome())
+      Instant retryAt = redisNow(inspector);
+      assertSameWindow(sample, retryAt, policy);
+      var sameWindowRetry = atSample(policy, key, connection, retryAt);
+      assertThat(sameWindowRetry.admit(source("192.0.2.1"), "player@example.test").outcome())
           .isEqualTo(Outcome.UNAVAILABLE);
-      long windowMillis = policy.window().toMillis();
-      assertThat(Math.floorDiv(redisNow(inspector).toEpochMilli(), windowMillis))
-          .isEqualTo(Math.floorDiv(sample.toEpochMilli(), windowMillis));
+      assertProbeStayedCurrent(retryAt, inspector, policy);
       inspector.sync().flushdb();
       configurePrincipal(inspector, false);
       var service = service(policy, key, connection);
@@ -216,7 +222,7 @@ class AccountCredentialAbuseRedisIntegrationTest {
         // a missing subject-script preflight. These are only this run-owned fixture's keys.
         var keys = new AccountCredentialAbuseSubjectKeys(policy.scope(), key);
         for (var descriptor : new AccountCredentialAbuseRedisScriptContribution().descriptors()) {
-          Instant now = Instant.now();
+          Instant now = freshWindowSample(inspector, policy);
           long window = now.toEpochMilli() / policy.window().toMillis();
           boolean pressure =
               descriptor
@@ -235,6 +241,7 @@ class AccountCredentialAbuseRedisIntegrationTest {
                   redisKey,
                   witness,
                   pressure ? "ADMIT" : "READ");
+          assertProbeStayedCurrent(now, inspector, policy);
           assertThat(result).hasSize(3);
           assertThat(new String((byte[]) result.getFirst(), StandardCharsets.US_ASCII))
               .isEqualTo("UNAVAILABLE");
@@ -243,7 +250,10 @@ class AccountCredentialAbuseRedisIntegrationTest {
           assertThat(inspector.sync().dbsize()).isZero();
         }
         configurePrincipal(inspector, true);
-        assertThat(service.admit(source("192.0.2.1"), "player@example.test").outcome())
+        assertThat(
+                inActiveWindow(policy, key, connection, inspector)
+                    .admit(source("192.0.2.1"), "player@example.test")
+                    .outcome())
             .isEqualTo(Outcome.ADMITTED);
         assertEnvelope(inspector, policy);
       }
@@ -251,13 +261,17 @@ class AccountCredentialAbuseRedisIntegrationTest {
   }
 
   @Test
-  void preservesBoundsAfterActualEvictionAndReturnsUnavailableDuringForeignPressure() {
+  void preservesBoundsAfterActualEvictionAndReturnsUnavailableDuringForeignPressure()
+      throws InterruptedException {
     var policy = policy(4_096);
     try (var key = key();
         var connection = application.connect(ByteArrayCodec.INSTANCE);
         var inspector = admin.connect(ByteArrayCodec.INSTANCE)) {
       var service = service(policy, key, connection);
-      assertThat(service.admit(source("192.0.2.1"), "player@example.test").outcome())
+      assertThat(
+              inActiveWindow(policy, key, connection, inspector)
+                  .admit(source("192.0.2.1"), "player@example.test")
+                  .outcome())
           .isEqualTo(Outcome.ADMITTED);
       long before = metric(inspector.sync().info("stats"), "evicted_keys");
       byte[] payload = new byte[64 * 1024];
@@ -272,7 +286,10 @@ class AccountCredentialAbuseRedisIntegrationTest {
       assertThat(service.admit(source("192.0.2.2"), "other@example.test").outcome())
           .isEqualTo(Outcome.UNAVAILABLE);
       inspector.sync().del(fillers.toArray(byte[][]::new));
-      assertThat(service.admit(source("192.0.2.2"), "other@example.test").outcome())
+      assertThat(
+              inActiveWindow(policy, key, connection, inspector)
+                  .admit(source("192.0.2.2"), "other@example.test")
+                  .outcome())
           .isEqualTo(Outcome.ADMITTED);
       assertEnvelope(inspector, policy);
     }
@@ -450,6 +467,42 @@ class AccountCredentialAbuseRedisIntegrationTest {
     if (cleanup) args.addCommand(CommandType.DEL);
     if (expiry) args.addCommand(CommandType.PEXPIRETIME);
     connection.sync().aclSetuser(PRINCIPAL, args);
+  }
+
+  private static AccountCredentialAbuseService inActiveWindow(
+      AccountCredentialAbusePolicy policy,
+      AccountCredentialAbuseSubjectKeys.DigestKey key,
+      StatefulRedisConnection<byte[], byte[]> connection,
+      StatefulRedisConnection<byte[], byte[]> inspector)
+      throws InterruptedException {
+    return atSample(policy, key, connection, freshWindowSample(inspector, policy));
+  }
+
+  private static AccountCredentialAbuseService atSample(
+      AccountCredentialAbusePolicy policy,
+      AccountCredentialAbuseSubjectKeys.DigestKey key,
+      StatefulRedisConnection<byte[], byte[]> connection,
+      Instant sample) {
+    return AccountCredentialAbuseConfiguration.controlled(
+        AccountCredentialAbusePolicySource.controlled(policy, key),
+        connection,
+        Clock.fixed(sample, ZoneOffset.UTC));
+  }
+
+  private static void assertSameWindow(
+      Instant sample, Instant observed, AccountCredentialAbusePolicy policy) {
+    long millis = policy.window().toMillis();
+    assertThat(Math.floorDiv(observed.toEpochMilli(), millis))
+        .isEqualTo(Math.floorDiv(sample.toEpochMilli(), millis));
+  }
+
+  private static void assertProbeStayedCurrent(
+      Instant sample,
+      StatefulRedisConnection<byte[], byte[]> inspector,
+      AccountCredentialAbusePolicy policy) {
+    Instant observed = redisNow(inspector);
+    assertSameWindow(sample, observed, policy);
+    assertThat(Duration.between(sample, observed).abs()).isLessThan(policy.maximumSignalSkew());
   }
 
   private static Instant freshWindowSample(

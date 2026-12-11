@@ -213,7 +213,8 @@ class AccountControlUiPrimaryAuthenticationPostgresIntegrationTest {
                 otpPid.set(c.pid());
                 c.challenges.lockAccountChallenge(account.getId());
                 otpLocked.countDown();
-                awaitLatch(releaseOtpLock);
+                // The holder spans two setup latches and both blocker observations.
+                awaitLatch(releaseOtpLock, 35);
                 return null;
               }));
       awaitLatch(otpLocked);
@@ -223,7 +224,7 @@ class AccountControlUiPrimaryAuthenticationPostgresIntegrationTest {
                 accountPid.set(c.pid());
                 c.accounts.findByIdForUpdate(account.getId()).orElseThrow();
                 accountLocked.countDown();
-                awaitLatch(releaseAccountLock);
+                awaitLatch(releaseAccountLock, 35);
                 return null;
               }));
       awaitLatch(accountLocked);
@@ -377,8 +378,12 @@ class AccountControlUiPrimaryAuthenticationPostgresIntegrationTest {
   }
 
   private static void awaitLatch(CountDownLatch latch) {
+    awaitLatch(latch, 10);
+  }
+
+  private static void awaitLatch(CountDownLatch latch, long timeoutSeconds) {
     try {
-      if (!latch.await(10, TimeUnit.SECONDS)) {
+      if (!latch.await(timeoutSeconds, TimeUnit.SECONDS)) {
         throw new IllegalStateException("Expected primary-auth transaction boundary");
       }
     } catch (InterruptedException interrupted) {

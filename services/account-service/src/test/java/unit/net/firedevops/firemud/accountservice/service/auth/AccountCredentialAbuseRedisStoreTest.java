@@ -280,6 +280,46 @@ class AccountCredentialAbuseRedisStoreTest {
   }
 
   @Test
+  void completedMutationBeforeInterruptRefusesRequestWithoutFencingStore() {
+    var fixture = new AsyncFixture();
+    var store = fixture.store();
+    fixture.beforeWait =
+        (command, evaluation, reply, future) -> {
+          if (command.equals("EVAL") && evaluation == 3) {
+            future.complete(reply);
+            Thread.currentThread().interrupt();
+          }
+        };
+    try {
+      assertThat(store.admit(fixture.policy, fixture.buckets, fixture.now)).isNull();
+      assertThat(Thread.currentThread().isInterrupted()).isTrue();
+    } finally {
+      Thread.interrupted();
+    }
+    assertThat(fixture.calls).hasSize(6);
+    assertThat(fixture.cancellations.get()).isZero();
+    assertThat(store.admit(fixture.policy, fixture.buckets, fixture.now)).isNotNull();
+    assertThat(fixture.calls).hasSize(12);
+  }
+
+  @Test
+  void laterRedisWaitUsesOnlyTheRemainingDecisionBudget() {
+    var fixture = new AsyncFixture();
+    fixture.completion =
+        (command, evaluation, reply, timeout, unit) -> {
+          if (command.equals("WHOAMI")) {
+            assertThat(timeout).isEqualTo(Duration.ofSeconds(2).toNanos());
+            fixture.nanos.set(Duration.ofMillis(1500).toNanos());
+          } else {
+            assertThat(timeout).isPositive().isLessThanOrEqualTo(Duration.ofMillis(500).toNanos());
+          }
+          return reply;
+        };
+    assertThat(fixture.store().admit(fixture.policy, fixture.buckets, fixture.now)).isNotNull();
+    assertThat(fixture.calls).hasSize(6);
+  }
+
+  @Test
   void interruptedDispatchedMutationKeepsTheConnectionFencedAndPreservesInterrupt() {
     var fixture = new AsyncFixture();
     var store = fixture.store();
@@ -579,6 +619,7 @@ class AccountCredentialAbuseRedisStoreTest {
                   yield completed.cancel((Boolean) arguments[0]);
                 }
                 case "isDone" -> completed.isDone();
+                case "toCompletableFuture" -> completed;
                 default ->
                     throw new AssertionError("Unexpected future method: " + method.getName());
               });

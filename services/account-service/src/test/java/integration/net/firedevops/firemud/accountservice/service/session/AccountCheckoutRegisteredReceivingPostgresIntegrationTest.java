@@ -333,10 +333,21 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         assertThat(throttled.body()).contains("AUTH_RETRY_LATER");
 
         abuse.disconnectApplication();
-        denied.put("requestId", UUID.randomUUID());
-        var unavailable = receiving.request("POST", "/api/account/auth/login", null, denied);
+        var freshRequestId = UUID.randomUUID();
+        var fresh = new HashMap<String, Object>(login);
+        fresh.put("requestId", freshRequestId);
+        var unavailable = receiving.request("POST", "/api/account/auth/login", null, fresh);
         assertThat(unavailable.statusCode()).isEqualTo(503);
         assertThat(unavailable.body()).contains("AUTH_ABUSE_CONTROL_UNAVAILABLE");
+        assertThat(
+                source
+                    .dsl
+                    .fetchSingle(
+                        "SELECT count(*) FROM account_control_ui_issuance_operations WHERE"
+                            + " request_id = ?",
+                        freshRequestId)
+                    .get(0, Long.class))
+            .isZero();
         var replay = receiving.request("POST", "/api/account/auth/login", null, login);
         assertThat(replay.statusCode()).isEqualTo(200);
         assertThat(JSON.readTree(replay.body()).path("data").path("authToken").asText())

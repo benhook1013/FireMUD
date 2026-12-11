@@ -51,7 +51,8 @@ if serverNow > 9007199254740991 or math.abs(serverNow - now) > skew or expiry <=
   return unavailable()
 end
 -- Preflight cleanup/write permissions before provisional state can exist.
-if not redis.acl_check_cmd('PEXPIRETIME', KEYS[1])
+if not redis.acl_check_cmd('GET', KEYS[1])
+    or not redis.acl_check_cmd('PEXPIRETIME', KEYS[1])
     or not redis.acl_check_cmd('DEL', KEYS[1])
     or not redis.acl_check_cmd('SET', KEYS[1], 'probe', 'PXAT', ARGV[2]) then return unavailable() end
 -- Capability is required on an empty database too, before any provisional mutation.

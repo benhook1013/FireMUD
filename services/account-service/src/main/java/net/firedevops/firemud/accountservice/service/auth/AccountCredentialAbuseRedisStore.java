@@ -14,6 +14,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -299,6 +300,11 @@ public final class AccountCredentialAbuseRedisStore
       attempt.remainingNanos();
       return result;
     } catch (Exception failure) {
+      if (failure instanceof InterruptedException && hasCompletedReply(future)) {
+        // Refuse this interrupted request, but a received reply settles its mutation outcome.
+        attempt.inFlight = false;
+        throw failure;
+      }
       if (!nonMutating
           && failure instanceof ExecutionException completed
           && completed.getCause() instanceof RedisCommandExecutionException serverRefusal
@@ -315,6 +321,14 @@ public final class AccountCredentialAbuseRedisStore
         // Cancellation cannot erase the original interruption or uncertain dispatch boundary.
       }
       throw failure;
+    }
+  }
+
+  private static boolean hasCompletedReply(RedisFuture<?> future) {
+    try {
+      return future.toCompletableFuture().state() == Future.State.SUCCESS;
+    } catch (RuntimeException unavailable) {
+      return false;
     }
   }
 
