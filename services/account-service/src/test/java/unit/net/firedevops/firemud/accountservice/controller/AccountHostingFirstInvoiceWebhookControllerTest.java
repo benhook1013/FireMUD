@@ -12,6 +12,7 @@ import net.firedevops.firemud.accountservice.service.session.AccountHostingFirst
 import net.firedevops.firemud.common.GlobalExceptionHandler;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockHttpServletRequest;
@@ -89,17 +90,18 @@ class AccountHostingFirstInvoiceWebhookControllerTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"RECONCILING", "UNRECOGNIZED_OWNER_STATE"})
-  void unresolvedCompletionWithoutLocalRequestIdIsNotAcknowledgedAsProcessed(String state)
+  @CsvSource({"RECONCILING,false", "RECONCILING,true", "UNRECOGNIZED_OWNER_STATE,false"})
+  void unresolvedCompletionIsNotAcknowledgedAsProcessed(String state, boolean linked)
       throws Exception {
     var payments = mock(AccountHostingFirstInvoicePaymentService.class);
-    when(payments.completeSigned("{}", "t=1,v1=controlled"))
-        .thenReturn(new AccountHostingFirstInvoicePaymentService.Completion(state, null));
+    UUID requestId = linked ? UUID.randomUUID() : null;
+    var completion = new AccountHostingFirstInvoicePaymentService.Completion(state, requestId);
+    when(payments.completeSigned("{}", "t=1,v1=controlled")).thenReturn(completion);
     var result =
         new AccountHostingFirstInvoiceWebhookController(payments)
             .receive(request("{}".getBytes(StandardCharsets.UTF_8)));
     assertThat(result.getStatusCode().value()).isEqualTo(503);
-    assertThat(result.getBody().state()).isEqualTo(state);
+    assertThat(result.getBody()).isEqualTo(completion);
     assertThat(result.getHeaders().getCacheControl()).isEqualTo("no-store");
   }
 
@@ -125,12 +127,16 @@ class AccountHostingFirstInvoiceWebhookControllerTest {
         .isInstanceOfSatisfying(
             ResponseStatusException.class,
             error -> assertThat(error.getStatusCode().value()).isEqualTo(400));
-    assertThatThrownBy(() ->
-            controller.receive(
-                request(new byte[AccountHostingFirstInvoiceWebhookController.MAX_BODY_BYTES + 1])))
-        .isInstanceOfSatisfying(
-            ResponseStatusException.class,
-            error -> assertThat(error.getStatusCode().value()).isEqualTo(413));
+    byte[] overLimit = new byte[AccountHostingFirstInvoiceWebhookController.MAX_BODY_BYTES + 1];
+    var declaredLength = request(overLimit);
+    var unknownLength = spy(request(overLimit));
+    doReturn(-1L).when(unknownLength).getContentLengthLong();
+    for (var oversized : java.util.List.of(declaredLength, unknownLength)) {
+      assertThatThrownBy(() -> controller.receive(oversized))
+          .isInstanceOfSatisfying(
+              ResponseStatusException.class,
+              error -> assertThat(error.getStatusCode().value()).isEqualTo(413));
+    }
     verifyNoInteractions(payments);
   }
 

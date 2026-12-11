@@ -99,9 +99,13 @@ class AccountControlUiAuthenticationGrpcServiceTest {
     assertThat(result.failureCode).isNull();
     assertThat(result.completed).isTrue();
     assertThat(result.value.toString()).doesNotContain(request.secret(), request.email());
-    assertThat(result.value.getAccountIdList()).containsExactly(accountId.toString());
-    assertThat(result.value.getAuthTokenList()).containsExactly("controlled.compact.jwt");
-    assertThat(result.value.getExpiresAtEpochSecondsList()).containsExactly(2_000_000_300L);
+    assertThat(result.emissions).isEqualTo(1);
+    assertThat(AccountControlUiAuthenticationGrpcCodec.requireResponse(request, result.value))
+        .isEqualTo(
+            new AccountControlUiAuthenticationGrpcCodec.Result(
+                AccountControlUiAuthenticationGrpcCodec.Outcome.SUCCESS,
+                new AccountControlUiAuthenticationGrpcCodec.Authenticated(
+                    accountId, "controlled.compact.jwt", 2_000_000_300L)));
     assertThat(returned).containsOnly((byte) 0);
     var signIn =
         org.mockito.ArgumentCaptor.forClass(
