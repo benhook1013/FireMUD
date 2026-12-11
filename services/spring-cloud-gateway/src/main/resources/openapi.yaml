@@ -37,6 +37,57 @@ components:
           type: array
           items:
             type: string
+    FirstInvoiceOwnerState:
+      type: object
+      additionalProperties: false
+      required: [subscriptionId, invoiceId, paymentIntentId, paymentInstrumentId, amount, currency, tupleDigest, expectedRowVersion, state, expiresAt, confirmationRequestId, preRowOriginalRequestId, authorizationVersion]
+      properties:
+        subscriptionId: {type: string, format: uuid}
+        invoiceId: {type: string}
+        paymentIntentId: {type: string}
+        paymentInstrumentId: {type: string, format: uuid}
+        amount: {type: string, pattern: '^[1-9][0-9]*$', description: Exact integer Stripe minor units}
+        currency: {type: string, pattern: '^[a-z]{3}$'}
+        tupleDigest: {type: string, pattern: '^sha256:[0-9a-f]{64}$'}
+        expectedRowVersion: {type: integer, format: int64, minimum: 1}
+        state: {type: string, enum: [AWAITING_PAYMENT, COMMITTED, CANCELED, RECONCILING, OPERATOR_RECONCILIATION_REQUIRED]}
+        expiresAt: {type: string, format: date-time}
+        confirmationRequestId: {type: string, format: uuid, nullable: true}
+        preRowOriginalRequestId: {type: string, format: uuid, nullable: true}
+        authorizationVersion: {type: integer, format: int64, minimum: 0}
+    FirstInvoiceOwnerSessionRefusal:
+      type: object
+      additionalProperties: false
+      required: [code]
+      properties:
+        code: {type: string, enum: [AUTH_SESSION_REVOKED]}
+    FirstInvoiceCredentialRefusal:
+      type: object
+      additionalProperties: false
+      required: [status, error]
+      properties:
+        status: {type: string, enum: [ERROR]}
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message]
+          properties:
+            code: {type: string, enum: [INVALID_CREDENTIALS, AUTH_INVALID_CREDENTIALS]}
+            message: {type: string, enum: [Invalid credentials]}
+    FirstInvoiceHandoff:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [status, clientSecret]
+          properties:
+            status: {type: string, enum: [requires_action]}
+            clientSecret: {type: string, minLength: 1}
+        - type: object
+          additionalProperties: false
+          required: [status]
+          properties:
+            status: {type: string, enum: [processing, succeeded, requires_confirmation, requires_payment_method, AUTHORIZED_NOT_CONFIRMED]}
+            clientSecret: {type: string, nullable: true, enum: [null]}
 paths:
   /api/account/auth/login:
     post:
@@ -121,9 +172,19 @@ paths:
             isolatedHost: {default: localhost, description: Replace with the actual isolated Gateway TLS host and port.}
       description: Exact HTTPS Account billing-owner operation. Passes only the necessary authenticated request over verified TLS without retry; Account owns the charge tuple, reauthentication, consent and result.
       responses:
-        '200': {description: No-store Account owner result under the Account first-invoice API contract}
+        '200':
+          description: No-store exact Account invoice and recovery observations; no payment authority.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstInvoiceOwnerState'
         '400': {description: Malformed request}
-        '401': {description: Current control-ui owner authority required}
+        '401':
+          description: Current control-ui owner authority required. Gateway may return an empty body.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstInvoiceOwnerSessionRefusal'
         '408': {description: Gateway did not receive the complete request body within five seconds}
         '409': {description: Exact retained evidence refused or outcome uncertain}
         '413': {description: Request exceeds the subscription-operation body limit}
@@ -146,9 +207,6 @@ paths:
           variables:
             isolatedHost: {default: localhost, description: Replace with the actual isolated Gateway TLS host and port.}
       description: Exact HTTPS Account billing-owner operation. Passes only the necessary authenticated request over verified TLS without retry; Account owns the charge tuple, reauthentication, consent and result. Account validates the typed billingBinding against the retained invoice and authorization attempt.
-      externalDocs:
-        description: Canonical Account billing-purpose IDs and authorization versions
-        url: https://github.com/benhook1013/FireMUD/blob/develop/design/architecture/microservices/account-service/api-contracts.md#hosting-first-invoice-checkout
       requestBody:
         required: true
         content:
@@ -165,7 +223,10 @@ paths:
                 billingBinding:
                   type: object
                   additionalProperties: false
-                  description: Required for a new billing proof. Bind the exact retained invoice and original operation; unbound historical evidence cannot authorize new consent.
+                  description: >-
+                    Bind the exact retained invoice and original operation; unbound historical evidence cannot authorize new consent.
+                    PRE_ROW_RENEWAL uses the invoice response's preRowOriginalRequestId as originalRequestId.
+                    FOLLOWUP_RENEWAL uses its confirmationRequestId.
                   required: [originalRequestId, expectedRowVersion, expectedAuthorizationVersion, acceptedTupleDigest, invoiceExpiresAt, authorizationPurpose]
                   properties:
                     originalRequestId: {type: string, format: uuid}
@@ -175,13 +236,28 @@ paths:
                     invoiceExpiresAt: {type: string, format: date-time}
                     authorizationPurpose: {type: string, enum: [INITIAL_CONFIRMATION, PRE_ROW_RENEWAL, FOLLOWUP_RENEWAL]}
       responses:
-        '200': {description: No-store Account owner result under the Account first-invoice API contract}
+        '200':
+          description: No-store retained evidence for the requested billing purpose.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [evidenceId]
+                properties:
+                  evidenceId: {type: string, format: uuid}
         '400': {description: Malformed request}
         '401':
           description: >-
             Account refused the current control-ui authority or the supplied primary credentials.
             An explicit AUTH_INVALID_CREDENTIALS or INVALID_CREDENTIALS denial does not by itself
-            mean the bearer was rejected.
+            mean the bearer was rejected. Gateway may return an empty body.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/FirstInvoiceOwnerSessionRefusal'
+                  - $ref: '#/components/schemas/FirstInvoiceCredentialRefusal'
         '408': {description: Gateway did not receive the complete request body within five seconds}
         '409': {description: Exact retained evidence refused or outcome uncertain}
         '413': {description: Request exceeds the subscription-operation body limit}
@@ -220,9 +296,19 @@ paths:
                 acceptedTupleDigest: {type: string, pattern: '^sha256:[0-9a-f]{64}$'}
                 acceptCharge: {type: boolean, enum: [true]}
       responses:
-        '200': {description: No-store Account owner result under the Account first-invoice API contract}
+        '200':
+          description: No-store command status or authorized handoff; only Account can establish fulfillment.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstInvoiceHandoff'
         '400': {description: Malformed request}
-        '401': {description: Current control-ui owner authority required}
+        '401':
+          description: Current control-ui owner authority required. Gateway may return an empty body.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstInvoiceOwnerSessionRefusal'
         '408': {description: Gateway did not receive the complete request body within five seconds}
         '409': {description: Exact retained evidence refused or outcome uncertain}
         '413': {description: Request exceeds the subscription-operation body limit}
@@ -263,9 +349,19 @@ paths:
                 acceptedTupleDigest: {type: string, pattern: '^sha256:[0-9a-f]{64}$'}
                 acceptCharge: {type: boolean, enum: [true]}
       responses:
-        '200': {description: No-store Account owner result under the Account first-invoice API contract}
+        '200':
+          description: No-store status or authorized handoff for the same original operation; never create a replacement payment.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstInvoiceHandoff'
         '400': {description: Malformed request}
-        '401': {description: Current control-ui owner authority required}
+        '401':
+          description: Current control-ui owner authority required. Gateway may return an empty body.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstInvoiceOwnerSessionRefusal'
         '408': {description: Gateway did not receive the complete request body within five seconds}
         '409': {description: Exact retained evidence refused or outcome uncertain}
         '413': {description: Request exceeds the subscription-operation body limit}
@@ -305,7 +401,16 @@ paths:
               type: object
               additionalProperties: true
       responses:
-        '200': {description: No-store Account completion state}
+        '200':
+          description: No-store terminal Account acknowledgement. Only COMMITTED denotes payment fulfillment.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [state]
+                properties:
+                  state: {type: string, enum: [COMMITTED, CANCELED, IGNORED, OPERATOR_RECONCILIATION_REQUIRED]}
         '400': {description: Invalid signed event or provider signature}
         '401': {description: Account refused transport authentication}
         '408': {description: Gateway did not receive the complete request body within five seconds}
