@@ -198,7 +198,8 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
                   .get(0, Long.class))
           .isZero();
       try (var abuse = new AccountCredentialAbuseCacheFixture(credentialCache);
-          var receiving = new RegisteredChain(temporary, upstream, hosting, abuse.service())) {
+          var receiving =
+              new RegisteredChain(temporary, upstream, hosting, abuse.pinAndService(source.dsl))) {
         var login =
             Map.of(
                 "requestId",

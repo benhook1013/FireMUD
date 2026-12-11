@@ -13,6 +13,7 @@ import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -116,11 +117,130 @@ public final class AccountCredentialAbuseRedisStore
       AccountCredentialAbuseService.Buckets buckets,
       Instant now,
       boolean failure) {
+    try {
+      validate(policy, buckets, now);
+      return execute(
+          new DispatchLimits(
+              policy.decisionTimeout().toNanos(),
+              policy.maximumSignalSkew().toMillis(),
+              policy.maximumActiveSubjects(),
+              policy.maximumMemoryBytes(),
+              policy.maximumBucketMemoryBytes(),
+              policy.maximumCounter(),
+              policy.maximumAdmissionsPerWindow(),
+              policy.window().toMillis(),
+              policy.timeToLive().toMillis()),
+          new AccountCredentialAbuseSettlement.StoredBuckets(
+              buckets.source().redisKey(), buckets.source().collisionWitness(),
+              buckets.candidate().redisKey(), buckets.candidate().collisionWitness(),
+              buckets.pressure(), buckets.expiryEpochMillis()),
+          now,
+          failure);
+    } catch (RuntimeException unavailable) {
+      return null;
+    }
+  }
+
+  @Override
+  public boolean settleRetainedFailure(AccountCredentialAbuseSettlement facts, Instant now) {
+    if (facts == null || now == null || now.toEpochMilli() >= facts.buckets().expiryEpochMillis())
+      return false;
+    return execute(
+            new DispatchLimits(
+                java.time.Duration.ofMillis(facts.decisionTimeoutMillis()).toNanos(),
+                facts.maximumSignalSkewMillis(),
+                facts.maximumActiveSubjects(),
+                facts.maximumMemoryBytes(),
+                facts.maximumBucketMemoryBytes(),
+                facts.maximumCounter(),
+                facts.maximumAdmissionsPerWindow(),
+                facts.windowMillis(),
+                facts.ttlMillis()),
+            facts.buckets(),
+            now,
+            true)
+        != null;
+  }
+
+  @Override
+  public OptionalLong observeRetainedWindow(AccountCredentialAbuseSettlement facts, Instant now) {
+    if (facts == null || now == null) return OptionalLong.empty();
+    boolean locked = false;
+    try {
+      var attempt =
+          new Attempt(java.time.Duration.ofMillis(facts.decisionTimeoutMillis()).toNanos());
+      locked = invocation.tryLock(attempt.remainingNanos(), TimeUnit.NANOSECONDS);
+      if (!locked || !recoverIfFenced(attempt) || !connection.isOpen()) return OptionalLong.empty();
+      var options = connection.getOptions();
+      if (options == null || options.isAutoReconnect()) return OptionalLong.empty();
+      attempt.remainingNanos();
+      attempt.commands = connection.async();
+      String principal = await(attempt.commands::aclWhoami, attempt, true);
+      if (!AccountCredentialAbuseRedisScriptContribution.PRINCIPAL.equals(principal)
+          || !hasInfoLine(
+              await(() -> attempt.commands.info("server"), attempt, true), "redis_version:8.10.3")
+          || !hasInfoLine(
+              await(() -> attempt.commands.info("cluster"), attempt, true), "cluster_enabled:0")
+          || !hasInfoLine(
+              await(() -> attempt.commands.info("replication"), attempt, true), "role:master")) {
+        return OptionalLong.empty();
+      }
+      List<byte[]> time = await(attempt.commands::time, attempt, true);
+      if (time == null || time.size() != 2) return OptionalLong.empty();
+      long seconds = parseTimePart(time.get(0));
+      long microseconds = parseTimePart(time.get(1));
+      if (microseconds > 999_999) return OptionalLong.empty();
+      long actual = Math.addExact(Math.multiplyExact(seconds, 1000L), microseconds / 1000L);
+      long expected = now.toEpochMilli();
+      long max = AccountCredentialAbusePolicy.MAX_EXACT_REDIS_INTEGER;
+      if (actual < 0
+          || actual > max
+          || expected < 0
+          || expected > max
+          || Math.abs(actual - expected) > facts.maximumSignalSkewMillis())
+        return OptionalLong.empty();
+      return OptionalLong.of(actual - actual % facts.windowMillis());
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      return OptionalLong.empty();
+    } catch (Exception unavailable) {
+      return OptionalLong.empty();
+    } finally {
+      if (locked) invocation.unlock();
+    }
+  }
+
+  private static boolean hasInfoLine(String info, String expected) {
+    return info != null && info.length() <= 32 * 1024 && info.lines().anyMatch(expected::equals);
+  }
+
+  private static long parseTimePart(byte[] value) {
+    if (value == null || value.length == 0 || value.length > 16) throw invalid();
+    String text = new String(value, StandardCharsets.US_ASCII);
+    if (!text.matches("0|[1-9][0-9]{0,15}")) throw invalid();
+    return Long.parseLong(text);
+  }
+
+  private record DispatchLimits(
+      long decisionTimeoutNanos,
+      long maximumSignalSkewMillis,
+      long maximumActiveSubjects,
+      long maximumMemoryBytes,
+      long maximumBucketMemoryBytes,
+      long maximumCounter,
+      long maximumAdmissionsPerWindow,
+      long windowMillis,
+      long ttlMillis) {}
+
+  private AccountCredentialAbusePolicy.Signals execute(
+      DispatchLimits limits,
+      AccountCredentialAbuseSettlement.StoredBuckets buckets,
+      Instant now,
+      boolean failure) {
     boolean locked = false;
     Attempt attempt = null;
     try {
-      validate(policy, buckets, now);
-      attempt = new Attempt(policy.decisionTimeout().toNanos());
+      attempt = new Attempt(limits.decisionTimeoutNanos());
       locked = invocation.tryLock(attempt.remainingNanos(), TimeUnit.NANOSECONDS);
       if (!locked || !recoverIfFenced(attempt)) return null;
       if (!connection.isOpen()) return null;
@@ -139,7 +259,7 @@ public final class AccountCredentialAbuseRedisStore
               pressureSha,
               buckets.pressure(),
               "pressure-v1",
-              policy,
+              limits,
               buckets,
               now,
               failure ? "FAIL" : "ADMIT",
@@ -152,9 +272,9 @@ public final class AccountCredentialAbuseRedisStore
       long[] source =
           evaluate(
               subjectSha,
-              buckets.source().redisKey(),
-              buckets.source().collisionWitness(),
-              policy,
+              buckets.sourceKey(),
+              buckets.sourceWitness(),
+              limits,
               buckets,
               now,
               failure ? "FAIL" : "READ",
@@ -163,9 +283,9 @@ public final class AccountCredentialAbuseRedisStore
       long[] candidate =
           evaluate(
               subjectSha,
-              buckets.candidate().redisKey(),
-              buckets.candidate().collisionWitness(),
-              policy,
+              buckets.candidateKey(),
+              buckets.candidateWitness(),
+              limits,
               buckets,
               now,
               failure ? "FAIL" : "READ",
@@ -237,8 +357,8 @@ public final class AccountCredentialAbuseRedisStore
       String sha,
       String key,
       String witness,
-      AccountCredentialAbusePolicy policy,
-      AccountCredentialAbuseService.Buckets buckets,
+      DispatchLimits limits,
+      AccountCredentialAbuseSettlement.StoredBuckets buckets,
       Instant now,
       String operation,
       Attempt attempt)
@@ -246,17 +366,17 @@ public final class AccountCredentialAbuseRedisStore
     byte[][] arguments = {
       ascii(now.toEpochMilli()),
       ascii(buckets.expiryEpochMillis()),
-      ascii(policy.maximumSignalSkew().toMillis()),
+      ascii(limits.maximumSignalSkewMillis()),
       // Every retained-window and pressure key consumes this conservative real-key ceiling.
-      ascii(policy.maximumActiveSubjects()),
-      ascii(policy.maximumMemoryBytes()),
-      ascii(policy.maximumBucketMemoryBytes()),
-      ascii(policy.maximumCounter()),
-      ascii(policy.maximumAdmissionsPerWindow()),
+      ascii(limits.maximumActiveSubjects()),
+      ascii(limits.maximumMemoryBytes()),
+      ascii(limits.maximumBucketMemoryBytes()),
+      ascii(limits.maximumCounter()),
+      ascii(limits.maximumAdmissionsPerWindow()),
       ascii(operation),
       ascii(witness),
-      ascii(policy.window().toMillis()),
-      ascii(policy.timeToLive().toMillis())
+      ascii(limits.windowMillis()),
+      ascii(limits.ttlMillis())
     };
     List<Object> result =
         await(
@@ -264,7 +384,7 @@ public final class AccountCredentialAbuseRedisStore
                 attempt.commands.evalsha(
                     sha, ScriptOutputType.MULTI, new byte[][] {ascii(key)}, arguments),
             attempt);
-    return decode(result, policy.maximumCounter());
+    return decode(result, limits.maximumCounter());
   }
 
   static long[] decode(List<Object> result, long maximumCounter) {

@@ -5,6 +5,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongSupplier;
 
@@ -52,19 +53,136 @@ public final class AccountCredentialAbuseService {
               keys.candidate(candidate, window),
               keys.pressure(window),
               policy.expiryEpochMillis(window));
-      long started = nanoTime.getAsLong();
-      var signals = store.admit(policy, buckets, now);
-      Instant observedAt = clock.instant();
-      if (signals == null
-          || !signalWithinSkew(started, policy)
-          || !policy.isEffectiveAt(observedAt)
-          || observedAt.toEpochMilli() >= buckets.expiryEpochMillis()) return unavailable(policy);
-      Optional<Duration> retry = policy.retryAfter(signals);
-      if (retry.isPresent()) return new Decision(Outcome.RETRY_LATER, retry.get(), null);
-      return new Decision(Outcome.ADMITTED, null, new Permit(this, policy, buckets, started));
+      return admitFromFacts(policy, buckets, now);
     } catch (RuntimeException unavailable) {
-      // Never preserve exceptions that may contain a raw candidate, source or delivered secret.
       return unavailable(policy);
+    }
+  }
+
+  /** Resolve and bind opaque facts before acquiring controlled SQL subject custody. */
+  public PreparedAdmission prepare(CredentialSourceContext source, String candidate) {
+    try {
+      if (policies == null || store == null || source == null) return null;
+      Instant now = clock.instant();
+      var snapshot = policies.resolve(now);
+      if (snapshot == null || !snapshot.policy().isEffectiveAt(now)) return null;
+      var policy = snapshot.policy();
+      var keys = new AccountCredentialAbuseSubjectKeys(policy.scope(), snapshot.key());
+      long window = Math.floorDiv(now.toEpochMilli(), policy.window().toMillis());
+      long windowStartMillis = Math.multiplyExact(window, policy.window().toMillis());
+      var buckets =
+          new Buckets(
+              keys.source(source.literalAddress(), window),
+              keys.candidate(candidate, window),
+              keys.pressure(window),
+              policy.expiryEpochMillis(window));
+      return new PreparedAdmission(
+          this, policy, snapshot.key().id(), buckets, windowStartMillis, now);
+    } catch (RuntimeException unavailable) {
+      return null;
+    }
+  }
+
+  /** Read actionable Redis signals only after the controlled owner has claimed SQL custody. */
+  public Decision admitPrepared(PreparedAdmission prepared) {
+    if (prepared == null || prepared.owner != this) return unavailable(null);
+    var policy = prepared.policy;
+    try {
+      var now = clock.instant();
+      if (!policy.isEffectiveAt(now)
+          || Math.floorDiv(now.toEpochMilli(), policy.window().toMillis())
+              != Math.floorDiv(prepared.windowStartMillis, policy.window().toMillis())) {
+        return unavailable(policy);
+      }
+      return admitFromFacts(policy, prepared.buckets, now);
+    } catch (RuntimeException unavailable) {
+      return unavailable(policy);
+    }
+  }
+
+  private Decision admitFromFacts(
+      AccountCredentialAbusePolicy policy, Buckets buckets, Instant now) {
+    long started = nanoTime.getAsLong();
+    var signals = store.admit(policy, buckets, now);
+    Instant observedAt = clock.instant();
+    if (signals == null
+        || !signalWithinSkew(started, policy)
+        || !policy.isEffectiveAt(observedAt)
+        || observedAt.toEpochMilli() >= buckets.expiryEpochMillis()) return unavailable(policy);
+    Optional<Duration> retry = policy.retryAfter(signals);
+    if (retry.isPresent()) return new Decision(Outcome.RETRY_LATER, retry.get(), null);
+    return new Decision(Outcome.ADMITTED, null, new Permit(this, policy, buckets, started));
+  }
+
+  public boolean settleRetainedFailure(AccountCredentialAbuseSettlement facts) {
+    try {
+      return store != null && store.settleRetainedFailure(facts, clock.instant());
+    } catch (RuntimeException unavailable) {
+      return false;
+    }
+  }
+
+  public OptionalLong observeRetainedWindow(AccountCredentialAbuseSettlement facts) {
+    try {
+      return store == null
+          ? OptionalLong.empty()
+          : store.observeRetainedWindow(facts, clock.instant());
+    } catch (RuntimeException unavailable) {
+      return OptionalLong.empty();
+    }
+  }
+
+  public static final class PreparedAdmission {
+    private final AccountCredentialAbuseService owner;
+    private final AccountCredentialAbusePolicy policy;
+    private final String keyId;
+    private final Buckets buckets;
+    private final long windowStartMillis;
+    private final Instant preparedAt;
+
+    private PreparedAdmission(
+        AccountCredentialAbuseService owner,
+        AccountCredentialAbusePolicy policy,
+        String keyId,
+        Buckets buckets,
+        long windowStartMillis,
+        Instant preparedAt) {
+      this.owner = owner;
+      this.policy = policy;
+      this.keyId = keyId;
+      this.buckets = buckets;
+      this.windowStartMillis = windowStartMillis;
+      this.preparedAt = preparedAt;
+    }
+
+    public AccountCredentialAbusePolicy policy() {
+      return policy;
+    }
+
+    public String keyId() {
+      return keyId;
+    }
+
+    public Buckets buckets() {
+      return buckets;
+    }
+
+    public long windowStartMillis() {
+      return windowStartMillis;
+    }
+
+    public Instant preparedAt() {
+      return preparedAt;
+    }
+
+    public String opaqueCandidate() {
+      String prefix =
+          AccountCredentialAbuseSubjectKeys.PREFIX + "subject:" + policy.scope() + ":candidate:";
+      // The exact namespace comes before the validated colon-free subject segment.
+      return buckets
+          .candidate()
+          .redisKey()
+          .substring(prefix.length(), buckets.candidate().redisKey().lastIndexOf(':'));
     }
   }
 
@@ -117,6 +235,16 @@ public final class AccountCredentialAbuseService {
         AccountCredentialAbusePolicy policy, Buckets buckets, Instant now);
 
     boolean recordFailure(AccountCredentialAbusePolicy policy, Buckets buckets, Instant now);
+
+    /** An older persisted debt is never replayed from a live authentication permit. */
+    default boolean settleRetainedFailure(AccountCredentialAbuseSettlement facts, Instant now) {
+      return false;
+    }
+
+    default OptionalLong observeRetainedWindow(
+        AccountCredentialAbuseSettlement facts, Instant now) {
+      return OptionalLong.empty();
+    }
   }
 
   /** Transport is validated by the receiver but deliberately not part of an allowance key. */

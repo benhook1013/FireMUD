@@ -18,6 +18,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import net.firedevops.firemud.accountservice.config.AccountCredentialAbuseConfiguration;
+import org.jooq.DSLContext;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.utility.DockerImageName;
 
@@ -32,6 +33,7 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
   static final String QUALIFIED_REDIS_VERSION_LINE = "redis_version:8.10.3\r\n";
 
   private static final long PROCESS_BYTES = 256L * 1024 * 1024;
+  private final String policyScope = "receiving-" + UUID.randomUUID();
   private final AtomicBoolean applicationAvailable = new AtomicBoolean(true);
   private RedisClient client;
   private StatefulRedisConnection<byte[], byte[]> connection;
@@ -124,7 +126,7 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
       // Synthetic receiving values only. No production policy defaults or protected delivery claim.
       var policy =
           new AccountCredentialAbusePolicy(
-              "receiving-" + UUID.randomUUID(),
+              policyScope,
               now.minusSeconds(60),
               now.plusSeconds(3600),
               Duration.ofSeconds(WINDOW_SECONDS),
@@ -165,6 +167,17 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
   }
 
   public AccountCredentialAbuseService service() {
+    return service;
+  }
+
+  /** Explicit disposable PostgreSQL fixture seed; runtime composition never writes the pin. */
+  public AccountCredentialAbuseService pinAndService(DSLContext dsl) {
+    dsl.execute(
+        "INSERT INTO account_credential_admission_generation"
+            + " (singleton,policy_scope,digest_key_id,window_millis) VALUES (TRUE,?,?,?)",
+        policyScope,
+        key.id(),
+        Duration.ofSeconds(WINDOW_SECONDS).toMillis());
     return service;
   }
 

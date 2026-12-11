@@ -18,6 +18,7 @@ import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.api.sync.RedisCommands;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -34,7 +35,15 @@ import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAuthori
 import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository;
 import net.firedevops.firemud.accountservice.entity.Account;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService.CapturedEnvironmentBoundary;
+import net.firedevops.firemud.accountservice.repository.AccountCredentialAdmissionReservationRepository;
+import net.firedevops.firemud.accountservice.repository.AccountCredentialAdmissionReservationRepository.Facts;
+import net.firedevops.firemud.accountservice.repository.AccountCredentialAdmissionReservationRepository.Generation;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbusePolicy;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbusePolicySource;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseSubjectKeys;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAdmissionCoordinator;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl.ControlUiPrimaryIdentity;
 import net.firedevops.firemud.accountservice.service.session.AccountCoordinationPinnedConnectionProvider.AcknowledgementRequirements;
@@ -53,6 +62,7 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -105,6 +115,305 @@ class AccountControlUiIssuancePostgresIntegrationTest {
             "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = ? AND granted",
             ownerPid)
         .get(0, Long.class);
+  }
+
+  @Test
+  void subjectCustodyRefusesUnpinnedGenerationAndBoundsInventory() {
+    Context c = context();
+    var repository = new AccountCredentialAdmissionReservationRepository(c.dsl);
+    var tx = new TransactionTemplate(new DataSourceTransactionManager(c.dataSource));
+    var pinned = new Generation("controlled", "key-1", 60_000);
+    var stale = new Generation("controlled", "key-2", 60_000);
+    var changedWindow = new Generation("controlled", "key-1", 30_000);
+    String candidate = "rsh-v2-key-1-" + "0".repeat(64);
+    String staleCandidate = "rsh-v2-key-2-" + "0".repeat(64);
+    UUID token = UUID.randomUUID();
+    var facts = new Facts(0, 120_000, "{}");
+    assertThat(tx.<Boolean>execute(unused -> repository.tryClaim(pinned, candidate, token, 8_000, facts)))
+        .isFalse();
+    c.dsl.execute(
+        "INSERT INTO account_credential_admission_generation"
+            + "(singleton,policy_scope,digest_key_id,window_millis) VALUES (TRUE,?,?,?)",
+        pinned.scope(),
+        pinned.keyId(),
+        pinned.windowMillis());
+    assertThat(
+            tx.<Boolean>execute(unused -> repository.tryClaim(stale, staleCandidate, token, 8_000, facts)))
+        .isFalse();
+    assertThat(tx.<Boolean>execute(unused -> repository.lockForVerification(stale, staleCandidate, token)))
+        .isFalse();
+    assertThat(
+            tx.<Boolean>execute(
+                unused -> repository.tryClaim(changedWindow, candidate, token, 8_000, facts)))
+        .isFalse();
+    assertThat(tx.<Boolean>execute(unused -> repository.tryClaim(pinned, candidate, token, 8_000, facts)))
+        .isTrue();
+    assertThat(tx.<Boolean>execute(unused -> repository.lockForVerification(pinned, candidate, token)))
+        .isTrue();
+    c.dsl.execute(
+        "INSERT INTO account_credential_admission_reservations"
+            + " (slot,candidate_key,lease_token,state,lease_until,window_start_ms,bucket_expiry_ms,settlement_facts,generation_scope,generation_key_id,generation_window_millis)"
+            + " SELECT slot,'rsh-v2-key-1-' || lpad(to_hex(slot),64,'0'),md5(slot::text)::uuid,"
+            + " 'HELD',clock_timestamp()+interval '10 minutes',0,120000,'{}','controlled','key-1',60000"
+            + " FROM generate_series(2,4096) AS slots(slot)");
+    assertThat(
+            tx.<Boolean>execute(unused ->
+                repository.tryClaim(
+                    pinned, "rsh-v2-key-1-" + "f".repeat(64), UUID.randomUUID(), 8_000, facts)))
+        .isFalse();
+  }
+
+  @Test
+  void subjectCustodyPreservesExpiredDebtAndFencesDistinctSettlers() {
+    Context c = context();
+    var repository = new AccountCredentialAdmissionReservationRepository(c.dsl);
+    var tx = new TransactionTemplate(new DataSourceTransactionManager(c.dataSource));
+    var generation = new Generation("controlled", "key-1", 60_000);
+    c.dsl.execute(
+        "INSERT INTO account_credential_admission_generation"
+            + "(singleton,policy_scope,digest_key_id,window_millis) VALUES (TRUE,?,?,?)",
+        generation.scope(),
+        generation.keyId(),
+        generation.windowMillis());
+    String candidate = "rsh-v2-key-1-" + "1".repeat(64);
+    UUID held = UUID.randomUUID();
+    UUID firstSettler = UUID.randomUUID();
+    UUID secondSettler = UUID.randomUUID();
+    var facts = new Facts(0, 120_000, "{}");
+    assertThat(tx.<Boolean>execute(unused -> repository.tryClaim(generation, candidate, held, 8_000, facts)))
+        .isTrue();
+    assertThat(
+            tx.<Facts>execute(unused ->
+                repository.claimSettlement(generation, candidate, held, firstSettler, 8_000)))
+        .isEqualTo(facts);
+    assertThat(tx.<Boolean>execute(unused -> repository.releaseKnownNonFailure(generation, candidate, held)))
+        .isFalse();
+    assertThat(
+            tx.<Facts>execute(unused ->
+                repository.claimSettlement(generation, candidate, null, secondSettler, 8_000)))
+        .isNull();
+    c.dsl.execute(
+        "UPDATE account_credential_admission_reservations"
+            + " SET lease_until=clock_timestamp()-interval '1 second' WHERE lease_token=?",
+        firstSettler);
+    assertThat(
+            tx.<Facts>execute(unused ->
+                repository.claimSettlement(generation, candidate, null, secondSettler, 8_000)))
+        .isEqualTo(facts);
+    assertThat(tx.<Boolean>execute(unused -> repository.releaseSettled(generation, candidate, firstSettler)))
+        .isFalse();
+    assertThat(
+            tx.<Boolean>execute(unused -> repository.releaseSettled(generation, candidate, secondSettler)))
+        .isTrue();
+  }
+
+  @Test
+  void expiredSubjectCustodyCannotTakeOverWhileVerificationTransactionHoldsTheRow()
+      throws Exception {
+    Context c = context();
+    var repository = new AccountCredentialAdmissionReservationRepository(c.dsl);
+    var tx = new TransactionTemplate(new DataSourceTransactionManager(c.dataSource));
+    var generation = new Generation("controlled", "key-1", 60_000);
+    c.dsl.execute(
+        "INSERT INTO account_credential_admission_generation"
+            + "(singleton,policy_scope,digest_key_id,window_millis) VALUES (TRUE,?,?,?)",
+        generation.scope(),
+        generation.keyId(),
+        generation.windowMillis());
+    String candidate = "rsh-v2-key-1-" + "2".repeat(64);
+    UUID held = UUID.randomUUID();
+    UUID settler = UUID.randomUUID();
+    var facts = new Facts(0, 120_000, "{}");
+    assertThat(tx.<Boolean>execute(unused -> repository.tryClaim(generation, candidate, held, 3_000, facts)))
+        .isTrue();
+    var locked = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    try (var executor = Executors.newSingleThreadExecutor()) {
+      var verifier =
+          executor.submit(() ->
+              tx.executeWithoutResult(unused -> {
+                assertThat(repository.lockForVerification(generation, candidate, held)).isTrue();
+                locked.countDown();
+                try {
+                  assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+                } catch (InterruptedException e) {
+                  Thread.currentThread().interrupt();
+                  throw new AssertionError(e);
+                }
+              }));
+      try {
+        assertThat(locked.await(3, TimeUnit.SECONDS)).isTrue();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        boolean expired = false;
+        do {
+          expired =
+              Boolean.TRUE.equals(
+                  c.dsl
+                      .fetchSingle(
+                          "SELECT lease_until<=clock_timestamp()"
+                              + " FROM account_credential_admission_reservations WHERE lease_token=?",
+                          held)
+                      .get(0, Boolean.class));
+          if (!expired) Thread.sleep(15);
+        } while (!expired && System.nanoTime() < deadline);
+        assertThat(expired).isTrue();
+        assertThatThrownBy(() ->
+                tx.<Facts>execute(unused ->
+                    repository.claimSettlement(generation, candidate, null, settler, 8_000)))
+            .isInstanceOfSatisfying(
+                DataAccessException.class, e -> assertThat(e.sqlState()).isEqualTo("55P03"));
+      } finally {
+        release.countDown();
+      }
+      verifier.get(3, TimeUnit.SECONDS);
+    }
+    assertThat(
+            tx.<Facts>execute(
+                unused -> repository.claimSettlement(generation, candidate, null, settler, 8_000)))
+        .isEqualTo(facts);
+    assertThat(tx.<Boolean>execute(unused -> repository.lockForVerification(generation, candidate, held)))
+        .isFalse();
+  }
+
+  @Test
+  void controlledSubjectCustodyAccountsOrdinaryFailureAfterVerificationTransaction() {
+    Context c = context();
+    var repository = new AccountCredentialAdmissionReservationRepository(c.dsl);
+    var transactions = new DataSourceTransactionManager(c.dataSource);
+    var tx = new TransactionTemplate(transactions);
+    var generation = new Generation("controlled", "key-1", 60_000);
+    c.dsl.execute(
+        "INSERT INTO account_credential_admission_generation"
+            + "(singleton,policy_scope,digest_key_id,window_millis) VALUES (TRUE,?,?,?)",
+        generation.scope(),
+        generation.keyId(),
+        generation.windowMillis());
+    Instant now = Instant.parse("2026-12-11T10:00:10Z");
+    var policy =
+        new AccountCredentialAbusePolicy(
+            generation.scope(),
+            now.minusSeconds(60),
+            now.plusSeconds(3600),
+            Duration.ofSeconds(60),
+            Duration.ofSeconds(120),
+            2,
+            16,
+            1_000_000,
+            4096,
+            100,
+            1000,
+            Duration.ofSeconds(2),
+            Duration.ofSeconds(5),
+            Duration.ofSeconds(10),
+            Duration.ofSeconds(1),
+            List.of(new AccountCredentialAbusePolicy.Rule(3, 2, 10, Duration.ofSeconds(1))));
+    var acknowledgements = new java.util.concurrent.atomic.AtomicInteger();
+    AccountCredentialAbuseService.Backend backend =
+        new AccountCredentialAbuseService.Backend() {
+          @Override
+          public AccountCredentialAbusePolicy.Signals admit(
+              AccountCredentialAbusePolicy input,
+              AccountCredentialAbuseService.Buckets keys,
+              Instant at) {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            Long held =
+                c.dsl
+                    .fetchSingle(
+                        "SELECT count(*) FROM account_credential_admission_reservations WHERE state='HELD'")
+                    .get(0, Long.class);
+            assertThat(held).isEqualTo(1L);
+            return new AccountCredentialAbusePolicy.Signals(0, 0, 0);
+          }
+
+          @Override
+          public boolean recordFailure(
+              AccountCredentialAbusePolicy input,
+              AccountCredentialAbuseService.Buckets keys,
+              Instant at) {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            Long settling =
+                c.dsl
+                    .fetchSingle(
+                        "SELECT count(*) FROM account_credential_admission_reservations WHERE state='SETTLING'")
+                    .get(0, Long.class);
+            assertThat(settling).isEqualTo(1L);
+            acknowledgements.incrementAndGet();
+            return true;
+          }
+        };
+    try (var key =
+        new AccountCredentialAbuseSubjectKeys.DigestKey(generation.keyId(), new byte[32])) {
+      var abuse =
+          new AccountCredentialAbuseService(
+              AccountCredentialAbusePolicySource.controlled(policy, key),
+              backend,
+              Clock.fixed(now, ZoneOffset.UTC));
+      var coordinator =
+          new AccountCredentialAdmissionCoordinator(
+              abuse, repository, abuse::settleRetainedFailure, transactions);
+      var source =
+          new AccountCredentialAbuseService.CredentialSourceContext(
+              "192.0.2.1", AccountCredentialAbuseService.Transport.HTTP);
+      var successful = coordinator.admit(source, "controlled@example.test");
+      tx.executeWithoutResult(unused -> coordinator.lockVerification(successful));
+      coordinator.releaseKnownNonFailure(successful);
+      assertThat(acknowledgements).hasValue(0);
+      var denial = coordinator.admit(source, "controlled@example.test");
+      tx.executeWithoutResult(unused -> coordinator.lockVerification(denial));
+      coordinator.recordFailure(denial);
+      assertThat(acknowledgements).hasValue(1);
+      assertThat(
+              c.dsl
+                  .fetchSingle("SELECT count(*) FROM account_credential_admission_reservations")
+                  .get(0, Long.class))
+          .isZero();
+    }
+  }
+
+  @Test
+  void expiredDebtRequiresLaterWindowAndCannotBeReadmittedAfterClockRollback() {
+    Context c = context();
+    var repository = new AccountCredentialAdmissionReservationRepository(c.dsl);
+    var tx = new TransactionTemplate(new DataSourceTransactionManager(c.dataSource));
+    var generation = new Generation("controlled", "key-1", 60_000);
+    c.dsl.execute(
+        "INSERT INTO account_credential_admission_generation"
+            + "(singleton,policy_scope,digest_key_id,window_millis) VALUES (TRUE,?,?,?)",
+        generation.scope(),
+        generation.keyId(),
+        generation.windowMillis());
+    String candidate = "rsh-v2-key-1-" + "3".repeat(64);
+    UUID held = UUID.randomUUID();
+    UUID settler = UUID.randomUUID();
+    var facts = new Facts(0, 120_000, "{}");
+    Boolean claimed =
+        tx.<Boolean>execute(unused -> repository.tryClaim(generation, candidate, held, 8_000, facts));
+    assertThat(claimed).isTrue();
+    Facts retained =
+        tx.<Facts>execute(
+            unused -> repository.claimSettlement(generation, candidate, held, settler, 8_000));
+    assertThat(retained).isEqualTo(facts);
+    Boolean overlapping =
+        tx.<Boolean>execute(
+            unused -> repository.releaseWithVerifiedWindow(generation, candidate, settler, 60_000));
+    assertThat(overlapping).isFalse();
+    Boolean later =
+        tx.<Boolean>execute(unused ->
+            repository.releaseWithVerifiedWindow(generation, candidate, settler, 120_000));
+    assertThat(later).isTrue();
+    Boolean clockRolledBack =
+        tx.<Boolean>execute(
+            unused -> repository.tryClaim(generation, candidate, UUID.randomUUID(), 8_000, facts));
+    assertThat(clockRolledBack).isFalse();
+    Boolean fresh =
+        tx.<Boolean>execute(unused ->
+            repository.tryClaim(
+                generation,
+                candidate,
+                UUID.randomUUID(),
+                8_000,
+                new Facts(120_000, 240_000, "{}")));
+    assertThat(fresh).isTrue();
   }
 
   @Test
