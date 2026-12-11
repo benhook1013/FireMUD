@@ -28,6 +28,7 @@ import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptContribution;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptDescriptor;
 import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.Database;
 
 /**
  * Genuine Account owner mutations. Fresh creator/legal sources and signer platform evidence are
@@ -252,10 +253,9 @@ public final class AccountControlUiOriginalOrderFixture implements AutoCloseable
       boolean ownedCompositionConnections,
       FreshTenantCreationEvidence creationEvidence)
       throws Exception {
-    this.temporary = temporary;
-    Objects.requireNonNull(actorClock, "actorClock");
-    Objects.requireNonNull(serviceClock, "serviceClock");
-    f =
+    this(
+        Objects.requireNonNull(actorClock, "actorClock"),
+        Objects.requireNonNull(serviceClock, "serviceClock"),
         new AccountControlUiOwnerSourcesFixture(
             jdbcUrl,
             username,
@@ -265,7 +265,42 @@ public final class AccountControlUiOriginalOrderFixture implements AutoCloseable
             gameDesignTenant,
             migrationTarget,
             ownedCompositionConnections,
-            creationEvidence);
+            creationEvidence),
+        redisHost,
+        redisPort,
+        temporary,
+        migrationTarget);
+  }
+
+  AccountControlUiOriginalOrderFixture(
+      Database clone,
+      String redisHost,
+      int redisPort,
+      Path temporary,
+      UUID gameDesignTenant,
+      Clock actorClock)
+      throws Exception {
+    this(
+        Objects.requireNonNull(actorClock, "actorClock"),
+        Clock.systemUTC(),
+        AccountControlUiOwnerSourcesFixture.fromCurrentClone(clone, temporary, gameDesignTenant),
+        redisHost,
+        redisPort,
+        temporary,
+        null);
+  }
+
+  private AccountControlUiOriginalOrderFixture(
+      Clock actorClock,
+      Clock serviceClock,
+      AccountControlUiOwnerSourcesFixture sources,
+      String redisHost,
+      int redisPort,
+      Path temporary,
+      String migrationTarget)
+      throws Exception {
+    this.temporary = temporary;
+    f = sources;
     RedisClient allocatedClient = null;
     try {
       signerFixture = new AccountControlUiSignerFixture(f, temporary, serviceClock);
