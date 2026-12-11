@@ -36,16 +36,18 @@ components:
   responses:
     FirstInvoiceInvalidRequest:
       description: >-
-        Malformed request. Preserves the typed Account owner refusal when present; Gateway-local or unrecognized
-        transport refusals may have no body.
+        Malformed request. Gateway validation can return status ERROR; a recognized Account owner refusal
+        returns FIRST_INVOICE_INVALID_REQUEST. An unrecognized upstream response can have no body.
       content:
         application/json:
           schema:
-            type: object
-            additionalProperties: false
-            required: [code]
-            properties:
-              code: {type: string, enum: [FIRST_INVOICE_INVALID_REQUEST]}
+            oneOf:
+              - $ref: '#/components/schemas/CheckoutGatewayError'
+              - type: object
+                additionalProperties: false
+                required: [code]
+                properties:
+                  code: {type: string, enum: [FIRST_INVOICE_INVALID_REQUEST]}
     FirstInvoiceEvidenceRefused:
       description: >-
         Exact retained evidence refused or outcome uncertain. The typed Account refusal may be absent.
@@ -60,15 +62,18 @@ components:
     FirstInvoiceTemporarilyUnavailable:
       description: >-
         Account authentication/reconciliation or Gateway rate-limit authority unavailable; no automatic retry.
-        Only the typed Account owner error has a body.
+        Gateway rate-limit unavailability can return status ERROR; a recognized Account owner error returns
+        AUTH_UNAVAILABLE. An unrecognized upstream response can have no body.
       content:
         application/json:
           schema:
-            type: object
-            additionalProperties: false
-            required: [code]
-            properties:
-              code: {type: string, enum: [AUTH_UNAVAILABLE]}
+            oneOf:
+              - $ref: '#/components/schemas/CheckoutGatewayError'
+              - type: object
+                additionalProperties: false
+                required: [code]
+                properties:
+                  code: {type: string, enum: [AUTH_UNAVAILABLE]}
     FirstInvoiceConfirmationUncertain:
       description: >-
         Gateway transport or upstream outcome uncertain. Account provider uncertainty may include the typed body;
@@ -83,6 +88,12 @@ components:
             properties:
               code: {type: string, enum: [FIRST_INVOICE_PROVIDER_UNCERTAIN]}
   schemas:
+    CheckoutGatewayError:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: {type: string, enum: [ERROR]}
     GatewayRoute:
       type: object
       properties:
@@ -208,9 +219,27 @@ paths:
                       authToken: {type: string, maxLength: 16384}
                       expiresAt: {type: string, format: date-time}
         '400': {description: Invalid bounded request or actual HTTPS required}
-        '401': {description: Primary authentication denied}
+        '401':
+          description: Primary authentication denied
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [status]
+                properties:
+                  status: {type: string, enum: [DENIED]}
         '408': {description: Gateway did not receive the complete request body within five seconds}
-        '409': {description: Account login request conflicts with retained idempotency evidence}
+        '409':
+          description: Account login request conflicts with retained idempotency evidence
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [status]
+                properties:
+                  status: {type: string, enum: [CONFLICT]}
         '413': {description: Login request exceeds the Gateway body limit}
         '415': {description: Login requires an application/json request}
         '429': {description: Receiving rate limit exceeded}

@@ -610,6 +610,26 @@ class AccountRecentReauthenticationReplayTest {
             bound.service.reauthenticateAndBindBilling(
                 exactRequest, actors, "controlled-bearer", effective -> {}, bind))
         .isSameAs(expired);
+
+    // Readback succeeds, but the original bearer is no longer current at response time.
+    org.mockito.Mockito.clearInvocations(bind, actors, bound.repository);
+    org.mockito.Mockito.doNothing().when(bind).accept(bound.evidence);
+    doAnswer(
+            ignored -> {
+              if (!TransactionSynchronizationManager.isActualTransactionActive()) throw expired;
+              return null;
+            })
+        .when(actors)
+        .requireCurrentOriginalToken(actor);
+    assertThatThrownBy(() ->
+            bound.service.reauthenticateAndBindBilling(
+                exactRequest, actors, "controlled-bearer", effective -> {}, bind))
+        .isSameAs(expired);
+    var expiryOrder = inOrder(bind, actors, bound.repository);
+    expiryOrder.verify(bind).accept(bound.evidence);
+    expiryOrder.verify(actors).requireCurrentOriginalToken(actor);
+    expiryOrder.verify(bound.repository).readExactOriginal(bound.evidence);
+    expiryOrder.verify(actors).requireCurrentOriginalToken(actor);
   }
 
   private static byte[] credentialFrame(byte[] payload) {

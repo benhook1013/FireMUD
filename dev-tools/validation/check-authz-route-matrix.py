@@ -5497,6 +5497,8 @@ def validate_first_invoice_routes(
         label = f"account-service {route_name}"
         if route.get("route_status") != "target_not_currently_routable":
             append_unique_error(errors, f"{label} must remain target_not_currently_routable")
+        if route.get("scope") != "account" or route.get("classification") != "account_scoped":
+            append_unique_error(errors, f"{label} must declare account scope and account_scoped classification")
         if route.get("subject_binding") != "authenticated_current_subscription_billing_owner":
             append_unique_error(
                 errors,

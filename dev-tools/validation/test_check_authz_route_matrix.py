@@ -259,6 +259,18 @@ class AuthzRouteMatrixValidationTest(unittest.TestCase):
                     )
                 )
 
+    def test_first_invoice_routes_require_account_scope_and_classification(self):
+        for field, value in (("classification", "public"), ("scope", "public")):
+            with self.subTest(field=field):
+                document = self.validator.yaml.safe_load(MATRIX.read_text(encoding="utf-8"))
+                route_name = EXPECTED_FIRST_INVOICE_ROUTES[2]
+                route_for(document, "account-service", route_name)[field] = value
+                errors = validate_document(self.validator, document)
+                self.assertIn(
+                    f"account-service {route_name} must declare account scope and account_scoped classification",
+                    errors,
+                )
+
     def test_first_invoice_routes_must_bind_the_authenticated_current_billing_owner(self):
         for route_name in EXPECTED_FIRST_INVOICE_ROUTES:
             with self.subTest(route=route_name):

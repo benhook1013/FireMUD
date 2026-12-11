@@ -89,6 +89,24 @@ class AccountCheckoutHttpClientTlsTest {
   }
 
   @Test
+  void classifiesUnregisteredSubscriptionCheckoutWithoutChangingKnownAccountStatuses() {
+    String path =
+        "/billing/hosting/subscriptions/22222222-2222-4222-8222-222222222222/first-invoice/confirm";
+    assertThat(
+            AccountCheckoutHttpClient.downstreamErrorStatus(
+                HttpMethod.POST, path, HttpStatus.NOT_FOUND))
+        .isEqualTo(HttpStatus.BAD_GATEWAY);
+    assertThat(
+            AccountCheckoutHttpClient.downstreamErrorStatus(
+                HttpMethod.POST, path, HttpStatus.CONFLICT))
+        .isEqualTo(HttpStatus.CONFLICT);
+    assertThat(
+            AccountCheckoutHttpClient.downstreamErrorStatus(
+                HttpMethod.POST, path, HttpStatus.SERVICE_UNAVAILABLE))
+        .isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+  }
+
+  @Test
   void forwardsOnlyNecessaryCheckoutHeadersAndUsesVerifiedHttps() throws Exception {
     var captured = new AtomicReference<CapturedRequest>();
     AtomicInteger requests = startServer(200, JSON_RESPONSE, captured);

@@ -313,12 +313,7 @@ public final class AccountCheckoutHttpClient {
       HttpHeaders headers,
       Mono<byte[]> responseBody) {
     if (!status.is2xxSuccessful()) {
-      HttpStatusCode safeStatus =
-          status.value() == HttpStatus.SERVICE_UNAVAILABLE.value()
-              ? status
-              : status.is3xxRedirection() || status.is5xxServerError()
-                  ? HttpStatus.BAD_GATEWAY
-                  : status;
+      HttpStatusCode safeStatus = downstreamErrorStatus(method, path, status);
       var empty = new ForwardedResponse(safeStatus, null, new byte[0]);
       return responseBody
           .map(body -> closedErrorResponse(method, path, status, safeStatus, headers, body))
@@ -348,6 +343,18 @@ public final class AccountCheckoutHttpClient {
                 ? new ForwardedResponse(status, contentType, body)
                 : ForwardedResponse.gatewayError())
         .defaultIfEmpty(ForwardedResponse.gatewayError());
+  }
+
+  static HttpStatusCode downstreamErrorStatus(HttpMethod method, String path, HttpStatusCode status) {
+    if (status.value() == HttpStatus.SERVICE_UNAVAILABLE.value()) return status;
+    // An exact subscription operation has no route-missing result. This can
+    // indicate that the Account listener has not registered checkout receiving.
+    if (status.is3xxRedirection()
+        || status.is5xxServerError()
+        || (status.value() == HttpStatus.NOT_FOUND.value() && isSubscriptionRoute(method, path))) {
+      return HttpStatus.BAD_GATEWAY;
+    }
+    return status;
   }
 
   // Confirm the route's result discriminator and handoff boundary; Account

@@ -174,8 +174,13 @@ class AccountControlUiAuthenticationGrpcCodecTest {
     String maxToken = "a." + "b".repeat(16_380) + ".c";
     String oversizedToken = "a." + "b".repeat(16_381) + ".c";
 
-    assertThat(new Authenticated(ACCOUNT_ID, maxToken, 1_900_000_000L).authToken())
-        .hasSize(AccountControlUiAuthenticationGrpcCodec.MAX_COMPACT_AUTH_TOKEN_BYTES);
+    var request = request();
+    var max = new Authenticated(ACCOUNT_ID, maxToken, 1_900_000_000L);
+    var encoded = AccountControlUiAuthenticationGrpcCodec.toResponse(request, max);
+    assertThat(
+            AccountControlUiAuthenticationGrpcCodec.requireResponse(request, encoded)
+                .authenticated())
+        .isEqualTo(max);
     assertThatThrownBy(() -> new Authenticated(ACCOUNT_ID, oversizedToken, 1_900_000_000L))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessage("Exact bounded Control-UI authentication message required");
