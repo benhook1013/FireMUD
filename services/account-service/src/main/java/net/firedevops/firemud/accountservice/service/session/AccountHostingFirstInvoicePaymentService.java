@@ -27,6 +27,7 @@ import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoi
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.BillingTimeExpired;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimBearerBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimTransportBudgetRefused;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.FreshReauthenticationInvoiceBusy;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.LatePaidReplayObservationUnavailable;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.UnconsentedObservationExpired;
@@ -43,6 +44,7 @@ import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.Verif
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationUnavailableException;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache.SourceUnavailableException;
 import org.postgresql.util.PSQLException;
+import org.springframework.dao.CannotAcquireLockException;
 import org.springframework.dao.TransientDataAccessException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -245,30 +247,35 @@ public final class AccountHostingFirstInvoicePaymentService {
             authorizationRequestId,
             expectedAuthorizationVersion,
             authorizationPurpose);
-    var evidence =
-        reauthentication.reauthenticateAndBindBilling(
-            new AccountRecentReauthenticationService.Request(
-                reauthenticationRequestId,
-                snapshot.accountId(),
-                AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
-                authorizationRequestId,
-                context,
-                email,
-                secret),
-            actors,
-            bearer,
-            policy -> {
-              // The owner invokes this callback only for a new proof; exact request replay
-              // returns its retained evidence before the fresh-state check. The eligibility check
-              // fences signed-success retention through the fresh proof transaction.
-              requireCompatibleBillingWindow(
-                  policy.recentAgeSeconds(), policy.maxClockSkewSeconds());
-              payments.requireReauthenticationEligible(snapshot.invoice(), snapshot.accountId());
-            },
-            current ->
-                payments.bindReauthenticationContext(
-                    snapshot.accountId(), subscriptionId, context, current));
-    return evidence.evidenceId();
+    try {
+      var evidence =
+          reauthentication.reauthenticateAndBindBilling(
+              new AccountRecentReauthenticationService.Request(
+                  reauthenticationRequestId,
+                  snapshot.accountId(),
+                  AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
+                  authorizationRequestId,
+                  context,
+                  email,
+                  secret),
+              actors,
+              bearer,
+              policy -> {
+                // The owner invokes this callback only for a new proof; exact request replay
+                // returns its retained evidence before the fresh-state check. The eligibility check
+                // fences signed-success retention through the fresh proof transaction.
+                requireCompatibleBillingWindow(
+                    policy.recentAgeSeconds(), policy.maxClockSkewSeconds());
+                payments.requireReauthenticationEligible(snapshot.invoice(), snapshot.accountId());
+              },
+              current ->
+                  payments.bindReauthenticationContext(
+                      snapshot.accountId(), subscriptionId, context, current));
+      return evidence.evidenceId();
+    } catch (FreshReauthenticationInvoiceBusy busy) {
+      // The owner transaction has unwound; a busy invoice is not a credential refusal.
+      throw new CannotAcquireLockException("First-invoice billing proof is temporarily busy", busy);
+    }
   }
 
   /**
