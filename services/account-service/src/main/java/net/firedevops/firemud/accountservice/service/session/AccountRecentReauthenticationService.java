@@ -14,6 +14,7 @@ import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -112,48 +113,56 @@ public final class AccountRecentReauthenticationService {
             ? null
             : primaryAuthentication.preverifyBillingPrimaryCredential(
                 request.accountId, EmailCanonicalization.normalize(request.email), request.secret);
-    return reauthenticate(
-        request,
-        action ->
-            actors.withCurrentAccount(
-                bearer,
-                actor -> {
-                  if (!request.accountId.equals(actor.accountId())) throw conflict();
-                  try {
-                    Attempt attempt = action.get();
-                    if (attempt.denial == null) {
-                      var evidence =
-                          requireCurrentBillingEvidenceLocked(
-                              attempt.evidence.evidenceId(),
-                              actor.accountId(),
-                              request.creationOperationId);
-                      bind.accept(evidence);
-                      Instant validatedAt = requireCurrentEvidence(evidence);
-                      if (!validatedAt.isBefore(evidence.billingContext().invoiceExpiresAt())) {
-                        throw new BillingTimeExpired();
-                      }
-                      actors.requireCurrentOriginalToken(actor);
-                    } else {
+    var authorizedActor =
+        new AtomicReference<AccountControlUiActorService.AccountAuthenticatedActor>();
+    var retainedEvidence =
+        reauthenticate(
+            request,
+            action ->
+                actors.withCurrentAccount(
+                    bearer,
+                    actor -> {
+                      if (!request.accountId.equals(actor.accountId())) throw conflict();
+                      authorizedActor.set(actor);
                       try {
+                        Attempt attempt = action.get();
+                        if (attempt.denial == null) {
+                          var evidence =
+                              requireCurrentBillingEvidenceLocked(
+                                  attempt.evidence.evidenceId(),
+                                  actor.accountId(),
+                                  request.creationOperationId);
+                          bind.accept(evidence);
+                          Instant validatedAt = requireCurrentEvidence(evidence);
+                          if (!validatedAt.isBefore(evidence.billingContext().invoiceExpiresAt())) {
+                            throw new BillingTimeExpired();
+                          }
+                          actors.requireCurrentOriginalToken(actor);
+                        } else {
+                          try {
+                            actors.requireCurrentOriginalToken(actor);
+                          } catch (
+                              AccountControlUiActorService.OriginalAccountBearerTimeRefused
+                                  expired) {
+                            // Keep the denial as a normal transaction result so failed-attempt
+                            // accounting commits before returning the session refusal.
+                            return new Attempt(null, attempt.denial, expired);
+                          }
+                        }
+                        return attempt;
+                      } catch (SignedSuccessAlreadyRetained
+                          | BillingTimeExpired
+                          | BillingProofExpired refused) {
+                        // Eligibility and binding may wait past bearer and billing deadlines.
                         actors.requireCurrentOriginalToken(actor);
-                      } catch (
-                          AccountControlUiActorService.OriginalAccountBearerTimeRefused expired) {
-                        // Keep the denial as a normal transaction result so failed-attempt
-                        // accounting commits before returning the session refusal.
-                        return new Attempt(null, attempt.denial, expired);
+                        throw refused;
                       }
-                    }
-                    return attempt;
-                  } catch (SignedSuccessAlreadyRetained
-                      | BillingTimeExpired
-                      | BillingProofExpired refused) {
-                    // Eligibility and binding may wait past bearer and billing deadlines.
-                    actors.requireCurrentOriginalToken(actor);
-                    throw refused;
-                  }
-                }),
-        validatePolicy,
-        account -> primaryAuthentication.applyBillingPrimaryVerification(account, verification));
+                    }),
+            validatePolicy,
+            account ->
+                primaryAuthentication.applyBillingPrimaryVerification(account, verification));
+    actors.requireCurrentOriginalToken(Objects.requireNonNull(authorizedActor.get()));
+    return retainedEvidence;
   }
 
   private static void requireRequest(Request request) {

@@ -166,9 +166,9 @@ public final class AccountCheckoutHttpClient {
     // Completion routes may perform multiple bounded owner-side provider reads.
     boolean completion = webhook || isConfirmationRoute(method, accountPath);
     int responseBudget = completion ? confirmationResponseTimeoutMs : responseTimeoutMs;
-    // The completion budget is for response work, not the TCP and TLS setup
-    // that happens first. Preserve a separate hard overall ceiling.
-    long handshakeBudget = completion ? responseTimeoutMs : 0;
+    // The response budget does not cover the TCP and TLS setup that happens
+    // first, even on ordinary reads. Keep the separate hard overall ceiling.
+    long handshakeBudget = responseTimeoutMs;
     Duration totalTimeout =
         Duration.ofMillis(
             Math.min(

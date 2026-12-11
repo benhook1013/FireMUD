@@ -1447,6 +1447,20 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
             Objects.requireNonNull(issued.sources().manager.getDataSource()),
             issued.account(),
             Files.createDirectory(temporary.resolve("fresh-renewal")));
+    // The negative case used four seconds and proved expiry against the
+    // database clock. The separate positive invoice gets a normal window.
+    control
+        .dsl()
+        .transaction(configuration -> {
+          var fixture = org.jooq.impl.DSL.using(configuration);
+          fixture.execute(
+              "INSERT INTO account_billing_reauthentication_policy_values (policy_scope,"
+                  + " policy_version, recent_age_seconds, max_clock_skew_seconds) VALUES"
+                  + " ('DEPLOYMENT', 3, 60, 0)");
+          fixture.execute(
+              "UPDATE account_billing_reauthentication_policy_current "
+                  + "SET policy_version = 3 WHERE policy_scope = 'DEPLOYMENT'");
+        });
     var payments =
         new AccountHostingFirstInvoicePaymentService(
             issued.actors(),
@@ -1515,7 +1529,7 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                         + " WHERE evidence_id = ?",
                     proof)
                 .get(0, Long.class))
-        .isEqualTo(4L);
+        .isEqualTo(60L);
   }
 
   private static java.time.Instant billingFixtureDatabaseTime(org.jooq.DSLContext dsl) {
