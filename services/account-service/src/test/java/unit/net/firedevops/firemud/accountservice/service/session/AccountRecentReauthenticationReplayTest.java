@@ -519,9 +519,11 @@ class AccountRecentReauthenticationReplayTest {
             })
         .when(bind)
         .accept(bound.evidence);
+    var bearerCheckTransactions = new ArrayList<Boolean>();
     doAnswer(
             call -> {
-              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+              bearerCheckTransactions.add(
+                  TransactionSynchronizationManager.isActualTransactionActive());
               return null;
             })
         .when(actors)
@@ -530,9 +532,12 @@ class AccountRecentReauthenticationReplayTest {
             bound.service.reauthenticateAndBindBilling(
                 exactRequest, actors, "controlled-bearer", effective -> {}, bind))
         .isSameAs(bound.evidence);
-    var bindingOrder = inOrder(bind, actors);
+    var bindingOrder = inOrder(bind, actors, bound.repository);
     bindingOrder.verify(bind).accept(bound.evidence);
     bindingOrder.verify(actors).requireCurrentOriginalToken(actor);
+    bindingOrder.verify(bound.repository).readExactOriginal(bound.evidence);
+    bindingOrder.verify(actors).requireCurrentOriginalToken(actor);
+    assertThat(bearerCheckTransactions).containsExactly(true, false);
     verify(bound.repository).findByEvidenceId(evidenceId);
     verify(bound.crypto, times(2)).recentReauthenticationRequestMac(eq("prior-key"), any());
     verify(bound.crypto, never()).currentKeyId();

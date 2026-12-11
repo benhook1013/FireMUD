@@ -88,8 +88,19 @@ public class AccountEmailLoginChallengeRepository {
   }
 
   /** Consumes only the still-current, unexpired login challenge for issuance. */
-  public boolean consumeUnexpired(AccountEmailLoginChallenge entity, LocalDateTime now) {
-    return consumeExact(entity, ACCOUNT_EMAIL_LOGIN_CHALLENGE.EXPIRES_AT.gt(now));
+  @org.springframework.transaction.annotation.Transactional(
+      propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+  public boolean consumeUnexpired(AccountEmailLoginChallenge entity) {
+    if (entity == null || entity.getId() == null) return false;
+    var row =
+        dsl.select(ACCOUNT_EMAIL_LOGIN_CHALLENGE.EXPIRES_AT)
+            .from(ACCOUNT_EMAIL_LOGIN_CHALLENGE)
+            .where(ACCOUNT_EMAIL_LOGIN_CHALLENGE.ID.eq(entity.getId()))
+            .and(ACCOUNT_EMAIL_LOGIN_CHALLENGE.ACCOUNT_ID.eq(entity.getAccountId()))
+            .forUpdate()
+            .fetchOne();
+    return row != null
+        && consumeExact(entity, ACCOUNT_EMAIL_LOGIN_CHALLENGE.EXPIRES_AT.gt(LocalDateTime.now()));
   }
 
   private boolean consumeExact(AccountEmailLoginChallenge entity, org.jooq.Condition extra) {

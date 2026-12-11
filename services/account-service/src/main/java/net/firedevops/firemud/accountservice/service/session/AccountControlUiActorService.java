@@ -433,11 +433,19 @@ public final class AccountControlUiActorService {
    */
   AcceptedSignerKey readAcceptedSignerKey(String keyId) {
     outsideSql();
-    String fingerprint =
-        AccountJwtJwksTrustedSource.publicKeyFingerprint(
-                publicSource.load(), publicSourcePin, keyId)
-            .orElseThrow(AccountControlUiActorService::denied);
-    return new AcceptedSignerKey(keyId, fingerprint);
+    try {
+      String fingerprint =
+          AccountJwtJwksTrustedSource.publicKeyFingerprint(
+                  publicSource.load(), publicSourcePin, keyId)
+              .orElseThrow(AccountControlUiActorService::denied);
+      return new AcceptedSignerKey(keyId, fingerprint);
+    } catch (IllegalStateException failure) {
+      if (AccountJwtJwksTrustedSource.isSourceRejected(failure)) {
+        throw new net.firedevops.firemud.accountservice.repository
+            .AccountAuthoritySourceEvidenceRepository.SourceEvidenceUnavailableException();
+      }
+      throw failure;
+    }
   }
 
   static void requireAcceptedSignerKey(
