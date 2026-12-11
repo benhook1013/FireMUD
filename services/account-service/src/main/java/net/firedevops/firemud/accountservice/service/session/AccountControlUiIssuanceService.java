@@ -357,7 +357,16 @@ public final class AccountControlUiIssuanceService {
                     throw new VerifiedPrimaryNonFailureRefusal(unavailable);
                   }
                   String macKey = cryptography.currentKeyId();
-                  String requestDigest = cryptography.requestDigest(macKey, exactRequest);
+                  String requestDigest;
+                  try {
+                    requestDigest = cryptography.requestDigest(macKey, exactRequest);
+                  } catch (AccountControlUiResponseCryptography.RequestMacUnavailable unavailable) {
+                    if (selectedAdmission == null || selectedAdmission.custody() == null) {
+                      throw unavailable;
+                    }
+                    // Primary succeeded but no issuance was prepared.
+                    throw new VerifiedPrimaryNonFailureRefusal(unavailable);
+                  }
                   var stored =
                       operations.prepare(
                           request.requestId,
