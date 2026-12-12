@@ -428,6 +428,14 @@ for required in (
 check_steps = [step for step in steps if step.get("name") == "🧪 Check Flyway Migration Versions"]
 if len(check_steps) != 1:
     raise SystemExit("CI must have exactly one Flyway version check step")
+gradle_prefix = "bash ./dev-tools/validation/run-gradle-with-dependency-recovery.sh --runner ./gradlew -- "
+if check_steps[0].get("run") != gradle_prefix + "checkFlywayVersions":
+    raise SystemExit("CI must run the Flyway Gradle check")
+grpc_steps = [step for step in steps if step.get("name") == "🧪 Check gRPC Transport Configuration"]
+if len(grpc_steps) != 1 or grpc_steps[0].get("run") != gradle_prefix + "checkGrpcTransportConfig checkGrpcPublicMethods":
+    raise SystemExit("CI must run both gRPC Gradle checks")
+if grpc_steps[0].get("if") != "${{ !cancelled() && steps.sanity-python.outcome == 'success' }}":
+    raise SystemExit("gRPC validation must still run after Flyway failure when shared setup succeeds")
 expected_base = (
     "${{ github.event_name == 'workflow_dispatch' && inputs.flyway_base_sha "
     "|| github.event_name == 'pull_request' && github.event.pull_request.base.sha "
@@ -435,6 +443,22 @@ expected_base = (
 )
 if check_steps[0].get("env", {}).get("FIREMUD_FLYWAY_BASE_REF") != expected_base:
     raise SystemExit("Flyway version check must preserve dispatch, PR-base, and push-before parent selection")
+helm_steps = workflow["jobs"]["helm-render-validation"]["steps"]
+helm_lint = [step for step in helm_steps if step.get("name") == "🧪 Lint tracked Helm charts"]
+if len(helm_lint) != 1 or helm_lint[0].get("run") != "bash ./dev-tools/validation/validate-helm.sh lint":
+    raise SystemExit("Combined Helm validation must retain chart lint")
+if helm_lint[0].get("if") != "${{ !cancelled() && steps.helm-python.outcome == 'success' }}":
+    raise SystemExit("Chart lint must still run after render failure when shared setup succeeds")
+helm_render_commands = {
+    step.get("run") for step in helm_steps
+    if step.get("name") in {"🧪 Validate rendered Helm manifests", "🧪 Validate hosted Telnet TLS contract"}
+}
+if helm_render_commands != {
+    "bash ./dev-tools/validation/validate-helm.sh render",
+    "bash ./dev-tools/tests/hosted-telnet-tls-contract.sh",
+}:
+    raise SystemExit("Combined Helm validation must retain schema and Telnet TLS checks")
+
 # Exercise the actual YAML fetch script against a shallow checkout, rather than
 # relying only on static command spelling or the checkout action's defaults.
 checker = Path(sys.argv[1]).resolve().parents[2] / "dev-tools/validation/check-flyway-versions.py"
@@ -561,9 +585,7 @@ for job in \
   yaml-lint \
   metrics-cardinality-check \
   flyway-migration-sanity-checks \
-  grpc-transport-config-sanity-checks \
   workflow-lint \
-  helm-lint \
   helm-render-validation \
   docs-check \
   frontend-checks \

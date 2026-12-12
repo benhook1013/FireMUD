@@ -82,6 +82,8 @@ import net.firedevops.firemud.common.publication.WorldSelectedPublicationArtifac
 import net.firedevops.firemud.common.publication.WorldSelectedPublicationArtifactInventoryEvidence.RegionGeneratorInput;
 import net.firedevops.firemud.common.publication.WorldSelectedPublicationArtifactInventoryEvidence.SelectedApplication;
 import net.firedevops.firemud.common.publication.WorldSelectedPublicationArtifactInventoryEvidence.SourceModel;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.Database;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
@@ -106,6 +108,9 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 @SuppressWarnings("resource")
 class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
   private static final Network NETWORK = Network.newNetwork();
+
+  private static final ForkPostgresDatabaseTemplate CURRENT_DATABASES =
+      new ForkPostgresDatabaseTemplate(AccountControlUiOwnerSourcesFixture::migrateCurrentTemplate);
 
   @Container
   static final PostgreSQLContainer<?> postgres =
@@ -151,14 +156,8 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
 
   @Test
   void finalizesBothOwnersExactlyAndKeepsTheirFullSourceVectorsPending() throws Exception {
-    try (var fixture =
-        new AccountControlUiOriginalOrderFixture(
-            postgres.getJdbcUrl(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            redis.getHost(),
-            redis.getMappedPort(6379),
-            temporary)) {
+    try (var database = CURRENT_DATABASES.checkout();
+        var fixture = currentFixture(database)) {
       var issued = fixture.issueCreator();
       var f = issued.sources();
       var selected = selected(f.tenant);
@@ -309,18 +308,9 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
   @Test
   void expiredRecoveryUsesDatabaseCutoffAndPreservesFinalizedOwnerUntilExactSettlement()
       throws Exception {
-    try (var fixture =
-        new AccountControlUiOriginalOrderFixture(
-            postgres.getJdbcUrl(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            redis.getHost(),
-            redis.getMappedPort(6379),
-            temporary,
-            UUID.randomUUID(),
-            Clock.systemUTC(),
-            null,
-            Clock.offset(Clock.systemUTC(), Duration.ofSeconds(-270)))) {
+    try (var database = CURRENT_DATABASES.checkout();
+        var fixture =
+            currentFixture(database, Clock.offset(Clock.systemUTC(), Duration.ofSeconds(-270)))) {
       var issued = fixture.issueCreator();
       var f = issued.sources();
       var selected = selectedForSettlement(f.tenant);
@@ -486,18 +476,8 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
   @Test
   void expiredPreliminaryRecoveryContinuesAcrossSameExpiryRowsByKeyset() throws Exception {
     var serviceClock = new MutableOffsetClock(Clock.systemUTC(), -270L);
-    try (var fixture =
-        new AccountControlUiOriginalOrderFixture(
-            postgres.getJdbcUrl(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            redis.getHost(),
-            redis.getMappedPort(6379),
-            temporary,
-            UUID.randomUUID(),
-            Clock.systemUTC(),
-            null,
-            serviceClock)) {
+    try (var database = CURRENT_DATABASES.checkout();
+        var fixture = currentFixture(database, serviceClock)) {
       var issued = fixture.issueCreator();
       var f = issued.sources();
       var selected = selectedForSettlement(f.tenant);
@@ -566,18 +546,8 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
   void expiredPreliminaryRecoveryAcceptsRetainedExpiredIssuersAndKeepsFinalAuthorization(
       String issuerStatus) throws Exception {
     var serviceClock = new MutableOffsetClock(Clock.systemUTC(), -270L);
-    try (var fixture =
-        new AccountControlUiOriginalOrderFixture(
-            postgres.getJdbcUrl(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            redis.getHost(),
-            redis.getMappedPort(6379),
-            temporary,
-            UUID.randomUUID(),
-            Clock.systemUTC(),
-            null,
-            serviceClock)) {
+    try (var database = CURRENT_DATABASES.checkout();
+        var fixture = currentFixture(database, serviceClock)) {
       var issued = fixture.issueCreator();
       var f = issued.sources();
       var selected = selectedForSettlement(f.tenant);
@@ -685,14 +655,8 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
 
   @Test
   void commitsExactAutomationEmptySettlementAndReleasesOnlyThatOperation() throws Exception {
-    try (var fixture =
-        new AccountControlUiOriginalOrderFixture(
-            postgres.getJdbcUrl(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            redis.getHost(),
-            redis.getMappedPort(6379),
-            temporary)) {
+    try (var database = CURRENT_DATABASES.checkout();
+        var fixture = currentFixture(database)) {
       var issued = fixture.issueCreator();
       var f = issued.sources();
       var selected = selectedForSettlement(f.tenant);
@@ -927,14 +891,8 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
 
   @Test
   void commitsExactEntityEmptySettlementAndReleasesOnlyThatOperation() throws Exception {
-    try (var fixture =
-        new AccountControlUiOriginalOrderFixture(
-            postgres.getJdbcUrl(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            redis.getHost(),
-            redis.getMappedPort(6379),
-            temporary)) {
+    try (var database = CURRENT_DATABASES.checkout();
+        var fixture = currentFixture(database)) {
       var issued = fixture.issueCreator();
       var f = issued.sources();
       var selected = selectedForSettlement(f.tenant);
@@ -1280,14 +1238,8 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
 
   @Test
   void postgresRejectsMalformedEntityFramesWithoutReleasingItsParticipation() throws Exception {
-    try (var fixture =
-        new AccountControlUiOriginalOrderFixture(
-            postgres.getJdbcUrl(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            redis.getHost(),
-            redis.getMappedPort(6379),
-            temporary)) {
+    try (var database = CURRENT_DATABASES.checkout();
+        var fixture = currentFixture(database)) {
       var issued = fixture.issueCreator();
       var f = issued.sources();
       var selected = selectedForSettlement(f.tenant);
@@ -1368,14 +1320,8 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
   @Test
   void postgresPreservesCanonicalAutomationTimestampBytesAndRejectsNoncanonicalFrames()
       throws Exception {
-    try (var fixture =
-        new AccountControlUiOriginalOrderFixture(
-            postgres.getJdbcUrl(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            redis.getHost(),
-            redis.getMappedPort(6379),
-            temporary)) {
+    try (var database = CURRENT_DATABASES.checkout();
+        var fixture = currentFixture(database)) {
       var issued = fixture.issueCreator();
       var f = issued.sources();
       var selected = selectedForSettlement(f.tenant);
@@ -1467,14 +1413,8 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
 
   @Test
   void postgresRejectsChangedNamespaceUnknownFamilyAndSelectedScopeEvidence() throws Exception {
-    try (var fixture =
-        new AccountControlUiOriginalOrderFixture(
-            postgres.getJdbcUrl(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            redis.getHost(),
-            redis.getMappedPort(6379),
-            temporary)) {
+    try (var database = CURRENT_DATABASES.checkout();
+        var fixture = currentFixture(database)) {
       var issued = fixture.issueCreator();
       var f = issued.sources();
       var selected = selected(f.tenant);
@@ -1551,6 +1491,22 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
           changedSelectedBinding.canonicalBytes(),
           "Selected content scope differs from original reservation");
     }
+  }
+
+  private AccountControlUiOriginalOrderFixture currentFixture(Database database) throws Exception {
+    return currentFixture(database, Clock.systemUTC());
+  }
+
+  private AccountControlUiOriginalOrderFixture currentFixture(Database database, Clock serviceClock)
+      throws Exception {
+    return new AccountControlUiOriginalOrderFixture(
+        database,
+        redis.getHost(),
+        redis.getMappedPort(6379),
+        temporary,
+        UUID.randomUUID(),
+        Clock.systemUTC(),
+        serviceClock);
   }
 
   private static void assertRejectedByPostgres(

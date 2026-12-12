@@ -199,8 +199,12 @@
               "partition": 1,
               "weight_seconds": 112.149
             },
+            "net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionDispatchPostgresIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 285.492
+            },
             "net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecyclePostgresIntegrationTest": {
-              "partition": 1,
+              "partition": 2,
               "weight_seconds": 47.457
             },
             "net.firedevops.firemud.accountservice.repository.AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest": {
@@ -268,7 +272,7 @@
               "weight_seconds": 102.152
             },
             "net.firedevops.firemud.accountservice.service.session.AccountOriginalDraftOrderPostgresIntegrationTest": {
-              "partition": 4,
+              "partition": 3,
               "weight_seconds": 210.979
             },
             "net.firedevops.firemud.accountservice.service.session.AccountPublicationAuthorizationMtlsPostgresIntegrationTest": {

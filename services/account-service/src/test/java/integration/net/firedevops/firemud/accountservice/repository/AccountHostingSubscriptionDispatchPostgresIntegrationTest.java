@@ -12,6 +12,7 @@ import com.stripe.net.ApiResource.RequestMethod;
 import com.stripe.net.BaseAddress;
 import com.stripe.net.RequestOptions;
 import com.stripe.net.StripeResponseGetter;
+import integration.net.firedevops.firemud.accountservice.repository.AccountPostgresIntegrationFixture;
 import integration.net.firedevops.firemud.accountservice.repository.CanonicalHostingSubscriptionTestFixture;
 import java.io.InputStream;
 import java.lang.reflect.Type;
@@ -61,6 +62,7 @@ import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.jooq.impl.DefaultExecuteListener;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -81,6 +83,10 @@ import tools.jackson.databind.json.JsonMapper;
 class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   @TempDir Path invoiceCheckoutDirectory;
 
+  @RegisterExtension
+  final AccountPostgresIntegrationFixture.ForkDatabaseCases databases =
+      new AccountPostgresIntegrationFixture.ForkDatabaseCases();
+
   private static final String DIGEST = "sha256:" + "a".repeat(64);
   private static final AtomicLong GAME_ROWS = new AtomicLong(90000);
 
@@ -93,7 +99,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   void firstRetainedExactSignedSuccessBlocksBothUnpaidCancellationPaths(boolean claimed)
       throws Exception {
     verifyTerminalUnpaidCancellationWithoutSignedSuccess(claimed);
-    var source = unpaidCancellationDataSource(null);
+    var source = currentDataSource();
     var f = CanonicalHostingSubscriptionTestFixture.create(source);
     var checkout = f.withCheckoutDirectory(invoiceCheckoutDirectory).awaitFirstInvoice();
     if (claimed) {
@@ -136,7 +142,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   }
 
   private void verifyTerminalUnpaidCancellationWithoutSignedSuccess(boolean claimed) {
-    var source = unpaidCancellationDataSource(null);
+    var source = currentDataSource();
     var fixture = CanonicalHostingSubscriptionTestFixture.create(source);
     var checkout = fixture.withCheckoutDirectory(invoiceCheckoutDirectory).awaitFirstInvoice();
     if (claimed) {
@@ -160,7 +166,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   @Test
   void rawCancellationRejectsStaleSnapshotAndSeesExactInboxSuccessAtReadCommitted()
       throws Exception {
-    var source = unpaidCancellationDataSource(null);
+    var source = currentDataSource();
     var f = CanonicalHostingSubscriptionTestFixture.create(source);
     var checkout = f.withCheckoutDirectory(invoiceCheckoutDirectory).awaitFirstInvoice();
     var signed = checkout.syntheticSignedSuccess();
@@ -191,7 +197,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
 
   @Test
   void expiredTransportBudgetRetainsExactWinningClaimWithoutConfirming() {
-    var source = unpaidCancellationDataSource(null);
+    var source = currentDataSource();
     var f = CanonicalHostingSubscriptionTestFixture.create(source);
     var checkout = f.withCheckoutDirectory(invoiceCheckoutDirectory).awaitFirstInvoice();
     var dispatch =
@@ -260,7 +266,8 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
 
   @Test
   void newNoSendMarkerUsesItsActualTransactionIdentity() {
-    var source = unpaidCancellationDataSource("1047.0.1");
+    String schema = "hosting_unpaid_cancel_" + UUID.randomUUID().toString().replace("-", "");
+    var source = historicalDataSource(schema, "1047.0.1");
     var wallet = CanonicalHostingSubscriptionTestFixture.create(source);
     var checkout = wallet.withCheckoutDirectory(invoiceCheckoutDirectory).awaitFirstInvoice();
     var dispatch =
@@ -311,8 +318,14 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
         });
   }
 
-  private static DriverManagerDataSource unpaidCancellationDataSource(String target) {
-    String schema = "hosting_unpaid_cancel_" + UUID.randomUUID().toString().replace("-", "");
+  private DriverManagerDataSource currentDataSource() {
+    var source = databases.checkout();
+    // Keep the original JDBC timeout defaults for waits and locks in these cases.
+    source.setConnectionProperties(null);
+    return source;
+  }
+
+  private static DriverManagerDataSource historicalDataSource(String schema, String target) {
     var source =
         new DriverManagerDataSource(
             POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
@@ -712,7 +725,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   @Test
   void expiredUndispatchedFirstClaimRecoversThroughExactlyOneInitialCreate() {
     Fixture f = fixture(null);
-    var provisioning = service(f);
+    var provisioning = migratedService(f);
     var first = claim(f, 1);
     awaitProvisioningTime(f, "retry_at");
     var second = claim(f, first.subscriptionRowVersion());
@@ -755,7 +768,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   @Test
   void realInitialSdkCreateOnlyLinksAwaitingInvoiceAndCannotCommitHostingAuthority() {
     Fixture f = fixture(null);
-    var provisioning = service(f);
+    var provisioning = migratedService(f);
     var claim = claim(f, 1);
     var result =
         (AccountHostingSubscriptionProvisioningService.AwaitingPayment)
@@ -784,7 +797,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   @Test
   void billingPolicyRolloverStopsPayableReadbackWhileRetainingExactCustody() {
     Fixture f = fixture(null);
-    var provisioning = service(f);
+    var provisioning = migratedService(f);
     var claim = claim(f, 1);
     UUID dispatchId = UUID.randomUUID();
     UUID lifecycleId = UUID.randomUUID();
@@ -872,12 +885,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
 
   @Test
   void firstAuthorizingReceiptRequiresSameTransactionCheckoutCompletion(@TempDir Path custodyRoot) {
-    String schema = "hosting_dispatch_" + UUID.randomUUID().toString().replace("-", "");
-    var source =
-        new DriverManagerDataSource(
-            POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-    source.setSchema(schema);
-    migrate(source, schema, null);
+    var source = currentDataSource();
 
     var f =
         CanonicalHostingSubscriptionTestFixture.create(source).withCheckoutDirectory(custodyRoot);
@@ -960,12 +968,7 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   @Test
   void billingEvidenceSourceGuardHoldsBothPolicyPointersUntilTransactionEnds(
       @TempDir Path custodyRoot) throws SQLException {
-    String schema = "hosting_dispatch_" + UUID.randomUUID().toString().replace("-", "");
-    var source =
-        new DriverManagerDataSource(
-            POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-    source.setSchema(schema);
-    migrate(source, schema, null);
+    var source = currentDataSource();
     var f =
         CanonicalHostingSubscriptionTestFixture.create(source).withCheckoutDirectory(custodyRoot);
     var consent =
@@ -1794,11 +1797,11 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
         new DataSourceTransactionManager(f.source()));
   }
 
-  private static Fixture fixture(String target) {
+  private Fixture fixture(String target) {
     return fixture(target, Duration.ofHours(1));
   }
 
-  private static Fixture fixture(String target, Duration absoluteTimeout) {
+  private Fixture fixture(String target, Duration absoluteTimeout) {
     return fixture(
         target,
         absoluteTimeout,
@@ -1807,13 +1810,12 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
             : Duration.ofSeconds(10));
   }
 
-  private static Fixture fixture(String target, Duration absoluteTimeout, Duration claimLease) {
-    String schema = "hosting_dispatch_" + UUID.randomUUID().toString().replace("-", "");
-    var source =
-        new DriverManagerDataSource(
-            POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-    source.setSchema(schema);
-    migrate(source, schema, target);
+  private Fixture fixture(String target, Duration absoluteTimeout, Duration claimLease) {
+    String schema =
+        target == null
+            ? AccountPostgresIntegrationFixture.FORK_CURRENT_SCHEMA
+            : "hosting_dispatch_" + UUID.randomUUID().toString().replace("-", "");
+    var source = target == null ? currentDataSource() : historicalDataSource(schema, target);
     DSLContext dsl = DSL.using(new TransactionAwareDataSourceProxy(source), SQLDialect.POSTGRES);
     var transaction = new TransactionTemplate(new DataSourceTransactionManager(source));
     transaction.setTimeout(10);
