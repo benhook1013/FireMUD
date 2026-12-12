@@ -1103,7 +1103,8 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
         "TRUNCATE TABLE world_canonical_initial_player_location_operation,"
             + " character_location, world_player_movement_receipt",
         "55000");
-    assertSqlState(source, "TRUNCATE TABLE character_location, world_player_movement_receipt", "55000");
+    assertSqlState(
+        source, "TRUNCATE TABLE character_location, world_player_movement_receipt", "55000");
     assertSqlState(source, "TRUNCATE TABLE world_player_movement_receipt", "23514");
   }
 
