@@ -8,6 +8,7 @@ import net.firedevops.firemud.common.account.capacity.AccountCapacityOriginConti
 import net.firedevops.firemud.common.account.capacity.AccountCapacityOriginResolution;
 import net.firedevops.firemud.common.account.capacity.AccountCapacityOriginResolution.Status;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
  * Manually composed single bounded recovery attempt. No scheduler, release, rearm or registration.
@@ -51,6 +52,10 @@ public final class AccountCapacityOriginRecovery {
   public Outcome attempt(
       Request request, String authenticatedCaller, boolean retireIfUnaccepted, Instant deadline) {
     Objects.requireNonNull(deadline);
+    if (TransactionSynchronizationManager.isActualTransactionActive()
+        || TransactionSynchronizationManager.isSynchronizationActive()) {
+      return Outcome.HELD_UNAVAILABLE;
+    }
     Instant now = clock.instant();
     try {
       request.requireStructurallyValid();
