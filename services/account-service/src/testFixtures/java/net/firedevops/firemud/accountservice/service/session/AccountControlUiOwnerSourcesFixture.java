@@ -68,7 +68,10 @@ import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
 import net.firedevops.firemud.common.tenant.FreshTenantCreatorDigest;
 import net.firedevops.firemud.common.tenant.FreshTenantCreatorEvidence;
 import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.ConnectionSettings;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.Database;
 import org.flywaydb.core.Flyway;
+import org.flywaydb.core.api.configuration.FluentConfiguration;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
@@ -86,6 +89,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /** Real Account source/auth owners with explicitly stipulated upstream creator/legal inputs. */
 final class AccountControlUiOwnerSourcesFixture {
+  private static final String CURRENT_CLONE_SCHEMA = "control_ui_owner_current";
   private static final String NAMESPACE = "control-ui-owner-proof";
   private static final String CONTROLLED_POLICY_SOURCE_ROOT =
       "/controlled-test/owner-protected-mount";
@@ -187,6 +191,50 @@ final class AccountControlUiOwnerSourcesFixture {
       boolean ownedCompositionConnections,
       FreshTenantCreationEvidence creationEvidence)
       throws Exception {
+    this(
+        new DriverManagerDataSource(jdbcUrl, username, password),
+        root,
+        installNegativeIssuer,
+        tenant,
+        migrationTarget,
+        ownedCompositionConnections,
+        creationEvidence,
+        false);
+  }
+
+  static void migrateCurrentTemplate(ConnectionSettings settings) {
+    var dataSource = cloneDataSource(settings);
+    dataSource.setSchema(CURRENT_CLONE_SCHEMA);
+    migrationConfiguration(dataSource, CURRENT_CLONE_SCHEMA).load().migrate();
+  }
+
+  static AccountControlUiOwnerSourcesFixture fromCurrentClone(
+      Database clone, Path root, UUID tenant) throws Exception {
+    return new AccountControlUiOwnerSourcesFixture(
+        cloneDataSource(clone.connectionSettings()),
+        root,
+        false,
+        tenant,
+        null,
+        false,
+        defaultCreation(tenant),
+        true);
+  }
+
+  private static DriverManagerDataSource cloneDataSource(ConnectionSettings settings) {
+    return new DriverManagerDataSource(settings.url(), settings.username(), settings.password());
+  }
+
+  private AccountControlUiOwnerSourcesFixture(
+      DriverManagerDataSource dataSource,
+      Path root,
+      boolean installNegativeIssuer,
+      UUID tenant,
+      String migrationTarget,
+      boolean ownedCompositionConnections,
+      FreshTenantCreationEvidence creationEvidence,
+      boolean currentClone)
+      throws Exception {
     this.creationEvidence = Objects.requireNonNull(creationEvidence, "creationEvidence");
     if (!creationEvidence.canonicalTenantId().equals(tenant)) {
       throw new IllegalArgumentException(
@@ -197,14 +245,18 @@ final class AccountControlUiOwnerSourcesFixture {
           "Only the preserved 160.1 source-retention, 1006 parent, 1007 preliminary source-read, 1009 selected-owner predecessor, or 1010 selected-publication closure predecessor is supported");
     }
     this.tenant = Objects.requireNonNull(tenant);
-    String schema = "control_ui_owner_" + UUID.randomUUID().toString().replace("-", "");
-    var dataSource = new DriverManagerDataSource(jdbcUrl, username, password);
+    String schema =
+        currentClone
+            ? CURRENT_CLONE_SCHEMA
+            : "control_ui_owner_" + UUID.randomUUID().toString().replace("-", "");
     dataSource.setSchema(schema);
     migrationSource = dataSource;
     migrationSchema = schema;
-    var migrations = migrationConfiguration();
-    if (migrationTarget != null) migrations.target(migrationTarget);
-    migrations.load().migrate();
+    if (!currentClone) {
+      var migrations = migrationConfiguration(migrationSource, migrationSchema);
+      if (migrationTarget != null) migrations.target(migrationTarget);
+      migrations.load().migrate();
+    }
     compositionPool = ownedCompositionConnections ? new com.zaxxer.hikari.HikariDataSource() : null;
     try {
       if (compositionPool != null) {
@@ -804,10 +856,11 @@ final class AccountControlUiOwnerSourcesFixture {
 
   /** Applies only the remaining real migrations, without rewriting retained fixture rows. */
   void upgradeToCurrent() {
-    migrationConfiguration().load().migrate();
+    migrationConfiguration(migrationSource, migrationSchema).load().migrate();
   }
 
-  private org.flywaydb.core.api.configuration.FluentConfiguration migrationConfiguration() {
+  private static FluentConfiguration migrationConfiguration(
+      DriverManagerDataSource migrationSource, String migrationSchema) {
     return Flyway.configure()
         .dataSource(migrationSource)
         .schemas(migrationSchema)

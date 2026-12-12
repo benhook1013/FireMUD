@@ -12,7 +12,6 @@ import java.security.MessageDigest;
 import java.security.Signature;
 import java.security.interfaces.RSAPublicKey;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -46,8 +45,8 @@ import net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerTest
 import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository;
 import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository.JournalConflictException;
 import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository.JournalUnavailableException;
-import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
-import net.firedevops.firemud.test.TestContainerImages;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.ConnectionSettings;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.exception.DataAccessException;
@@ -61,8 +60,6 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
-import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -74,6 +71,7 @@ import tools.jackson.databind.json.JsonMapper;
 @Testcontainers(disabledWithoutDocker = true)
 @SuppressWarnings("resource")
 class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
+  private static final String SCHEMA = "gs_login_journal";
   private static final String TABLE = "game_session_initial_gameplay_login_journal";
   private static final Clock CLOCK =
       Clock.fixed(Instant.parse("2026-10-05T10:00:00Z"), ZoneOffset.UTC);
@@ -82,11 +80,16 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
   private static final JsonMapper JSON = JsonMapper.builder().build();
   private static KeyPair keys;
 
-  @Container
-  static PostgreSQLContainer<?> postgres =
-      new PostgreSQLContainer<>(TestContainerImages.postgres());
+  private static final ForkPostgresDatabaseTemplate DATABASES =
+      new ForkPostgresDatabaseTemplate(connection ->
+          CanonicalGameplayIssuerTestFixtures.migrateSchema(
+              journalDataSource(connection),
+              SCHEMA,
+              "filesystem:"
+                  + Path.of("src/main/resources/db/migration").toAbsolutePath().normalize(),
+              null));
 
-  private String schema;
+  private ForkPostgresDatabaseTemplate.Database database;
   private DriverManagerDataSource dataSource;
   private DSLContext dsl;
   private TransactionTemplate transactions;
@@ -94,26 +97,15 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
 
   @BeforeAll
   static void controlledSigningKey() throws Exception {
-    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(postgres);
     var generator = KeyPairGenerator.getInstance("RSA");
     generator.initialize(3072);
     keys = generator.generateKeyPair();
   }
 
   @BeforeEach
-  void migratedIsolatedSchema() {
-    schema = "gs_login_journal_" + UUID.randomUUID().toString().replace("-", "");
-    dataSource = new DriverManagerDataSource();
-    dataSource.setDriverClassName("org.postgresql.Driver");
-    dataSource.setUrl(postgres.getJdbcUrl());
-    dataSource.setUsername(postgres.getUsername());
-    dataSource.setPassword(postgres.getPassword());
-    dataSource.setSchema(schema);
-    CanonicalGameplayIssuerTestFixtures.migrateSchema(
-        dataSource,
-        schema,
-        "filesystem:" + Path.of("src/main/resources/db/migration").toAbsolutePath().normalize(),
-        null);
+  void migratedIsolatedDatabase() {
+    database = DATABASES.checkout();
+    dataSource = journalDataSource(database.connectionSettings());
     dsl = DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
     transactions = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
     transactions.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
@@ -122,15 +114,18 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
   }
 
   @AfterEach
-  void disposeOnlyOwnedSchema() throws Exception {
-    if (schema != null) {
-      try (var connection =
-              DriverManager.getConnection(
-                  postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
-          var statement = connection.createStatement()) {
-        statement.execute("DROP SCHEMA IF EXISTS \"" + schema + "\" CASCADE");
-      }
+  void disposeOnlyOwnedDatabase() {
+    if (database != null) {
+      database.close();
     }
+  }
+
+  private static DriverManagerDataSource journalDataSource(ConnectionSettings connection) {
+    var source =
+        new DriverManagerDataSource(connection.url(), connection.username(), connection.password());
+    source.setDriverClassName("org.postgresql.Driver");
+    source.setSchema(SCHEMA);
+    return source;
   }
 
   @Test
@@ -164,7 +159,7 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
             dsl.fetch(
                     "SELECT column_name FROM information_schema.columns"
                         + " WHERE table_schema = ? AND table_name = ?",
-                    schema,
+                    SCHEMA,
                     TABLE)
                 .getValues("column_name", String.class))
         .containsExactlyInAnyOrder(

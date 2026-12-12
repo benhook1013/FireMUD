@@ -637,7 +637,7 @@ log = root / "commands.jsonl"
 if kind == "gradle":
     assert not log.exists(), "current bootJar tasks must precede every image build"
     assert args == [
-        "--no-configuration-cache", "--max-workers=1", "--no-parallel",
+        "--no-configuration-cache", "--max-workers=2", "--parallel",
         "-Dorg.gradle.jvmargs=-Xmx2560m -Dfile.encoding=UTF-8", "-PincludeLoadTesting=false",
         *[f":{service}:bootJar" for service in services],
         "--info", "--console=plain",

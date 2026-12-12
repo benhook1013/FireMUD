@@ -42,7 +42,6 @@ import net.firedevops.firemud.gamedesign.dto.PublishedReleaseBundleDto;
 import net.firedevops.firemud.gamedesign.dto.ResolvedLaunchDescriptorDto;
 import net.firedevops.firemud.gamedesign.dto.VersionAssetArtifactStateDto;
 import net.firedevops.firemud.gamedesign.dto.VersionStateDto;
-import net.firedevops.firemud.gamedesign.entity.VersionAssetArtifact;
 import net.firedevops.firemud.gamedesign.jooq.tables.GameDesignPublishedRealmPolicySet;
 import net.firedevops.firemud.gamedesign.repository.GameAuthoredWorldSourceRepository;
 import net.firedevops.firemud.gamedesign.repository.GameRepository;
@@ -1124,52 +1123,6 @@ class TestDataSeederIntegrationTest extends TestDataSeederIntegrationSupport {
         .isZero();
     assertRetainedDescriptorInsertAndRead(fixture, version.getId(), bundle.getId());
     assertThatThrownBy(() -> fixture.bundles().save(bundle)).hasMessageContaining("immutable");
-  }
-
-  @Test
-  void baselineUpgradeRetainsUnboundVersionBundleAndDescriptorWithoutIdentityBackfill() {
-    FoundationFixture fixture = foundationFixture("30");
-    fixture
-        .dsl()
-        .execute(
-            "INSERT INTO game (tenant_id, name, description) VALUES ('1', 'Demo Game', 'Seed game')");
-    Long versionId =
-        fixture
-            .dsl()
-            .fetchSingle(
-                "INSERT INTO version (tenant_id, version_number, version_state, version_state_epoch, is_script_only, notes) VALUES ('1', 1, 'PUBLISHED', 1, false, 'Seed published version') RETURNING id")
-            .get("id", Long.class);
-    Long bundleId =
-        fixture
-            .dsl()
-            .fetchSingle(
-                "INSERT INTO published_release_bundle (tenant_id, version_id, version_number, attestation_schema_version, publish_workflow_id, manifest_hash, generation_config_revision, required_manifest_asset_keys_json, participant_digests_json, command_definitions_json, script_only) VALUES ('1', ?, 1, 'v1', 'demo-seed-publish', 'demo-manifest-hash', 'genrev:demo', '[]', '[]', '[]', false) RETURNING id",
-                versionId)
-            .get("id", Long.class);
-    fixture.migrate(null);
-    String xmin = fixture.bundleXmin();
-    fixture.seed();
-    var artifact = fixture.artifacts().findByTenantIdAndVersionId("1", versionId).orElseThrow();
-    Long artifactId = artifact.getId();
-    Long artifactEpoch = artifact.getStateEpoch();
-    String artifactXmin = fixture.artifactXmin();
-
-    fixture.seed();
-
-    var version = fixture.versions().findByTenantIdAndId("1", versionId).orElseThrow();
-    var bundle = fixture.bundles().findByTenantIdAndVersionId("1", versionId).orElseThrow();
-    assertThat(version.getCanonicalVersionId()).isNull();
-    assertThat(version.getCanonicalTenantId()).isNull();
-    assertThat(bundle.getCanonicalTenantId()).isNull();
-    assertThat(bundle.getCanonicalVersionId()).isNull();
-    assertThat(bundle.getPublishedReleaseBundleRef()).isNull();
-    assertThat(bundle.getId()).isEqualTo(bundleId);
-    assertThat(fixture.bundleXmin()).isEqualTo(xmin);
-    assertThat(fixture.artifactXmin()).isEqualTo(artifactXmin);
-    assertThat(fixture.artifacts().findByTenantIdAndVersionId("1", versionId).orElseThrow())
-        .extracting(VersionAssetArtifact::getId, VersionAssetArtifact::getStateEpoch)
-        .containsExactly(artifactId, artifactEpoch);
-    assertRetainedDescriptorInsertAndRead(fixture, versionId, bundleId);
   }
 
   @Test

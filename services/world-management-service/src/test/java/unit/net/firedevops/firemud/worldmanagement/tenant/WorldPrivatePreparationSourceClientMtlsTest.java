@@ -23,7 +23,9 @@ import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
@@ -64,6 +66,7 @@ class WorldPrivatePreparationSourceClientMtlsTest {
   static final Instant NOW = Instant.parse("2026-11-04T00:00:00Z");
   static final Clock CLOCK = Clock.fixed(NOW, ZoneOffset.UTC);
   private static final String DIGEST = "sha256:" + "a".repeat(64);
+  private static final Map<String, LoopbackMtlsTestPki.Pki> PKI_BY_NAMESPACE = new HashMap<>();
   @TempDir Path directory;
 
   @Test
@@ -220,6 +223,31 @@ class WorldPrivatePreparationSourceClientMtlsTest {
     }
   }
 
+  /** Reuses issued test identities only. Each harness creates fresh sockets and client PEMs. */
+  static synchronized LoopbackMtlsTestPki.Pki pkiForNamespace(Path directory, String namespace)
+      throws Exception {
+    var existing = PKI_BY_NAMESPACE.get(namespace);
+    if (existing != null) {
+      return existing;
+    }
+    var issued =
+        LoopbackMtlsTestPki.create(
+            Files.createTempDirectory(directory, "loopback-mtls-issuer-"),
+            "Private World test CA",
+            new LoopbackMtlsTestPki.IdentitySpec(
+                "world",
+                "spiffe://firemud/ns/" + namespace + "/sa/world-management-service",
+                false),
+            new LoopbackMtlsTestPki.IdentitySpec(
+                "gs", "spiffe://firemud/ns/" + namespace + "/sa/game-session-service", true),
+            new LoopbackMtlsTestPki.IdentitySpec(
+                "wrong-service", "spiffe://firemud/ns/" + namespace + "/sa/account-service", true),
+            new LoopbackMtlsTestPki.IdentitySpec(
+                "wrong-namespace", "spiffe://firemud/ns/other/sa/game-session-service", true));
+    PKI_BY_NAMESPACE.put(namespace, issued);
+    return issued;
+  }
+
   /** Same-package fixture reuse by the input-assembly proof, always exercising a physical RPC. */
   static final class Harness implements AutoCloseable {
     final List<Request> requests = new CopyOnWriteArrayList<>();
@@ -245,22 +273,7 @@ class WorldPrivatePreparationSourceClientMtlsTest {
         BiFunction<Request, Integer, ReadPrivateWorldPreparationBuildResponse> buildResponse)
         throws Exception {
       Files.createDirectories(directory);
-      var pki =
-          LoopbackMtlsTestPki.create(
-              directory,
-              "Private World source test CA",
-              new LoopbackMtlsTestPki.IdentitySpec(
-                  "world",
-                  "spiffe://firemud/ns/" + namespace + "/sa/world-management-service",
-                  false),
-              new LoopbackMtlsTestPki.IdentitySpec(
-                  "gs", "spiffe://firemud/ns/" + namespace + "/sa/game-session-service", true),
-              new LoopbackMtlsTestPki.IdentitySpec(
-                  "wrong-service",
-                  "spiffe://firemud/ns/" + namespace + "/sa/account-service",
-                  true),
-              new LoopbackMtlsTestPki.IdentitySpec(
-                  "wrong-namespace", "spiffe://firemud/ns/other/sa/game-session-service", true));
+      var pki = pkiForNamespace(directory, namespace);
       var handler =
           new PrivateWorldPreparationReadServiceGrpc.PrivateWorldPreparationReadServiceImplBase() {
             @Override

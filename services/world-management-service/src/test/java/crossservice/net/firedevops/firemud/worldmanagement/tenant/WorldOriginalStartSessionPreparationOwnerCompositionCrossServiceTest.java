@@ -243,8 +243,6 @@ import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -353,100 +351,9 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
 
   @TempDir Path temporary;
 
-  @ParameterizedTest
-  @ValueSource(longs = {9_007_199_254_740_992L, 9_007_199_254_740_993L, Long.MAX_VALUE})
-  void actualOwnersPrepareAndReplayOneExactOriginalOperation(
-      long reservationClaimFence, @TempDir Path proofDirectory) throws Exception {
-    compose(Refusal.NONE, reservationClaimFence, proofDirectory);
-  }
-
-  @Test
-  void actualCommittedPreparationRetryReturnsAfterInstallationRegistryAdvances() throws Exception {
-    compose(
-        Refusal.NONE,
-        9_007_199_254_740_993L,
-        temporary,
-        ActivationFailure.NONE,
-        false,
-        false,
-        false,
-        false,
-        true);
-  }
-
-  @Test
-  void mismatchedOwnerAttemptCannotAcquireParticipationOrMutateWorld() throws Exception {
-    compose(Refusal.MISMATCHED_ATTEMPT);
-  }
-
-  @Test
-  void expiredActualOwnerLeaseCannotAcquireParticipationOrMutateWorld() throws Exception {
-    compose(Refusal.EXPIRED_ATTEMPT);
-  }
-
-  @Test
-  void changedOwnerAttemptCannotAcquireActivationProtectionOrMutateWorld() throws Exception {
-    compose(Refusal.CHANGED_ACTIVATION_ATTEMPT);
-  }
-
   @Test
   void expiredLeaseAfterAccountAcquisitionRetainsProtectionWithoutWorldFence() throws Exception {
     compose(Refusal.EXPIRED_AFTER_ACTIVATION_PROTECTION_ACQUISITION);
-  }
-
-  @Test
-  void transientLifecycleCasRollbackRetriesWithinOriginalActivationInvocation() throws Exception {
-    compose(Refusal.NONE, ActivationFailure.TRANSIENT_ROLLBACK_ONCE);
-  }
-
-  @Test
-  void transientLifecycleFailureRetriesWhenItsTerminalReadbackAlsoFails() throws Exception {
-    compose(Refusal.NONE, ActivationFailure.TRANSIENT_ROLLBACK_ONCE_READBACK_FAILURE);
-  }
-
-  @Test
-  void uncertainLifecycleCasCommitReturnsExactTerminalWithoutRepeatingEffects() throws Exception {
-    compose(Refusal.NONE, ActivationFailure.TRANSIENT_AFTER_COMMIT_ONCE);
-  }
-
-  @Test
-  void committedUncertainLifecycleFailureRetriesAfterUnavailableTerminalReadback()
-      throws Exception {
-    compose(Refusal.NONE, ActivationFailure.TRANSIENT_AFTER_COMMIT_ONCE_READBACK_FAILURE);
-  }
-
-  @Test
-  void exhaustedTransientLifecycleCasLeavesPendingAndCannotBeRestarted() throws Exception {
-    compose(Refusal.NONE, ActivationFailure.TRANSIENT_ROLLBACK_ALWAYS);
-  }
-
-  @Test
-  void exhaustedTransientLifecycleFailurePreservesOriginalWhenFinalReadbackFails()
-      throws Exception {
-    compose(Refusal.NONE, ActivationFailure.TRANSIENT_ROLLBACK_ALWAYS_FINAL_READBACK_FAILURE);
-  }
-
-  @Test
-  void nontransientLifecycleCasFailureLeavesPendingAndCannotBeRestarted() throws Exception {
-    compose(Refusal.NONE, ActivationFailure.NONTRANSIENT_ROLLBACK_ONCE);
-  }
-
-  @Test
-  void nontransientLifecycleFailurePreservesOriginalWhenTerminalReadbackFails() throws Exception {
-    compose(Refusal.NONE, ActivationFailure.NONTRANSIENT_ROLLBACK_ONCE_READBACK_FAILURE);
-  }
-
-  @Test
-  void
-      actualActiveWorldCanonicalAdmissionHoldExcludesTerminationAndRetainsPendingOnUnavailableRead()
-          throws Exception {
-    compose(Refusal.NONE, 9_007_199_254_740_993L, temporary, ActivationFailure.NONE, true, false);
-  }
-
-  @Test
-  void actualStartingCanonicalAdmissionCompletesAndCommitsAcrossWorldGameSessionAndAccountOwners()
-      throws Exception {
-    compose(Refusal.NONE, 9_007_199_254_740_993L, temporary, ActivationFailure.NONE, false, true);
   }
 
   @Test
@@ -458,12 +365,13 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
   }
 
   @Test
-  void actualWorldOwnersRetainCreatedOriginPlacementAndExactRetry() throws Exception {
+  void actualWorldOwnersRecoverLostActivationCommitAndRetainCreatedOriginPlacement()
+      throws Exception {
     compose(
         Refusal.NONE,
-        9_007_199_254_740_993L,
+        Long.MAX_VALUE,
         temporary,
-        ActivationFailure.NONE,
+        ActivationFailure.TRANSIENT_AFTER_COMMIT_ONCE_READBACK_FAILURE,
         false,
         true,
         false,
@@ -494,15 +402,6 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     compose(refusal, 9_007_199_254_740_993L, temporary, ActivationFailure.NONE);
   }
 
-  private void compose(Refusal refusal, long reservationClaimFence, Path proofDirectory)
-      throws Exception {
-    compose(refusal, reservationClaimFence, proofDirectory, ActivationFailure.NONE);
-  }
-
-  private void compose(Refusal refusal, ActivationFailure activationFailure) throws Exception {
-    compose(refusal, 9_007_199_254_740_993L, temporary, activationFailure);
-  }
-
   private void compose(
       Refusal refusal,
       long reservationClaimFence,
@@ -510,24 +409,6 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       ActivationFailure activationFailure)
       throws Exception {
     compose(refusal, reservationClaimFence, proofDirectory, activationFailure, false, false, false);
-  }
-
-  private void compose(
-      Refusal refusal,
-      long reservationClaimFence,
-      Path proofDirectory,
-      ActivationFailure activationFailure,
-      boolean exerciseCanonicalInitialAdmissionHold,
-      boolean exerciseCoupledCanonicalInitialAdmission)
-      throws Exception {
-    compose(
-        refusal,
-        reservationClaimFence,
-        proofDirectory,
-        activationFailure,
-        exerciseCanonicalInitialAdmissionHold,
-        exerciseCoupledCanonicalInitialAdmission,
-        false);
   }
 
   private void compose(

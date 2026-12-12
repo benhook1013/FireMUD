@@ -576,8 +576,8 @@ done
 
 assert_job_condition runtime-images.yml changes "$required_condition"
 
-# Every PR base runs the Smoke Gate. Change detection skips the build jobs
-# inside the run instead of a paths filter that would leave the gate absent.
+# Every PR base runs the Smoke Gate. Only verified in-flight duplicates use
+# the follower name. Change detection skips builds inside the workflow.
 python3 - "$runtime_images_path" <<'PYTHON'
 import sys
 from pathlib import Path
@@ -587,7 +587,8 @@ runtime = yaml.load(Path(sys.argv[1]).read_text(), Loader=yaml.BaseLoader)
 assert set(runtime["on"]["pull_request"]) == {"types"}
 assert "branches" not in runtime["on"]["workflow_run"]
 gate = runtime["jobs"]["smoke-gate"]
-assert gate["name"] == "Smoke Gate" and gate["if"] == "${{ always() && github.event_name == 'pull_request' }}"
+assert gate["name"] == "${{ github.run_attempt == '1' && needs.changes.result == 'success' && needs.image-meta.result == 'success' && needs.image-meta.outputs.smoke_owner != '' && 'Smoke duplicate follower' || 'Smoke Gate' }}"
+assert gate["if"] == "${{ always() && github.event_name == 'pull_request' }}"
 assert set(gate["needs"]) == {"changes", "image-meta", "pr-local-smoke", "pr-controller-smoke"}
 assert "needs.changes.outputs.run_smoke_full == 'true'" in runtime["jobs"]["image-meta"]["if"]
 assert "github.rest.repos.createDispatchEvent" not in str(gate)
@@ -607,9 +608,6 @@ import yaml
 
 runtime_path = Path(sys.argv[1])
 runtime = yaml.load(runtime_path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-
-if runtime["jobs"]["smoke-gate"].get("name") != "Smoke Gate":
-    raise SystemExit("metadata-only edits must retain the required Smoke Gate context")
 
 runtime_jobs = runtime["jobs"]
 metadata_guard = "github.event.action != 'edited' || github.event.changes.base.ref != null"

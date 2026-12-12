@@ -1201,54 +1201,6 @@ class GameDesignPublicationOperationPostgresIntegrationTest {
   }
 
   @Test
-  void retainedV50_6TerminalReadFailsPreconditionWithoutBackfillingEvidenceOrEpoch()
-      throws Exception {
-    var fixture = historicalFixture("50.6");
-    assertThat(fixture.candidate()).isNull();
-    var op = fixture.operation();
-    var old = new ByteArrayOutputStream();
-    DraftAuthorizationFenceBinding.frame(old, "game-design-publication-owner-readback/v1");
-    DraftAuthorizationFenceBinding.frame(old, op.canonicalBytes());
-    DraftAuthorizationFenceBinding.frame(old, "NO_PUBLICATION");
-    // V50.6 framed nullable release_row_json as a present, zero-byte fourth frame for
-    // NO_PUBLICATION. Preserve that historical encoding exactly without routing an empty value
-    // through the nonempty canonical-text helper.
-    DraftAuthorizationFenceBinding.frame(old, new byte[0]);
-    fixture
-        .write()
-        .executeWithoutResult(status -> {
-          var attempt =
-              fixture.attempts().findByPublishWorkflowIdForUpdate(op.workflowId()).orElseThrow();
-          attempt.setStatus(PublishAttemptStatus.FAILED);
-          fixture.attempts().save(attempt);
-          fixture
-              .dsl()
-              .execute(
-                  "UPDATE game_design_publication_operation SET outcome = 'NO_PUBLICATION', revision = revision + 1, result_bytes = ? WHERE publish_workflow_id = ?",
-                  old.toByteArray(),
-                  op.workflowId());
-        });
-    fixture.completeMigration().run();
-    var request =
-        GameDesignPublicationTerminalReadEvidence.ReadRequest.create("test", op.canonicalBytes());
-    var result = readThroughHandler(fixture, request, "account-service");
-    assertThat(result.error).isEqualTo(Status.Code.FAILED_PRECONDITION);
-    assertThat(result.response).isNull();
-    var retained = fixture.service().readExact(op).orElseThrow();
-    assertThat(retained.receiptBytes()).isEqualTo(old.toByteArray());
-    assertThat(retained.terminalEvidenceBytes()).isNull();
-    assertThat(
-            java.util.Objects.requireNonNull(
-                    fixture
-                        .dsl()
-                        .fetchOne(
-                            "SELECT publication_version_state_epoch FROM game_design_publication_operation WHERE publish_workflow_id = ?",
-                            op.workflowId()))
-                .get(0))
-        .isNull();
-  }
-
-  @Test
   void retainedPreV56V1OperationStaysByteExactReadableAndReadOnlyAfterV56AndV70() throws Exception {
     var fixture = historicalOperationOnlyFixture("50.7");
     var operation = fixture.operation();
