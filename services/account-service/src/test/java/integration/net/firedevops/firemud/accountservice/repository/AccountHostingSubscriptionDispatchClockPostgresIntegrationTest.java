@@ -3,6 +3,7 @@ package net.firedevops.firemud.accountservice.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import integration.net.firedevops.firemud.accountservice.repository.AccountPostgresIntegrationFixture;
 import integration.net.firedevops.firemud.accountservice.repository.CanonicalHostingSubscriptionTestFixture;
 import integration.net.firedevops.firemud.accountservice.repository.CanonicalHostingSubscriptionTestFixture.Fixture;
 import java.time.Clock;
@@ -10,19 +11,14 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
-import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Disposition;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ReconciliationLimits;
-import net.firedevops.firemud.test.TestContainerImages;
-import org.flywaydb.core.Flyway;
 import org.jooq.exception.DataAccessException;
+import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.springframework.jdbc.datasource.DriverManagerDataSource;
-import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 /**
@@ -30,9 +26,9 @@ import org.testcontainers.junit.jupiter.Testcontainers;
  */
 @Testcontainers(disabledWithoutDocker = true)
 class AccountHostingSubscriptionDispatchClockPostgresIntegrationTest {
-  @Container
-  private static final PostgreSQLContainer<?> POSTGRES =
-      new PostgreSQLContainer<>(TestContainerImages.postgres());
+  @RegisterExtension
+  final AccountPostgresIntegrationFixture.ForkDatabaseCases databases =
+      new AccountPostgresIntegrationFixture.ForkDatabaseCases();
 
   @ParameterizedTest
   @ValueSource(ints = {-365, 365})
@@ -150,21 +146,8 @@ class AccountHostingSubscriptionDispatchClockPostgresIntegrationTest {
         .toInstant();
   }
 
-  private static Fixture fixture() {
-    String schema = "dispatch_clock_" + UUID.randomUUID().toString().replace("-", "");
-    var source =
-        new DriverManagerDataSource(
-            POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-    source.setSchema(schema);
-    Flyway.configure()
-        .dataSource(source)
-        .schemas(schema)
-        .defaultSchema(schema)
-        .placeholders(Map.of("serviceSchema", schema))
-        .locations("classpath:db/migration", "classpath:db/migration/saga")
-        .load()
-        .migrate();
-    Fixture f = CanonicalHostingSubscriptionTestFixture.create(source);
+  private Fixture fixture() {
+    Fixture f = CanonicalHostingSubscriptionTestFixture.create(databases.checkout());
     f.transaction().setTimeout(10);
     return f;
   }

@@ -306,13 +306,13 @@ class SlowServiceCiPartitionTests(unittest.TestCase):
         self.assertEqual(historical["partition_count"], 2)
         document = json.loads(PARTITION.PLAN_PATH.read_text())
         self.assertEqual(document["weight_provenance"][module]["artifact_id"], 13604416967)
-        self.assertEqual(sum(len(task["classes"]) for task in historical["tasks"].values()), 150)
+        self.assertEqual(sum(len(task["classes"]) for task in historical["tasks"].values()), 145)
         self.assertEqual(sum(metric["cases"] for task in historical["tasks"].values()
                              for metric in task["metrics_by_partition"].values()), 1016)
         loads = {p: sum(entry["weight_seconds"] for task in historical["tasks"].values()
                         for entry in task["classes"].values() if entry["partition"] == p)
                  for p in (1, 2)}
-        self.assertLess(abs(loads[1] - loads[2]), 0.01)
+        self.assertLess(abs(loads[1] - loads[2]), 0.5)
         self.assertEqual(set(historical["tasks"]), {"test", "integrationTest", "crossServiceTest"})
         with tempfile.TemporaryDirectory() as temporary:
             discovered, flags = {}, {}

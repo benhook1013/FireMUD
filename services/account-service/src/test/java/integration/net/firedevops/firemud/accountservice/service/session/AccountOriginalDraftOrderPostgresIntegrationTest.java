@@ -21,6 +21,8 @@ import net.firedevops.firemud.common.authoring.AccountOriginalDraftOrderGrpcCode
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.Database;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.ExecuteContext;
 import org.jooq.impl.DefaultExecuteListener;
@@ -32,7 +34,6 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
-import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
@@ -45,9 +46,8 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 class AccountOriginalDraftOrderPostgresIntegrationTest {
   private static final Network NETWORK = Network.newNetwork();
 
-  @Container
-  static final PostgreSQLContainer<?> postgres =
-      new PostgreSQLContainer<>(TestContainerImages.postgres());
+  private static final ForkPostgresDatabaseTemplate CURRENT_DATABASES =
+      new ForkPostgresDatabaseTemplate(AccountControlUiOwnerSourcesFixture::migrateCurrentTemplate);
 
   @Container
   static final GenericContainer<?> redis =
@@ -87,6 +87,17 @@ class AccountOriginalDraftOrderPostgresIntegrationTest {
 
   @TempDir Path temporary;
 
+  private static AccountControlUiOriginalOrderFixture originalOrderFixture(
+      Database database, Path proofDirectory, Clock clock) throws Exception {
+    return new AccountControlUiOriginalOrderFixture(
+        database,
+        redis.getHost(),
+        redis.getMappedPort(6379),
+        proofDirectory,
+        UUID.randomUUID(),
+        clock);
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {true, false})
   void originalCreatorExpiryAtFinalOwnerLockDeniesCurrentCallback(
@@ -113,16 +124,8 @@ class AccountOriginalDraftOrderPostgresIntegrationTest {
   private void assertOriginalCreatorTimeAtFinalOwnerLock(
       boolean signedCredential, Path proofDirectory, Duration clockChange) throws Exception {
     var clock = new ActorClock();
-    try (var fixture =
-        new AccountControlUiOriginalOrderFixture(
-            postgres.getJdbcUrl(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            redis.getHost(),
-            redis.getMappedPort(6379),
-            proofDirectory,
-            UUID.randomUUID(),
-            clock)) {
+    try (var database = CURRENT_DATABASES.checkout();
+        var fixture = originalOrderFixture(database, proofDirectory, clock)) {
       var issued = fixture.issueCreator();
       var f = issued.sources();
       String tokenHash =
@@ -242,18 +245,16 @@ class AccountOriginalDraftOrderPostgresIntegrationTest {
   void originalCreatorRequiresExactKeyInCurrentProtectedSnapshot(
       boolean signedCredential, String keyState, @TempDir Path proofDirectory) throws Exception {
     var clock = new ActorClock();
-    try (var fixture =
-        new AccountControlUiOriginalOrderFixture(
-            postgres.getJdbcUrl(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            redis.getHost(),
-            redis.getMappedPort(6379),
-            proofDirectory,
-            UUID.randomUUID(),
-            clock,
-            null,
-            clock)) {
+    try (var database = CURRENT_DATABASES.checkout();
+        var fixture =
+            new AccountControlUiOriginalOrderFixture(
+                database,
+                redis.getHost(),
+                redis.getMappedPort(6379),
+                proofDirectory,
+                UUID.randomUUID(),
+                clock,
+                clock)) {
       // This proof varies the key source and SQL context, not credential time.
       // Issuance and immediate reauthentication use one stable fixture clock.
       clock.freezeAt(clock.instant());
@@ -451,16 +452,8 @@ class AccountOriginalDraftOrderPostgresIntegrationTest {
   void lostOriginalOrderResponseRecoversAfterSignedCreatorExpiryButCannotCreateOrSubstitute()
       throws Exception {
     var clock = new ActorClock();
-    try (var fixture =
-        new AccountControlUiOriginalOrderFixture(
-            postgres.getJdbcUrl(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            redis.getHost(),
-            redis.getMappedPort(6379),
-            temporary,
-            UUID.randomUUID(),
-            clock)) {
+    try (var database = CURRENT_DATABASES.checkout();
+        var fixture = originalOrderFixture(database, temporary, clock)) {
       var issued = fixture.issueCreator();
       var f = issued.sources();
       var target =

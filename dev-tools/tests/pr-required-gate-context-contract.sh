@@ -157,7 +157,7 @@ while IFS='|' read -r workflow gate_job_id gate workflow_name workflow_file work
     echo "$workflow must retain fail-closed required-gate polling" >&2
     exit 1
   fi
-  if ! grep -Fxq "    name: $gate" <<<"$gate_block"; then
+  if [[ "$workflow" != "runtime-images.yml" ]] && ! grep -Fxq "    name: $gate" <<<"$gate_block"; then
     echo "$workflow must always emit the required $gate context" >&2
     exit 1
   fi
@@ -198,7 +198,7 @@ while IFS='|' read -r workflow gate_job_id gate workflow_name workflow_file work
   ' <<<"$gate_block")"
   if [[ "$workflow" == "runtime-images.yml" ]]; then
     # shellcheck disable=SC2016 # Assert literal smoke classification output syntax.
-    expected_preserve_condition="        if: \${{ steps.smoke_gate_context.outputs.required != 'true' }}"
+    expected_preserve_condition="        if: \${{ steps.smoke_gate_context.outputs.required == 'false' }}"
   else
     # shellcheck disable=SC2016 # Assert literal metadata-only pull request syntax.
     expected_preserve_condition="        if: \${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null }}"
@@ -922,7 +922,8 @@ for workflow, (workflow_name, gate_job, gate_name, change_job, result_step, pr_o
         raise SystemExit(f"{workflow} change detection job must stay {change_job!r}")
 
     gate = data["jobs"][gate_job]
-    if gate.get("name") != gate_name:
+    expected_gate_name = "${{ github.run_attempt == '1' && needs.changes.result == 'success' && needs.image-meta.result == 'success' && needs.image-meta.outputs.smoke_owner != '' && 'Smoke duplicate follower' || 'Smoke Gate' }}" if workflow == "runtime-images.yml" else gate_name
+    if gate.get("name") != expected_gate_name:
         raise SystemExit(f"{workflow} {gate_name} must retain its required context for metadata edits")
     expected_if = "${{ always() && github.event_name == 'pull_request' }}" if pr_only else "${{ always() }}"
     if gate.get("if") != expected_if or not evaluate(gate["if"], "edited", None):
@@ -945,7 +946,7 @@ for workflow, (workflow_name, gate_job, gate_name, change_job, result_step, pr_o
     if result_steps[0].get("continue-on-error", "false") != "false":
         raise SystemExit(f"{workflow} {gate_name} result step cannot ignore failures")
     if workflow == "runtime-images.yml":
-        if "if" in result_steps[0] or result_steps[0]["env"].get("SMOKE_GATE_REQUIRED") != (
+        if result_steps[0].get("if") != "${{ steps.smoke_follower.outcome == 'skipped' }}" or result_steps[0]["env"].get("SMOKE_GATE_REQUIRED") != (
             "${{ github.event.action != 'edited' || github.event.changes.base.ref != null }}"
         ):
             raise SystemExit("Smoke classification must distinguish metadata edits from substantive proof")
