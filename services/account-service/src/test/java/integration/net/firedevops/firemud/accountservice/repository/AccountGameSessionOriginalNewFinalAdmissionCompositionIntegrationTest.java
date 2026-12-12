@@ -441,7 +441,13 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           .isZero();
       var beforeRetry = session.gs.originBudgetImage();
       assertThatThrownBy(() -> session.beginOriginObservation(observationClock))
-          .isInstanceOf(StatusRuntimeException.class);
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure -> {
+                assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+                assertThat(failure.getStatus().getDescription())
+                    .isEqualTo("Origin continuation held");
+              });
       assertThat(session.gs.originBudgetImage()).isEqualTo(beforeRetry);
       var next = session.beginOriginObservation(Clock.fixed(permit.deadline(), ZoneOffset.UTC));
       assertThat(next.ordinal()).isEqualTo(2);
@@ -460,7 +466,13 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(denied.status().name()).isEqualTo("NO_ACCEPT_RETAINED");
       var beforeOverlap = session.gs.originBudgetImage();
       assertThatThrownBy(() -> session.beginOriginObservation(request, observationClock))
-          .isInstanceOf(StatusRuntimeException.class);
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure -> {
+                assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+                assertThat(failure.getStatus().getDescription())
+                    .isEqualTo("Origin continuation held");
+              });
       assertThat(session.gs.originBudgetImage()).isEqualTo(beforeOverlap);
       session.deliverOriginResolution(denied, permit, observationClock);
       assertThat(session.gs.originPhysicalImage())
@@ -687,7 +699,13 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(exhaustedClock.instant())
           .isBefore(((java.time.OffsetDateTime) before.get("recovery_deadline")).toInstant());
       assertThatThrownBy(() -> session.beginOriginObservation(exhaustedClock))
-          .isInstanceOf(StatusRuntimeException.class);
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure -> {
+                assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+                assertThat(failure.getStatus().getDescription())
+                    .isEqualTo("Origin continuation held");
+              });
       assertThat(session.gs.originBudgetImage()).isEqualTo(before).containsEntry("state", "OPEN");
       assertThat(
               session.dsl.fetchCount(

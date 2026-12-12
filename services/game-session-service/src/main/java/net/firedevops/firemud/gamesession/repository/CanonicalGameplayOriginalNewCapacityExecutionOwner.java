@@ -277,6 +277,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
         sql()
             .transactionResult(configuration -> {
               var tx = DSL.using(configuration);
+              tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
               if (!CanonicalGameplayCapacityOriginRepository.requireObservationInTransaction(
                   tx, origin, permit, clock.instant(), resolution)) return null;
               if (resolution.status()

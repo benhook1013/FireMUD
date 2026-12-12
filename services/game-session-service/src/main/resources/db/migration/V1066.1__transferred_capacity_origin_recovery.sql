@@ -30,6 +30,9 @@ CREATE TRIGGER gs_origin_observation_issuing_fence BEFORE INSERT OR UPDATE
 CREATE OR REPLACE FUNCTION fence_gs_capacity_dispatch_during_transfer() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE scope RECORD; current_owner RECORD;
 BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'Region dispatch requires READ COMMITTED owner fencing' USING ERRCODE='23514';
+    END IF;
     SELECT DISTINCT tenant_id,game_instance_id,region_id INTO STRICT scope
         FROM game_session_canonical_binding_region_bridge_obligation WHERE transition_id=NEW.transition_id;
     SELECT r.owner_instance_id,r.executor_fence,r.owner_service,r.paused,r.region_epoch,r.lease_token_correlation INTO current_owner
