@@ -12,6 +12,8 @@ import java.util.Map;
 import java.util.UUID;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
+import net.firedevops.firemud.gamesession.OperationDeadline;
+import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.Test;
@@ -82,6 +84,7 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
       var otherCapacity =
           CanonicalGameplayOriginalNewFinalAdmissionTestFixture.controlledCapacity(
               otherAdmission, proof.clock);
+      if (captureExecution) proof.precharge(proof.execution);
       var firstOrigin =
           proof
               .capacity(proof.sql)
@@ -248,6 +251,8 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
         var template = raw.bindCapacityExecution(proof.execution)) {
       var account = proof.controlledAccountOpen();
       var issuer = proof.issuerOpen();
+      assertThat(proof.authorizeAccountSend(proof.execution))
+          .isEqualTo(SendDisposition.AUTHORIZE_NEW);
       proof
           .capacity(proof.sql)
           .authorize(
@@ -331,7 +336,7 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
       try (var connection = proof.redis.connect(ByteArrayCodec.INSTANCE)) {
         assertThat(connection.sync().pexpire(ascii(original.grant.key()), 0L)).isTrue();
       }
-      var leases = new CanonicalGameplayRegionLeaseRedisOwner(proof.redis, proof.scripts);
+      var leases = new CanonicalGameplayRegionLeaseRedisOwner(proof.redis, proof.coordinationUri, proof.scripts);
       long initialDeadline = transferDeadline();
       long start = System.nanoTime();
       var grant =
@@ -348,8 +353,12 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
       for (int attempt = 0; attempt < 4 * pages && verified == null; attempt++) {
         try {
           verified =
-              transfer.advance(
-                  proof.scope, proof.prior, cohortSize == 3 ? initialDeadline : transferDeadline());
+              transfer.advanceWithSuccessorGrant(
+                  proof.scope,
+                  proof.prior,
+                  OperationDeadline.start(
+                      proof.clock, cohortSize == 3 ? initialDeadline : transferDeadline()),
+                  budget -> proof.requireCalibrationGrant(leases, grant, budget));
         } catch (CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable expired) {
           if (cohortSize == 3) throw expired;
         } catch (IllegalStateException held) {
@@ -380,11 +389,11 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
       CanonicalGameplayRegionRuntimeStatus installed = null;
       if (loseLastMarker) {
         assertThatThrownBy(
-                () -> proof.installCalibrationTransfer(transfer, transferId, grant, deadline))
+                () -> proof.installCalibrationTransfer(transfer, transferId, leases, grant, deadline))
             .isInstanceOf(IllegalStateException.class)
             .hasMessage("Original NEW capacity execution is indeterminate");
       } else {
-        installed = proof.installCalibrationTransfer(transfer, transferId, grant, deadline);
+        installed = proof.installCalibrationTransfer(transfer, transferId, leases, grant, deadline);
       }
       long finish = System.nanoTime();
       long finishedAt = proof.clock.millis();
@@ -418,7 +427,7 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
         assertThatThrownBy(
                 () ->
                     proof.installCalibrationTransfer(
-                        transfer, transferId, grant, transferDeadline()))
+                        transfer, transferId, leases, grant, transferDeadline()))
             .isInstanceOf(IllegalStateException.class)
             .hasMessage("Original NEW capacity execution is indeterminate");
         assertThat(proof.currentOwner()).isEqualTo(proof.prior);

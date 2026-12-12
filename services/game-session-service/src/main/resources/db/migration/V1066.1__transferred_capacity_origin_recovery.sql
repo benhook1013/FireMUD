@@ -86,35 +86,24 @@ BEGIN
 END;
 $$;
 
-DO $migration$
-DECLARE definition TEXT; original TEXT; replacement TEXT;
-BEGIN
-    SELECT pg_get_functiondef((quote_ident(current_schema())||'.gs_runtime_family_catalog_installed()')::regprocedure) INTO STRICT definition;
-    original := $needle$WHERE version='1066'
-    ) AND ($needle$;
-    replacement := $replacement$WHERE version='1066'
-    ) AND (
-        SELECT count(*)=1 AND coalesce(bool_and(type='SQL'
-            AND script='V1066.1__transferred_capacity_origin_recovery.sql' AND success),false)
-        FROM "${flyway:table}" WHERE version='1066.1'
-    ) AND ($replacement$;
-    IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
-        RAISE EXCEPTION 'Expected exact predecessor catalog installation clause'; END IF;
-    EXECUTE replace(definition,original,replacement);
-
-    SELECT pg_get_functiondef((quote_ident(current_schema())||'.gs_runtime_family_catalog_bytes(bigint)')::regprocedure) INTO STRICT definition;
-    original := $needle$AND version IS DISTINCT FROM '1066'$needle$;
-    replacement := original||E'\n            AND version IS DISTINCT FROM ''1066.1''';
-    IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
-        RAISE EXCEPTION 'Expected exact predecessor history exclusion'; END IF;
-    definition := replace(definition,original,replacement);
-    original := $needle$SELECT 'MIGRATION','catalog-installation:1066','V1066__original_new_admitted_logout_intent.sql'$needle$;
-    replacement := original||E'\n        UNION ALL\n        SELECT ''MIGRATION'',''catalog-installation:1066.1'',''V1066.1__transferred_capacity_origin_recovery.sql''';
-    IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
-        RAISE EXCEPTION 'Expected exact predecessor catalog marker'; END IF;
-    EXECUTE replace(definition,original,replacement);
-END;
-$migration$;
+CREATE OR REPLACE FUNCTION gs_runtime_family_catalog_installers()
+RETURNS TABLE (version TEXT, script TEXT)
+LANGUAGE SQL IMMUTABLE SET search_path = pg_catalog AS $$
+    VALUES
+        ('1057','V1057__game_session_owner_runtime_family_catalog.sql'),
+        ('1058','V1058__game_session_catalog_view_options.sql'),
+        ('1059','V1059__private_lifecycle_preparation_after_catalog_allocation.sql'),
+        ('1060','V1060__private_catalog_lifecycle_revisions.sql'),
+        ('1061','V1061__private_fresh_runtime_identity_allocation.sql'),
+        ('1062','V1062__private_preparation_source_protection.sql'),
+        ('1063','V1063__original_new_tenant_capacity_execution.sql'),
+        ('1065','V1065__original_new_capacity_owner_transfer_fencing.sql'),
+        ('1065.0.13','V1065.0.13__qualify_capacity_send_and_region_transfer_custody.sql'),
+        ('1065.1','V1065.1__original_new_capacity_origin_custody.sql'),
+        ('1065.2','V1065.2__account_fence_historical_final_observation.sql'),
+        ('1066','V1066__original_new_admitted_logout_intent.sql'),
+        ('1066.1','V1066.1__transferred_capacity_origin_recovery.sql');
+$$;
 
 INSERT INTO game_session_runtime_family_catalog_epoch(catalog_epoch,catalog_bytes,catalog_digest)
 SELECT epoch,bytes,'sha256:'||encode(sha256(bytes),'hex') FROM (

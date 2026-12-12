@@ -104,6 +104,8 @@ class OriginalNewCapacityExecutionReadGrpcCodecTest {
             "sha256:" + "c".repeat(64),
             "sha256:" + "d".repeat(64));
     var wire = OriginalNewCapacityExecutionReadGrpcCodec.toHistoricalResponse(selector, proof);
+    assertThat(wire.getCohortDigestList()).containsExactly(proof.cohortDigest());
+    assertThat(wire.getBarrierTargetDigestList()).containsExactly(proof.barrierTargetDigest());
     var decoded = OriginalNewCapacityExecutionReadGrpcCodec.fromHistoricalResponse(selector, wire);
     assertThat(decoded.execution().canonicalBytes()).containsExactly(execution.canonicalBytes());
     assertThat(OriginalNewCapacityExecutionReadGrpcCodec.toHistoricalResponse(selector, decoded))

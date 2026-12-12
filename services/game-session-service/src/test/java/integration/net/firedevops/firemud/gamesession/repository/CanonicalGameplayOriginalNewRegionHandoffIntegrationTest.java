@@ -1785,17 +1785,17 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
         .as("committed continuation grants no provisional bridge authority")
         .isNull();
     var leases = new CanonicalGameplayRegionLeaseRedisOwner(ownerClient, ownerUri, catalog);
-    byte[] successorLease = admin.get(ascii(successor.grant.key()));
+    byte[] successorLease = admin.get(ascii(recovered.grant.key()));
     assertThat(successorLease).isNotNull();
-    long successorLeaseExpiry = admin.pexpiretime(ascii(successor.grant.key()));
+    long successorLeaseExpiry = admin.pexpiretime(ascii(recovered.grant.key()));
     assertThat(successorLeaseExpiry).isGreaterThan(CLOCK.millis());
     // Present the actual predecessor grant to the same renewal path used by an incumbent.
     assertThatThrownBy(() -> leases.renew(original.grant, Duration.ofSeconds(30)))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Canonical Game Session region lease is unavailable");
-    assertThat(admin.get(ascii(successor.grant.key()))).containsExactly(successorLease);
-    assertThat(admin.pexpiretime(ascii(successor.grant.key()))).isEqualTo(successorLeaseExpiry);
-    leases.requireCurrent(successor.grant);
+    assertThat(admin.get(ascii(recovered.grant.key()))).containsExactly(successorLease);
+    assertThat(admin.pexpiretime(ascii(recovered.grant.key()))).isEqualTo(successorLeaseExpiry);
+    leases.requireCurrent(recovered.grant);
     assertThat(
             new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl()).find(original.source))
         .contains(recovered.status);

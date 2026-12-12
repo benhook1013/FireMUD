@@ -443,8 +443,8 @@ public final class AccountTenantCapacityOwner {
             return new AccountCapacityOriginResolution(request, Status.UNKNOWN, null, null);
           // A missing initial reservation cannot authorize a made-up later rearm attempt.
           if (request.capacityRearmFence() != 1) throw conflict();
-          return new AccountCapacityOriginResolution(
-              request, Status.NO_ACCEPT_RETAINED, null, originDecisions.refuse(request));
+          // No exact denial was retained. Independent origin retirement is not authorized here.
+          return new AccountCapacityOriginResolution(request, Status.UNKNOWN, null, null);
         });
   }
 

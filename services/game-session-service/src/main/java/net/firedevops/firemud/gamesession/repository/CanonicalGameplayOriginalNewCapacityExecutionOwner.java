@@ -466,7 +466,11 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       if (input == null) throw unavailable();
       byte[] script = input.readAllBytes();
       return new CanonicalGameplayCapacityOriginRedisOwner(
-          this::connectForRead, budget::remainingMillis, script, descriptor.sha256());
+          this::connectForRead,
+          budget::remainingMillis,
+          budget::awaitAsyncClose,
+          script,
+          descriptor.sha256());
     } catch (java.io.IOException invalid) {
       throw unavailable();
     }
@@ -1682,7 +1686,8 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
         owner -> {
           var receipt =
               new CanonicalGameplayAccountAdmissionBarrierRepository(owner.sql(), clock)
-                  .readHistoricalFinalReceipt(request, reservation)
+                  .readHistoricalFinalReceipt(
+                      request, reservation, owner.budget::boundPostgresReadTransaction)
                   .orElseThrow(CanonicalGameplayOriginalNewCapacityExecutionOwner::unavailable);
           var observation = receipt.observation();
           return new OriginalNewCapacityExecutionReadGrpcCodec.HistoricalFinalReadback(
@@ -2449,16 +2454,24 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     };
     byte[] script = admittedLogoutScript();
     var connection = connectForRead();
+    Throwable operationFailure = null;
     try {
       var commands = connection.async();
       principal(commands);
-      String sha = await(commands.scriptLoad(script));
+      String sha = await(() -> commands.scriptLoad(script));
       if (!sha1(script).equals(sha)) throw unavailable();
       Long observation =
-          await(commands.evalshaReadOnly(sha, ScriptOutputType.INTEGER, keys, arguments));
+          await(() -> commands.evalshaReadOnly(sha, ScriptOutputType.INTEGER, keys, arguments));
       if (!Long.valueOf(2).equals(observation)) throw unavailable();
+    } catch (RuntimeException | Error failure) {
+      operationFailure = failure;
+      throw failure;
     } finally {
-      connection.closeAsync();
+      CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.closeTransferReceiptConnection(
+          () ->
+              budget.awaitAsyncClose(
+                  CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(connection)),
+          operationFailure);
     }
     budget.check();
   }

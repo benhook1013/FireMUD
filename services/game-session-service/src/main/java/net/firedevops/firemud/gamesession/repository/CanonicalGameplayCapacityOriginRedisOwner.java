@@ -7,7 +7,9 @@ import io.lettuce.core.api.async.RedisAsyncCommands;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
@@ -25,16 +27,19 @@ final class CanonicalGameplayCapacityOriginRedisOwner {
 
   private final Supplier<StatefulRedisConnection<byte[], byte[]>> admittedConnection;
   private final LongSupplier remainingMillis;
+  private final Consumer<CompletableFuture<Void>> close;
   private final byte[] script;
 
   /** Exact script digest must come from the separately verified passive descriptor. */
   CanonicalGameplayCapacityOriginRedisOwner(
       Supplier<StatefulRedisConnection<byte[], byte[]>> admittedConnection,
       LongSupplier remainingMillis,
+      Consumer<CompletableFuture<Void>> close,
       byte[] script,
       String descriptorSha256) {
     this.admittedConnection = Objects.requireNonNull(admittedConnection);
     this.remainingMillis = Objects.requireNonNull(remainingMillis);
+    this.close = Objects.requireNonNull(close);
     this.script = Objects.requireNonNull(script).clone();
     if (!OriginalNewCapacityExecution.sha256(this.script).equals(descriptorSha256))
       throw unavailable();
@@ -56,6 +61,7 @@ final class CanonicalGameplayCapacityOriginRedisOwner {
     if (oldFence <= 0 || newFence <= 0 || oldOwner == null || newOwner == null) throw unavailable();
     remaining();
     var connection = admittedConnection.get();
+    Throwable operationFailure = null;
     try {
       var commands = connection.async();
       if (!"gamesession_coord_app".equals(await(commands::aclWhoami))) throw unavailable();
@@ -86,8 +92,15 @@ final class CanonicalGameplayCapacityOriginRedisOwner {
                       bytes(Long.toString(absoluteDeadlineMillis))));
       if (result == null || (result != 1L && result != 2L)) throw unavailable();
       return readPersistentMarker(commands, origin, newOwner, newFence, expectedState);
+    } catch (RuntimeException | Error failure) {
+      operationFailure = failure;
+      throw failure;
     } finally {
-      connection.closeAsync();
+      CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.closeTransferReceiptConnection(
+          () ->
+              close.accept(
+                  CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(connection)),
+          operationFailure);
     }
   }
 
@@ -100,10 +113,18 @@ final class CanonicalGameplayCapacityOriginRedisOwner {
     if (TransactionSynchronizationManager.isActualTransactionActive()) throw unavailable();
     remaining();
     var connection = admittedConnection.get();
+    Throwable operationFailure = null;
     try {
       return readExact(connection.async(), origin, owner, fence, state);
+    } catch (RuntimeException | Error failure) {
+      operationFailure = failure;
+      throw failure;
     } finally {
-      connection.closeAsync();
+      CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.closeTransferReceiptConnection(
+          () ->
+              close.accept(
+                  CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(connection)),
+          operationFailure);
     }
   }
 

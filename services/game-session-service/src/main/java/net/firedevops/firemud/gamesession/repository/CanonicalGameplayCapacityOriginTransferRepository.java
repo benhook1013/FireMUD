@@ -8,6 +8,7 @@ import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.jooq.impl.DSL;
@@ -352,14 +353,16 @@ final class CanonicalGameplayCapacityOriginTransferRepository {
   UUID beginVerification(UUID transferId) {
     requireComplete(transfers.sql(), transferId);
     UUID round = UUID.randomUUID();
-    transfers
-        .sql()
-        .execute(
-            "UPDATE "
-                + TRANSFER
-                + " SET origin_verification_round=? WHERE transfer_id=? AND state='FROZEN'",
-            round,
-            transferId);
+    int updated =
+        transfers
+            .sql()
+            .execute(
+                "UPDATE "
+                    + TRANSFER
+                    + " SET origin_verification_round=? WHERE transfer_id=? AND state='FROZEN'",
+                round,
+                transferId);
+    if (updated != 1) throw held();
     return round;
   }
 
@@ -554,9 +557,14 @@ final class CanonicalGameplayCapacityOriginTransferRepository {
   }
 
   static CanonicalGameplayCapacityOrigin decodeOrigin(Record row) {
-    var request =
-        CapacityAdmissionDigest.decodeCommittable(
-            row.get("canonical_request", byte[].class), row.get("mutation_digest", String.class));
+    Request request;
+    try {
+      request =
+          CapacityAdmissionDigest.decodeCommittable(
+              row.get("canonical_request", byte[].class), row.get("mutation_digest", String.class));
+    } catch (IllegalArgumentException invalidRetainedRequest) {
+      throw held();
+    }
     var candidate =
         CanonicalGameplayOriginalNewCandidate.parseCanonical(
             row.get("canonical_candidate", byte[].class));
