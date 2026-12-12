@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
 import re
 import shutil
 import sys
@@ -310,6 +311,64 @@ def write_partition(plan: dict[str, Any], partition: int, output_dir: Path) -> P
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     return manifest_path
+
+
+def account_integration_fork_order(
+    selected: list[str], history: dict[str, Any]
+) -> list[str]:
+    """Interleave two duration-balanced queues for Gradle's round-robin scan."""
+    entries = history.get("classes", {})
+    overrides = history.get("fork_weight_overrides_seconds", {})
+    estimate = float(history.get("unknown_class_estimated_weight_seconds", 1.0))
+    weights = {
+        name: float(overrides.get(name, entries.get(name, {}).get("weight_seconds", estimate)))
+        for name in selected
+    }
+    if any(not math.isfinite(weight) or weight <= 0 for weight in weights.values()):
+        raise ValueError("Account fork scheduling weights must be finite and positive")
+    limits = ((len(selected) + 1) // 2, len(selected) // 2)
+    forks: tuple[list[str], list[str]] = ([], [])
+    loads = [0.0, 0.0]
+    for name in sorted(selected, key=lambda name: (-weights[name], name)):
+        fork = min(
+            (i for i in range(2) if len(forks[i]) < limits[i]),
+            key=lambda i: (loads[i], i),
+        )
+        forks[fork].append(name)
+        loads[fork] += weights[name]
+    return [forks[i % 2][i // 2] for i in range(len(selected))]
+
+
+def write_account_integration_scan_roots(
+    partition_dir: Path, integration_plan: dict[str, Any], class_dirs: list[Path],
+    history: dict[str, Any],
+) -> None:
+    selected = set(integration_plan["selected_classes"])
+    expected = selected.intersection(integration_plan["expected_test_classes"])
+    order = account_integration_fork_order(sorted(expected), history)
+    scan_root = partition_dir.with_name(partition_dir.name + "-integration-scan")
+    if scan_root.exists():
+        shutil.rmtree(scan_root)
+    # Root order controls discovery only. Test workers still load the original classpath.
+    ordered_classes = {name: scan_root / f"{i:06}" for i, name in enumerate(order)}
+    tail = scan_root / f"{len(order):06}"
+    tail.mkdir(parents=True)
+    copied = set()
+    for class_dir in class_dirs:
+        for class_file in class_dir.rglob("*.class"):
+            relative = class_file.relative_to(class_dir)
+            name = ".".join(relative.with_suffix("").parts)
+            if name.split("$", 1)[0] not in selected or relative in copied:
+                continue
+            copied.add(relative)
+            target = ordered_classes.get(name, tail) / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(class_file, target)
+    if any(not path.is_dir() for path in ordered_classes.values()):
+        raise ValueError("Account fork scheduling could not find all selected test classes")
+    (partition_dir / "integrationTest-fork-order.txt").write_text(
+        "".join(f"{name}\n" for name in order), encoding="utf-8",
+    )
 
 
 def validate_partitions(manifests: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1001,15 +1060,23 @@ def main(argv: list[str] | None = None) -> int:
                 class_access_flags[task] = test_class_access_flags_from_directories(
                     class_dirs[task], test_classes
                 )
+            historical_plan = load_historical_plan(args.module)
             plan = build_plan(
                 discovered,
                 args.source_revision,
                 args.run_attempt,
                 args.run_id,
                 args.module,
+                historical_plan=historical_plan,
                 class_access_flags_by_task=class_access_flags,
             )
             manifest_path = write_partition(plan, args.partition, args.output_dir)
+            if args.module == "account-service" and "integrationTest" in class_dirs:
+                selected_plan = partition_manifest(plan, args.partition)["tasks"]["integrationTest"]
+                write_account_integration_scan_roots(
+                    manifest_path.parent, selected_plan, class_dirs["integrationTest"],
+                    historical_plan.get("tasks", {}).get("integrationTest", {}),
+                )
             print(f"Wrote {args.module} partition {args.partition} selector: {manifest_path}")
             return 0
         if args.command == "select-artifacts":
