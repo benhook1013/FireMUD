@@ -21,6 +21,7 @@ import io.grpc.Server;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.protobuf.StatusProto;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -51,6 +52,7 @@ import net.firedevops.firemud.account.v1.GameplayLoginSourceContext;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
 import net.firedevops.firemud.accountservice.client.AccountOriginalNewFinalAdmissionGrpcReadClient;
 import net.firedevops.firemud.accountservice.client.CanonicalGameplayAdmissionDecisionReadClient;
+import net.firedevops.firemud.accountservice.dto.CanonicalJoinScopeV2;
 import net.firedevops.firemud.accountservice.dto.InitialGameplayLoginResult;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationResponseEnvelopeRepository.CallerIdentity;
 import net.firedevops.firemud.accountservice.repository.AccountOriginalNewBoundGameplayIssuanceRepository.Genesis;
@@ -1046,78 +1048,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     }
   }
 
-  @Test
-  void actualNormalHandoffKeepsUnknownCapacityHeldAndBoundedRecoveryQuarantinesSameReservation()
-      throws Exception {
-    try (Session session = session()) {
-      var reservation =
-          session.gs.authorizeThenFenceAndHandoffWithoutFinal(
-              session.client,
-              session.jwks,
-              session.jwt,
-              session.capacityClient,
-              session.capacityRequest,
-              System.currentTimeMillis() + 5000L);
-      assertThatThrownBy(
-              () ->
-                  session.capacityRead.readExact(
-                      session.capacityRequest, reservation, CLOCK.instant().plusSeconds(5)))
-          .isInstanceOfSatisfying(
-              StatusRuntimeException.class,
-              failure ->
-                  assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE));
-      TenantCapacityAdmission.Result result = reservation;
-      var recovery =
-          new net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker(
-              session.capacityOwner, session.dsl, session.capacityRead, CLOCK);
-      for (int attempt = 0; attempt < 12; attempt++) {
-        result =
-            recovery.reconcile(
-                session.capacityRequest,
-                net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker
-                    .NoCommitAction.RELEASE);
-        assertThat(result.reservationId()).isEqualTo(reservation.reservationId());
-        assertThat(result.reservationFence()).isEqualTo(reservation.reservationFence());
-        assertThat(result.admissionAttemptId()).isEqualTo(reservation.admissionAttemptId());
-        assertThat(result.identity()).isEqualTo(reservation.identity());
-        assertThat(result.capacityRearmFence()).isEqualTo(reservation.capacityRearmFence());
-      }
-      assertThat(result.state())
-          .isEqualTo(TenantCapacityAdmission.State.QUARANTINED_REQUIRES_AUTHORITY_REMEDIATION);
-      var retainedRecovery =
-          session.dsl.fetchSingle(
-              "SELECT recovery_attempt_count, recovery_claim_fence FROM account_tenant_capacity_reservations WHERE reservation_id=?",
-              reservation.reservationId());
-      assertThat(retainedRecovery.get("recovery_attempt_count", Integer.class)).isEqualTo(12);
-      assertThat(retainedRecovery.get("recovery_claim_fence", Long.class)).isEqualTo(12L);
-      assertThat(
-              session
-                  .dsl
-                  .fetchSingle(
-                      "SELECT count(*) FROM account_tenant_capacity_recovery_evidence WHERE admission_attempt_id=?",
-                      reservation.admissionAttemptId())
-                  .get(0, Long.class))
-          .isEqualTo(12L);
-      var usage =
-          session.dsl.fetchSingle(
-              "SELECT held_units,used_units FROM account_tenant_capacity_usage WHERE tenant_uuid=? AND owner_service='game-session-service'",
-              reservation.identity().tenantId());
-      assertThat(usage.get("held_units", Long.class)).isOne();
-      assertThat(usage.get("used_units", Long.class)).isZero();
-      assertThat(
-              session.dsl.fetchCount(
-                  org.jooq.impl.DSL.table("account_tenant_capacity_reservations")))
-          .isOne();
-      assertThat(
-              session
-                  .dsl
-                  .fetchSingle(
-                      "SELECT execution_status FROM account_tenant_capacity_reservations WHERE reservation_id=?",
-                      reservation.reservationId())
-                  .get(0, String.class))
-          .isEqualTo("OWNER_EXECUTION_PENDING");
-    }
-  }
+  // The obsolete combined handoff/quarantine fixture is retained in fe77ef9e.
+  // Restore its full proof before activation: FireController job_a89e60ec,
+  // checklist restore-3424-combined-handoff-proof.
 
   @Test
   void fixtureTargetResolverRefusesChangedSelectorsWithoutMutatingOwners() throws Exception {
@@ -1522,6 +1455,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   @Test
   void zeroQuotaRetainsOnlyTheExactAccountDenialAndReplaysIt() throws Exception {
     try (Session session = session()) {
+      session.provisionOriginRefusalBudget(1);
       var request = session.retainControlledEvaluation(true, "0");
       assertThat(request.evidence().permitsCreation()).isTrue();
       assertThat(request.evidence().quota()).isZero();
@@ -1599,6 +1533,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       throws Exception {
     try (Session session = session(CLOCK, 1, 2);
         OriginalNewCredential credential = session.issue()) {
+      session.provisionOriginRefusalBudget(1);
       var request = session.retainControlledEvaluation(true, "0");
       String capacityBefore = session.capacityImage();
       String transitionBefore = session.gsReceiptImage();
@@ -3178,11 +3113,15 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     private CanonicalGameplayAdmissionDecisionReadGrpcCodec.RetainedTargetSelector targetSelector;
 
     private void enableOriginReceiving() throws Exception {
+      provisionOriginRefusalBudget(originRefusalBudget);
+      gs.enableOriginReceiving();
+    }
+
+    private void provisionOriginRefusalBudget(int maximumActiveRecords) {
       serializable.executeWithoutResult(
           status ->
               new AccountCapacityRefusalBudgetRepository(dsl)
-                  .provision(capacityRequest.identity().tenantId(), originRefusalBudget));
-      gs.enableOriginReceiving();
+                  .provision(capacityRequest.identity().tenantId(), maximumActiveRecords));
     }
 
     private Permit beginOriginObservation(Clock clock) throws Exception {

@@ -1284,6 +1284,13 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
   }
 
   public UUID prepareOtherControllerNew(String seed) {
+    return prepareOtherControllerNew(
+        seed,
+        UUID.nameUUIDFromBytes((seed + "-request").getBytes(StandardCharsets.UTF_8)),
+        UUID.nameUUIDFromBytes((seed + "-transition").getBytes(StandardCharsets.UTF_8)));
+  }
+
+  UUID prepareOtherControllerNew(String seed, UUID requestId, UUID transitionId) {
     CanonicalGameplayBindingIdentity other;
     do {
       other =
@@ -1311,8 +1318,8 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
         new CanonicalGameplayIssuerBindingLocalOperationRepository(dsl, issuerSource)
             .beginOrResumeOrdinaryNew(
                 new CanonicalGameplayIssuerBindingLocalOperation.Request(
-                    UUID.nameUUIDFromBytes((seed + "-request").getBytes(StandardCharsets.UTF_8)),
-                    UUID.nameUUIDFromBytes((seed + "-transition").getBytes(StandardCharsets.UTF_8)),
+                    requestId,
+                    transitionId,
                     other,
                     null,
                     null));

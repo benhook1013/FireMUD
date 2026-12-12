@@ -93,30 +93,65 @@ final class OriginReceivingMtlsTestBridge {
             .addService(
                 ServerInterceptors.interceptForward(
                     service, new GrpcPeerIdentityInterceptor(), headers))
-            .build()
-            .start();
-    var channel =
-        Grpc.newChannelBuilderForAddress(
-                "localhost",
-                server.getPort(),
-                TlsChannelCredentials.newBuilder()
-                    .keyManager(accountKeys.getKeyManagers())
-                    .trustManager(trust.getTrustManagers())
-                    .build())
             .build();
+    try (AutoCloseable stopServer =
+        () -> awaitTermination("Origin receiving server", server.shutdownNow()::awaitTermination)) {
+      server.start();
+      var channel =
+          Grpc.newChannelBuilderForAddress(
+                  "localhost",
+                  server.getPort(),
+                  TlsChannelCredentials.newBuilder()
+                      .keyManager(accountKeys.getKeyManagers())
+                      .trustManager(trust.getTrustManagers())
+                      .build())
+              .build();
+      try (AutoCloseable stopChannel =
+          () ->
+              awaitTermination(
+                  "Origin receiving channel", channel.shutdownNow()::awaitTermination)) {
+        byte[] response =
+            ClientCalls.blockingUnaryCall(
+                channel,
+                method,
+                CallOptions.DEFAULT.withDeadlineAfter(5, TimeUnit.SECONDS),
+                canonical);
+        if (!Arrays.equals(response, new byte[] {1}))
+          throw new IllegalStateException("Missing callback completion");
+        return result.get();
+      }
+    }
+  }
+
+  @FunctionalInterface
+  private interface AwaitTermination {
+    boolean await(long timeout, TimeUnit unit) throws InterruptedException;
+  }
+
+  private static void awaitTermination(String resource, AwaitTermination termination)
+      throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    InterruptedException interruption = null;
     try {
-      byte[] response =
-          ClientCalls.blockingUnaryCall(
-              channel,
-              method,
-              CallOptions.DEFAULT.withDeadlineAfter(5, TimeUnit.SECONDS),
-              canonical);
-      if (!Arrays.equals(response, new byte[] {1}))
-        throw new IllegalStateException("Missing callback completion");
-      return result.get();
+      boolean stopped = false;
+      long remaining;
+      while ((remaining = deadline - System.nanoTime()) > 0) {
+        try {
+          stopped = termination.await(remaining, TimeUnit.NANOSECONDS);
+          break;
+        } catch (InterruptedException interrupted) {
+          // Continue this bounded wait so callbacks can stop before their fixtures close.
+          if (interruption == null) interruption = interrupted;
+        }
+      }
+      if (!stopped) {
+        var timeout = new IllegalStateException(resource + " did not terminate");
+        if (interruption == null) throw timeout;
+        interruption.addSuppressed(timeout);
+      }
+      if (interruption != null) throw interruption;
     } finally {
-      channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
-      server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+      if (interruption != null) Thread.currentThread().interrupt();
     }
   }
 }

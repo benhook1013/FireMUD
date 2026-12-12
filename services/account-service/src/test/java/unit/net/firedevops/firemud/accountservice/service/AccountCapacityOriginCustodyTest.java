@@ -1,5 +1,6 @@
 package unit.net.firedevops.firemud.accountservice.service;
 
+import static net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Failure.CAPACITY_QUOTA_EXCEEDED;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -87,10 +88,13 @@ class AccountCapacityOriginCustodyTest {
         .thenReturn(CapacityAdmissionDigest.preimage(request));
     when(row.get("decision_id", UUID.class)).thenReturn(denial);
     when(row.get("decision", String.class)).thenReturn("NO_ACCEPT");
+    when(row.get("refusal_code", String.class)).thenReturn(CAPACITY_QUOTA_EXCEEDED.name());
     when(dsl.fetchOne(anyString(), any(Object[].class))).thenReturn(row);
     var repository = new AccountCapacityOriginDecisionRepository(dsl);
-    assertThat(repository.refuse(request)).isEqualTo(denial);
-    assertThat(repository.refuse(request)).isEqualTo(denial);
+    assertThat(repository.refuse(request, CAPACITY_QUOTA_EXCEEDED).durableDenialId())
+        .isEqualTo(denial);
+    assertThat(repository.refuse(request, CAPACITY_QUOTA_EXCEEDED).durableDenialId())
+        .isEqualTo(denial);
     assertThatThrownBy(() -> repository.accept(request)).hasMessage("IDEMPOTENCY_CONFLICT");
     when(row.get("canonical_payload", byte[].class)).thenReturn(new byte[] {1});
     assertThatThrownBy(() -> repository.find(request)).hasMessage("IDEMPOTENCY_CONFLICT");
