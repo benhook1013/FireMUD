@@ -58,6 +58,10 @@ helm_markers = [step for step in ci['jobs']['validation-gate']['steps']
                 if step.get('name') == 'Declare combined Helm validation']
 if helm_markers != [{'name': 'Declare combined Helm validation', 'run': ':'}]:
     raise SystemExit('Combined Helm validation must declare its native source marker')
+sanity_markers = [step for step in ci['jobs']['validation-gate']['steps']
+                  if step.get('name') == 'Declare combined Flyway and gRPC validation']
+if sanity_markers != [{'name': 'Declare combined Flyway and gRPC validation', 'run': ':'}]:
+    raise SystemExit('Combined Flyway and gRPC validation must declare its native source marker')
 names = [job['name'] for job in ci['jobs'].values()]
 for name in names:
     if '${{' not in name and json.dumps(name, ensure_ascii=False) not in script:
@@ -89,6 +93,8 @@ jobs.find(job => job.name === 'Validation Gate').steps.push({
   name: 'Declare dev tool contract split', status: 'completed', conclusion: 'success',
 }, {
   name: 'Declare combined Helm validation', status: 'completed', conclusion: 'success',
+}, {
+  name: 'Declare combined Flyway and gRPC validation', status: 'completed', conclusion: 'success',
 });
 jobs.push(
   row('Build and Test (account-service / 1)', 90),
@@ -161,7 +167,18 @@ async function noWrites(config, reject = false) {
   assert.match(successful.calls.creates[0].body, /Dev Tools README contract: `success`/);
   assert.match(successful.calls.creates[0].body, /Dev tool validation contracts: `success`/);
   assert.match(successful.calls.creates[0].body, /Helm chart and render validation: `success`/);
-  const olderHelm = clone(jobs).filter(job => job.name !== 'Helm Chart and Render Validation');
+  assert.match(successful.calls.creates[0].body, /Flyway and gRPC sanity checks: `success`/);
+  const olderSanity = clone(jobs).filter(job => job.name !== 'Flyway and gRPC Sanity Checks');
+  olderSanity.find(job => job.name === 'Validation Gate').steps.pop();
+  olderSanity.push(row('Flyway Migration Sanity Checks', 704), row('gRPC Transport Configuration Sanity Checks', 705));
+  const olderSanityRun = harness({ jobs: olderSanity }); await olderSanityRun.run();
+  assert.match(olderSanityRun.calls.creates[0].body, /Flyway migration sanity checks: `success`/);
+  assert.match(olderSanityRun.calls.creates[0].body, /gRPC transport configuration sanity checks: `success`/);
+  await noWrites({ jobs: clone(jobs).filter(job => job.name !== 'Flyway and gRPC Sanity Checks') }, true);
+  const missingSanityMarker = clone(jobs);
+  missingSanityMarker.find(job => job.name === 'Validation Gate').steps.pop();
+  await noWrites({ jobs: missingSanityMarker }, true);
+  const olderHelm = clone(olderSanity).filter(job => job.name !== 'Helm Chart and Render Validation');
   olderHelm.find(job => job.name === 'Validation Gate').steps.pop();
   olderHelm.push(row('Helm Chart Lint', 701), row('Helm Render Validation', 702));
   const olderHelmRun = harness({ jobs: olderHelm }); await olderHelmRun.run();
@@ -169,7 +186,7 @@ async function noWrites(config, reject = false) {
   assert.match(olderHelmRun.calls.creates[0].body, /Helm render validation: `success`/);
   await noWrites({ jobs: clone(jobs).filter(job => job.name !== 'Helm Chart and Render Validation') }, true);
   await noWrites({ jobs: [...clone(jobs), row('Helm Chart Lint', 703)] }, true);
-  const missingHelmMarker = clone(jobs);
+  const missingHelmMarker = clone(olderSanity);
   missingHelmMarker.find(job => job.name === 'Validation Gate').steps.pop();
   await noWrites({ jobs: missingHelmMarker }, true);
   const historicalContracts = clone(olderHelm).filter(job => job.name !== 'Dev Tool Validation Contracts');

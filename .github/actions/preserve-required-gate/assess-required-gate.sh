@@ -135,14 +135,18 @@ validation_cancelled_before_checks() {
      "Game Session Coverage Aggregate", "World Coverage Aggregate", "Validation Gate"] as $historical_names
     | [$gate.steps[] | select(.name == "Declare dev tool contract split")] as $split_markers
     | [$gate.steps[] | select(.name == "Declare combined Helm validation")] as $helm_markers
+    | [$gate.steps[] | select(.name == "Declare combined Flyway and gRPC validation")] as $sanity_markers
     | ($historical_names + ["Dev Tool Validation Contracts"]) as $split_names
     | ($split_names - ["Helm Chart Lint", "Helm Render Validation"] + ["Helm Chart and Render Validation"]) as $combined_helm_names
-    | (if ($helm_markers | length) == 1 then [$combined_helm_names]
-       elif ($split_markers | length) == 1 then [$split_names, $combined_helm_names]
-       else [$historical_names, $split_names, $combined_helm_names] end) as $inventories
+    | ($combined_helm_names - ["Flyway Migration Sanity Checks", "gRPC Transport Configuration Sanity Checks"] + ["Flyway and gRPC Sanity Checks"]) as $combined_sanity_names
+    | (if ($sanity_markers | length) == 1 then [$combined_sanity_names]
+       elif ($helm_markers | length) == 1 then [$combined_helm_names, $combined_sanity_names]
+       elif ($split_markers | length) == 1 then [$split_names, $combined_helm_names, $combined_sanity_names]
+       else [$historical_names, $split_names, $combined_helm_names, $combined_sanity_names] end) as $inventories
     | .[0] as $snapshot
     | type == "array" and length == 1 and ($snapshot.jobs | type) == "array" and
       ($split_markers | length) <= 1 and ($helm_markers | length) <= 1 and
+      ($sanity_markers | length) <= 1 and
       any($inventories[]; . as $names |
         $snapshot.total_count == ($names | length) and
         ($snapshot.jobs | length) == ($names | length) and

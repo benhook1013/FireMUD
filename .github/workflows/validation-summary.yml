@@ -141,8 +141,6 @@ jobs:
               ["Dev Tools README contract", "Dev Tools README Contract"],
               ["YAML lint", "YAML Lint"],
               ["Metrics cardinality policy check", "Metrics Cardinality Policy Check"],
-              ["Flyway migration sanity checks", "Flyway Migration Sanity Checks"],
-              ["gRPC transport configuration sanity checks", "gRPC Transport Configuration Sanity Checks"],
               ["GitHub workflow lint", "GitHub Workflow Lint"],
               ["Helm transaction proof", "Helm Transaction Proof"],
               ["Validate Documentation", "Validate Documentation"],
@@ -171,6 +169,17 @@ jobs:
               fixedChecks.push(["Helm chart and render validation", "Helm Chart and Render Validation"]);
             } else {
               fixedChecks.push(["Helm chart lint", "Helm Chart Lint"], ["Helm render validation", "Helm Render Validation"]);
+            }
+            const sanityMarkers = (Array.isArray(gateJob.steps) ? gateJob.steps : [])
+              .filter(step => step.name === "Declare combined Flyway and gRPC validation");
+            if (sanityMarkers.length > 1 || (sanityMarkers.length === 1 && helmMarkers.length !== 1)) {
+              throw new Error("Missing or ambiguous combined Flyway and gRPC validation inventory");
+            }
+            if (sanityMarkers.length === 1) {
+              fixedChecks.push(["Flyway and gRPC sanity checks", "Flyway and gRPC Sanity Checks"]);
+            } else {
+              fixedChecks.push(["Flyway migration sanity checks", "Flyway Migration Sanity Checks"],
+                ["gRPC transport configuration sanity checks", "gRPC Transport Configuration Sanity Checks"]);
             }
             const modules = new Set([
               "common-data-runtime", "common-platform-core", "common-saga", "common-temporal", "common-security",

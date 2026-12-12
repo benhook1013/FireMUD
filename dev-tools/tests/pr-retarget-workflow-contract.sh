@@ -428,6 +428,14 @@ for required in (
 check_steps = [step for step in steps if step.get("name") == "🧪 Check Flyway Migration Versions"]
 if len(check_steps) != 1:
     raise SystemExit("CI must have exactly one Flyway version check step")
+gradle_prefix = "bash ./dev-tools/validation/run-gradle-with-dependency-recovery.sh --runner ./gradlew -- "
+if check_steps[0].get("run") != gradle_prefix + "checkFlywayVersions":
+    raise SystemExit("CI must run the Flyway Gradle check")
+grpc_steps = [step for step in steps if step.get("name") == "🧪 Check gRPC Transport Configuration"]
+if len(grpc_steps) != 1 or grpc_steps[0].get("run") != gradle_prefix + "checkGrpcTransportConfig checkGrpcPublicMethods":
+    raise SystemExit("CI must run both gRPC Gradle checks")
+if grpc_steps[0].get("if") != "${{ !cancelled() && steps.sanity-python.outcome == 'success' }}":
+    raise SystemExit("gRPC validation must still run after Flyway failure when shared setup succeeds")
 expected_base = (
     "${{ github.event_name == 'workflow_dispatch' && inputs.flyway_base_sha "
     "|| github.event_name == 'pull_request' && github.event.pull_request.base.sha "
@@ -577,7 +585,6 @@ for job in \
   yaml-lint \
   metrics-cardinality-check \
   flyway-migration-sanity-checks \
-  grpc-transport-config-sanity-checks \
   workflow-lint \
   helm-render-validation \
   docs-check \
