@@ -2,3 +2,7 @@
 http://localhost
 http://127.0.0.1
 https://img\.shields\.io/.*
+# GitHub Actions run pages expire with log retention and GitHub answers them
+# with transient 5xx, which turned develop red on 12 Dec 2026 (502 on run
+# 38192434947). They are evidence links, not navigation.
+^https://github\.com/[^/]+/[^/]+/actions/runs/

@@ -13,9 +13,12 @@ permissions:
   contents: read
   pull-requests: read
 
+# A push run (develop, main) is never cancelled: pushes land faster than a run
+# finishes, and cancelling left develop without a verdict (12 Dec 2026). GitHub
+# keeps the running push run and only the newest pending one.
 concurrency:
   group: license-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}-${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null && 'metadata' || 'required' }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
   changes:
