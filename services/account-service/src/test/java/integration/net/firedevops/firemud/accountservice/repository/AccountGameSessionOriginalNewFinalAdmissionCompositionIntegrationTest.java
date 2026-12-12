@@ -415,10 +415,11 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     try (Session session = session()) {
       session.enableOriginReceiving();
       session.gs.prepareReceivingOrigin(session.capacityRequest);
-      var permit = session.beginOriginObservation(CLOCK);
+      Clock observationClock = Clock.fixed(CLOCK.instant(), ZoneOffset.UTC);
+      var permit = session.beginOriginObservation(observationClock);
       var unknown = session.capacityOwner.resolveOrigin(session.capacityRequest, GS, false);
       assertThat(unknown.status().name()).isEqualTo("UNKNOWN");
-      assertThatThrownBy(() -> session.deliverOriginResolution(unknown, permit, CLOCK))
+      assertThatThrownBy(() -> session.deliverOriginResolution(unknown, permit, observationClock))
           .isInstanceOf(StatusRuntimeException.class);
       assertThat(session.gs.originBudgetImage())
           .containsEntry("recovery_observations", 1)
@@ -435,7 +436,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                   org.jooq.impl.DSL.table("account_tenant_capacity_reservations")))
           .isZero();
       var beforeRetry = session.gs.originBudgetImage();
-      assertThatThrownBy(() -> session.beginOriginObservation(CLOCK))
+      assertThatThrownBy(() -> session.beginOriginObservation(observationClock))
           .isInstanceOf(StatusRuntimeException.class);
       assertThat(session.gs.originBudgetImage()).isEqualTo(beforeRetry);
       var next = session.beginOriginObservation(Clock.fixed(permit.deadline(), ZoneOffset.UTC));
@@ -449,14 +450,15 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     try (Session session = session()) {
       session.enableOriginReceiving();
       session.gs.prepareReceivingOrigin(session.capacityRequest);
-      var permit = session.beginOriginObservation(CLOCK);
+      Clock observationClock = Clock.fixed(CLOCK.instant(), ZoneOffset.UTC);
+      var permit = session.beginOriginObservation(observationClock);
       var denied = session.capacityOwner.resolveOrigin(session.capacityRequest, GS, true);
       assertThat(denied.status().name()).isEqualTo("NO_ACCEPT_RETAINED");
       var beforeOverlap = session.gs.originBudgetImage();
-      assertThatThrownBy(() -> session.beginOriginObservation(CLOCK))
+      assertThatThrownBy(() -> session.beginOriginObservation(observationClock))
           .isInstanceOf(StatusRuntimeException.class);
       assertThat(session.gs.originBudgetImage()).isEqualTo(beforeOverlap);
-      session.deliverOriginResolution(denied, permit, CLOCK);
+      session.deliverOriginResolution(denied, permit, observationClock);
       assertThat(session.gs.originPhysicalImage())
           .containsEntry("state", "DENIED")
           .containsEntry("pttl", "-1");

@@ -2449,16 +2449,24 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     };
     byte[] script = admittedLogoutScript();
     var connection = connectForRead();
+    Throwable operationFailure = null;
     try {
       var commands = connection.async();
       principal(commands);
-      String sha = await(commands.scriptLoad(script));
+      String sha = await(() -> commands.scriptLoad(script));
       if (!sha1(script).equals(sha)) throw unavailable();
       Long observation =
-          await(commands.evalshaReadOnly(sha, ScriptOutputType.INTEGER, keys, arguments));
+          await(() -> commands.evalshaReadOnly(sha, ScriptOutputType.INTEGER, keys, arguments));
       if (!Long.valueOf(2).equals(observation)) throw unavailable();
+    } catch (RuntimeException | Error failure) {
+      operationFailure = failure;
+      throw failure;
     } finally {
-      connection.closeAsync();
+      CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.closeTransferReceiptConnection(
+          () ->
+              budget.awaitAsyncClose(
+                  CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(connection)),
+          operationFailure);
     }
     budget.check();
   }

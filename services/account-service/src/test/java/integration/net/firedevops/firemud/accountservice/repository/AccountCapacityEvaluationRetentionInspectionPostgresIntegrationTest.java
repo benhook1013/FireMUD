@@ -135,7 +135,7 @@ class AccountCapacityEvaluationRetentionInspectionPostgresIntegrationTest {
           });
 
       waitUntil(prior.evidence().expiresAt().plusMillis(100));
-      Instant nextAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
+      Instant nextAt = Instant.now().truncatedTo(ChronoUnit.SECONDS);
       var nextSeed =
           playerRequest(
               tenant.canonicalTenantId(),
@@ -718,7 +718,9 @@ class AccountCapacityEvaluationRetentionInspectionPostgresIntegrationTest {
     UUID tokenJti = UUID.fromString((String) sourceReferences.get("callerTokenJti"));
     UUID callerContextId = UUID.fromString((String) sourceReferences.get("callerContextId"));
     UUID operationId = UUID.fromString((String) sourceReferences.get("callerOperationId"));
-    long now = Instant.now().getEpochSecond();
+    long evaluatedAt = request.evidence().evaluatedAt().getEpochSecond();
+    long tokenExpiry =
+        Instant.parse((String) sourceReferences.get("callerTokenExpiresAt")).getEpochSecond();
     var issuanceIdentity =
         new AccountGameplayDelegationPendingIdentity(
             operationId,
@@ -729,9 +731,9 @@ class AccountCapacityEvaluationRetentionInspectionPostgresIntegrationTest {
             new AccountGameplayCredentialRequestBinding(1, "fixture", "f".repeat(64)),
             "e".repeat(64),
             tokenJti,
-            now - 10,
-            now - 10,
-            now + 3600);
+            evaluatedAt - 10,
+            evaluatedAt - 10,
+            tokenExpiry);
     var issuance =
         mock(AccountGameplayDelegationIssuanceRepository.CommittedCandidateVerificationData.class);
     when(issuance.identity()).thenReturn(issuanceIdentity);

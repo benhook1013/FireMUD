@@ -34,6 +34,8 @@ import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
+import net.firedevops.firemud.gamesession.OperationDeadline;
+import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
 import org.jooq.DSLContext;
@@ -73,6 +75,8 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
   static final String SECOND_LEASE_CORRELATION = "d".repeat(64);
   static final int TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS = 128;
   static final long TEST_CAPACITY_EVIDENCE_MAXIMUM_BINDING_BYTES = 128L * 1_048_576L;
+  static final int TEST_TRANSFER_HISTORY_MAXIMUM_TRANSFERS = 256;
+  static final int TEST_TRANSFER_HISTORY_MAXIMUM_ITEMS = 1024;
 
   @TempDir Path directory;
 
@@ -441,7 +445,7 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
           TEST_TRANSFER_HISTORY_MAXIMUM_ITEMS,
           false,
           null,
-          InitialCharge.IMMEDIATE,
+          InitialCharge.DEFERRED,
           java.util.Objects.requireNonNull(mode) == OtherCandidate.INCLUDE);
     }
 
@@ -680,6 +684,8 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
                     new net.firedevops.firemud.gamesession.service
                         .CanonicalGameplayAccountMemberRepairRedisScriptContribution(),
                     new net.firedevops.firemud.gamesession.service
+                        .CanonicalGameplayRegionLeaseRedisScriptContribution(),
+                    new net.firedevops.firemud.gamesession.service
                         .CanonicalGameplayIssuerAdmissionBarrierRedisScriptContribution(),
                     new net.firedevops.firemud.gamesession.service
                         .CanonicalGameplayCapacityOriginCustodyRedisScriptContribution(),
@@ -798,9 +804,17 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
           var template = raw.bindCapacityExecution(execution)) {
         var account = controlledAccountOpen();
         var issuer = issuerOpen();
-        capacity(sql)
-            .authorizeWithOrigin(
-                admission, template, account, issuer, execution, transferDeadline(), origin);
+        var deadline = OperationDeadline.start(clock, transferDeadline());
+        var owner = capacity(sql);
+        var claim = owner.authorizeAccountSendOwned(
+            admission, execution.request(),
+            new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
+                execution.selectedOwnerId(), execution.selectedOwnerFence()),
+            deadline, origin);
+        assertThat(claim.disposition()).isEqualTo(SendDisposition.AUTHORIZE_NEW);
+        claim.finish().accept(true);
+        requireExactSendWitness(sql, execution);
+        owner.authorizeWithOrigin(admission, template, account, issuer, execution, deadline, origin);
         var custody = new CanonicalGameplayCapacityOriginRepository(sql).read(origin);
         var finalOwner =
             new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(redis, scripts, clock, tags)
@@ -1282,11 +1296,20 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
           .status();
     }
 
+    OperationDeadline requireCalibrationGrant(
+        CanonicalGameplayRegionLeaseRedisOwner leases,
+        CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant grant,
+        CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+      return leases.forInstallation(clock, budget).requireCurrentDeadline(grant);
+    }
+
     CanonicalGameplayRegionRuntimeStatus installCalibrationTransfer(
         CanonicalGameplayRegionOwnerTransferCoordinator transfer,
         UUID transferId,
+        CanonicalGameplayRegionLeaseRedisOwner leases,
         CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant grant,
         long deadline) {
+      var preparation = region.installation().preparation;
       return transfer.install(
           transferId,
           scope,
@@ -1294,7 +1317,12 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
           grant.tokenCorrelation(),
           grant.ownerService(),
           grant.ownerInstanceId(),
-          deadline);
+          OperationDeadline.start(clock, deadline),
+          preparation,
+          null,
+          budget -> budget::check,
+          budget -> requireCalibrationGrant(leases, grant, budget))
+          .status();
     }
 
     CanonicalGameplayIssuerAdmissionBarrierRedisOwner.Readback issuerOpen() {
