@@ -193,7 +193,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       session.enableOriginReceiving();
       session.gs.prepareReceivingOrigin(session.capacityRequest);
       var permit = session.beginOriginObservation(CLOCK);
-      var reservation = session.capacityOwner.commit(session.capacityRequest, GS);
+      var reservation =
+          session.gs.commitWithReceivingOrigin(session.capacityClient, session.capacityRequest);
       var resolution = session.capacityOwner.resolveOrigin(session.capacityRequest, GS, false);
       byte[] candidate = session.gs.physicalSession();
       session.gs.corruptOriginDigestForFault();
