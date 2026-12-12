@@ -414,9 +414,61 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
                 execution, origin.candidate(), assignment, physicalDeadline);
     if (result != CAPACITY_EXECUTION_CLOSED && result != CAPACITY_EXECUTION_CLOSED_OBSERVED)
       throw unavailable();
-    // Existing closure path independently checks physical CLOSED, candidate/index evidence and
-    // immutable SQL proof. The repeat physical CLOSE is a read-only exact CLOSED replay.
-    closeOriginalAttempt(resolution.request(), resolution.reservation());
+    retainOriginClosed(origin, retained, execution, assignment, result);
+  }
+
+  /**
+   * Retains the closure proof under the origin's current custody, which a completed owner transfer
+   * may have moved to the successor. The ordinary path stays bound to the selected owner; this one
+   * requires the custody holder to be the current unpaused region owner instead. The execution's
+   * immutable identity, charge, physical CLOSED binding and terminal state machine are unchanged.
+   */
+  private void retainOriginClosed(
+      CanonicalGameplayCapacityOrigin origin,
+      CanonicalGameplayCapacityOriginRepository.Retained custody,
+      OriginalNewCapacityExecution execution,
+      CanonicalGameplayTenantGameplayTagRepository.Assignment assignment,
+      long result) {
+    Record row = find(sql(), execution);
+    if (row == null) throw unavailable();
+    exact(row, execution);
+    Record transition = transition(execution);
+    if ("COMMITTED".equals(transition.get("status", String.class))) {
+      retainCommittedBeforeCleanup(execution.request(), execution.reservation(), budget.deadline());
+      throw unavailable();
+    }
+    if ("CLOSED".equals(row.get("status", String.class))) {
+      Snapshot proof = readExact(execution.request(), execution.reservation(), false);
+      if (!"NOT_EXECUTED_AFTER_AUTHORIZATION".equals(proof.disposition())) throw unavailable();
+      return;
+    }
+    requireClosureSource(execution, transition);
+    if (!assignment.tenantGameplayTag().equals(row.get("tenant_gameplay_tag", String.class)))
+      throw unavailable();
+    sql()
+        .transaction(configuration -> {
+          var tx = DSL.using(configuration);
+          var current =
+              lockSelectedOwner(
+                  tx,
+                  origin.candidate(),
+                  new CurrentOwner(custody.ownerId(), custody.ownerFence()));
+          if (!Boolean.FALSE.equals(current.get("paused", Boolean.class))) throw unavailable();
+          CanonicalGameplayCapacityEvidenceBudget.requireCharge(
+              tx, execution, assignment.tenantGameplayTag());
+        });
+    Map<String, byte[]> physical = readExecution(execution, assignment.tenantGameplayTag());
+    exactPhysicalBinding(physical, execution, "CLOSED");
+    try {
+      requireCandidateAndIndexes(row, origin.candidate(), null, execution, assignment);
+    } catch (IllegalStateException servingProofUnavailable) {
+      if (result != CAPACITY_EXECUTION_CLOSED_OBSERVED) throw servingProofUnavailable;
+      Snapshot retained = readExact(execution.request(), execution.reservation(), false);
+      if (!"NOT_EXECUTED_AFTER_AUTHORIZATION".equals(retained.disposition()))
+        throw servingProofUnavailable;
+      return;
+    }
+    retainClosed(execution);
   }
 
   CanonicalGameplayCapacityOriginRedisOwner.Readback transferOriginCustody(
