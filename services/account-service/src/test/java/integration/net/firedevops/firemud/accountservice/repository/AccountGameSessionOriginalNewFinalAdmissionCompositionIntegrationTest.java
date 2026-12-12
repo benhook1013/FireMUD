@@ -225,18 +225,16 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       var clockBeforeEvaluation = Clock.offset(CLOCK, java.time.Duration.ofSeconds(-10));
       long callerDeadline = CLOCK.millis() + 30_000L;
       String accountCapacity = session.capacityImage();
-      assertThatThrownBy(
-              () ->
-                  session.gs.prepareReceivingOrigin(
-                      session.capacityRequest, clockBeforeEvaluation, callerDeadline))
+      assertThatThrownBy(() ->
+              session.gs.prepareReceivingOrigin(
+                  session.capacityRequest, clockBeforeEvaluation, callerDeadline))
           .isInstanceOf(IllegalStateException.class)
           .hasMessage("Original NEW capacity evidence budget is unavailable");
       assertThat(
               session
                   .gs
                   .dsl()
-                  .fetchCount(
-                      org.jooq.impl.DSL.table("game_session_original_new_capacity_origin")))
+                  .fetchCount(org.jooq.impl.DSL.table("game_session_original_new_capacity_origin")))
           .isZero();
       assertThat(session.gs.originPhysicalImage())
           .containsOnlyKeys("pttl")
