@@ -1263,19 +1263,23 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
     }
 
     void losePhysicalExecution(OriginalNewCapacityExecution original) {
-      String tag = tags.assignmentForTransition(original.transitionId()).tenantGameplayTag();
+      byte[] key = physicalExecutionKey(original);
       try (var connection = redis.connect(ByteArrayCodec.INSTANCE)) {
-        assertThat(
-                connection
-                    .sync()
-                    .del(
-                        ascii(
-                            "session:game:capacity-execution:{"
-                                + tag
-                                + "}:"
-                                + original.request().admissionAttemptId())))
-            .isEqualTo(1L);
+        assertThat(connection.sync().del(key)).isEqualTo(1L);
       }
+    }
+
+    /**
+     * Reads the tag assignment, so resolve it before an install that holds the inventory lock: a
+     * lookup from inside that install would wait on its own lock until the budget expires.
+     */
+    byte[] physicalExecutionKey(OriginalNewCapacityExecution original) {
+      String tag = tags.assignmentForTransition(original.transitionId()).tenantGameplayTag();
+      return ascii(
+          "session:game:capacity-execution:{"
+              + tag
+              + "}:"
+              + original.request().admissionAttemptId());
     }
 
     void rawReplaceOwner(String owner, String correlation) {
