@@ -248,33 +248,36 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
             TEST_CAPACITY_EVIDENCE_MAXIMUM_BINDING_BYTES,
             TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS,
             TransferSqlProof.InitialCharge.DEFERRED)) {
-      // Prepare the rest of the inventory before spending the selected execution's evidence budget.
+      // The existing candidate anchors the region, but never enters this execution census.
+      // Install the selected candidate only after building the independent cohort.
       List<OriginalNewCapacityExecution> undelivered = new ArrayList<>();
       for (int index = 1; index < cohortSize; index++) {
         var execution = proof.newIndependentControlledOriginExecution();
         proof.seedUndeliveredDispatch(execution);
         undelivered.add(execution);
       }
-      var selected = proof.newControlledExecution();
+      var selection = proof.newCalibrationSelection();
+      var selected = selection.execution();
+      var selectedAdmission = proof.sourceFor(selected);
       proof.precharge(selected);
       try (var credential =
               new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(
-                  proof.admission.candidate(), proof.clock);
+                  selectedAdmission.candidate(), proof.clock);
           var raw = credential.template();
           var template = raw.bindCapacityExecution(selected)) {
-        var account = proof.controlledAccountOpen();
-        var issuer = proof.issuerOpen();
+        var account = proof.controlledAccountOpen(selectedAdmission);
+        var issuer = proof.issuerOpen(selection.issuerOperationId());
         assertThat(proof.authorizeAccountSend(selected)).isEqualTo(SendDisposition.AUTHORIZE_NEW);
         proof
             .capacity(proof.sql)
-            .authorize(proof.admission, template, account, issuer, selected, transferDeadline());
+            .authorize(selectedAdmission, template, account, issuer, selected, transferDeadline());
         UUID transferId;
         List<CanonicalGameplayRegionOwnerTransferRepository.Item> captured;
         try (var finalReadback =
             new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
                     proof.redis, proof.scripts, proof.clock, proof.tags)
                 .finalizeOriginalNewOnce(
-                    proof.admission, template, account, issuer, selected, transferDeadline())) {
+                    selectedAdmission, template, account, issuer, selected, transferDeadline())) {
           transferId = proof.begin();
           int pages =
               (cohortSize + CanonicalGameplayRegionOwnerTransferRepository.PAGE_SIZE - 1)
