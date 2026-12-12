@@ -122,16 +122,15 @@ public final class PreV1SelfAttestedReadinessDriver {
       var current = plan;
       if (claimed == null || !claimed.rotationOperationId().equals(operationId)) {
         claimed =
-            transaction.execute(
-                status ->
-                    readinessRepository.claimSingleDelivery(
-                        binding,
-                        trust,
-                        current,
-                        readiness,
-                        new AccountJwtReadinessTrustBinding.PeerIdentity(
-                            readiness.expectedPeerUri(), readiness.peerSpkiSha256Pins().get(0)),
-                        Instant.ofEpochSecond(clock.instant().getEpochSecond())));
+            transaction.execute(status ->
+                readinessRepository.claimSingleDelivery(
+                    binding,
+                    trust,
+                    current,
+                    readiness,
+                    new AccountJwtReadinessTrustBinding.PeerIdentity(
+                        readiness.expectedPeerUri(), readiness.peerSpkiSha256Pins().get(0)),
+                    Instant.ofEpochSecond(clock.instant().getEpochSecond())));
       }
       entries =
           probes.issueCurrentPlan(binding, trust, operationId, claimed, (metadata, jwt) -> {});
