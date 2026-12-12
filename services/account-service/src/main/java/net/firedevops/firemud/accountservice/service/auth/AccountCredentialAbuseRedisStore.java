@@ -50,7 +50,7 @@ public final class AccountCredentialAbuseRedisStore
   // The invocation lock owns all connection and lifecycle state.
   private StatefulRedisConnection<byte[], byte[]> connection;
   private volatile boolean fenced; // State transitions still require invocation ownership.
-  private boolean preparationTransportSuspect; // Guarded by invocation.
+  private volatile boolean preparationTransportSuspect; // State transitions require the same lock.
   private CompletableFuture<Void> retirement;
   private CompletableFuture<StatefulRedisConnection<byte[], byte[]>> opening;
   private final RedisScriptCatalog catalog;
