@@ -317,7 +317,12 @@ public final class AccountCheckoutHttpClient {
       var empty = new ForwardedResponse(safeStatus, null, new byte[0]);
       return responseBody
           .map(body -> closedErrorResponse(method, path, status, safeStatus, headers, body))
-          .onErrorReturn(empty)
+          .onErrorReturn(
+              HttpMethod.POST.equals(method)
+                      && path.endsWith("/reauthenticate")
+                      && status.value() == HttpStatus.UNAUTHORIZED.value()
+                  ? ForwardedResponse.gatewayError()
+                  : empty)
           .defaultIfEmpty(empty);
     }
     String contentType = oneHeader(headers, HttpHeaders.CONTENT_TYPE);
@@ -458,10 +463,20 @@ public final class AccountCheckoutHttpClient {
       HttpHeaders headers,
       byte[] body) {
     var empty = new ForwardedResponse(safeStatus, null, new byte[0]);
+    var invalid =
+        HttpMethod.POST.equals(method)
+                && path.endsWith("/reauthenticate")
+                && upstreamStatus.value() == HttpStatus.UNAUTHORIZED.value()
+                && body.length != 0
+            ? ForwardedResponse.gatewayError()
+            : empty;
     if (!isSubscriptionRoute(method, path)
         || body.length == 0
         || body.length > MAX_ERROR_RESPONSE_BYTES
-        || !isJsonContentType(oneHeader(headers, HttpHeaders.CONTENT_TYPE))) return empty;
+        || !isJsonContentType(oneHeader(headers, HttpHeaders.CONTENT_TYPE))) return invalid;
+    ForwardedResponse credentialDenial =
+        reauthenticationCredentialDenial(method, path, upstreamStatus, body);
+    if (credentialDenial != null) return credentialDenial;
     boolean confirmation = isConfirmationRoute(method, path);
     String expected =
         switch (upstreamStatus.value()) {
@@ -472,35 +487,55 @@ public final class AccountCheckoutHttpClient {
           case 503 -> "AUTH_UNAVAILABLE";
           default -> null;
         };
-    if (expected == null) return empty;
+    if (expected == null) return invalid;
     try {
       JsonNode root = ERROR_JSON.readTree(body);
-      if (root != null
-          && HttpMethod.POST.equals(method)
-          && path.endsWith("/reauthenticate")
-          && upstreamStatus.value() == 401
-          && "ERROR".equals(root.path("status").textValue())) {
-        String code = root.path("error").path("code").textValue();
-        if ("AUTH_INVALID_CREDENTIALS".equals(code) || "INVALID_CREDENTIALS".equals(code)) {
-          byte[] safeBody =
-              ("{\"status\":\"ERROR\",\"error\":{\"code\":\""
-                      + code
-                      + "\",\"message\":\"Invalid credentials\"}}")
-                  .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
-          return new ForwardedResponse(safeStatus, MediaType.APPLICATION_JSON_VALUE, safeBody);
-        }
-      }
       if (root == null
           || !root.isObject()
           || root.size() != 1
           || !root.has("code")
           || !root.get("code").isTextual()
-          || !expected.equals(root.get("code").textValue())) return empty;
+          || !expected.equals(root.get("code").textValue())) return invalid;
       byte[] safeBody =
           ("{\"code\":\"" + expected + "\"}").getBytes(java.nio.charset.StandardCharsets.US_ASCII);
       return new ForwardedResponse(safeStatus, MediaType.APPLICATION_JSON_VALUE, safeBody);
+    } catch (RuntimeException malformed) {
+      return invalid;
+    }
+  }
+
+  private static ForwardedResponse reauthenticationCredentialDenial(
+      HttpMethod method, String path, HttpStatusCode upstreamStatus, byte[] body) {
+    if (!HttpMethod.POST.equals(method)
+        || !path.endsWith("/reauthenticate")
+        || upstreamStatus.value() != HttpStatus.UNAUTHORIZED.value()) return null;
+    try {
+      JsonNode root = ERROR_JSON.readTree(body);
+      if (root == null
+          || !root.isObject()
+          || root.size() != 3
+          || !root.path("status").isTextual()
+          || !"ERROR".equals(root.path("status").textValue())
+          || !root.path("data").isNull()) return null;
+      JsonNode error = root.get("error");
+      if (error == null
+          || !error.isObject()
+          || error.size() != 2
+          || !error.path("code").isTextual()
+          || !error.path("message").isTextual()
+          || error.path("message").textValue().isBlank()) return null;
+      String code = error.path("code").textValue();
+      if (!"AUTH_INVALID_CREDENTIALS".equals(code) && !"INVALID_CREDENTIALS".equals(code))
+        return null;
+      byte[] safeBody =
+          ("{\"status\":\"ERROR\",\"data\":null,\"error\":{\"code\":\""
+                  + code
+                  + "\",\"message\":\"Invalid credentials\"}}")
+              .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+      return new ForwardedResponse(
+          HttpStatus.UNAUTHORIZED, MediaType.APPLICATION_JSON_VALUE, safeBody);
     } catch (RuntimeException invalid) {
-      return empty;
+      return null;
     }
   }
 

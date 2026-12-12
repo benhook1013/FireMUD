@@ -25,11 +25,13 @@ import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping;
 
 class AccountHostingFirstInvoiceControllerTest {
-  @Test
-  void ownerStatusSerializesTheObservationalOriginalReferenceWithNoStore() throws Exception {
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void ownerStatusSerializesTheObservationalOriginalReferenceWithNoStore(boolean hasOriginal)
+      throws Exception {
     var service = mock(AccountHostingFirstInvoicePaymentService.class);
     UUID subscription = UUID.randomUUID();
-    UUID original = UUID.randomUUID();
+    UUID original = hasOriginal ? UUID.randomUUID() : null;
     when(service.describeOwner("controlled-bearer", subscription))
         .thenReturn(
             new AccountHostingFirstInvoicePaymentService.OwnerView(
@@ -60,7 +62,10 @@ class AccountHostingFirstInvoiceControllerTest {
         .andExpect(
             org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath(
                     "$.preRowOriginalRequestId")
-                .value(original.toString()))
+                .value(
+                    hasOriginal
+                        ? org.hamcrest.Matchers.equalTo(original.toString())
+                        : org.hamcrest.Matchers.nullValue()))
         .andExpect(
             org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath(
                     "$.confirmationRequestId")

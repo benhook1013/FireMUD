@@ -1122,7 +1122,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
       return signWebhookPayload(payload, deliveryTime);
     }
 
-    private SignedSuccess signWebhookPayload(String payload, long deliveryTime) {
+    private static SignedSuccess signWebhookPayload(String payload, long deliveryTime) {
       String timestamp = Long.toString(deliveryTime);
       try {
         Mac mac = Mac.getInstance("HmacSHA256");
@@ -1139,6 +1139,23 @@ public final class CanonicalHostingSubscriptionTestFixture {
         throw new IllegalStateException(failure);
       }
     }
+  }
+
+  static StripeHostingWebhookVerifier.VerifiedEvent verifiedFirstInvoiceSuccessBeforeCapture(
+      Fixture fixture, boolean matchingIntent)
+      throws com.stripe.exception.SignatureVerificationException {
+    var transport =
+        new ControlledFirstInvoiceTransport(
+            fixture.creation(), fixture.instrument(), fixture.providerId(), false, fixture.clock());
+    long receivedSecond = fixture.clock().instant().getEpochSecond();
+    String intent = transport.intent("succeeded");
+    if (!matchingIntent) intent = intent.replace(transport.intentId, "pi_unmappedTestOnly");
+    String payload =
+        transport.successEvent(
+            matchingIntent ? "evt_match_" : "evt_unrelated_", receivedSecond, intent);
+    var signed = FirstInvoiceCheckout.signWebhookPayload(payload, receivedSecond);
+    return new StripeHostingWebhookVerifier(WEBHOOK_SECRET, fixture.clock())
+        .verify(signed.payload(), signed.signature());
   }
 
   public record SignedSuccess(String payload, String signature) {}

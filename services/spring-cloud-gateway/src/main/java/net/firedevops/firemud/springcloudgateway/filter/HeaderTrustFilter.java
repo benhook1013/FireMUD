@@ -2,6 +2,9 @@ package net.firedevops.firemud.springcloudgateway.filter;
 
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.SocketAddress;
+import java.net.UnknownHostException;
+import java.util.ArrayList;
 import java.util.IllformedLocaleException;
 import java.util.List;
 import java.util.Locale;
@@ -13,13 +16,19 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.Ordered;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.server.PathContainer;
+import org.springframework.http.server.reactive.ServerHttpRequest;
+import org.springframework.http.server.reactive.ServerHttpRequestDecorator;
 import org.springframework.stereotype.Component;
 import org.springframework.web.server.ServerWebExchange;
 import org.springframework.web.server.WebFilter;
 import org.springframework.web.server.WebFilterChain;
+import org.springframework.web.util.pattern.PathPattern;
+import org.springframework.web.util.pattern.PathPatternParser;
 import reactor.core.publisher.Mono;
+import reactor.netty.Connection;
 
 /**
  * Canonicalizes and de-spoofs gateway-owned identity headers.
@@ -45,17 +54,48 @@ public final class HeaderTrustFilter implements WebFilter, Ordered {
   private static final String HDR_PROXY_GAME_INSTANCE_ID = "X-Proxy-Game-Instance-Id";
   private static final String HDR_PROXY_TENANT_ID = "X-Proxy-Tenant-Id";
   private static final String HDR_FIREMUD_LOCALE = "X-Firemud-Locale";
+  private static final PathPattern ACCOUNT_LOGIN_PATH =
+      PathPatternParser.defaultInstance.parse("/api/account/auth/login");
+
+  public static final String VERIFIED_CLIENT_IP_ATTRIBUTE =
+      HeaderTrustFilter.class.getName() + ".verifiedClientIp";
+  private static final int MAX_FORWARDING_BYTES = 8192;
+  private static final int MAX_FORWARDING_HOPS = 64;
 
   private final CidrSet trustedForwardedProxies;
+  private final GatewayHeaderTrustProperties.ForwardedClientIp.SourceHeader sourceHeader;
   private final TcpProxyTrustPolicy tcpProxyTrustPolicy;
+  private final boolean isolatedCheckoutLogin;
 
   @Autowired
   public HeaderTrustFilter(
+      GatewayHeaderTrustProperties properties,
+      TcpProxyTrustPolicy tcpProxyTrustPolicy,
+      org.springframework.core.env.Environment environment) {
+    this(
+        properties,
+        tcpProxyTrustPolicy,
+        environment.acceptsProfiles(
+                org.springframework.core.env.Profiles.of("isolated-checkout-receiving"))
+            && environment.getProperty(
+                "firemud.account.checkout-receiving.enabled", Boolean.class, false));
+  }
+
+  public HeaderTrustFilter(
       GatewayHeaderTrustProperties properties, TcpProxyTrustPolicy tcpProxyTrustPolicy) {
+    this(properties, tcpProxyTrustPolicy, false);
+  }
+
+  public HeaderTrustFilter(
+      GatewayHeaderTrustProperties properties,
+      TcpProxyTrustPolicy tcpProxyTrustPolicy,
+      boolean isolatedCheckoutLogin) {
     Objects.requireNonNull(properties);
+    this.isolatedCheckoutLogin = isolatedCheckoutLogin;
     this.tcpProxyTrustPolicy = Objects.requireNonNull(tcpProxyTrustPolicy);
     this.trustedForwardedProxies =
         new CidrSet(properties.getForwardedClientIp().getTrustedProxyCidrs());
+    this.sourceHeader = properties.getForwardedClientIp().getSourceHeader();
   }
 
   @Override
@@ -64,10 +104,14 @@ public final class HeaderTrustFilter implements WebFilter, Ordered {
     PathContainer path = exchange.getRequest().getPath().pathWithinApplication();
     boolean isGameplayRoute = GameplayRouteClassifier.classify(path).gameplayRoute();
     boolean isSessionRoute = isGameplayRoute || GameplayRouteClassifier.sessionApiRoute(path);
-
-    InetAddress remoteAddress = remoteInetAddress(exchange);
-    boolean trustedTcpProxy = tcpProxyTrustPolicy.isTrusted(exchange, remoteAddress);
     boolean dedicatedTcpProxyListener = tcpProxyTrustPolicy.isDedicatedListenerRequest(exchange);
+    boolean directAccountLogin =
+        isolatedCheckoutLogin && isDirectAccountLogin(exchange, dedicatedTcpProxyListener);
+    InetAddress remoteAddress =
+        directAccountLogin
+            ? socketPeerInetAddress(exchange.getRequest())
+            : remoteInetAddress(exchange);
+    boolean trustedTcpProxy = tcpProxyTrustPolicy.isTrusted(exchange, remoteAddress);
 
     if (!trustedTcpProxy
         && (dedicatedTcpProxyListener
@@ -77,10 +121,21 @@ public final class HeaderTrustFilter implements WebFilter, Ordered {
     }
 
     String incomingProxyClientIp = exchange.getRequest().getHeaders().getFirst(HDR_PROXY_CLIENT_IP);
-    String canonicalClientIp =
-        trustedTcpProxy && isSessionRoute
-            ? CidrBlock.normalizeIpLiteral(incomingProxyClientIp)
-            : deriveClientIpFromForwardedHeaders(exchange.getRequest().getHeaders(), remoteAddress);
+    String canonicalClientIp;
+    if (directAccountLogin) {
+      canonicalClientIp = canonicalSocketPeer(remoteAddress);
+      if (canonicalClientIp == null) {
+        LOG.debug("Refusing isolated Account login: direct socket origin not qualified");
+        exchange.getResponse().setStatusCode(HttpStatus.SERVICE_UNAVAILABLE);
+        exchange.getResponse().getHeaders().setCacheControl("no-store");
+        return exchange.getResponse().setComplete();
+      }
+    } else if (trustedTcpProxy && isSessionRoute) {
+      canonicalClientIp = CidrBlock.normalizeIpLiteral(incomingProxyClientIp);
+    } else {
+      canonicalClientIp =
+          deriveClientIpFromForwardedHeaders(exchange.getRequest().getHeaders(), remoteAddress);
+    }
 
     if (trustedTcpProxy && isSessionRoute && canonicalClientIp == null) {
       LOG.debug("Rejecting session route: missing or invalid trusted proxy client IP");
@@ -129,6 +184,12 @@ public final class HeaderTrustFilter implements WebFilter, Ordered {
       }
     }
 
+    if (canonicalClientIp == null) {
+      exchange.getAttributes().remove(VERIFIED_CLIENT_IP_ATTRIBUTE);
+    } else {
+      exchange.getAttributes().put(VERIFIED_CLIENT_IP_ATTRIBUTE, canonicalClientIp);
+    }
+
     ServerWebExchange mutated =
         exchange
             .mutate()
@@ -167,6 +228,28 @@ public final class HeaderTrustFilter implements WebFilter, Ordered {
             .build();
 
     return chain.filter(mutated);
+  }
+
+  private static boolean isDirectAccountLogin(
+      ServerWebExchange exchange, boolean dedicatedTcpProxyListener) {
+    return !dedicatedTcpProxyListener
+        && HttpMethod.POST.equals(exchange.getRequest().getMethod())
+        && ACCOUNT_LOGIN_PATH.matches(exchange.getRequest().getPath().pathWithinApplication())
+        // Use the TLS connection, not the URI scheme exposed by request decorators.
+        && exchange.getRequest().getSslInfo() != null;
+  }
+
+  private static String canonicalSocketPeer(InetAddress remoteAddress) {
+    if (remoteAddress == null) {
+      return null;
+    }
+    try {
+      // The peer bytes come from the socket. Interface scope is local metadata.
+      return CidrBlock.normalizeIpLiteral(
+          InetAddress.getByAddress(remoteAddress.getAddress()).getHostAddress());
+    } catch (UnknownHostException invalidAddress) {
+      return null;
+    }
   }
 
   private static RoutingBundle validateRoutingBundle(HttpHeaders headers) {
@@ -259,72 +342,104 @@ public final class HeaderTrustFilter implements WebFilter, Ordered {
 
   private String deriveClientIpFromForwardedHeaders(
       HttpHeaders headers, InetAddress remoteAddress) {
-    if (remoteAddress != null && trustedForwardedProxies.contains(remoteAddress)) {
-      String forwarded = parseForwardedFor(headers.getFirst("Forwarded"));
-      String normalized = CidrBlock.normalizeIpLiteral(forwarded);
-      if (normalized != null) {
-        return normalized;
-      }
-
-      String xff = parseXForwardedFor(headers.getFirst("X-Forwarded-For"));
-      normalized = CidrBlock.normalizeIpLiteral(xff);
-      if (normalized != null) {
-        return normalized;
-      }
-
-      normalized = CidrBlock.normalizeIpLiteral(headers.getFirst("X-Real-IP"));
-      if (normalized != null) {
-        return normalized;
-      }
-    }
     if (remoteAddress == null) return null;
-    String socketLiteral = remoteAddress.getHostAddress();
-    // The local IPv6 interface scope is not part of the canonical remote source.
-    int scope = socketLiteral.indexOf('%');
-    return scope < 0 ? socketLiteral : socketLiteral.substring(0, scope);
+    String peer = remoteAddress.getHostAddress();
+    int scope = peer.indexOf('%');
+    if (scope >= 0) peer = peer.substring(0, scope);
+    if (!trustedForwardedProxies.contains(remoteAddress)) return peer;
+
+    // An ingress must own this one chain. Never fall back to an alternate
+    // header that the same ingress may have passed through unchanged.
+    boolean forwarded =
+        sourceHeader == GatewayHeaderTrustProperties.ForwardedClientIp.SourceHeader.FORWARDED;
+    List<String> lines = headers.get(forwarded ? "Forwarded" : "X-Forwarded-For");
+    if (lines == null || lines.size() > MAX_FORWARDING_HOPS) return peer;
+    int length = 0;
+    for (String line : lines) {
+      if (line.length() > MAX_FORWARDING_BYTES - length) return peer;
+      length += line.length();
+    }
+    List<String> hops = splitForwarding(String.join(",", lines), ',', MAX_FORWARDING_HOPS);
+    if (hops == null) return peer;
+    for (int i = hops.size() - 1; i >= 0; i--) {
+      String value = forwarded ? forwardedAddress(hops.get(i)) : hops.get(i);
+      InetAddress candidate = CidrBlock.ipLiteralAddress(value);
+      // Never skip across a boundary we could not establish.
+      if (candidate == null) return peer;
+      if (!trustedForwardedProxies.contains(candidate)) return candidate.getHostAddress();
+    }
+    return peer;
   }
 
-  private static String parseXForwardedFor(String value) {
-    if (value == null || value.isBlank()) {
-      return null;
+  private static List<String> splitForwarding(String value, char delimiter, int limit) {
+    var parts = new ArrayList<String>();
+    int start = 0;
+    boolean quoted = false;
+    for (int i = 0; i < value.length(); i++) {
+      char c = value.charAt(i);
+      if (c == '\\' && quoted) {
+        i++;
+      } else if (c == '"') {
+        quoted = !quoted;
+      } else if (!quoted && c == delimiter) {
+        if (parts.size() + 1 == limit) return null;
+        parts.add(value.substring(start, i));
+        start = i + 1;
+      }
     }
-    String[] parts = value.split(",");
-    if (parts.length == 0) {
-      return null;
-    }
-    return parts[0].trim();
+    if (quoted) return null;
+    parts.add(value.substring(start));
+    return parts;
   }
 
-  private static String parseForwardedFor(String value) {
-    if (value == null || value.isBlank()) {
-      return null;
-    }
-    String first = value.split(",")[0];
-    String[] parameters = first.split(";");
+  private static String forwardedAddress(String element) {
+    var parameters = splitForwarding(element, ';', 16);
+    if (parameters == null) return null;
+    String found = null;
     for (String parameter : parameters) {
       String trimmed = parameter.trim();
-      if (!trimmed.toLowerCase(Locale.ROOT).startsWith("for=")) {
-        continue;
-      }
-      String raw = trimmed.substring(4).trim();
+      int equals = trimmed.indexOf('=');
+      if (equals <= 0 || !trimmed.substring(0, equals).trim().equalsIgnoreCase("for")) continue;
+      if (found != null) return null;
+      String raw = trimmed.substring(equals + 1).trim();
       if (raw.startsWith("\"") && raw.endsWith("\"") && raw.length() >= 2) {
         raw = raw.substring(1, raw.length() - 1);
       }
-      if (raw.startsWith("[") && raw.contains("]")) {
-        raw = raw.substring(1, raw.indexOf(']'));
+      if (raw.startsWith("[")) {
+        int end = raw.indexOf(']');
+        if (end < 0 || !validForwardedPort(raw.substring(end + 1))) return null;
+        raw = raw.substring(1, end);
+      } else {
+        int colon = raw.indexOf(':');
+        if (colon > 0 && colon == raw.lastIndexOf(':')) {
+          if (!validForwardedPort(raw.substring(colon))) return null;
+          raw = raw.substring(0, colon);
+        }
       }
-      int portIndex = raw.lastIndexOf(':');
-      if (portIndex > 0 && raw.indexOf(':') == portIndex) {
-        raw = raw.substring(0, portIndex);
-      }
-      return raw;
+      found = raw;
     }
-    return null;
+    return found;
+  }
+
+  private static boolean validForwardedPort(String suffix) {
+    if (suffix.isEmpty()) return true;
+    return suffix.matches(":[0-9]{1,5}") && Integer.parseInt(suffix.substring(1)) <= 65535;
   }
 
   private InetAddress remoteInetAddress(ServerWebExchange exchange) {
     InetSocketAddress remote = exchange.getRequest().getRemoteAddress();
     return remote != null ? remote.getAddress() : null;
+  }
+
+  static InetAddress socketPeerInetAddress(ServerHttpRequest request) {
+    try {
+      Object nativeRequest = ServerHttpRequestDecorator.getNativeRequest(request);
+      if (!(nativeRequest instanceof Connection connection)) return null;
+      SocketAddress socketPeer = connection.channel().remoteAddress();
+      return socketPeer instanceof InetSocketAddress address ? address.getAddress() : null;
+    } catch (RuntimeException unavailable) {
+      return null;
+    }
   }
 
   @Override

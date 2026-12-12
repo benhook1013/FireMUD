@@ -136,9 +136,10 @@ components:
     FirstInvoiceCredentialRefusal:
       type: object
       additionalProperties: false
-      required: [status, error]
+      required: [status, data, error]
       properties:
         status: {type: string, enum: [ERROR]}
+        data: {type: object, nullable: true, enum: [null]}
         error:
           type: object
           additionalProperties: false

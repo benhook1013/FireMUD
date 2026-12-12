@@ -15,7 +15,11 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 import net.firedevops.firemud.springcloudgateway.controller.AccountCheckoutGatewayController;
 import org.junit.jupiter.api.Test;
@@ -42,6 +46,7 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 import reactor.test.publisher.TestPublisher;
+import reactor.test.scheduler.VirtualTimeScheduler;
 
 class AccountCheckoutReceivingRateLimiterTest {
   @Test
@@ -54,7 +59,7 @@ class AccountCheckoutReceivingRateLimiterTest {
     var exchange =
         MockServerWebExchange.from(
             MockServerHttpRequest.post("https://localhost/api/account/auth/login")
-                .header("X-Client-IP", "192.0.2.123"));
+                .remoteAddress(new java.net.InetSocketAddress("192.0.2.123", 443)));
     var forwarded = new AtomicBoolean();
     StepVerifier.withVirtualTime(() ->
             configuredFilter(redis, script)
@@ -79,6 +84,68 @@ class AccountCheckoutReceivingRateLimiterTest {
   }
 
   @Test
+  void coldRedisAcquisitionDoesNotDelayFailClosedAdmission() throws Exception {
+    var redis = mock(ReactiveStringRedisTemplate.class);
+    var script = tokenBucketScript();
+    var acquisitionStarted = new CountDownLatch(1);
+    var acquisitionFinished = new CountDownLatch(1);
+    var releaseAcquisition =
+        new CompletableFuture<Void>().completeOnTimeout(null, 5, TimeUnit.SECONDS);
+    var acquisitionThread = new AtomicReference<Thread>();
+    when(redis.execute(eq(script), anyList(), anyList()))
+        .thenReturn(
+            Flux.defer(() -> {
+              acquisitionThread.set(Thread.currentThread());
+              acquisitionStarted.countDown();
+              releaseAcquisition.join();
+              acquisitionFinished.countDown();
+              return Flux.just(List.of(1L, 38L));
+            }));
+    var exchange =
+        MockServerWebExchange.from(
+            MockServerHttpRequest.post("https://localhost/api/account/auth/login"));
+    var forwarded = new AtomicBoolean();
+    var clock = VirtualTimeScheduler.create();
+    try {
+      var limiter =
+          new AccountCheckoutReceivingRateLimiter(
+              redis,
+              script,
+              new GatewayRateLimiterConfig.DefaultRequestRateLimiterArguments(20, 40L, 2),
+              2_000,
+              clock);
+      var filter =
+          AccountCheckoutReceivingConfiguration.receivingRateLimitWebFilter(
+              limiter, ignored -> Mono.just("test-client"));
+      var reply =
+          filter
+              .filter(
+                  exchange,
+                  ignored -> {
+                    forwarded.set(true);
+                    return Mono.empty();
+                  })
+              .toFuture();
+
+      assertThat(acquisitionStarted.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(acquisitionThread.get()).isNotSameAs(Thread.currentThread());
+      clock.advanceTimeBy(Duration.ofMillis(1_999));
+      assertThat(reply).isNotDone();
+      clock.advanceTimeBy(Duration.ofMillis(1));
+      reply.get(5, TimeUnit.SECONDS);
+      assertThat(exchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+      assertThat(forwarded).isFalse();
+
+      releaseAcquisition.complete(null);
+      assertThat(acquisitionFinished.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(forwarded).isFalse();
+    } finally {
+      releaseAcquisition.complete(null);
+      clock.dispose();
+    }
+  }
+
+  @Test
   void lateAllowAfterTimeoutCannotForward() {
     var redis = mock(ReactiveStringRedisTemplate.class);
     var script = tokenBucketScript();
@@ -88,7 +155,7 @@ class AccountCheckoutReceivingRateLimiterTest {
     var exchange =
         MockServerWebExchange.from(
             MockServerHttpRequest.post("https://localhost/api/account/auth/login")
-                .header("X-Client-IP", "192.0.2.123"));
+                .remoteAddress(new java.net.InetSocketAddress("192.0.2.123", 443)));
     var forwarded = new AtomicBoolean();
     StepVerifier.withVirtualTime(() ->
             configuredFilter(redis, script)
@@ -307,7 +374,7 @@ class AccountCheckoutReceivingRateLimiterTest {
     var exchange =
         MockServerWebExchange.from(
             MockServerHttpRequest.method(method, "https://localhost" + path)
-                .header("X-Client-IP", "192.0.2.123"));
+                .remoteAddress(new java.net.InetSocketAddress("192.0.2.123", 443)));
     var forwarded = new AtomicBoolean();
 
     filter

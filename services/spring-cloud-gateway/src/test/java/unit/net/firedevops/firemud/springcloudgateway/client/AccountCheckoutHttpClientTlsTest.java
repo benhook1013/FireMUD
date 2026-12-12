@@ -461,54 +461,136 @@ class AccountCheckoutHttpClientTlsTest {
     assertThat(requests).hasValue(1);
   }
 
-  @ParameterizedTest
-  @MethodSource("credentialErrors")
-  void preservesOnlyReauthenticationCredentialRefusals(String suffix, String code, boolean typed)
-      throws Exception {
-    var captured = new AtomicReference<CapturedRequest>();
-    String body =
-        "{\"status\":\"ERROR\",\"error\":{\"code\":\""
-            + code
-            + "\",\"message\":\"upstream detail\"}}";
-    AtomicInteger requests = startServer(401, body.getBytes(StandardCharsets.UTF_8), captured);
-    client = newClient(pki.caCertificate(), server.port());
-    HttpHeaders headers = authorizationHeaders();
-    headers.setContentType(MediaType.APPLICATION_JSON);
-    var result =
-        client
-            .forward(HttpMethod.POST, SUBSCRIPTION_PATH + suffix, headers, new byte[] {'{', '}'})
-            .block(Duration.ofSeconds(8));
-    assertThat(result).isNotNull();
-    assertThat(result.status().value()).isEqualTo(401);
-    assertThat(requests).hasValue(1);
-    if (typed) {
-      assertThat(result.contentType()).isEqualTo(MediaType.APPLICATION_JSON_VALUE);
-      assertThat(new String(result.body(), StandardCharsets.UTF_8))
-          .isEqualTo(
-              "{\"status\":\"ERROR\",\"error\":{\"code\":\""
-                  + code
-                  + "\",\"message\":\"Invalid credentials\"}}");
-    } else {
-      assertThat(result.body()).isEmpty();
-    }
-  }
-
-  private static Stream<Arguments> credentialErrors() {
-    return Stream.of(
-        Arguments.of("/reauthenticate", "AUTH_INVALID_CREDENTIALS", true),
-        Arguments.of("/reauthenticate", "INVALID_CREDENTIALS", true),
-        Arguments.of("/reauthenticate", "UNKNOWN", false),
-        Arguments.of("/confirm", "AUTH_INVALID_CREDENTIALS", false));
-  }
-
   private static Stream<Arguments> contractedErrors() {
     return Stream.of(
         Arguments.of(HttpMethod.POST, "/reauthenticate", 400, "FIRST_INVOICE_INVALID_REQUEST"),
         Arguments.of(HttpMethod.GET, "", 401, "AUTH_SESSION_REVOKED"),
+        Arguments.of(HttpMethod.POST, "/reauthenticate", 401, "AUTH_SESSION_REVOKED"),
         Arguments.of(HttpMethod.POST, "/confirm", 409, "FIRST_INVOICE_EVIDENCE_REFUSED"),
         Arguments.of(HttpMethod.POST, "/confirm", 502, "FIRST_INVOICE_PROVIDER_UNCERTAIN"),
         Arguments.of(HttpMethod.POST, "/renew", 502, "FIRST_INVOICE_PROVIDER_UNCERTAIN"),
         Arguments.of(HttpMethod.GET, "", 503, "AUTH_UNAVAILABLE"));
+  }
+
+  @ParameterizedTest
+  @MethodSource("reauthenticationCredentialDenials")
+  void preservesOnlyKnownCredentialCodesFromBoundedReauthenticationErrors(String code)
+      throws Exception {
+    var captured = new AtomicReference<CapturedRequest>();
+    String body =
+        "{\"status\":\"ERROR\",\"data\":null,\"error\":{\"code\":\""
+            + code
+            + "\",\"message\":\"private account detail\"}}";
+    AtomicInteger requests = startServer(401, body.getBytes(StandardCharsets.UTF_8), captured);
+    client = newClient(pki.caCertificate(), server.port());
+    HttpHeaders headers = authorizationHeaders();
+    headers.setContentType(MediaType.APPLICATION_JSON);
+
+    var result =
+        client
+            .forward(
+                HttpMethod.POST,
+                SUBSCRIPTION_PATH + "/reauthenticate",
+                headers,
+                "{}".getBytes(StandardCharsets.UTF_8))
+            .block(Duration.ofSeconds(8));
+
+    assertThat(result).isNotNull();
+    assertThat(result.status()).isEqualTo(HttpStatus.UNAUTHORIZED);
+    assertThat(result.contentType()).isEqualTo(MediaType.APPLICATION_JSON_VALUE);
+    assertThat(new String(result.body(), StandardCharsets.UTF_8))
+        .isEqualTo(
+            "{\"status\":\"ERROR\",\"data\":null,\"error\":{\"code\":\""
+                + code
+                + "\",\"message\":\"Invalid credentials\"}}");
+    assertThat(new String(result.body(), StandardCharsets.UTF_8))
+        .doesNotContain("private account detail");
+    assertThat(requests).hasValue(1);
+  }
+
+  @Test
+  void lostReauthenticationDenialBodyIsTemporaryRatherThanBearerRejection() throws Exception {
+    Path cert = writeCertificate(temporaryDirectory.resolve("account-server.crt"));
+    Path key = writePrivateKey(temporaryDirectory.resolve("account-server.key"));
+    var sslContext = SslContextBuilder.forServer(cert.toFile(), key.toFile()).build();
+    server =
+        HttpServer.create()
+            .host("127.0.0.1")
+            .port(0)
+            .secure(spec -> spec.sslContext(sslContext))
+            .handle((request, response) ->
+                request
+                    .receive()
+                    .then(
+                        response
+                            .status(401)
+                            .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                            .header(HttpHeaders.CONTENT_LENGTH, "64")
+                            .header(HttpHeaders.CONNECTION, "close")
+                            .sendString(Mono.just("{"))
+                            .then()))
+            .bindNow(Duration.ofSeconds(5));
+    client = newClient(pki.caCertificate(), server.port());
+    HttpHeaders headers = authorizationHeaders();
+    headers.setContentType(MediaType.APPLICATION_JSON);
+
+    var result =
+        client
+            .forward(
+                HttpMethod.POST,
+                SUBSCRIPTION_PATH + "/reauthenticate",
+                headers,
+                "{}".getBytes(StandardCharsets.UTF_8))
+            .block(Duration.ofSeconds(8));
+
+    assertThat(result).isNotNull();
+    assertThat(result.status()).isEqualTo(HttpStatus.BAD_GATEWAY);
+    assertThat(result.body()).isEmpty();
+  }
+
+  private static Stream<Arguments> reauthenticationCredentialDenials() {
+    return Stream.of(Arguments.of("AUTH_INVALID_CREDENTIALS"), Arguments.of("INVALID_CREDENTIALS"));
+  }
+
+  @ParameterizedTest
+  @MethodSource("uncontractedCredentialDenials")
+  void stripsCredentialDenialsOutsideExactReauthenticationErrorShape(String suffix, String body)
+      throws Exception {
+    AtomicInteger requests =
+        startServer(401, body.getBytes(StandardCharsets.UTF_8), new AtomicReference<>());
+    client = newClient(pki.caCertificate(), server.port());
+    HttpHeaders headers = authorizationHeaders();
+    headers.setContentType(MediaType.APPLICATION_JSON);
+
+    var result =
+        client
+            .forward(
+                HttpMethod.POST,
+                SUBSCRIPTION_PATH + suffix,
+                headers,
+                "{}".getBytes(StandardCharsets.UTF_8))
+            .block(Duration.ofSeconds(8));
+
+    assertThat(result).isNotNull();
+    assertThat(result.status())
+        .isEqualTo(
+            "/reauthenticate".equals(suffix) ? HttpStatus.BAD_GATEWAY : HttpStatus.UNAUTHORIZED);
+    assertThat(result.body()).isEmpty();
+    assertThat(requests).hasValue(1);
+  }
+
+  private static Stream<Arguments> uncontractedCredentialDenials() {
+    String validShape =
+        "{\"status\":\"ERROR\",\"data\":null,\"error\":{\"code\":\"INVALID_CREDENTIALS\",\"message\":\"Invalid credentials\"}}";
+    return Stream.of(
+        Arguments.of("/confirm", validShape),
+        Arguments.of(
+            "/reauthenticate",
+            "{\"status\":\"ERROR\",\"data\":null,\"error\":{\"code\":\"AUTH_SESSION_REVOKED\",\"message\":\"Invalid credentials\"}}"),
+        Arguments.of(
+            "/reauthenticate",
+            "{\"status\":\"ERROR\",\"data\":null,\"error\":{\"code\":\"INVALID_CREDENTIALS\",\"message\":\"Invalid credentials\",\"extra\":\"private\"}}"),
+        Arguments.of("/reauthenticate", validShape + " ".repeat(1024)));
   }
 
   @ParameterizedTest

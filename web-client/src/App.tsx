@@ -1,14 +1,40 @@
-import { useState } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import Button from '@mui/material/Button';
 import GameEditor from './GameEditor';
 import ScriptEditor from './ScriptEditor';
+import AccountCheckoutRoute, {
+  type AccountCheckoutRouteProps,
+} from './account/AccountCheckoutRoute';
 import reactLogo from './assets/react.svg';
 import viteLogo from '/vite.svg';
 import './App.css';
 
-function App() {
+export interface AppProps {
+  accountCheckoutRouteProps?: Omit<AccountCheckoutRouteProps, 'pathname'>;
+}
+
+function subscribeToPathname(update: () => void) {
+  window.addEventListener('popstate', update);
+  return () => window.removeEventListener('popstate', update);
+}
+
+function readPathname() {
+  return window.location.pathname;
+}
+
+function App({ accountCheckoutRouteProps }: AppProps = {}) {
+  const pathname = useSyncExternalStore(subscribeToPathname, readPathname);
   const [count, setCount] = useState(0);
   const [mode, setMode] = useState<'demo' | 'game' | 'script'>('demo');
+
+  if (pathname.startsWith('/account/')) {
+    return (
+      <AccountCheckoutRoute
+        {...(accountCheckoutRouteProps ?? {})}
+        pathname={pathname}
+      />
+    );
+  }
 
   return (
     <>

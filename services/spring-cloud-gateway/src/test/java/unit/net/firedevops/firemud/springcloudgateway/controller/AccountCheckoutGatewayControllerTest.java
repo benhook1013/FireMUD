@@ -3,13 +3,18 @@ package net.firedevops.firemud.springcloudgateway.controller;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.Channel;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -45,6 +50,8 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.netty.Connection;
+import reactor.netty.http.server.HttpServerRequest;
 import reactor.test.StepVerifier;
 
 class AccountCheckoutGatewayControllerTest {
@@ -102,16 +109,10 @@ class AccountCheckoutGatewayControllerTest {
   }
 
   @Test
-  void canonicalSourceComesFromTrustFilterAndNeverFromUntrustedHeaders() {
+  void directTlsLoginFailsClosedWhenOnlyExchangeRemoteAddressIsAvailable() {
     for (boolean trustedForwarder : new boolean[] {false, true}) {
       var authClient = mock(AccountControlUiAuthenticationClient.class);
       var checkoutClient = mock(AccountCheckoutHttpClient.class);
-      var controller =
-          new AccountCheckoutGatewayController(authClient, checkoutClient, properties());
-      when(authClient.login(any(), any()))
-          .thenReturn(
-              new AccountControlUiAuthenticationGrpcCodec.Result(
-                  AccountControlUiAuthenticationGrpcCodec.Outcome.DENIED, null));
       var headers = new GatewayHeaderTrustProperties();
       if (trustedForwarder)
         headers.getForwardedClientIp().setTrustedProxyCidrs(java.util.List.of("192.0.2.0/24"));
@@ -124,14 +125,9 @@ class AccountCheckoutGatewayControllerTest {
               .header("X-Forwarded-For", "198.51.100.20")
               .header("X-Proxy-Client-IP", "203.0.113.98")
               .body(loginJson());
-      var response =
-          controller.login(canonicalized(MockServerWebExchange.from(request), headers)).block();
-      assertThat(response).isNotNull();
-      assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
-      var captured = org.mockito.ArgumentCaptor.forClass(Request.class);
-      verify(authClient).login(captured.capture(), any());
-      assertThat(captured.getValue().sourceContext().canonicalClientAddress())
-          .isEqualTo(trustedForwarder ? "198.51.100.20" : "192.0.2.10");
+      assertRefusedByHeaderTrustFilter(MockServerWebExchange.from(request), headers);
+      verify(authClient, never()).login(any(), any());
+      verifyNoCheckoutCalls(checkoutClient);
     }
   }
 
@@ -147,16 +143,13 @@ class AccountCheckoutGatewayControllerTest {
             .header("X-Client-IP", "192.0.2.10")
             .header("X-Forwarded-For", "192.0.2.10")
             .body(loginJson());
-    for (ServerWebExchange exchange :
-        java.util.List.of(
-            MockServerWebExchange.from(request),
-            canonicalized(
-                MockServerWebExchange.from(request), new GatewayHeaderTrustProperties()))) {
-      var response = controller.login(exchange).block();
-      assertThat(response).isNotNull();
-      assertThat(response.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
-      assertThat(response.getHeaders().getCacheControl()).contains("no-store");
-    }
+    var response = controller.login(MockServerWebExchange.from(request)).block();
+    assertThat(response).isNotNull();
+    assertThat(response.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+    assertThat(response.getHeaders().getCacheControl()).contains("no-store");
+
+    assertRefusedByHeaderTrustFilter(
+        MockServerWebExchange.from(request), new GatewayHeaderTrustProperties());
     verify(authClient, never()).login(any(), any());
     verifyNoCheckoutCalls(checkoutClient);
   }
@@ -522,10 +515,24 @@ class AccountCheckoutGatewayControllerTest {
     var request =
         MockServerHttpRequest.method(HttpMethod.POST, URI.create("https://localhost" + path))
             .sslInfo(mock(SslInfo.class))
-            .remoteAddress(new java.net.InetSocketAddress("192.0.2.10", 443))
+            .remoteAddress(new InetSocketAddress("192.0.2.10", 443))
             .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
             .body(body);
-    return canonicalized(MockServerWebExchange.from(request), new GatewayHeaderTrustProperties());
+    return canonicalized(
+        MockServerWebExchange.from(withNativeSocketPeer(request)),
+        new GatewayHeaderTrustProperties());
+  }
+
+  private static MockServerHttpRequest withNativeSocketPeer(MockServerHttpRequest request) {
+    HttpServerRequest nativeRequest =
+        mock(HttpServerRequest.class, withSettings().extraInterfaces(Connection.class));
+    Connection nativeConnection = (Connection) nativeRequest;
+    Channel channel = mock(Channel.class);
+    when(nativeConnection.channel()).thenReturn(channel);
+    when(channel.remoteAddress()).thenReturn(new InetSocketAddress("192.0.2.10", 443));
+    MockServerHttpRequest requestWithNativePeer = spy(request);
+    doReturn(nativeRequest).when(requestWithNativePeer).getNativeRequest();
+    return requestWithNativePeer;
   }
 
   private static ServerWebExchange canonicalized(
@@ -538,7 +545,8 @@ class AccountCheckoutGatewayControllerTest {
                 properties,
                 8080,
                 java.time.Clock.systemUTC(),
-                java.util.Set.of("test")));
+                java.util.Set.of("test")),
+            true);
     var result = new java.util.concurrent.atomic.AtomicReference<ServerWebExchange>();
     filter
         .filter(
@@ -549,6 +557,13 @@ class AccountCheckoutGatewayControllerTest {
             })
         .block();
     return result.get();
+  }
+
+  private static void assertRefusedByHeaderTrustFilter(
+      ServerWebExchange exchange, GatewayHeaderTrustProperties properties) {
+    assertThat(canonicalized(exchange, properties)).isNull();
+    assertThat(exchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+    assertThat(exchange.getResponse().getHeaders().getCacheControl()).contains("no-store");
   }
 
   private static void verifyNoCheckoutCalls(AccountCheckoutHttpClient checkoutClient) {
