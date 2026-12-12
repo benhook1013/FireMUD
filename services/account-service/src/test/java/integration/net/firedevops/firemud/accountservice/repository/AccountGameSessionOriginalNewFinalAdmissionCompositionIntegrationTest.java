@@ -949,10 +949,13 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThatThrownBy(() ->
               session.capacityRead.readExact(
                   session.capacityRequest, reservation, CLOCK.instant().plusSeconds(5)))
-          .isInstanceOf(StatusRuntimeException.class)
-          .satisfies(failure ->
-              assertThat(((StatusRuntimeException) failure).getStatus().getCode())
-                  .isEqualTo(Status.Code.UNAVAILABLE));
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure -> {
+                assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+                assertThat(failure.getStatus().getDescription())
+                    .isEqualTo("Original NEW capacity execution is unavailable");
+              });
 
       var recovery =
           new net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker(
