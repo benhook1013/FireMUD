@@ -230,7 +230,7 @@ class AccountCapacityEvaluationRetentionInspectionPostgresIntegrationTest {
       UUID tenant =
           dsl.fetchSingle("SELECT tenant_uuid FROM account_tenant_capacity_reservations")
               .get(0, UUID.class);
-      Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+      Instant now = postgresNow(dsl).truncatedTo(ChronoUnit.MICROS);
       // Controlled historical storage, not production hold authority or cleanup eligibility.
       // The existing game-session history/direct references share this tenant but not the
       // world-management owner scope of these unrelated evaluations.
