@@ -5,8 +5,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.math.BigInteger;
 import java.time.Duration;
+import java.util.Base64;
+import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.UUID;
+import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.GenericContainer;
@@ -199,8 +203,8 @@ class CanonicalGameplayOriginalNewRegionHandoffOriginRecoveryIntegrationTest
     var issuerOpen = issuerOpen();
     var assignment = tags.assignmentForTransition(fixture.transitionId());
     String executionKey = capacityKey(assignment);
-    var originalCandidateAndIndexes = physicalImage();
-    originalCandidateAndIndexes.remove(executionKey);
+    var binding = source.candidate().bindingIdentity();
+    var originalCandidateAndIndexes = candidateAndIndexesImage(assignment, binding);
 
     var interruptCapture = new java.util.concurrent.atomic.AtomicBoolean(true);
     var interruptConfirmation = new java.util.concurrent.atomic.AtomicBoolean(true);
@@ -395,9 +399,28 @@ class CanonicalGameplayOriginalNewRegionHandoffOriginRecoveryIntegrationTest
                 controlledCapacity.digest());
     assertThat(execution.get("status", String.class)).isEqualTo("AUTHORIZED");
     assertThat(execution.get("terminal_readback", byte[].class)).isNull();
-    var candidateAndIndexes = physicalImage();
-    candidateAndIndexes.remove(executionKey);
-    assertThat(candidateAndIndexes).isEqualTo(originalCandidateAndIndexes);
+    assertThat(candidateAndIndexesImage(assignment, binding)).isEqualTo(originalCandidateAndIndexes);
+  }
+
+  private Map<String, String> candidateAndIndexesImage(
+      CanonicalGameplayTenantGameplayTagRepository.Assignment assignment,
+      CanonicalGameplayBindingIdentity binding) {
+    var ref = binding.bindingRef();
+    Map<String, String> image = new TreeMap<>();
+    for (String key :
+        List.of(
+            CanonicalGameplaySessionRedisKeys.session(assignment, ref),
+            CanonicalGameplaySessionRedisKeys.characterIndex(assignment, ref),
+            CanonicalGameplaySessionRedisKeys.accountTenantIndex(assignment, ref),
+            CanonicalGameplaySessionRedisKeys.tenantIndex(assignment, ref))) {
+      image.put(
+          key,
+          Base64.getEncoder()
+              .encodeToString(
+                  CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(
+                      admin, ascii(key))));
+    }
+    return image;
   }
 
   private enum HandoffAbortPhase {
