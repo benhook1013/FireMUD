@@ -756,7 +756,7 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
     }
 
     private static RedisClient createClient(String username, String password) {
-      RedisClient client = RedisClient.create(redisUri(username, password));
+      RedisClient client = PinnedRedisClient.create(redisUri(username, password));
       client.setOptions(ClientOptions.builder().autoReconnect(false).build());
       return client;
     }

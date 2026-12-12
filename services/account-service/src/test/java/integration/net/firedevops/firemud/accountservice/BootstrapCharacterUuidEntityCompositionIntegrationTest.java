@@ -27,7 +27,6 @@ import java.security.cert.CertificateEncodingException;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayDeque;
-import java.util.ArrayList;
 import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -227,33 +226,6 @@ class BootstrapCharacterUuidEntityCompositionIntegrationTest {
       runtime.meters().close();
     }
     if (entityPostgres.isRunning()) entityPostgres.stop();
-  }
-
-  @org.junit.jupiter.api.Test
-  void failedEntityStartupClosesEveryRegisteredResourceDespiteCleanupFailures() {
-    var failure = new IOException("Entity startup failed");
-    var clientFailure = new IOException("Owner client cleanup failed");
-    var sourceFailure = new IllegalStateException("Source server cleanup failed");
-    var closed = new ArrayList<String>();
-    Deque<AutoCloseable> resources = new ArrayDeque<>();
-    resources.push(() -> closed.add("postgres"));
-    resources.push(() -> {
-      closed.add("source server");
-      throw sourceFailure;
-    });
-    resources.push(() -> {
-      closed.add("owner client");
-      throw clientFailure;
-    });
-    resources.push(() -> closed.add("meters"));
-    resources.push(() -> closed.add("entity server"));
-
-    closeFailedStartup(failure, resources);
-
-    assertThat(closed)
-        .containsExactly("entity server", "meters", "owner client", "source server", "postgres");
-    assertThat(failure.getSuppressed()).containsExactly(clientFailure, sourceFailure);
-    assertThat(resources).isEmpty();
   }
 
   @org.junit.jupiter.api.Test

@@ -27,13 +27,11 @@ import net.firedevops.firemud.common.account.authority.GrantAuthorityScopeCodec.
 import net.firedevops.firemud.common.account.authority.RealmGrantAuthorityEventV1Codec;
 import net.firedevops.firemud.common.operator.RealmGrantMutation;
 import net.firedevops.firemud.common.operator.RealmGrantMutation.Operation;
-import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
-import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -46,20 +44,12 @@ import org.springframework.transaction.support.TransactionTemplate;
  * ejection.
  */
 class AccountLifecycleBoundRealmGrantPostgresIntegrationTest {
-  private static final AccountPostgresIntegrationFixture POSTGRES =
-      new AccountPostgresIntegrationFixture();
   private static final String HISTORY = "account_lifecycle_bound_realm_grant_revisions";
   private static final String CURRENT = "account_lifecycle_bound_realm_grants";
 
-  @BeforeAll
-  static void startPostgres() {
-    POSTGRES.start();
-  }
-
-  @AfterAll
-  static void stopPostgres() {
-    POSTGRES.stop();
-  }
+  @RegisterExtension
+  final AccountPostgresIntegrationFixture.ForkDatabaseCases databases =
+      new AccountPostgresIntegrationFixture.ForkDatabaseCases();
 
   @Test
   void rejectsNulBeforeWritesAndRetainsRepresentableReasonAtFullByteLimit() {
@@ -544,16 +534,7 @@ class AccountLifecycleBoundRealmGrantPostgresIntegrationTest {
   }
 
   private Context context() {
-    String schema = "lifecycle_grant_proof_" + UUID.randomUUID().toString().replace("-", "");
-    var dataSource = POSTGRES.dataSource(schema);
-    Flyway.configure()
-        .dataSource(dataSource)
-        .schemas(schema)
-        .defaultSchema(schema)
-        .locations("classpath:db/migration")
-        .placeholders(Map.of("serviceSchema", schema))
-        .load()
-        .migrate();
+    var dataSource = databases.checkout();
     DSLContext dsl =
         DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
     TransactionTemplate transaction =

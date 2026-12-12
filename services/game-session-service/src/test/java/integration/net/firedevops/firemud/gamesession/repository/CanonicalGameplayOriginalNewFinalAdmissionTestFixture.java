@@ -342,8 +342,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
       String namespace = target.targetNamespace();
       String caller = "spiffe://firemud/ns/" + namespace + "/sa/game-session-service";
       var pki =
-          net.firedevops.firemud.test.LoopbackMtlsTestPki.create(
-              directory,
+          net.firedevops.firemud.test.LoopbackMtlsTestPki.createInProcess(
               "Controlled final component source CA",
               new net.firedevops.firemud.test.LoopbackMtlsTestPki.IdentitySpec(
                   "client", caller, false),

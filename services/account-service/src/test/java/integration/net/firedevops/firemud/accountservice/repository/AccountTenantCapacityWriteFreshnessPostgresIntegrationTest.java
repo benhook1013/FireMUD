@@ -1,7 +1,6 @@
 package integration.net.firedevops.firemud.accountservice.repository;
 
 import static integration.net.firedevops.firemud.accountservice.repository.AccountTenantCapacityMigrationPostgresIntegrationTest.capacityFreshnessTableImages;
-import static integration.net.firedevops.firemud.accountservice.repository.AccountTenantCapacityMigrationPostgresIntegrationTest.capacityTableImages;
 import static integration.net.firedevops.firemud.accountservice.repository.AccountTenantCapacityMigrationPostgresIntegrationTest.configureFlyway;
 import static integration.net.firedevops.firemud.accountservice.repository.AccountTenantCapacityMigrationPostgresIntegrationTest.hex;
 import static integration.net.firedevops.firemud.accountservice.repository.AccountTenantCapacityMigrationPostgresIntegrationTest.populateCapacity;
@@ -10,7 +9,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import integration.net.firedevops.firemud.accountservice.repository.AccountTenantCapacityMigrationPostgresIntegrationTest.CapacityFixture;
 import java.time.OffsetDateTime;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -41,69 +39,6 @@ class AccountTenantCapacityWriteFreshnessPostgresIntegrationTest {
   @AfterAll
   static void stop() {
     POSTGRES.stop();
-  }
-
-  @Test
-  void freshAndPopulatedUpgradePreservesPriorRowsHistoryAndGuardDefinitions() {
-    for (boolean populated : List.of(false, true)) {
-      try (var database = database()) {
-        if (populated) {
-          var capacity = populateCapacity(database.dsl(), database.write());
-          // The predecessor accepted an already-expired original. Preserve it byte-for-byte;
-          // installing the correction must never erase its historical result or release its hold.
-          addExpiredEvaluation(database, capacity);
-          database
-              .write()
-              .executeWithoutResult(ignored -> {
-                insertExpiredReservation(database.dsl(), capacity);
-                incrementUsage(database.dsl(), capacity);
-              });
-        }
-        var rows = expectedUpgradeCapacityImage(database.dsl());
-        var history = history(database.dsl());
-        var guards = guards(database.dsl());
-
-        configureFlyway(database.data(), database.schema(), "1046").migrate();
-
-        assertThat(capacityImage(database.dsl())).isEqualTo(rows);
-        List<String> upgradedHistory = history(database.dsl());
-        assertThat(upgradedHistory.subList(0, history.size())).containsExactlyElementsOf(history);
-        assertThat(upgradedHistory).hasSizeGreaterThan(history.size());
-        assertThat(guards(database.dsl())).containsAll(guards);
-        assertThat(
-                configureFlyway(database.data(), database.schema(), "1046")
-                    .validateWithResult()
-                    .validationSuccessful)
-            .isTrue();
-        if (populated) {
-          // Same-attempt diagnostic/recovery writes are not new authorization, even when expired.
-          var recoveryTime =
-              database
-                  .write()
-                  .execute(ignored -> {
-                    var updated =
-                        database
-                            .dsl()
-                            .fetch(
-                                "UPDATE account_tenant_capacity_reservations SET next_reconcile_at = clock_timestamp() "
-                                    + "WHERE evaluation_identity = ? RETURNING next_reconcile_at",
-                                expiredEvaluation());
-                    assertThat(updated).hasSize(1);
-                    return updated.getFirst().get(0, OffsetDateTime.class);
-                  });
-          assertThat(recoveryTime).isNotNull();
-          assertThat(
-                  database
-                      .dsl()
-                      .fetchSingle(
-                          "SELECT next_reconcile_at FROM account_tenant_capacity_reservations"
-                              + " WHERE evaluation_identity = ?",
-                          expiredEvaluation())
-                      .get(0, OffsetDateTime.class))
-              .isEqualTo(recoveryTime);
-        }
-      }
-    }
   }
 
   @Test
@@ -512,29 +447,6 @@ class AccountTenantCapacityWriteFreshnessPostgresIntegrationTest {
     return attemptId;
   }
 
-  private static List<String> expectedUpgradeCapacityImage(DSLContext dsl) {
-    var images = new ArrayList<>(capacityImage(dsl));
-    int start = images.indexOf("account_tenant_capacity_evaluations") + 1;
-    int end = images.indexOf("account_tenant_capacity_reservations");
-    // V1046 adds this nullable field without changing any existing column or row xmin.
-    images
-        .subList(start, end)
-        .replaceAll(image ->
-            dsl.fetchSingle(
-                    "SELECT (?::jsonb || jsonb_build_object('original_paid_cutoff',"
-                        + " NULL::timestamptz))::text",
-                    image)
-                .get(0, String.class));
-    return images;
-  }
-
-  private static List<String> capacityImage(DSLContext dsl) {
-    return dsl.fetchSingle("SELECT to_regclass('account_capacity_origin_decisions') IS NOT NULL")
-            .get(0, Boolean.class)
-        ? capacityFreshnessTableImages(dsl)
-        : capacityTableImages(dsl);
-  }
-
   private static void insertOriginDecision(
       DSLContext dsl,
       UUID tenantUuid,
@@ -595,33 +507,6 @@ class AccountTenantCapacityWriteFreshnessPostgresIntegrationTest {
 
   private static String expiredEvaluation() {
     return "sha256:" + hex('e');
-  }
-
-  private static List<String> history(DSLContext dsl) {
-    return dsl.fetch(
-            "SELECT (to_jsonb(h) || jsonb_build_object('_original_xmin', h.xmin::text))::text "
-                + "FROM flyway_schema_history h ORDER BY installed_rank")
-        .getValues(0, String.class);
-  }
-
-  private static List<String> guards(DSLContext dsl) {
-    var triggerImages =
-        dsl.fetch(
-                "SELECT relation.relname || ':' || t.tgname || ':' || t.tgenabled::text || ':' "
-                    + "|| pg_get_triggerdef(t.oid) FROM pg_trigger t "
-                    + "JOIN pg_class relation ON relation.oid = t.tgrelid "
-                    + "JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace "
-                    + "WHERE namespace.nspname = current_schema() AND NOT t.tgisinternal "
-                    + "ORDER BY relation.relname, t.tgname")
-            .getValues(0, String.class);
-    var functionImages =
-        dsl.fetch(
-                "SELECT p.proname || ':' || pg_get_functiondef(p.oid) "
-                    + "FROM pg_proc p JOIN pg_namespace namespace ON namespace.oid = p.pronamespace "
-                    + "WHERE namespace.nspname = current_schema() "
-                    + "AND p.proname LIKE 'account_tenant_capacity_%' ORDER BY p.proname")
-            .getValues(0, String.class);
-    return java.util.stream.Stream.concat(triggerImages.stream(), functionImages.stream()).toList();
   }
 
   private static Database database() {

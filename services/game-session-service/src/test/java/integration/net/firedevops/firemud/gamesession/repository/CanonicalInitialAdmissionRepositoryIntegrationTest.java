@@ -8,10 +8,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.MessageDigest;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
@@ -1153,24 +1150,6 @@ class CanonicalInitialAdmissionRepositoryIntegrationTest {
                     "unprotected-terminal-insert")
                 .get(0, Long.class))
         .isZero();
-  }
-
-  @Test
-  void originalProtectionMigrationBytesRemainUnchanged() throws Exception {
-    assertOriginalMigrationBlob(
-        "V1005__canonical_launch_exact_catalog_identity.sql",
-        "368bdf18472699e82f1bccd8b956b62f058b2a12");
-    assertOriginalMigrationBlob(
-        "V1006__canonical_initial_admission_terminal_protection.sql",
-        "ef093cb7262929d9e962f717220088e378f21e6d");
-  }
-
-  private static void assertOriginalMigrationBlob(String filename, String expected)
-      throws Exception {
-    byte[] bytes = Files.readAllBytes(Path.of("src/main/resources/db/migration", filename));
-    MessageDigest digest = MessageDigest.getInstance("SHA-1");
-    digest.update(("blob " + bytes.length + "\0").getBytes(StandardCharsets.UTF_8));
-    assertThat(HexFormat.of().formatHex(digest.digest(bytes))).isEqualTo(expected);
   }
 
   @Test

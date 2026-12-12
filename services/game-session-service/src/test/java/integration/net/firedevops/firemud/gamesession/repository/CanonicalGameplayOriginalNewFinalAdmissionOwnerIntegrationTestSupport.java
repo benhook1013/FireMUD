@@ -26,18 +26,14 @@ import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecis
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
-import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
-import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.testcontainers.containers.GenericContainer;
-import org.testcontainers.containers.PostgreSQLContainer;
 
 @SuppressWarnings("resource")
 abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSupport {
-  abstract PostgreSQLContainer<?> postgresContainer();
-
   abstract GenericContainer<?> redisContainer();
 
   static final Clock CLOCK = Clock.systemUTC();
@@ -63,7 +59,7 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSup
 
   @BeforeEach
   void setUp() throws Exception {
-    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(postgresContainer());
+    CanonicalGameplayAdmissionAbortCompositionFixture.prepareForkDatabase();
     administrator = client(null, null);
     adminConnection = administrator.connect(ByteArrayCodec.INSTANCE);
     admin = adminConnection.sync();
@@ -97,16 +93,11 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSup
             .addCommand(CommandType.PEXPIRE)
             .addCommand(CommandType.TIME));
     ownerUri = redisUri(PRINCIPAL, password);
-    ownerClient = RedisClient.create(ownerUri);
+    ownerClient = PinnedRedisClient.create(ownerUri);
     ownerClient.setOptions(ClientOptions.builder().autoReconnect(false).build());
-    DriverManagerDataSource dataSource = new DriverManagerDataSource();
-    dataSource.setDriverClassName("org.postgresql.Driver");
-    String jdbcUrl = postgresContainer().getJdbcUrl();
-    dataSource.setUrl(jdbcUrl + (jdbcUrl.contains("?") ? "&" : "?") + "currentSchema=public");
-    dataSource.setUsername(postgresContainer().getUsername());
-    dataSource.setPassword(postgresContainer().getPassword());
     fixture =
-        new CanonicalGameplayAdmissionAbortCompositionFixture(dataSource, candidate(), ownerClient);
+        CanonicalGameplayAdmissionAbortCompositionFixture.usingForkCurrentDatabase(
+            candidate(), ownerClient);
     inventory = new CanonicalGameplayBindingInventoryRepository(fixture.dsl());
     tags = new CanonicalGameplayTenantGameplayTagRepository(fixture.dsl(), "test", 1);
     catalog =
@@ -152,6 +143,10 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSup
         }
       }
     }
+  }
+
+  ForkPostgresDatabaseTemplate.ConnectionSettings databaseSettings() {
+    return fixture.databaseSettings();
   }
 
   static void assertGuardRefusal(
@@ -734,7 +729,7 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSup
   }
 
   RedisClient client(String username, String password) {
-    var client = RedisClient.create(redisUri(username, password));
+    var client = PinnedRedisClient.create(redisUri(username, password));
     client.setOptions(ClientOptions.builder().autoReconnect(false).build());
     return client;
   }

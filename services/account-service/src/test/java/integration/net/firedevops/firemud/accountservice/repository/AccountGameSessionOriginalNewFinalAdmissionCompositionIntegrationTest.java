@@ -87,8 +87,6 @@ import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
-import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -96,6 +94,7 @@ import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.transaction.TransactionDefinition;
@@ -122,25 +121,65 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   private static final String FAULT_FUNCTION = "actual_final_test_fail_confirmation";
   private static final String FAULT_TRIGGER = "actual_final_test_confirmation_fault";
   private static final String FAULT_SEQUENCE = "actual_final_test_confirmation_calls";
-  private static final AccountPostgresIntegrationFixture POSTGRES =
-      new AccountPostgresIntegrationFixture(true);
+  private static final String ACCOUNT_SCHEMA =
+      AccountPostgresIntegrationFixture.FORK_CURRENT_SCHEMA;
+  private static List<Map<String, Object>> accountTemplateHistory;
+  private static LoopbackMtlsTestPki.Pki pki;
   private final AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest accountFixtures =
-      AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest.withPostgres(POSTGRES);
+      new AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest();
   @TempDir Path temporaryDirectory;
 
   @BeforeAll
-  static void startPostgres() {
-    POSTGRES.start();
+  static void startFixtures(@TempDir Path classTemporaryDirectory) throws Exception {
+    accountTemplateHistory = AccountPostgresIntegrationFixture.prepareForkCurrentTemplate();
+    // Sessions use the fixed workload identities with their own PEM files, key/trust managers,
+    // channels, and servers.
+    pki =
+        LoopbackMtlsTestPki.createWithDirectSignedLeafRead(
+            Files.createTempDirectory(classTemporaryDirectory, "actual-final-pki-"),
+            "Actual final composition test CA",
+            new LoopbackMtlsTestPki.IdentitySpec("account", ACCOUNT, true),
+            new LoopbackMtlsTestPki.IdentitySpec("gs", GS, true),
+            new LoopbackMtlsTestPki.IdentitySpec("account-client", ACCOUNT, false),
+            new LoopbackMtlsTestPki.IdentitySpec("gs-client", GS, false));
   }
 
-  @AfterAll
-  static void stopPostgres() {
-    POSTGRES.stop();
-  }
+  @Test
+  void clonedAccountDatabasesRetainMigrationHistoryAndIsolateCommittedState() {
+    assertThat(accountTemplateHistory).isNotEmpty();
+    var first = AccountPostgresIntegrationFixture.checkoutForkCurrentDatabase();
+    AccountPostgresIntegrationFixture.OwnedDatabase second;
+    try (first) {
+      var firstSource = first.dataSource(ACCOUNT_SCHEMA);
+      var firstSql = new JdbcTemplate(firstSource);
+      String firstName = firstSql.queryForObject("SELECT current_database()", String.class);
+      assertThat(firstSql.queryForObject("SELECT pg_is_in_recovery()", Boolean.class)).isFalse();
+      assertThat(firstSql.queryForObject("SHOW fsync", String.class)).isEqualTo("on");
+      assertThat(firstSql.queryForObject("SHOW synchronous_commit", String.class)).isEqualTo("on");
+      assertThat(AccountPostgresIntegrationFixture.migrationHistory(firstSource))
+          .isEqualTo(accountTemplateHistory);
+      firstSql.execute("CREATE SEQUENCE account_template_isolation_probe");
+      assertThat(
+              firstSql.queryForObject(
+                  "SELECT nextval('account_template_isolation_probe')", Long.class))
+          .isEqualTo(1L);
 
-  @AfterEach
-  void dropOwnedSchemas() {
-    accountFixtures.dropRunOwnedSchemas();
+      second = AccountPostgresIntegrationFixture.checkoutForkCurrentDatabase();
+      try (second) {
+        var secondSource = second.dataSource(ACCOUNT_SCHEMA);
+        var secondSql = new JdbcTemplate(secondSource);
+        String secondName = secondSql.queryForObject("SELECT current_database()", String.class);
+        assertThat(secondName).isNotEqualTo(firstName);
+        assertThat(AccountPostgresIntegrationFixture.migrationHistory(secondSource))
+            .isEqualTo(accountTemplateHistory);
+        assertThat(
+                secondSql.queryForObject(
+                    "SELECT to_regclass('account_template_isolation_probe')::text", String.class))
+            .isNull();
+      }
+    }
+    assertThat(first.exists()).isFalse();
+    assertThat(second.exists()).isFalse();
   }
 
   @Test
@@ -305,31 +344,12 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   }
 
   @Test
-  void missingCapacityInputRefusesBeforeAnyFinalSessionOrReservationMutation() throws Exception {
-    try (Session session = session()) {
-      byte[] candidate = session.gs.physicalSession();
-      assertThatThrownBy(() ->
-              session.gs.complete(
-                  session.client,
-                  session.jwks,
-                  session.jwt,
-                  System.currentTimeMillis() + 10_000L,
-                  session.capacityClient,
-                  null))
-          .isInstanceOf(IllegalStateException.class);
-      assertThat(session.gs.physicalSession()).containsExactly(candidate);
-      assertThat(
-              session.dsl.fetchCount(
-                  org.jooq.impl.DSL.table("account_tenant_capacity_reservations")))
-          .isZero();
-    }
-  }
-
-  @Test
   void capacityStateImageDetectsTtlOnlyChangeAndMissingCapacityRefusalPreservesIt()
       throws Exception {
     try (Session session = session()) {
       byte[] candidate = session.gs.physicalSession();
+      assertMissingCapacityRefusalPreservesOwnerState(session, candidate);
+
       var before = new java.util.TreeMap<>(session.gs.capacityStateImage());
       String changedKey = session.gs.setPhysicalSessionExpiryForFault();
       var after = new java.util.TreeMap<>(session.gs.capacityStateImage());
@@ -341,22 +361,31 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       after.remove(changedKey);
       assertThat(after).isEqualTo(before);
 
-      var physical = session.gs.capacityStateImage();
-      String capacity = session.capacityImage();
-      assertThatThrownBy(() ->
-              session.gs.complete(
-                  session.client,
-                  session.jwks,
-                  session.jwt,
-                  System.currentTimeMillis() + 10_000L,
-                  session.capacityClient,
-                  null))
-          .isInstanceOf(IllegalStateException.class);
-      assertThat(session.gs.capacityStateImage()).isEqualTo(physical);
-      assertThat(session.capacityImage()).isEqualTo(capacity);
-      assertThat(session.gs.physicalSession()).containsExactly(candidate);
-      assertThat(session.gs.finalReadCalls()).isZero();
+      assertMissingCapacityRefusalPreservesOwnerState(session, candidate);
     }
+  }
+
+  private static void assertMissingCapacityRefusalPreservesOwnerState(
+      Session session, byte[] candidate) {
+    var physical = session.gs.capacityStateImage();
+    String capacity = session.capacityImage();
+    String decisions = session.capacityDecisionImage();
+    assertThatThrownBy(() ->
+            session.gs.complete(
+                session.client,
+                session.jwks,
+                session.jwt,
+                System.currentTimeMillis() + 10_000L,
+                session.capacityClient,
+                null))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(session.gs.capacityStateImage()).isEqualTo(physical);
+    assertThat(session.capacityImage()).isEqualTo(capacity);
+    assertThat(session.capacityDecisionImage()).isEqualTo(decisions);
+    assertThat(session.gs.physicalSession()).containsExactly(candidate);
+    assertThat(session.dsl.fetchCount(DSL.table("account_tenant_capacity_reservations"))).isZero();
+    assertThat(session.capacityCommitRpcCalls).hasValue(0);
+    assertThat(session.gs.finalReadCalls()).isZero();
   }
 
   @org.junit.jupiter.params.ParameterizedTest
@@ -2287,6 +2316,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         redis =
             AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest.PhysicalRedisFixture
                 .start();
+    private AccountPostgresIntegrationFixture.OwnedDatabase database;
     private AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest.Fixture account;
     private CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture gs;
     private CanonicalGameplayAdmissionDecisionReadClient reverse;
@@ -2308,7 +2338,6 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     private DSLContext dsl;
     private TransactionTemplate serializable;
     private Server accountServer;
-    private LoopbackMtlsTestPki.Pki pki;
     private Path pkiDirectory;
     private AccountPublicJwksCache jwks;
     private String jwt;
@@ -2327,8 +2356,11 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         boolean allowSecondAdmission)
         throws Exception {
       try {
+        database = AccountPostgresIntegrationFixture.checkoutForkCurrentDatabase();
         accountFixtures.temporaryDirectory = temporaryDirectory;
-        account = accountFixtures.newCapacityPlayerEntitlementFixture(redis.client());
+        account =
+            accountFixtures.newCapacityPlayerEntitlementFixture(
+                redis.client(), database.dataSource(ACCOUNT_SCHEMA), ACCOUNT_SCHEMA);
         dsl =
             DSL.using(new TransactionAwareDataSourceProxy(account.dataSource), SQLDialect.POSTGRES);
         var manager = new DataSourceTransactionManager(account.dataSource);
@@ -2399,14 +2431,6 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         pkiDirectory =
             Files.createDirectory(
                 temporaryDirectory.resolve("actual-final-pki-" + UUID.randomUUID()));
-        pki =
-            LoopbackMtlsTestPki.createWithDirectSignedLeafRead(
-                pkiDirectory,
-                "Actual final composition test CA",
-                new LoopbackMtlsTestPki.IdentitySpec("account", ACCOUNT, true),
-                new LoopbackMtlsTestPki.IdentitySpec("gs", GS, true),
-                new LoopbackMtlsTestPki.IdentitySpec("account-client", ACCOUNT, false),
-                new LoopbackMtlsTestPki.IdentitySpec("gs-client", GS, false));
         UUID requestId = UUID.randomUUID();
         var gsServer =
             gs.startServer(
@@ -2820,7 +2844,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           () -> {
             if (gs != null) gs.close();
           },
-          () -> redis.close());
+          () -> redis.close(),
+          () -> {
+            if (database != null) database.close();
+          });
     }
   }
 

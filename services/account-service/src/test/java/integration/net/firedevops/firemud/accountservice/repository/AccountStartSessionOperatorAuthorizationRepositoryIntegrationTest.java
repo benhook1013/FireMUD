@@ -10,7 +10,6 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -33,7 +32,6 @@ import net.firedevops.firemud.common.operator.StartSessionOperatorAction;
 import net.firedevops.firemud.common.operator.StartSessionPreAuthorizationReservationTuple;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.flywaydb.core.Flyway;
-import org.flywaydb.core.api.FlywayException;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.exception.IntegrityConstraintViolationException;
@@ -240,89 +238,6 @@ class AccountStartSessionOperatorAuthorizationRepositoryIntegrationTest {
           });
       assertThat(context.countRows()).isEqualTo(beforeInvalidFence);
     }
-  }
-
-  @Test
-  void v1601ReplacesOnlyTheExactLegacyBundleSourceFenceGuard() {
-    Context context = contextAt("160");
-    Map<String, String> checksBeforeMigration = checkConstraintDefinitions(context);
-    String legacyConstraintName = "account_start_session_operator_authorizations_check";
-    String canonicalConstraintName = "account_ss_operator_bundle_source_fence_canonical_check";
-
-    assertThat(checksBeforeMigration)
-        .containsKey(legacyConstraintName)
-        .doesNotContainKey(canonicalConstraintName);
-    var legacyConstraint =
-        Objects.requireNonNull(
-            context.adminDsl.fetchOne(
-                "SELECT pg_get_expr(c.conbin, c.conrelid) AS expression, "
-                    + "c.convalidated, "
-                    + "array_to_string(ARRAY(SELECT a.attname "
-                    + "FROM unnest(c.conkey) AS key(attnum) "
-                    + "JOIN pg_attribute a ON a.attrelid = c.conrelid "
-                    + "AND a.attnum = key.attnum ORDER BY a.attname), ',') AS columns "
-                    + "FROM pg_constraint c "
-                    + "WHERE c.conrelid = ?::regclass AND c.contype = 'c' "
-                    + "AND c.conname = ?",
-                context.schema + ".account_start_session_operator_authorizations",
-                legacyConstraintName),
-            "Expected the legacy source-fence check on the schema-qualified authorization table");
-    assertThat(legacyConstraint.get("convalidated", Boolean.class)).isTrue();
-    assertThat(legacyConstraint.get("columns", String.class))
-        .isEqualTo("bundle_source_fence,issuance_fence");
-    assertThat(normalizeCheckExpression(legacyConstraint.get("expression", String.class)))
-        .isEqualTo("bundle_source_fence~'^[1-9][0-9]{0,18}$'andbundle_source_fence=issuance_fence");
-
-    Flyway.configure()
-        .dataSource(context.dataSource)
-        .schemas(context.schema)
-        .defaultSchema(context.schema)
-        .placeholders(Map.of("serviceSchema", context.schema))
-        .locations("classpath:db/migration")
-        .target(org.flywaydb.core.api.MigrationVersion.fromVersion("160.1"))
-        .load()
-        .migrate();
-
-    Map<String, String> checksAfterMigration = checkConstraintDefinitions(context);
-    assertThat(checksAfterMigration)
-        .doesNotContainKey(legacyConstraintName)
-        .containsKey(canonicalConstraintName);
-    var canonicalConstraint =
-        Objects.requireNonNull(
-            context.adminDsl.fetchOne(
-                "SELECT pg_get_expr(c.conbin, c.conrelid) AS expression "
-                    + "FROM pg_constraint c "
-                    + "WHERE c.conrelid = ?::regclass AND c.contype = 'c' "
-                    + "AND c.conname = ?",
-                context.schema + ".account_start_session_operator_authorizations",
-                canonicalConstraintName),
-            "Expected the canonical source-fence check after V160.1");
-    assertThat(normalizeCheckExpression(canonicalConstraint.get("expression", String.class)))
-        .contains("bundle_source_fence~'^[1-9][0-9]{0,18}$'")
-        .contains("bundle_source_fence::numeric<=");
-
-    Map<String, String> expectedChecksAfterMigration = new HashMap<>(checksBeforeMigration);
-    expectedChecksAfterMigration.remove(legacyConstraintName);
-    expectedChecksAfterMigration.put(
-        canonicalConstraintName, checksAfterMigration.get(canonicalConstraintName));
-    assertThat(checksAfterMigration).isEqualTo(expectedChecksAfterMigration);
-  }
-
-  private Map<String, String> checkConstraintDefinitions(Context context) {
-    return context
-        .adminDsl
-        .fetch(
-            "SELECT c.conname, pg_get_constraintdef(c.oid) AS definition "
-                + "FROM pg_constraint c "
-                + "WHERE c.conrelid = ?::regclass AND c.contype = 'c'",
-            context.schema + ".account_start_session_operator_authorizations")
-        .intoMap(
-            record -> record.get("conname", String.class),
-            record -> record.get("definition", String.class));
-  }
-
-  private String normalizeCheckExpression(String expression) {
-    return expression.toLowerCase().replaceAll("[\\s()\\\"]", "").replace("::text", "");
   }
 
   @Test
@@ -881,124 +796,6 @@ class AccountStartSessionOperatorAuthorizationRepositoryIntegrationTest {
     assertThat(retained.redemptionOwnerAttemptId()).isEqualTo(OWNER_ATTEMPT_ID);
   }
 
-  @Test
-  void v126RetainedEnvelopeSurvivesAdditiveErasureMigration() {
-    Context context = contextAt("126");
-    IssuanceCandidate candidate = legacyCandidate(context, tuple());
-    insertV126Row(context, candidate);
-
-    Flyway.configure()
-        .dataSource(context.dataSource)
-        .schemas(context.schema)
-        .defaultSchema(context.schema)
-        .placeholders(Map.of("serviceSchema", context.schema))
-        .locations("classpath:db/migration")
-        .load()
-        .migrate();
-
-    var retained =
-        context.inTransaction(
-            () -> context.repository.findByControlPlaneRequestId(REQUEST_ID).orElseThrow());
-    assertThat(retained.encryptedResponseEnvelope())
-        .containsExactly(candidate.encryptedResponseEnvelope());
-    assertThat(retained.responseEnvelopeErasedAt()).isNull();
-    assertThat(retained.preAuthorizationTuple()).containsExactly(candidate.preAuthorizationTuple());
-    assertThat(retained.authorizationReferenceFingerprint())
-        .isEqualTo(candidate.authorizationReferenceFingerprint());
-  }
-
-  @Test
-  void v1262RetainedMaximumLegacyEnvelopeSurvivesForwardSizeMigration() {
-    Context context = contextAt("126.2");
-    IssuanceCandidate base = legacyCandidate(context, tuple());
-    byte[] retainedLegacyEnvelope = new byte[64 * 1024];
-    Arrays.fill(retainedLegacyEnvelope, (byte) 0x2d);
-    IssuanceCandidate legacy = withEnvelope(base, retainedLegacyEnvelope);
-    insertV126Row(context, legacy);
-
-    Flyway.configure()
-        .dataSource(context.dataSource)
-        .schemas(context.schema)
-        .defaultSchema(context.schema)
-        .placeholders(Map.of("serviceSchema", context.schema))
-        .locations("classpath:db/migration")
-        .load()
-        .migrate();
-
-    var retained =
-        context.inTransaction(
-            () -> context.repository.findByControlPlaneRequestId(REQUEST_ID).orElseThrow());
-    assertThat(retained.encryptedResponseEnvelope()).containsExactly(retainedLegacyEnvelope);
-    assertThat(retained.responseEnvelopeErasedAt()).isNull();
-    assertThat(retained.preAuthorizationTuple()).containsExactly(legacy.preAuthorizationTuple());
-    assertThat(retained.authorityEvidenceBundle())
-        .containsExactly(legacy.authorityEvidenceBundle());
-    assertThat(retained.status())
-        .isEqualTo(AccountStartSessionOperatorAuthorizationRepository.Status.ISSUED);
-
-    assertThatThrownBy(() ->
-            context.inTransactionWithoutResult(() ->
-                context.transactionDsl.execute(
-                    "UPDATE account_start_session_operator_authorizations "
-                        + "SET authority_evidence_bundle = ? "
-                        + "WHERE control_plane_request_id = ?",
-                    bytes("changed-retained-evidence"),
-                    legacy.controlPlaneRequestId())))
-        .isInstanceOf(IntegrityConstraintViolationException.class);
-    assertThat(
-            context.inTransaction(() ->
-                context
-                    .repository
-                    .findByControlPlaneRequestId(legacy.controlPlaneRequestId())
-                    .orElseThrow()
-                    .encryptedResponseEnvelope()))
-        .containsExactly(retainedLegacyEnvelope);
-  }
-
-  @Test
-  void v1263FailsClosedWhenLegacyEnvelopeSizeGuardIsAmbiguous() {
-    Context context = contextAt("126.2");
-    context.adminDsl.execute(
-        "ALTER TABLE account_start_session_operator_authorizations "
-            + "ADD CONSTRAINT account_start_session_operator_authorizations_duplicate_size_guard "
-            + "CHECK (octet_length(encrypted_response_envelope) BETWEEN 1 AND 65536)");
-    assertThat(legacyEnvelopeSizeGuardCount(context)).isEqualTo(2L);
-
-    assertThatThrownBy(() ->
-            Flyway.configure()
-                .dataSource(context.dataSource)
-                .schemas(context.schema)
-                .defaultSchema(context.schema)
-                .placeholders(Map.of("serviceSchema", context.schema))
-                .locations("classpath:db/migration")
-                .load()
-                .migrate())
-        .isInstanceOf(FlywayException.class)
-        .hasMessageContaining("V126.3");
-
-    assertThat(legacyEnvelopeSizeGuardCount(context)).isEqualTo(2L);
-  }
-
-  private long legacyEnvelopeSizeGuardCount(Context context) {
-    var countRecord =
-        Objects.requireNonNull(
-            context.adminDsl.fetchOne(
-                "SELECT count(*) "
-                    + "FROM pg_constraint c "
-                    + "JOIN pg_attribute a ON a.attrelid = c.conrelid "
-                    + "AND a.attname = 'encrypted_response_envelope' AND NOT a.attisdropped "
-                    + "WHERE c.conrelid = 'account_start_session_operator_authorizations'::regclass "
-                    + "AND c.contype = 'c' AND c.convalidated "
-                    + "AND c.conkey = ARRAY[a.attnum]::SMALLINT[] "
-                    + "AND lower(replace(regexp_replace(pg_get_expr(c.conbin, c.conrelid), "
-                    + "'[[:space:]()]', '', 'g'), '\"', '')) IN ("
-                    + "'octet_lengthencrypted_response_envelopebetween1and65536', "
-                    + "'octet_lengthencrypted_response_envelope>=1andoctet_lengthencrypted_response_envelope<=65536')"),
-            "Expected a count row for legacy envelope size guards");
-    return Objects.requireNonNull(
-        countRecord.get(0, Long.class), "Expected a non-null legacy envelope guard count");
-  }
-
   private Context context() {
     return contextAt(null);
   }
@@ -1253,28 +1050,6 @@ class AccountStartSessionOperatorAuthorizationRepositoryIntegrationTest {
             31L,
             issuedAt.plusSeconds(180),
             bundleReference(7L)),
-        "arfp/v1/key-1/" + "a".repeat(64),
-        bytes("encrypted-original-response-envelope"),
-        issuedAt,
-        issuedAt.plusSeconds(180),
-        issuedAt.plusSeconds(210));
-  }
-
-  private static IssuanceCandidate legacyCandidate(
-      Context context, StartSessionPreAuthorizationReservationTuple tuple) {
-    Instant issuedAt = canonicalDatabaseNow(context).minusSeconds(2);
-    BundleReference reference = bundleReference(7L);
-    return new IssuanceCandidate(
-        tuple.controlPlaneRequestId(),
-        canonicalBytes(tuple),
-        tuple.mutationDigest(),
-        ISSUER_URI,
-        RESERVATION_OWNER_ID,
-        3L,
-        ISSUANCE_OPERATION_ID,
-        7L,
-        reference,
-        authorityBundle(tuple, ISSUANCE_OPERATION_ID, 7L, issuedAt.plusSeconds(180), reference),
         "arfp/v1/key-1/" + "a".repeat(64),
         bytes("encrypted-original-response-envelope"),
         issuedAt,

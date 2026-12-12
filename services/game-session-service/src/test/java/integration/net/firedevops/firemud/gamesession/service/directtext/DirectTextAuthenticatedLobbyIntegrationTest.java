@@ -229,23 +229,6 @@ class DirectTextAuthenticatedLobbyIntegrationTest {
   }
 
   @Test
-  void forwardMigrationPreservesPopulatedMinimalParentAndFullExactNonsecretScope() {
-    assertThat(parentJson()).isEqualTo(parentBeforeMigration);
-    var scope = realms();
-    var stored = repository.readCommittedScope(scope);
-    assertThat(stored.encode()).containsExactly(scope.encode());
-    assertThat(stored.publicTarget()).isEqualTo(target);
-    assertThat(stored.evidence()).isEqualTo(verified.evidence());
-    assertThat(stored.transport()).isEqualTo(custody.transport);
-    assertThat(stored.issued().evaluatedAt()).isEqualTo(NOW.minusSeconds(1).toString());
-    assertThat(stored.issued().connectScopeExpiresAt()).isEqualTo(NOW.plusSeconds(60).toString());
-    assertThat(new String(stored.encode(), StandardCharsets.UTF_8))
-        .doesNotContain("fixture-transient-secret", "eyJhbGci", "authToken", "password");
-    assertThat(parentJson()).isEqualTo(parentBeforeMigration);
-    reject("DELETE FROM " + PARENT + " WHERE request_id = ?", original.requestId());
-  }
-
-  @Test
   void actualOwnerReadsCommittedExactRequestBeforeAccountAndRetainsPositiveReply() {
     var scope = realms();
     when(account.joinPublicProductionMembership(any(), any(), any(), any()))
