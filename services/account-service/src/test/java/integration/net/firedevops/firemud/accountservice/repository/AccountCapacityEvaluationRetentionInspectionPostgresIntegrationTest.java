@@ -690,7 +690,8 @@ class AccountCapacityEvaluationRetentionInspectionPostgresIntegrationTest {
           "UPDATE account_tenant_creation_bootstrap_operations SET membership_id = 1, membership_version = 2, "
               + "membership_authority_generation = 1, membership_lifecycle_state = 'ACTIVE', gameplay_admission_allowed = FALSE, "
               + "membership_roles_payload = convert_to('[\"tenantAdmin\"]', 'UTF8'), event_stream_key = ?, "
-              + "event_request_id = ?, event_sequence = 1, event_id = ?, event_digest = ?, event_payload = ?, "
+              + "event_request_id = ?, event_sequence = 1, event_id = ?, event_digest = ?, caller_bound_authority_invalidated = FALSE, "
+              + "event_payload = ?, "
               + "audit_event_id = ?, audit_event_type = 'ACCOUNT_TENANT_CREATOR_BOOTSTRAPPED', "
               + "audit_occurred_at = CURRENT_TIMESTAMP, audit_payload_digest = ?, audit_payload = ?, result_payload = ?, "
               + "result_digest = ?, status = 'COMMITTED' WHERE request_id = ?",
