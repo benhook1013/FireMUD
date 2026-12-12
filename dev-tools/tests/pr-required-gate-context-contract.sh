@@ -400,8 +400,8 @@ PY
     exit 1
   fi
   # runtime-images never cancels: superseded comparisons skip smoke instead.
-  # PR runs cancel within their namespace; push runs always finish.
-  if ! grep -Fq "  cancel-in-progress: \${{ github.event_name != 'push' }}" "$path" && [[ "$workflow" != runtime-images.yml ]]; then
+  # Only PR runs cancel within their namespace; push runs always finish.
+  if ! grep -Fq "  cancel-in-progress: \${{ github.event_name == 'pull_request' }}" "$path" && [[ "$workflow" != runtime-images.yml ]]; then
     echo "$workflow must cancel superseded PR runs only within its metadata/required concurrency namespace and never cancel a push run" >&2
     exit 1
   fi
@@ -1069,8 +1069,8 @@ for workflow, (workflow_name, gate_job, gate_name, change_job, result_step, pr_o
         assert not isolates_metadata_group(split_opened, run_scoped, workflow_name), workflow
     # Build Runtime Images queues (queue: max) and so never cancels at workflow level;
     # its PR build jobs cancel the older PR build instead.
-    # The others cancel an obsolete PR run but never a push run (12 Dec 2026).
-    expected_cancel = "false" if workflow == "runtime-images.yml" else "${{ github.event_name != 'push' }}"
+    # The others cancel only an obsolete PR run, so nothing cancels a push run (12 Dec 2026).
+    expected_cancel = "false" if workflow == "runtime-images.yml" else "${{ github.event_name == 'pull_request' }}"
     if concurrency.get("cancel-in-progress") != expected_cancel:
         raise SystemExit(f"{workflow} must cancel obsolete PR runs within each namespace and never cancel a push run")
 
