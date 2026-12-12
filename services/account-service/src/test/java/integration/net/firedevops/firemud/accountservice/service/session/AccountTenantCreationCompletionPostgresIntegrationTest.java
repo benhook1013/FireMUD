@@ -8,6 +8,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import de.mkammerer.argon2.Argon2Factory;
+import integration.net.firedevops.firemud.accountservice.repository.AccountPostgresIntegrationFixture;
 import io.grpc.Status;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
@@ -70,8 +71,6 @@ import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.So
 import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
 import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 import net.firedevops.firemud.common.tenant.GameTenantCreationOriginalOutcomeEvidence;
-import net.firedevops.firemud.test.TestContainerImages;
-import org.flywaydb.core.Flyway;
 import org.jooq.ConnectionRunnable;
 import org.jooq.DSLContext;
 import org.jooq.Record;
@@ -79,6 +78,7 @@ import org.jooq.Result;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 import org.mapstruct.factory.Mappers;
 import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -87,8 +87,6 @@ import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
-import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 /**
@@ -104,26 +102,14 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
 
   private static final String PASSWORD = "test-only-final-creation-password";
 
-  @Container
-  static PostgreSQLContainer<?> postgres =
-      new PostgreSQLContainer<>(TestContainerImages.postgres());
+  @RegisterExtension
+  final AccountPostgresIntegrationFixture.ForkDatabaseCases databases =
+      new AccountPostgresIntegrationFixture.ForkDatabaseCases();
 
   @Test
   void downstreamBootstrapRefusalRollsBackActualIdentityAndTenantGenerationTogether()
       throws Exception {
-    String schema = "completion_" + UUID.randomUUID().toString().replace("-", "");
-    var dataSource =
-        new DriverManagerDataSource(
-            postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
-    dataSource.setSchema(schema);
-    Flyway.configure()
-        .dataSource(dataSource)
-        .schemas(schema)
-        .defaultSchema(schema)
-        .placeholders(Map.of("serviceSchema", schema))
-        .locations("classpath:db/migration")
-        .load()
-        .migrate();
+    var dataSource = creationDatabase();
     var actual = DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
     var manager = new DataSourceTransactionManager(dataSource);
     var dsl = mock(DSLContext.class);
@@ -845,7 +831,7 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
   }
 
   /** Genuine same-transaction fresh creation; controlled entitlement and owner execution source. */
-  private static CapacityPersistenceFixture capacityPersistenceFixture() {
+  private CapacityPersistenceFixture capacityPersistenceFixture() {
     StorageContext c = storageContext();
     var fixture = storageFixture(c);
     var assembled = assembleStoredOwner(c, fixture, new AccountAuditOutboxRepository(c.dsl));
@@ -1807,24 +1793,12 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
     return new StorageFixture(account, intent, admitted);
   }
 
-  private static StorageContext storageContext() {
+  private StorageContext storageContext() {
     return storageContext(300, 30);
   }
 
-  private static StorageContext storageContext(int recentAgeSeconds, int maxClockSkewSeconds) {
-    String schema = "creation_source_order_" + UUID.randomUUID().toString().replace("-", "");
-    var source =
-        new DriverManagerDataSource(
-            postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
-    source.setSchema(schema);
-    var migrations =
-        Flyway.configure()
-            .dataSource(source)
-            .schemas(schema)
-            .defaultSchema(schema)
-            .placeholders(Map.of("serviceSchema", schema))
-            .locations("classpath:db/migration");
-    migrations.load().migrate();
+  private StorageContext storageContext(int recentAgeSeconds, int maxClockSkewSeconds) {
+    var source = creationDatabase();
     DSLContext dsl = DSL.using(new TransactionAwareDataSourceProxy(source), SQLDialect.POSTGRES);
     var manager = new DataSourceTransactionManager(source);
     var transaction = new TransactionTemplate(manager);
@@ -1891,6 +1865,13 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
             Clock.systemUTC(),
             reauthenticationCryptography(Clock.systemUTC()));
     return new StorageContext(dsl, accounts, evidence, service, transaction, manager);
+  }
+
+  private DriverManagerDataSource creationDatabase() {
+    var source = databases.checkout();
+    // Keep the original driver defaults. The deadline test bounds its long wait in PostgreSQL.
+    source.setConnectionProperties(null);
+    return source;
   }
 
   private static AccountControlUiResponseCryptography reauthenticationCryptography(Clock clock) {
