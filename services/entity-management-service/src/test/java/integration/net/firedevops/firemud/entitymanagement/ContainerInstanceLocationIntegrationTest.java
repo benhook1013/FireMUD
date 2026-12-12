@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -406,7 +407,10 @@ class ContainerInstanceLocationIntegrationTest {
       new TransactionTemplate(transactionManager)
           .executeWithoutResult(
               status -> {
-                backend.set(jdbcTemplate.queryForObject("SELECT pg_backend_pid()", Integer.class));
+                backend.set(
+                    Objects.requireNonNull(
+                        jdbcTemplate.queryForObject("SELECT pg_backend_pid()", Integer.class),
+                        "PostgreSQL must report the pickup connection backend PID"));
                 started.countDown();
                 inventoryService.pickupItemFromRoom(
                     tenantId,

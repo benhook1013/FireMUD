@@ -75,7 +75,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
     try (Fixture f = fixture(null)) {
       var evidence = f.owner().read(request());
       var catalog = evidence.catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(13);
+      assertThat(catalog.catalogEpoch()).isEqualTo(14);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -92,6 +92,11 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
           .isEqualTo(
               catalog.schemaFacts().stream().filter(fact -> fact.kind() == FactKind.TABLE).count());
       assertThat(catalog.families())
+          .anySatisfy(
+              family -> {
+                assertThat(family.familyId()).isEqualTo("world_player_movement_receipt");
+                assertThat(family.freshDisposition()).isEqualTo(FreshDisposition.AUDIT_ONLY);
+              })
           .anySatisfy(
               family -> {
                 assertThat(family.familyId()).isEqualTo("region_instance.weather");
@@ -207,7 +212,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
       assertThat(
               f.dsl
                   .fetch(
-                      "SELECT to_jsonb(h)::text FROM flyway_schema_history_world_management_service h WHERE version IS DISTINCT FROM '1046' AND version IS DISTINCT FROM '1047' AND version IS DISTINCT FROM '1048' AND version IS DISTINCT FROM '1049' AND version IS DISTINCT FROM '1050' AND version IS DISTINCT FROM '1070' AND version IS DISTINCT FROM '1071' AND version IS DISTINCT FROM '1072' AND version IS DISTINCT FROM '1073' AND version IS DISTINCT FROM '1074' AND version IS DISTINCT FROM '1075' AND version IS DISTINCT FROM '1076' AND version IS DISTINCT FROM '1077' ORDER BY installed_rank")
+                      "SELECT to_jsonb(h)::text FROM flyway_schema_history_world_management_service h WHERE version IS DISTINCT FROM '1046' AND version IS DISTINCT FROM '1047' AND version IS DISTINCT FROM '1048' AND version IS DISTINCT FROM '1049' AND version IS DISTINCT FROM '1050' AND version IS DISTINCT FROM '1070' AND version IS DISTINCT FROM '1071' AND version IS DISTINCT FROM '1072' AND version IS DISTINCT FROM '1073' AND version IS DISTINCT FROM '1074' AND version IS DISTINCT FROM '1075' AND version IS DISTINCT FROM '1076' AND version IS DISTINCT FROM '1077' AND version IS DISTINCT FROM '1078' ORDER BY installed_rank")
                   .getValues(0, String.class))
           .isEqualTo(historyBefore);
       f.owner().read(request());
@@ -316,7 +321,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
         migration(f.source, f.schema, null).migrate();
         Request read = request();
         var original = f.owner().read(read);
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(13);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(14);
         assertThat(original.catalog().schemaFacts())
             .anyMatch(
                 fact ->
@@ -368,7 +373,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
           .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
       assertThatThrownBy(() -> f.owner().read(request()))
           .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
-      assertThat(f.count("world_runtime_family_catalog_epoch")).isEqualTo(13);
+      assertThat(f.count("world_runtime_family_catalog_epoch")).isEqualTo(14);
     }
   }
 
@@ -399,7 +404,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
       for (String version :
           List.of(
               "1046", "1047", "1048", "1049", "1050", "1070", "1071", "1072", "1073", "1074",
-              "1075", "1076", "1077")) {
+              "1075", "1076", "1077", "1078")) {
         for (String column : List.of("success", "script")) {
           Request read = request();
           var evidence = new Evidence(read, UUID.randomUUID(), catalog);
