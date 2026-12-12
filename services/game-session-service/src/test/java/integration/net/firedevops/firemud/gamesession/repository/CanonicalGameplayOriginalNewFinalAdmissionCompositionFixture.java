@@ -605,26 +605,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       AccountGameplayAdmissionLeaseEvidence actualLease,
       int maximumActiveRecords,
       int maximumRetainedRecords) {
-    decision =
-        new CanonicalGameplayAdmissionDecision(
-            binding.transitionId(),
-            actualLease,
-            new CanonicalGameplayBindingInventoryRepository(binding.dsl())
-                .readProvisionalCasEvidence(binding.transitionId())
-                .transition()
-                .candidate(),
-            binding.generation(),
-            null,
-            binding.originalPreparedDecisionWithControlledAccountLease().targetEvidence());
-    candidateInstallation =
-        new CanonicalGameplayOriginalNewCandidateRedisOwner(
-                coordination,
-                scripts,
-                new CanonicalGameplayBindingInventoryRepository(binding.dsl()),
-                tags)
-            .installOnce(decision);
-    new CanonicalGameplayAccountMemberRepairOwner(binding.dsl(), coordination, scripts)
-        .repair(binding.transitionId());
+    decision = originalDecision(binding.transitionId(), actualLease);
+    candidateInstallation = installCandidateAndRepairAccountMember(decision);
     binding.acknowledgeOriginalIssuer();
     regionInstallation = region.installForTransition(binding.transitionId(), sources.request);
     region.bridge(regionInstallation);

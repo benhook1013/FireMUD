@@ -457,8 +457,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(session.gs.originPhysicalImage())
           .containsEntry("state", "DENIED")
           .containsEntry("pttl", "-1");
-      assertThatThrownBy(() -> session.capacityOwner.commit(request, GS))
-          .isInstanceOf(RuntimeException.class);
+      var replay =
+          assertThrows(CapacityRefusedException.class, () -> session.capacityOwner.commit(request, GS));
+      assertThat(assertExactAccountQuotaDenial(session, request, replay)).isEqualTo(denied.denialId());
       assertThat(
               session.dsl.fetchCount(
                   org.jooq.impl.DSL.table("account_tenant_capacity_reservations")))
