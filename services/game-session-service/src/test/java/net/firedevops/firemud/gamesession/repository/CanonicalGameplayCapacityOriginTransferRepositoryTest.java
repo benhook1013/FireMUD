@@ -23,11 +23,15 @@ class CanonicalGameplayCapacityOriginTransferRepositoryTest {
     var readback =
         new CanonicalGameplayCapacityOriginRedisOwner.Readback(
             DIGEST, "successor", 12L, item.state());
-    byte[] first = CanonicalGameplayCapacityOriginTransferRepository.exactReadback(item, readback);
-    assertThat(first)
-        .isEqualTo(CanonicalGameplayCapacityOriginTransferRepository.exactReadback(item, readback));
-    assertThat(new String(first, StandardCharsets.UTF_8))
-        .contains(DIGEST, "successor", "12", "OPEN");
+    // Literal v1 framing: each UTF-8 field is prefixed by its byte length and a colon.
+    byte[] expected =
+        ("36:capacity-origin-transfer-readback/v1"
+                + "71:sha256:"
+                + "a".repeat(64)
+                + "9:successor2:124:OPEN")
+            .getBytes(StandardCharsets.UTF_8);
+    assertThat(CanonicalGameplayCapacityOriginTransferRepository.exactReadback(item, readback))
+        .containsExactly(expected);
   }
 
   @Test
