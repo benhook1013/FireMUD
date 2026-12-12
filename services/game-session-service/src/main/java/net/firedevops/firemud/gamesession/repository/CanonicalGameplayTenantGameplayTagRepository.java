@@ -132,7 +132,9 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
   }
 
   private Assignment readRetainedAssignment(
-      DSLContext transaction, UUID transitionId, String retainedBridgeNamespace,
+      DSLContext transaction,
+      UUID transitionId,
+      String retainedBridgeNamespace,
       boolean retainedCommit) {
     requireNonNil(transitionId, "transitionId");
     if (!GrpcPeerIdentity.isValidNamespace(retainedBridgeNamespace)) {

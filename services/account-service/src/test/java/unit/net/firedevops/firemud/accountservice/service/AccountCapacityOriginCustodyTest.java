@@ -53,14 +53,11 @@ class AccountCapacityOriginCustodyTest {
   @Test
   void unknownCannotCarryFabricatedDenialAndDenialRequiresPositiveReceipt() {
     var request = CapacityAdmissionTestFixture.playerRequest();
-    assertThatThrownBy(
-            () ->
-                new AccountCapacityOriginResolution(
-                    request, Status.UNKNOWN, null, UUID.randomUUID()))
+    assertThatThrownBy(() ->
+            new AccountCapacityOriginResolution(request, Status.UNKNOWN, null, UUID.randomUUID()))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                new AccountCapacityOriginResolution(request, Status.NO_ACCEPT_RETAINED, null, null))
+    assertThatThrownBy(() ->
+            new AccountCapacityOriginResolution(request, Status.NO_ACCEPT_RETAINED, null, null))
         .isInstanceOf(IllegalArgumentException.class);
   }
 
@@ -245,15 +242,11 @@ class AccountCapacityOriginCustodyTest {
                 .orElseThrow()
                 .ordinal())
         .isEqualTo(9);
-    assertThatThrownBy(
-            () ->
-                AccountCapacityOriginContinuation.retained(
-                    request, result, deadline.plusSeconds(1)))
+    assertThatThrownBy(() ->
+            AccountCapacityOriginContinuation.retained(request, result, deadline.plusSeconds(1)))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                new AccountCapacityOriginResolution(
-                    request, Status.RESERVATION_RETAINED, result, null))
+    assertThatThrownBy(() ->
+            new AccountCapacityOriginResolution(request, Status.RESERVATION_RETAINED, result, null))
         .isInstanceOf(NullPointerException.class);
   }
 }

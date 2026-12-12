@@ -103,42 +103,37 @@ class AccountCapacityEvaluationRetentionInspectionPostgresIntegrationTest {
       UUID reservationId = UUID.randomUUID();
       UUID recoveryOwner = UUID.randomUUID();
       String readbackDigest = "b".repeat(64);
-      write.executeWithoutResult(
-          status -> {
-            insertEvaluation(dsl, prior, priorAt, priorAt.plusSeconds(10));
-            insertEvaluation(
-                dsl,
-                unrelated,
-                unrelated.evidence().evaluatedAt(),
-                unrelated.evidence().expiresAt());
-            new AccountCapacityOriginDecisionRepository(dsl).accept(prior);
-            dsl.execute(
-                "INSERT INTO account_tenant_capacity_reservations "
-                    + "(tenant_uuid, request_id, admission_id, reservation_id, owner_service, caller_workload, "
-                    + "admission_attempt_id, capacity_rearm_fence, reservation_fence, mutation_digest, "
-                    + "canonical_payload, evaluation_identity, capacity_delta, expires_at, state, execution_status, "
-                    + "reconcile_deadline) VALUES (?, ?, ?, ?, 'game-session-service', ?, ?, 1, 1, ?, ?, ?, 1, "
-                    + "?::timestamptz, 'RESERVED', 'OWNER_EXECUTION_PENDING', ?::timestamptz)",
-                prior.identity().tenantId(),
-                prior.identity().requestId(),
-                prior.identity().admissionId(),
-                reservationId,
-                prior.evidence().callerWorkload(),
-                prior.admissionAttemptId(),
-                prior.mutationDigest(),
-                CapacityAdmissionDigest.preimage(prior),
-                prior.evidence().evaluationIdentity(),
-                prior.evidence().expiresAt().toString(),
-                prior.evidence().expiresAt().plusSeconds(60).toString());
-            dsl.execute(
-                "UPDATE account_tenant_capacity_usage SET held_units = 1, usage_revision = 2 "
-                    + "WHERE tenant_uuid = ? AND owner_service = 'game-session-service'",
-                tenant.canonicalTenantId());
-          });
+      write.executeWithoutResult(status -> {
+        insertEvaluation(dsl, prior, priorAt, priorAt.plusSeconds(10));
+        insertEvaluation(
+            dsl, unrelated, unrelated.evidence().evaluatedAt(), unrelated.evidence().expiresAt());
+        new AccountCapacityOriginDecisionRepository(dsl).accept(prior);
+        dsl.execute(
+            "INSERT INTO account_tenant_capacity_reservations "
+                + "(tenant_uuid, request_id, admission_id, reservation_id, owner_service, caller_workload, "
+                + "admission_attempt_id, capacity_rearm_fence, reservation_fence, mutation_digest, "
+                + "canonical_payload, evaluation_identity, capacity_delta, expires_at, state, execution_status, "
+                + "reconcile_deadline) VALUES (?, ?, ?, ?, 'game-session-service', ?, ?, 1, 1, ?, ?, ?, 1, "
+                + "?::timestamptz, 'RESERVED', 'OWNER_EXECUTION_PENDING', ?::timestamptz)",
+            prior.identity().tenantId(),
+            prior.identity().requestId(),
+            prior.identity().admissionId(),
+            reservationId,
+            prior.evidence().callerWorkload(),
+            prior.admissionAttemptId(),
+            prior.mutationDigest(),
+            CapacityAdmissionDigest.preimage(prior),
+            prior.evidence().evaluationIdentity(),
+            prior.evidence().expiresAt().toString(),
+            prior.evidence().expiresAt().plusSeconds(60).toString());
+        dsl.execute(
+            "UPDATE account_tenant_capacity_usage SET held_units = 1, usage_revision = 2 "
+                + "WHERE tenant_uuid = ? AND owner_service = 'game-session-service'",
+            tenant.canonicalTenantId());
+      });
 
       Instant nextAt =
-          awaitPostgresTime(dsl, prior.evidence().expiresAt())
-              .truncatedTo(ChronoUnit.SECONDS);
+          awaitPostgresTime(dsl, prior.evidence().expiresAt()).truncatedTo(ChronoUnit.SECONDS);
       var nextSeed =
           playerRequest(
               tenant.canonicalTenantId(),
@@ -163,21 +158,20 @@ class AccountCapacityEvaluationRetentionInspectionPostgresIntegrationTest {
               .withDigest();
       byte[] ownerReadback =
           "controlled-terminal-no-commit".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
-      write.executeWithoutResult(
-          status -> {
-            insertEvaluation(dsl, next, next.evidence().evaluatedAt(), next.evidence().expiresAt());
-            dsl.execute(
-                "UPDATE account_tenant_capacity_reservations SET recovery_owner = ?, "
-                    + "recovery_claim_fence = 1, recovery_claim_expires_at = clock_timestamp() + INTERVAL '1 day', "
-                    + "execution_status = 'NOT_EXECUTED_AFTER_AUTHORIZATION', owner_readback = ?, "
-                    + "owner_readback_digest = ? WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?",
-                recoveryOwner,
-                ownerReadback,
-                readbackDigest,
-                prior.identity().tenantId(),
-                prior.identity().requestId(),
-                prior.identity().admissionId());
-          });
+      write.executeWithoutResult(status -> {
+        insertEvaluation(dsl, next, next.evidence().evaluatedAt(), next.evidence().expiresAt());
+        dsl.execute(
+            "UPDATE account_tenant_capacity_reservations SET recovery_owner = ?, "
+                + "recovery_claim_fence = 1, recovery_claim_expires_at = clock_timestamp() + INTERVAL '1 day', "
+                + "execution_status = 'NOT_EXECUTED_AFTER_AUTHORIZATION', owner_readback = ?, "
+                + "owner_readback_digest = ? WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?",
+            recoveryOwner,
+            ownerReadback,
+            readbackDigest,
+            prior.identity().tenantId(),
+            prior.identity().requestId(),
+            prior.identity().admissionId());
+      });
       var capacityOwner = capacityOwner(dsl, transactions, next);
       var rearmed = capacityOwner.rearm(prior, next, recoveryOwner, 1L);
       assertThat(rearmed.evaluationIdentity()).isEqualTo(next.evidence().evaluationIdentity());
@@ -240,41 +234,37 @@ class AccountCapacityEvaluationRetentionInspectionPostgresIntegrationTest {
       // Controlled historical storage, not production hold authority or cleanup eligibility.
       // The existing game-session history/direct references share this tenant but not the
       // world-management owner scope of these unrelated evaluations.
-      write.executeWithoutResult(
-          status -> {
-            for (var row :
-                List.of(
-                    new Object[] {
-                      digest('4'), now.minus(Duration.ofDays(10)), now.minus(Duration.ofDays(9)), 4
-                    },
-                    new Object[] {
-                      digest('5'), now.minus(Duration.ofDays(9)), now.minus(Duration.ofDays(8)), 5
-                    },
-                    new Object[] {
-                      digest('6'), now.minus(Duration.ofDays(8)), now.minus(Duration.ofDays(7)), 6
-                    },
-                    new Object[] {
-                      digest('7'),
-                      now.minus(Duration.ofHours(12)),
-                      now.minus(Duration.ofHours(6)),
-                      7
-                    },
-                    new Object[] {
-                      digest('8'), now.minus(Duration.ofHours(1)), now.plus(Duration.ofHours(1)), 8
-                    })) {
-              dsl.execute(
-                  "INSERT INTO account_tenant_capacity_evaluations "
-                      + "(evaluation_identity, snapshot_identity, tenant_uuid, caller_workload, owner_service, "
-                      + "canonical_evidence, evaluated_at, expires_at) "
-                      + "VALUES (?, ?, ?, 'test-workload', 'world-management-service', ?, ?::timestamptz, ?::timestamptz)",
-                  row[0],
-                  digest('d'),
-                  tenant,
-                  new byte[(int) row[3]],
-                  row[1].toString(),
-                  row[2].toString());
-            }
-          });
+      write.executeWithoutResult(status -> {
+        for (var row :
+            List.of(
+                new Object[] {
+                  digest('4'), now.minus(Duration.ofDays(10)), now.minus(Duration.ofDays(9)), 4
+                },
+                new Object[] {
+                  digest('5'), now.minus(Duration.ofDays(9)), now.minus(Duration.ofDays(8)), 5
+                },
+                new Object[] {
+                  digest('6'), now.minus(Duration.ofDays(8)), now.minus(Duration.ofDays(7)), 6
+                },
+                new Object[] {
+                  digest('7'), now.minus(Duration.ofHours(12)), now.minus(Duration.ofHours(6)), 7
+                },
+                new Object[] {
+                  digest('8'), now.minus(Duration.ofHours(1)), now.plus(Duration.ofHours(1)), 8
+                })) {
+          dsl.execute(
+              "INSERT INTO account_tenant_capacity_evaluations "
+                  + "(evaluation_identity, snapshot_identity, tenant_uuid, caller_workload, owner_service, "
+                  + "canonical_evidence, evaluated_at, expires_at) "
+                  + "VALUES (?, ?, ?, 'test-workload', 'world-management-service', ?, ?::timestamptz, ?::timestamptz)",
+              row[0],
+              digest('d'),
+              tenant,
+              new byte[(int) row[3]],
+              row[1].toString(),
+              row[2].toString());
+        }
+      });
       var beforeMigration = rowImages(dsl, false);
       var guards = guardImages(dsl);
       configure(data, schema).load().migrate();
@@ -527,197 +517,195 @@ class AccountCapacityEvaluationRetentionInspectionPostgresIntegrationTest {
     UUID bootstrap = UUID.randomUUID();
     UUID request = UUID.randomUUID();
     UUID admission = UUID.randomUUID();
-    write.executeWithoutResult(
-        status -> {
-          UUID account =
-              dsl.fetchSingle(
-                      "INSERT INTO accounts (username, email, password_hash) VALUES (?, ?, 'test-password') RETURNING account_uuid",
-                      "retention-" + UUID.randomUUID(),
-                      "retention-" + UUID.randomUUID() + "@example.test")
-                  .get(0, UUID.class);
-          new FreshTenantIdentityAssociationRepository(dsl, "prod").importVerified(tenant);
-          dsl.execute(
-              "INSERT INTO account_tenant_creation_bootstrap_operations "
-                  + "(request_id, schema_version, initiating_account_uuid, tenant_uuid, creation_request_id, "
-                  + "creation_operation_id, account_authorization_operation_id, account_authorization_digest, "
-                  + "creator_evidence_digest, creator_evidence_payload, source_snapshot_payload, source_snapshot_digest, "
-                  + "request_payload, request_digest, baseline_membership_version, baseline_membership_authority_generation, "
-                  + "baseline_event_sequence, status) "
-                  + "VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, 0, 'IN_PROGRESS')",
-              bootstrap,
-              account,
-              tenant.canonicalTenantId(),
-              tenant.creationRequestId(),
-              tenant.operationId(),
-              bootstrap,
-              digest('d'),
-              tenant.evidenceDigest(),
-              new byte[] {1},
-              new byte[] {2},
-              digest('e'),
-              new byte[] {3},
-              digest('f'));
-          dsl.execute(
-              "UPDATE account_tenant_creation_bootstrap_operations SET membership_id = 1, membership_version = 2, "
-                  + "membership_authority_generation = 1, membership_lifecycle_state = 'ACTIVE', gameplay_admission_allowed = FALSE, "
-                  + "membership_roles_payload = convert_to('[\"tenantAdmin\"]', 'UTF8'), event_stream_key = ?, "
-                  + "event_request_id = ?, event_sequence = 1, event_id = ?, event_digest = ?, caller_bound_authority_invalidated = FALSE, "
-                  + "event_payload = ?, audit_event_id = ?, audit_event_type = 'ACCOUNT_TENANT_CREATOR_BOOTSTRAPPED', "
-                  + "audit_occurred_at = CURRENT_TIMESTAMP, audit_payload_digest = ?, audit_payload = ?, result_payload = ?, "
-                  + "result_digest = ?, status = 'COMMITTED' WHERE request_id = ?",
-              "account:auth-authority:v1:membership/" + account + "/" + tenant.canonicalTenantId(),
-              bootstrap.toString(),
-              "retention-bootstrap-" + bootstrap,
-              digest('1'),
-              new byte[] {4},
-              UUID.randomUUID(),
-              digest('2'),
-              new byte[] {5},
-              new byte[] {6},
-              digest('3'),
-              bootstrap);
-          for (var evaluation :
-              List.of(
-                  new Object[] {digest('a'), "game-session-service", 3, -2, new byte[262144]},
-                  new Object[] {digest('c'), "world-management-service", 2, -1, new byte[] {1}},
-                  new Object[] {digest('b'), "game-session-service", 1, 1, new byte[] {2}})) {
-            dsl.execute(
-                "INSERT INTO account_tenant_capacity_evaluations (evaluation_identity, snapshot_identity, tenant_uuid, "
-                    + "caller_workload, owner_service, canonical_evidence, evaluated_at, expires_at) "
-                    + "VALUES (?, ?, ?, 'test-workload', ?, ?, CURRENT_TIMESTAMP - ? * INTERVAL '1 day', "
-                    + "CURRENT_TIMESTAMP + ? * INTERVAL '1 day')",
-                evaluation[0],
-                digest('d'),
-                tenant.canonicalTenantId(),
-                evaluation[1],
-                evaluation[4],
-                evaluation[2],
-                evaluation[3]);
-          }
-          UUID attempt = UUID.randomUUID();
-          String mutationDigest = "e".repeat(64);
-          byte[] capacityPayload = {7};
-          dsl.execute(
-              "INSERT INTO account_capacity_origin_decisions "
-                  + "(tenant_uuid, request_id, admission_id, capacity_rearm_fence, admission_attempt_id, "
-                  + "mutation_digest, canonical_payload, decision, decision_id, evaluation_identity) "
-                  + "VALUES (?, ?, ?, 1, ?, ?, ?, 'ACCEPTED', ?, ?)",
-              tenant.canonicalTenantId(),
-              request,
-              admission,
-              attempt,
-              mutationDigest,
-              capacityPayload,
-              UUID.randomUUID(),
-              digest('b'));
-          dsl.execute(
-              "INSERT INTO account_tenant_capacity_reservations (tenant_uuid, request_id, admission_id, reservation_id, "
-                  + "owner_service, caller_workload, admission_attempt_id, capacity_rearm_fence, reservation_fence, mutation_digest, "
-                  + "canonical_payload, evaluation_identity, capacity_delta, expires_at, state, execution_status, reconcile_deadline) "
-                  + "VALUES (?, ?, ?, ?, 'game-session-service', 'test-workload', ?, 1, 1, ?, ?, ?, 0, "
-                  + "CURRENT_TIMESTAMP + INTERVAL '1 day', 'RESERVED', 'OWNER_EXECUTION_PENDING', CURRENT_TIMESTAMP + INTERVAL '2 days')",
-              tenant.canonicalTenantId(),
-              request,
-              admission,
-              UUID.randomUUID(),
-              attempt,
-              mutationDigest,
-              capacityPayload,
-              digest('b'));
-          dsl.execute(
-              "INSERT INTO account_tenant_capacity_attempt_history (tenant_uuid, request_id, admission_id, admission_attempt_id, "
-                  + "capacity_rearm_fence, mutation_digest, canonical_payload, owner_readback) VALUES (?, ?, ?, ?, 1, ?, convert_to(?, 'UTF8'), ?)",
-              tenant.canonicalTenantId(),
-              request,
-              admission,
-              UUID.randomUUID(),
-              "f".repeat(64),
-              digest('a'),
-              new byte[] {8});
-          // Controlled SQL lineage for inspection, not a genuine execution-source observation.
-          // Establish the ordinary fenced claim before retaining its unavailable-source evidence.
-          dsl.execute(
-              "UPDATE account_tenant_capacity_reservations SET recovery_owner = ?, "
-                  + "recovery_claim_fence = 1, recovery_claim_expires_at = CURRENT_TIMESTAMP + INTERVAL '1 day' "
-                  + "WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?",
-              UUID.randomUUID(),
-              tenant.canonicalTenantId(),
-              request,
-              admission);
-          dsl.execute(
-              "INSERT INTO account_tenant_capacity_recovery_evidence "
-                  + "(tenant_uuid, request_id, admission_id, admission_attempt_id, recovery_claim_fence, "
-                  + "recovery_policy_version, recovery_attempt_number, observed_at, outcome) "
-                  + "SELECT tenant_uuid, request_id, admission_id, admission_attempt_id, recovery_claim_fence, "
-                  + "recovery_policy_version, 1, CURRENT_TIMESTAMP, 'SOURCE_UNAVAILABLE' "
-                  + "FROM account_tenant_capacity_reservations "
-                  + "WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?",
-              tenant.canonicalTenantId(),
-              request,
-              admission);
-          dsl.execute(
-              "UPDATE account_tenant_capacity_reservations SET recovery_attempt_count = 1 "
-                  + "WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?",
-              tenant.canonicalTenantId(),
-              request,
-              admission);
-        });
+    write.executeWithoutResult(status -> {
+      UUID account =
+          dsl.fetchSingle(
+                  "INSERT INTO accounts (username, email, password_hash) VALUES (?, ?, 'test-password') RETURNING account_uuid",
+                  "retention-" + UUID.randomUUID(),
+                  "retention-" + UUID.randomUUID() + "@example.test")
+              .get(0, UUID.class);
+      new FreshTenantIdentityAssociationRepository(dsl, "prod").importVerified(tenant);
+      dsl.execute(
+          "INSERT INTO account_tenant_creation_bootstrap_operations "
+              + "(request_id, schema_version, initiating_account_uuid, tenant_uuid, creation_request_id, "
+              + "creation_operation_id, account_authorization_operation_id, account_authorization_digest, "
+              + "creator_evidence_digest, creator_evidence_payload, source_snapshot_payload, source_snapshot_digest, "
+              + "request_payload, request_digest, baseline_membership_version, baseline_membership_authority_generation, "
+              + "baseline_event_sequence, status) "
+              + "VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, 0, 'IN_PROGRESS')",
+          bootstrap,
+          account,
+          tenant.canonicalTenantId(),
+          tenant.creationRequestId(),
+          tenant.operationId(),
+          bootstrap,
+          digest('d'),
+          tenant.evidenceDigest(),
+          new byte[] {1},
+          new byte[] {2},
+          digest('e'),
+          new byte[] {3},
+          digest('f'));
+      dsl.execute(
+          "UPDATE account_tenant_creation_bootstrap_operations SET membership_id = 1, membership_version = 2, "
+              + "membership_authority_generation = 1, membership_lifecycle_state = 'ACTIVE', gameplay_admission_allowed = FALSE, "
+              + "membership_roles_payload = convert_to('[\"tenantAdmin\"]', 'UTF8'), event_stream_key = ?, "
+              + "event_request_id = ?, event_sequence = 1, event_id = ?, event_digest = ?, caller_bound_authority_invalidated = FALSE, "
+              + "event_payload = ?, audit_event_id = ?, audit_event_type = 'ACCOUNT_TENANT_CREATOR_BOOTSTRAPPED', "
+              + "audit_occurred_at = CURRENT_TIMESTAMP, audit_payload_digest = ?, audit_payload = ?, result_payload = ?, "
+              + "result_digest = ?, status = 'COMMITTED' WHERE request_id = ?",
+          "account:auth-authority:v1:membership/" + account + "/" + tenant.canonicalTenantId(),
+          bootstrap.toString(),
+          "retention-bootstrap-" + bootstrap,
+          digest('1'),
+          new byte[] {4},
+          UUID.randomUUID(),
+          digest('2'),
+          new byte[] {5},
+          new byte[] {6},
+          digest('3'),
+          bootstrap);
+      for (var evaluation :
+          List.of(
+              new Object[] {digest('a'), "game-session-service", 3, -2, new byte[262144]},
+              new Object[] {digest('c'), "world-management-service", 2, -1, new byte[] {1}},
+              new Object[] {digest('b'), "game-session-service", 1, 1, new byte[] {2}})) {
+        dsl.execute(
+            "INSERT INTO account_tenant_capacity_evaluations (evaluation_identity, snapshot_identity, tenant_uuid, "
+                + "caller_workload, owner_service, canonical_evidence, evaluated_at, expires_at) "
+                + "VALUES (?, ?, ?, 'test-workload', ?, ?, CURRENT_TIMESTAMP - ? * INTERVAL '1 day', "
+                + "CURRENT_TIMESTAMP + ? * INTERVAL '1 day')",
+            evaluation[0],
+            digest('d'),
+            tenant.canonicalTenantId(),
+            evaluation[1],
+            evaluation[4],
+            evaluation[2],
+            evaluation[3]);
+      }
+      UUID attempt = UUID.randomUUID();
+      String mutationDigest = "e".repeat(64);
+      byte[] capacityPayload = {7};
+      dsl.execute(
+          "INSERT INTO account_capacity_origin_decisions "
+              + "(tenant_uuid, request_id, admission_id, capacity_rearm_fence, admission_attempt_id, "
+              + "mutation_digest, canonical_payload, decision, decision_id, evaluation_identity) "
+              + "VALUES (?, ?, ?, 1, ?, ?, ?, 'ACCEPTED', ?, ?)",
+          tenant.canonicalTenantId(),
+          request,
+          admission,
+          attempt,
+          mutationDigest,
+          capacityPayload,
+          UUID.randomUUID(),
+          digest('b'));
+      dsl.execute(
+          "INSERT INTO account_tenant_capacity_reservations (tenant_uuid, request_id, admission_id, reservation_id, "
+              + "owner_service, caller_workload, admission_attempt_id, capacity_rearm_fence, reservation_fence, mutation_digest, "
+              + "canonical_payload, evaluation_identity, capacity_delta, expires_at, state, execution_status, reconcile_deadline) "
+              + "VALUES (?, ?, ?, ?, 'game-session-service', 'test-workload', ?, 1, 1, ?, ?, ?, 0, "
+              + "CURRENT_TIMESTAMP + INTERVAL '1 day', 'RESERVED', 'OWNER_EXECUTION_PENDING', CURRENT_TIMESTAMP + INTERVAL '2 days')",
+          tenant.canonicalTenantId(),
+          request,
+          admission,
+          UUID.randomUUID(),
+          attempt,
+          mutationDigest,
+          capacityPayload,
+          digest('b'));
+      dsl.execute(
+          "INSERT INTO account_tenant_capacity_attempt_history (tenant_uuid, request_id, admission_id, admission_attempt_id, "
+              + "capacity_rearm_fence, mutation_digest, canonical_payload, owner_readback) VALUES (?, ?, ?, ?, 1, ?, convert_to(?, 'UTF8'), ?)",
+          tenant.canonicalTenantId(),
+          request,
+          admission,
+          UUID.randomUUID(),
+          "f".repeat(64),
+          digest('a'),
+          new byte[] {8});
+      // Controlled SQL lineage for inspection, not a genuine execution-source observation.
+      // Establish the ordinary fenced claim before retaining its unavailable-source evidence.
+      dsl.execute(
+          "UPDATE account_tenant_capacity_reservations SET recovery_owner = ?, "
+              + "recovery_claim_fence = 1, recovery_claim_expires_at = CURRENT_TIMESTAMP + INTERVAL '1 day' "
+              + "WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?",
+          UUID.randomUUID(),
+          tenant.canonicalTenantId(),
+          request,
+          admission);
+      dsl.execute(
+          "INSERT INTO account_tenant_capacity_recovery_evidence "
+              + "(tenant_uuid, request_id, admission_id, admission_attempt_id, recovery_claim_fence, "
+              + "recovery_policy_version, recovery_attempt_number, observed_at, outcome) "
+              + "SELECT tenant_uuid, request_id, admission_id, admission_attempt_id, recovery_claim_fence, "
+              + "recovery_policy_version, 1, CURRENT_TIMESTAMP, 'SOURCE_UNAVAILABLE' "
+              + "FROM account_tenant_capacity_reservations "
+              + "WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?",
+          tenant.canonicalTenantId(),
+          request,
+          admission);
+      dsl.execute(
+          "UPDATE account_tenant_capacity_reservations SET recovery_attempt_count = 1 "
+              + "WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?",
+          tenant.canonicalTenantId(),
+          request,
+          admission);
+    });
   }
 
   private static FreshTenantCreationEvidence bootstrapFreshTenant(
       DSLContext dsl, TransactionTemplate write) {
     FreshTenantCreationEvidence tenant = source();
     UUID bootstrap = UUID.randomUUID();
-    write.executeWithoutResult(
-        status -> {
-          UUID account =
-              dsl.fetchSingle(
-                      "INSERT INTO accounts (username, email, password_hash) VALUES (?, ?, 'test-password') RETURNING account_uuid",
-                      "lineage-" + UUID.randomUUID(),
-                      "lineage-" + UUID.randomUUID() + "@example.test")
-                  .get(0, UUID.class);
-          new FreshTenantIdentityAssociationRepository(dsl, "prod").importVerified(tenant);
-          dsl.execute(
-              "INSERT INTO account_tenant_creation_bootstrap_operations "
-                  + "(request_id, schema_version, initiating_account_uuid, tenant_uuid, creation_request_id, "
-                  + "creation_operation_id, account_authorization_operation_id, account_authorization_digest, "
-                  + "creator_evidence_digest, creator_evidence_payload, source_snapshot_payload, source_snapshot_digest, "
-                  + "request_payload, request_digest, baseline_membership_version, baseline_membership_authority_generation, "
-                  + "baseline_event_sequence, status) "
-                  + "VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, 0, 'IN_PROGRESS')",
-              bootstrap,
-              account,
-              tenant.canonicalTenantId(),
-              tenant.creationRequestId(),
-              tenant.operationId(),
-              bootstrap,
-              digest('d'),
-              tenant.evidenceDigest(),
-              new byte[] {1},
-              new byte[] {2},
-              digest('e'),
-              new byte[] {3},
-              digest('f'));
-          dsl.execute(
-              "UPDATE account_tenant_creation_bootstrap_operations SET membership_id = 1, membership_version = 2, "
-                  + "membership_authority_generation = 1, membership_lifecycle_state = 'ACTIVE', gameplay_admission_allowed = FALSE, "
-                  + "membership_roles_payload = convert_to('[\"tenantAdmin\"]', 'UTF8'), event_stream_key = ?, "
-                  + "event_request_id = ?, event_sequence = 1, event_id = ?, event_digest = ?, event_payload = ?, "
-                  + "audit_event_id = ?, audit_event_type = 'ACCOUNT_TENANT_CREATOR_BOOTSTRAPPED', "
-                  + "audit_occurred_at = CURRENT_TIMESTAMP, audit_payload_digest = ?, audit_payload = ?, result_payload = ?, "
-                  + "result_digest = ?, status = 'COMMITTED' WHERE request_id = ?",
-              "account:auth-authority:v1:membership/" + account + "/" + tenant.canonicalTenantId(),
-              bootstrap.toString(),
-              "lineage-bootstrap-" + bootstrap,
-              digest('1'),
-              new byte[] {4},
-              UUID.randomUUID(),
-              digest('2'),
-              new byte[] {5},
-              new byte[] {6},
-              digest('3'),
-              bootstrap);
-        });
+    write.executeWithoutResult(status -> {
+      UUID account =
+          dsl.fetchSingle(
+                  "INSERT INTO accounts (username, email, password_hash) VALUES (?, ?, 'test-password') RETURNING account_uuid",
+                  "lineage-" + UUID.randomUUID(),
+                  "lineage-" + UUID.randomUUID() + "@example.test")
+              .get(0, UUID.class);
+      new FreshTenantIdentityAssociationRepository(dsl, "prod").importVerified(tenant);
+      dsl.execute(
+          "INSERT INTO account_tenant_creation_bootstrap_operations "
+              + "(request_id, schema_version, initiating_account_uuid, tenant_uuid, creation_request_id, "
+              + "creation_operation_id, account_authorization_operation_id, account_authorization_digest, "
+              + "creator_evidence_digest, creator_evidence_payload, source_snapshot_payload, source_snapshot_digest, "
+              + "request_payload, request_digest, baseline_membership_version, baseline_membership_authority_generation, "
+              + "baseline_event_sequence, status) "
+              + "VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, 0, 'IN_PROGRESS')",
+          bootstrap,
+          account,
+          tenant.canonicalTenantId(),
+          tenant.creationRequestId(),
+          tenant.operationId(),
+          bootstrap,
+          digest('d'),
+          tenant.evidenceDigest(),
+          new byte[] {1},
+          new byte[] {2},
+          digest('e'),
+          new byte[] {3},
+          digest('f'));
+      dsl.execute(
+          "UPDATE account_tenant_creation_bootstrap_operations SET membership_id = 1, membership_version = 2, "
+              + "membership_authority_generation = 1, membership_lifecycle_state = 'ACTIVE', gameplay_admission_allowed = FALSE, "
+              + "membership_roles_payload = convert_to('[\"tenantAdmin\"]', 'UTF8'), event_stream_key = ?, "
+              + "event_request_id = ?, event_sequence = 1, event_id = ?, event_digest = ?, event_payload = ?, "
+              + "audit_event_id = ?, audit_event_type = 'ACCOUNT_TENANT_CREATOR_BOOTSTRAPPED', "
+              + "audit_occurred_at = CURRENT_TIMESTAMP, audit_payload_digest = ?, audit_payload = ?, result_payload = ?, "
+              + "result_digest = ?, status = 'COMMITTED' WHERE request_id = ?",
+          "account:auth-authority:v1:membership/" + account + "/" + tenant.canonicalTenantId(),
+          bootstrap.toString(),
+          "lineage-bootstrap-" + bootstrap,
+          digest('1'),
+          new byte[] {4},
+          UUID.randomUUID(),
+          digest('2'),
+          new byte[] {5},
+          new byte[] {6},
+          digest('3'),
+          bootstrap);
+    });
     return tenant;
   }
 

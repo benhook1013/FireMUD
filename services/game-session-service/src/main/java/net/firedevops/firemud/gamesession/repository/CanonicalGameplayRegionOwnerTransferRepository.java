@@ -138,6 +138,12 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     return tags.withCapacityExecutionDsl(tx).assignmentForRetainedCapacityExecution(transitionId);
   }
 
+  /** Reads retained origin topology inside a protected read-only observation transaction. */
+  CanonicalGameplayTenantGameplayTagRepository.Assignment readAssignmentForOrigin(
+      DSLContext tx, UUID transitionId) {
+    return tags.readAssignmentForRetainedCapacityExecution(tx, transitionId);
+  }
+
   /** Reserve the actual successor once. An uncertain Redis CAS cannot be retargeted on retry. */
   void prepareSuccessor(UUID transferId, String owner, String lease) {
     if (owner == null
@@ -145,32 +151,31 @@ final class CanonicalGameplayRegionOwnerTransferRepository
         || lease == null
         || !lease.matches("[0-9a-f]{64}")) throw unavailable();
     sql()
-        .transaction(
-            configuration -> {
-              var tx = DSL.using(configuration);
-              Record transfer = current(tx, transferId, true);
-              String retainedOwner = transfer.get("successor_owner_id", String.class);
-              if (retainedOwner != null) {
-                if (!owner.equals(retainedOwner)
-                    || !lease.equals(transfer.get("successor_lease_correlation", String.class)))
-                  throw unavailable();
-                return;
-              }
-              long fence =
-                  tx.fetchSingle("SELECT nextval('game_session_region_executor_fence_seq')")
-                      .get(0, Long.class);
-              if (fence <= transfer.get("old_owner_fence", Long.class)) throw unavailable();
-              if (tx.execute(
-                      "UPDATE "
-                          + TRANSFER
-                          + " SET successor_owner_id=?,successor_owner_fence=?,successor_lease_correlation=?"
-                          + " WHERE transfer_id=? AND successor_owner_id IS NULL",
-                      owner,
-                      fence,
-                      lease,
-                      transferId)
-                  != 1) throw unavailable();
-            });
+        .transaction(configuration -> {
+          var tx = DSL.using(configuration);
+          Record transfer = current(tx, transferId, true);
+          String retainedOwner = transfer.get("successor_owner_id", String.class);
+          if (retainedOwner != null) {
+            if (!owner.equals(retainedOwner)
+                || !lease.equals(transfer.get("successor_lease_correlation", String.class)))
+              throw unavailable();
+            return;
+          }
+          long fence =
+              tx.fetchSingle("SELECT nextval('game_session_region_executor_fence_seq')")
+                  .get(0, Long.class);
+          if (fence <= transfer.get("old_owner_fence", Long.class)) throw unavailable();
+          if (tx.execute(
+                  "UPDATE "
+                      + TRANSFER
+                      + " SET successor_owner_id=?,successor_owner_fence=?,successor_lease_correlation=?"
+                      + " WHERE transfer_id=? AND successor_owner_id IS NULL",
+                  owner,
+                  fence,
+                  lease,
+                  transferId)
+              != 1) throw unavailable();
+        });
   }
 
   /**
@@ -309,11 +314,10 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     sql()
         .transaction(configuration -> {
           var tx = DSL.using(configuration);
-          // Bridge retries take inventory before region. Retained tag validation below must
-          // join this transaction, so no separate connection waits behind our own clock lock.
-          CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(tx);
+          // requireOldOwner already locks inventory before region. Keep the transfer lock and
+          // retained tag validation in this same transaction without reacquiring inventory.
           requireOldOwner(tx, source, prior);
-          var row = current(tx, original.transferId(), true);
+          var row = readCurrentTransfer(tx, original.transferId(), true);
           if (!sourceDigest(source, prior).equals(row.get("source_digest", String.class))
               || !original.equals(readFrozenOriginal(tx, original.candidate().bindingDecisionId())))
             throw unavailable();
@@ -350,7 +354,11 @@ final class CanonicalGameplayRegionOwnerTransferRepository
         return old.get("transfer_id", UUID.class);
       }
       if (!exists(
-              tx, "SELECT 1" + PENDING, source.tenantId(), source.gameInstanceId(), source.regionId())
+              tx,
+              "SELECT 1" + PENDING,
+              source.tenantId(),
+              source.gameInstanceId(),
+              source.regionId())
           && !CanonicalGameplayCapacityOriginTransferRepository.pending(
               tx, source.tenantId(), source.gameInstanceId(), source.regionId())) return null;
       UUID id = UUID.randomUUID();
@@ -384,43 +392,41 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     Objects.requireNonNull(transferId, "transferId");
     String sourceDigest = sourceDigest(source, prior);
     return sql()
-        .transactionResult(
-            configuration -> {
-              var tx = DSL.using(configuration);
-              requireOldOwner(tx, source, prior);
-              Record old =
-                  tx.fetchOne(
-                      "SELECT transfer_id FROM " + TRANSFER + " WHERE old_owner_fence=?",
-                      prior.executorFence().longValueExact());
-              if (old != null) throw unavailable();
-              if (!exists(
-                      tx,
-                      "SELECT 1" + PENDING,
-                      source.tenantId(),
-                      source.gameInstanceId(),
-                      source.regionId())
-                  && !CanonicalGameplayCapacityOriginTransferRepository.pending(
-                      tx, source.tenantId(), source.gameInstanceId(), source.regionId()))
-                return null;
-              String intentDigest =
-                  digest(bytes("region-owner-transfer/v1/" + transferId + "/" + sourceDigest));
-              if (tx.execute(
-                      "INSERT INTO "
-                          + TRANSFER
-                          + " (transfer_id,tenant_id,game_instance_id,region_id,region_epoch,old_owner_id,old_owner_fence,old_lease_correlation,source_digest,intent_digest,state) VALUES (?,?,?,?,?,?,?,?,?,?,'FROZEN')",
-                      transferId,
-                      source.tenantId(),
-                      source.gameInstanceId(),
-                      source.regionId(),
-                      prior.regionEpoch(),
-                      prior.ownerInstanceId(),
-                      prior.executorFence().longValueExact(),
-                      prior.leaseTokenCorrelation(),
-                      sourceDigest,
-                      intentDigest)
-                  != 1) throw unavailable();
-              return transferId;
-            });
+        .transactionResult(configuration -> {
+          var tx = DSL.using(configuration);
+          requireOldOwner(tx, source, prior);
+          Record old =
+              tx.fetchOne(
+                  "SELECT transfer_id FROM " + TRANSFER + " WHERE old_owner_fence=?",
+                  prior.executorFence().longValueExact());
+          if (old != null) throw unavailable();
+          if (!exists(
+                  tx,
+                  "SELECT 1" + PENDING,
+                  source.tenantId(),
+                  source.gameInstanceId(),
+                  source.regionId())
+              && !CanonicalGameplayCapacityOriginTransferRepository.pending(
+                  tx, source.tenantId(), source.gameInstanceId(), source.regionId())) return null;
+          String intentDigest =
+              digest(bytes("region-owner-transfer/v1/" + transferId + "/" + sourceDigest));
+          if (tx.execute(
+                  "INSERT INTO "
+                      + TRANSFER
+                      + " (transfer_id,tenant_id,game_instance_id,region_id,region_epoch,old_owner_id,old_owner_fence,old_lease_correlation,source_digest,intent_digest,state) VALUES (?,?,?,?,?,?,?,?,?,?,'FROZEN')",
+                  transferId,
+                  source.tenantId(),
+                  source.gameInstanceId(),
+                  source.regionId(),
+                  prior.regionEpoch(),
+                  prior.ownerInstanceId(),
+                  prior.executorFence().longValueExact(),
+                  prior.leaseTokenCorrelation(),
+                  sourceDigest,
+                  intentDigest)
+              != 1) throw unavailable();
+          return transferId;
+        });
   }
 
   /**
@@ -435,22 +441,21 @@ final class CanonicalGameplayRegionOwnerTransferRepository
       String expectedSuccessorLeaseCorrelation) {
     noSql();
     return sql()
-        .transactionResult(
-            configuration -> {
-              var tx = DSL.using(configuration);
-              requireOldOwner(tx, source, prior);
-              Record candidate =
-                  tx.fetchOne(
-                      "SELECT transfer_id FROM " + TRANSFER + " WHERE old_owner_fence=?",
-                      prior.executorFence().longValueExact());
-              if (candidate == null) throw unavailable();
-              UUID transferId = candidate.get("transfer_id", UUID.class);
-              Record frozen = current(tx, transferId, true);
-              if (!matchesFrozenIntent(
-                  frozen, source, prior, expectedSuccessorOwner, expectedSuccessorLeaseCorrelation))
-                throw unavailable();
-              return transferId;
-            });
+        .transactionResult(configuration -> {
+          var tx = DSL.using(configuration);
+          requireOldOwner(tx, source, prior);
+          Record candidate =
+              tx.fetchOne(
+                  "SELECT transfer_id FROM " + TRANSFER + " WHERE old_owner_fence=?",
+                  prior.executorFence().longValueExact());
+          if (candidate == null) throw unavailable();
+          UUID transferId = candidate.get("transfer_id", UUID.class);
+          Record frozen = current(tx, transferId, true);
+          if (!matchesFrozenIntent(
+              frozen, source, prior, expectedSuccessorOwner, expectedSuccessorLeaseCorrelation))
+            throw unavailable();
+          return transferId;
+        });
   }
 
   /** Read-only fresh-entry guard: an existing frozen intent cannot be adopted by a new grant. */
@@ -459,20 +464,19 @@ final class CanonicalGameplayRegionOwnerTransferRepository
       CanonicalGameplayRegionRuntimeStatus prior) {
     noSql();
     return sql()
-        .transactionResult(
-            configuration -> {
-              var tx = DSL.using(configuration);
-              requireOldOwner(tx, source, prior);
-              Record candidate =
-                  tx.fetchOne(
-                      "SELECT transfer_id FROM " + TRANSFER + " WHERE old_owner_fence=?",
-                      prior.executorFence().longValueExact());
-              if (candidate == null) return false;
-              UUID transferId = candidate.get("transfer_id", UUID.class);
-              Record frozen = current(tx, transferId, true);
-              if (!matchesFrozenIntent(frozen, source, prior, null, null)) throw unavailable();
-              return true;
-            });
+        .transactionResult(configuration -> {
+          var tx = DSL.using(configuration);
+          requireOldOwner(tx, source, prior);
+          Record candidate =
+              tx.fetchOne(
+                  "SELECT transfer_id FROM " + TRANSFER + " WHERE old_owner_fence=?",
+                  prior.executorFence().longValueExact());
+          if (candidate == null) return false;
+          UUID transferId = candidate.get("transfer_id", UUID.class);
+          Record frozen = current(tx, transferId, true);
+          if (!matchesFrozenIntent(frozen, source, prior, null, null)) throw unavailable();
+          return true;
+        });
   }
 
   /** Allows the legacy exact-original continuation only while no successor has been reserved. */
@@ -482,17 +486,16 @@ final class CanonicalGameplayRegionOwnerTransferRepository
       CanonicalGameplayRegionRuntimeStatus prior) {
     noSql();
     sql()
-        .transaction(
-            configuration -> {
-              var tx = DSL.using(configuration);
-              requireOldOwner(tx, source, prior);
-              Record frozen = current(tx, transferId, true);
-              if (!matchesFrozenIntent(frozen, source, prior, null, null)
-                  || frozen.get("successor_owner_id", String.class) != null
-                  || frozen.get("successor_owner_fence", Long.class) != null
-                  || frozen.get("successor_lease_correlation", String.class) != null)
-                throw unavailable();
-            });
+        .transaction(configuration -> {
+          var tx = DSL.using(configuration);
+          requireOldOwner(tx, source, prior);
+          Record frozen = current(tx, transferId, true);
+          if (!matchesFrozenIntent(frozen, source, prior, null, null)
+              || frozen.get("successor_owner_id", String.class) != null
+              || frozen.get("successor_owner_fence", Long.class) != null
+              || frozen.get("successor_lease_correlation", String.class) != null)
+            throw unavailable();
+        });
   }
 
   /**
@@ -507,15 +510,14 @@ final class CanonicalGameplayRegionOwnerTransferRepository
       String expectedSuccessorLeaseCorrelation) {
     noSql();
     sql()
-        .transaction(
-            configuration -> {
-              var tx = DSL.using(configuration);
-              requireOldOwner(tx, source, prior);
-              Record frozen = current(tx, transferId, true);
-              if (!matchesFrozenIntent(
-                  frozen, source, prior, expectedSuccessorOwner, expectedSuccessorLeaseCorrelation))
-                throw unavailable();
-            });
+        .transaction(configuration -> {
+          var tx = DSL.using(configuration);
+          requireOldOwner(tx, source, prior);
+          Record frozen = current(tx, transferId, true);
+          if (!matchesFrozenIntent(
+              frozen, source, prior, expectedSuccessorOwner, expectedSuccessorLeaseCorrelation))
+            throw unavailable();
+        });
   }
 
   private static boolean matchesFrozenIntent(
@@ -1432,7 +1434,10 @@ final class CanonicalGameplayRegionOwnerTransferRepository
   }
 
   private Item loadItem(
-      DSLContext tx, Record transfer, long ordinal, String executionDigest,
+      DSLContext tx,
+      Record transfer,
+      long ordinal,
+      String executionDigest,
       CanonicalGameplayTenantGameplayTagRepository sourceTags) {
     UUID transferId = transfer.get("transfer_id", UUID.class);
     Record row =
@@ -1538,6 +1543,10 @@ final class CanonicalGameplayRegionOwnerTransferRepository
 
   static Record current(DSLContext tx, UUID id, boolean lock) {
     if (lock) CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(tx);
+    return readCurrentTransfer(tx, id, lock);
+  }
+
+  private static Record readCurrentTransfer(DSLContext tx, UUID id, boolean lock) {
     Record row =
         tx.fetchOne(
             CURRENT_PROJECTION

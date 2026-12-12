@@ -1742,14 +1742,11 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
     }
     final byte[][] exactKeys = commandKeys;
     final byte[][] exactArguments = arguments.toArray(byte[][]::new);
-    return awaitCommand(
-        () ->
-            submit.apply(
-                () -> {
-                  if (cutoff.isExpiredIncludingWallCutoff(clock)) throw unavailable();
-                  return commands.evalsha(
-                      sha, ScriptOutputType.INTEGER, exactKeys, exactArguments);
-                }));
+    return awaitCommand(() ->
+        submit.apply(() -> {
+          if (cutoff.isExpiredIncludingWallCutoff(clock)) throw unavailable();
+          return commands.evalsha(sha, ScriptOutputType.INTEGER, exactKeys, exactArguments);
+        }));
   }
 
   private void closeScopedConnection(StatefulRedisConnection<byte[], byte[]> connection) {

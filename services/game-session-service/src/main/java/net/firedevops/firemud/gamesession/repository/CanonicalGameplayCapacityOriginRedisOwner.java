@@ -76,20 +76,19 @@ final class CanonicalGameplayCapacityOriginRedisOwner {
       }
       if (!localSha.equals(sha)) throw unavailable();
       Long result =
-          await(
-              () ->
-                  commands.evalsha(
-                      sha,
-                      ScriptOutputType.INTEGER,
-                      new byte[][] {bytes(origin.redisKey())},
-                      bytes(action.name()),
-                      bytes(origin.digest()),
-                      bytes(oldOwner),
-                      bytes(Long.toString(oldFence)),
-                      bytes(newOwner),
-                      bytes(Long.toString(newFence)),
-                      bytes(expectedState.name()),
-                      bytes(Long.toString(absoluteDeadlineMillis))));
+          await(() ->
+              commands.evalsha(
+                  sha,
+                  ScriptOutputType.INTEGER,
+                  new byte[][] {bytes(origin.redisKey())},
+                  bytes(action.name()),
+                  bytes(origin.digest()),
+                  bytes(oldOwner),
+                  bytes(Long.toString(oldFence)),
+                  bytes(newOwner),
+                  bytes(Long.toString(newFence)),
+                  bytes(expectedState.name()),
+                  bytes(Long.toString(absoluteDeadlineMillis))));
       if (result == null || (result != 1L && result != 2L)) throw unavailable();
       return readPersistentMarker(commands, origin, newOwner, newFence, expectedState);
     } catch (RuntimeException | Error failure) {

@@ -882,12 +882,21 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
       net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request
           capacityRequest) {
-    var result = coordinator(inventoryDsl, account, jwks, capacityClient, CLOCK)
-        .completeOriginalNew(
-            decision, originalLoginJwt, regionInstallation, 120_000L, deadline, capacityRequest);
+    var result =
+        coordinator(inventoryDsl, account, jwks, capacityClient, CLOCK)
+            .completeOriginalNew(
+                decision,
+                originalLoginJwt,
+                regionInstallation,
+                120_000L,
+                deadline,
+                capacityRequest);
     return new Receipt(
-        result.transitionId(), result.admissionAtMillis(), result.continuityExpiresAtMillis(),
-        result.canonicalSessionDurationMillis(), result.finalSessionSha256());
+        result.transitionId(),
+        result.admissionAtMillis(),
+        result.continuityExpiresAtMillis(),
+        result.canonicalSessionDurationMillis(),
+        result.finalSessionSha256());
   }
 
   private CanonicalGameplayOriginalNewFinalAdmissionCoordinator coordinator(
@@ -1092,10 +1101,9 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     administration
         .sync()
         .hgetall(ascii(key))
-        .forEach(
-            (k, v) ->
-                result.put(
-                    new String(k, StandardCharsets.UTF_8), new String(v, StandardCharsets.UTF_8)));
+        .forEach((k, v) ->
+            result.put(
+                new String(k, StandardCharsets.UTF_8), new String(v, StandardCharsets.UTF_8)));
     result.put("pttl", Long.toString(administration.sync().pttl(ascii(key))));
     return result;
   }
