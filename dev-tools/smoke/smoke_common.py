@@ -42,9 +42,6 @@ PLAINTEXT_TELNET_HOST_ERROR = "tls_enabled=False requires a localhost-equivalent
 WORLD_DISCOVERY_ROW = re.compile(
     r"^\s*\S(?:.*?\S)?\s+\(([^()\r\n]+)\)\s*$"
 )
-CANONICAL_WORLD_DISCOVERY_ROW = re.compile(
-    r"^\s*([a-z0-9]+(?:-[a-z0-9]+)*)/([a-z0-9]+(?:-[a-z0-9]+)*)\s*$"
-)
 WORLD_DISCOVERY_POLL_INTERVAL_SECONDS = 0.5
 RETRYABLE_UPSTREAM_FAILURE_PREFIXES = ("ERROR UPSTREAM_FAILURE", "ERROR UNAVAILABLE")
 DISCOVERY_RETRYABLE_UPSTREAM_PREFIXES = (
@@ -223,23 +220,17 @@ def worlds_response_contains_selector(response, selector):
     if not isinstance(selector, str) or not selector.strip():
         raise ValueError("World discovery selector must be a non-empty string")
     normalized_selector = selector.strip().casefold()
-    matches = 0
+    slugs = []
     for line in response.splitlines():
         match = WORLD_DISCOVERY_ROW.fullmatch(line)
         if match is not None:
-            matches += match.group(1).strip().casefold() == normalized_selector
-            continue
-        canonical = CANONICAL_WORLD_DISCOVERY_ROW.fullmatch(line)
-        if canonical is not None:
-            tenant, world = canonical.groups()
-            # The canonical menu accepts the exact tenant/world or a unique tenant alias.
-            matches += normalized_selector == f"{tenant}/{world}" or (
-                not normalized_selector.isdecimal() and normalized_selector == tenant
-            )
+            slugs.append(match.group(1).strip().casefold())
 
-    if matches > 1:
+    matches = [slug for slug in slugs if slug == normalized_selector]
+
+    if len(matches) > 1:
         raise ProbeOperationalFailure(f"Configured smoke world selector {selector!r} appears ambiguously in WORLDS")
-    return matches == 1
+    return len(matches) == 1
 
 
 def wait_for_world_discovery(selector, expected_substrings, timeout_seconds, execute_worlds):
@@ -396,17 +387,26 @@ def login_play_look_steps(
     ]
 
 
+def authenticated_telnet_login_steps(username, password, world, login_expect):
+    """Telnet steps the authenticated Gateway path supports before canonical admission.
+
+    Telnet WORLDS/REALMS/JOIN/PLAY/LOOK is deferred until the canonical admission chain
+    (realm catalog, initial admission, final binding) has a runtime owner; WebSocket keeps
+    the LOGIN -> PLAY -> LOOK proof. Until then Telnet PLAY must stay fail-closed.
+    """
+    return [
+        (f"LOGIN {username} {password}", [login_expect], "LOGIN"),
+        (f"PLAY {world}", ["ERROR ADMISSION_UNAVAILABLE"], "PLAY"),
+    ]
+
+
 def canonical_fixture_play_steps(
-    username, password, world, worlds_expect, login_expect, play_expect, look_expect, *,
-    startup_discovery_timeout,
+    username, password, world, worlds_expect, login_expect, play_expect, look_expect
 ):
     """Run the canonical fixture lobby, PLAY, and LOOK on one live connection."""
-    discovery = ("WORLDS", [worlds_expect], "WORLDS")
-    # Check startup convergence before LOGIN, which starts new custody and clears that menu.
     return [
-        (*discovery, startup_discovery_timeout),
         (f"LOGIN {username} {password}", [login_expect], "LOGIN"),
-        discovery,
+        ("WORLDS", [worlds_expect], "WORLDS"),
         (f"REALMS {world}", ["OK REALMS"], "REALMS"),
         (f"JOIN {world}", ["OK JOIN"], "JOIN"),
         (f"PLAY {world}", [play_expect], "PLAY", 30),
@@ -732,7 +732,6 @@ def run_telnet_command_plan(
     default_drain_timeout=0.25,
     step_results=None,
     discovery_selector=None,
-    retry_login_unavailable=False,
 ):
     responses = []
 
@@ -746,9 +745,7 @@ def run_telnet_command_plan(
             timeout_seconds if timeout is None else timeout,
             play_drain_timeout if label == "PLAY" else default_drain_timeout,
             step_results,
-            retry_upstream_failure=(
-                discovery_selector is None or (retry_login_unavailable and label == "LOGIN")
-            ),
+            retry_upstream_failure=discovery_selector is None,
         )
 
     def send_discovery_worlds(command, expected, label, remaining):
@@ -765,11 +762,11 @@ def run_telnet_command_plan(
             retryable_upstream_prefixes=DISCOVERY_RETRYABLE_UPSTREAM_PREFIXES,
         )
 
-    def precondition(_line, expected_substrings, _label, timeout):
+    def precondition(_line, expected_substrings, _label, _timeout):
         return wait_for_world_discovery(
             discovery_selector,
             expected_substrings,
-            timeout_seconds if timeout is None else timeout,
+            timeout_seconds,
             send_discovery_worlds,
         )
 
@@ -836,7 +833,6 @@ def run_telnet_smoke_session(
     tls_server_hostname=None,
     tls_ca_file=None,
     discovery_selector=None,
-    retry_login_unavailable=False,
 ):
     return run_transport_session(
         open_session
@@ -858,7 +854,6 @@ def run_telnet_smoke_session(
             default_drain_timeout=default_drain_timeout,
             step_results=step_results,
             discovery_selector=discovery_selector,
-            retry_login_unavailable=retry_login_unavailable,
         ),
         f"Telnet session {host}:{port}",
         retry_window_seconds=retry_window_seconds,
@@ -993,11 +988,11 @@ def run_websocket_command_plan(ws, steps, timeout_seconds, step_results=None, di
             retryable_upstream_prefixes=DISCOVERY_RETRYABLE_UPSTREAM_PREFIXES,
         )
 
-    def precondition(_line, expected_substrings, _label, timeout):
+    def precondition(_line, expected_substrings, _label, _timeout):
         return wait_for_world_discovery(
             discovery_selector,
             expected_substrings,
-            timeout_seconds if timeout is None else timeout,
+            timeout_seconds,
             send_discovery_worlds,
         )
 
