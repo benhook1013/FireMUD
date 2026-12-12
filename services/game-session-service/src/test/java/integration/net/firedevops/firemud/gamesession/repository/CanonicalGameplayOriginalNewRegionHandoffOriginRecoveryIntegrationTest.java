@@ -312,7 +312,12 @@ class CanonicalGameplayOriginalNewRegionHandoffOriginRecoveryIntegrationTest
         org.junit.jupiter.api.Assertions.assertThrows(
             CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed.class,
             () -> successor.resumeFrozenTransfer(interrupted, deadline()));
-    assertThat(interruptConfirmation).isFalse();
+    var completionCause = lostCompletion.getCause();
+    assertThat(interruptConfirmation)
+        .as(
+            "completion observer reached; cause type: %s",
+            completionCause == null ? "none" : completionCause.getClass().getSimpleName())
+        .isFalse();
     var completed = fixture.dsl().fetchSingle("SELECT * FROM game_session_region_owner_transfer");
     assertThat(completed.get("transfer_id", UUID.class)).isEqualTo(transferId);
     assertThat(completed.get("intent_digest", String.class))
