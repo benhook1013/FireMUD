@@ -286,9 +286,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       throws Exception {
     try (Session session = session()) {
       session.enableOriginReceiving();
-      session.gs.prepareReceivingOrigin(session.capacityRequest);
-      var permit = session.beginOriginObservation(CLOCK);
-      var denied = session.capacityOwner.resolveOrigin(session.capacityRequest, GS, true);
+      var request = session.prepareReceivingOriginWithRetainedQuotaDenial();
+      var permit = session.beginOriginObservation(request, CLOCK);
+      var denied = session.capacityOwner.resolveOrigin(request, GS, true);
       var start = new java.util.concurrent.CountDownLatch(1);
       try (var executor = java.util.concurrent.Executors.newFixedThreadPool(2)) {
         var callback =
@@ -316,7 +316,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         assertThat(image.get("recovery_observations")).isEqualTo(1);
         assertThat((Long) image.get("custody_owner_fence")).isGreaterThan(permit.custodyFence());
         if (received) assertThat(image.get("state")).isEqualTo("DENIED");
-        var successor = session.beginOriginObservation(CLOCK);
+        var successor = session.beginOriginObservation(request, CLOCK);
         assertThat(successor.ordinal()).isEqualTo(2);
         session.deliverOriginResolution(denied, successor, CLOCK);
         assertThat(session.gs.originPhysicalImage())
@@ -448,15 +448,15 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       throws Exception {
     try (Session session = session()) {
       session.enableOriginReceiving();
-      session.gs.prepareReceivingOrigin(session.capacityRequest);
-      var permit = session.beginOriginObservation(CLOCK);
-      var denied = session.capacityOwner.resolveOrigin(session.capacityRequest, GS, true);
+      var request = session.prepareReceivingOriginWithRetainedQuotaDenial();
+      var permit = session.beginOriginObservation(request, CLOCK);
+      var denied = session.capacityOwner.resolveOrigin(request, GS, true);
       assertThat(denied.status().name()).isEqualTo("NO_ACCEPT_RETAINED");
       session.deliverOriginResolution(denied, permit, CLOCK);
       assertThat(session.gs.originPhysicalImage())
           .containsEntry("state", "DENIED")
           .containsEntry("pttl", "-1");
-      assertThatThrownBy(() -> session.capacityOwner.commit(session.capacityRequest, GS))
+      assertThatThrownBy(() -> session.capacityOwner.commit(request, GS))
           .isInstanceOf(RuntimeException.class);
       assertThat(
               session.dsl.fetchCount(
@@ -476,9 +476,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   void actualOriginHandoffPreservesBudgetAndRefusesStillLiveOldCustodyCallback() throws Exception {
     try (Session session = session()) {
       session.enableOriginReceiving();
-      session.gs.prepareReceivingOrigin(session.capacityRequest);
-      var permit = session.beginOriginObservation(CLOCK);
-      var denied = session.capacityOwner.resolveOrigin(session.capacityRequest, GS, true);
+      var request = session.prepareReceivingOriginWithRetainedQuotaDenial();
+      var permit = session.beginOriginObservation(request, CLOCK);
+      var denied = session.capacityOwner.resolveOrigin(request, GS, true);
       var before = session.gs.originBudgetImage();
       session.gs.handoffReceivingOrigin();
       var moved = session.gs.originBudgetImage();
@@ -498,7 +498,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           .isInstanceOf(StatusRuntimeException.class);
       assertThat(session.gs.originBudgetImage()).isEqualTo(moved);
       assertThat(session.gs.originPhysicalImage()).isEqualTo(physical);
-      var successor = session.beginOriginObservation(CLOCK);
+      var successor = session.beginOriginObservation(request, CLOCK);
       assertThat(successor.ordinal()).isEqualTo(2);
       session.deliverOriginResolution(denied, successor, CLOCK);
       assertThat(session.gs.originPhysicalImage()).containsEntry("state", "DENIED");
@@ -530,11 +530,11 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   void completedOriginHandoffRecoversAfterTheSuccessorClaimsAnOpenOrigin() throws Exception {
     try (Session session = session()) {
       session.enableOriginReceiving();
-      session.gs.prepareReceivingOrigin(session.capacityRequest);
-      var denied = session.capacityOwner.resolveOrigin(session.capacityRequest, GS, true);
+      var request = session.prepareReceivingOriginWithRetainedQuotaDenial();
+      var denied = session.capacityOwner.resolveOrigin(request, GS, true);
       session.gs.handoffReceivingOriginAfterLostConfirmation(
           () -> {
-            var permit = session.beginOriginObservation(CLOCK);
+            var permit = session.beginOriginObservation(request, CLOCK);
             session.deliverOriginResolution(denied, permit, CLOCK);
             assertThat(session.gs.originPhysicalImage()).containsEntry("state", "DENIED");
             return null;
@@ -2850,15 +2850,32 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
 
     private net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation.Permit
         beginOriginObservation(Clock clock) throws Exception {
+      return beginOriginObservation(capacityRequest, clock);
+    }
+
+    private TenantCapacityAdmission.Request prepareReceivingOriginWithRetainedQuotaDenial() {
+      var request = retainControlledEvaluation(true, "0");
+      gs.prepareReceivingOrigin(request);
+      var refusal =
+          assertThrows(
+              CapacityRefusedException.class,
+              () -> capacityClient.commit(request, CLOCK.millis() + 5_000L));
+      assertExactAccountQuotaDenial(this, request, refusal);
+      return request;
+    }
+
+    private net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation.Permit
+        beginOriginObservation(TenantCapacityAdmission.Request request, Clock clock)
+            throws Exception {
       var receiver = gs.originReceiver(clock);
       return OriginReceivingMtlsTestBridge.call(
           pki.keyManagerFactory(pki.identity("gs")),
           pki.trustManagerFactory(),
           pki.keyManagerFactory(pki.identity("account-client")),
           net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest.preimage(
-              capacityRequest),
+              request),
           headers ->
-              receiver.beginObservation(capacityRequest, clock.instant().plusSeconds(5), headers));
+              receiver.beginObservation(request, clock.instant().plusSeconds(5), headers));
     }
 
     private void deliverOriginResolution(
