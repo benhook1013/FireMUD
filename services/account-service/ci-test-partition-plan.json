@@ -1,0 +1,1715 @@
+{
+  "schema_version": 2,
+  "atomicity": "Each test-task/suite appears once per option. Nested suites share their enclosing class partition. Whole classes, all methods and lifecycle cycles retained.",
+  "services": {
+    "account-service": {
+      "partition_count": 4,
+      "tasks": {
+        "integrationTest": {
+          "classes": {
+            "integration.net.firedevops.firemud.accountservice.AccountLoggingTestClasspathIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 0.01
+            },
+            "integration.net.firedevops.firemud.accountservice.PasswordResetAuthorityProducerPostgresIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 6.2495
+            },
+            "integration.net.firedevops.firemud.accountservice.authordraft.AccountControlUiSourceGuardPostgresIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 37.397
+            },
+            "integration.net.firedevops.firemud.accountservice.authordraft.AccountDraftCommitOrderReadPostgresIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 18.1925
+            },
+            "integration.net.firedevops.firemud.accountservice.hostedterms.HostedTermsDisclosureHandoffPostgresIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 26.3855
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountAuthEvidenceBundlePersistenceIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 9.74
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountAuthorityCurrentnessIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 2.4895
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidencePersistenceIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 21.757
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountCanonicalJoinScopePersistenceIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 32.3815
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountControlUiCommittedIssuanceRepositoryIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 11.813
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountCurrentLifecycleRealmGrantReadPostgresIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 29.189
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountDemoTenantEntitlementPersistenceIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 8.347
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 39.931
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountFirstJoinAuthorityStorageIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 12.3955
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuancePersistenceIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 62.02
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationResponseEnvelopePersistenceIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 4.7235
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationResponseRecoveryPersistenceIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 5.5165
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountInitialTenantBillingOwnerRepositoryPostgresIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 22.091
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountJwtJwksPublicationPersistenceIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 5.333
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountJwtSignerStoragePostgresIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 22.351
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountJwtValidatorInventoryPersistenceIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 5.4875
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountLifecycleBoundRealmGrantPostgresIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 16.1265
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountPlatformRestrictionOperationPostgresIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 23.698
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountPostgresIntegrationFixtureTest": {
+              "partition": 3,
+              "weight_seconds": 0.0105
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountSecuritySourceOwnerGuardPostgresIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 3.479
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountSourceCurrentnessForwardMigrationsPostgresIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 36.7015
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountStartSessionActivationProtectionPostgresIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 74.2505
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountStartSessionAdmissionProtectionPostgresIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 43.803
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountStartSessionOperatorAuthorizationRepositoryIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 51.2025
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountStartSessionWorldOriginalAttemptEvidencePostgresIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 15.6225
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountStartSessionWorldParticipationPostgresIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 24.555
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountTenantAuthoritySourceSelectionPostgresIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 18.5885
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountTenantCapacityIncrementalConservationPostgresIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 25.553
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountTenantCapacityMigrationPostgresIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 39.0915
+            },
+            "integration.net.firedevops.firemud.accountservice.repository.AccountTenantCapacityWriteFreshnessPostgresIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 23.993
+            },
+            "integration.net.firedevops.firemud.accountservice.service.AccountActorStagingEligibilityPostgresIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 3.9135
+            },
+            "integration.net.firedevops.firemud.accountservice.service.AccountCanonicalFirstJoinEventIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 20.7795
+            },
+            "integration.net.firedevops.firemud.accountservice.service.AccountPaidCanonicalFirstJoinPostgresIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 39.4925
+            },
+            "integration.net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationRedisIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 62.477
+            },
+            "integration.net.firedevops.firemud.accountservice.service.session.AccountGameplayPrimaryCredentialVerifierPostgresIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 37.728
+            },
+            "integration.net.firedevops.firemud.accountservice.service.session.AccountGlobalControlUiScopePostgresIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 4.702
+            },
+            "integration.net.firedevops.firemud.accountservice.service.session.AccountSecurityStateOperationPostgresIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 57.7845
+            },
+            "integration.net.firedevops.firemud.accountservice.service.session.AccountSelectedOwnerIntakeSourceReservationPostgresIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 3.413
+            },
+            "net.firedevops.firemud.accountservice.AccountApplicationIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 30.764
+            },
+            "net.firedevops.firemud.accountservice.AccountRuntimeEntitlementNoWriteIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 33.3445
+            },
+            "net.firedevops.firemud.accountservice.BootstrapCharacterUuidEntityCompositionIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 49.1845
+            },
+            "net.firedevops.firemud.accountservice.hostedterms.HostedTermsEnvironmentBindingFencePostgresIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 19.134
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountBillingCustomerDispatchPostgresIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 17.854
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountBillingPrerequisitesPostgresIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 11.3845
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountCanonicalRuntimeMembershipSnapshotPostgresIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 17.92
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountFreshEnrollmentPostgresIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 37.296
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountGameSessionDefinitiveAbortCompositionIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 300.7075
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountGameSessionNeverAdmittedAbortCompositionIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 418.6905
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 678.244
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 223.2705
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionProtectedEntryPrototypeIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 127.7535
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionDispatchClockPostgresIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 10.0465
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionDispatchPostgresIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 274.8325
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecyclePostgresIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 639.3755
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 173.587
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountPlayerAdmissionCommittedLoginCompositionIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 15.538
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountRedisContainerStartupRecoveryIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 1.995
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountRepositoryIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 83.6785
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountSubscriptionIntentPostgresIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 51.0995
+            },
+            "net.firedevops.firemud.accountservice.repository.ApprovedLegacyTenantAssociationIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 3.983
+            },
+            "net.firedevops.firemud.accountservice.repository.CredentialCleanupRepositoryIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 3.718
+            },
+            "net.firedevops.firemud.accountservice.repository.RetainedSubscriptionEvidencePostgresIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 7.545
+            },
+            "net.firedevops.firemud.accountservice.repository.StripeWebhookIntakePostgresIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 32.3525
+            },
+            "net.firedevops.firemud.accountservice.service.AccountBillingPrerequisiteConfirmationPostgresIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 22.908
+            },
+            "net.firedevops.firemud.accountservice.service.AccountPaymentInstrumentAttachmentPostgresIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 6.608
+            },
+            "net.firedevops.firemud.accountservice.service.AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 121.304
+            },
+            "net.firedevops.firemud.accountservice.service.AccountPublicBootstrapDemoWorldsOwnerPostgresIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 41.788
+            },
+            "net.firedevops.firemud.accountservice.service.AccountTenantOperationEntitlementOwnerPostgresIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 16.4485
+            },
+            "net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseRedisIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 2.953
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountCheckoutRegisteredReceivingPostgresIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 62.084
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountControlUiIssuancePostgresIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 29.733
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountControlUiOwnerWorkflowPostgresIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 14.1845
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountControlUiPositiveOwnerPostgresIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 58.177
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountControlUiPrimaryAuthenticationPostgresIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 19.364
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryRedisIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 6.6675
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountGameLogicIntakeAuthorizationPostgresIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 50.5495
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountGlobalControlUiIssuancePostgresIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 20.164
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 71.165
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountHostingSubscriptionTerminalResolutionCompositionPostgresIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 54.233
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessStoragePostgresIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 92.8655
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountOriginalDraftOrderPostgresIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 116.1025
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountPublicJwksReadRegistrationMtlsIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 10.936
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountPublicJwksWriterWindowPostgresIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 41.7355
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountPublicationAuthorizationMtlsPostgresIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 95.0975
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountPublicationAuthorizationPostgresIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 91.452
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationPostgresIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 19.5765
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 202.153
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountStartSessionAdmissionProtectionAcquisitionPostgresIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 15.295
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountStartSessionAdmissionProtectionRepositoryPostgresIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 8.5185
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountStartSessionAuthorityCapturePostgresIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 2.942
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountStartSessionWorldParticipationPostgresIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 16.8545
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountTenantCreationAdmissionPostgresIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 16.672
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountTenantCreationAdmissionRedisIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 9.3415
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountTenantCreationCompletionPostgresIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 172.6555
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountTenantCreationSourceOrderPostgresIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 19.3765
+            }
+          },
+          "unknown_class_estimated_weight_seconds": 26.837
+        },
+        "test": {
+          "classes": {
+            "net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthorityTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 3
+            },
+            "net.firedevops.firemud.accountservice.authordraft.AccountControlUiAuthorityTest": {
+              "partition": 2,
+              "weight_seconds": 2.157
+            },
+            "net.firedevops.firemud.accountservice.client.AccountBootstrapRosterReadClientMtlsTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 1
+            },
+            "net.firedevops.firemud.accountservice.client.AccountOriginalNewFinalAdmissionGrpcReadClientTest": {
+              "partition": 4,
+              "weight_seconds": 0.06
+            },
+            "net.firedevops.firemud.accountservice.client.AccountOriginalNewFinalAdmissionReadClientTest": {
+              "partition": 4,
+              "weight_seconds": 0.156
+            },
+            "net.firedevops.firemud.accountservice.client.CanonicalGameplayAdmissionDecisionReadClientMtlsTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 1
+            },
+            "net.firedevops.firemud.accountservice.client.CanonicalGameplayAdmissionDecisionReadClientTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.client.EntityManagementClientTest": {
+              "partition": 2,
+              "weight_seconds": 1.554
+            },
+            "net.firedevops.firemud.accountservice.client.GameDesignAuthorizedTenantCreationClientTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.client.GameDesignFreshTenantIdentityClientTest": {
+              "partition": 4,
+              "weight_seconds": 1.454
+            },
+            "net.firedevops.firemud.accountservice.client.GameDesignOriginalTenantCreationOutcomeClientTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.client.GameSessionClientTest": {
+              "partition": 2,
+              "weight_seconds": 0.429
+            },
+            "net.firedevops.firemud.accountservice.client.LoggingAdminClientTest": {
+              "partition": 2,
+              "weight_seconds": 0.208
+            },
+            "net.firedevops.firemud.accountservice.client.OwnerApprovedAccountTenantAssociationTest": {
+              "partition": 2,
+              "weight_seconds": 0.007
+            },
+            "net.firedevops.firemud.accountservice.client.StartSessionReservationEvidenceClientTest": {
+              "partition": 4,
+              "weight_seconds": 15.969
+            },
+            "net.firedevops.firemud.accountservice.client.StripeBillingCustomerProvisionerTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.client.StripeBillingPrerequisiteObserverTest": {
+              "partition": 3,
+              "weight_seconds": 0.719
+            },
+            "net.firedevops.firemud.accountservice.client.StripeClientTest": {
+              "partition": 4,
+              "weight_seconds": 0.002
+            },
+            "net.firedevops.firemud.accountservice.client.StripeFirstInvoiceHttpClientTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 1
+            },
+            "net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClientTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserverTest": {
+              "partition": 1,
+              "weight_seconds": 0.465
+            },
+            "net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionProvisionerTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifierTest": {
+              "partition": 2,
+              "weight_seconds": 0.081
+            },
+            "net.firedevops.firemud.accountservice.client.StripeVerifiedPaymentIntentTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.config.AccountCheckoutReceivingConfigurationTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.config.AccountCredentialAbuseConfigurationTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.config.AccountGameplayLoginProtectedSourcesConfigurationTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.config.AccountGameplayLoginSourceConfigurationTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 1
+            },
+            "net.firedevops.firemud.accountservice.config.AccountJwtJwksApiTransportTest": {
+              "partition": 4,
+              "weight_seconds": 2.659
+            },
+            "net.firedevops.firemud.accountservice.config.AccountJwtReadinessProbeOwnerWorkloadGuardTest": {
+              "partition": 2,
+              "weight_seconds": 0.036
+            },
+            "net.firedevops.firemud.accountservice.config.AccountJwtReadinessTrustBindingTest": {
+              "partition": 4,
+              "weight_seconds": 0.2
+            },
+            "net.firedevops.firemud.accountservice.config.AccountJwtSignerMaterializerTrustBindingTest": {
+              "partition": 3,
+              "weight_seconds": 0.025
+            },
+            "net.firedevops.firemud.accountservice.config.AccountJwtValidatorInventoryBindingTest": {
+              "partition": 3,
+              "weight_seconds": 0.144
+            },
+            "net.firedevops.firemud.accountservice.config.AccountJwtValidatorInventorySourceTest": {
+              "partition": 2,
+              "weight_seconds": 0.867
+            },
+            "net.firedevops.firemud.accountservice.config.AccountPublicJwksReadWorkloadGuardTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.config.AccountPublicJwksSourceConfigurationTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.config.AuthConfigTest": {
+              "partition": 1,
+              "weight_seconds": 0.688
+            },
+            "net.firedevops.firemud.accountservice.controller.AccountControllerTest": {
+              "partition": 4,
+              "weight_seconds": 5.612
+            },
+            "net.firedevops.firemud.accountservice.controller.AccountHostingFirstInvoiceControllerTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.controller.AccountHostingFirstInvoiceWebhookControllerTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.controller.AuthControllerTest": {
+              "partition": 2,
+              "weight_seconds": 4.867
+            },
+            "net.firedevops.firemud.accountservice.controller.AuthenticationExceptionHandlerTest": {
+              "partition": 3,
+              "weight_seconds": 0.013
+            },
+            "net.firedevops.firemud.accountservice.controller.InternalRuntimeControllerTest": {
+              "partition": 2,
+              "weight_seconds": 1.288
+            },
+            "net.firedevops.firemud.accountservice.controller.JwksControllerTest": {
+              "partition": 1,
+              "weight_seconds": 0.003
+            },
+            "net.firedevops.firemud.accountservice.controller.PingControllerTest": {
+              "partition": 1,
+              "weight_seconds": 1.059
+            },
+            "net.firedevops.firemud.accountservice.controller.ProfileControllerTest": {
+              "partition": 2,
+              "weight_seconds": 1.751
+            },
+            "net.firedevops.firemud.accountservice.controller.PublicBootstrapRoutesProdProfileTest": {
+              "partition": 3,
+              "weight_seconds": 1.165
+            },
+            "net.firedevops.firemud.accountservice.controller.RemovedExternalAccountRouteHttpTest": {
+              "partition": 3,
+              "weight_seconds": 3.37
+            },
+            "net.firedevops.firemud.accountservice.data.TestDataSeederTest": {
+              "partition": 4,
+              "weight_seconds": 1.147
+            },
+            "net.firedevops.firemud.accountservice.dto.AccountJoinDigestTest": {
+              "partition": 2,
+              "weight_seconds": 0.013
+            },
+            "net.firedevops.firemud.accountservice.dto.AuthenticationResultTest": {
+              "partition": 3,
+              "weight_seconds": 0.051
+            },
+            "net.firedevops.firemud.accountservice.entity.AccountIdentityProvenanceTest": {
+              "partition": 3,
+              "weight_seconds": 0.006
+            },
+            "net.firedevops.firemud.accountservice.entity.AccountLoginAuthModesTest": {
+              "partition": 4,
+              "weight_seconds": 0.003
+            },
+            "net.firedevops.firemud.accountservice.hostedterms.HostedTermsDisclosureHandoffWorldParticipationTest": {
+              "partition": 4,
+              "weight_seconds": 1.737
+            },
+            "net.firedevops.firemud.accountservice.mapper.AccountMapperTest": {
+              "partition": 3,
+              "weight_seconds": 0.011
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountAuditOutboxRepositoryTest": {
+              "partition": 2,
+              "weight_seconds": 1.122
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepositoryTest": {
+              "partition": 2,
+              "weight_seconds": 1.471
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountAuthorityOutboxRepositoryTest": {
+              "partition": 2,
+              "weight_seconds": 0.041
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountBillingCustomerRepositoryTest": {
+              "partition": 4,
+              "weight_seconds": 0.007
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountFreshEnrollmentProtectedPublicationSourceTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionLeaseOwnerTest": {
+              "partition": 4,
+              "weight_seconds": 0.274
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionLeaseRepositoryTest": {
+              "partition": 1,
+              "weight_seconds": 0.173
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionOriginalAckReceiptCommitExecutorTest": {
+              "partition": 3,
+              "weight_seconds": 1.877
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionOriginalAckReceiptRepositoryTest": {
+              "partition": 4,
+              "weight_seconds": 0.161
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionOriginalCommitExecutorTest": {
+              "partition": 3,
+              "weight_seconds": 0.168
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountGameplayCredentialRequestBindingTest": {
+              "partition": 1,
+              "weight_seconds": 0.005
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationPendingIdentityTest": {
+              "partition": 1,
+              "weight_seconds": 0.004
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountHostingBillingPolicyRepositoryTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountHostingBillingStreamReadTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepositoryTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountHostingPlanCatalogTest": {
+              "partition": 3,
+              "weight_seconds": 0.014
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecyclePolicyTest": {
+              "partition": 2,
+              "weight_seconds": 0.166
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepositoryTest": {
+              "partition": 2,
+              "weight_seconds": 0.018
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountInitialTenantBillingOwnerRepositoryTest": {
+              "partition": 1,
+              "weight_seconds": 0.02
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountJwtJwksPublicationRepositoryTest": {
+              "partition": 2,
+              "weight_seconds": 0.137
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountJwtReadinessProbeRepositoryTest": {
+              "partition": 1,
+              "weight_seconds": 0.088
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountJwtSignerDesiredStateRepositoryTest": {
+              "partition": 4,
+              "weight_seconds": 2.159
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountJwtValidatorInventoryRepositoryTest": {
+              "partition": 3,
+              "weight_seconds": 0.077
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountMembershipPairAuthorityRepositoryTest": {
+              "partition": 2,
+              "weight_seconds": 0.028
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountOriginalNewBoundGameplayCredentialOwnerTest": {
+              "partition": 1,
+              "weight_seconds": 0.449
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountPasswordResetOperationRepositoryTest": {
+              "partition": 2,
+              "weight_seconds": 0.007
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountPaymentInstrumentRepositoryTest": {
+              "partition": 1,
+              "weight_seconds": 0.009
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountStartSessionWorldOriginalAttemptEvidenceRepositoryTest": {
+              "partition": 2,
+              "weight_seconds": 0.103
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountStartSessionWorldParticipationRepositoryTest": {
+              "partition": 3,
+              "weight_seconds": 0.779
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountSubscriptionCreateDigestTest": {
+              "partition": 4,
+              "weight_seconds": 0.005
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountSubscriptionIntentRepositoryTest": {
+              "partition": 2,
+              "weight_seconds": 0.01
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountTenantAuthorityHostingEventTest": {
+              "partition": 3,
+              "weight_seconds": 0.938
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountTenantAuthoritySourceSelectionTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountTenantMembershipRepositoryTest": {
+              "partition": 2,
+              "weight_seconds": 0.361
+            },
+            "net.firedevops.firemud.accountservice.repository.AccountTenantMembershipRoleSnapshotRepositoryTest": {
+              "partition": 1,
+              "weight_seconds": 0.006
+            },
+            "net.firedevops.firemud.accountservice.repository.FreshTenantIdentityAssociationRepositoryTest": {
+              "partition": 1,
+              "weight_seconds": 0.009
+            },
+            "net.firedevops.firemud.accountservice.security.AccountCheckoutHttpAuthInterceptorTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.security.AccountJwtSignerMaterializerTlsInterceptorTest": {
+              "partition": 1,
+              "weight_seconds": 0.314
+            },
+            "net.firedevops.firemud.accountservice.security.AccountJwtSignerMaterializerTlsTransportTest": {
+              "partition": 2,
+              "weight_seconds": 2.758
+            },
+            "net.firedevops.firemud.accountservice.security.AccountPlayerAdmissionEntitlementWorkloadGuardTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.security.AccountTenantCapacityWorkloadGuardTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.security.AccountTenantOperationEntitlementWorkloadGuardTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.security.GrpcJwtAuthInterceptorTest": {
+              "partition": 1,
+              "weight_seconds": 0.013
+            },
+            "net.firedevops.firemud.accountservice.service.AccountAuditDeliveryJobTest": {
+              "partition": 2,
+              "weight_seconds": 0.119
+            },
+            "net.firedevops.firemud.accountservice.service.AccountBillingCustomerProvisioningServiceTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.service.AccountCanonicalFirstJoinTerminalCoordinatorTest": {
+              "partition": 1,
+              "weight_seconds": 0.538
+            },
+            "net.firedevops.firemud.accountservice.service.AccountCreatorMembershipSourceReaderTest": {
+              "partition": 1,
+              "weight_seconds": 0.537
+            },
+            "net.firedevops.firemud.accountservice.service.AccountGenerationProjectionRedisContractTest": {
+              "partition": 3,
+              "weight_seconds": 0.631
+            },
+            "net.firedevops.firemud.accountservice.service.AccountHostingSubscriptionLifecycleServiceTest": {
+              "partition": 1,
+              "weight_seconds": 0.222
+            },
+            "net.firedevops.firemud.accountservice.service.AccountHostingSubscriptionProvisioningServiceTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 1
+            },
+            "net.firedevops.firemud.accountservice.service.AccountPaymentInstrumentAttachmentServiceTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.service.ExpiredConnectScopeCleanupJobTest": {
+              "partition": 1,
+              "weight_seconds": 0.085
+            },
+            "net.firedevops.firemud.accountservice.service.ExpiredCredentialCleanupJobTest": {
+              "partition": 1,
+              "weight_seconds": 0.225
+            },
+            "net.firedevops.firemud.accountservice.service.StripeWebhookIntakeServiceTest": {
+              "partition": 1,
+              "weight_seconds": 0.13
+            },
+            "net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbusePolicyTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseRedisStoreTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseServiceTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseSubjectKeysTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.service.auth.AccountCredentialAdmissionCoordinatorTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.service.impl.AccountControlUiAuthenticationGrpcServiceTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.service.impl.AccountCredentialPeerGrpcMtlsTest": {
+              "partition": 3,
+              "weight_seconds": 17.906
+            },
+            "net.firedevops.firemud.accountservice.service.impl.AccountGrpcServiceTest": {
+              "partition": 3,
+              "weight_seconds": 0.462
+            },
+            "net.firedevops.firemud.accountservice.service.impl.AccountPlayerAdmissionEntitlementGrpcServiceTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.service.impl.AccountServiceImplTest": {
+              "partition": 3,
+              "weight_seconds": 24.756
+            },
+            "net.firedevops.firemud.accountservice.service.impl.AccountTenantCapacityGrpcServiceTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 2
+            },
+            "net.firedevops.firemud.accountservice.service.impl.DeferredAccountGrpcTransportTest": {
+              "partition": 4,
+              "weight_seconds": 0.347
+            },
+            "net.firedevops.firemud.accountservice.service.impl.EmailServiceImplTest": {
+              "partition": 4,
+              "weight_seconds": 0.094
+            },
+            "net.firedevops.firemud.accountservice.service.impl.LegacySubscriptionContainmentTest": {
+              "partition": 4,
+              "weight_seconds": 0.469
+            },
+            "net.firedevops.firemud.accountservice.service.impl.NotificationGrpcServiceTest": {
+              "partition": 4,
+              "weight_seconds": 0.097
+            },
+            "net.firedevops.firemud.accountservice.service.impl.PaymentGrpcServiceTest": {
+              "partition": 2,
+              "weight_seconds": 0.028
+            },
+            "net.firedevops.firemud.accountservice.service.impl.PaymentServiceImplTest": {
+              "partition": 3,
+              "weight_seconds": 0.078
+            },
+            "net.firedevops.firemud.accountservice.service.impl.PingServiceImplTest": {
+              "partition": 2,
+              "weight_seconds": 0.001
+            },
+            "net.firedevops.firemud.accountservice.service.impl.PurchaseWorkflowServiceImplTest": {
+              "partition": 1,
+              "weight_seconds": 0.153
+            },
+            "net.firedevops.firemud.accountservice.service.impl.VirtualCurrencyGrpcServiceTest": {
+              "partition": 3,
+              "weight_seconds": 0.017
+            },
+            "net.firedevops.firemud.accountservice.service.impl.VirtualCurrencyServiceImplTest": {
+              "partition": 2,
+              "weight_seconds": 0.069
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountControlUiCoordinationTest": {
+              "partition": 2,
+              "weight_seconds": 0.721
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountControlUiIssuanceWorkflowTest": {
+              "partition": 4,
+              "weight_seconds": 0.954
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReaderTest": {
+              "partition": 4,
+              "weight_seconds": 0.841
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountControlUiResponseCryptographyTest": {
+              "partition": 4,
+              "weight_seconds": 0.024
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountControlUiSigningAndActorTest": {
+              "partition": 1,
+              "weight_seconds": 1.204
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountControlUiSigningSpecTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountGameLogicIntakeAuthorizationGrpcServiceTest": {
+              "partition": 2,
+              "weight_seconds": 0.457
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountGameLogicIntakeAuthorizationReadGrpcServiceTest": {
+              "partition": 2,
+              "weight_seconds": 0.084
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountGameLogicIntakeAuthorizationReadServiceTest": {
+              "partition": 3,
+              "weight_seconds": 0.263
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountGameLogicIntakeAuthorizationRecoveryTest": {
+              "partition": 3,
+              "weight_seconds": 0.312
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountGameLogicIntakeSettlementGrpcServiceTest": {
+              "partition": 2,
+              "weight_seconds": 0.185
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountGameLogicIntakeSourceReadGrpcServiceTest": {
+              "partition": 1,
+              "weight_seconds": 0.101
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountGameLogicIntakeSourceReadServiceTest": {
+              "partition": 4,
+              "weight_seconds": 0.081
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountGameplayAdmissionCallerVerifierTest": {
+              "partition": 3,
+              "weight_seconds": 2.046
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountGameplayAdmissionLeaseGrpcServiceTest": {
+              "partition": 3,
+              "weight_seconds": 0.462
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountGameplayAdmissionLeaseWorkloadGuardTest": {
+              "partition": 1,
+              "weight_seconds": 0.031
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationCommittedIssuanceOwnerTest": {
+              "partition": 3,
+              "weight_seconds": 0.555
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationSignerTest": {
+              "partition": 3,
+              "weight_seconds": 2.243
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountHostingFirstInvoicePaymentServiceTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 3
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountHostingSubscriptionTerminalResolutionServiceTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountJwtJwksConfigMapClientTest": {
+              "partition": 3,
+              "weight_seconds": 0.05
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountJwtJwksPrepublicationServiceTest": {
+              "partition": 2,
+              "weight_seconds": 3.462
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessProbeOwnerProtoMapperTest": {
+              "partition": 2,
+              "weight_seconds": 0.067
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessProbeOwnerServiceTest": {
+              "partition": 3,
+              "weight_seconds": 0.415
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessProbeServiceTest": {
+              "partition": 1,
+              "weight_seconds": 0.163
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessProbeSigningSpecTest": {
+              "partition": 2,
+              "weight_seconds": 0.003
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessReceiverMetadataServiceTest": {
+              "partition": 2,
+              "weight_seconds": 0.498
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountMountedGameplayCredentialDigestKeySourceTest": {
+              "partition": 1,
+              "weight_seconds": 0.028
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountMountedJwtSignerBundleTest": {
+              "partition": 3,
+              "weight_seconds": 0.527
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountOperatorAuthorizationFingerprintKeyringTest": {
+              "partition": 4,
+              "weight_seconds": 0.008
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountOperatorAuthorizationReferenceFingerprintTest": {
+              "partition": 4,
+              "weight_seconds": 0.006
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountOriginalDraftOrderGrpcServiceTest": {
+              "partition": 1,
+              "weight_seconds": 0.277
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountOriginalDraftOrderServiceTest": {
+              "partition": 1,
+              "weight_seconds": 0.077
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountPublicJwksReadServiceTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountPublicationAuthorizationReadServiceTest": {
+              "partition": 4,
+              "weight_seconds": 0.173
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountPublicationAuthorizationServiceTest": {
+              "partition": 2,
+              "weight_seconds": 0.002
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationPolicyTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountRecentReauthenticationReplayTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountResponseEnvelopeCryptographyTest": {
+              "partition": 4,
+              "weight_seconds": 0.109
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountResponseEnvelopeKeyringTest": {
+              "partition": 4,
+              "weight_seconds": 0.027
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountSelectedDraftPublicationOrderGrpcServiceTest": {
+              "partition": 4,
+              "weight_seconds": 0.128
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountSelectedDraftPublicationOrderServiceTest": {
+              "partition": 4,
+              "weight_seconds": 0.291
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountSelectedDraftPublicationSettlementServiceTest": {
+              "partition": 3,
+              "weight_seconds": 1.038
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountSelectedGameplayAuthorityProjectionTest": {
+              "partition": 4,
+              "weight_seconds": 0.032
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountSelectedOwnerIntakeAuthorizationProducerGrpcServiceTest": {
+              "partition": 1,
+              "weight_seconds": 0.197
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountSelectedOwnerIntakeAuthorizationReadGrpcServiceTest": {
+              "partition": 4,
+              "weight_seconds": 0.211
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountSelectedOwnerIntakeAuthorizationReadServiceTest": {
+              "partition": 4,
+              "weight_seconds": 0.123
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountSelectedOwnerIntakeAuthorizationRepositoryTest": {
+              "partition": 3,
+              "weight_seconds": 0.001
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountSelectedOwnerIntakeAuthorizationServiceTest": {
+              "partition": 3,
+              "weight_seconds": 0.179
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountSelectedOwnerIntakeSettlementGrpcServiceTest": {
+              "partition": 3,
+              "weight_seconds": 0.219
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountSelectedOwnerIntakeSettlementServiceTest": {
+              "partition": 1,
+              "weight_seconds": 0.733
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountSelectedOwnerIntakeSourceReadGrpcServiceTest": {
+              "partition": 2,
+              "weight_seconds": 0.089
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountSelectedOwnerIntakeSourceReadServiceTest": {
+              "partition": 1,
+              "weight_seconds": 0.008
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountSelectedOwnerIntakeSourceReservationRepositoryTest": {
+              "partition": 2,
+              "weight_seconds": 0.183
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountSelectedOwnerIntakeSourceReservationServiceTest": {
+              "partition": 3,
+              "weight_seconds": 0.03
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountSelectedOwnerIntakeWorldClosureAuthorizationReadGrpcServiceTest": {
+              "partition": 2,
+              "weight_seconds": 0.16
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountSelectedOwnerIntakeWorldClosureAuthorizationReadServiceTest": {
+              "partition": 1,
+              "weight_seconds": 0.05
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountStartSessionActivationProtectionAcquisitionServiceTest": {
+              "partition": 2,
+              "weight_seconds": 3.453
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountStartSessionAdmissionProtectionGrpcServiceTest": {
+              "partition": 4,
+              "weight_seconds": 0.237
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountStartSessionAdmissionProtectionManualFactoryTest": {
+              "partition": 3,
+              "weight_seconds": 23.218
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountStartSessionAdmissionProtectionServiceTest": {
+              "partition": 4,
+              "weight_seconds": 0.582
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountStartSessionAdmissionProtectionWorkloadGuardTest": {
+              "partition": 4,
+              "weight_seconds": 0.004
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountStartSessionAuthorityCaptureRepositoryTest": {
+              "partition": 1,
+              "weight_seconds": 0.051
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountStartSessionAuthorityCaptureTest": {
+              "partition": 3,
+              "weight_seconds": 0.007
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountStartSessionOperatorAuthorityBundleTest": {
+              "partition": 3,
+              "weight_seconds": 0.113
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountStartSessionOperatorAuthorizationServiceTest": {
+              "partition": 4,
+              "weight_seconds": 0.722
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountStartSessionWorldParticipationAcquisitionServiceTest": {
+              "partition": 2,
+              "weight_seconds": 0.154
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountStartSessionWorldParticipationHistoricalReadGrpcServiceTest": {
+              "partition": 3,
+              "weight_seconds": 0.191
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountStartSessionWorldParticipationHistoricalReadServiceTest": {
+              "partition": 3,
+              "weight_seconds": 0.096
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountStartSessionWorldParticipationSettlementServiceTest": {
+              "partition": 2,
+              "weight_seconds": 0.128
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountTenantCreationAdmissionBindingTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountTenantCreationAdmissionOwnerTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountTenantCreationAdmissionRedisClientTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountTenantCreationAuthorizationPreparationTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountTenantCreationCompletionOwnerTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 2
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountTenantCreationCoordinatorTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountTenantCreationCurrentAuthorizationOwnerTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountTenantCreationDispatchRepositoryTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountTenantCreationIntentRepositoryTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountTenantCreationOwnerChecksTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.service.session.AccountTenantCreationOwnerSourceCaptureTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "net.firedevops.firemud.accountservice.service.session.LettuceAccountCoordinationPinnedConnectionProviderTest": {
+              "partition": 4,
+              "weight_seconds": 0.131
+            },
+            "net.firedevops.firemud.accountservice.service.session.SessionServiceImplTest": {
+              "partition": 4,
+              "weight_seconds": 0.33
+            },
+            "net.firedevops.firemud.accountservice.testsupport.AccountStartSessionReservationProofPkiTest": {
+              "partition": 1,
+              "weight_seconds": 1.025
+            },
+            "unit.net.firedevops.firemud.accountservice.AccountUuidTextTest": {
+              "partition": 4,
+              "weight_seconds": 0.008
+            },
+            "unit.net.firedevops.firemud.accountservice.authordraft.AccountDraftCommitOrderReadGrpcMtlsTest": {
+              "partition": 4,
+              "weight_seconds": 12.042
+            },
+            "unit.net.firedevops.firemud.accountservice.authordraft.AccountDraftCommitOrderReadGrpcServiceTest": {
+              "partition": 1,
+              "weight_seconds": 0.007
+            },
+            "unit.net.firedevops.firemud.accountservice.authordraft.AccountDraftCommitOrderReadServiceTest": {
+              "partition": 2,
+              "weight_seconds": 0.091
+            },
+            "unit.net.firedevops.firemud.accountservice.authordraft.AccountDraftSourceCompositionServiceTest": {
+              "partition": 4,
+              "weight_seconds": 0.697
+            },
+            "unit.net.firedevops.firemud.accountservice.authordraft.AccountDraftTerminalReconciliationServiceTest": {
+              "partition": 1,
+              "weight_seconds": 0.514
+            },
+            "unit.net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceSelectedOwnerIntakeTest": {
+              "partition": 4,
+              "weight_seconds": 0.016
+            },
+            "unit.net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceWorldParticipationTest": {
+              "partition": 1,
+              "weight_seconds": 0.033
+            },
+            "unit.net.firedevops.firemud.accountservice.client.GameSessionCurrentPrivatePlaytestLifecycleReadClientTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 3
+            },
+            "unit.net.firedevops.firemud.accountservice.config.AccountStartSessionOperatorAuthorizationConfigurationTest": {
+              "partition": 2,
+              "weight_seconds": 0.29
+            },
+            "unit.net.firedevops.firemud.accountservice.creatorparty.IndividualCreatorPartyRepositoryTest": {
+              "partition": 1,
+              "weight_seconds": 0.132
+            },
+            "unit.net.firedevops.firemud.accountservice.dto.AccountAuthEvidenceBundleTest": {
+              "partition": 4,
+              "weight_seconds": 0.087
+            },
+            "unit.net.firedevops.firemud.accountservice.dto.AccountLogoutRequestDigestTest": {
+              "partition": 2,
+              "weight_seconds": 0.014
+            },
+            "unit.net.firedevops.firemud.accountservice.dto.AccountSecurityStateMutationRequestTest": {
+              "partition": 4,
+              "weight_seconds": 0.046
+            },
+            "unit.net.firedevops.firemud.accountservice.dto.CanonicalJoinScopeV2Test": {
+              "partition": 2,
+              "weight_seconds": 0.009
+            },
+            "unit.net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementCodecTest": {
+              "partition": 3,
+              "weight_seconds": 0.009
+            },
+            "unit.net.firedevops.firemud.accountservice.dto.InitialGameplayLoginDisposalResultTest": {
+              "partition": 3,
+              "weight_seconds": 0.003
+            },
+            "unit.net.firedevops.firemud.accountservice.dto.InitialGameplayLoginResultTest": {
+              "partition": 3,
+              "weight_seconds": 0.124
+            },
+            "unit.net.firedevops.firemud.accountservice.dto.TenantAuthorityEventV1CodecTest": {
+              "partition": 4,
+              "weight_seconds": 0.007
+            },
+            "unit.net.firedevops.firemud.accountservice.hostedterms.AccountDeploymentEnvironmentBoundaryProviderTest": {
+              "partition": 3,
+              "weight_seconds": 0.006
+            },
+            "unit.net.firedevops.firemud.accountservice.hostedterms.HostedTermsDisclosureHandoffTest": {
+              "partition": 4,
+              "weight_seconds": 0.011
+            },
+            "unit.net.firedevops.firemud.accountservice.hostedterms.HostedTermsRepositoryTest": {
+              "partition": 2,
+              "weight_seconds": 0.004
+            },
+            "unit.net.firedevops.firemud.accountservice.repository.AccountAuthEvidenceBundleRepositoryTest": {
+              "partition": 1,
+              "weight_seconds": 0.091
+            },
+            "unit.net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidenceRepositoryTest": {
+              "partition": 3,
+              "weight_seconds": 0.037
+            },
+            "unit.net.firedevops.firemud.accountservice.repository.AccountCanonicalRuntimeMembershipSnapshotRepositoryTest": {
+              "partition": 3,
+              "weight_seconds": 0.093
+            },
+            "unit.net.firedevops.firemud.accountservice.repository.AccountConnectScopeRepositoryTest": {
+              "partition": 4,
+              "weight_seconds": 0.072
+            },
+            "unit.net.firedevops.firemud.accountservice.repository.AccountFreshEnrollmentRequestTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "unit.net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuanceRepositoryTest": {
+              "partition": 1,
+              "weight_seconds": 0.122
+            },
+            "unit.net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationResponseEnvelopeRepositoryTest": {
+              "partition": 4,
+              "weight_seconds": 0.519
+            },
+            "unit.net.firedevops.firemud.accountservice.repository.AccountGameplayTokenIdentityFenceRepositoryTest": {
+              "partition": 3,
+              "weight_seconds": 0.025
+            },
+            "unit.net.firedevops.firemud.accountservice.repository.AccountJoinOperationRepositoryCanonicalTest": {
+              "partition": 1,
+              "weight_seconds": 0.001
+            },
+            "unit.net.firedevops.firemud.accountservice.repository.AccountJoinOperationRepositoryTest": {
+              "partition": 3,
+              "weight_seconds": 0.002
+            },
+            "unit.net.firedevops.firemud.accountservice.repository.AccountPlatformRestrictionOperationRepositoryTest": {
+              "partition": 4,
+              "weight_seconds": 0.012
+            },
+            "unit.net.firedevops.firemud.accountservice.repository.AccountRealmAccessGrantRepositoryTest": {
+              "partition": 1,
+              "weight_seconds": 0.344
+            },
+            "unit.net.firedevops.firemud.accountservice.repository.AccountRepositoryLifecycleSourceTest": {
+              "partition": 4,
+              "weight_seconds": 1.354
+            },
+            "unit.net.firedevops.firemud.accountservice.repository.AccountRepositoryTest": {
+              "partition": 3,
+              "weight_seconds": 0.411
+            },
+            "unit.net.firedevops.firemud.accountservice.repository.AccountStartSessionActivationProtectionRepositoryTest": {
+              "partition": 4,
+              "weight_seconds": 0.002
+            },
+            "unit.net.firedevops.firemud.accountservice.repository.AccountStartSessionOperatorAuthorizationRepositoryTest": {
+              "partition": 1,
+              "weight_seconds": 0.169
+            },
+            "unit.net.firedevops.firemud.accountservice.repository.AccountTenantAuthorityEventRepositoryTest": {
+              "partition": 4,
+              "weight_seconds": 0.084
+            },
+            "unit.net.firedevops.firemud.accountservice.repository.AccountTenantEntitlementOutboxRepositoryTest": {
+              "partition": 4,
+              "weight_seconds": 0.016
+            },
+            "unit.net.firedevops.firemud.accountservice.security.AccountRuntimeConsumerAuthWiringTest": {
+              "partition": 2,
+              "weight_seconds": 0.264
+            },
+            "unit.net.firedevops.firemud.accountservice.security.EmailVerificationHttpAuthWiringTest": {
+              "partition": 2,
+              "weight_seconds": 0.53
+            },
+            "unit.net.firedevops.firemud.accountservice.security.RuntimeAccountIdentityGrpcAuthWiringTest": {
+              "partition": 2,
+              "weight_seconds": 0.229
+            },
+            "unit.net.firedevops.firemud.accountservice.service.AccountActorStagingEligibilityServiceTest": {
+              "partition": 3,
+              "weight_seconds": 0.088
+            },
+            "unit.net.firedevops.firemud.accountservice.service.AccountAuthoritySourceEventReadbackTest": {
+              "partition": 1,
+              "weight_seconds": 0.014
+            },
+            "unit.net.firedevops.firemud.accountservice.service.AccountCanonicalConnectScopeReaderTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "unit.net.firedevops.firemud.accountservice.service.AccountCanonicalPublicRealmScopeOwnerTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "unit.net.firedevops.firemud.accountservice.service.AccountGenerationProjectionRestrictionDispatchTest": {
+              "partition": 2,
+              "weight_seconds": 0.023
+            },
+            "unit.net.firedevops.firemud.accountservice.service.AccountLogoutAllAuthorityEventProducerTest": {
+              "partition": 2,
+              "weight_seconds": 0.007
+            },
+            "unit.net.firedevops.firemud.accountservice.service.AccountMembershipAuthorityEventProducerCanonicalJoinTest": {
+              "partition": 1,
+              "weight_seconds": 0.299
+            },
+            "unit.net.firedevops.firemud.accountservice.service.AccountPlayerAdmissionEntitlementOwnerTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 3
+            },
+            "unit.net.firedevops.firemud.accountservice.service.AccountPublicBootstrapEntitlementOwnerTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "unit.net.firedevops.firemud.accountservice.service.AccountPublicBootstrapWorldsOwnerTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "unit.net.firedevops.firemud.accountservice.service.AccountTenantCapacityOwnerTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "unit.net.firedevops.firemud.accountservice.service.AccountTenantOperationEntitlementOwnerTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "unit.net.firedevops.firemud.accountservice.service.FreshTenantIdentityEnrollmentServiceTest": {
+              "partition": 4,
+              "weight_seconds": 0.168
+            },
+            "unit.net.firedevops.firemud.accountservice.service.impl.AccountActorStagingEligibilityGrpcServiceTest": {
+              "partition": 1,
+              "weight_seconds": 0.101
+            },
+            "unit.net.firedevops.firemud.accountservice.service.impl.AccountJwtReadinessProbeOwnerGrpcServiceTest": {
+              "partition": 3,
+              "weight_seconds": 0.492
+            },
+            "unit.net.firedevops.firemud.accountservice.service.impl.AccountJwtSignerMaterializationServiceTest": {
+              "partition": 2,
+              "weight_seconds": 1.296
+            },
+            "unit.net.firedevops.firemud.accountservice.service.impl.RuntimeAccountIdentityGrpcServiceTest": {
+              "partition": 1,
+              "weight_seconds": 0.021
+            },
+            "unit.net.firedevops.firemud.accountservice.service.impl.StartSessionOperatorAuthorizationGrpcServiceTest": {
+              "partition": 2,
+              "weight_seconds": 0.095
+            },
+            "unit.net.firedevops.firemud.accountservice.service.impl.TenantCreationCurrentAuthorizationReadGrpcServiceTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "unit.net.firedevops.firemud.accountservice.service.realm.AccountCurrentLifecycleRealmGrantReadOwnerTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "unit.net.firedevops.firemud.accountservice.service.session.AccountControlUiCurrentActorVerifierTest": {
+              "partition": 3,
+              "weight_seconds": 0.922
+            },
+            "unit.net.firedevops.firemud.accountservice.service.session.AccountControlUiIssuanceRepositoryTest": {
+              "partition": 1,
+              "weight_seconds": 0.095
+            },
+            "unit.net.firedevops.firemud.accountservice.service.session.AccountControlUiPrimaryAuthenticationTest": {
+              "partition": 2,
+              "weight_seconds": 0.099
+            },
+            "unit.net.firedevops.firemud.accountservice.service.session.AccountGameplayAuthenticateReceiverTest": {
+              "partition": 2,
+              "weight_seconds": 0.654
+            },
+            "unit.net.firedevops.firemud.accountservice.service.session.AccountGameplayCanonicalLoginOwnerTest": {
+              "partition": 2,
+              "weight_seconds": 0.327
+            },
+            "unit.net.firedevops.firemud.accountservice.service.session.AccountGameplayCredentialRequestDigesterTest": {
+              "partition": 1,
+              "weight_seconds": 0.003
+            },
+            "unit.net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationAuthorityProjectionTest": {
+              "partition": 4,
+              "weight_seconds": 0.597
+            },
+            "unit.net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationIssuanceCommitServiceTest": {
+              "partition": 3,
+              "weight_seconds": 0.28
+            },
+            "unit.net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationRedisClientTest": {
+              "partition": 4,
+              "weight_seconds": 0.45
+            },
+            "unit.net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationResponseEnvelopeServiceTest": {
+              "partition": 3,
+              "weight_seconds": 0.117
+            },
+            "unit.net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationResponseRecoveryOwnerTest": {
+              "partition": 4,
+              "weight_seconds": 0.091
+            },
+            "unit.net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationTokenRegistryTest": {
+              "partition": 3,
+              "weight_seconds": 0.166
+            },
+            "unit.net.firedevops.firemud.accountservice.service.session.AccountGameplayPrimaryCredentialVerifierTest": {
+              "partition": 3,
+              "weight_seconds": 6.947
+            },
+            "unit.net.firedevops.firemud.accountservice.service.session.AccountJwtJwksTrustedSourceTest": {
+              "partition": 4,
+              "weight_seconds": 0.488
+            },
+            "unit.net.firedevops.firemud.accountservice.service.session.AccountPlayerBootstrapCallerVerifierTest": {
+              "weight_seconds": 0.137,
+              "weight_is_estimate": true,
+              "partition": 4
+            },
+            "unit.net.firedevops.firemud.accountservice.service.session.AccountSelectedDraftPublicationOrderGrpcMtlsTest": {
+              "partition": 2,
+              "weight_seconds": 16.39
+            },
+            "unit.net.firedevops.firemud.accountservice.service.session.AccountSelectedPublicationSettlementGrpcServiceTest": {
+              "partition": 2,
+              "weight_seconds": 0.082
+            },
+            "unit.net.firedevops.firemud.accountservice.service.session.AccountStartSessionActivationProtectionAcquisitionGrpcMtlsTest": {
+              "partition": 2,
+              "weight_seconds": 24.156
+            },
+            "unit.net.firedevops.firemud.accountservice.service.session.AccountStartSessionActivationProtectionAcquisitionGrpcServiceTest": {
+              "partition": 3,
+              "weight_seconds": 0.084
+            },
+            "unit.net.firedevops.firemud.accountservice.service.session.AccountStartSessionActivationProtectionSettlementGrpcMtlsTest": {
+              "partition": 3,
+              "weight_seconds": 21.768
+            },
+            "unit.net.firedevops.firemud.accountservice.service.session.AccountStartSessionActivationProtectionSettlementGrpcServiceTest": {
+              "partition": 3,
+              "weight_seconds": 0.004
+            },
+            "unit.net.firedevops.firemud.accountservice.service.session.AccountStartSessionActivationProtectionSettlementServiceTest": {
+              "partition": 2,
+              "weight_seconds": 0.757
+            },
+            "unit.net.firedevops.firemud.accountservice.service.session.AccountStartSessionWorldParticipationAcquisitionGrpcServiceTest": {
+              "partition": 3,
+              "weight_seconds": 0.147
+            },
+            "unit.net.firedevops.firemud.accountservice.service.session.AccountStartSessionWorldParticipationSettlementGrpcMtlsTest": {
+              "partition": 2,
+              "weight_seconds": 11.863
+            },
+            "unit.net.firedevops.firemud.accountservice.service.session.AccountStartSessionWorldParticipationSettlementGrpcServiceTest": {
+              "partition": 3,
+              "weight_seconds": 0.09
+            }
+          },
+          "unknown_class_estimated_weight_seconds": 0.137
+        }
+      }
+    }
+  },
+  "weight_provenance": {
+    "account-service": {
+      "integration_runs": [
+        48952137117,
+        48953426947
+      ],
+      "updated_integration_case_inventory_run": 48955926319,
+      "historical_unit_run": 41318827966,
+      "historical_unit_handoff_sha256": "52efe1d64b011a606d9580d209882e76bb227aec5745bfd71b8a6765af74e220",
+      "weight_method": "Mean JUnit elapsed seconds per whole integration class, including nested suites, from the two packed PR runs. The newer develop run supplies timings for newly discovered classes or updated case counts. Keep existing historical unit weights and the unit estimate for classes without historical weights. Assign whole classes across four shards using both hosted samples.",
+      "unknown_class_fallback": "Place newly compiled runnable classes on the least-loaded shard using the per-task estimate."
+    }
+  }
+}
