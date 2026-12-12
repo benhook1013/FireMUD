@@ -1438,6 +1438,11 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           "game_session_original_new_capacity_execution.gs_capacity_close_after_final_receipt",
           "BEFORE UPDATE",
           retainedTransferContracts.get("reject_gs_capacity_close_after_final_receipt()"));
+      assertThat(
+              f.guards()
+                  .get(
+                      "game_session_original_new_capacity_execution.gs_capacity_close_after_final_receipt"))
+          .doesNotContain(" WHEN (");
     }
   }
 
