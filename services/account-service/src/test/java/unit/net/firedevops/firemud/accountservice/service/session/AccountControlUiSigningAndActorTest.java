@@ -11,6 +11,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.math.BigInteger;
@@ -57,6 +58,28 @@ class AccountControlUiSigningAndActorTest {
   private static final Instant NOW = Instant.parse("2026-10-08T11:00:00Z");
   private static KeyPair key;
   @TempDir Path temporary;
+
+  @Test
+  void unavailableProtectedSignerSourceHasItsOwnFailureType() {
+    var repository =
+        mock(
+            net.firedevops.firemud.accountservice.repository.AccountJwtSignerDesiredStateRepository
+                .class);
+    var source =
+        new net.firedevops.firemud.accountservice.config.AccountJwtSignerMaterializerTrustBinding(
+            true, temporary.resolve("missing-binding").toString());
+    var owner =
+        new AccountControlUiSignerOwner(
+            repository,
+            source,
+            new net.firedevops.firemud.accountservice.config.AccountJwtJwksApiBinding(),
+            temporary,
+            temporary);
+
+    assertThatThrownBy(() -> owner.requireOriginal(new byte[] {1}))
+        .isInstanceOf(AccountControlUiSignerOwner.SignerSourceUnavailableException.class);
+    verifyNoInteractions(repository);
+  }
 
   @BeforeAll
   static void key() throws Exception {
@@ -437,6 +460,44 @@ class AccountControlUiSigningAndActorTest {
   }
 
   @Test
+  void accountOwnerReadClassifiesDurableRevocationAsPermanentRefusal() throws Exception {
+    for (String status : List.of("REVOKING", "REVOKED")) {
+      Fixture f = new Fixture(true);
+      String compact = f.sign(f.claims);
+      f.owner(compact, status);
+
+      assertThatThrownBy(() -> f.actors.authenticateAccount(compact))
+          .isInstanceOf(AccountControlUiActorService.AccountBearerCurrentnessRefused.class);
+      verify(f.authority, never()).captureAccount(any());
+      verify(f.fences, never()).lockProducerSourcesNowait(any());
+    }
+  }
+
+  @Test
+  void accountOwnerLockRefusalRequiresMatchingDurableRevocationEvidence() throws Exception {
+    Fixture f = new Fixture(true);
+    String compact = f.sign(f.claims);
+    f.owner(compact);
+    var committed = f.stored;
+    f.owner(compact, "REVOKING");
+    var revoking = f.stored;
+    when(f.operations.findToken(committed.tokenHash)).thenReturn(committed, revoking);
+    var ownerRefusal = new IllegalStateException("test-only durable owner refusal");
+    when(f.operations.requireCommitted(committed)).thenThrow(ownerRefusal);
+    assertThatThrownBy(() -> f.actors.authenticateAccount(compact))
+        .isInstanceOf(AccountControlUiActorService.AccountBearerCurrentnessRefused.class);
+
+    f.owner(compact, "REVOKING", UUID.randomUUID());
+    var unrelatedRevoking = f.stored;
+    when(f.operations.findToken(committed.tokenHash)).thenReturn(committed, unrelatedRevoking);
+    assertThatThrownBy(() -> f.actors.authenticateAccount(compact)).isSameAs(ownerRefusal);
+
+    when(f.operations.findToken(committed.tokenHash))
+        .thenReturn(committed, (AccountControlUiIssuanceRepository.Stored) null);
+    assertThatThrownBy(() -> f.actors.authenticateAccount(compact)).isSameAs(ownerRefusal);
+  }
+
+  @Test
   void accountSourceCallbacksUseExactOriginalInsideTransactionAndProducerLocks() throws Exception {
     Fixture f = new Fixture(true);
     String compact = f.sign(f.claims);
@@ -586,6 +647,33 @@ class AccountControlUiSigningAndActorTest {
                   }))
           .isInstanceOf(IllegalStateException.class);
     }
+  }
+
+  @Test
+  void accountOnlyActorHasNoTenantCaptureCapability() {
+    Fixture f = new Fixture(true);
+    var accountOnly =
+        new net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority(
+            mock(net.firedevops.firemud.accountservice.repository.AccountRepository.class),
+            mock(
+                net.firedevops.firemud.accountservice.repository
+                    .AccountAuthoritySourceEvidenceRepository.class),
+            mock(
+                net.firedevops.firemud.accountservice.repository
+                    .AccountPlatformRestrictionOperationRepository.class),
+            mock(org.jooq.DSLContext.class));
+    var actor =
+        new AccountControlUiActorService(
+            f.operations,
+            accountOnly,
+            f.signers,
+            f.registry,
+            f.source,
+            f.fences,
+            f.transactions,
+            Clock.fixed(NOW, ZoneOffset.UTC));
+    assertThatThrownBy(() -> actor.authenticate("not-a-token", f.tenant, f.environment))
+        .isInstanceOf(IllegalStateException.class);
   }
 
   private static final class Fixture {
@@ -762,11 +850,19 @@ class AccountControlUiSigningAndActorTest {
     }
 
     void owner(String compact) {
+      owner(compact, "COMMITTED");
+    }
+
+    void owner(String compact, String status) {
+      owner(compact, status, operationId);
+    }
+
+    void owner(String compact, String status, UUID storedOperationId) {
       String hash =
           AccountControlUiIssuanceRepository.hash(compact.getBytes(StandardCharsets.US_ASCII));
       Map<String, Object> values = new HashMap<>();
       values.put("request_id", requestId);
-      values.put("operation_id", operationId);
+      values.put("operation_id", storedOperationId);
       values.put("token_jti", jti);
       values.put("account_uuid", actor);
       values.put("authorization_scope", snapshot.scopeKind().name());
@@ -775,7 +871,7 @@ class AccountControlUiSigningAndActorTest {
       values.put("caller_workload", "test-only-peer");
       values.put("request_mac_key_id", "test-only-mac");
       values.put("request_digest", "a".repeat(64));
-      values.put("status", "COMMITTED");
+      values.put("status", status);
       values.put("token_hash", hash);
       values.put("claims_payload", AccountControlUiAuthority.canonical(claims));
       values.put("source_payload", new byte[] {7});

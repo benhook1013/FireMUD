@@ -60,6 +60,7 @@ public final class HeaderTrustFilter implements WebFilter, Ordered {
 
   @Override
   public Mono<Void> filter(ServerWebExchange exchange, WebFilterChain chain) {
+    VerifiedHttpClientOrigin.clear(exchange);
     PathContainer path = exchange.getRequest().getPath().pathWithinApplication();
     boolean isGameplayRoute = GameplayRouteClassifier.classify(path).gameplayRoute();
     boolean isSessionRoute = isGameplayRoute || GameplayRouteClassifier.sessionApiRoute(path);
@@ -85,6 +86,10 @@ public final class HeaderTrustFilter implements WebFilter, Ordered {
       LOG.debug("Rejecting session route: missing or invalid trusted proxy client IP");
       exchange.getResponse().setStatusCode(HttpStatus.FORBIDDEN);
       return exchange.getResponse().setComplete();
+    }
+
+    if (!dedicatedTcpProxyListener && !isGameplayRoute) {
+      VerifiedHttpClientOrigin.retain(exchange, canonicalClientIp);
     }
 
     String incomingProxyConnectionId =
@@ -272,7 +277,11 @@ public final class HeaderTrustFilter implements WebFilter, Ordered {
         return normalized;
       }
     }
-    return remoteAddress != null ? remoteAddress.getHostAddress() : null;
+    if (remoteAddress == null) return null;
+    String socketLiteral = remoteAddress.getHostAddress();
+    // The local IPv6 interface scope is not part of the canonical remote source.
+    int scope = socketLiteral.indexOf('%');
+    return scope < 0 ? socketLiteral : socketLiteral.substring(0, scope);
   }
 
   private static String parseXForwardedFor(String value) {

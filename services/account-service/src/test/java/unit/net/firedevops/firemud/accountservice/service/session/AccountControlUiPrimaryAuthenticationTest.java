@@ -2,8 +2,10 @@ package unit.net.firedevops.firemud.accountservice.service.session;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import de.mkammerer.argon2.Argon2Factory;
@@ -28,6 +30,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -81,8 +85,8 @@ class AccountControlUiPrimaryAuthenticationTest {
                 "USER",
                 false));
     var actor =
-        primary.authenticateControlUiPrimaryIdentity(
-            account.getEmail(), "test-only-primary-secret");
+        primary.authenticateControlUiPrimaryIdentityByEmail(
+            "CREATOR@example.test", "test-only-primary-secret");
     assertThat(actor.accountId()).isEqualTo(account.getAccountUuid());
     assertThat(actor.toString()).doesNotContain("secret", account.getEmail());
     assertThatThrownBy(
@@ -108,7 +112,8 @@ class AccountControlUiPrimaryAuthenticationTest {
     assertThatThrownBy(
             () -> primary.authenticateControlUiPrimaryIdentity(account.getEmail(), "wrong-secret"))
         .isInstanceOf(RuntimeException.class);
-    verify(challenges, never()).delete(otp);
+    verify(challenges, never()).consumeUnexpired(same(otp));
+    when(challenges.consumeUnexpired(same(otp))).thenReturn(true);
     when(mapper.toDto(account))
         .thenReturn(
             new AccountDto(
@@ -122,7 +127,37 @@ class AccountControlUiPrimaryAuthenticationTest {
                 .authenticateControlUiPrimaryIdentity(account.getEmail(), "test-only-otp")
                 .accountId())
         .isEqualTo(account.getAccountUuid());
-    verify(challenges).delete(otp);
+    verify(challenges).consumeUnexpired(same(otp));
+    verify(challenges, never()).delete(otp);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void matchingOtpCannotAuthenticateWhenItsExactConsumptionIsRefused(boolean emailOnly) {
+    account.setLoginAuthModes("EMAIL_OTP");
+    var otp = new AccountEmailLoginChallenge();
+    otp.setId(3L);
+    otp.setAccountId(account.getId());
+    otp.setCodeHash(hash("test-only-otp"));
+    otp.setExpiresAt(LocalDateTime.now().plusMinutes(1));
+    select(account, account);
+    when(challenges.findByAccountId(account.getId())).thenReturn(Optional.of(otp));
+    when(challenges.consumeUnexpired(same(otp))).thenReturn(false);
+
+    assertThatThrownBy(
+            () -> {
+              if (emailOnly) {
+                primary.authenticateControlUiPrimaryIdentityByEmail(
+                    account.getEmail(), "test-only-otp");
+              } else {
+                primary.authenticateControlUiPrimaryIdentity(account.getEmail(), "test-only-otp");
+              }
+            })
+        .isExactlyInstanceOf(AuthenticationException.class);
+
+    verify(challenges).consumeUnexpired(same(otp));
+    verify(challenges, never()).delete(otp);
+    org.mockito.Mockito.verifyNoInteractions(mapper);
   }
 
   @Test
@@ -240,6 +275,18 @@ class AccountControlUiPrimaryAuthenticationTest {
                 .accountId())
         .isEqualTo(account.getAccountUuid());
     verify(accounts).findByIdForUpdate(account.getId());
+  }
+
+  @Test
+  void unknownCheckoutEmailDoesNotFallBackToAnotherLookup() {
+    String missingEmail = "missing@example.test";
+    when(accounts.findByEmail(missingEmail)).thenReturn(Optional.empty());
+
+    assertThatThrownBy(() ->
+            primary.authenticateControlUiPrimaryIdentityByEmail(missingEmail, "test-only-secret"))
+        .isExactlyInstanceOf(AuthenticationException.class);
+    verify(accounts).findByEmail(missingEmail);
+    verifyNoMoreInteractions(accounts);
   }
 
   @Test

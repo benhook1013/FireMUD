@@ -57,6 +57,7 @@ import net.firedevops.firemud.accountservice.repository.AccountStartSessionOpera
 import net.firedevops.firemud.accountservice.service.impl.StartSessionOperatorAuthorizationGrpcService;
 import net.firedevops.firemud.accountservice.service.session.AccountOperatorAuthorizationFingerprintKeyring.OwnerKeySource;
 import net.firedevops.firemud.accountservice.testsupport.AccountStartSessionReservationProofPki;
+import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec.SourceContext;
 import net.firedevops.firemud.common.account.authority.AccountAuthoritySourceEventV1Codec;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
@@ -186,6 +187,13 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
     var originalSigner = f.tx(lifecycle.signer::captureCurrent);
     assertThat(f.tx(() -> lifecycle.signer.requireOriginal(originalSigner.receipt())).receipt())
         .isEqualTo(originalSigner.receipt());
+    var conflictingReceipt =
+        new java.util.LinkedHashMap<>(
+            AccountControlUiIssuanceRepository.object(originalSigner.receipt()));
+    conflictingReceipt.put("publicResourceVersion", "contradictory-retained-version");
+    byte[] conflicting = AccountControlUiAuthority.canonical(conflictingReceipt);
+    assertThatThrownBy(() -> f.tx(() -> lifecycle.signer.requireOriginal(conflicting)))
+        .isExactlyInstanceOf(AccountControlUiSignerOwner.SignerReceiptRefusedException.class);
     custody("encryption", "enc1", 11);
     custody("request-mac", "mac1", 29);
     try (var connections = new RedisFixture()) {
@@ -788,7 +796,8 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
     assertThat(
             f.dsl
                 .fetchSingle(
-                    "SELECT count(*) AS count FROM account_platform_restriction_current_projections WHERE account_uuid = ?",
+                    "SELECT count(*) AS count FROM account_platform_restriction_current_projections"
+                        + " WHERE account_uuid = ?",
                     accountId)
                 .get("count", Long.class))
         .isEqualTo(2L);
@@ -800,7 +809,11 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
     int beforeEnvelopes = f.dsl.fetchCount(DSL.table("account_control_ui_response_envelopes"));
     var passwordRequest =
         new AccountControlUiIssuanceService.AccountSignInRequest(
-            UUID.randomUUID(), account.getEmail(), password, UUID.randomUUID());
+            UUID.randomUUID(),
+            account.getEmail(),
+            password,
+            UUID.randomUUID(),
+            new SourceContext("192.0.2.10"));
     String passwordCompact;
     try (var peer =
             AccountControlUiOwnerSourcesFixture.withPeer(
@@ -895,7 +908,11 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
     f.installGlobalOtp(account, otp);
     var otpRequest =
         new AccountControlUiIssuanceService.AccountSignInRequest(
-            UUID.randomUUID(), account.getEmail(), otp, UUID.randomUUID());
+            UUID.randomUUID(),
+            account.getEmail(),
+            otp,
+            UUID.randomUUID(),
+            new SourceContext("192.0.2.10"));
     byte[] originalCompact;
     Instant expiry, recoveryExpiry;
     try (var peer =
@@ -912,34 +929,51 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
     try (var peer =
             AccountControlUiOwnerSourcesFixture.withPeer(
                 AccountControlUiOwnerSourcesFixture.CALLER);
-        var retry = issuance.issueAccount(otpRequest)) {
+        var retry =
+            issuance.issueAccount(
+                new AccountControlUiIssuanceService.AccountSignInRequest(
+                    otpRequest.requestId(),
+                    otpRequest.email(),
+                    otpRequest.secret(),
+                    otpRequest.callerContextId(),
+                    new SourceContext("198.51.100.20")))) {
       assertThat(retry.compactBytes()).isEqualTo(originalCompact);
       assertThat(retry.expiresAt()).isEqualTo(expiry);
       assertThat(retry.recoveryExpiresAt()).isEqualTo(recoveryExpiry);
+      assertThat(f.tx(() -> operations.countReplayFailures(otpOperation))).isZero();
       assertThatThrownBy(() ->
               issuance.issueAccount(
                   new AccountControlUiIssuanceService.AccountSignInRequest(
                       otpRequest.requestId(),
                       account.getEmail(),
                       "changed-secret",
-                      otpRequest.callerContextId())))
+                      otpRequest.callerContextId(),
+                      new SourceContext("192.0.2.10"))))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessage("Control-ui issuance idempotency conflict");
+      assertThat(f.<Integer>tx(() -> operations.countReplayFailures(otpOperation))).isEqualTo(1);
       assertThatThrownBy(() ->
               issuance.issueAccount(
                   new AccountControlUiIssuanceService.AccountSignInRequest(
                       otpRequest.requestId(),
                       "changed@example.test",
                       otp,
-                      otpRequest.callerContextId())))
+                      otpRequest.callerContextId(),
+                      new SourceContext("192.0.2.10"))))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessage("Control-ui issuance idempotency conflict");
+      assertThat(f.<Integer>tx(() -> operations.countReplayFailures(otpOperation))).isEqualTo(2);
       assertThatThrownBy(() ->
               issuance.issueAccount(
                   new AccountControlUiIssuanceService.AccountSignInRequest(
-                      otpRequest.requestId(), account.getEmail(), otp, UUID.randomUUID())))
+                      otpRequest.requestId(),
+                      account.getEmail(),
+                      otp,
+                      UUID.randomUUID(),
+                      new SourceContext("192.0.2.10"))))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessage("Control-ui issuance idempotency conflict");
+      assertThat(f.<Integer>tx(() -> operations.countReplayFailures(otpOperation))).isEqualTo(2);
       assertThatThrownBy(() ->
               issuance.issue(
                   new AccountControlUiIssuanceService.Request(
@@ -951,6 +985,45 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
                   environment))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessage("Control-ui issuance idempotency conflict");
+      // Only the two credential-bearing mismatches above count. Foreign context and scope
+      // conflicts cannot consume the original request's budget or its already-consumed OTP.
+      assertThat(f.<Integer>tx(() -> operations.countReplayFailures(otpOperation))).isEqualTo(2);
+      for (int failure = 3; failure <= 4; failure++) {
+        assertThatThrownBy(() ->
+                issuance.issueAccount(
+                    new AccountControlUiIssuanceService.AccountSignInRequest(
+                        otpRequest.requestId(),
+                        account.getEmail(),
+                        "wrong-replay-secret",
+                        otpRequest.callerContextId(),
+                        new SourceContext("192.0.2.10"))))
+            .isInstanceOf(AccountControlUiIssuanceService.IdempotencyConflictException.class);
+      }
+      try (var afterFailures = issuance.issueAccount(otpRequest)) {
+        assertThat(afterFailures.compactBytes()).isEqualTo(originalCompact);
+        assertThat(afterFailures.expiresAt()).isEqualTo(expiry);
+        assertThat(afterFailures.recoveryExpiresAt()).isEqualTo(recoveryExpiry);
+      }
+      assertThat(f.<Integer>tx(() -> operations.countReplayFailures(otpOperation))).isEqualTo(4);
+      assertThatThrownBy(() ->
+              issuance.issueAccount(
+                  new AccountControlUiIssuanceService.AccountSignInRequest(
+                      otpRequest.requestId(),
+                      account.getEmail(),
+                      "fifth-wrong-secret",
+                      otpRequest.callerContextId(),
+                      new SourceContext("198.51.100.20"))))
+          .isInstanceOf(AccountControlUiIssuanceService.IdempotencyConflictException.class);
+      assertThatThrownBy(() ->
+              issuance.issueAccount(
+                  new AccountControlUiIssuanceService.AccountSignInRequest(
+                      otpRequest.requestId(),
+                      otpRequest.email(),
+                      otpRequest.secret(),
+                      otpRequest.callerContextId(),
+                      new SourceContext("203.0.113.30"))))
+          .isInstanceOf(AccountControlUiIssuanceService.IdempotencyConflictException.class);
+      assertThat(f.<Integer>tx(() -> operations.countReplayFailures(otpOperation))).isEqualTo(5);
     }
     assertThat(f.challenges.findByAccountId(account.getId())).isEmpty();
     var retryOperation = f.tx(() -> operations.findRequest(otpRequest.requestId()));
@@ -1041,11 +1114,12 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
         fixture
             .dsl
             .fetch(
-                "SELECT category, revision::text AS revision, publication_id::text AS publication_id,"
-                    + " policy_id::text AS policy_id, closure_id::text AS closure_id, policy_rule,"
-                    + " closure_rule, source_identity, source_root, publication_digest,"
-                    + " encode(publication_bytes, 'hex') AS publication_bytes_hex"
-                    + " FROM account_fresh_enrollment_policy_publications ORDER BY category, revision")
+                "SELECT category, revision::text AS revision, publication_id::text AS"
+                    + " publication_id, policy_id::text AS policy_id, closure_id::text AS"
+                    + " closure_id, policy_rule, closure_rule, source_identity, source_root,"
+                    + " publication_digest, encode(publication_bytes, 'hex') AS"
+                    + " publication_bytes_hex FROM account_fresh_enrollment_policy_publications"
+                    + " ORDER BY category, revision")
             .stream()
             .map(record -> Arrays.toString(record.intoArray()))
             .toList();
@@ -1053,8 +1127,8 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
         fixture
             .dsl
             .fetch(
-                "SELECT category, publication_id::text AS publication_id, revision::text AS revision"
-                    + " FROM account_fresh_enrollment_policy_current ORDER BY category")
+                "SELECT category, publication_id::text AS publication_id, revision::text AS"
+                    + " revision FROM account_fresh_enrollment_policy_current ORDER BY category")
             .stream()
             .map(record -> Arrays.toString(record.intoArray()))
             .toList();

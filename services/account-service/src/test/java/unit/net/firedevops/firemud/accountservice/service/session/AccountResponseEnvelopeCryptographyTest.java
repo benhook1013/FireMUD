@@ -159,6 +159,17 @@ class AccountResponseEnvelopeCryptographyTest {
   }
 
   @Test
+  void reportsTypedSealExpiryAtTheImmutableRecoveryHorizon() throws IOException {
+    writeManifest(activeManifest("key-one", 1));
+    var cryptography = cryptography(Clock.fixed(RECOVERY_EXPIRY, ZoneOffset.UTC));
+    assertThatThrownBy(() ->
+            cryptography.encrypt(
+                binding(), "test-only response".getBytes(StandardCharsets.UTF_8), RECOVERY_EXPIRY))
+        .isExactlyInstanceOf(
+            AccountResponseEnvelopeCryptography.ResponseSealExpiredException.class);
+  }
+
+  @Test
   void rejectsDecryptionAtTheImmutableRecoveryExpiry() throws IOException {
     writeManifest(activeManifest("key-one", 1));
     var envelope =

@@ -16,12 +16,84 @@ servers:
 security:
   - bearerAuth: []
 components:
+  parameters:
+    FirstInvoiceSubscriptionId:
+      name: subscriptionId
+      in: path
+      required: true
+      description: Full non-nil subscription UUID. Nil and shortened UUIDs are rejected with HTTP 400.
+      schema:
+        type: string
+        format: uuid
+        pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+        not:
+          enum: ['00000000-0000-0000-0000-000000000000']
   securitySchemes:
     bearerAuth:
       type: http
       scheme: bearer
       bearerFormat: JWT
+  responses:
+    FirstInvoiceInvalidRequest:
+      description: >-
+        Malformed request. Gateway validation can return status ERROR; a recognized Account owner refusal
+        returns FIRST_INVOICE_INVALID_REQUEST. An unrecognized upstream response can have no body.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: '#/components/schemas/CheckoutGatewayError'
+              - type: object
+                additionalProperties: false
+                required: [code]
+                properties:
+                  code: {type: string, enum: [FIRST_INVOICE_INVALID_REQUEST]}
+    FirstInvoiceEvidenceRefused:
+      description: >-
+        Exact retained evidence refused or outcome uncertain. The typed Account refusal may be absent.
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [code]
+            properties:
+              code: {type: string, enum: [FIRST_INVOICE_EVIDENCE_REFUSED]}
+    FirstInvoiceTemporarilyUnavailable:
+      description: >-
+        Account authentication/reconciliation or Gateway rate-limit authority unavailable; no automatic retry.
+        Gateway rate-limit unavailability can return status ERROR; a recognized Account owner error returns
+        AUTH_UNAVAILABLE. An unrecognized upstream response can have no body.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: '#/components/schemas/CheckoutGatewayError'
+              - type: object
+                additionalProperties: false
+                required: [code]
+                properties:
+                  code: {type: string, enum: [AUTH_UNAVAILABLE]}
+    FirstInvoiceConfirmationUncertain:
+      description: >-
+        Gateway transport or upstream outcome uncertain. Account provider uncertainty may include the typed body;
+        a Gateway transport failure or unrecognized upstream response can have no body. Preserve and read the
+        original operation; never automatically resend or create a replacement payment.
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [code]
+            properties:
+              code: {type: string, enum: [FIRST_INVOICE_PROVIDER_UNCERTAIN]}
   schemas:
+    CheckoutGatewayError:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: {type: string, enum: [ERROR]}
     GatewayRoute:
       type: object
       properties:
@@ -37,7 +109,421 @@ components:
           type: array
           items:
             type: string
+    FirstInvoiceOwnerState:
+      type: object
+      additionalProperties: false
+      required: [subscriptionId, invoiceId, paymentIntentId, paymentInstrumentId, amount, currency, tupleDigest, expectedRowVersion, state, expiresAt, confirmationRequestId, preRowOriginalRequestId, authorizationVersion]
+      properties:
+        subscriptionId: {type: string, format: uuid}
+        invoiceId: {type: string}
+        paymentIntentId: {type: string}
+        paymentInstrumentId: {type: string, format: uuid}
+        amount: {type: string, pattern: '^[1-9][0-9]*$', description: Exact integer Stripe minor units}
+        currency: {type: string, pattern: '^[a-z]{3}$'}
+        tupleDigest: {type: string, pattern: '^sha256:[0-9a-f]{64}$'}
+        expectedRowVersion: {type: integer, format: int64, minimum: 1}
+        state: {type: string, enum: [AWAITING_PAYMENT, COMMITTED, CANCELED, RECONCILING, OPERATOR_RECONCILIATION_REQUIRED]}
+        expiresAt: {type: string, format: date-time}
+        confirmationRequestId: {type: string, format: uuid, nullable: true}
+        preRowOriginalRequestId: {type: string, format: uuid, nullable: true}
+        authorizationVersion: {type: integer, format: int64, minimum: 0}
+    FirstInvoiceOwnerSessionRefusal:
+      type: object
+      additionalProperties: false
+      required: [code]
+      properties:
+        code: {type: string, enum: [AUTH_SESSION_REVOKED]}
+    FirstInvoiceCredentialRefusal:
+      type: object
+      additionalProperties: false
+      required: [status, error]
+      properties:
+        status: {type: string, enum: [ERROR]}
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message]
+          properties:
+            code: {type: string, enum: [INVALID_CREDENTIALS, AUTH_INVALID_CREDENTIALS]}
+            message: {type: string, enum: [Invalid credentials]}
+    FirstInvoiceHandoff:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [status, clientSecret]
+          properties:
+            status: {type: string, enum: [requires_action]}
+            clientSecret: {type: string, minLength: 1, pattern: '\S', description: Nonblank Account-authorized handoff secret}
+        - type: object
+          additionalProperties: false
+          required: [status]
+          properties:
+            status: {type: string, enum: [processing, succeeded, requires_confirmation, requires_payment_method, AUTHORIZED_NOT_CONFIRMED]}
+            clientSecret: {type: string, nullable: true, enum: [null]}
 paths:
+  /api/account/auth/login:
+    post:
+      operationId: authenticateAccountControlUi
+      x-runtime-status: isolated_only_default_off
+      servers:
+        - url: https://{isolatedHost}
+          description: Configured isolated fixture Gateway; not the production API.
+          variables:
+            isolatedHost: {default: localhost, description: Replace with the actual isolated Gateway TLS host and port.}
+      summary: Authenticate an Account through the verified mTLS Account receiver
+      description: Explicit isolated HTTPS receiving only. No automatic retries. Exact request/context identities bind the durable Account issuance.
+      security: []
+      requestBody:
+        description: The serialized JSON body may be at most 8,192 bytes before parsing.
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [requestId, callerContextId, email, secret]
+              properties:
+                requestId: {type: string, format: uuid, description: Full non-nil UUID.}
+                callerContextId: {type: string, format: uuid, description: Full non-nil UUID.}
+                email:
+                  type: string
+                  maxLength: 254
+                  x-max-utf16-code-units: 254
+                  x-max-utf8-bytes: 320
+                  description: A nonempty local part and domain separated by one @, without whitespace or control characters. At most 254 UTF-16 code units and 320 UTF-8 bytes.
+                secret:
+                  type: string
+                  minLength: 1
+                  maxLength: 1024
+                  writeOnly: true
+                  x-max-utf16-code-units: 1024
+                  x-max-utf8-bytes: 4096
+                  description: The Gateway-to-Account login path requires at most 1024 UTF-16 code units and 4096 UTF-8 bytes. A supplementary Unicode character uses two code units.
+      responses:
+        '200':
+          description: No-store Account identity and memory-only control-ui credential
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [status, data]
+                properties:
+                  status: {type: string, enum: [SUCCESS]}
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [accountId, authToken, expiresAt]
+                    properties:
+                      accountId: {type: string, format: uuid}
+                      authToken: {type: string, maxLength: 16384}
+                      expiresAt: {type: string, format: date-time}
+        '400': {description: Invalid bounded request or actual HTTPS required}
+        '401':
+          description: Primary authentication denied
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [status]
+                properties:
+                  status: {type: string, enum: [DENIED]}
+        '408': {description: Gateway did not receive the complete request body within five seconds}
+        '409':
+          description: Account login request conflicts with retained idempotency evidence
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [status]
+                properties:
+                  status: {type: string, enum: [CONFLICT]}
+        '413': {description: Login request exceeds the Gateway body limit}
+        '415': {description: Login requires an application/json request}
+        '429': {description: Receiving rate limit exceeded}
+        '502': {description: Gateway could not safely complete the Account authentication call}
+        '503': {description: Account authentication or receiving rate-limit authority unavailable}
+  /api/account/billing/hosting/subscriptions/{subscriptionId}/first-invoice:
+    parameters:
+      - $ref: '#/components/parameters/FirstInvoiceSubscriptionId'
+    get:
+      operationId: getAccountHostingFirstInvoice
+      summary: Read the exact first-invoice checkout state
+      x-runtime-status: isolated_only_default_off
+      servers:
+        - url: https://{isolatedHost}
+          description: Configured isolated fixture Gateway; not the production API.
+          variables:
+            isolatedHost: {default: localhost, description: Replace with the actual isolated Gateway TLS host and port.}
+      description: Exact HTTPS Account billing-owner operation. Passes only the necessary authenticated request over verified TLS without retry; Account owns the charge tuple, reauthentication, consent and result.
+      responses:
+        '200':
+          description: No-store exact Account invoice and recovery observations; no payment authority.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstInvoiceOwnerState'
+        '400':
+          $ref: '#/components/responses/FirstInvoiceInvalidRequest'
+        '401':
+          description: Current control-ui owner authority required. Gateway may return an empty body.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstInvoiceOwnerSessionRefusal'
+        '408': {description: Gateway did not receive the complete request body within five seconds}
+        '409':
+          $ref: '#/components/responses/FirstInvoiceEvidenceRefused'
+        '413': {description: Request exceeds the subscription-operation body limit}
+        '429': {description: Receiving rate limit exceeded}
+        '502': {description: Gateway transport or upstream outcome uncertain; never automatically resend}
+        '503':
+          $ref: '#/components/responses/FirstInvoiceTemporarilyUnavailable'
+  /api/account/billing/hosting/subscriptions/{subscriptionId}/first-invoice/reauthenticate:
+    parameters:
+      - $ref: '#/components/parameters/FirstInvoiceSubscriptionId'
+    post:
+      operationId: reauthenticateAccountHostingFirstInvoice
+      summary: Reauthenticate the first-invoice billing owner
+      x-runtime-status: isolated_only_default_off
+      servers:
+        - url: https://{isolatedHost}
+          description: Configured isolated fixture Gateway; not the production API.
+          variables:
+            isolatedHost: {default: localhost, description: Replace with the actual isolated Gateway TLS host and port.}
+      description: Exact HTTPS Account billing-owner operation. Passes only the necessary authenticated request over verified TLS without retry; Account owns the charge tuple, reauthentication, consent and result. Account validates the typed billingBinding against the retained invoice and authorization attempt.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [requestId, confirmationRequestId, email, secret, billingBinding]
+              properties:
+                requestId: {type: string, format: uuid}
+                confirmationRequestId: {type: string, format: uuid}
+                email: {type: string, format: email}
+                secret: {type: string, format: password, writeOnly: true}
+                billingBinding:
+                  type: object
+                  additionalProperties: false
+                  description: >-
+                    Bind the exact retained invoice and original operation; unbound historical evidence cannot authorize new consent.
+                    For a fresh INITIAL_CONFIRMATION, choose and retain one non-nil operation UUID.
+                    Send it as confirmationRequestId, billingBinding.originalRequestId, and the future
+                    /confirm requestId. The reauthentication requestId is a separate evidence UUID.
+                    PRE_ROW_RENEWAL uses the invoice response's preRowOriginalRequestId as originalRequestId.
+                    FOLLOWUP_RENEWAL uses its confirmationRequestId. For either renewal, use the fresh
+                    authorization UUID as the reauthentication confirmationRequestId.
+                    For INITIAL_CONFIRMATION and PRE_ROW_RENEWAL, send expectedAuthorizationVersion 0.
+                    For FOLLOWUP_RENEWAL, use the current authorizationVersion from the retained invoice.
+                    Send that same expectedAuthorizationVersion in the corresponding /renew request.
+                  required: [originalRequestId, expectedRowVersion, expectedAuthorizationVersion, acceptedTupleDigest, invoiceExpiresAt, authorizationPurpose]
+                  properties:
+                    originalRequestId: {type: string, format: uuid}
+                    expectedRowVersion: {type: integer, format: int64, minimum: 1}
+                    expectedAuthorizationVersion: {type: integer, format: int64, minimum: 0}
+                    acceptedTupleDigest: {type: string, pattern: '^sha256:[0-9a-f]{64}$'}
+                    invoiceExpiresAt: {type: string, format: date-time}
+                    authorizationPurpose: {type: string, enum: [INITIAL_CONFIRMATION, PRE_ROW_RENEWAL, FOLLOWUP_RENEWAL]}
+      responses:
+        '200':
+          description: No-store retained evidence for the requested billing purpose.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [evidenceId]
+                properties:
+                  evidenceId: {type: string, format: uuid}
+        '400':
+          $ref: '#/components/responses/FirstInvoiceInvalidRequest'
+        '401':
+          description: >-
+            Account refused the current control-ui authority or the supplied primary credentials.
+            An explicit AUTH_INVALID_CREDENTIALS or INVALID_CREDENTIALS denial does not by itself
+            mean the bearer was rejected. Gateway may return an empty body.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/FirstInvoiceOwnerSessionRefusal'
+                  - $ref: '#/components/schemas/FirstInvoiceCredentialRefusal'
+        '408': {description: Gateway did not receive the complete request body within five seconds}
+        '409':
+          $ref: '#/components/responses/FirstInvoiceEvidenceRefused'
+        '413': {description: Request exceeds the subscription-operation body limit}
+        '415': {description: Action requires an application/json request}
+        '429': {description: Receiving rate limit exceeded}
+        '502': {description: Gateway transport or upstream outcome uncertain; never automatically resend}
+        '503':
+          $ref: '#/components/responses/FirstInvoiceTemporarilyUnavailable'
+  /api/account/billing/hosting/subscriptions/{subscriptionId}/first-invoice/confirm:
+    parameters:
+      - $ref: '#/components/parameters/FirstInvoiceSubscriptionId'
+    post:
+      operationId: confirmAccountHostingFirstInvoice
+      summary: Confirm the original first-invoice payment
+      x-runtime-status: isolated_only_default_off
+      servers:
+        - url: https://{isolatedHost}
+          description: Configured isolated fixture Gateway; not the production API.
+          variables:
+            isolatedHost: {default: localhost, description: Replace with the actual isolated Gateway TLS host and port.}
+      description: Exact HTTPS Account billing-owner operation. Passes only the necessary authenticated request over verified TLS without retry; Account owns the charge tuple, reauthentication, consent and result.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [requestId, expectedRowVersion, reauthenticationEvidenceId, acceptedTupleDigest, acceptCharge]
+              properties:
+                requestId: {type: string, format: uuid}
+                expectedRowVersion: {type: integer, format: int64, minimum: 1}
+                reauthenticationEvidenceId: {type: string, format: uuid}
+                acceptedTupleDigest: {type: string, pattern: '^sha256:[0-9a-f]{64}$'}
+                acceptCharge: {type: boolean, enum: [true]}
+      responses:
+        '200':
+          description: No-store command status or authorized handoff; only Account can establish fulfillment.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstInvoiceHandoff'
+        '400':
+          $ref: '#/components/responses/FirstInvoiceInvalidRequest'
+        '401':
+          description: Current control-ui owner authority required. Gateway may return an empty body.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstInvoiceOwnerSessionRefusal'
+        '408': {description: Gateway did not receive the complete request body within five seconds}
+        '409':
+          $ref: '#/components/responses/FirstInvoiceEvidenceRefused'
+        '413': {description: Request exceeds the subscription-operation body limit}
+        '415': {description: Action requires an application/json request}
+        '429': {description: Receiving rate limit exceeded}
+        '502':
+          $ref: '#/components/responses/FirstInvoiceConfirmationUncertain'
+        '503':
+          $ref: '#/components/responses/FirstInvoiceTemporarilyUnavailable'
+  /api/account/billing/hosting/subscriptions/{subscriptionId}/first-invoice/renew:
+    parameters:
+      - $ref: '#/components/parameters/FirstInvoiceSubscriptionId'
+    post:
+      operationId: renewAccountHostingFirstInvoice
+      summary: Renew authorization for the original first-invoice checkout
+      x-runtime-status: isolated_only_default_off
+      servers:
+        - url: https://{isolatedHost}
+          description: Configured isolated fixture Gateway; not the production API.
+          variables:
+            isolatedHost: {default: localhost, description: Replace with the actual isolated Gateway TLS host and port.}
+      description: Exact HTTPS Account billing-owner operation. Passes only the necessary authenticated request over verified TLS without retry; Account owns the charge tuple, reauthentication, consent and result.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [requestId, authorizationRequestId, expectedAuthorizationVersion, expectedRowVersion, reauthenticationEvidenceId, acceptedTupleDigest, acceptCharge]
+              properties:
+                requestId:
+                  type: string
+                  format: uuid
+                  description: Retained original operation ID; use preRowOriginalRequestId for pre-row renewal or confirmationRequestId for follow-up renewal.
+                authorizationRequestId:
+                  type: string
+                  format: uuid
+                  description: Distinct fresh authorization UUID sent as confirmationRequestId to /reauthenticate for this renewal.
+                expectedAuthorizationVersion: {type: integer, format: int64, minimum: 0}
+                expectedRowVersion: {type: integer, format: int64, minimum: 1}
+                reauthenticationEvidenceId: {type: string, format: uuid}
+                acceptedTupleDigest: {type: string, pattern: '^sha256:[0-9a-f]{64}$'}
+                acceptCharge: {type: boolean, enum: [true]}
+      responses:
+        '200':
+          description: No-store status or authorized handoff for the same original operation; never create a replacement payment.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstInvoiceHandoff'
+        '400':
+          $ref: '#/components/responses/FirstInvoiceInvalidRequest'
+        '401':
+          description: Current control-ui owner authority required. Gateway may return an empty body.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstInvoiceOwnerSessionRefusal'
+        '408': {description: Gateway did not receive the complete request body within five seconds}
+        '409':
+          $ref: '#/components/responses/FirstInvoiceEvidenceRefused'
+        '413': {description: Request exceeds the subscription-operation body limit}
+        '415': {description: Action requires an application/json request}
+        '429': {description: Receiving rate limit exceeded}
+        '502':
+          $ref: '#/components/responses/FirstInvoiceConfirmationUncertain'
+        '503':
+          $ref: '#/components/responses/FirstInvoiceTemporarilyUnavailable'
+  /api/account/billing/hosting/webhook:
+    post:
+      operationId: receiveAccountHostingFirstInvoiceSignedEvent
+      summary: Forward an exact raw provider-signed first-invoice event
+      x-runtime-status: isolated_only_default_off
+      servers:
+        - url: https://{isolatedHost}
+          description: Configured isolated fixture Gateway; not the production API.
+          variables:
+            isolatedHost: {default: localhost, description: Replace with the actual isolated Gateway TLS host and port.}
+      security: []
+      description: Separately authenticated exact-byte provider signed event, at most 256 KiB. Forwards one signature header over verified HTTPS without retry or redirects.
+      parameters:
+        - name: Stripe-Signature
+          in: header
+          required: true
+          schema: {type: string, maxLength: 4096}
+      requestBody:
+        required: true
+        description: >-
+          Exact raw UTF-8 JSON provider event authenticated by Stripe-Signature.
+          The raw request body must not exceed 262144 bytes (256 KiB), enforced
+          before forwarding. This is a byte limit, not a JSON character limit.
+          Forward the original bytes unchanged without parsing or reserialization,
+          automatic retries, or redirects.
+        x-max-body-bytes: 262144
+        content:
+          application/json:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '200':
+          description: No-store terminal Account acknowledgement. Only COMMITTED denotes payment fulfillment.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [state]
+                properties:
+                  state: {type: string, enum: [COMMITTED, CANCELED, IGNORED, OPERATOR_RECONCILIATION_REQUIRED]}
+        '400': {description: Invalid signed event or provider signature}
+        '401': {description: Account refused transport authentication}
+        '408': {description: Gateway did not receive the complete request body within five seconds}
+        '409': {description: Account could not accept this event against retained state}
+        '413': {description: Request exceeds the webhook body limit}
+        '429': {description: Receiving rate limit exceeded}
+        '502': {description: Gateway transport or upstream outcome remains uncertain}
+        '503': {description: Account reconciliation or Gateway rate-limit authority unavailable; provider delivery may be retried}
   /ping:
     get:
       summary: Health check

@@ -41,6 +41,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -381,6 +382,15 @@ public final class CanonicalHostingSubscriptionTestFixture {
     return fixture;
   }
 
+  /** Same isolated receiving namespace, selected before immutable tenant-source creation. */
+  public static Fixture createAwaitingPayment(
+      DataSource source, Account account, String namespace, Path checkoutDirectory) {
+    var fixture = createInternal(source, Objects.requireNonNull(account), namespace, null);
+    fixture.withCheckoutDirectory(checkoutDirectory).awaitFirstInvoice();
+    fixture.providerStatus("incomplete");
+    return fixture;
+  }
+
   /** Fresh Account insert through the real identity/authority owner, with a real test password. */
   public static Account createBillingAccount(DSLContext dsl, TransactionTemplate transaction) {
     var generations = new AccountAuthorityGenerationRepository(dsl);
@@ -655,7 +665,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     }
 
     public void loseNextConfirmationResponse() {
-      transport.loseNextConfirmationResponse = true;
+      transport.loseNextConfirmationResponse.set(true);
     }
 
     public String lastConfirmationIdempotencyKey() {
@@ -1140,7 +1150,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     private final boolean terminalReadOnly;
     private final Clock clock;
     private final Instant providerSubscriptionCreatedAt;
-    private String status = "requires_confirmation";
+    private volatile String status = "requires_confirmation";
     private String terminalInvoiceStatus = "void";
     private String terminalIntentStatus = "canceled";
     private String terminalDirectIntentId;
@@ -1151,8 +1161,8 @@ public final class CanonicalHostingSubscriptionTestFixture {
     private final AtomicReference<Runnable> duringRead = new AtomicReference<>();
     private final AtomicInteger confirmations = new AtomicInteger();
     private String confirmationIdempotencyKey;
-    private String confirmationStatus = "succeeded";
-    private boolean loseNextConfirmationResponse;
+    private volatile String confirmationStatus = "succeeded";
+    private final AtomicBoolean loseNextConfirmationResponse = new AtomicBoolean();
     private String lastConfirmationIdempotencyKey;
     private final AtomicReference<String> confirmedSuccessPayload = new AtomicReference<>();
 
@@ -1277,7 +1287,8 @@ public final class CanonicalHostingSubscriptionTestFixture {
                 + "\"}}";
       } else if (path.equals("/v1/invoices/" + invoiceId)) {
         assertThat(method).isEqualTo(RequestMethod.GET);
-        boolean paid = "succeeded".equals(status);
+        String invoiceStatus = status;
+        boolean paid = "succeeded".equals(invoiceStatus);
         json =
             "{\"id\":\""
                 + invoiceId
@@ -1296,7 +1307,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
                 + ",\"pricing\":{\"type\":\"price_details\",\"price_details\":{\"price\":\""
                 + creation.planQuote().providerPriceId()
                 + "\"}}}]},\"payments\":{\"object\":\"list\",\"has_more\":false,\"data\":[{\"object\":\"invoice_payment\",\"is_default\":true,\"payment\":{\"type\":\"payment_intent\",\"payment_intent\":"
-                + intent(status)
+                + intent(invoiceStatus)
                 + "}}]}}";
       } else if (path.equals("/v1/payment_intents/" + intentId)) {
         assertThat(method).isEqualTo(RequestMethod.GET);
@@ -1317,8 +1328,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
         if ("succeeded".equals(status)) {
           retainProviderSuccess(json);
         }
-        if (loseNextConfirmationResponse) {
-          loseNextConfirmationResponse = false;
+        if (loseNextConfirmationResponse.getAndSet(false)) {
           throw new com.stripe.exception.ApiConnectionException(
               "Controlled accepted confirmation response was lost");
         }
@@ -1621,6 +1631,48 @@ public final class CanonicalHostingSubscriptionTestFixture {
       return awaitFirstInvoice().payments();
     }
 
+    /** Actual SDK with only the existing bounded controlled transports, never Stripe network IO. */
+    public com.stripe.StripeClient receivingClient() {
+      var checkoutTransport = awaitFirstInvoice().transport;
+      return new com.stripe.StripeClient(
+          new StripeResponseGetter() {
+            @Override
+            public <T extends StripeObject> T request(
+                BaseAddress address,
+                RequestMethod method,
+                String path,
+                Map<String, Object> params,
+                Type type,
+                RequestOptions options,
+                ApiMode mode)
+                throws StripeException {
+              StripeResponseGetter selected = checkoutTransport;
+              if (path.startsWith("/v1/subscriptions/")) {
+                if (!path.equals("/v1/subscriptions/" + providerId)) {
+                  throw new AssertionError("Unexpected subscription path in isolated receiving");
+                }
+                selected = transport;
+              }
+              return selected.request(address, method, path, params, type, options, mode);
+            }
+
+            @Override
+            public InputStream requestStream(
+                BaseAddress address,
+                RequestMethod method,
+                String path,
+                Map<String, Object> params,
+                RequestOptions options,
+                ApiMode mode) {
+              throw new AssertionError("No streaming provider calls in isolated receiving");
+            }
+          });
+    }
+
+    public String receivingWebhookSecret() {
+      return WEBHOOK_SECRET;
+    }
+
     public StripeHostingFirstInvoicePaymentClient firstInvoiceProvider() {
       return awaitFirstInvoice().provider();
     }
@@ -1742,18 +1794,19 @@ public final class CanonicalHostingSubscriptionTestFixture {
   }
 
   public static final class ControlledStripeTransport implements StripeResponseGetter {
-    private String json;
-    private int reads;
-    private Runnable duringRead;
+    private volatile String json;
+    private final AtomicInteger reads = new AtomicInteger();
+    private final AtomicReference<Runnable> duringRead = new AtomicReference<>();
 
     public int reads() {
-      return reads;
+      return reads.get();
     }
 
     /** One-shot owner mutation while the real SDK request is outside Account SQL. */
     public void duringRead(Runnable action) {
-      if (duringRead != null) throw new IllegalStateException("A provider-read action is pending");
-      duringRead = Objects.requireNonNull(action);
+      if (!duringRead.compareAndSet(null, Objects.requireNonNull(action))) {
+        throw new IllegalStateException("A provider-read action is pending");
+      }
     }
 
     private StripeHostingSubscriptionObserver boundedObserver(Clock clock) {
@@ -1799,9 +1852,8 @@ public final class CanonicalHostingSubscriptionTestFixture {
       assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
       assertThat(method).isEqualTo(RequestMethod.GET);
       assertThat(path).startsWith("/v1/subscriptions/");
-      reads++;
-      Runnable action = duringRead;
-      duringRead = null;
+      reads.incrementAndGet();
+      Runnable action = duringRead.getAndSet(null);
       if (action != null) action.run();
       return json;
     }

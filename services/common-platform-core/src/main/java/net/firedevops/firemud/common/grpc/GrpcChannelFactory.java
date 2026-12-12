@@ -37,6 +37,13 @@ public class GrpcChannelFactory {
     return buildChannel(target, defaultPort, properties, keepAlive, null, false);
   }
 
+  /** Builds a dedicated channel for calls that require explicit reconciliation before replay. */
+  public ManagedChannel buildNonRetryingChannel(
+      String target, int defaultPort, CommonGrpcClientProperties properties, boolean keepAlive)
+      throws SSLException {
+    return buildChannelWithoutRetries(target, defaultPort, properties, keepAlive);
+  }
+
   private ManagedChannel buildChannel(
       String target,
       int defaultPort,
@@ -53,7 +60,10 @@ public class GrpcChannelFactory {
     if (properties.isPlaintext()) {
       ManagedChannelBuilder<?> builder = createPlaintextBuilder(resolved, defaultPort);
       configureKeepAlive(builder, keepAlive);
-      if (!retriesEnabled) builder.disableRetry().disableServiceConfigLookUp();
+      if (!retriesEnabled) {
+        builder.disableRetry();
+        builder.disableServiceConfigLookUp();
+      }
       return builder.build();
     }
 
@@ -84,11 +94,14 @@ public class GrpcChannelFactory {
     }
     configureKeepAlive(builder, keepAlive);
     // Resolver-supplied service config must not add retries, hedging or method timeouts here.
-    if (!retriesEnabled) builder.disableRetry().disableServiceConfigLookUp();
+    if (!retriesEnabled) {
+      builder.disableRetry();
+      builder.disableServiceConfigLookUp();
+    }
     return builder.build();
   }
 
-  private ManagedChannelBuilder<?> createPlaintextBuilder(String resolved, int defaultPort) {
+  protected ManagedChannelBuilder<?> createPlaintextBuilder(String resolved, int defaultPort) {
     if (resolved.contains("://")) {
       return ManagedChannelBuilder.forTarget(resolved).usePlaintext();
     }
@@ -98,7 +111,7 @@ public class GrpcChannelFactory {
     return ManagedChannelBuilder.forAddress(host, port).usePlaintext();
   }
 
-  private NettyChannelBuilder createTlsBuilder(String resolved, int defaultPort) {
+  protected NettyChannelBuilder createTlsBuilder(String resolved, int defaultPort) {
     if (resolved.contains("://")) {
       return NettyChannelBuilder.forTarget(resolved);
     }

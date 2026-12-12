@@ -15,6 +15,20 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dev-tools/validation/check-authz-route-matrix.py"
 MATRIX = ROOT / "design/architecture/system-architecture-authz-route-matrix.yaml"
+EXPECTED_FIRST_INVOICE_LIVE_CHECKS = {
+    "issuer_generation",
+    "account_generation",
+    "current_subscription_owner",
+}
+EXPECTED_FIRST_INVOICE_ROUTES = (
+    "GET /billing/hosting/subscriptions/{subscriptionId}/first-invoice",
+    (
+        "POST /billing/hosting/subscriptions/{subscriptionId}/first-invoice/"
+        "reauthenticate"
+    ),
+    "POST /billing/hosting/subscriptions/{subscriptionId}/first-invoice/confirm",
+    "POST /billing/hosting/subscriptions/{subscriptionId}/first-invoice/renew",
+)
 
 
 def load_validator():
@@ -138,6 +152,156 @@ class AuthzRouteMatrixValidationTest(unittest.TestCase):
 
     def test_current_matrix_passes(self):
         self.assertEqual([], self.validator.validate(MATRIX))
+
+    def test_first_invoice_routes_require_current_owner_and_generations(self):
+        self.assertEqual(EXPECTED_FIRST_INVOICE_ROUTES, self.validator.FIRST_INVOICE_ROUTES)
+        self.assertEqual(
+            EXPECTED_FIRST_INVOICE_LIVE_CHECKS,
+            self.validator.FIRST_INVOICE_REQUIRED_LIVE_CHECKS,
+        )
+        for route_name in EXPECTED_FIRST_INVOICE_ROUTES:
+            with self.subTest(route=route_name):
+                document = self.validator.yaml.safe_load(MATRIX.read_text(encoding="utf-8"))
+                route = route_for(document, "account-service", route_name)
+                self.assertEqual("target_not_currently_routable", route["route_status"])
+                self.assertTrue(
+                    (
+                        EXPECTED_FIRST_INVOICE_LIVE_CHECKS
+                        | {
+                            "retained_first_invoice_binding"
+                            if route_name.startswith("GET ")
+                            else "exact_reserved_instrument"
+                        }
+                    ).issubset(route["required_live_checks"])
+                )
+
+    def test_first_invoice_live_checks_cannot_be_omitted_or_aliased(self):
+        for route_name in EXPECTED_FIRST_INVOICE_ROUTES:
+            required = EXPECTED_FIRST_INVOICE_LIVE_CHECKS | {
+                "retained_first_invoice_binding" if route_name.startswith("GET ") else "exact_reserved_instrument"
+            }
+            for required_check in sorted(required):
+                for substitute_alias in (False, True):
+                    with self.subTest(route=route_name, check=required_check, alias=substitute_alias):
+                        document = self.validator.yaml.safe_load(MATRIX.read_text(encoding="utf-8"))
+                        route = route_for(document, "account-service", route_name)
+                        route["required_live_checks"].remove(required_check)
+                        if substitute_alias:
+                            route["required_live_checks"].append(
+                                "binding_ownership"
+                                if required_check == "current_subscription_owner"
+                                else "explicit_per_subscription_binding"
+                            )
+
+                        errors = validate_document(self.validator, document)
+                        self.assertIn(
+                            f"account-service {route_name} is missing required first-invoice live checks: "
+                            f"{[required_check]}",
+                            errors,
+                        )
+
+    def test_first_invoice_post_routes_cannot_exchange_mutation_contracts(self):
+        document = self.validator.yaml.safe_load(MATRIX.read_text(encoding="utf-8"))
+        confirm_name, renew_name = EXPECTED_FIRST_INVOICE_ROUTES[2:4]
+        confirm = route_for(document, "account-service", confirm_name)
+        renew = route_for(document, "account-service", renew_name)
+        confirm_contract, renew_contract = confirm["mutation_contract"], renew["mutation_contract"]
+        confirm["mutation_contract"], renew["mutation_contract"] = renew_contract, confirm_contract
+        errors = validate_document(self.validator, document)
+        self.assertIn(
+            f"account-service {confirm_name} must declare mutation_contract {confirm_contract}", errors
+        )
+        self.assertIn(
+            f"account-service {renew_name} must declare mutation_contract {renew_contract}", errors
+        )
+
+    def test_first_invoice_routes_must_retain_bearer_profile_and_registry_state(self):
+        for route_name in EXPECTED_FIRST_INVOICE_ROUTES:
+            with self.subTest(route=route_name):
+                document = self.validator.yaml.safe_load(MATRIX.read_text(encoding="utf-8"))
+                route = route_for(document, "account-service", route_name)
+                for field in (
+                    "accepted_token_profiles", "issued_token_state", "token_type", "token_issuer", "token_audience"
+                ):
+                    del route[field]
+                errors = validate_document(self.validator, document)
+                self.assertIn(
+                    f"account-service {route_name} must declare accepted_token_profiles=['control-ui']", errors
+                )
+                self.assertIn(
+                    f"account-service {route_name} must declare current_exact_active_control_ui_registry_record",
+                    errors,
+                )
+
+    def test_first_invoice_read_binding_cannot_be_made_a_live_instrument_gate(self):
+        document = self.validator.yaml.safe_load(MATRIX.read_text(encoding="utf-8"))
+        route = route_for(document, "account-service", EXPECTED_FIRST_INVOICE_ROUTES[0])
+        route["required_live_checks"].append("exact_reserved_instrument")
+        self.assertTrue(
+            any("must use retained read binding" in error for error in validate_document(self.validator, document))
+        )
+        route["required_live_checks"].remove("exact_reserved_instrument")
+        route["mutation_contract"] = "current_owner_exact_subscription_and_instrument"
+        self.assertTrue(
+            any("read-only exact invoice/reservation" in error for error in validate_document(self.validator, document))
+        )
+
+    def test_first_invoice_mutations_cannot_reuse_read_binding(self):
+        for route_name in EXPECTED_FIRST_INVOICE_ROUTES[1:]:
+            with self.subTest(route=route_name):
+                document = self.validator.yaml.safe_load(MATRIX.read_text(encoding="utf-8"))
+                route = route_for(document, "account-service", route_name)
+                route["required_live_checks"].append("retained_first_invoice_binding")
+                self.assertTrue(
+                    any(
+                        "cannot substitute retained read binding" in error
+                        for error in validate_document(self.validator, document)
+                    )
+                )
+
+    def test_first_invoice_routes_require_account_scope_and_classification(self):
+        for field, value in (("classification", "public"), ("scope", "public")):
+            with self.subTest(field=field):
+                document = self.validator.yaml.safe_load(MATRIX.read_text(encoding="utf-8"))
+                route_name = EXPECTED_FIRST_INVOICE_ROUTES[2]
+                route_for(document, "account-service", route_name)[field] = value
+                errors = validate_document(self.validator, document)
+                self.assertIn(
+                    f"account-service {route_name} must declare account scope and account_scoped classification",
+                    errors,
+                )
+
+    def test_first_invoice_routes_must_bind_the_authenticated_current_billing_owner(self):
+        for route_name in EXPECTED_FIRST_INVOICE_ROUTES:
+            with self.subTest(route=route_name):
+                document = self.validator.yaml.safe_load(
+                    MATRIX.read_text(encoding="utf-8")
+                )
+                route = route_for(document, "account-service", route_name)
+                self.assertEqual(
+                    "authenticated_current_subscription_billing_owner", route["subject_binding"]
+                )
+                route["subject_binding"] = "explicit_target_account_id"
+
+                self.assertIn(
+                    f"account-service {route_name} must declare subject_binding "
+                    "authenticated_current_subscription_billing_owner",
+                    validate_document(self.validator, document),
+                )
+
+    def test_first_invoice_routes_cannot_be_promoted_while_held(self):
+        for route_name in EXPECTED_FIRST_INVOICE_ROUTES:
+            with self.subTest(route=route_name):
+                document = self.validator.yaml.safe_load(
+                    MATRIX.read_text(encoding="utf-8")
+                )
+                route = route_for(document, "account-service", route_name)
+                route["route_status"] = "current_openapi_operator_surface"
+
+                self.assertIn(
+                    f"account-service {route_name} must remain target_not_currently_routable",
+                    validate_document(self.validator, document),
+                )
 
     def test_moderation_root_contract_declares_receiving_redemption_and_selector(self):
         document = self.validator.yaml.safe_load(MATRIX.read_text(encoding="utf-8"))

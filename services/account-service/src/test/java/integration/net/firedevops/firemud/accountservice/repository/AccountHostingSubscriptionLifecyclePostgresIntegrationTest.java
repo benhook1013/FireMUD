@@ -3500,9 +3500,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     assertThatThrownBy(() ->
             checkout.prepareConfirmationDispatch(
                 CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD))
-        .isInstanceOf(org.jooq.exception.IntegrityConstraintViolationException.class)
-        .hasStackTraceContaining(
-            "Unconsented paid invoice requires operator resolution before confirmation");
+        .isInstanceOf(
+            AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained.class);
     assertThat(originalReceivedAt.toInstant()).isBefore(capturedAt);
     assertThat(checkout.confirmations()).isZero();
     assertThat(checkout.providerReads()).isEqualTo(providerReads);
@@ -4266,8 +4265,9 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                                       CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD))
                               .get(20, TimeUnit.SECONDS))
                       .isInstanceOf(java.util.concurrent.ExecutionException.class)
-                      .hasStackTraceContaining(
-                          "Unconsented paid invoice requires operator resolution");
+                      .hasCauseInstanceOf(
+                          AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained
+                              .class);
                 }
                 return classification;
               })
@@ -4300,6 +4300,31 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     assertThat(classification.candidate()).isNull();
     assertThat(classification.reconciliationOnly()).isTrue();
     assertThat(count(c, "stripe_event_inbox")).isOne();
+    assertThat(checkout.confirmations()).isZero();
+  }
+
+  @Test
+  void signedIntakeRetainedAfterReauthenticationPreventsConsent() throws Exception {
+    Context c = context("latest");
+    Fixture f = fixture(c);
+    var checkout = prepareFirstInvoice(f);
+    f.clock().advanceToAtLeast(checkout.invoice().capturedAt());
+    advanceWithDatabaseTime(c, f.clock(), Duration.ZERO);
+    var signed = checkout.syntheticSignedSuccessAt(checkout.invoice().capturedAt());
+    var verified = checkout.verifier().verify(signed.payload(), signed.signature());
+    var inbox = new StripeEventInboxRepository(c.dsl());
+
+    assertThatThrownBy(() ->
+            checkout.prepareConfirmationDispatch(
+                CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD,
+                () -> in(c, () -> inbox.retainOrReplay(verified))))
+        .isInstanceOf(
+            AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained.class);
+    assertThat(count(c, "stripe_event_inbox")).isOne();
+    assertThat(count(c, "account_recent_reauthentication_consumptions")).isZero();
+    assertThat(count(c, "subscription_first_invoice_confirmations")).isZero();
+    assertThat(count(c, "subscription_first_invoice_authorizations")).isZero();
+    assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();
     assertThat(checkout.confirmations()).isZero();
   }
 
@@ -4374,8 +4399,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     assertThatThrownBy(() ->
             checkout.prepareConfirmationDispatch(
                 CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD))
-        .isInstanceOf(RuntimeException.class)
-        .hasStackTraceContaining("Unconsented paid invoice requires operator resolution");
+        .isInstanceOf(
+            AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained.class);
     assertThat(count(c, "subscription_first_invoice_confirmations")).isZero();
     assertThat(count(c, "subscription_first_invoice_command_claims")).isZero();
     assertThat(count(c, "subscription_first_invoice_completions")).isZero();

@@ -7,7 +7,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.inOrder;
-import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -28,6 +27,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountAuthorityUnavailable;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.SignedPaymentRead;
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier;
@@ -55,6 +55,7 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.AbstractPlatformTransactionManager;
 import org.springframework.transaction.support.DefaultTransactionStatus;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 class AccountHostingFirstInvoicePaymentServiceTest {
   private final AccountControlUiActorService actors = mock(AccountControlUiActorService.class);
@@ -78,6 +79,34 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     TransactionSynchronizationManager.setActualTransactionActive(false);
     if (TransactionSynchronizationManager.isSynchronizationActive())
       TransactionSynchronizationManager.clearSynchronization();
+  }
+
+  @Test
+  void authenticatedOwnerReadExposesOnlyTheVerifiedOriginalReferenceWithoutRestoringProof() {
+    var invoice = signedCandidate().invoice();
+    var original = UUID.randomUUID();
+    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+    when(actor.accountId()).thenReturn(invoice.ownerAccountId());
+    when(actors.withCurrentAccount(eq("bearer"), any()))
+        .thenAnswer(call -> {
+          java.util.function.Function<
+                  AccountControlUiActorService.AccountAuthenticatedActor, Object>
+              action = call.getArgument(1);
+          return action.apply(actor);
+        });
+    when(payments.requireOwner(invoice.subscriptionId(), invoice.ownerAccountId()))
+        .thenReturn(invoice);
+    when(payments.ownerRowVersion(invoice.subscriptionId(), invoice.ownerAccountId()))
+        .thenReturn(3L);
+    when(payments.preRowOriginalRequestId(invoice.subscriptionId(), invoice.ownerAccountId()))
+        .thenReturn(original);
+    var view = service.describeOwner("bearer", invoice.subscriptionId());
+    assertThat(view.preRowOriginalRequestId()).isEqualTo(original);
+    assertThat(view.confirmationRequestId()).isNull();
+    assertThat(view.authorizationVersion()).isZero();
+    assertThat(view.expectedRowVersion()).isEqualTo(3);
+    assertThat(view.tupleDigest()).isEqualTo(invoice.digest());
+    verifyNoInteractions(reauthentication, provider, lifecycle, inbox, verifier);
   }
 
   @ParameterizedTest
@@ -429,12 +458,15 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     UUID requestId = candidate.requestId();
     when(payments.confirmationRequestId(invoice.subscriptionId())).thenReturn(requestId);
     when(payments.hasQualifyingSignedSuccessIntake(invoice, requestId)).thenReturn(true);
+    org.mockito.Mockito.lenient()
+        .when(payments.preRowOriginalRequestId(invoice.subscriptionId(), invoice.ownerAccountId()))
+        .thenReturn(UUID.randomUUID());
 
     var status = service.describeOwner("bearer", invoice.subscriptionId());
 
     assertThat(status.state()).isEqualTo("RECONCILING");
     assertThat(status.confirmationRequestId()).isEqualTo(candidate.requestId());
-    assertThat(status.openingRequestId()).isNull();
+    assertThat(status.preRowOriginalRequestId()).isNull();
     verifyNoInteractions(inbox, reauthentication, provider, lifecycle);
   }
 
@@ -474,7 +506,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
       verify(payments, never()).hasReconciliationOnlySignedSuccessIntake(invoice);
     }
     assertThat(status.confirmationRequestId()).isEqualTo(confirmationRequestId);
-    assertThat(status.openingRequestId()).isNull();
+    assertThat(status.preRowOriginalRequestId()).isNull();
     verifyNoInteractions(inbox, reauthentication, provider, lifecycle);
   }
 
@@ -523,19 +555,19 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     when(payments.hasCanceledCheckout(invoice)).thenReturn(true);
     var unprovedCancellation = service.describeOwner("bearer", subscriptionId);
     assertThat(unprovedCancellation.state()).isEqualTo("OPERATOR_RECONCILIATION_REQUIRED");
-    assertThat(unprovedCancellation.openingRequestId()).isNull();
+    assertThat(unprovedCancellation.preRowOriginalRequestId()).isNull();
     var canceled = service.describeOwner("bearer", subscriptionId);
     assertThat(canceled.state()).isEqualTo("CANCELED");
     assertThat(canceled.confirmationRequestId()).isEqualTo(confirmationId);
-    assertThat(canceled.openingRequestId()).isNull();
+    assertThat(canceled.preRowOriginalRequestId()).isNull();
 
     when(payments.retainedSuccess(subscriptionId)).thenReturn(Optional.empty());
-    lenient().when(payments.hasReconciliationOnlySignedSuccessIntake(invoice)).thenReturn(true);
     assertThat(service.describeOwner("bearer", subscriptionId).state()).isEqualTo("CANCELED");
+    when(payments.hasReconciliationOnlySignedSuccessIntake(invoice)).thenReturn(true);
     when(payments.confirmationRequestId(subscriptionId)).thenReturn(null);
     var canceledWithoutConsent = service.describeOwner("bearer", subscriptionId);
     assertThat(canceledWithoutConsent.state()).isEqualTo("RECONCILING");
-    assertThat(canceledWithoutConsent.openingRequestId()).isNull();
+    assertThat(canceledWithoutConsent.preRowOriginalRequestId()).isNull();
     when(payments.confirmationRequestId(subscriptionId)).thenReturn(confirmationId);
     when(payments.hasQualifyingSignedSuccessIntake(invoice, confirmationId)).thenReturn(true);
     assertThat(service.describeOwner("bearer", subscriptionId).state()).isEqualTo("RECONCILING");
@@ -543,7 +575,13 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     var latePaidConflict = service.describeOwner("bearer", subscriptionId);
     assertThat(latePaidConflict.state()).isEqualTo("OPERATOR_RECONCILIATION_REQUIRED");
     assertThat(latePaidConflict.confirmationRequestId()).isEqualTo(confirmationId);
-    assertThat(latePaidConflict.openingRequestId()).isNull();
+    assertThat(latePaidConflict.preRowOriginalRequestId()).isNull();
+    when(payments.confirmationRequestId(subscriptionId)).thenReturn(null);
+    when(payments.hasReconciliationOnlySignedSuccessIntake(invoice)).thenReturn(false);
+    var canceledWithoutConfirmation = service.describeOwner("bearer", subscriptionId);
+    assertThat(canceledWithoutConfirmation.state()).isEqualTo("CANCELED");
+    assertThat(canceledWithoutConfirmation.confirmationRequestId()).isNull();
+    assertThat(canceledWithoutConfirmation.preRowOriginalRequestId()).isNull();
     verify(payments, times(2)).hasCommittedCancellationForPaidFailure(invoice, lifecycleRequestId);
     verifyNoInteractions(reauthentication, provider, lifecycle);
   }
@@ -635,6 +673,19 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     verifyNoInteractions(provider);
     verify(payments, never()).retainSignedSuccess(any(), any());
     verify(payments, never()).retainSignedOutcome(any(), any());
+  }
+
+  @Test
+  void vetoOnlyExactIntakeReconcilesWithoutProviderOrLifecycleWork() throws Exception {
+    var event = mock(StripeHostingWebhookVerifier.VerifiedEvent.class);
+    when(verifier.verify("signed", "header")).thenReturn(event);
+    when(payments.classifySignedEvent(event))
+        .thenReturn(
+            new AccountHostingFirstInvoicePaymentRepository.SignedClassification(null, true, true));
+    assertThat(service.completeSigned("signed", "header").state()).isEqualTo("RECONCILING");
+    verify(inbox).retainOrReplay(event);
+    verifyNoInteractions(provider, lifecycle);
+    verify(payments, never()).hasPreConsentLatePaidReplay(any());
   }
 
   @Test
@@ -829,11 +880,12 @@ class AccountHostingFirstInvoicePaymentServiceTest {
               call.getArgument(1);
           return action.apply(actor);
         });
-    when(payments.requireOwner(invoice.subscriptionId(), invoice.ownerAccountId()))
-        .thenReturn(invoice);
     long rowVersion = 4;
-    when(payments.ownerRowVersion(invoice.subscriptionId(), invoice.ownerAccountId()))
-        .thenReturn(rowVersion);
+    when(payments.readReauthenticationOwnerBinding(
+            invoice.subscriptionId(), invoice.ownerAccountId()))
+        .thenReturn(
+            new AccountHostingFirstInvoicePaymentRepository.ReauthenticationOwnerBinding(
+                invoice, rowVersion, null, 0, null));
     var skewedService = serviceAt(invoice.expiresAt().plusMillis(250));
     UUID requestId = UUID.randomUUID();
     var evidence = mock(AccountRecentReauthenticationEvidence.class);
@@ -878,11 +930,12 @@ class AccountHostingFirstInvoicePaymentServiceTest {
               call.getArgument(1);
           return action.apply(actor);
         });
-    when(payments.requireOwner(invoice.subscriptionId(), invoice.ownerAccountId()))
-        .thenReturn(invoice);
     long rowVersion = 4;
-    when(payments.ownerRowVersion(invoice.subscriptionId(), invoice.ownerAccountId()))
-        .thenReturn(rowVersion);
+    when(payments.readReauthenticationOwnerBinding(
+            invoice.subscriptionId(), invoice.ownerAccountId()))
+        .thenReturn(
+            new AccountHostingFirstInvoicePaymentRepository.ReauthenticationOwnerBinding(
+                invoice, rowVersion, null, 0, null));
     var liveService = serviceAt(invoice.expiresAt().minusSeconds(60));
     var narrowPolicy = mock(AccountRecentReauthenticationPolicy.Effective.class);
     when(narrowPolicy.recentAgeSeconds()).thenReturn(5L);
@@ -917,7 +970,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"payable", "settled", "exact replay", "renewal"})
+  @ValueSource(strings = {"payable", "settled", "busy", "exact replay", "replay busy", "renewal"})
   void typedBillingReauthenticationChecksCheckoutOnlyForFreshProof(String checkout)
       throws com.stripe.exception.StripeException {
     var invoice = signedCandidate().invoice();
@@ -930,34 +983,49 @@ class AccountHostingFirstInvoicePaymentServiceTest {
               call.getArgument(1);
           return action.apply(actor);
         });
-    when(payments.requireOwner(invoice.subscriptionId(), invoice.ownerAccountId()))
-        .thenReturn(invoice);
     long rowVersion = 2L;
-    when(payments.ownerRowVersion(invoice.subscriptionId(), invoice.ownerAccountId()))
-        .thenReturn(rowVersion);
+    var ownerBinding =
+        new AccountHostingFirstInvoicePaymentRepository.ReauthenticationOwnerBinding(
+            invoice,
+            rowVersion,
+            new net.firedevops.firemud.accountservice.repository.AccountSubscriptionCreateRequest
+                .OwnerFence(invoice.ownerAccountId(), 3L, UUID.randomUUID()),
+            invoice.instrumentVersion(),
+            net.firedevops.firemud.accountservice.repository.AccountPaymentInstrumentRecord.State
+                .ATTACHABLE);
+    when(payments.readReauthenticationOwnerBinding(
+            invoice.subscriptionId(), invoice.ownerAccountId()))
+        .thenReturn(ownerBinding);
     when(provider.confirmationTransportBudget()).thenReturn(Duration.ofSeconds(7));
     var effective = mock(AccountRecentReauthenticationPolicy.Effective.class);
     when(effective.recentAgeSeconds()).thenReturn(60L);
     var evidence = mock(AccountRecentReauthenticationEvidence.class);
     var evidenceId = UUID.randomUUID();
     when(evidence.evidenceId()).thenReturn(evidenceId);
-    boolean exactReplay = "exact replay".equals(checkout);
+    var ownerTransactions = new LocalTransactions();
+    var ownerTransaction = new TransactionTemplate(ownerTransactions);
+    boolean replayBusy = "replay busy".equals(checkout);
+    boolean exactReplay = "exact replay".equals(checkout) || replayBusy;
     when(reauthentication.reauthenticateAndBindBilling(
             any(), eq(actors), eq("bearer"), any(), any()))
-        .thenAnswer(call -> {
-          if (!exactReplay) {
-            Consumer<AccountRecentReauthenticationPolicy.Effective> check = call.getArgument(3);
-            check.accept(effective);
-          }
-          Consumer<AccountRecentReauthenticationEvidence> bind = call.getArgument(4);
-          bind.accept(evidence);
-          return evidence;
-        });
+        .thenAnswer(call ->
+            ownerTransaction.execute(unused -> {
+              if (!exactReplay) {
+                Consumer<AccountRecentReauthenticationPolicy.Effective> check = call.getArgument(3);
+                check.accept(effective);
+              }
+              Consumer<AccountRecentReauthenticationEvidence> bind = call.getArgument(4);
+              bind.accept(evidence);
+              return evidence;
+            }));
     var refusal = new IllegalStateException("First invoice is no longer payable");
-    if ("settled".equals(checkout)) {
-      org.mockito.Mockito.doThrow(refusal)
+    var busy =
+        mock(AccountHostingFirstInvoicePaymentRepository.FreshReauthenticationInvoiceBusy.class);
+    if ("settled".equals(checkout) || "busy".equals(checkout)) {
+      org.mockito.Mockito.doThrow("busy".equals(checkout) ? busy : refusal)
           .when(payments)
-          .requireReauthenticationEligible(invoice, invoice.ownerAccountId());
+          .requireReauthenticationEligible(
+              org.mockito.ArgumentMatchers.same(ownerBinding), eq(invoice.ownerAccountId()));
     }
     UUID evidenceRequestId = UUID.fromString("00000000-0000-0000-0000-000000000001");
     UUID original = UUID.fromString("00000000-0000-0000-0000-000000000002");
@@ -981,6 +1049,12 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             authorization,
             authorizationVersion,
             purpose);
+    if (replayBusy) {
+      org.mockito.Mockito.doThrow(busy)
+          .when(payments)
+          .bindReauthenticationContext(
+              invoice.ownerAccountId(), invoice.subscriptionId(), billingContext, evidence);
+    }
     java.util.function.Supplier<UUID> request =
         () ->
             liveService.reauthenticate(
@@ -996,7 +1070,17 @@ class AccountHostingFirstInvoicePaymentServiceTest {
                 purpose,
                 "person@example.test",
                 "test-only-secret");
-    if ("settled".equals(checkout)) {
+    if ("busy".equals(checkout) || replayBusy) {
+      assertThatThrownBy(request::get)
+          .isExactlyInstanceOf(org.springframework.dao.CannotAcquireLockException.class)
+          .hasCause(busy);
+      assertThat(ownerTransactions.boundaries)
+          .extracting(TransactionBoundary::outcome)
+          .containsExactly("begin", "rollback");
+      assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+      verify(payments, org.mockito.Mockito.times(replayBusy ? 1 : 0))
+          .bindReauthenticationContext(any(), any(), any(), any());
+    } else if ("settled".equals(checkout)) {
       assertThatThrownBy(request::get).isSameAs(refusal);
       verify(payments, never()).bindReauthenticationContext(any(), any(), any(), any());
     } else {
@@ -1019,7 +1103,8 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             authorization,
             billingContext);
     verify(payments, org.mockito.Mockito.times(exactReplay ? 0 : 1))
-        .requireReauthenticationEligible(invoice, invoice.ownerAccountId());
+        .requireReauthenticationEligible(
+            org.mockito.ArgumentMatchers.same(ownerBinding), eq(invoice.ownerAccountId()));
     verify(provider, never()).confirm(any(), any(), any());
   }
 
@@ -1138,9 +1223,88 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
+  @CsvSource({
+    "false, false, signed", "false, true, signed", "true, false, signed", "true, true, signed",
+    "false, false, proof", "false, true, proof", "true, false, proof", "true, true, proof",
+    "false, false, consent", "false, true, consent", "true, false, consent", "true, true, consent"
+  })
+  void exactCheckoutRefusalKeepsItsCauseUnlessTheBearerExpired(
+      boolean renewal, boolean expired, String refusalSite) throws Exception {
+    UUID account = UUID.randomUUID(),
+        subscription = UUID.randomUUID(),
+        requestId = UUID.randomUUID(),
+        authorization = UUID.randomUUID(),
+        evidenceId = UUID.randomUUID();
+    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+    when(actor.accountId()).thenReturn(account);
+    when(actors.withCurrentAccount(eq("bearer"), any()))
+        .thenAnswer(call -> {
+          java.util.function.Function<
+                  AccountControlUiActorService.AccountAuthenticatedActor, Object>
+              action = call.getArgument(1);
+          return action.apply(actor);
+        });
+    var evidence = mock(AccountRecentReauthenticationEvidence.class);
+    if (!"proof".equals(refusalSite)) {
+      when(evidence.recentAgeSeconds()).thenReturn(8L);
+      when(provider.confirmationTransportBudget()).thenReturn(Duration.ofSeconds(2));
+    }
+    UUID proofOperation = renewal ? authorization : requestId;
+    RuntimeException refusal =
+        switch (refusalSite) {
+          case "signed" ->
+              new AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained();
+          case "proof" -> mock(AccountRecentReauthenticationService.BillingProofExpired.class);
+          case "consent" -> new AccountHostingFirstInvoicePaymentRepository.BillingTimeExpired();
+          default -> throw new AssertionError(refusalSite);
+        };
+    var proofLookup =
+        when(
+            reauthentication.requireCurrentBillingEvidenceLocked(
+                evidenceId, account, proofOperation));
+    if ("proof".equals(refusalSite)) {
+      proofLookup.thenThrow(refusal);
+    } else {
+      proofLookup.thenReturn(evidence);
+    }
+    if (!"proof".equals(refusalSite) && renewal) {
+      when(payments.renewAuthorization(
+              account, requestId, authorization, subscription, 4, 1, "tuple", evidence))
+          .thenThrow(refusal);
+    } else if (!"proof".equals(refusalSite)) {
+      when(payments.prepareConfirmation(account, requestId, subscription, 4, "tuple", evidence))
+          .thenThrow(refusal);
+    }
+    if (expired) {
+      org.mockito.Mockito.doThrow(
+              mock(AccountControlUiActorService.OriginalAccountBearerTimeRefused.class))
+          .when(actors)
+          .requireCurrentOriginalToken(actor);
+    }
+    var failure =
+        assertThatThrownBy(() -> {
+          if (renewal) {
+            service.renew(
+                "bearer", subscription, requestId, authorization, 4, 1, evidenceId, "tuple");
+          } else {
+            service.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple");
+          }
+        });
+    if (expired) {
+      failure.isInstanceOf(VerificationException.class);
+    } else {
+      failure.isSameAs(refusal);
+    }
+    verify(actors).requireCurrentOriginalToken(actor);
+    verify(payments, never()).readDispatch(any(), any());
+    verify(provider, never()).confirm(any(), any(), any());
+  }
+
+  @ParameterizedTest
+  @CsvSource({"false, false", "true, false", "false, true"})
   void renewedProofIsConsumedForItsOwnIdentityAndClaimRechecksCurrentOwnerAfterProviderReads(
-      boolean bearerExpiresDuringProviderRead) throws Exception {
+      boolean bearerExpiresDuringProviderRead, boolean bearerExpiresBeforeResponse)
+      throws Exception {
     UUID account = UUID.randomUUID(),
         original = UUID.randomUUID(),
         authorization = UUID.randomUUID(),
@@ -1160,6 +1324,12 @@ class AccountHostingFirstInvoicePaymentServiceTest {
               action = call.getArgument(1);
           return action.apply(actor);
         });
+    if (bearerExpiresBeforeResponse) {
+      org.mockito.Mockito.doNothing()
+          .doThrow(mock(AccountControlUiActorService.OriginalAccountBearerTimeRefused.class))
+          .when(actors)
+          .requireCurrentOriginalToken(actor);
+    }
     var proof = mock(AccountRecentReauthenticationEvidence.class);
     when(proof.billingContext())
         .thenReturn(mock(AccountRecentReauthenticationEvidence.BillingContext.class));
@@ -1198,6 +1368,12 @@ class AccountHostingFirstInvoicePaymentServiceTest {
                   "bearer", subscription, original, authorization, 3, 1, evidenceId, "tuple"))
           .isSameAs(bearerRefusal);
       verify(payments, never()).claimCommand(any(), any(), any(), any());
+    } else if (bearerExpiresBeforeResponse) {
+      assertThatThrownBy(() ->
+              service.renew(
+                  "bearer", subscription, original, authorization, 3, 1, evidenceId, "tuple"))
+          .isInstanceOf(VerificationException.class);
+      verify(payments).claimCommand(dispatch, account, transportBudget, bearerExpiry);
     } else {
       var result =
           service.renew("bearer", subscription, original, authorization, 3, 1, evidenceId, "tuple");
@@ -1221,6 +1397,8 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   @ValueSource(
       strings = {
         "success",
+        "bearer expired after retention",
+        "bearer expired after retention refusal",
         "delayed success",
         "clock wait exhausted",
         "resampled success",
@@ -1243,6 +1421,9 @@ class AccountHostingFirstInvoicePaymentServiceTest {
               action = call.getArgument(1);
           return action.apply(actor);
         });
+    boolean bearerExpired = retentionOutcome.startsWith("bearer expired");
+    boolean retentionRefused =
+        "permanent".equals(retentionOutcome) || retentionOutcome.endsWith("retention refusal");
     var proof = mock(AccountRecentReauthenticationEvidence.class);
     when(proof.billingContext())
         .thenReturn(mock(AccountRecentReauthenticationEvidence.BillingContext.class));
@@ -1315,14 +1496,40 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           .when(payments)
           .retainNoSendBeforePost(observation);
     }
-    if ("permanent".equals(retentionOutcome)) {
-      org.mockito.Mockito.doThrow(new IllegalStateException("exact observation refused"))
+    if (bearerExpired || retentionRefused) {
+      var retentionTransaction = new AtomicReference<Object>();
+      doAnswer(
+              call -> {
+                assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+                retentionTransaction.set(transactions.currentTransaction);
+                if (retentionRefused) throw new IllegalStateException("exact observation refused");
+                return null;
+              })
           .when(payments)
           .retainNoSendBeforePost(observation);
+      if (bearerExpired) {
+        doAnswer(call -> null)
+            .doAnswer(call -> {
+              assertThat(retentionTransaction.get()).isNotNull();
+              assertThat(transactions.boundaries)
+                  .containsSubsequence(
+                      new TransactionBoundary(retentionTransaction.get(), "begin"),
+                      new TransactionBoundary(
+                          retentionTransaction.get(), retentionRefused ? "rollback" : "commit"));
+              throw mock(AccountControlUiActorService.OriginalAccountBearerTimeRefused.class);
+            })
+            .when(actors)
+            .requireCurrentOriginalToken(actor);
+      }
     }
-    if (clockWaitExhausted
-        || "permanent".equals(retentionOutcome)
-        || (transientFailure && !expectRetry)) {
+    if (bearerExpired) {
+      assertThatThrownBy(
+              () -> service.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple"))
+          .isInstanceOf(VerificationException.class);
+      var response = inOrder(payments, actors);
+      response.verify(payments).retainNoSendBeforePost(observation);
+      response.verify(actors).requireCurrentOriginalToken(actor);
+    } else if (clockWaitExhausted || retentionRefused || (transientFailure && !expectRetry)) {
       assertThatThrownBy(
               () -> service.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple"))
           .isSameAs(observation);
@@ -1367,6 +1574,10 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     "verification_refused, false",
     "verification_refused, true",
     "verification_unavailable, true",
+    "registry_unavailable, true",
+    "bearer_currentness_refused, true",
+    "authority_unavailable, true",
+    "source_evidence_unavailable, true",
     "authorization, false",
     "authorization, true",
     "final_bearer_check, false",
@@ -1386,14 +1597,28 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     var bearerExpiry = Instant.parse("2026-11-10T00:00:00Z");
     when(actor.expiresAt()).thenReturn(bearerExpiry);
     boolean verificationUnavailable = "verification_unavailable".equals(refusalPoint);
-    boolean beforeCallback =
-        "before_callback".equals(refusalPoint)
-            || "verification_refused".equals(refusalPoint)
-            || verificationUnavailable;
+    boolean registryUnavailable = "registry_unavailable".equals(refusalPoint);
+    boolean bearerCurrentnessRefused = "bearer_currentness_refused".equals(refusalPoint);
+    boolean preserveAfterNoSend =
+        "verification_refused".equals(refusalPoint)
+            || verificationUnavailable
+            || "authority_unavailable".equals(refusalPoint)
+            || "source_evidence_unavailable".equals(refusalPoint)
+            || registryUnavailable
+            || bearerCurrentnessRefused;
+    boolean beforeCallback = "before_callback".equals(refusalPoint) || preserveAfterNoSend;
     RuntimeException originalRefusal =
         switch (refusalPoint) {
           case "verification_refused" -> new VerificationException();
           case "verification_unavailable" -> new VerificationUnavailableException();
+          case "authority_unavailable" -> mock(AccountAuthorityUnavailable.class);
+          case "source_evidence_unavailable" ->
+              new net.firedevops.firemud.accountservice.repository
+                  .AccountAuthoritySourceEvidenceRepository.SourceEvidenceUnavailableException();
+          case "registry_unavailable" ->
+              mock(AccountControlUiRegistryReader.RegistryUnavailableException.class);
+          case "bearer_currentness_refused" ->
+              new AccountControlUiActorService.AccountBearerCurrentnessRefused();
           default -> new IllegalStateException("final dispatch authorization refused");
         };
     var actorReads = new java.util.concurrent.atomic.AtomicInteger();
@@ -1435,17 +1660,27 @@ class AccountHostingFirstInvoicePaymentServiceTest {
                 .AccountHostingFirstInvoicePaymentRepository.CommandClaim.class);
     when(payments.claimCommand(dispatch, account, transportBudget, bearerExpiry)).thenReturn(claim);
     var exactRefusal = mock(ClaimTransportBudgetRefused.class);
+    var billingRefusalSample = bearerExpiry.minusMillis(1);
+    when(exactRefusal.observedAtFor(claim)).thenReturn(billingRefusalSample);
     when(payments.requireClaimTransportAvailable(dispatch, claim, account, transportBudget))
         .thenAnswer(call -> {
           assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
           if (provedClaimExpiry) throw exactRefusal;
-          return bearerExpiry;
+          return billingRefusalSample;
         });
     switch (refusalPoint) {
-      case "authorized", "before_callback", "verification_refused", "verification_unavailable" -> {}
+      case "authorized",
+          "before_callback",
+          "verification_refused",
+          "verification_unavailable",
+          "registry_unavailable",
+          "authority_unavailable",
+          "source_evidence_unavailable",
+          "bearer_currentness_refused" -> {}
       case "final_bearer_check" ->
           org.mockito.Mockito.doNothing()
               .doThrow(originalRefusal)
+              .doNothing()
               .when(actors)
               .requireCurrentOriginalToken(actor);
       case "authorization" ->
@@ -1456,6 +1691,20 @@ class AccountHostingFirstInvoicePaymentServiceTest {
       default -> throw new AssertionError(refusalPoint);
     }
     var handoff = mock(StripeHostingFirstInvoicePaymentClient.Handoff.class);
+    var expiredBeforePost = mock(StripeHostingFirstInvoicePaymentClient.ExpiredBeforePost.class);
+    var transportBudgetBeforePost =
+        mock(StripeHostingFirstInvoicePaymentClient.TransportBudgetBeforePost.class);
+    // The pre-authorization case hits the absolute deadline; the in-transaction refusals
+    // exercise the insufficient-budget case while the billing window is still open.
+    var validUntil = beforeCallback ? billingRefusalSample : billingRefusalSample.plusMillis(1);
+    var retainedNoSend = beforeCallback ? expiredBeforePost : transportBudgetBeforePost;
+    if (provedClaimExpiry) {
+      when(dispatch.validUntil()).thenReturn(validUntil);
+      when(dispatch.requestId()).thenReturn(requestId);
+      when(retainedNoSend.requestId()).thenReturn(requestId);
+      when(retainedNoSend.observedAt()).thenReturn(billingRefusalSample);
+      when(payments.noSendObservationClockDelay(retainedNoSend)).thenReturn(Duration.ZERO);
+    }
     when(provider.confirm(eq(dispatch), any(), any()))
         .thenAnswer(call -> {
           java.util.function.Supplier<
@@ -1469,20 +1718,37 @@ class AccountHostingFirstInvoicePaymentServiceTest {
               authorizeDispatch = call.getArgument(2);
           var exactClaim = claimCommand.get();
           assertThat(exactClaim).isSameAs(claim);
-          assertThat(authorizeDispatch.apply(exactClaim)).isEqualTo(bearerExpiry);
+          try {
+            assertThat(authorizeDispatch.apply(exactClaim)).isEqualTo(bearerExpiry);
+          } catch (ClaimTransportBudgetRefused refusal) {
+            assertThat(refusal).isSameAs(exactRefusal);
+            Instant sample = refusal.observedAtFor(exactClaim);
+            var observation =
+                sample.isBefore(dispatch.validUntil())
+                    ? transportBudgetBeforePost
+                    : expiredBeforePost;
+            assertThat(observation.requestId()).isEqualTo(dispatch.requestId());
+            assertThat(observation.observedAt()).isEqualTo(sample);
+            throw observation;
+          }
           return handoff;
         });
 
-    if (authorized) {
-      assertThat(
-              service.confirm(
-                  "bearer",
-                  subscription,
-                  requestId,
-                  expectedRowVersion,
-                  evidenceId,
-                  acceptedTupleDigest))
-          .isSameAs(handoff);
+    if (authorized || (provedClaimExpiry && !preserveAfterNoSend)) {
+      var result =
+          service.confirm(
+              "bearer",
+              subscription,
+              requestId,
+              expectedRowVersion,
+              evidenceId,
+              acceptedTupleDigest);
+      if (authorized) {
+        assertThat(result).isSameAs(handoff);
+      } else {
+        assertThat(result.status()).isEqualTo("AUTHORIZED_NOT_CONFIRMED");
+        assertThat(result.clientSecret()).isNull();
+      }
     } else {
       assertThatThrownBy(() ->
               service.confirm(
@@ -1492,7 +1758,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
                   expectedRowVersion,
                   evidenceId,
                   acceptedTupleDigest))
-          .isSameAs(provedClaimExpiry && !verificationUnavailable ? exactRefusal : originalRefusal);
+          .isSameAs(originalRefusal);
     }
 
     verify(payments)
@@ -1522,15 +1788,21 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     if (authorized || "final_bearer_check".equals(refusalPoint)) {
       finalAuthorization.verify(actors).requireCurrentOriginalToken(actor);
     } else {
-      verify(actors).requireCurrentOriginalToken(actor);
+      verify(actors, times(provedClaimExpiry && !preserveAfterNoSend ? 2 : 1))
+          .requireCurrentOriginalToken(actor);
     }
-    if (authorized || verificationUnavailable) {
+    if (authorized) {
       verify(payments, never())
           .requireClaimTransportAvailable(dispatch, claim, account, transportBudget);
     } else {
       finalAuthorization
           .verify(payments)
           .requireClaimTransportAvailable(dispatch, claim, account, transportBudget);
+    }
+    if (provedClaimExpiry) {
+      finalAuthorization.verify(payments).retainNoSendBeforePost(retainedNoSend);
+    } else {
+      verify(payments, never()).retainNoSendBeforePost(any());
     }
     verify(payments, never()).validateHandoffAuthorization(dispatch, account, proof);
     verifyNoInteractions(inbox, lifecycle, verifier);
@@ -1598,9 +1870,22 @@ class AccountHostingFirstInvoicePaymentServiceTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"0, 1, true", "1, 0, true", "1, 1, false"})
+  @CsvSource({
+    "0, 1, true, false, false",
+    "1, 0, true, false, false",
+    "1, 1, false, false, false",
+    "0, 1, true, true, false",
+    "0, 0, true, true, false",
+    "0, 1, true, true, true",
+    "0, 0, true, true, true"
+  })
   void secretHandoffRequiresCurrentBearerAndInvoiceAfterDisclosureTransaction(
-      long invoiceExpiryOffset, long bearerExpiryOffset, boolean expired) throws Exception {
+      long invoiceExpiryOffset,
+      long bearerExpiryOffset,
+      boolean expired,
+      boolean databaseRefuses,
+      boolean validationRefuses)
+      throws Exception {
     UUID account = UUID.randomUUID(),
         subscription = UUID.randomUUID(),
         requestId = UUID.randomUUID(),
@@ -1639,13 +1924,38 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     var providerHandoff = mock(StripeHostingFirstInvoicePaymentClient.Handoff.class);
     when(providerHandoff.clientSecret()).thenReturn("pi_exact_secret_controlled");
     when(provider.confirm(eq(dispatch), any(), any())).thenReturn(providerHandoff);
+    var billingExpired = mock(AccountHostingFirstInvoicePaymentRepository.HandoffExpired.class);
     doAnswer(
             call -> {
               assertThat(now.get()).isBefore(validUntil).isBefore(bearerExpiry);
+              if (validationRefuses) {
+                now.set(transactionReturnedAt);
+                throw billingExpired;
+              }
               return null;
             })
         .when(payments)
         .validateHandoffAuthorization(dispatch, account, proof);
+    var originalBearerExpired =
+        mock(AccountControlUiActorService.OriginalAccountBearerTimeRefused.class);
+    if (databaseRefuses && !validationRefuses) {
+      doAnswer(
+              call -> {
+                now.set(transactionReturnedAt);
+                throw billingExpired;
+              })
+          .when(payments)
+          .requireUnexpiredHandoff(dispatch);
+    }
+    if (databaseRefuses) {
+      doAnswer(
+              call -> {
+                if (!now.get().isBefore(bearerExpiry)) throw originalBearerExpired;
+                return null;
+              })
+          .when(actors)
+          .requireCurrentOriginalToken(actor);
+    }
     var checkout =
         new AccountHostingFirstInvoicePaymentService(
             actors,
@@ -1659,10 +1969,18 @@ class AccountHostingFirstInvoicePaymentServiceTest {
             clock);
 
     if (expired) {
-      assertThatThrownBy(
-              () -> checkout.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple"))
-          .isInstanceOf(IllegalStateException.class)
-          .hasMessage("Exact current first-invoice owner/payment evidence refused");
+      var refusal =
+          assertThatThrownBy(
+              () -> checkout.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple"));
+      if (databaseRefuses) {
+        refusal.isSameAs(bearerExpiryOffset == 0 ? originalBearerExpired : billingExpired);
+      } else if (bearerExpiryOffset == 0) {
+        refusal.isInstanceOf(VerificationException.class);
+      } else {
+        refusal
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessage("Exact current first-invoice owner/payment evidence refused");
+      }
     } else {
       assertThat(
               checkout
@@ -1677,8 +1995,159 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         .prepareConfirmation(account, requestId, subscription, 4, "tuple", proof);
     disclosure.verify(actors).requireCurrentOriginalToken(actor);
     disclosure.verify(payments).validateHandoffAuthorization(dispatch, account, proof);
-    disclosure.verify(actors).requireCurrentOriginalToken(actor);
+    disclosure
+        .verify(actors, times(databaseRefuses && !validationRefuses ? 2 : 1))
+        .requireCurrentOriginalToken(actor);
     assertThat(now.get()).isEqualTo(transactionReturnedAt);
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "proof, false",
+    "proof, true",
+    "result, false",
+    "result, true",
+    "evidence, false",
+    "evidence, true",
+    "transport, false",
+    "transport, true"
+  })
+  void finalProofAndProviderHandoffExpiryPreserveOriginalBearerRefusal(
+      String refusalSite, boolean bearerElapsed) throws Exception {
+    UUID account = UUID.randomUUID(),
+        subscription = UUID.randomUUID(),
+        requestId = UUID.randomUUID(),
+        evidenceId = UUID.randomUUID();
+    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+    when(actor.accountId()).thenReturn(account);
+    when(actors.withCurrentAccount(eq("bearer"), any()))
+        .thenAnswer(call -> {
+          java.util.function.Function<
+                  AccountControlUiActorService.AccountAuthenticatedActor, Object>
+              action = call.getArgument(1);
+          return action.apply(actor);
+        });
+    var proof = mock(AccountRecentReauthenticationEvidence.class);
+    when(proof.recentAgeSeconds()).thenReturn(8L);
+    var dispatch = mock(ConfirmationDispatch.class);
+    when(dispatch.reauthenticationEvidenceId()).thenReturn(evidenceId);
+    when(dispatch.authorizationRequestId()).thenReturn(requestId);
+    when(payments.prepareConfirmation(account, requestId, subscription, 4, "tuple", proof))
+        .thenReturn(dispatch);
+    when(payments.readDispatch(dispatch, account)).thenReturn(dispatch);
+    when(provider.confirmationTransportBudget()).thenReturn(Duration.ofSeconds(7));
+    var bearerRefusal = mock(AccountControlUiActorService.OriginalAccountBearerTimeRefused.class);
+    if (bearerElapsed) {
+      org.mockito.Mockito.doNothing()
+          .doThrow(bearerRefusal)
+          .when(actors)
+          .requireCurrentOriginalToken(actor);
+    }
+    Exception refusal;
+    var evidenceRefused = "evidence".equals(refusalSite);
+    var transportRefused = "transport".equals(refusalSite);
+    if (!"proof".equals(refusalSite)) {
+      refusal =
+          evidenceRefused
+              ? new StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused()
+              : transportRefused
+                  ? mock(com.stripe.exception.StripeException.class)
+                  : mock(StripeHostingFirstInvoicePaymentClient.ProviderResultExpired.class);
+      when(reauthentication.requireCurrentBillingEvidenceLocked(evidenceId, account, requestId))
+          .thenReturn(proof);
+      when(provider.confirm(eq(dispatch), any(), any())).thenThrow(refusal);
+    } else {
+      refusal = mock(AccountRecentReauthenticationService.BillingProofExpired.class);
+      when(reauthentication.requireCurrentBillingEvidenceLocked(evidenceId, account, requestId))
+          .thenReturn(proof, proof)
+          .thenThrow(refusal);
+      var handoff = mock(StripeHostingFirstInvoicePaymentClient.Handoff.class);
+      when(handoff.clientSecret()).thenReturn("pi_exact_secret_controlled");
+      when(provider.confirm(eq(dispatch), any(), any())).thenReturn(handoff);
+    }
+    var result =
+        assertThatThrownBy(
+            () -> service.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple"));
+    if ((evidenceRefused || transportRefused) && bearerElapsed) {
+      result.isExactlyInstanceOf(VerificationException.class);
+    } else {
+      result.isSameAs(bearerElapsed ? bearerRefusal : refusal);
+    }
+    verify(provider).confirm(eq(dispatch), any(), any());
+    verify(payments, never()).retainNoSendBeforePost(any());
+    verify(payments, never()).validateHandoffAuthorization(dispatch, account, proof);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+  void preclaimBillingExpiryPrefersExpiredBearerWithoutAuthorizingDispatch(
+      boolean invoiceExpired, boolean bearerElapsed) throws Exception {
+    UUID account = UUID.randomUUID(),
+        subscription = UUID.randomUUID(),
+        requestId = UUID.randomUUID(),
+        evidenceId = UUID.randomUUID();
+    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+    when(actor.accountId()).thenReturn(account);
+    when(actors.withCurrentAccount(eq("bearer"), any()))
+        .thenAnswer(call -> {
+          java.util.function.Function<
+                  AccountControlUiActorService.AccountAuthenticatedActor, Object>
+              action = call.getArgument(1);
+          return action.apply(actor);
+        });
+    var proof = mock(AccountRecentReauthenticationEvidence.class);
+    when(proof.recentAgeSeconds()).thenReturn(8L);
+    var dispatch = mock(ConfirmationDispatch.class);
+    when(dispatch.reauthenticationEvidenceId()).thenReturn(evidenceId);
+    when(dispatch.authorizationRequestId()).thenReturn(requestId);
+    when(payments.prepareConfirmation(account, requestId, subscription, 4, "tuple", proof))
+        .thenReturn(dispatch);
+    when(payments.readDispatch(dispatch, account)).thenReturn(dispatch);
+    var transportBudget = Duration.ofSeconds(2);
+    when(provider.confirmationTransportBudget()).thenReturn(transportBudget);
+
+    RuntimeException refusal;
+    var lockedProof =
+        when(reauthentication.requireCurrentBillingEvidenceLocked(evidenceId, account, requestId));
+    if (invoiceExpired) {
+      refusal = mock(AccountHostingFirstInvoicePaymentRepository.HandoffExpired.class);
+      lockedProof.thenReturn(proof);
+      when(proof.billingContext())
+          .thenReturn(mock(AccountRecentReauthenticationEvidence.BillingContext.class));
+      Instant bearerExpiry = Instant.parse("2026-01-01T00:00:00Z");
+      when(actor.expiresAt()).thenReturn(bearerExpiry);
+      when(payments.claimCommand(dispatch, account, transportBudget, bearerExpiry))
+          .thenThrow(refusal);
+    } else {
+      refusal = mock(AccountRecentReauthenticationService.BillingProofExpired.class);
+      lockedProof.thenReturn(proof, proof).thenThrow(refusal);
+    }
+    if (bearerElapsed) {
+      org.mockito.Mockito.doNothing()
+          .doThrow(mock(AccountControlUiActorService.OriginalAccountBearerTimeRefused.class))
+          .when(actors)
+          .requireCurrentOriginalToken(actor);
+    }
+    when(provider.confirm(eq(dispatch), any(), any()))
+        .thenAnswer(call -> {
+          java.util.function.Supplier<AccountHostingFirstInvoicePaymentRepository.CommandClaim>
+              claim = call.getArgument(1);
+          claim.get();
+          throw new AssertionError("expired billing evidence must not permit dispatch");
+        });
+
+    var failure =
+        assertThatThrownBy(
+            () -> service.confirm("bearer", subscription, requestId, 4, evidenceId, "tuple"));
+    if (bearerElapsed) {
+      failure.isExactlyInstanceOf(VerificationException.class);
+    } else {
+      failure.isSameAs(refusal);
+    }
+    verify(actors, times(2)).requireCurrentOriginalToken(actor);
+    verify(payments, times(invoiceExpired ? 1 : 0)).claimCommand(any(), any(), any(), any());
+    verify(payments, never()).authorizeClaimedDispatch(any(), any(), any(), any(), any(), any());
+    verify(payments, never()).retainNoSendBeforePost(any());
   }
 
   private static ConfirmationDispatch signedCandidate() {

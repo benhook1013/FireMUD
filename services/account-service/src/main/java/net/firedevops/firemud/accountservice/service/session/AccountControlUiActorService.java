@@ -10,6 +10,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Function;
+import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAuthority;
 import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService.CapturedEnvironmentBoundary;
@@ -23,7 +24,11 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** Genuine creator actor/currentness and same-transaction original Draft ordering; unregistered. */
+/**
+ * Genuine Account and creator currentness with same-transaction original Draft ordering. Only the
+ * Account actor is selected by isolated checkout receiving; default production activation stays
+ * closed.
+ */
 public final class AccountControlUiActorService {
   private static final AccountAsymmetricJwtVerifier.ExplicitRouteProfilePolicy POLICY =
       new AccountAsymmetricJwtVerifier.ExplicitRouteProfilePolicy(
@@ -39,7 +44,7 @@ public final class AccountControlUiActorService {
           16384,
           claims -> ControlUiJwtProfileValidator.validateClaims(claims, 1));
   private final AccountControlUiIssuanceRepository operations;
-  private final AccountControlUiAuthority authority;
+  private final AccountControlUiAccountAuthority authority;
   private final AccountControlUiSignerOwner signers;
   private final AccountControlUiCoordination registry;
   private final AccountJwtJwksTrustedSource publicSource;
@@ -55,7 +60,7 @@ public final class AccountControlUiActorService {
           "Injected Draft fence repository is an internal Account owner transaction collaborator.")
   public AccountControlUiActorService(
       AccountControlUiIssuanceRepository operations,
-      AccountControlUiAuthority authority,
+      AccountControlUiAccountAuthority authority,
       AccountControlUiSignerOwner signers,
       AccountControlUiCoordination registry,
       AccountJwtJwksTrustedSource publicSource,
@@ -79,6 +84,7 @@ public final class AccountControlUiActorService {
 
   public AuthenticatedActor authenticate(
       String compactJwt, UUID selectedTenant, CapturedEnvironmentBoundary environment) {
+    tenantAuthority();
     return withCurrent(
         compactJwt,
         selectedTenant,
@@ -195,6 +201,7 @@ public final class AccountControlUiActorService {
       CapturedEnvironmentBoundary environment,
       Function<Current, T> action) {
     outsideSql();
+    if (scopeKind == AccountControlUiAuthority.ScopeKind.TENANT) tenantAuthority();
     var signed = verifySigned(compactJwt);
     var acceptedKey = readAcceptedSignerKey(signed.claims.keyId());
     String tokenHash =
@@ -202,6 +209,9 @@ public final class AccountControlUiActorService {
     byte[] exactRegistry = registry.readActive(tokenHash);
     return transaction.execute(ignored -> {
       var stored = operations.findToken(tokenHash);
+      if (scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT) {
+        requireNotRevokedAccountBearer(stored, tokenHash, null);
+      }
       if (stored == null
           || stored.scopeKind() != scopeKind
           || (scopeKind == AccountControlUiAuthority.ScopeKind.TENANT
@@ -218,21 +228,36 @@ public final class AccountControlUiActorService {
       var current =
           switch (scopeKind) {
             case ACCOUNT -> authority.captureAccount(stored.accountId);
-            case TENANT -> authority.capture(stored.accountId, selectedTenant, environment);
+            case TENANT -> tenantAuthority().capture(stored.accountId, selectedTenant, environment);
           };
       if (current.scopeKind() != scopeKind) throw denied();
       if (scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT) {
         requireCurrentAccountClaims(current, signed.claims.claims());
       }
       if (!Arrays.equals(current.evidence(), stored.sources)) {
+        if (scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT) {
+          throw new AccountBearerCurrentnessRefused();
+        }
         throw denied();
       }
-      var committed = operations.requireCommitted(stored);
+      AccountControlUiIssuanceRepository.Committed committed;
+      try {
+        committed = operations.requireCommitted(stored);
+      } catch (IllegalStateException refused) {
+        // A concurrent durable revocation can win while the exact row is being locked.
+        // Only affirmative evidence from that original Account issuance changes the status.
+        if (scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT) {
+          requireNotRevokedAccountBearer(
+              operations.findToken(tokenHash), tokenHash, stored.operationId);
+        }
+        throw refused;
+      }
       if (!committed.tokenHash().equals(tokenHash)) {
         throw denied();
       }
       if (scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT) {
         var original = operations.findToken(tokenHash);
+        requireNotRevokedAccountBearer(original, tokenHash, stored.operationId);
         if (!sameCommittedOperation(stored, original)
             || !Arrays.equals(original.activeRegistry, exactRegistry)) throw denied();
       }
@@ -261,6 +286,7 @@ public final class AccountControlUiActorService {
     Objects.requireNonNull(selectedTenant, "selected tenant is required");
     Objects.requireNonNull(tokenJti, "control-ui token jti is required");
     Objects.requireNonNull(environment, "captured Account environment is required");
+    tenantAuthority();
     Objects.requireNonNull(action, "current actor action is required");
     var original = transaction.execute(ignored -> operations.findTokenJti(tokenJti));
     if (original == null
@@ -291,7 +317,7 @@ public final class AccountControlUiActorService {
       }
       requireStoredActorIdentity(observed, actorAccountId, selectedTenant, tokenJti);
       signers.requireOriginal(observed.signerReceipt);
-      var current = authority.capture(actorAccountId, selectedTenant, environment);
+      var current = tenantAuthority().capture(actorAccountId, selectedTenant, environment);
       if (!Arrays.equals(current.evidence(), observed.sources)
           || !clock.instant().isBefore(observed.expiresAt)) {
         throw denied();
@@ -366,13 +392,25 @@ public final class AccountControlUiActorService {
     });
   }
 
+  private static void requireNotRevokedAccountBearer(
+      AccountControlUiIssuanceRepository.Stored stored, String tokenHash, UUID operationId) {
+    if (stored != null
+        && stored.scopeKind() == AccountControlUiAuthority.ScopeKind.ACCOUNT
+        && tokenHash.equals(stored.tokenHash)
+        && (operationId == null || operationId.equals(stored.operationId))
+        && ("REVOKING".equals(stored.status) || "REVOKED".equals(stored.status))) {
+      throw new AccountBearerCurrentnessRefused();
+    }
+  }
+
   private static void requireCurrentAccountClaims(
       AccountControlUiAuthority.Snapshot current, Map<String, Object> claims) {
     if (!current.actor().toString().equals(claims.get("accountId"))
         || current.scopeKind() != AccountControlUiAuthority.ScopeKind.ACCOUNT
         || current.optionalTenantId().isPresent()
         || !Map.of().equals(current.scopedRoles())
-        || !Map.of().equals(current.membershipVersion())) throw denied();
+        || !Map.of().equals(current.membershipVersion()))
+      throw new AccountBearerCurrentnessRefused();
     if (!Arrays.equals(
             AccountControlUiAuthority.canonical(current.authorityTuple()),
             AccountControlUiAuthority.canonical(claims.get("authorityTuple")))
@@ -386,7 +424,8 @@ public final class AccountControlUiActorService {
             AccountControlUiAuthority.canonical(current.globalRoles()),
             AccountControlUiAuthority.canonical(claims.getOrDefault("globalRoles", List.of())))
         || !Long.toString(current.issuanceFence())
-            .equals(String.valueOf(claims.get("issuanceFence")))) throw denied();
+            .equals(String.valueOf(claims.get("issuanceFence"))))
+      throw new AccountBearerCurrentnessRefused();
   }
 
   /**
@@ -394,11 +433,21 @@ public final class AccountControlUiActorService {
    */
   AcceptedSignerKey readAcceptedSignerKey(String keyId) {
     outsideSql();
-    String fingerprint =
-        AccountJwtJwksTrustedSource.publicKeyFingerprint(
-                publicSource.load(), publicSourcePin, keyId)
-            .orElseThrow(AccountControlUiActorService::denied);
-    return new AcceptedSignerKey(keyId, fingerprint);
+    try {
+      String fingerprint =
+          AccountJwtJwksTrustedSource.publicKeyFingerprint(
+                  publicSource.load(), publicSourcePin, keyId)
+              .orElseThrow(AccountControlUiActorService::denied);
+      return new AcceptedSignerKey(keyId, fingerprint);
+    } catch (AccountPublicJwksCache.SourceUnavailableException unavailable) {
+      throw new net.firedevops.firemud.accountservice.repository
+          .AccountAuthoritySourceEvidenceRepository.SourceEvidenceUnavailableException();
+    } catch (IllegalStateException failure) {
+      if (AccountJwtJwksTrustedSource.isSourceRejected(failure)) {
+        throw new AccountBearerCurrentnessRefused();
+      }
+      throw failure;
+    }
   }
 
   static void requireAcceptedSignerKey(
@@ -624,10 +673,24 @@ public final class AccountControlUiActorService {
     }
   }
 
-  static final class OriginalAccountBearerTimeRefused extends IllegalStateException {
+  /** Exact presented Account authority no longer matches the retained credential. */
+  public static final class AccountBearerCurrentnessRefused extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    public AccountBearerCurrentnessRefused() {
+      super("Exact current authenticated Account bearer refused");
+    }
+  }
+
+  public static final class OriginalAccountBearerTimeRefused extends IllegalStateException {
     private OriginalAccountBearerTimeRefused() {
       super("Exact current authenticated initial creator required");
     }
+  }
+
+  private AccountControlUiAuthority tenantAuthority() {
+    if (authority instanceof AccountControlUiAuthority tenantAuthority) return tenantAuthority;
+    throw denied();
   }
 
   private static IllegalStateException denied() {
