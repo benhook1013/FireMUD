@@ -835,8 +835,14 @@ final class CanonicalGameplayRegionLeaseOwner {
     }
     if (frozenOnly) {
       var original = pending.frozenOriginal();
-      if (installedForGrant || original == null) throw unavailable();
-      transferOwner.requireFrozenOriginal(original, pending.source(), pending.prior(), deadline);
+      if (installedForGrant) throw unavailable();
+      // A freeze interrupted before capture has no pinned original yet. Only that unqualified
+      // advance may continue, and it re-qualifies under the same grant's freeze admission below.
+      if (original == null) {
+        if (!(pending.advance() instanceof UnqualifiedAdvance)) throw unavailable();
+      } else {
+        transferOwner.requireFrozenOriginal(original, pending.source(), pending.prior(), deadline);
+      }
     }
     var observed = readPendingTransferOriginal(pending, deadline);
     var transferSource = observed.committedSource();
