@@ -40,7 +40,7 @@ push_verified_image="$ROOT_DIR/dev-tools/hosted/shared/push-verified-image.sh"
 runner_label_validator="$ROOT_DIR/dev-tools/tests/preview_runner_labels.py"
 
 python3 "$runner_label_validator" --self-test
-python3 "$runner_label_validator" "$trusted" "$preview_reconciler" "$janitor"
+python3 "$runner_label_validator" "$janitor"
 python3 - "$preview_reconciler" "$janitor" <<'PY'
 import sys
 from pathlib import Path
@@ -66,7 +66,7 @@ contains() {
   }
 }
 
-contains "$runtime" 'services/**'
+contains "$runtime" '"services/",'
 # shellcheck disable=SC2016 # These assertions intentionally match literal publisher shell.
 contains "$publisher" 'source_image_id="$(docker image inspect --format'
 # shellcheck disable=SC2016 # This assertion intentionally matches literal publisher shell.
@@ -157,15 +157,17 @@ for job in workflow["jobs"].values():
                 assert_immutable_action_pin(step, action)
 
 pull_request = workflow[True]["pull_request"]
-assert "dev-tools/smoke/**" in pull_request["paths"]
+assert "paths" not in pull_request
+changes_script = workflow["jobs"]["changes"]["steps"][-1]["with"]["script"]
 for required_path in (
-    ".github/actions/setup-python/**",
-    ".python-version",
-    "config/python/smoke-requirements.txt",
-    "config/python/smoke-requirements.in",
-    "services/**",
+    '"dev-tools/smoke/"',
+    '".github/actions/setup-python/"',
+    '".python-version"',
+    '"config/python/smoke-requirements.txt"',
+    '"config/python/smoke-requirements.in"',
+    '"services/"',
 ):
-    assert required_path in pull_request["paths"], required_path
+    assert required_path in changes_script, required_path
 image_meta = workflow["jobs"]["image-meta"]
 assert image_meta["outputs"]["runtime_smoke_required"] == (
     "${{ steps.smoke_scope.outputs.runtime_smoke_required }}"
@@ -184,8 +186,7 @@ smoke_scope_script = smoke_scope["with"]["script"]
 for required in (
     "let runtimeSmokeRequired = true;",
     "let controllerSmokeRequired = true;",
-    "github.rest.pulls.listFiles",
-    "context.payload.pull_request.changed_files",
+    "GET /repos/{owner}/{repo}/compare/{basehead}",
     "file.previous_filename",
     "services/hosted-environment-identity-controller/",
     "docker/base.Dockerfile",
@@ -194,7 +195,7 @@ for required in (
     ".python-version",
     "config/python/smoke-requirements.txt",
     "config/python/smoke-requirements.in",
-    "PR smoke scope detection was incomplete; running both local smokes.",
+    "incomplete immutable test-merge file comparison",
     "PR smoke scope detection failed; running both local smokes:",
     'core.setOutput("runtime_smoke_required", String(runtimeSmokeRequired))',
     'core.setOutput("controller_smoke_required", String(controllerSmokeRequired))',
@@ -242,13 +243,18 @@ const changedFiles = %s;
 const apiCalls = [];
 const warnings = [];
 const outputs = {};
+const base = "a".repeat(40);
 const github = {
-  paginate: async () => changedFiles,
-  rest: {
-    pulls: { listFiles: async () => undefined },
-    repos: {},
+  request: async (route, args) => {
+    apiCalls.push([route, args.basehead]);
+    return { data: {
+    base_commit: { sha: base }, merge_base_commit: { sha: base },
+    status: %s ? "ahead" : "diverged", files: changedFiles,
+  } };
   },
 };
+process.env.VERIFIED_BASE_SHA = base;
+process.env.VERIFIED_MERGE_SHA = "c".repeat(40);
 const context = {
   eventName: "pull_request",
   repo: { owner: "base-owner", repo: "base-repo" },
@@ -256,7 +262,6 @@ const context = {
     repository: { full_name: "base-owner/base-repo" },
     pull_request: {
       number: 2786,
-      changed_files: %s,
       base: { sha: "a".repeat(40) },
       head: { sha: "b".repeat(40), repo: { full_name: "fork-owner/fork-repo" } },
     },
@@ -277,11 +282,7 @@ process.stdout.write(JSON.stringify({ outputs, warnings, apiCalls }));
 """ % (
         json.dumps(smoke_scope_script),
         json.dumps([{"filename": path} for path in changed_paths]),
-        json.dumps(
-            len(changed_paths)
-            if changed_file_count is None
-            else changed_file_count
-        ),
+        json.dumps(changed_file_count is None),
     )
     result = subprocess.run(
         ["node", "--input-type=module", "-e", node_source],
@@ -300,7 +301,9 @@ assert authority_change["outputs"] == {
     "runtime_smoke_required": "true",
     "controller_smoke_required": "false",
 }
-assert authority_change["apiCalls"] == []
+assert authority_change["apiCalls"] == [
+    ["GET /repos/{owner}/{repo}/compare/{basehead}", "a" * 40 + "..." + "c" * 40]
+]
 
 incomplete_file_list = run_scope([authority_path], changed_file_count=2)
 assert incomplete_file_list["outputs"] == {
@@ -339,7 +342,9 @@ assert "if" not in build_runtime_step
 # Gate publication on the native smoke outcome, never its continued conclusion.
 artifact_gate = (
     "${{ success() && (needs.image-meta.outputs.runtime_smoke_required == 'false' "
-    "|| steps.runtime-smoke.outcome == 'success') }}"
+    "|| steps.runtime-smoke.outcome == 'success') "
+    # A recomputed retarget merge cannot be selected by the publisher.
+    "&& (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}"
 )
 assert export_step["if"] == artifact_gate
 assert upload_step["if"] == artifact_gate
@@ -376,7 +381,6 @@ assert exception_step["id"] == "canonical-play-transition"
 for condition in (
     "always()",
     "github.repository == 'benhook1013/FireMUD'",
-    "contains(github.event.pull_request.labels.*.name, 'canonical-play-transition')",
     "needs.image-meta.outputs.runtime_smoke_required == 'true'",
     "steps.runtime-smoke.outcome == 'failure'",
     "steps.runtime-smoke.outputs.known_play_failure == 'direct-backend-play-entitlement-unavailable-after-login'",
@@ -390,9 +394,9 @@ assert guard["env"] == {
     "RUNTIME_SMOKE_OUTCOME": "${{ steps.runtime-smoke.outcome }}",
     "RUNTIME_CLEANUP_OUTCOME": "${{ steps.runtime-cleanup.outcome }}",
     "KNOWN_PLAY_EXCEPTION_OUTCOME": "${{ steps.canonical-play-transition.outcome }}",
+    "PR_NUMBER": "${{ needs.image-meta.outputs.pr_number }}",
 }
-# Executed success/failure, skipped, cancelled and malformed-outcome guard cases
-# are exercised by pr-required-gate-context-contract.sh.
+# The guard's live-label waiver decision is exercised by play-waiver-guard-contract.sh.
 assert "needs.pr-local-smoke.outputs.publishable == 'true'" in (
     workflow["jobs"]["dispatch-pr-runtime-publication"]["if"]
 )
@@ -431,8 +435,9 @@ assert base_step["with"] == {
     "load": True,
     "tags": "${{ env.BASE_IMAGE }}",
     "cache-from": "type=gha,scope=pr-controller-smoke",
-    "cache-to": "type=gha,mode=max,scope=pr-controller-smoke",
 }
+# Candidate code may read but never write the shared Actions cache.
+assert controller_job["cache-mode"] == "read"
 assert "docker/login-action@" not in str(controller_job)
 assert "GITHUB_TOKEN" not in str(controller_job)
 assert '--build-arg BASE_IMAGE="$BASE_IMAGE"' in build_step["run"]
@@ -1031,15 +1036,16 @@ assert jobs["retire-identity"]["if"] == (
 for job_name in ("destroy-runtime", "retire-identity"):
     assert "certificate_identity_mode" not in jobs[job_name]["if"], job_name
 assert validate_job["if"] == (
-    "${{ (github.event_name == 'workflow_run' && "
+    "${{ vars.PREVIEW_GITHUB_HOSTED_CLUSTER_ACCESS == 'true' && ("
+    "(github.event_name == 'workflow_run' && "
     "github.event.workflow_run.conclusion == 'success' && "
     "github.event.workflow_run.head_repository.full_name == github.repository && "
     "github.event.workflow_run.name == 'PR Preview Environment' && "
-    "(github.event.workflow_run.event == 'pull_request_target' || "
+    "(github.event.workflow_run.event == 'pull_request' || "
     "github.event.workflow_run.event == 'repository_dispatch')) || "
     "(github.event_name == 'pull_request_target' && "
     "github.event.action == 'closed' && "
-    "github.event.pull_request.head.repo.full_name == github.repository) }}"
+    "github.event.pull_request.head.repo.full_name == github.repository)) }}"
 )
 assert validate_job["permissions"] == {
     "actions": "read",
@@ -4063,7 +4069,7 @@ run_preview_derive_target() {
   local error_path="$4"
   env \
     PATH="$preview_derive_stub_dir:$PATH" \
-    EVENT_NAME=pull_request_target \
+    EVENT_NAME=pull_request \
     GITHUB_REF=refs/heads/develop \
     DEFAULT_BRANCH=develop \
     EVENT_ACTION=synchronize \
@@ -4097,7 +4103,7 @@ if run_preview_derive_target \
   "$preview_derive_base_lower" \
   "$preview_derive_stale_head_output" \
   "$TEMP_DIR/preview-derive-stale-head.error"; then
-  echo "preview plan accepted a stale pull_request_target head SHA" >&2
+  echo "preview plan accepted a stale pull_request head SHA" >&2
   exit 1
 fi
 grep -Fxq \
@@ -6566,7 +6572,7 @@ if [[ "$1" == run && "$2" == download ]]; then
   if [[ "${FAKE_ARTIFACT_FILES:-valid}" == valid || "${FAKE_ARTIFACT_FILES:-valid}" == extra ]]; then
     manifest_sha="$(sha256sum "${VALID_RENDER_MANIFEST:?}" | awk '{print $1}')"
     jq -nc \
-      --arg event "${FAKE_METADATA_EVENT:-pull_request_target}" \
+      --arg event "${FAKE_METADATA_EVENT:-pull_request}" \
       --arg action "${FAKE_METADATA_ACTION:-}" \
       --argjson pr_number "${FAKE_METADATA_PR_NUMBER:-900}" \
       --arg base_sha "${FAKE_METADATA_BASE_SHA:-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}" \
@@ -6720,9 +6726,9 @@ chmod +x "$target_fixture_bin/python3"
 target_real_python3="$(command -v python3)"
 
 canonical_artifact_name='preview-render-pr-900-cccccccccccccccccccccccccccccccccccccccc'
-valid_workflow_run_json='{"conclusion":"success","head_sha":"cccccccccccccccccccccccccccccccccccccccc","path":".github/workflows/preview.yml","event":"pull_request_target","repository":{"full_name":"example/FireMUD"},"pull_requests":[{"number":900}]}'
+valid_workflow_run_json='{"conclusion":"success","head_sha":"cccccccccccccccccccccccccccccccccccccccc","path":".github/workflows/preview.yml","event":"pull_request","repository":{"full_name":"example/FireMUD"},"pull_requests":[{"number":900,"head":{"sha":"cccccccccccccccccccccccccccccccccccccccc"}}]}'
 distinct_source_sha=dddddddddddddddddddddddddddddddddddddddd
-distinct_source_workflow_run_json='{"conclusion":"success","head_sha":"dddddddddddddddddddddddddddddddddddddddd","path":".github/workflows/preview.yml","event":"pull_request_target","repository":{"full_name":"example/FireMUD"},"pull_requests":[{"number":900}]}'
+distinct_source_workflow_run_json='{"conclusion":"success","head_sha":"dddddddddddddddddddddddddddddddddddddddd","path":".github/workflows/preview.yml","event":"pull_request","repository":{"full_name":"example/FireMUD"},"pull_requests":[{"number":900,"head":{"sha":"cccccccccccccccccccccccccccccccccccccccc"}}]}'
 valid_artifacts_json='[{"artifacts":[{"name":"'"$canonical_artifact_name"'","expired":false},{"name":"old-preview","expired":true},{"name":"unrelated-artifact","expired":false}]}]'
 
 run_deploy_target_fixture() {
@@ -6836,6 +6842,24 @@ FAKE_FIXTURE_WORKFLOW_RUN_JSON="$distinct_source_workflow_run_json" \
 FAKE_FIXTURE_WORKFLOW_RUN_HEAD_SHA="$distinct_source_sha" \
   run_deploy_target_fixture distinct-source-head 0 'action=deploy'
 grep -Fxq "artifact_name=${canonical_artifact_name}" "$TEMP_DIR/deploy-target-distinct-source-head.output"
+# With an empty association, only the native refs/pull path binds the artifact's PR.
+FAKE_FIXTURE_WORKFLOW_RUN_JSON='{"conclusion":"success","head_sha":"cccccccccccccccccccccccccccccccccccccccc","path":".github/workflows/preview.yml@refs/pull/900/merge","event":"pull_request","repository":{"full_name":"example/FireMUD"},"pull_requests":[]}' \
+  run_deploy_target_fixture path-bound 0 'action=deploy'
+# With distinct head and merge SHAs, a source run carrying the merge SHA is not the head.
+FAKE_FIXTURE_WORKFLOW_RUN_JSON='{"conclusion":"success","head_sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","path":".github/workflows/preview.yml@refs/pull/900/merge","event":"pull_request","repository":{"full_name":"example/FireMUD"},"pull_requests":[]}' \
+FAKE_FIXTURE_WORKFLOW_RUN_HEAD_SHA=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee \
+FAKE_FIXTURE_METADATA_MERGE_SHA=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee \
+  run_deploy_target_fixture path-merge-as-head 0 'Ignoring artifact not bound to the source run pull request and head.'
+FAKE_FIXTURE_WORKFLOW_RUN_JSON='{"conclusion":"success","head_sha":"cccccccccccccccccccccccccccccccccccccccc","path":".github/workflows/preview.yml@refs/pull/901/merge","event":"pull_request","repository":{"full_name":"example/FireMUD"},"pull_requests":[]}' \
+  run_deploy_target_fixture path-other-pr 0 'Ignoring artifact not bound to the source path pull request.'
+if grep -Fxq 'action=deploy' "$TEMP_DIR/deploy-target-path-other-pr.output"; then
+  echo "a refs/pull path for another PR must not deploy" >&2
+  exit 1
+fi
+# Without an association, the source run's own head must be the expected head.
+FAKE_FIXTURE_WORKFLOW_RUN_JSON='{"conclusion":"success","head_sha":"dddddddddddddddddddddddddddddddddddddddd","path":".github/workflows/preview.yml@refs/pull/900/merge","event":"pull_request","repository":{"full_name":"example/FireMUD"},"pull_requests":[]}' \
+FAKE_FIXTURE_WORKFLOW_RUN_HEAD_SHA="$distinct_source_sha" \
+  run_deploy_target_fixture path-other-head 0 'Ignoring artifact not bound to the source run pull request and head.'
 
 FAKE_FIXTURE_ARTIFACTS_JSON='[{"artifacts":[]}]' \
   run_deploy_target_fixture missing-canonical 0 \
@@ -6957,19 +6981,19 @@ run_invalid_source_field() {
 
 run_invalid_source_field \
   conclusion \
-  '{"conclusion":"failure","head_sha":"cccccccccccccccccccccccccccccccccccccccc","path":".github/workflows/preview.yml","event":"pull_request_target","repository":{"full_name":"example/FireMUD"}}' \
+  '{"conclusion":"failure","head_sha":"cccccccccccccccccccccccccccccccccccccccc","path":".github/workflows/preview.yml","event":"pull_request","repository":{"full_name":"example/FireMUD"}}' \
   '::error title=Unexpected source run conclusion::Expected success; actual failure.'
 run_invalid_source_field \
   head \
-  '{"conclusion":"success","head_sha":"dddddddddddddddddddddddddddddddddddddddd","path":".github/workflows/preview.yml","event":"pull_request_target","repository":{"full_name":"example/FireMUD"}}' \
+  '{"conclusion":"success","head_sha":"dddddddddddddddddddddddddddddddddddddddd","path":".github/workflows/preview.yml","event":"pull_request","repository":{"full_name":"example/FireMUD"}}' \
   '::error title=Unexpected source run head::Expected cccccccccccccccccccccccccccccccccccccccc; actual dddddddddddddddddddddddddddddddddddddddd.'
 run_invalid_source_field \
   path \
-  '{"conclusion":"success","head_sha":"cccccccccccccccccccccccccccccccccccccccc","path":".github/workflows/other.yml","event":"pull_request_target","repository":{"full_name":"example/FireMUD"}}' \
+  '{"conclusion":"success","head_sha":"cccccccccccccccccccccccccccccccccccccccc","path":".github/workflows/other.yml","event":"pull_request","repository":{"full_name":"example/FireMUD"}}' \
   '::error title=Unexpected source run path::Expected .github/workflows/preview.yml; actual .github/workflows/other.yml.'
 run_invalid_source_field \
   repository \
-  '{"conclusion":"success","head_sha":"cccccccccccccccccccccccccccccccccccccccc","path":".github/workflows/preview.yml","event":"pull_request_target","repository":{"full_name":"fork/FireMUD"}}' \
+  '{"conclusion":"success","head_sha":"cccccccccccccccccccccccccccccccccccccccc","path":".github/workflows/preview.yml","event":"pull_request","repository":{"full_name":"fork/FireMUD"}}' \
   '::error title=Unexpected source run repository::Expected example/FireMUD; actual fork/FireMUD.'
 
 target_python_log="$TEMP_DIR/closed-target-python.log"

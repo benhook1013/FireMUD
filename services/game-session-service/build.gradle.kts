@@ -4,13 +4,31 @@ plugins {
     id("net.firedevops.firemud.stateful-service-conventions")
 }
 
+import com.google.gradle.osdetector.OsDetector
+import java.io.File
+import java.nio.file.Files
+import javax.inject.Inject
 import org.gradle.api.DefaultTask
+import org.gradle.api.file.ArchiveOperations
 import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.FileSystemOperations
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.tasks.CacheableTask
 import org.gradle.api.tasks.Classpath
-import org.gradle.api.tasks.OutputDirectories
+import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.Internal
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.SourceSet
 import org.gradle.api.tasks.TaskAction
+import org.gradle.api.tasks.compile.JavaCompile
 import org.gradle.jvm.application.tasks.CreateStartScripts
+import org.gradle.language.jvm.tasks.ProcessResources
 import org.gradle.process.CommandLineArgumentProvider
+import org.gradle.process.ExecOperations
 import org.springframework.boot.gradle.tasks.run.BootRun
 
 abstract class MigrationDriverTestClasspathArgumentProvider : CommandLineArgumentProvider {
@@ -20,42 +38,148 @@ abstract class MigrationDriverTestClasspathArgumentProvider : CommandLineArgumen
         listOf("-Dfiremud.migration-driver-test-classpath=${testClasspath.asPath}")
 }
 
-abstract class CreateDirectoriesTask : DefaultTask() {
-    @get:OutputDirectories abstract val outputDirectories: ConfigurableFileCollection
+@CacheableTask
+abstract class GenerateServiceProtoTask @Inject constructor(
+    private val archives: ArchiveOperations,
+    private val files: FileSystemOperations,
+    private val processes: ExecOperations,
+) : DefaultTask() {
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val protoSources: ConfigurableFileCollection
+
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val importedProtos: ConfigurableFileCollection
+
+    @get:Internal
+    abstract val protoRoots: ConfigurableFileCollection
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val protoc: RegularFileProperty
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val grpc: RegularFileProperty
+
+    @get:Classpath
+    abstract val standardProtos: RegularFileProperty
+
+    @get:OutputDirectory
+    abstract val outputDirectory: DirectoryProperty
 
     @TaskAction
-    fun createDirectories() {
-        outputDirectories.files.forEach { it.mkdirs() }
+    fun generate() {
+        val staging = Files.createTempDirectory(temporaryDir.toPath(), "protoc-").toFile()
+        try {
+            val generated = staging.resolve("generated")
+            val java = generated.resolve("java").apply { mkdirs() }
+            val grpcJava = generated.resolve("grpc").apply { mkdirs() }
+            if (!protoSources.isEmpty) {
+                val includes = staging.resolve("includes")
+                files.copy {
+                    from(archives.zipTree(standardProtos.get().asFile)) { include("google/protobuf/**/*.proto") }
+                    into(includes)
+                }
+                val compiler = stageExecutable(protoc.get().asFile, staging)
+                val grpcPlugin = stageExecutable(grpc.get().asFile, staging)
+                val arguments = staging.resolve("protoc.args")
+                arguments.writeText(
+                    buildList {
+                        (protoRoots.files.filter(File::isDirectory) + includes).forEach { add("--proto_path=${it.absolutePath}") }
+                        add("--plugin=protoc-gen-grpc=${grpcPlugin.absolutePath}")
+                        add("--java_out=${java.absolutePath}")
+                        add("--grpc_out=@generated=omit:${grpcJava.absolutePath}")
+                        protoSources.files.map { it.absolutePath }.sorted().forEach(::add)
+                    }.joinToString("\n", postfix = "\n")
+                )
+                processes.exec {
+                    executable(compiler)
+                    workingDir(staging)
+                    args("@${arguments.absolutePath}")
+                }.assertNormalExitValue()
+            }
+            // Publish only successful generation and drop stubs for deleted or renamed schemas.
+            files.sync {
+                from(generated)
+                into(outputDirectory.get())
+            }
+        } finally {
+            files.delete { delete(staging) }
+        }
+    }
+
+    private fun stageExecutable(artifact: File, staging: File): File {
+        val executable = artifact.copyTo(staging.resolve(artifact.name))
+        check(executable.setExecutable(true) || executable.canExecute()) {
+            "Cannot make ${executable.name} executable"
+        }
+        return executable
     }
 }
 
-val gameSessionProto = rootDir.resolve("protos/game-session/v1/game_session_service.proto")
+apply(plugin = "com.google.osdetector")
+val protoToolClassifier = extensions.getByType<OsDetector>().classifier
 
-apply(from = "${rootDir}/gradle/proto-convention.gradle")
+fun protobufArtifact(coordinate: String) = layout.file(
+    configurations.detachedConfiguration(dependencies.create(coordinate))
+        .apply { isTransitive = false }
+        .elements.map { it.single().asFile }
+)
 
-tasks.named("generateProto") {
-    // Make sure the Game Session proto definition is part of the stub generation inputs.
-    inputs.file(gameSessionProto)
-}
+val protocArtifact = protobufArtifact(
+    "com.google.protobuf:protoc:${libs.versions.protobuf.get()}:${protoToolClassifier}@exe"
+)
+val grpcArtifact = protobufArtifact(
+    "io.grpc:protoc-gen-grpc-java:${libs.versions.grpc.get()}:${protoToolClassifier}@exe"
+)
+val standardProtobufIncludes = protobufArtifact(
+    "com.google.protobuf:protobuf-java:${libs.versions.protobuf.get()}"
+)
+val sharedProtoDirectory = rootProject.layout.projectDirectory.dir("protos")
+val sharedProtoSources = sharedProtoDirectory.asFileTree.matching { include("**/*.proto") }
 
-val generatedTestFixturesJavaDir = layout.buildDirectory.dir("generated/sources/proto/testFixtures/java")
-val generatedTestFixturesGrpcDir = layout.buildDirectory.dir("generated/sources/proto/testFixtures/grpc")
-
-val createEmptyTestFixturesProtoDirs =
-    tasks.register<CreateDirectoriesTask>("createEmptyTestFixturesProtoDirs") {
-        outputDirectories.from(generatedTestFixturesJavaDir, generatedTestFixturesGrpcDir)
+sourceSets.configureEach {
+    val sourceSet = name
+    val main = sourceSet == SourceSet.MAIN_SOURCE_SET_NAME
+    val localProtoDirectory = layout.projectDirectory.dir("src/${sourceSet}/proto")
+    val localProtoSources = localProtoDirectory.asFileTree.matching { include("**/*.proto") }
+    val generate = tasks.register<GenerateServiceProtoTask>(getTaskName("generate", "Proto")) {
+        group = "build"
+        description = "Generate Java protobuf messages and gRPC stubs for ${sourceSet}."
+        protoSources.from(localProtoSources)
+        if (main) {
+            protoSources.from(sharedProtoSources)
+        } else {
+            importedProtos.from(sharedProtoSources)
+        }
+        protoRoots.from(localProtoDirectory, sharedProtoDirectory)
+        protoc.set(protocArtifact)
+        grpc.set(grpcArtifact)
+        standardProtos.set(standardProtobufIncludes)
+        outputDirectory.set(layout.buildDirectory.dir("generated/sources/proto/${sourceSet}"))
     }
-
-tasks.named("compileTestFixturesJava") {
-    dependsOn(createEmptyTestFixturesProtoDirs)
+    java.srcDir(generate.flatMap { it.outputDirectory.dir("java") })
+    java.srcDir(generate.flatMap { it.outputDirectory.dir("grpc") })
+    tasks.named<ProcessResources>(processResourcesTaskName) {
+        from(localProtoSources)
+        if (main) from(sharedProtoSources)
+    }
 }
 
-tasks.named("generateTestFixturesProto") {
-    finalizedBy(createEmptyTestFixturesProtoDirs)
+tasks.named<JavaCompile>("compileJava") {
+    options.isIncremental = false
+}
+
+tasks.named("spotlessJava") {
+    dependsOn("generateProto")
 }
 
 dependencies {
     annotationProcessor(libs.spring.boot.configuration.processor)
+    // Resolve the annotations declared provided/optional by the pinned jOOQ API during analysis.
+    compileOnly(libs.jetbrains.annotations)
     implementation("com.fasterxml.jackson.core:jackson-databind")
     implementation(libs.spring.boot.starter.websocket)
     implementation(project(":common-saga"))
@@ -223,18 +347,20 @@ val gameSessionClassesProofJar by tasks.registering(Jar::class) {
         include("redis/lua/game-session-original-new-capacity-origin-custody.lua")
         include("redis/scripts/game-session-original-new-capacity-origin-custody.json")
         include("redis/scripts/game-session-original-new-origin-final-admission.json")
+        include("redis/lua/game-session-region-transfer-receipt.lua")
+        include("redis/scripts/game-session-region-transfer-receipt.json")
     }
     from("src/main/resources") {
         include("redis/lua/game-session-region-lease-acquire.lua")
         include("redis/scripts/game-session-region-lease-acquire.json")
+        include("redis/lua/game-session-region-lease-acquire-bounded.lua")
+        include("redis/scripts/game-session-region-lease-acquire-bounded.json")
         include("redis/lua/game-session-region-lease-renew.lua")
         include("redis/scripts/game-session-region-lease-renew.json")
         include("redis/lua/game-session-region-lease-read.lua")
         include("redis/scripts/game-session-region-lease-read.json")
         include("redis/lua/game-session-region-timeline-initialize.lua")
-        include("redis/lua/game-session-region-timeline-initialize-v2.lua")
         include("redis/scripts/game-session-region-timeline-initialize.json")
-        include("redis/scripts/game-session-region-timeline-initialize-v2.json")
         include("redis/lua/game-session-region-session-binding-bridge.lua")
         include("redis/scripts/game-session-region-session-binding-bridge.json")
     }

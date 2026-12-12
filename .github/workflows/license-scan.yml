@@ -11,7 +11,7 @@ run-name: License Gate ${{ github.event_name == 'pull_request' && format('pr-{0}
 
 permissions:
   contents: read
-  pull-requests: write
+  pull-requests: read
 
 concurrency:
   group: license-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}-${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null && 'metadata' || 'required' }}
@@ -28,7 +28,7 @@ jobs:
       run_any_ort: ${{ steps.filter.outputs.gradle == 'true' || steps.filter.outputs.npm == 'true' || steps.ort_authority.outputs.changed == 'true' }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -97,7 +97,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -108,7 +108,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: ⚙️ Set Up Java
-        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: '25'
@@ -129,7 +129,6 @@ jobs:
           build-scan-publish: true
           build-scan-terms-of-use-url: 'https://gradle.com/help/legal-terms-of-use'
           build-scan-terms-of-use-agree: 'yes'
-          cache-read-only: false
 
       - name: Load workflow tool versions
         id: workflow-tool-versions
@@ -147,7 +146,7 @@ jobs:
             --mount type=bind,source=${{ github.workspace }}/config/ort/curations,target=/home/ort/.ort/config/curations/firemud,readonly
             --mount type=bind,source=${{ github.workspace }}/config/ort/gatling.ort.yml,target=${{ github.workspace }}/config/ort/gatling.ort.yml,readonly
             --mount type=bind,source=${{ github.workspace }}/config/ort/custom-license-texts/LicenseRef-Gatling-Highcharts-3.16.0,target=/home/ort/.ort/config/custom-license-texts/LicenseRef-Gatling-Highcharts-3.16.0,readonly
-          run: 'cache-dependencies,labels,analyzer,evaluator,reporter'
+          run: 'labels,analyzer,evaluator,reporter'
           fail-on: 'violations'
           report-formats: 'CycloneDx,WebApp'
           ort-cli-report-args: '-O CycloneDX=output.file.formats=json,xml'
@@ -323,7 +322,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -334,7 +333,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: ⚙️ Set Up Java
-        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: '25'
@@ -355,7 +354,6 @@ jobs:
           build-scan-publish: true
           build-scan-terms-of-use-url: 'https://gradle.com/help/legal-terms-of-use'
           build-scan-terms-of-use-agree: 'yes'
-          cache-read-only: false
 
       - name: Load workflow tool versions
         id: workflow-tool-versions
@@ -371,7 +369,7 @@ jobs:
           docker-cli-args: >-
             --mount type=bind,source=${{ github.workspace }}/config/ort/npm.ort.yml,target=${{ github.workspace }}/config/ort/npm.ort.yml,readonly
             --mount type=bind,source=${{ github.workspace }}/config/ort/curations,target=/home/ort/.ort/config/curations/firemud,readonly
-          run: 'cache-dependencies,labels,analyzer,evaluator,reporter'
+          run: 'labels,analyzer,evaluator,reporter'
           fail-on: 'violations'
           report-formats: 'CycloneDx,WebApp'
           ort-cli-report-args: '-O CycloneDX=output.file.formats=json,xml'
@@ -417,7 +415,7 @@ jobs:
       pull-requests: read # Re-read the current PR tuple before status publication.
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 

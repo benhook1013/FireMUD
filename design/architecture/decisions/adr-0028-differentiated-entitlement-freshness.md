@@ -6,7 +6,7 @@ Accepted
 
 ## Implementation Status
 
-The accepted cache and freshness policy is not implemented. Account currently restamps responses while deriving version fields from subscription row IDs, and the response lacks committed subscription status and complete operation-specific evidence. In the current runtime `PLAY` path, `AccountClient` emits `ENTITLEMENT_UNAVAILABLE` when entitlement authority is unavailable, while `PlayCommandHandler` checks only `gameplayAvailable` after a successful authority response and emits `TENANT_BILLING_BLOCKED` when that flag is false. Current code permits `past_due` gameplay and public join, consistent with the accepted lifecycle. This current implementation status does not change the target contract: unavailable authority remains retryable as `ENTITLEMENT_UNAVAILABLE`, while known denial remains `TENANT_BILLING_BLOCKED`. No runtime cache, billing-event sequence consumer, source-freshness validation, instance-lifecycle enforcement, or hard-suspension consumer exists.
+The differentiated cache and freshness policy is not implemented: the entitlement response lacks committed status and complete evidence, and no runtime cache, billing-event consumer, or hard-suspension consumer exists. Status and proof: [Player access and session tracker](../../project-management/implementation-tracking/player-access-and-session.md).
 
 ## Decision Record
 

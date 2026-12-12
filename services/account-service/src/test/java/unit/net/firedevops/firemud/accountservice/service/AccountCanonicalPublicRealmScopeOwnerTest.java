@@ -2,6 +2,7 @@ package unit.net.firedevops.firemud.accountservice.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
@@ -29,6 +30,7 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import net.firedevops.firemud.accountservice.client.CanonicalGameplayAdmissionDecisionReadClient;
 import net.firedevops.firemud.accountservice.client.CanonicalGameplayAdmissionDecisionReadClient.ClientUnavailableException;
 import net.firedevops.firemud.accountservice.config.AccountTokenProperties;
@@ -116,17 +118,15 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
   void directProducerAcceptsPositiveSessionBytesWithinTheJoinBoundary(String sessionId) {
     Fixture f = new Fixture(300000L);
     directPeer(NAMESPACE, "game-session-service")
-        .run(
-            () -> {
-              var scope =
-                  f.owner
-                      .issueDirectTextScope(
-                          directCaller(f.target, sessionId), directTarget(f.target))
-                      .scope();
-              assertThat(scope.accountId()).isEqualTo(ACCOUNT);
-              assertThat(f.retained.get()).isEqualTo(scope);
-              verify(f.scopes).insertCanonical(PRIVATE_ACCOUNT, scope, f.provenance());
-            });
+        .run(() -> {
+          var scope =
+              f.owner
+                  .issueDirectTextScope(directCaller(f.target, sessionId), directTarget(f.target))
+                  .scope();
+          assertThat(scope.accountId()).isEqualTo(ACCOUNT);
+          assertThat(f.retained.get()).isEqualTo(scope);
+          verify(f.scopes).insertCanonical(PRIVATE_ACCOUNT, scope, f.provenance());
+        });
   }
 
   @ParameterizedTest
@@ -135,13 +135,12 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
     Fixture f = new Fixture(300000L);
     String sessionId = "0".repeat(length - 1) + "1";
     directPeer(NAMESPACE, "game-session-service")
-        .run(
-            () ->
-                assertCode(
-                    "CONNECT_CONTEXT_INVALID",
-                    () ->
-                        f.owner.issueDirectTextScope(
-                            directCaller(f.target, sessionId), directTarget(f.target))));
+        .run(() ->
+            assertCode(
+                "CONNECT_CONTEXT_INVALID",
+                () ->
+                    f.owner.issueDirectTextScope(
+                        directCaller(f.target, sessionId), directTarget(f.target))));
     verifyNoInteractions(
         f.accounts,
         f.memberships,
@@ -172,16 +171,14 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
       String sessionId) {
     Fixture f = new Fixture(300000L);
     directPeer(NAMESPACE, "game-session-service")
-        .run(
-            () ->
-                assertThatThrownBy(
-                        () ->
-                            f.owner.issueDirectTextScope(
-                                directCaller(f.target, sessionId), directTarget(f.target)))
-                    .isInstanceOf(AuthenticationException.class)
-                    .hasCauseInstanceOf(NumberFormatException.class)
-                    .extracting(failure -> ((AuthenticationException) failure).getCode())
-                    .isEqualTo("CONNECT_CONTEXT_INVALID"));
+        .run(() ->
+            assertThatThrownBy(() ->
+                    f.owner.issueDirectTextScope(
+                        directCaller(f.target, sessionId), directTarget(f.target)))
+                .isInstanceOf(AuthenticationException.class)
+                .hasCauseInstanceOf(NumberFormatException.class)
+                .extracting(failure -> ((AuthenticationException) failure).getCode())
+                .isEqualTo("CONNECT_CONTEXT_INVALID"));
     verifyNoInteractions(
         f.accounts,
         f.memberships,
@@ -201,12 +198,10 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
         directPeer(
             mismatch.equals("other-namespace") ? "other" : NAMESPACE,
             mismatch.equals("wrong-service") ? "world-management-service" : "game-session-service");
-    peer.run(
-        () ->
-            assertCode(
-                "AUTH_UNAVAILABLE",
-                () ->
-                    f.owner.issueDirectTextScope(directCaller(f.target), directTarget(f.target))));
+    peer.run(() ->
+        assertCode(
+            "AUTH_UNAVAILABLE",
+            () -> f.owner.issueDirectTextScope(directCaller(f.target), directTarget(f.target))));
     verifyNoInteractions(
         f.accounts,
         f.memberships,
@@ -224,13 +219,11 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
     doReturn(Optional.empty()).when(f.accounts).findByAccountUuidForUpdate(ACCOUNT);
 
     directPeer(NAMESPACE, "game-session-service")
-        .run(
-            () ->
-                assertCode(
-                    "CONNECT_CONTEXT_INVALID",
-                    () ->
-                        f.owner.issueDirectTextScope(
-                            directCaller(f.target), directTarget(f.target))));
+        .run(() ->
+            assertCode(
+                "CONNECT_CONTEXT_INVALID",
+                () ->
+                    f.owner.issueDirectTextScope(directCaller(f.target), directTarget(f.target))));
 
     verify(f.accounts).findByAccountUuidForUpdate(ACCOUNT);
     verifyNoInteractions(
@@ -245,13 +238,11 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
         .findByAccountUuidForUpdate(ACCOUNT);
 
     directPeer(NAMESPACE, "game-session-service")
-        .run(
-            () ->
-                assertCode(
-                    "AUTH_UNAVAILABLE",
-                    () ->
-                        f.owner.issueDirectTextScope(
-                            directCaller(f.target), directTarget(f.target))));
+        .run(() ->
+            assertCode(
+                "AUTH_UNAVAILABLE",
+                () ->
+                    f.owner.issueDirectTextScope(directCaller(f.target), directTarget(f.target))));
 
     verify(f.accounts).findByAccountUuidForUpdate(ACCOUNT);
     verifyNoInteractions(
@@ -264,13 +255,11 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
     when(f.entitlements.evaluate(TENANT)).thenReturn(f.evaluation(false));
 
     directPeer(NAMESPACE, "game-session-service")
-        .run(
-            () ->
-                assertCode(
-                    "ENTITLEMENT_UNAVAILABLE",
-                    () ->
-                        f.owner.issueDirectTextScope(
-                            directCaller(f.target), directTarget(f.target))));
+        .run(() ->
+            assertCode(
+                "ENTITLEMENT_UNAVAILABLE",
+                () ->
+                    f.owner.issueDirectTextScope(directCaller(f.target), directTarget(f.target))));
 
     assertThat(f.targetReads.get()).isEqualTo(2);
     verifyNoInteractions(f.scopes, f.sessions, f.memberships);
@@ -282,13 +271,11 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
     f.onSecondTargetRead =
         () -> f.account.setLifecycleState(AccountLifecycleState.DEACTIVATED_PENDING_DELETE);
     directPeer(NAMESPACE, "game-session-service")
-        .run(
-            () ->
-                assertCode(
-                    "AUTH_UNAVAILABLE",
-                    () ->
-                        f.owner.issueDirectTextScope(
-                            directCaller(f.target), directTarget(f.target))));
+        .run(() ->
+            assertCode(
+                "AUTH_UNAVAILABLE",
+                () ->
+                    f.owner.issueDirectTextScope(directCaller(f.target), directTarget(f.target))));
     verifyNoInteractions(f.scopes, f.sessions);
   }
 
@@ -349,6 +336,72 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
     assertThat(f.retained.get()).isEqualTo(result.scope());
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void scopePublicationResamplesDatabaseTimeBeforeItsRetainedEvaluation(boolean clockRecovers) {
+    Fixture f = new Fixture(300000L);
+    Instant evaluatedAt =
+        Instant.now().minusSeconds(1).truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+    Instant regressed = evaluatedAt.minusSeconds(1);
+    doReturn(evaluatedAt, regressed, clockRecovers ? evaluatedAt : regressed)
+        .when(f.scopes)
+        .canonicalIssuanceTime();
+
+    if (clockRecovers) {
+      var scope = f.owner.listRealmScopes(f.token, "tenant", "world").getFirst().scope();
+      assertThat(scope).isEqualTo(f.retained.get());
+      assertThat(scope.evaluatedAt()).isEqualTo(evaluatedAt.toString());
+    } else {
+      assertCode("AUTH_UNAVAILABLE", () -> f.owner.listRealmScopes(f.token, "tenant", "world"));
+    }
+
+    assertThat(f.retained.get()).isNotNull();
+    verify(f.scopes).insertCanonical(PRIVATE_ACCOUNT, f.retained.get(), f.provenance());
+    verify(f.scopes, org.mockito.Mockito.times(3)).canonicalIssuanceTime();
+  }
+
+  @Test
+  void scopeExpiresAtDatabasePublicationSampleEvenWhenApplicationClockIsEarlier() {
+    Fixture f = new Fixture(300000L);
+    Instant databaseTime =
+        Instant.now().minusSeconds(1).truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+    org.mockito.Mockito.doReturn(databaseTime)
+        .doAnswer(invocation -> Instant.parse(f.retained.get().connectScopeExpiresAt()))
+        .when(f.scopes)
+        .canonicalIssuanceTime();
+
+    assertThatThrownBy(() -> f.owner.listRealmScopes(f.token, "tenant", "world"))
+        .isInstanceOf(AuthenticationException.class)
+        .hasMessageContaining("Canonical scope expired before publication");
+    assertThat(f.retained.get()).isNotNull();
+    verify(f.scopes, org.mockito.Mockito.times(2)).canonicalIssuanceTime();
+  }
+
+  @Test
+  void scopeExpiresDuringApplicationClockSamplingWhileTheDatabaseStillAllowsPublication() {
+    Fixture f = new Fixture(8000L);
+    Instant databaseTime = f.clock.instant().minusSeconds(1);
+    doReturn(databaseTime)
+        .doAnswer(invocation -> {
+          Instant sampledApplicationTime =
+              Instant.parse(f.retained.get().connectScopeExpiresAt()).minusMillis(1);
+          assertThat(sampledApplicationTime).isBefore(f.evaluation.validUntil());
+          f.clock.nextSample.set(() -> {
+            assertDoesNotThrow(() -> Thread.sleep(Duration.ofMillis(20)));
+            return sampledApplicationTime;
+          });
+          return databaseTime;
+        })
+        .when(f.scopes)
+        .canonicalIssuanceTime();
+
+    assertThatThrownBy(() -> f.owner.listRealmScopes(f.token, "tenant", "world"))
+        .isInstanceOf(AuthenticationException.class)
+        .hasMessageContaining("Canonical scope expired before publication");
+    assertThat(f.retained.get()).isNotNull();
+    verify(f.scopes, org.mockito.Mockito.times(2)).canonicalIssuanceTime();
+  }
+
   @Test
   void genuineAbsenceAndClosedEnrollmentStillProduceOnlyACanonicalPublicSelectorScope() {
     Fixture f = new Fixture(300000L);
@@ -380,7 +433,7 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
     assertThat(f.retainedEvidence.get().scopeDigest()).isEqualTo(AccountJoinDigest.scopeV2(scope));
     assertThat(f.retainedEvidence.get().tenantProvenance()).isEqualTo(f.provenance());
     assertThat(result.toString()).doesNotContain(scope.connectScopeId(), f.token);
-    assertThat(f.transactions.commits).isEqualTo(2);
+    assertThat(f.transactions.commits).isEqualTo(3);
     assertThat(f.registryChecks.get()).isEqualTo(3);
     verify(f.scopes).insertCanonical(PRIVATE_ACCOUNT, scope, f.provenance());
     verify(f.memberships, never()).createFreshMembershipForJoin(any(), any());
@@ -435,12 +488,11 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
 
     assertThatThrownBy(() -> f.owner.listRealmScopes(f.token, "tenant", "world"))
         .isInstanceOf(AuthenticationException.class)
-        .satisfies(
-            failure -> {
-              assertThat(((AuthenticationException) failure).getCode())
-                  .isEqualTo("CONNECT_CONTEXT_INVALID");
-              assertThat(failure.getCause()).isNull();
-            });
+        .satisfies(failure -> {
+          assertThat(((AuthenticationException) failure).getCode())
+              .isEqualTo("CONNECT_CONTEXT_INVALID");
+          assertThat(failure.getCause()).isNull();
+        });
   }
 
   @Test
@@ -451,12 +503,10 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
 
     assertThatThrownBy(() -> f.owner.listRealmScopes(f.token, "tenant", "world"))
         .isInstanceOf(AuthenticationException.class)
-        .satisfies(
-            wrapped -> {
-              assertThat(((AuthenticationException) wrapped).getCode())
-                  .isEqualTo("AUTH_UNAVAILABLE");
-              assertThat(wrapped.getCause()).isSameAs(failure);
-            });
+        .satisfies(wrapped -> {
+          assertThat(((AuthenticationException) wrapped).getCode()).isEqualTo("AUTH_UNAVAILABLE");
+          assertThat(wrapped.getCause()).isSameAs(failure);
+        });
   }
 
   @Test
@@ -467,12 +517,10 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
 
     assertThatThrownBy(() -> f.owner.listRealmScopes(f.token, "tenant", "world"))
         .isInstanceOf(AuthenticationException.class)
-        .satisfies(
-            wrapped -> {
-              assertThat(((AuthenticationException) wrapped).getCode())
-                  .isEqualTo("AUTH_UNAVAILABLE");
-              assertThat(wrapped.getCause()).isSameAs(failure);
-            });
+        .satisfies(wrapped -> {
+          assertThat(((AuthenticationException) wrapped).getCode()).isEqualTo("AUTH_UNAVAILABLE");
+          assertThat(wrapped.getCause()).isSameAs(failure);
+        });
   }
 
   @Test
@@ -705,8 +753,15 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
     assertCode(
         "CONNECT_CONTEXT_INVALID", () -> f.owner.listRealmScopes(f.token, "tenant", "world"));
 
-    if (!duringCommit) verifyNoInteractions(f.scopes);
-    else assertThat(f.transactions.commits).isEqualTo(2);
+    if (!duringCommit) {
+      verifyNoInteractions(f.scopes);
+    } else {
+      // The final transaction only samples publication time. Registry loss still withholds
+      // the scope after the one successful insert.
+      assertThat(f.transactions.commits).isEqualTo(3);
+      verify(f.scopes, org.mockito.Mockito.times(2)).canonicalIssuanceTime();
+      verify(f.scopes).insertCanonical(PRIVATE_ACCOUNT, f.retained.get(), f.provenance());
+    }
   }
 
   @ParameterizedTest
@@ -822,65 +877,56 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
                   "jti",
                   UUID.randomUUID().toString()));
       when(accounts.findByAccountUuid(ACCOUNT))
-          .thenAnswer(
-              invocation -> {
-                assertOutsideSql();
-                return Optional.of(account);
-              });
+          .thenAnswer(invocation -> {
+            assertOutsideSql();
+            return Optional.of(account);
+          });
       when(accounts.findByAccountUuidForUpdate(ACCOUNT))
-          .thenAnswer(
-              invocation -> {
-                assertInsideSql();
-                return Optional.of(account);
-              });
+          .thenAnswer(invocation -> {
+            assertInsideSql();
+            return Optional.of(account);
+          });
       when(sessions.isAccountSessionActive(PRIVATE_ACCOUNT, token))
-          .thenAnswer(
-              invocation -> {
-                assertOutsideSql();
-                registryChecks.incrementAndGet();
-                return active.get();
-              });
+          .thenAnswer(invocation -> {
+            assertOutsideSql();
+            registryChecks.incrementAndGet();
+            return active.get();
+          });
       when(tenants.read(TENANT))
-          .thenAnswer(
-              invocation -> {
-                assertInsideSql();
-                return Optional.of(source);
-              });
+          .thenAnswer(invocation -> {
+            assertInsideSql();
+            return Optional.of(source);
+          });
       when(heads.readCurrentSourceSelection(TENANT))
-          .thenAnswer(
-              invocation -> {
-                assertInsideSql();
-                return head;
-              });
+          .thenAnswer(invocation -> {
+            assertInsideSql();
+            return head;
+          });
       when(memberships.findFreshMembershipForUpdate(ACCOUNT, TENANT))
-          .thenAnswer(
-              invocation -> {
-                assertInsideSql();
-                return member.get();
-              });
+          .thenAnswer(invocation -> {
+            assertInsideSql();
+            return member.get();
+          });
       when(entitlements.evaluate(TENANT))
-          .thenAnswer(
-              invocation -> {
-                assertOutsideSql();
-                return evaluation;
-              });
+          .thenAnswer(invocation -> {
+            assertOutsideSql();
+            return evaluation;
+          });
       when(targets.listVisiblePublicProductionAdmissionTargets(any()))
-          .thenAnswer(
-              invocation -> {
-                assertOutsideSql();
-                int count = targetReads.incrementAndGet();
-                if (count == 2) onSecondTargetRead.run();
-                var request =
-                    new DiscoveryRequest(invocation.getArgument(0, UUID.class), NAMESPACE);
-                List<Target> values =
-                    count == 1
-                        ? (firstCollection == null ? List.of(target) : firstCollection)
-                        : (secondCollection == null ? List.of(secondTarget) : secondCollection);
-                return CanonicalGameplayAdmissionDecisionReadGrpcCodec.fromDiscoveryResponse(
-                    request,
-                    CanonicalGameplayAdmissionDecisionReadGrpcCodec.toDiscoveryResponse(
-                        request, values));
-              });
+          .thenAnswer(invocation -> {
+            assertOutsideSql();
+            int count = targetReads.incrementAndGet();
+            if (count == 2) onSecondTargetRead.run();
+            var request = new DiscoveryRequest(invocation.getArgument(0, UUID.class), NAMESPACE);
+            List<Target> values =
+                count == 1
+                    ? (firstCollection == null ? List.of(target) : firstCollection)
+                    : (secondCollection == null ? List.of(secondTarget) : secondCollection);
+            return CanonicalGameplayAdmissionDecisionReadGrpcCodec.fromDiscoveryResponse(
+                request,
+                CanonicalGameplayAdmissionDecisionReadGrpcCodec.toDiscoveryResponse(
+                    request, values));
+          });
       doAnswer(
               invocation -> {
                 assertInsideSql();
@@ -892,64 +938,61 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
           .when(scopes)
           .insertCanonical(anyLong(), any(), any());
       when(scopes.canonicalIssuanceTime())
-          .thenAnswer(
-              invocation -> {
-                assertInsideSql();
-                return Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
-              });
+          .thenAnswer(invocation -> {
+            assertInsideSql();
+            return Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+          });
       when(scopes.findCanonical(any()))
-          .thenAnswer(
-              invocation -> {
-                assertInsideSql();
-                CanonicalJoinScopeV2 original = retained.get();
-                if (corruptReadback)
-                  return Optional.of(
-                      new CanonicalJoinScopeV2(
-                          original.connectScopeId(),
-                          original.accountId(),
-                          original.tenantId(),
-                          UUID.randomUUID(),
-                          original.tenantSlug(),
-                          original.worldSlug(),
-                          original.realmSlug(),
-                          original.playableStateNamespaceId(),
-                          original.playableStateScope(),
-                          original.gameInstanceId(),
-                          original.catalogRevision(),
-                          original.pointerVersion(),
-                          original.evaluatedAt(),
-                          original.connectScopeExpiresAt()));
-                return Optional.of(original);
-              });
+          .thenAnswer(invocation -> {
+            assertInsideSql();
+            CanonicalJoinScopeV2 original = retained.get();
+            if (corruptReadback)
+              return Optional.of(
+                  new CanonicalJoinScopeV2(
+                      original.connectScopeId(),
+                      original.accountId(),
+                      original.tenantId(),
+                      UUID.randomUUID(),
+                      original.tenantSlug(),
+                      original.worldSlug(),
+                      original.realmSlug(),
+                      original.playableStateNamespaceId(),
+                      original.playableStateScope(),
+                      original.gameInstanceId(),
+                      original.catalogRevision(),
+                      original.pointerVersion(),
+                      original.evaluatedAt(),
+                      original.connectScopeExpiresAt()));
+            return Optional.of(original);
+          });
       when(scopes.findCanonicalEvidenceByTokenHash(any()))
-          .thenAnswer(
-              invocation -> {
-                assertInsideSql();
-                CanonicalConnectScopeEvidence original = retainedEvidence.get();
-                if (corruptDigest)
-                  return Optional.of(
-                      new CanonicalConnectScopeEvidence(
-                          original.scopeTokenHash(),
-                          original.privateAccountId(),
-                          original.targetClass(),
-                          original.accountUuid(),
-                          original.tenantUuid(),
-                          original.realmId(),
-                          original.tenantSlug(),
-                          original.worldSlug(),
-                          original.realmSlug(),
-                          original.playableStateNamespaceUuid(),
-                          original.playableStateScope(),
-                          original.gameInstanceUuid(),
-                          original.catalogRevision(),
-                          original.pointerVersion(),
-                          original.evaluatedAt(),
-                          original.connectScopeExpiresAt(),
-                          2,
-                          "sha256:" + "b".repeat(64),
-                          original.tenantProvenance()));
-                return Optional.of(original);
-              });
+          .thenAnswer(invocation -> {
+            assertInsideSql();
+            CanonicalConnectScopeEvidence original = retainedEvidence.get();
+            if (corruptDigest)
+              return Optional.of(
+                  new CanonicalConnectScopeEvidence(
+                      original.scopeTokenHash(),
+                      original.privateAccountId(),
+                      original.targetClass(),
+                      original.accountUuid(),
+                      original.tenantUuid(),
+                      original.realmId(),
+                      original.tenantSlug(),
+                      original.worldSlug(),
+                      original.realmSlug(),
+                      original.playableStateNamespaceUuid(),
+                      original.playableStateScope(),
+                      original.gameInstanceUuid(),
+                      original.catalogRevision(),
+                      original.pointerVersion(),
+                      original.evaluatedAt(),
+                      original.connectScopeExpiresAt(),
+                      2,
+                      "sha256:" + "b".repeat(64),
+                      original.tenantProvenance()));
+            return Optional.of(original);
+          });
       var properties = new AccountTokenProperties();
       properties.setConnectScopeExpirationMs(120000L);
       var caller = new AccountPlayerBootstrapCallerVerifier(jwt, accounts, sessions);
@@ -1204,6 +1247,7 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
 
   private static final class OffsetClock extends Clock {
     private final AtomicReference<Duration> offset = new AtomicReference<>(Duration.ZERO);
+    private final AtomicReference<Supplier<Instant>> nextSample = new AtomicReference<>();
 
     @Override
     public ZoneId getZone() {
@@ -1217,6 +1261,8 @@ class AccountCanonicalPublicRealmScopeOwnerTest {
 
     @Override
     public Instant instant() {
+      Supplier<Instant> sample = nextSample.getAndSet(null);
+      if (sample != null) return sample.get();
       return Instant.now().plus(offset.get());
     }
   }

@@ -15,7 +15,7 @@ spec:
     spec:
       containers:
         - name: redis-exporter
-          image: bitnami/redis-exporter:latest@sha256:ebc136d23ca030b6456e2daf6eb59fd864fa74bef688befafaa45168e20d23ed
+          image: bitnami/redis-exporter:latest@sha256:2c5661444346ad94ee7224414aca3caa211ac7ac394f0def576fc0806a5d3c58
           args:
             - '--redis.addr=redis:6379'
           ports:

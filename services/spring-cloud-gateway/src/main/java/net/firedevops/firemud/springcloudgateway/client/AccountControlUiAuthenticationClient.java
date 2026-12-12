@@ -1,9 +1,11 @@
 package net.firedevops.firemud.springcloudgateway.client;
 
+import io.grpc.Deadline;
 import io.grpc.ManagedChannel;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLException;
@@ -25,7 +27,7 @@ public final class AccountControlUiAuthenticationClient
     extends AbstractReloadingBlockingGrpcClient<
         AccountControlUiAuthenticationServiceGrpc
             .AccountControlUiAuthenticationServiceBlockingStub> {
-  private static final long CALL_DEADLINE_SECONDS = 5L;
+  public static final Duration LOGIN_CALL_BUDGET = Duration.ofSeconds(5);
 
   private final String workloadNamespace;
 
@@ -54,6 +56,14 @@ public final class AccountControlUiAuthenticationClient
 
   /** Sends one exact authentication request without a retry or credential-bearing diagnostics. */
   public Result login(Request request) {
+    return login(request, Deadline.after(LOGIN_CALL_BUDGET.toNanos(), TimeUnit.NANOSECONDS));
+  }
+
+  /** Sends one request within the caller's existing admission and RPC budget. */
+  public Result login(Request request, Deadline deadline) {
+    if (Objects.requireNonNull(deadline).isExpired()) {
+      throw new AuthenticationUnavailableException();
+    }
     Objects.requireNonNull(request, "Control-UI authentication request is required");
     if (!workloadNamespace.equals(request.callerNamespace())) {
       throw new IllegalArgumentException("Control-UI caller namespace does not match Gateway");
@@ -64,17 +74,9 @@ public final class AccountControlUiAuthenticationClient
       wireResponse =
           withPublishedInitializedStub(
               "Account authentication stub is unavailable",
-              stub ->
-                  stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
-                      .authLogin(wireRequest));
-    } catch (StatusRuntimeException unavailable) {
-      if (unavailable.getStatus().getCode() == Status.Code.ALREADY_EXISTS) {
-        throw new AuthenticationConflictException();
-      }
-      if (unavailable.getStatus().getCode() == Status.Code.INVALID_ARGUMENT) {
-        throw new AuthenticationInvalidRequestException();
-      }
-      throw new AuthenticationUnavailableException();
+              stub -> stub.withDeadline(deadline).authLogin(wireRequest));
+    } catch (StatusRuntimeException rejected) {
+      throw authenticationRpcFailure(rejected.getStatus().getCode());
     } catch (IllegalArgumentException malformed) {
       throw new IllegalStateException("Account authentication response was invalid");
     } catch (IllegalStateException unavailable) {
@@ -85,6 +87,16 @@ public final class AccountControlUiAuthenticationClient
     } catch (IllegalArgumentException malformed) {
       throw new IllegalStateException("Account authentication response was invalid");
     }
+  }
+
+  static RuntimeException authenticationRpcFailure(Status.Code code) {
+    return switch (code) {
+      case ALREADY_EXISTS -> new AuthenticationConflictException();
+      case INVALID_ARGUMENT -> new AuthenticationInvalidRequestException();
+      case UNIMPLEMENTED ->
+          new IllegalStateException("Account authentication RPC is unimplemented");
+      default -> new AuthenticationUnavailableException();
+    };
   }
 
   @Override

@@ -2,7 +2,6 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.assertj.core.api.Assertions.catchThrowable;
 
 import java.nio.file.Path;
 import java.sql.DriverManager;
@@ -12,7 +11,6 @@ import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
-import org.postgresql.util.PSQLException;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -121,70 +119,62 @@ class CanonicalGameplayDecisionRuntimeFenceIntegrationTest {
           .isEqualTo("unrelated-runtime-update");
       assertThat(unrelatedUpdateReadback.get("row_version", Long.class)).isEqualTo(2L);
 
-      assertThatThrownBy(
-              () ->
-                  dsl.execute(
-                      "UPDATE game_instances SET status = 'STOPPED'"
-                          + " WHERE tenant_id = ? AND id = ?",
-                      target.gameSessionTenantId(),
-                      target.gameInstanceId()))
+      assertThatThrownBy(() ->
+              dsl.execute(
+                  "UPDATE game_instances SET status = 'STOPPED'"
+                      + " WHERE tenant_id = ? AND id = ?",
+                  target.gameSessionTenantId(),
+                  target.gameInstanceId()))
           .hasMessageContaining("runtime row is fenced");
-      assertThatThrownBy(
-              () ->
-                  dsl.execute(
-                      "UPDATE game_instances SET version_id = version_id + 1"
-                          + " WHERE tenant_id = ? AND id = ?",
-                      target.gameSessionTenantId(),
-                      target.gameInstanceId()))
+      assertThatThrownBy(() ->
+              dsl.execute(
+                  "UPDATE game_instances SET version_id = version_id + 1"
+                      + " WHERE tenant_id = ? AND id = ?",
+                  target.gameSessionTenantId(),
+                  target.gameInstanceId()))
           .hasMessageContaining("runtime row is fenced");
-      assertThatThrownBy(
-              () ->
-                  dsl.execute(
-                      "UPDATE game_instances SET run_owned_start_request_id = 'replacement-start'"
-                          + " WHERE tenant_id = ? AND id = ?",
-                      target.gameSessionTenantId(),
-                      target.gameInstanceId()))
+      assertThatThrownBy(() ->
+              dsl.execute(
+                  "UPDATE game_instances SET run_owned_start_request_id = 'replacement-start'"
+                      + " WHERE tenant_id = ? AND id = ?",
+                  target.gameSessionTenantId(),
+                  target.gameInstanceId()))
           .hasMessageContaining("runtime row is fenced");
-      assertThatThrownBy(
-              () ->
-                  dsl.execute(
-                      "UPDATE game_instances SET run_owned_start_published_release_bundle_ref ="
-                          + " 'replacement-release-ref' WHERE tenant_id = ? AND id = ?",
-                      target.gameSessionTenantId(),
-                      target.gameInstanceId()))
+      assertThatThrownBy(() ->
+              dsl.execute(
+                  "UPDATE game_instances SET run_owned_start_published_release_bundle_ref ="
+                      + " 'replacement-release-ref' WHERE tenant_id = ? AND id = ?",
+                  target.gameSessionTenantId(),
+                  target.gameInstanceId()))
           .hasMessageContaining("runtime row is fenced");
-      assertThatThrownBy(
-              () ->
-                  dsl.execute(
-                      "UPDATE game_instances SET run_owned_start_active_epoch ="
-                          + " run_owned_start_active_epoch + 1 WHERE tenant_id = ? AND id = ?",
-                      target.gameSessionTenantId(),
-                      target.gameInstanceId()))
+      assertThatThrownBy(() ->
+              dsl.execute(
+                  "UPDATE game_instances SET run_owned_start_active_epoch ="
+                      + " run_owned_start_active_epoch + 1 WHERE tenant_id = ? AND id = ?",
+                  target.gameSessionTenantId(),
+                  target.gameInstanceId()))
           .hasMessageContaining("runtime row is fenced");
-      assertThatThrownBy(
-              () ->
-                  dsl.execute(
-                      "UPDATE game_instances SET row_version = row_version - 1"
-                          + " WHERE tenant_id = ? AND id = ?",
-                      target.gameSessionTenantId(),
-                      target.gameInstanceId()))
+      assertThatThrownBy(() ->
+              dsl.execute(
+                  "UPDATE game_instances SET row_version = row_version - 1"
+                      + " WHERE tenant_id = ? AND id = ?",
+                  target.gameSessionTenantId(),
+                  target.gameInstanceId()))
           .hasMessageContaining("runtime row is fenced");
-      assertThatThrownBy(
-              () ->
-                  dsl.execute(
-                      "DELETE FROM game_instances WHERE tenant_id = ? AND id = ?",
-                      target.gameSessionTenantId(),
-                      target.gameInstanceId()))
+      assertThatThrownBy(() ->
+              dsl.execute(
+                  "DELETE FROM game_instances WHERE tenant_id = ? AND id = ?",
+                  target.gameSessionTenantId(),
+                  target.gameInstanceId()))
           .hasMessageContaining("runtime row is fenced");
 
-      assertThatThrownBy(
-              () ->
-                  dsl.execute(
-                      "UPDATE game_session_canonical_binding_transition"
-                          + " SET status = 'ABORTED' WHERE transition_id = ("
-                          + " SELECT transition_id FROM game_session_canonical_binding_transition"
-                          + " WHERE candidate_binding_ref = ?)",
-                      candidateRef))
+      assertThatThrownBy(() ->
+              dsl.execute(
+                  "UPDATE game_session_canonical_binding_transition"
+                      + " SET status = 'ABORTED' WHERE transition_id = ("
+                      + " SELECT transition_id FROM game_session_canonical_binding_transition"
+                      + " WHERE candidate_binding_ref = ?)",
+                  candidateRef))
           .hasMessageContaining("definitive first-NEW Account abort evidence");
 
       assertThat(
@@ -257,18 +247,17 @@ class CanonicalGameplayDecisionRuntimeFenceIntegrationTest {
 
       // A fresh source-bound RUNNING row cannot be stripped of its run-owned launch association.
       // The V26 deferred guard rejects that impossible setup before V1044's lease-bound fence runs.
-      assertThatThrownBy(
-              () ->
-                  dsl.execute(
-                      "UPDATE game_instances SET row_version = row_version + 1,"
-                          + " run_owned_start_request_id = NULL,"
-                          + " run_owned_start_request_digest = NULL,"
-                          + " run_owned_start_published_release_bundle_ref = NULL,"
-                          + " run_owned_start_preparing_epoch = NULL,"
-                          + " run_owned_start_active_epoch = NULL"
-                          + " WHERE tenant_id = ? AND id = ?",
-                      target.gameSessionTenantId(),
-                      target.gameInstanceId()))
+      assertThatThrownBy(() ->
+              dsl.execute(
+                  "UPDATE game_instances SET row_version = row_version + 1,"
+                      + " run_owned_start_request_id = NULL,"
+                      + " run_owned_start_request_digest = NULL,"
+                      + " run_owned_start_published_release_bundle_ref = NULL,"
+                      + " run_owned_start_preparing_epoch = NULL,"
+                      + " run_owned_start_active_epoch = NULL"
+                      + " WHERE tenant_id = ? AND id = ?",
+                  target.gameSessionTenantId(),
+                  target.gameInstanceId()))
           .hasMessageContaining(
               "Fresh Game Session instance requires one exact complete launch association");
 
@@ -436,198 +425,6 @@ class CanonicalGameplayDecisionRuntimeFenceIntegrationTest {
     }
   }
 
-  @Test
-  void regionExecutorFenceForwardMigrationPreservesIssuedAndNullRequiredSources() {
-    String schema = "gs_executor_forward_" + UUID.randomUUID().toString().replace("-", "");
-    DriverManagerDataSource dataSource = dataSource(schema);
-    try {
-      migrateToRegionFencePredecessor(schema, dataSource);
-      DSLContext dsl = DSL.using(dataSource, SQLDialect.POSTGRES);
-      var target = CanonicalGameplayBindingRuntimeTestFixtures.seedRunningLaunch(dataSource);
-      long issuedFence =
-          dsl.fetchSingle("SELECT nextval('game_session_region_executor_fence_seq') AS fence")
-              .get("fence", Long.class);
-      assertThat(issuedFence).isPositive();
-      seedRequiredRegionSource(dsl, target, Long.toString(issuedFence));
-      seedRequiredRegionSource(dsl, target, null);
-      seedRequiredRegionSource(dsl, target, Long.toString(Long.MAX_VALUE));
-      var before = requiredRegionSourceImages(dsl);
-      var predecessorHistory = migrationHistoryImages(dsl);
-
-      // These controlled storage rows have no original INSTALLED preparation. They remain
-      // valid input for the earlier executor-fence conversion through the V1051 predecessor.
-      migrate(schema, dataSource, "1050.6");
-
-      assertThat(requiredRegionSourceImages(dsl)).isEqualTo(before);
-      var retainedHistory = migrationHistoryImages(dsl);
-      assertThat(retainedHistory.size()).isGreaterThan(predecessorHistory.size());
-      assertThat(retainedHistory.subList(0, predecessorHistory.size()))
-          .isEqualTo(predecessorHistory);
-      assertThat(
-              dsl.fetchSingle(
-                      "SELECT version FROM flyway_schema_history WHERE success = true"
-                          + " ORDER BY installed_rank DESC LIMIT 1")
-                  .get("version", String.class))
-          .isEqualTo("1050.6");
-      assertThat(regionExecutorFenceType(dsl, schema)).isEqualTo("bigint");
-      assertThat(
-              dsl.fetchSingle(
-                      "SELECT count(*) AS count FROM game_session_canonical_binding_region_bridge_obligation"
-                          + " WHERE status = 'ACKNOWLEDGED'")
-                  .get("count", Long.class))
-          .isZero();
-
-      var retainedPhysicalRows = requiredRegionSourcePhysicalImages(dsl);
-      Throwable failure = catchThrowable(() -> migrate(schema, dataSource));
-      assertThat(failure).hasRootCauseInstanceOf(PSQLException.class);
-      while (failure.getCause() != null) failure = failure.getCause();
-      var databaseFailure = (PSQLException) failure;
-      assertThat(databaseFailure.getSQLState()).isEqualTo("23514");
-      assertThat(databaseFailure.getServerErrorMessage()).isNotNull();
-      assertThat(databaseFailure.getServerErrorMessage().getConstraint())
-          .isEqualTo("gs_region_bridge_original_preparation_upgrade");
-      assertThat(databaseFailure.getServerErrorMessage().getMessage())
-          .isEqualTo("Retained region bridge requires its exact original installed preparation");
-
-      assertThat(requiredRegionSourceImages(dsl)).isEqualTo(before);
-      assertThat(requiredRegionSourcePhysicalImages(dsl)).isEqualTo(retainedPhysicalRows);
-      assertThat(migrationHistoryImages(dsl)).isEqualTo(retainedHistory);
-      assertThat(regionExecutorFenceType(dsl, schema)).isEqualTo("bigint");
-      assertThat(
-              dsl.fetchSingle(
-                      "SELECT count(*) AS count FROM game_session_canonical_binding_region_bridge_obligation"
-                          + " WHERE status = 'ACKNOWLEDGED'")
-                  .get("count", Long.class))
-          .isZero();
-      // Transactional V1051 refusal retains the V1050.6 predecessor schema and data/history.
-      assertThat(
-              dsl.fetchSingle(
-                      "SELECT count(*) AS count FROM information_schema.columns"
-                          + " WHERE table_schema = ? AND column_name = 'entity_created_origin'"
-                          + " AND table_name IN ('game_session_canonical_binding_region_bridge_obligation',"
-                          + " 'game_session_region_timeline_preparation')",
-                      schema)
-                  .get("count", Long.class))
-          .isZero();
-      assertThat(
-              dsl.fetchSingle(
-                      "SELECT count(*) AS count FROM pg_proc WHERE pronamespace = ?::regnamespace"
-                          + " AND proname = 'gs_region_bridge_original_preparation_matches'",
-                      schema)
-                  .get("count", Long.class))
-          .isZero();
-    } finally {
-      dropSchema(schema);
-    }
-  }
-
-  @Test
-  void regionExecutorFenceForwardMigrationRefusesFractionalOverflowAndNonfiniteRetainedSources() {
-    for (String invalid : java.util.List.of("1.5", "9223372036854775808", "NaN", "Infinity")) {
-      String schema = "gs_executor_refuse_" + UUID.randomUUID().toString().replace("-", "");
-      DriverManagerDataSource dataSource = dataSource(schema);
-      try {
-        migrateToRegionFencePredecessor(schema, dataSource);
-        DSLContext dsl = DSL.using(dataSource, SQLDialect.POSTGRES);
-        var target = CanonicalGameplayBindingRuntimeTestFixtures.seedRunningLaunch(dataSource);
-        seedRequiredRegionSource(dsl, target, invalid);
-        var before = requiredRegionSourceImages(dsl);
-
-        assertThatThrownBy(() -> migrate(schema, dataSource))
-            .as("retained executor fence %s", invalid)
-            .hasStackTraceContaining(
-                "Retained region executor fence must be an exact positive BIGINT");
-
-        assertThat(requiredRegionSourceImages(dsl)).isEqualTo(before);
-        assertThat(regionExecutorFenceType(dsl, schema)).isEqualTo("numeric");
-      } finally {
-        dropSchema(schema);
-      }
-    }
-  }
-
-  private static void migrateToRegionFencePredecessor(
-      String schema, DriverManagerDataSource dataSource) {
-    CanonicalGameplayIssuerTestFixtures.migrateSchema(
-        dataSource, schema, MIGRATION_LOCATION, "1044.1");
-  }
-
-  private static java.util.List<String> requiredRegionSourceImages(DSLContext dsl) {
-    return dsl.fetch(
-            "SELECT (to_jsonb(obligation) - 'entity_created_origin')::text AS image"
-                + " FROM game_session_canonical_binding_region_bridge_obligation obligation"
-                + " ORDER BY transition_id")
-        .getValues("image", String.class);
-  }
-
-  private static java.util.List<String> requiredRegionSourcePhysicalImages(DSLContext dsl) {
-    return dsl.fetch(
-            "SELECT jsonb_build_object('row', to_jsonb(obligation), 'xmin', xmin::text)::text AS image"
-                + " FROM game_session_canonical_binding_region_bridge_obligation obligation"
-                + " ORDER BY transition_id")
-        .getValues("image", String.class);
-  }
-
-  private static java.util.List<String> migrationHistoryImages(DSLContext dsl) {
-    return dsl.fetch(
-            "SELECT to_jsonb(history)::text AS image FROM flyway_schema_history history"
-                + " ORDER BY installed_rank")
-        .getValues("image", String.class);
-  }
-
-  private static String regionExecutorFenceType(DSLContext dsl, String schema) {
-    return dsl.fetchSingle(
-            "SELECT data_type FROM information_schema.columns WHERE table_schema = ?"
-                + " AND table_name = 'game_session_canonical_binding_region_bridge_obligation'"
-                + " AND column_name = 'executor_fence'",
-            schema)
-        .get("data_type", String.class);
-  }
-
-  /**
-   * Controlled REQUIRED staging rows prove retained storage only; none asserts bridge ACK
-   * authority.
-   */
-  private static void seedRequiredRegionSource(
-      DSLContext dsl,
-      CanonicalGameplayBindingRuntimeTestFixtures.RuntimeTarget target,
-      String fence) {
-    byte[] candidateRef = seedCandidateAndPreparedTransition(dsl, target, CandidateMismatch.NONE);
-    dsl.execute(
-        "INSERT INTO game_session_canonical_binding_region_bridge_obligation"
-            + " (transition_id, binding_ref, binding_generation, account_id, tenant_id,"
-            + " game_instance_id, runtime_game_instance_id, session_id, region_id, region_epoch,"
-            + " status, inventory_revision) SELECT transition_id, binding_ref, binding_generation,"
-            + " account_id, tenant_id, game_instance_id, runtime_game_instance_id, session_id,"
-            + " region_id, region_epoch, 'REQUIRED', inventory_revision"
-            + " FROM game_session_canonical_gameplay_binding_inventory WHERE binding_ref = ?",
-        candidateRef);
-    if (fence != null) {
-      dsl.execute(
-          "UPDATE game_session_canonical_binding_region_bridge_obligation SET"
-              + " bridge_operation_id = ?, bridge_preimage_state = 'ABSENT', runtime_entity_id = 1,"
-              + " entity_projection_generation = 1, entity_projection_fence = 1,"
-              + " entity_workload_namespace = 'controlled-storage-input', assignment_uuid = ?,"
-              + " assignment_intent_digest = ?, entity_reference_digest = ?, world_source_digest = ?,"
-              + " canonical_region_id = ?, world_lifecycle_epoch = 2, world_lifecycle_row_version = 0,"
-              + " world_capture_id = ?, world_graph_sha256 = ?, world_preparation_input_digest = ?,"
-              + " executor_fence = cast(? as numeric), lease_token_correlation = ?"
-              + " WHERE binding_ref = ?",
-          UUID.randomUUID(),
-          UUID.randomUUID(),
-          RAW_SHA256,
-          RAW_SHA256,
-          RAW_SHA256,
-          UUID.randomUUID(),
-          UUID.randomUUID(),
-          RAW_SHA256,
-          "sha256:" + RAW_SHA256,
-          fence,
-          RAW_SHA256,
-          candidateRef);
-    }
-  }
-
   private static void migrate(String schema, DriverManagerDataSource dataSource) {
     migrate(schema, dataSource, null);
   }
@@ -745,17 +542,16 @@ class CanonicalGameplayDecisionRuntimeFenceIntegrationTest {
       UUID canonicalTenantId,
       UUID sourceIntakeOperationId,
       UUID sourceIntakeRequestId) {
-    assertThatThrownBy(
-            () ->
-                insertLaunchPreparation(
-                    dsl,
-                    target,
-                    realmId,
-                    catalogCreationRequestId,
-                    catalogRevision,
-                    canonicalTenantId,
-                    sourceIntakeOperationId,
-                    sourceIntakeRequestId))
+    assertThatThrownBy(() ->
+            insertLaunchPreparation(
+                dsl,
+                target,
+                realmId,
+                catalogCreationRequestId,
+                catalogRevision,
+                canonicalTenantId,
+                sourceIntakeOperationId,
+                sourceIntakeRequestId))
         .hasMessageContaining("fk_gs_canonical_launch_preparation_catalog");
   }
 

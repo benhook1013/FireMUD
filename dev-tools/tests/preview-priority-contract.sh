@@ -412,13 +412,13 @@ fake_labels_json() {
   fi
   printf '%s' "$labels_json"
 }
-if [[ "$1" == api && ("$resource" == */actions/runs\?branch=* || "$resource" == */actions/runs\?event=pull_request_target\&status=* || "$resource" == */actions/runs\?event=workflow_run\&status=*) ]]; then
+if [[ "$1" == api && ("$resource" == */actions/runs\?branch=* || "$resource" == */actions/runs\?event=pull_request\&status=* || "$resource" == */actions/runs\?event=workflow_run\&status=*) ]]; then
   active_query_status="${resource##*&status=}"
   active_query_status="${active_query_status%%&*}"
   if [[ "$resource" == */actions/runs\?branch=* ]]; then
     active_query_scope=branch
-  elif [[ "$resource" == */actions/runs\?event=pull_request_target\&status=* ]]; then
-    active_query_scope=pull_request_target
+  elif [[ "$resource" == */actions/runs\?event=pull_request\&status=* ]]; then
+    active_query_scope=pull_request
   else
     active_query_scope=workflow_run
   fi
@@ -1774,6 +1774,19 @@ grep -Fqx -- '-n firemud-system get hostedenvironmentidentity pr-101 --ignore-no
 grep -Fqx -- '-n firemud-system delete hostedenvironmentidentity pr-101 --ignore-not-found --wait=true --timeout=37s' \
   "$FAKE_IDENTITY_LOG"
 
+# Standalone mode with a retained requester credential still prunes the runtime
+# and retires the identity kept from hosted-controller mode.
+reset_case
+export FAKE_NAMESPACE_ROWS='pr-101\t101\n'
+export FAKE_PRUNE_METADATA="open\tfeature/stack\thuman\t${adversarial_labels_base64}\n"
+export HOSTED_IDENTITY_MODE=standalone
+export FAKE_RUNTIME_NAMESPACE_PRESENT=false
+export FAKE_RECORD_RUNTIME_CHECK=true
+export PREVIEW_DELETE_TIMEOUT=37
+bash "$PRUNER" --apply --retire-terminal-identities
+test "$(<"$FAKE_OPERATION_SEQUENCE")" = $'runtime-delete\nruntime-check\nidentity-request\nidentity-wait\nidentity-delete'
+grep -qx 'pr-101 Retired' "$FAKE_IDENTITY_REQUEST_LOG"
+
 # The terminal janitor also rediscovers stranded identity requests after their
 # runtime namespace is already gone. Every recoverable phase is revalidated
 # against current PR eligibility and then uses the same exact-absence retirement path.
@@ -1972,11 +1985,11 @@ test ! -e "$FAKE_IDENTITY_WAIT_LOG"
 reset_case
 export FAKE_NAMESPACE_ROWS='pr-101\t101\n'
 export FAKE_PRUNE_METADATA="open\tfeature/stack\thuman\t${adversarial_labels_base64}\n"
-if bash "$PRUNER" --apply --retire-terminal-identities 2>"$TEMP_DIR/retire-mode.error"; then
-  echo "terminal identity retirement was allowed outside hosted-controller mode" >&2
+if HOSTED_IDENTITY_MODE=unsupported bash "$PRUNER" --apply --retire-terminal-identities 2>"$TEMP_DIR/retire-mode.error"; then
+  echo "terminal identity retirement was allowed without a supported identity mode" >&2
   exit 1
 fi
-grep -Fq 'HOSTED_IDENTITY_MODE=hosted-controller' "$TEMP_DIR/retire-mode.error"
+grep -Fq 'unless HOSTED_IDENTITY_MODE is hosted-controller or standalone' "$TEMP_DIR/retire-mode.error"
 test ! -e "$FAKE_DELETE_LOG"
 
 reset_case
@@ -2424,8 +2437,8 @@ grep -Fq 'case "$repair_status" in' "$RECONCILER_RUN"
 grep -Fq -- 'gh api --paginate --slurp' "$RECONCILER_RUN"
 # shellcheck disable=SC2016 # Assert literal workflow source expressions.
 grep -Fq -- 'actions/runs?branch=${DEFAULT_BRANCH}&status=${active_status}&per_page=100' "$RECONCILER_RUN"
-# shellcheck disable=SC2016 # Assert the additional pull_request_target lookup without a branch filter.
-grep -Fq -- 'actions/runs?event=pull_request_target&status=${active_status}&per_page=100' "$RECONCILER_RUN"
+# shellcheck disable=SC2016 # Assert the additional pull_request lookup without a branch filter.
+grep -Fq -- 'actions/runs?event=pull_request&status=${active_status}&per_page=100' "$RECONCILER_RUN"
 # shellcheck disable=SC2016 # Assert workflow_run consumers are included without a branch filter.
 grep -Fq -- 'actions/runs?event=workflow_run&status=${active_status}&per_page=100' "$RECONCILER_RUN"
 # shellcheck disable=SC2016 # Assert each supported active status is queried independently.
@@ -2536,7 +2549,7 @@ reconciler_pull_request_target_output="$TEMP_DIR/reconciler-pull-request-target.
     FAKE_PR_901_HEAD=head-901 \
     FAKE_PR_901_REQUESTED_HEAD=head-901 \
     FAKE_PR_901_PROOF_COMPLETE=false \
-    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[{"id":5254,"name":"PR Preview Environment","head_branch":"feature-preview","display_title":"PR preview 901","status":"queued"}]}]' \
+    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[{"id":5254,"name":"PR Preview Environment","event":"pull_request","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","path":".github/workflows/preview.yml","pull_requests":[{"number":901}],"head_branch":"feature-preview","display_title":"PR preview 901","status":"queued"}]}]' \
 PREVIEW_MAX_ACTIVE=2 \
     bash "$RECONCILER_RUN"
 ) > "$reconciler_pull_request_target_output"
@@ -2545,6 +2558,69 @@ grep -Fqx \
   "$reconciler_pull_request_target_output"
 test ! -e "$FAKE_ANNOTATE_LOG"
 test ! -e "$FAKE_DISPATCH_LOG"
+
+reset_case
+# A PR-authored pull_request run can copy another PR's title; only its GitHub
+# association may let it suppress that PR's repair.
+reconciler_foreign_pull_request_output="$TEMP_DIR/reconciler-foreign-pull-request.out"
+(
+  cd "$ROOT_DIR"
+  FAKE_OPEN_PRIORITY_ROWS="1\t901\thead-901\thuman\tdevelop\topen\t${adversarial_labels_base64}\n" \
+    FAKE_PR_901_HEAD=head-901 \
+    FAKE_PR_901_REQUESTED_HEAD=head-901 \
+    FAKE_PR_901_PROOF_COMPLETE=false \
+    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[{"id":5255,"name":"PR Preview Environment","event":"pull_request","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","path":".github/workflows/preview.yml","pull_requests":[{"number":902}],"head_branch":"feature-preview","display_title":"PR preview 901","status":"queued"}]}]' \
+PREVIEW_MAX_ACTIVE=2 \
+    bash "$RECONCILER_RUN"
+) > "$reconciler_foreign_pull_request_output" 2>&1
+grep -Fq 'repos/example/FireMUD/dispatches -f event_type=preview-deploy' "$FAKE_DISPATCH_LOG"
+grep -Fq 'client_payload[pr_number]=901' "$FAKE_DISPATCH_LOG"
+
+reset_case
+# With an empty association, the native refs/pull path binds the run, as in the consumer.
+reconciler_native_path_output="$TEMP_DIR/reconciler-native-path.out"
+(
+  cd "$ROOT_DIR"
+  FAKE_OPEN_PRIORITY_ROWS="1\t901\thead-901\thuman\tdevelop\topen\t${adversarial_labels_base64}\n" \
+    FAKE_PR_901_HEAD=head-901 \
+    FAKE_PR_901_REQUESTED_HEAD=head-901 \
+    FAKE_PR_901_PROOF_COMPLETE=false \
+    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[{"id":5257,"name":"PR Preview Environment","event":"pull_request","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","pull_requests":[],"path":".github/workflows/preview.yml@refs/pull/901/merge","head_branch":"feature-preview","display_title":"PR preview 901","status":"queued"}]}]' \
+PREVIEW_MAX_ACTIVE=2 \
+    bash "$RECONCILER_RUN"
+) > "$reconciler_native_path_output"
+grep -Fq "trusted consumer run 5257" "$reconciler_native_path_output"
+test ! -e "$FAKE_DISPATCH_LOG"
+
+reset_case
+# A same-named run from another workflow file cannot defer repair.
+reconciler_other_workflow_output="$TEMP_DIR/reconciler-other-workflow.out"
+(
+  cd "$ROOT_DIR"
+  FAKE_OPEN_PRIORITY_ROWS="1\t901\thead-901\thuman\tdevelop\topen\t${adversarial_labels_base64}\n" \
+    FAKE_PR_901_HEAD=head-901 \
+    FAKE_PR_901_REQUESTED_HEAD=head-901 \
+    FAKE_PR_901_PROOF_COMPLETE=false \
+    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[{"id":5259,"name":"PR Preview Environment","event":"pull_request","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","path":".github/workflows/other.yml","pull_requests":[{"number":901}],"head_branch":"feature-preview","display_title":"PR preview 901","status":"queued"}]}]' \
+PREVIEW_MAX_ACTIVE=2 \
+    bash "$RECONCILER_RUN"
+) > "$reconciler_other_workflow_output" 2>&1
+grep -Fq 'client_payload[pr_number]=901' "$FAKE_DISPATCH_LOG"
+
+reset_case
+# A queued run of an older head cannot render the current one, so repair proceeds.
+reconciler_stale_head_output="$TEMP_DIR/reconciler-stale-head.out"
+(
+  cd "$ROOT_DIR"
+  FAKE_OPEN_PRIORITY_ROWS="1\t901\thead-901\thuman\tdevelop\topen\t${adversarial_labels_base64}\n" \
+    FAKE_PR_901_HEAD=head-901 \
+    FAKE_PR_901_REQUESTED_HEAD=head-901 \
+    FAKE_PR_901_PROOF_COMPLETE=false \
+    FAKE_ACTIVE_PREVIEW_RUN_PAGES_JSON='[{"workflow_runs":[{"id":5258,"name":"PR Preview Environment","event":"pull_request","head_sha":"ffffffffffffffffffffffffffffffffffffffff","path":".github/workflows/preview.yml","pull_requests":[{"number":901}],"head_branch":"feature-preview","display_title":"PR preview 901","status":"queued"}]}]' \
+PREVIEW_MAX_ACTIVE=2 \
+    bash "$RECONCILER_RUN"
+) > "$reconciler_stale_head_output" 2>&1
+grep -Fq 'client_payload[pr_number]=901' "$FAKE_DISPATCH_LOG"
 
 reset_case
 reconciler_workflow_run_output="$TEMP_DIR/reconciler-workflow-run.out"
@@ -3164,23 +3240,21 @@ janitor_steps = janitor_job["steps"]
 requester_check = next(
     step for step in janitor_steps if step.get("id") == "requester-credentials"
 )
-assert requester_check["if"] == (
-    "${{ steps.certificate-identity.outputs.mode == 'hosted-controller' }}"
-)
+# Checked in every certificate mode so identities kept from hosted-controller
+# mode still retire while hosted close cleanup is gated off.
+assert "if" not in requester_check
 assert "available=false" in requester_check["run"]
 assert "available=true" in requester_check["run"]
 requester_write = next(
     step for step in janitor_steps if step.get("name") == "Write hosted identity requester kubeconfig"
 )
-assert requester_write["if"] == (
-    "${{ steps.certificate-identity.outputs.mode == 'hosted-controller' && "
-    "steps.requester-credentials.outputs.available == 'true' }}"
-)
+assert requester_write["if"] == "${{ steps.requester-credentials.outputs.available == 'true' }}"
 prune_step = next(
     step for step in janitor_steps if step.get("name") == "Prune stale preview namespaces"
 )
 prune_run = prune_step["run"]
 assert "HOSTED_IDENTITY_REQUESTER_CREDENTIALS_AVAILABLE" in prune_step["env"]
+assert prune_step["env"]["HOSTED_IDENTITY_MODE"] == "${{ steps.certificate-identity.outputs.mode }}"
 assert "--retire-terminal-identities" in prune_run
 assert "prune-stale-preview-namespaces.sh --apply" in prune_run
 assert "HOSTED_IDENTITY_REQUESTER_CREDENTIALS_AVAILABLE\" == true" in prune_run
@@ -3512,7 +3586,8 @@ test "$(grep -Fc 'cancel-in-progress: false' "$trusted_workflow")" -eq 4
 test "$(grep -Fc 'queue: max' "$trusted_workflow")" -eq 4
 grep -q 'group: preview-allocation-lifecycle' "$janitor_workflow"
 grep -q 'uses: ./.github/actions/resolve-certificate-identity-mode' "$janitor_workflow"
-grep -q "steps.certificate-identity.outputs.mode == 'hosted-controller'" "$janitor_workflow"
+# shellcheck disable=SC2016
+grep -Fq 'HOSTED_IDENTITY_MODE: ${{ steps.certificate-identity.outputs.mode }}' "$janitor_workflow"
 grep -q 'HOSTED_IDENTITY_REQUESTER_KUBECONFIG' "$janitor_workflow"
 # shellcheck disable=SC2016 # Assert the explicit hosted-controller retirement branch.
 grep -Fq -- '--retire-terminal-identities' "$janitor_workflow"
@@ -3651,5 +3726,15 @@ grep -Fq -- '[[ -z "$labels_json" ]] ||' "$reconciler_workflow"
 # shellcheck disable=SC2016 # Assert literal shell source in the workflow.
 grep -Fq -- '! jq -e '\''type == "array"'\'' <<<"$labels_json" >/dev/null' \
   "$reconciler_workflow"
+
+# A mistyped proof flag must not silently disable cleanup proof.
+for flag in True 1 yes 'true '; do
+  if PREVIEW_REQUIRE_CLEANUP_PROOF="$flag" bash "$DELETE_HOSTED_NAMESPACE" pr-901 pr-901 \
+    >"$TEMP_DIR/proof-flag.out" 2>&1; then
+    echo "cleanup proof flag ${flag} was accepted" >&2
+    exit 1
+  fi
+  grep -Fq 'PREVIEW_REQUIRE_CLEANUP_PROOF must be true or false' "$TEMP_DIR/proof-flag.out"
+done
 
 echo "preview priority contract checks passed"

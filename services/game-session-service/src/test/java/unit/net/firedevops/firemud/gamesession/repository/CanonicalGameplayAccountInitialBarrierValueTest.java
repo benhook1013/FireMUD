@@ -5,10 +5,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import io.grpc.Deadline;
 import java.math.BigInteger;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 
 class CanonicalGameplayAccountInitialBarrierValueTest {
@@ -96,52 +98,53 @@ class CanonicalGameplayAccountInitialBarrierValueTest {
             DIGEST,
             1_000L,
             31_000L,
+            Deadline.after(30, TimeUnit.SECONDS),
             value.fields());
 
     assertThat(proof.originalAttemptFence()).isEqualTo(9L);
     assertThat(proof.sourceControlEpoch()).isEqualTo(BigInteger.valueOf(9));
     assertThat(proof.exactFields()).containsEntry("ownerFenceEpoch", "9");
-    assertThatThrownBy(
-            () ->
-                new CanonicalGameplayAccountInitialOpenProof.CurrentOpen(
-                    initializerId,
-                    requestId,
-                    callerContextId,
-                    9,
-                    accountId,
-                    tenantId,
-                    namespaceId,
-                    proof.key(),
-                    BigInteger.ONE,
-                    BigInteger.ONE,
-                    DIGEST,
-                    DIGEST,
-                    DIGEST,
-                    1_000L,
-                    31_000L,
-                    value.fields()))
+    assertThatThrownBy(() ->
+            new CanonicalGameplayAccountInitialOpenProof.CurrentOpen(
+                initializerId,
+                requestId,
+                callerContextId,
+                9,
+                accountId,
+                tenantId,
+                namespaceId,
+                proof.key(),
+                BigInteger.ONE,
+                BigInteger.ONE,
+                DIGEST,
+                DIGEST,
+                DIGEST,
+                1_000L,
+                31_000L,
+                Deadline.after(30, TimeUnit.SECONDS),
+                value.fields()))
         .isInstanceOf(IllegalArgumentException.class);
     Map<String, String> changed = new LinkedHashMap<>(value.fields());
     changed.put("ownerFenceEpoch", "1");
-    assertThatThrownBy(
-            () ->
-                new CanonicalGameplayAccountInitialOpenProof.CurrentOpen(
-                    initializerId,
-                    requestId,
-                    callerContextId,
-                    9,
-                    accountId,
-                    tenantId,
-                    namespaceId,
-                    proof.key(),
-                    BigInteger.ZERO,
-                    BigInteger.ONE,
-                    DIGEST,
-                    DIGEST,
-                    DIGEST,
-                    1_000L,
-                    31_000L,
-                    changed))
+    assertThatThrownBy(() ->
+            new CanonicalGameplayAccountInitialOpenProof.CurrentOpen(
+                initializerId,
+                requestId,
+                callerContextId,
+                9,
+                accountId,
+                tenantId,
+                namespaceId,
+                proof.key(),
+                BigInteger.ZERO,
+                BigInteger.ONE,
+                DIGEST,
+                DIGEST,
+                DIGEST,
+                1_000L,
+                31_000L,
+                Deadline.after(30, TimeUnit.SECONDS),
+                changed))
         .isInstanceOf(IllegalArgumentException.class);
   }
 
@@ -181,10 +184,9 @@ class CanonicalGameplayAccountInitialBarrierValueTest {
                 + accountId
                 + ":"
                 + namespaceId);
-    assertThatThrownBy(
-            () ->
-                CanonicalGameplayAccountInitialBarrierKey.forTarget(
-                    assignment, UUID.randomUUID(), requestId))
+    assertThatThrownBy(() ->
+            CanonicalGameplayAccountInitialBarrierKey.forTarget(
+                assignment, UUID.randomUUID(), requestId))
         .isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> CanonicalGameplaySessionRedisKeys.accountAdmissionBarrier(assignment))
         .isInstanceOf(IllegalArgumentException.class);

@@ -31,6 +31,7 @@ $$;
 CREATE TABLE account_tenant_capacity_conservation (
     tenant_uuid UUID NOT NULL,
     owner_service VARCHAR(40) NOT NULL,
+    insert_batch_witness BOOLEAN NOT NULL DEFAULT FALSE,
     held_units BIGINT NOT NULL CHECK (held_units >= 0),
     used_units BIGINT NOT NULL CHECK (used_units >= 0),
     PRIMARY KEY (tenant_uuid, owner_service),
@@ -55,7 +56,7 @@ BEGIN
             USING ERRCODE = '23514';
     END IF;
     IF TG_OP = 'INSERT' THEN
-        IF NEW.held_units <> 0 OR NEW.used_units <> 0 OR NOT EXISTS (
+        IF NEW.insert_batch_witness OR NEW.held_units <> 0 OR NEW.used_units <> 0 OR NOT EXISTS (
             SELECT 1 FROM account_tenant_capacity_usage usage
             JOIN account_tenant_creation_bootstrap_operations bootstrap
                 ON bootstrap.request_id = usage.bootstrap_request_id
@@ -75,6 +76,8 @@ BEGIN
     ELSIF NEW.tenant_uuid IS DISTINCT FROM OLD.tenant_uuid
         OR NEW.owner_service IS DISTINCT FROM OLD.owner_service
         OR NEW.used_units < OLD.used_units
+        OR (NEW.insert_batch_witness IS DISTINCT FROM OLD.insert_batch_witness
+            AND (NEW.held_units < OLD.held_units OR NEW.used_units IS DISTINCT FROM OLD.used_units))
         OR (NEW.held_units > OLD.held_units AND NEW.used_units <> OLD.used_units)
         OR (NEW.used_units > OLD.used_units
             AND OLD.held_units::NUMERIC - NEW.held_units <> NEW.used_units::NUMERIC - OLD.used_units) THEN
@@ -106,7 +109,6 @@ CREATE TRIGGER account_tenant_capacity_usage_conservation_birth
 CREATE FUNCTION account_tenant_capacity_conservation_delta() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE held_delta BIGINT; used_delta BIGINT;
 BEGIN
-    -- Existing BEFORE reservation guards retain sole transition/identity/fence authority.
     held_delta := CASE WHEN NEW.state IN ('RESERVED', 'QUARANTINED_REQUIRES_AUTHORITY_REMEDIATION')
         THEN NEW.capacity_delta ELSE 0 END;
     used_delta := CASE WHEN NEW.state = 'FINALIZED' THEN NEW.capacity_delta ELSE 0 END;
@@ -116,9 +118,6 @@ BEGIN
         used_delta := used_delta - CASE WHEN OLD.state = 'FINALIZED' THEN OLD.capacity_delta ELSE 0 END;
     END IF;
 
-    -- Serialize with usage writes before touching conservation. The usage identity is immutable,
-    -- so NO KEY UPDATE suffices and avoids lock-upgrade deadlocks with reservation FK KEY SHARE.
-    -- No historical reservation is visited.
     PERFORM 1 FROM account_tenant_capacity_usage
         WHERE tenant_uuid = NEW.tenant_uuid AND owner_service = NEW.owner_service FOR NO KEY UPDATE;
     IF held_delta <> 0 OR used_delta <> 0 THEN
@@ -130,16 +129,9 @@ BEGIN
                 USING ERRCODE = '23514';
         END IF;
     END IF;
-    RETURN NULL;
+    RETURN NEW;
 END;
 $$;
-CREATE TRIGGER account_tenant_capacity_reservation_conservation_insert
-    AFTER INSERT ON account_tenant_capacity_reservations
-    FOR EACH ROW EXECUTE FUNCTION account_tenant_capacity_conservation_delta();
-CREATE TRIGGER account_tenant_capacity_reservation_conservation_update
-    AFTER UPDATE ON account_tenant_capacity_reservations
-    FOR EACH ROW WHEN (OLD.state IS DISTINCT FROM NEW.state)
-    EXECUTE FUNCTION account_tenant_capacity_conservation_delta();
 
 -- Preserve the existing deferred constraint triggers and their state-change-only scheduling.
 -- Each invocation now uses two primary-key point lookups, independent of FINALIZED history.
@@ -164,3 +156,62 @@ $$;
 
 COMMENT ON TABLE account_tenant_capacity_conservation IS
     'Audited once, then trigger-maintained exact held/used conservation; no retirement or deletion authority.';
+
+-- Complete the guarded UPDATE deltas before any immediate AFTER ROW conservation check.
+-- Keep INSERT deltas AFTER ROW because ON CONFLICT can skip inserting a candidate row.
+-- [jooq ignore start]
+
+-- PostgreSQL orders same-event BEFORE ROW triggers by name. Apply the delta only
+-- after the origin and reservation fence guards accept the row. A rejected write
+-- rolls back its aggregate changes with the rest of the statement.
+CREATE TRIGGER account_tenant_capacity_reservation_z_aggregate_update
+    BEFORE UPDATE ON account_tenant_capacity_reservations
+    FOR EACH ROW WHEN (OLD.state IS DISTINCT FROM NEW.state)
+    EXECUTE FUNCTION account_tenant_capacity_conservation_delta();
+-- [jooq ignore stop]
+
+-- [jooq ignore start]
+
+CREATE FUNCTION account_tenant_capacity_conservation_insert_batch()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE batch RECORD;
+BEGIN
+    -- All admitted INSERTs start RESERVED. The transition table omits ON CONFLICT losers.
+    FOR batch IN
+        SELECT tenant_uuid, owner_service, sum(capacity_delta)::BIGINT AS held_delta
+        FROM inserted_capacity_reservations
+        GROUP BY tenant_uuid, owner_service
+        ORDER BY tenant_uuid, owner_service
+    LOOP
+        PERFORM 1 FROM account_tenant_capacity_usage
+            WHERE tenant_uuid = batch.tenant_uuid AND owner_service = batch.owner_service
+            FOR NO KEY UPDATE;
+        UPDATE account_tenant_capacity_conservation
+            SET held_units = held_units + batch.held_delta,
+                insert_batch_witness = NOT insert_batch_witness
+            WHERE tenant_uuid = batch.tenant_uuid AND owner_service = batch.owner_service;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Capacity reservation requires its protected conservation baseline'
+                USING ERRCODE = '23514';
+        END IF;
+    END LOOP;
+    RETURN NULL;
+END;
+$$;
+
+DROP TRIGGER account_tenant_capacity_reservation_complete_insert
+    ON account_tenant_capacity_reservations;
+
+CREATE TRIGGER account_tenant_capacity_reservation_aggregate_insert
+    AFTER INSERT ON account_tenant_capacity_reservations
+    REFERENCING NEW TABLE AS inserted_capacity_reservations
+    FOR EACH STATEMENT EXECUTE FUNCTION account_tenant_capacity_conservation_insert_batch();
+
+-- Advance this witness once per affected key even for a zero-unit batch. The same named
+-- constraint now observes completed INSERT arithmetic; UPDATE deltas never advance it.
+CREATE CONSTRAINT TRIGGER account_tenant_capacity_reservation_complete_insert
+    AFTER UPDATE ON account_tenant_capacity_conservation
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+    WHEN (OLD.insert_batch_witness IS DISTINCT FROM NEW.insert_batch_witness)
+    EXECUTE FUNCTION account_tenant_capacity_exact_usage();
+-- [jooq ignore stop]

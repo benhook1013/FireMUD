@@ -194,13 +194,39 @@ public final class TenantCapacityAdmission {
       return Instant.parse(text("evaluatedAt"));
     }
 
+    /** The deadline for the Account-owned retained evaluation, on Account PostgreSQL. */
     public Instant expiresAt() {
+      Instant applicationExpiry = applicationExpiresAt();
+      if (hasSeparatePaidDeadline()) {
+        var source = (Map<?, ?>) fields.get("sourceReferences");
+        Instant databaseDeadline =
+            Instant.parse((String) source.get("paidReceiptDatabaseValidUntil"));
+        if (databaseDeadline.isBefore(applicationExpiry)) return databaseDeadline;
+      }
+      return applicationExpiry;
+    }
+
+    /** The creating caller's wall-clock limit, before translating it to its own SQL clock. */
+    public Instant applicationExpiresAt() {
       Instant freshness = evaluatedAt().plusSeconds(15);
       if (owner == Owner.GAME_SESSION) {
         Instant validity = Instant.parse(text("validUntil"));
         if (validity.isBefore(freshness)) return validity;
       }
       return freshness;
+    }
+
+    public boolean hasSeparatePaidDeadline() {
+      return owner == Owner.GAME_SESSION
+          && ((Map<?, ?>) fields.get("sourceReferences"))
+              .containsKey("paidReceiptDatabaseValidUntil");
+    }
+
+    /** Exact application-clock paid cutoff carried by new evaluations. */
+    public Instant originalPaidReceiptDeadline() {
+      if (!hasSeparatePaidDeadline()) return null;
+      var source = (Map<?, ?>) fields.get("sourceReferences");
+      return Instant.parse((String) source.get("paidReceiptValidUntil"));
     }
 
     public void requireCurrent(Instant now) {

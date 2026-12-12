@@ -3,15 +3,41 @@ package net.firedevops.firemud.accountservice.controller;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.service.session.AccountHostingFirstInvoicePaymentService;
+import net.firedevops.firemud.common.GlobalExceptionHandler;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.server.ResponseStatusException;
 
 class AccountHostingFirstInvoiceWebhookControllerTest {
+  @Test
+  void unsupportedMediaTypeRemainsA415BeforeWebhookDispatch() throws Exception {
+    var payments = mock(AccountHostingFirstInvoicePaymentService.class);
+    var mvc =
+        MockMvcBuilders.standaloneSetup(new AccountHostingFirstInvoiceWebhookController(payments))
+            .setControllerAdvice(new GlobalExceptionHandler())
+            .build();
+
+    mvc.perform(
+            post("/billing/hosting/webhook")
+                .secure(true)
+                .contentType(MediaType.TEXT_PLAIN)
+                .accept(MediaType.APPLICATION_JSON)
+                .content("fixture"))
+        .andExpect(status().isUnsupportedMediaType());
+    verifyNoInteractions(payments);
+  }
+
   @Test
   void exactRawBodyAndSignatureReachTheSignedCompletionOwner() throws Exception {
     var payments = mock(AccountHostingFirstInvoicePaymentService.class);
@@ -44,13 +70,12 @@ class AccountHostingFirstInvoiceWebhookControllerTest {
     verify(payments).completeSigned("{}", "t=1,v1=controlled");
   }
 
-  @Test
-  void exactLateConflictClassificationIsAcknowledgedForOperatorReconciliation() throws Exception {
+  @ParameterizedTest
+  @ValueSource(strings = {"OPERATOR_RECONCILIATION_REQUIRED", "CANCELED"})
+  void exactTerminalOwnerClassificationIsAcknowledged(String state) throws Exception {
     var payments = mock(AccountHostingFirstInvoicePaymentService.class);
     UUID requestId = UUID.randomUUID();
-    var completion =
-        new AccountHostingFirstInvoicePaymentService.Completion(
-            "OPERATOR_RECONCILIATION_REQUIRED", requestId);
+    var completion = new AccountHostingFirstInvoicePaymentService.Completion(state, requestId);
     when(payments.completeSigned("{}", "t=1,v1=controlled")).thenReturn(completion);
 
     var response =
@@ -64,16 +89,19 @@ class AccountHostingFirstInvoiceWebhookControllerTest {
     verify(payments).completeSigned("{}", "t=1,v1=controlled");
   }
 
-  @Test
-  void unresolvedCompletionWithoutLocalRequestIdIsNotAcknowledgedAsProcessed() throws Exception {
+  @ParameterizedTest
+  @CsvSource({"RECONCILING,false", "RECONCILING,true", "UNRECOGNIZED_OWNER_STATE,false"})
+  void unresolvedCompletionIsNotAcknowledgedAsProcessed(String state, boolean linked)
+      throws Exception {
     var payments = mock(AccountHostingFirstInvoicePaymentService.class);
-    when(payments.completeSigned("{}", "t=1,v1=controlled"))
-        .thenReturn(new AccountHostingFirstInvoicePaymentService.Completion("RECONCILING", null));
+    UUID requestId = linked ? UUID.randomUUID() : null;
+    var completion = new AccountHostingFirstInvoicePaymentService.Completion(state, requestId);
+    when(payments.completeSigned("{}", "t=1,v1=controlled")).thenReturn(completion);
     var result =
         new AccountHostingFirstInvoiceWebhookController(payments)
             .receive(request("{}".getBytes(StandardCharsets.UTF_8)));
     assertThat(result.getStatusCode().value()).isEqualTo(503);
-    assertThat(result.getBody().state()).isEqualTo("RECONCILING");
+    assertThat(result.getBody()).isEqualTo(completion);
     assertThat(result.getHeaders().getCacheControl()).isEqualTo("no-store");
   }
 
@@ -95,12 +123,20 @@ class AccountHostingFirstInvoiceWebhookControllerTest {
         .isInstanceOf(ResponseStatusException.class);
     assertThatThrownBy(() -> controller.receive(request(new byte[] {(byte) 0xc3, 0x28})))
         .isInstanceOf(ResponseStatusException.class);
-    assertThatThrownBy(
-            () ->
-                controller.receive(
-                    request(
-                        new byte[AccountHostingFirstInvoiceWebhookController.MAX_BODY_BYTES + 1])))
-        .isInstanceOf(ResponseStatusException.class);
+    assertThatThrownBy(() -> controller.receive(request(new byte[0])))
+        .isInstanceOfSatisfying(
+            ResponseStatusException.class,
+            error -> assertThat(error.getStatusCode().value()).isEqualTo(400));
+    byte[] overLimit = new byte[AccountHostingFirstInvoiceWebhookController.MAX_BODY_BYTES + 1];
+    var declaredLength = request(overLimit);
+    var unknownLength = spy(request(overLimit));
+    doReturn(-1L).when(unknownLength).getContentLengthLong();
+    for (var oversized : java.util.List.of(declaredLength, unknownLength)) {
+      assertThatThrownBy(() -> controller.receive(oversized))
+          .isInstanceOfSatisfying(
+              ResponseStatusException.class,
+              error -> assertThat(error.getStatusCode().value()).isEqualTo(413));
+    }
     verifyNoInteractions(payments);
   }
 

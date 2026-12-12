@@ -9,6 +9,8 @@ import org.springframework.cloud.gateway.filter.ratelimit.RedisRateLimiter;
 import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Scheduler;
+import reactor.core.scheduler.Schedulers;
 
 /** Fixed isolated-handler adapter for the Gateway token bucket, without its fail-open fallback. */
 final class AccountCheckoutReceivingRateLimiter
@@ -18,24 +20,37 @@ final class AccountCheckoutReceivingRateLimiter
   private final GatewayRateLimiterConfig.DefaultRequestRateLimiterArguments configuration;
   private final List<String> arguments;
   private final Duration decisionTimeout;
+  private final Scheduler decisionClock;
 
   AccountCheckoutReceivingRateLimiter(
       ReactiveStringRedisTemplate redisTemplate,
       RedisScript<List<Long>> script,
       GatewayRateLimiterConfig.DefaultRequestRateLimiterArguments configuration,
       int decisionTimeoutMs) {
+    this(redisTemplate, script, configuration, decisionTimeoutMs, Schedulers.parallel());
+  }
+
+  AccountCheckoutReceivingRateLimiter(
+      ReactiveStringRedisTemplate redisTemplate,
+      RedisScript<List<Long>> script,
+      GatewayRateLimiterConfig.DefaultRequestRateLimiterArguments configuration,
+      int decisionTimeoutMs,
+      Scheduler decisionClock) {
     if (decisionTimeoutMs < 1 || decisionTimeoutMs > 30_000) {
       throw new IllegalArgumentException("Bounded positive rate-limit decision timeout required");
     }
     this.decisionTimeout = Duration.ofMillis(decisionTimeoutMs);
+    this.decisionClock = Objects.requireNonNull(decisionClock);
     this.redisTemplate = Objects.requireNonNull(redisTemplate);
     this.script = Objects.requireNonNull(script);
     this.configuration = Objects.requireNonNull(configuration);
     // Retain the installed Gateway's token-bucket configuration constraints as well as its script.
-    new RedisRateLimiter.Config()
-        .setReplenishRate(configuration.replenishRate())
-        .setBurstCapacity(configuration.burstCapacity())
-        .setRequestedTokens(configuration.requestedTokens());
+    var gatewayConfiguration =
+        new RedisRateLimiter.Config().setReplenishRate(configuration.replenishRate());
+    if (configuration.explicitBurstCapacity()) {
+      gatewayConfiguration.setBurstCapacity(configuration.burstCapacity());
+    }
+    gatewayConfiguration.setRequestedTokens(configuration.requestedTokens());
     this.arguments =
         List.of(
             Integer.toString(configuration.replenishRate()),
@@ -50,8 +65,11 @@ final class AccountCheckoutReceivingRateLimiter
     String prefix = "request_rate_limiter.{" + routeId + "." + id + "}.";
     var keys = List.of(prefix + "tokens", prefix + "timestamp");
     return Mono.defer(() -> redisTemplate.execute(script, keys, arguments).single())
+        // A cold shared Lettuce connection can block during subscription.
+        // Arm the deadline outside that offload, including any scheduler wait.
+        .subscribeOn(Schedulers.boundedElastic())
         .map(this::decision)
-        .timeout(decisionTimeout);
+        .timeout(decisionTimeout, decisionClock);
   }
 
   private Response decision(List<?> result) {

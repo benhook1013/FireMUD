@@ -8,8 +8,8 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import de.mkammerer.argon2.Argon2Factory;
+import integration.net.firedevops.firemud.accountservice.repository.AccountPostgresIntegrationFixture;
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -30,7 +30,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Function;
 import java.util.function.Supplier;
 import net.firedevops.firemud.accountservice.entity.Account;
 import net.firedevops.firemud.accountservice.entity.AccountEmailLoginChallenge;
@@ -63,6 +62,7 @@ import org.jooq.SQLDialect;
 import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
 import org.mapstruct.factory.Mappers;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -79,6 +79,10 @@ import org.testcontainers.junit.jupiter.Testcontainers;
  */
 @Testcontainers(disabledWithoutDocker = true)
 class AccountRecentReauthenticationPostgresIntegrationTest {
+  @RegisterExtension
+  final AccountPostgresIntegrationFixture.ForkDatabaseCases databases =
+      new AccountPostgresIntegrationFixture.ForkDatabaseCases();
+
   @TempDir static Path keyRoot;
 
   @Container
@@ -146,10 +150,11 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
     Context c = context();
     installBillingPolicy(c);
     Account account = c.account("PASSWORD");
+    var actors = controlledBillingActors(c, account);
+    Instant beforeIssuance = billingDatabaseTime(c);
+    Instant expirySecond = beforeIssuance.plusSeconds(600).truncatedTo(ChronoUnit.SECONDS);
     for (Instant expiry :
-        List.of(
-            Instant.parse("2026-11-01T01:02:03.123400Z"),
-            Instant.parse("2026-11-01T01:02:03.100000Z"))) {
+        List.of(expirySecond.plusNanos(123_400_000), expirySecond.plusNanos(100_000_000))) {
       UUID requestId = UUID.randomUUID();
       UUID authorizationId = UUID.randomUUID();
       var binding =
@@ -173,11 +178,38 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
               account.getEmail(),
               PASSWORD);
 
-      var original = c.service.reauthenticate(request);
+      var fenceCallbacks = new ArrayList<AccountRecentReauthenticationEvidence>();
+      var original =
+          c.service.reauthenticateAndBindBilling(
+              request, actors, "controlled-bearer", policy -> {}, fenceCallbacks::add);
       Record row = c.evidenceRow(original.evidenceId());
-      var replay = c.service.reauthenticate(request);
+      var replay =
+          c.service.reauthenticateAndBindBilling(
+              request, actors, "controlled-bearer", policy -> {}, fenceCallbacks::add);
+      assertThat(fenceCallbacks)
+          .extracting(AccountRecentReauthenticationEvidence::evidenceId)
+          .containsExactly(original.evidenceId(), original.evidenceId());
+      assertThat(fenceCallbacks)
+          .allSatisfy(evidence -> {
+            assertThat(evidence.accountId()).isEqualTo(binding.accountId());
+            assertThat(evidence.purpose())
+                .isEqualTo(AccountRecentReauthenticationPolicy.BILLING_PURPOSE);
+            assertThat(evidence.creationOperationId()).isEqualTo(authorizationId);
+            assertThat(evidence.billingContext()).isEqualTo(binding);
+          });
 
+      assertThat(original.issuedAt()).isAfterOrEqualTo(beforeIssuance).isBefore(expiry);
       assertThat(original.billingContext()).isEqualTo(binding);
+      assertThat(row.get("account_uuid", UUID.class)).isEqualTo(binding.accountId());
+      assertThat(row.get("purpose", String.class))
+          .isEqualTo(AccountRecentReauthenticationPolicy.BILLING_PURPOSE);
+      assertThat(row.get("creation_operation_id", UUID.class)).isEqualTo(authorizationId);
+      assertThat(row.get("billing_context_subscription_id", UUID.class))
+          .isEqualTo(binding.subscriptionId());
+      assertThat(row.get("billing_context_original_request_id", UUID.class))
+          .isEqualTo(binding.originalRequestId());
+      assertThat(row.get("billing_context_authorization_request_id", UUID.class))
+          .isEqualTo(binding.authorizationRequestId());
       assertThat(
               row.get("billing_context_invoice_expires_at", java.time.OffsetDateTime.class)
                   .toInstant())
@@ -232,23 +264,21 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
   @Test
   void currentPolicyResolutionReturnsExactSortedValuesFromBothCurrentPointers() {
     Context c = context();
-    c.tx(
-        () -> {
-          c.dsl.execute(
-              "INSERT INTO account_recent_reauthentication_policy_values "
-                  + "(policy_scope, policy_version, recent_age_seconds, max_clock_skew_seconds) "
-                  + "VALUES ('DEPLOYMENT', 2, 100, 10)");
-          c.dsl.execute(
-              "UPDATE account_recent_reauthentication_policy_current SET policy_version = 2 "
-                  + "WHERE policy_scope = 'DEPLOYMENT'");
-          return null;
-        });
+    c.tx(() -> {
+      c.dsl.execute(
+          "INSERT INTO account_recent_reauthentication_policy_values "
+              + "(policy_scope, policy_version, recent_age_seconds, max_clock_skew_seconds) "
+              + "VALUES ('DEPLOYMENT', 2, 100, 10)");
+      c.dsl.execute(
+          "UPDATE account_recent_reauthentication_policy_current SET policy_version = 2 "
+              + "WHERE policy_scope = 'DEPLOYMENT'");
+      return null;
+    });
 
     var resolved =
-        c.tx(
-            () ->
-                new AccountRecentReauthenticationPolicyRepository(c.dsl)
-                    .resolveCurrentSourcesForGameCreation());
+        c.tx(() ->
+            new AccountRecentReauthenticationPolicyRepository(c.dsl)
+                .resolveCurrentSourcesForGameCreation());
     var effective = resolved.effectivePolicy();
     assertThat(effective.platformVersion()).isEqualTo(1L);
     assertThat(effective.deploymentVersion()).isEqualTo(2L);
@@ -676,51 +706,44 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
             c.request(account, reauthenticationRequestId, creationOperationId, PASSWORD));
     var repository = new AccountTenantCreationIntentRepository(c.dsl, c.evidenceRepository);
     UUID intentRequestId = UUID.randomUUID();
-    c.tx(
-        () ->
-            repository.claim(
-                intentRequest(
-                    account,
-                    intentRequestId,
-                    creationOperationId,
-                    UUID.randomUUID(),
-                    evidence.evidenceId(),
-                    UUID.randomUUID(),
-                    UUID.randomUUID(),
-                    1)));
+    c.tx(() ->
+        repository.claim(
+            intentRequest(
+                account,
+                intentRequestId,
+                creationOperationId,
+                UUID.randomUUID(),
+                evidence.evidenceId(),
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                1)));
     Record original =
         Objects.requireNonNull(
             c.dsl.fetchOne(
                 "SELECT * FROM account_tenant_creation_original_intents WHERE request_id = ?",
                 intentRequestId));
 
-    assertThatThrownBy(
-            () ->
-                c.tx(
-                    () ->
-                        c.dsl.execute(
-                            "UPDATE account_tenant_creation_original_intents SET name = ? "
-                                + "WHERE request_id = ?",
-                            "Changed game name",
-                            intentRequestId)))
+    assertThatThrownBy(() ->
+            c.tx(() ->
+                c.dsl.execute(
+                    "UPDATE account_tenant_creation_original_intents SET name = ? "
+                        + "WHERE request_id = ?",
+                    "Changed game name",
+                    intentRequestId)))
         .isInstanceOf(DataAccessException.class);
-    assertThatThrownBy(
-            () ->
-                c.tx(
-                    () ->
-                        c.dsl.execute(
-                            "UPDATE account_tenant_creation_original_intents SET request_digest = ? "
-                                + "WHERE request_id = ?",
-                            "sha256:" + "0".repeat(64),
-                            intentRequestId)))
+    assertThatThrownBy(() ->
+            c.tx(() ->
+                c.dsl.execute(
+                    "UPDATE account_tenant_creation_original_intents SET request_digest = ? "
+                        + "WHERE request_id = ?",
+                    "sha256:" + "0".repeat(64),
+                    intentRequestId)))
         .isInstanceOf(DataAccessException.class);
-    assertThatThrownBy(
-            () ->
-                c.tx(
-                    () ->
-                        c.dsl.execute(
-                            "DELETE FROM account_tenant_creation_original_intents WHERE request_id = ?",
-                            intentRequestId)))
+    assertThatThrownBy(() ->
+            c.tx(() ->
+                c.dsl.execute(
+                    "DELETE FROM account_tenant_creation_original_intents WHERE request_id = ?",
+                    intentRequestId)))
         .isInstanceOf(DataAccessException.class);
     assertThatThrownBy(
             () -> c.tx(() -> c.dsl.execute("TRUNCATE account_tenant_creation_original_intents")))
@@ -759,23 +782,19 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
     var executor = Executors.newFixedThreadPool(2);
     try {
       var first =
-          executor.submit(
-              () ->
-                  c.tx(
-                      () -> {
-                        ready.countDown();
-                        awaitLatch(start);
-                        return repository.claim(request);
-                      }));
+          executor.submit(() ->
+              c.tx(() -> {
+                ready.countDown();
+                awaitLatch(start);
+                return repository.claim(request);
+              }));
       var second =
-          executor.submit(
-              () ->
-                  c.tx(
-                      () -> {
-                        ready.countDown();
-                        awaitLatch(start);
-                        return repository.claim(request);
-                      }));
+          executor.submit(() ->
+              c.tx(() -> {
+                ready.countDown();
+                awaitLatch(start);
+                return repository.claim(request);
+              }));
       assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
       start.countDown();
       var firstResult = first.get(10, TimeUnit.SECONDS);
@@ -803,44 +822,39 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
     var executor = Executors.newSingleThreadExecutor();
     try {
       var sourceLockHolder =
-          executor.submit(
-              () ->
-                  c.tx(
-                      () -> {
-                        c.dsl.fetchOne(
-                            "SELECT account_control_ui_hold_required_sources(ARRAY[?]::TEXT[])",
-                            platformKey);
-                        sourceLockHeld.countDown();
-                        awaitLatch(releaseSourceLock);
-                        return null;
-                      }));
+          executor.submit(() ->
+              c.tx(() -> {
+                c.dsl.fetchOne(
+                    "SELECT account_control_ui_hold_required_sources(ARRAY[?]::TEXT[])",
+                    platformKey);
+                sourceLockHeld.countDown();
+                awaitLatch(releaseSourceLock);
+                return null;
+              }));
       assertThat(sourceLockHeld.await(5, TimeUnit.SECONDS)).isTrue();
 
-      c.tx(
-          () -> {
-            c.dsl.execute(
-                "INSERT INTO account_recent_reauthentication_policy_values "
-                    + "(policy_scope, policy_version, recent_age_seconds, max_clock_skew_seconds) "
-                    + "VALUES ('DEPLOYMENT', 2, 100, 10)");
-            c.dsl.execute(
-                "UPDATE account_recent_reauthentication_policy_current SET policy_version = 2 "
-                    + "WHERE policy_scope = 'DEPLOYMENT'");
-            return null;
-          });
+      c.tx(() -> {
+        c.dsl.execute(
+            "INSERT INTO account_recent_reauthentication_policy_values "
+                + "(policy_scope, policy_version, recent_age_seconds, max_clock_skew_seconds) "
+                + "VALUES ('DEPLOYMENT', 2, 100, 10)");
+        c.dsl.execute(
+            "UPDATE account_recent_reauthentication_policy_current SET policy_version = 2 "
+                + "WHERE policy_scope = 'DEPLOYMENT'");
+        return null;
+      });
 
-      assertThatThrownBy(
-              () ->
-                  c.tx(
-                      () -> {
-                        c.dsl.execute(
-                            "INSERT INTO account_recent_reauthentication_policy_values "
-                                + "(policy_scope, policy_version, recent_age_seconds, max_clock_skew_seconds) "
-                                + "VALUES ('PLATFORM', 2, 240, 20)");
-                        c.dsl.execute(
-                            "UPDATE account_recent_reauthentication_policy_current "
-                                + "SET policy_version = 2 WHERE policy_scope = 'PLATFORM'");
-                        return null;
-                      }))
+      assertThatThrownBy(() ->
+              c.tx(() -> {
+                c.dsl.execute(
+                    "INSERT INTO account_recent_reauthentication_policy_values "
+                        + "(policy_scope, policy_version, recent_age_seconds, max_clock_skew_seconds) "
+                        + "VALUES ('PLATFORM', 2, 240, 20)");
+                c.dsl.execute(
+                    "UPDATE account_recent_reauthentication_policy_current "
+                        + "SET policy_version = 2 WHERE policy_scope = 'PLATFORM'");
+                return null;
+              }))
           .isInstanceOf(DataAccessException.class);
       assertThat(
               Objects.requireNonNull(
@@ -853,17 +867,16 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
       releaseSourceLock.countDown();
       sourceLockHolder.get(10, TimeUnit.SECONDS);
 
-      c.tx(
-          () -> {
-            c.dsl.execute(
-                "INSERT INTO account_recent_reauthentication_policy_values "
-                    + "(policy_scope, policy_version, recent_age_seconds, max_clock_skew_seconds) "
-                    + "VALUES ('PLATFORM', 2, 240, 20)");
-            c.dsl.execute(
-                "UPDATE account_recent_reauthentication_policy_current SET policy_version = 2 "
-                    + "WHERE policy_scope = 'PLATFORM'");
-            return null;
-          });
+      c.tx(() -> {
+        c.dsl.execute(
+            "INSERT INTO account_recent_reauthentication_policy_values "
+                + "(policy_scope, policy_version, recent_age_seconds, max_clock_skew_seconds) "
+                + "VALUES ('PLATFORM', 2, 240, 20)");
+        c.dsl.execute(
+            "UPDATE account_recent_reauthentication_policy_current SET policy_version = 2 "
+                + "WHERE policy_scope = 'PLATFORM'");
+        return null;
+      });
       assertThat(
               c.count(
                   "SELECT count(*) FROM account_recent_reauthentication_policy_current "
@@ -873,90 +886,6 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
       releaseSourceLock.countDown();
       executor.shutdownNow();
     }
-  }
-
-  @Test
-  void forwardSourceOrderingMigrationSeedsOnlyCurrentPointersAndPreservesRetainedBytes() {
-    Context c = contextBeforePolicySourceOrdering();
-    Account account = c.account("PASSWORD");
-    UUID evidenceId = insertEvidenceWithoutMac(c, account, UUID.randomUUID(), UUID.randomUUID());
-    var evidence = readHistoricalEvidence(c, evidenceId);
-    // This predecessor schema has the original consumption contract, without billing columns.
-    c.tx(
-        () ->
-            new AccountRecentReauthenticationRepository(c.dsl)
-                .insertConsumption(evidence, c.clock.instant()));
-    Record originalEvidence = c.evidenceRow(evidence.evidenceId());
-    Record originalConsumption =
-        Objects.requireNonNull(
-            c.dsl.fetchOne(
-                "SELECT * FROM account_recent_reauthentication_consumptions WHERE evidence_id = ?",
-                evidence.evidenceId()));
-    Record originalPlatformValue =
-        Objects.requireNonNull(
-            c.dsl.fetchOne(
-                "SELECT * FROM account_recent_reauthentication_policy_values "
-                    + "WHERE policy_scope = 'PLATFORM' AND policy_version = 1"));
-    Record originalDeploymentValue =
-        Objects.requireNonNull(
-            c.dsl.fetchOne(
-                "SELECT * FROM account_recent_reauthentication_policy_values "
-                    + "WHERE policy_scope = 'DEPLOYMENT' AND policy_version = 1"));
-    Record originalPlatformCurrent =
-        Objects.requireNonNull(
-            c.dsl.fetchOne(
-                "SELECT * FROM account_recent_reauthentication_policy_current "
-                    + "WHERE policy_scope = 'PLATFORM'"));
-    Record originalDeploymentCurrent =
-        Objects.requireNonNull(
-            c.dsl.fetchOne(
-                "SELECT * FROM account_recent_reauthentication_policy_current "
-                    + "WHERE policy_scope = 'DEPLOYMENT'"));
-
-    c.migrateToLatest();
-
-    assertHistoricalEvidence(c, evidence.evidenceId(), originalEvidence);
-    assertThat(
-            Objects.requireNonNull(
-                c.dsl.fetchOne(
-                    "SELECT * FROM account_recent_reauthentication_consumptions "
-                        + "WHERE evidence_id = ?",
-                    evidence.evidenceId())))
-        .isEqualTo(originalConsumption);
-    assertThat(
-            Objects.requireNonNull(
-                c.dsl.fetchOne(
-                    "SELECT * FROM account_recent_reauthentication_policy_values "
-                        + "WHERE policy_scope = 'PLATFORM' AND policy_version = 1")))
-        .isEqualTo(originalPlatformValue);
-    assertThat(
-            Objects.requireNonNull(
-                c.dsl.fetchOne(
-                    "SELECT * FROM account_recent_reauthentication_policy_values "
-                        + "WHERE policy_scope = 'DEPLOYMENT' AND policy_version = 1")))
-        .isEqualTo(originalDeploymentValue);
-    assertThat(
-            Objects.requireNonNull(
-                c.dsl.fetchOne(
-                    "SELECT * FROM account_recent_reauthentication_policy_current "
-                        + "WHERE policy_scope = 'PLATFORM'")))
-        .isEqualTo(originalPlatformCurrent);
-    assertThat(
-            Objects.requireNonNull(
-                c.dsl.fetchOne(
-                    "SELECT * FROM account_recent_reauthentication_policy_current "
-                        + "WHERE policy_scope = 'DEPLOYMENT'")))
-        .isEqualTo(originalDeploymentCurrent);
-    assertThat(
-            c.count(
-                "SELECT count(*) FROM account_draft_authorization_source_locks "
-                    + "WHERE source_key LIKE 'RECENT_REAUTH_POLICY:%'"))
-        .isEqualTo(2L);
-    assertThat(
-            c.count(
-                "SELECT count(*) FROM account_recent_reauthentication_policy_current "
-                    + "WHERE policy_scope IN ('PLATFORM', 'DEPLOYMENT')"))
-        .isEqualTo(2L);
   }
 
   @Test
@@ -987,21 +916,18 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
     UUID requestId = UUID.randomUUID(), operationId = UUID.randomUUID();
     var original = c.service.reauthenticate(c.request(account, requestId, operationId, PASSWORD));
     Record retained = c.evidenceRow(original.evidenceId());
-    assertThatThrownBy(
-            () ->
-                c.service.reauthenticate(
-                    c.request(account, requestId, operationId, "wrong-secret")))
+    assertThatThrownBy(() ->
+            c.service.reauthenticate(c.request(account, requestId, operationId, "wrong-secret")))
         .isInstanceOf(AuthenticationException.class);
-    assertThatThrownBy(
-            () ->
-                c.service.reauthenticate(
-                    new AccountRecentReauthenticationService.Request(
-                        requestId,
-                        account.getAccountUuid(),
-                        AccountRecentReauthenticationPolicy.PURPOSE,
-                        operationId,
-                        "different@example.test",
-                        PASSWORD)))
+    assertThatThrownBy(() ->
+            c.service.reauthenticate(
+                new AccountRecentReauthenticationService.Request(
+                    requestId,
+                    account.getAccountUuid(),
+                    AccountRecentReauthenticationPolicy.PURPOSE,
+                    operationId,
+                    "different@example.test",
+                    PASSWORD)))
         .isInstanceOf(AuthenticationException.class);
     var exact =
         c.service.reauthenticate(
@@ -1086,15 +1012,12 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
     try {
       for (int i = 0; i < 12; i++) {
         attempts.add(
-            executor.submit(
-                () -> {
-                  awaitLatch(start);
-                  assertThatThrownBy(
-                          () ->
-                              c.service.reauthenticate(
-                                  c.request(account, requestId, operationId, "wrong")))
-                      .isInstanceOf(AuthenticationException.class);
-                }));
+            executor.submit(() -> {
+              awaitLatch(start);
+              assertThatThrownBy(() ->
+                      c.service.reauthenticate(c.request(account, requestId, operationId, "wrong")))
+                  .isInstanceOf(AuthenticationException.class);
+            }));
       }
       start.countDown();
       for (var attempt : attempts) attempt.get(10, TimeUnit.SECONDS);
@@ -1122,34 +1045,44 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
         "INSERT INTO account_recent_reauthentication_replay_failures"
             + " (evidence_id, request_id, account_uuid, purpose, creation_operation_id, failure_number)"
             + " VALUES (?, ?, ?, ?, ?, ?)";
-    assertThatThrownBy(
-            () ->
-                c.tx(
-                    () ->
-                        c.dsl.execute(
-                            insert,
-                            original.evidenceId(),
-                            original.requestId(),
-                            original.accountId(),
-                            original.purpose(),
-                            original.creationOperationId(),
-                            2)))
+    assertThatThrownBy(() ->
+            c.tx(() ->
+                c.dsl.execute(
+                    insert,
+                    original.evidenceId(),
+                    original.requestId(),
+                    original.accountId(),
+                    original.purpose(),
+                    original.creationOperationId(),
+                    2)))
         .isInstanceOf(DataAccessException.class);
-    assertThatThrownBy(
-            () ->
-                c.tx(
-                    () ->
-                        c.dsl.execute(
-                            insert,
-                            original.evidenceId(),
-                            UUID.randomUUID(),
-                            original.accountId(),
-                            original.purpose(),
-                            original.creationOperationId(),
-                            1)))
+    assertThatThrownBy(() ->
+            c.tx(() ->
+                c.dsl.execute(
+                    insert,
+                    original.evidenceId(),
+                    UUID.randomUUID(),
+                    original.accountId(),
+                    original.purpose(),
+                    original.creationOperationId(),
+                    1)))
         .isInstanceOf(DataAccessException.class);
-    c.transaction.executeWithoutResult(
-        status -> {
+    c.transaction.executeWithoutResult(status -> {
+      c.dsl.execute(
+          insert,
+          original.evidenceId(),
+          original.requestId(),
+          original.accountId(),
+          original.purpose(),
+          original.creationOperationId(),
+          1);
+      status.setRollbackOnly();
+    });
+    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_replay_failures"))
+        .isZero();
+    for (int failure = 1; failure <= 5; failure++) {
+      int number = failure;
+      c.tx(() ->
           c.dsl.execute(
               insert,
               original.evidenceId(),
@@ -1157,23 +1090,7 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
               original.accountId(),
               original.purpose(),
               original.creationOperationId(),
-              1);
-          status.setRollbackOnly();
-        });
-    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_replay_failures"))
-        .isZero();
-    for (int failure = 1; failure <= 5; failure++) {
-      int number = failure;
-      c.tx(
-          () ->
-              c.dsl.execute(
-                  insert,
-                  original.evidenceId(),
-                  original.requestId(),
-                  original.accountId(),
-                  original.purpose(),
-                  original.creationOperationId(),
-                  number));
+              number));
     }
     for (String mutation :
         java.util.List.of(
@@ -1183,18 +1100,16 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
       assertThatThrownBy(() -> c.tx(() -> c.dsl.execute(mutation)))
           .isInstanceOf(DataAccessException.class);
     }
-    assertThatThrownBy(
-            () ->
-                c.tx(
-                    () ->
-                        c.dsl.execute(
-                            insert,
-                            original.evidenceId(),
-                            original.requestId(),
-                            original.accountId(),
-                            original.purpose(),
-                            original.creationOperationId(),
-                            6)))
+    assertThatThrownBy(() ->
+            c.tx(() ->
+                c.dsl.execute(
+                    insert,
+                    original.evidenceId(),
+                    original.requestId(),
+                    original.accountId(),
+                    original.purpose(),
+                    original.creationOperationId(),
+                    6)))
         .isInstanceOf(DataAccessException.class);
     assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_replay_failures"))
         .isEqualTo(5L);
@@ -1229,178 +1144,24 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
   }
 
   @Test
-  void migrationPreservesHistoricalEvidenceWithoutGrantingReplayOrAllowingBackfill() {
-    Context c = contextWithHistoricalEvidenceSchema();
-    Account account = c.account("PASSWORD");
-    UUID requestId = UUID.randomUUID(), operationId = UUID.randomUUID();
-    UUID evidenceId = insertEvidenceWithoutMac(c, account, requestId, operationId);
-    Record original = c.evidenceRow(evidenceId);
-    Flyway.configure()
-        .dataSource(c.source)
-        .schemas(c.source.getSchema())
-        .defaultSchema(c.source.getSchema())
-        .placeholders(Map.of("serviceSchema", c.source.getSchema()))
-        .locations("classpath:db/migration")
-        .load()
-        .migrate();
-    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_replay_failures"))
-        .isZero();
-    assertHistoricalEvidence(c, evidenceId, original);
-    assertThatThrownBy(
-            () -> c.service.reauthenticate(c.request(account, requestId, operationId, PASSWORD)))
-        .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(
-            () ->
-                c.tx(
-                    () ->
-                        c.dsl.execute(
-                            "INSERT INTO account_recent_reauthentication_replay_credentials"
-                                + " (evidence_id, request_id, account_uuid, purpose, creation_operation_id, key_id, credential_mac)"
-                                + " VALUES (?, ?, ?, 'SELF_SERVICE_GAME_CREATION', ?, 'mac1', ?)",
-                            evidenceId,
-                            requestId,
-                            account.getAccountUuid(),
-                            operationId,
-                            "a".repeat(64))))
-        .isInstanceOf(DataAccessException.class);
-    assertHistoricalEvidence(c, evidenceId, original);
-    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_evidence"))
-        .isEqualTo(1);
-    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_replay_credentials"))
-        .isZero();
-  }
-
-  @Test
-  void firstInvoiceFenceMigrationPreservesUnboundBillingEvidenceWithoutAuthorizingIt() {
-    Context c = contextAtVersion(true, MigrationVersion.fromVersion("1042"));
-    installBillingPolicy(c);
-    Account account = c.account("PASSWORD");
-    UUID requestId = UUID.randomUUID();
-    UUID operationId = UUID.randomUUID();
-    String purpose = AccountRecentReauthenticationPolicy.BILLING_PURPOSE;
-    byte[] identity =
-        AccountRecentReauthenticationRepository.requestPayload(
-            requestId, account.getAccountUuid(), purpose, operationId);
-    byte[] email = account.getEmail().getBytes(StandardCharsets.UTF_8);
-    byte[] secret = PASSWORD.getBytes(StandardCharsets.UTF_8);
-    byte[] credentials =
-        ByteBuffer.allocate(12 + identity.length + email.length + secret.length)
-            .putInt(identity.length)
-            .put(identity)
-            .putInt(email.length)
-            .put(email)
-            .putInt(secret.length)
-            .put(secret)
-            .array();
-    var crypto =
-        new AccountControlUiResponseCryptography(new AccountControlUiKeyring(c.custody), c.clock);
-    String mac = crypto.recentReauthenticationRequestMac("mac1", credentials);
-    UUID evidenceId =
-        c.tx(
-            () -> {
-              UUID id = insertEvidenceWithoutMac(c, account, requestId, operationId, purpose);
-              c.dsl.execute(
-                  "INSERT INTO account_recent_reauthentication_replay_credentials"
-                      + " (evidence_id, request_id, account_uuid, purpose, creation_operation_id, key_id, credential_mac)"
-                      + " VALUES (?, ?, ?, ?, ?, 'mac1', ?)",
-                  id,
-                  requestId,
-                  account.getAccountUuid(),
-                  purpose,
-                  operationId,
-                  mac);
-              return id;
-            });
-    Record original = c.evidenceRow(evidenceId);
-    String xmin = c.evidenceXmin(evidenceId);
-    c.migrateToLatest();
-    assertHistoricalEvidence(c, evidenceId, original);
-    var repository = new AccountRecentReauthenticationRepository(c.dsl);
-    var retained = c.tx(() -> repository.findByRequest(requestId).orElseThrow());
-    assertThat(retained.evidenceId()).isEqualTo(evidenceId);
-    assertThat(retained.billingContext()).isNull();
-
-    var actors = mock(AccountControlUiActorService.class);
-    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
-    when(actor.accountId()).thenReturn(account.getAccountUuid());
-    when(actors.<Object>withCurrentAccount(eq("current-token"), any()))
-        .thenAnswer(
-            invocation -> {
-              Function<AccountControlUiActorService.AccountAuthenticatedActor, Object> action =
-                  invocation.getArgument(1);
-              return c.tx(() -> action.apply(actor));
-            });
-    var exact =
-        new AccountRecentReauthenticationService.Request(
-            requestId,
-            account.getAccountUuid(),
-            purpose,
-            operationId,
-            account.getEmail(),
-            PASSWORD);
-    assertThat(
-            c.service.replayHistoricalUnboundBilling(exact, actors, "current-token").evidenceId())
-        .isEqualTo(evidenceId);
-    var wrongSecret =
-        new AccountRecentReauthenticationService.Request(
-            requestId, account.getAccountUuid(), purpose, operationId, account.getEmail(), "wrong");
-    assertThatThrownBy(
-            () -> c.service.replayHistoricalUnboundBilling(wrongSecret, actors, "current-token"))
-        .isInstanceOf(AuthenticationException.class);
-    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_replay_failures"))
-        .isOne();
-
-    var binding =
-        new AccountRecentReauthenticationEvidence.BillingContext(
-            account.getAccountUuid(),
-            UUID.randomUUID(),
-            operationId,
-            "sha256:" + "d".repeat(64),
-            1L,
-            BASE.plusSeconds(60),
-            operationId,
-            0L,
-            AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose.INITIAL_CONFIRMATION);
-    var changed =
-        new AccountRecentReauthenticationService.Request(
-            requestId,
-            account.getAccountUuid(),
-            purpose,
-            operationId,
-            binding,
-            account.getEmail(),
-            PASSWORD);
-    assertThatThrownBy(() -> c.service.reauthenticate(changed))
-        .isInstanceOf(AccountRecentReauthenticationService.IdempotencyConflictException.class);
-    assertHistoricalEvidence(c, evidenceId, original);
-    assertThat(c.evidenceXmin(evidenceId)).isEqualTo(xmin);
-    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_evidence")).isOne();
-    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_consumptions"))
-        .isZero();
-    assertThat(c.count("SELECT count(*) FROM subscription_first_invoice_operation_fences"))
-        .isZero();
-  }
-
-  @Test
   void forwardBudgetMigrationPreservesPreviouslyCommittedProofAndStartsWithNoFailures() {
     Context c = contextAtVersion(true, MigrationVersion.fromVersion("1018.1"));
     Account account = c.account("PASSWORD");
     UUID requestId = UUID.randomUUID(), operationId = UUID.randomUUID();
     UUID evidenceId =
-        c.tx(
-            () -> {
-              UUID id = insertEvidenceWithoutMac(c, account, requestId, operationId);
-              c.dsl.execute(
-                  "INSERT INTO account_recent_reauthentication_replay_credentials"
-                      + " (evidence_id, request_id, account_uuid, purpose, creation_operation_id, key_id, credential_mac)"
-                      + " VALUES (?, ?, ?, 'SELF_SERVICE_GAME_CREATION', ?, 'mac1', ?)",
-                  id,
-                  requestId,
-                  account.getAccountUuid(),
-                  operationId,
-                  "a".repeat(64));
-              return id;
-            });
+        c.tx(() -> {
+          UUID id = insertEvidenceWithoutMac(c, account, requestId, operationId);
+          c.dsl.execute(
+              "INSERT INTO account_recent_reauthentication_replay_credentials"
+                  + " (evidence_id, request_id, account_uuid, purpose, creation_operation_id, key_id, credential_mac)"
+                  + " VALUES (?, ?, ?, 'SELF_SERVICE_GAME_CREATION', ?, 'mac1', ?)",
+              id,
+              requestId,
+              account.getAccountUuid(),
+              operationId,
+              "a".repeat(64));
+          return id;
+        });
     Record original = c.evidenceRow(evidenceId);
     Record proof =
         c.dsl.fetchOne("SELECT * FROM account_recent_reauthentication_replay_credentials");
@@ -1452,26 +1213,22 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
     var original = c.request(account, requestId, operationId, PASSWORD);
     c.service.reauthenticate(original);
 
-    assertThatThrownBy(
-            () ->
-                c.service.reauthenticate(
-                    c.request(other, requestId, operationId, "not-the-secret")))
+    assertThatThrownBy(() ->
+            c.service.reauthenticate(c.request(other, requestId, operationId, "not-the-secret")))
         .isInstanceOf(AccountRecentReauthenticationService.IdempotencyConflictException.class);
-    assertThatThrownBy(
-            () ->
-                c.service.reauthenticate(
-                    new AccountRecentReauthenticationService.Request(
-                        requestId,
-                        account.getAccountUuid(),
-                        "ACCOUNT_SECURITY_CHANGE",
-                        operationId,
-                        account.getEmail(),
-                        "not-the-secret")))
+    assertThatThrownBy(() ->
+            c.service.reauthenticate(
+                new AccountRecentReauthenticationService.Request(
+                    requestId,
+                    account.getAccountUuid(),
+                    "ACCOUNT_SECURITY_CHANGE",
+                    operationId,
+                    account.getEmail(),
+                    "not-the-secret")))
         .isInstanceOf(AccountRecentReauthenticationService.IdempotencyConflictException.class);
-    assertThatThrownBy(
-            () ->
-                c.service.reauthenticate(
-                    c.request(account, requestId, UUID.randomUUID(), "not-the-secret")))
+    assertThatThrownBy(() ->
+            c.service.reauthenticate(
+                c.request(account, requestId, UUID.randomUUID(), "not-the-secret")))
         .isInstanceOf(AccountRecentReauthenticationService.IdempotencyConflictException.class);
     assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_replay_failures"))
         .isZero();
@@ -1512,22 +1269,20 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
     ScopeState before =
         c.tx(() -> c.generations.read(AuthorityScope.account(account.getAccountUuid())));
 
-    c.tx(
-        () -> {
-          account.setEmailVerified(true);
-          c.accounts.save(account);
-          return null;
-        });
+    c.tx(() -> {
+      account.setEmailVerified(true);
+      c.accounts.save(account);
+      return null;
+    });
     ScopeState after =
         c.tx(() -> c.generations.read(AuthorityScope.account(account.getAccountUuid())));
     assertThat(after.generation()).isGreaterThan(before.generation());
-    assertThatThrownBy(
-            () ->
-                c.consume(
-                    generationEvidence,
-                    account.getAccountUuid(),
-                    generationEvidence.purpose(),
-                    generationEvidence.creationOperationId()))
+    assertThatThrownBy(() ->
+            c.consume(
+                generationEvidence,
+                account.getAccountUuid(),
+                generationEvidence.purpose(),
+                generationEvidence.creationOperationId()))
         .isInstanceOf(IllegalStateException.class);
     assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_consumptions"))
         .isZero();
@@ -1538,20 +1293,18 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
             c.request(lifecycleAccount, UUID.randomUUID(), UUID.randomUUID(), PASSWORD));
     // This fixture changes only the persisted current lifecycle to isolate the AccountRepository
     // current-state denial. It does not claim the separate security-lock transition producer.
-    c.transaction.executeWithoutResult(
-        status -> {
-          c.dsl.execute("SET LOCAL session_replication_role = 'replica'");
-          c.dsl.execute(
-              "UPDATE accounts SET lifecycle_state = 'security_locked' WHERE account_uuid = ?",
-              lifecycleAccount.getAccountUuid());
-        });
-    assertThatThrownBy(
-            () ->
-                c.consume(
-                    lifecycleEvidence,
-                    lifecycleAccount.getAccountUuid(),
-                    lifecycleEvidence.purpose(),
-                    lifecycleEvidence.creationOperationId()))
+    c.transaction.executeWithoutResult(status -> {
+      c.dsl.execute("SET LOCAL session_replication_role = 'replica'");
+      c.dsl.execute(
+          "UPDATE accounts SET lifecycle_state = 'security_locked' WHERE account_uuid = ?",
+          lifecycleAccount.getAccountUuid());
+    });
+    assertThatThrownBy(() ->
+            c.consume(
+                lifecycleEvidence,
+                lifecycleAccount.getAccountUuid(),
+                lifecycleEvidence.purpose(),
+                lifecycleEvidence.creationOperationId()))
         .isInstanceOf(IllegalStateException.class);
     assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_consumptions"))
         .isZero();
@@ -1566,13 +1319,12 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
         c.service.reauthenticate(
             c.request(exactDeadlineAccount, UUID.randomUUID(), UUID.randomUUID(), PASSWORD));
     c.clock.set(BASE.plusSeconds(270));
-    assertThatThrownBy(
-            () ->
-                c.consume(
-                    exactDeadline,
-                    exactDeadlineAccount.getAccountUuid(),
-                    exactDeadline.purpose(),
-                    exactDeadline.creationOperationId()))
+    assertThatThrownBy(() ->
+            c.consume(
+                exactDeadline,
+                exactDeadlineAccount.getAccountUuid(),
+                exactDeadline.purpose(),
+                exactDeadline.creationOperationId()))
         .isInstanceOf(IllegalStateException.class);
 
     Account futureAccount = c.account("PASSWORD");
@@ -1595,13 +1347,12 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
         c.service.reauthenticate(
             c.request(beyondSkewAccount, UUID.randomUUID(), UUID.randomUUID(), PASSWORD));
     c.clock.set(BASE);
-    assertThatThrownBy(
-            () ->
-                c.consume(
-                    beyondSkew,
-                    beyondSkewAccount.getAccountUuid(),
-                    beyondSkew.purpose(),
-                    beyondSkew.creationOperationId()))
+    assertThatThrownBy(() ->
+            c.consume(
+                beyondSkew,
+                beyondSkewAccount.getAccountUuid(),
+                beyondSkew.purpose(),
+                beyondSkew.creationOperationId()))
         .isInstanceOf(IllegalStateException.class);
 
     Account policyAccount = c.account("PASSWORD");
@@ -1609,24 +1360,22 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
     var priorPolicy =
         c.service.reauthenticate(
             c.request(policyAccount, UUID.randomUUID(), UUID.randomUUID(), PASSWORD));
-    c.tx(
-        () -> {
-          c.dsl.execute(
-              "INSERT INTO account_recent_reauthentication_policy_values "
-                  + "(policy_scope, policy_version, recent_age_seconds, max_clock_skew_seconds) "
-                  + "VALUES ('DEPLOYMENT', 2, 100, 10)");
-          c.dsl.execute(
-              "UPDATE account_recent_reauthentication_policy_current SET policy_version = 2 "
-                  + "WHERE policy_scope = 'DEPLOYMENT'");
-          return null;
-        });
-    assertThatThrownBy(
-            () ->
-                c.consume(
-                    priorPolicy,
-                    policyAccount.getAccountUuid(),
-                    priorPolicy.purpose(),
-                    priorPolicy.creationOperationId()))
+    c.tx(() -> {
+      c.dsl.execute(
+          "INSERT INTO account_recent_reauthentication_policy_values "
+              + "(policy_scope, policy_version, recent_age_seconds, max_clock_skew_seconds) "
+              + "VALUES ('DEPLOYMENT', 2, 100, 10)");
+      c.dsl.execute(
+          "UPDATE account_recent_reauthentication_policy_current SET policy_version = 2 "
+              + "WHERE policy_scope = 'DEPLOYMENT'");
+      return null;
+    });
+    assertThatThrownBy(() ->
+            c.consume(
+                priorPolicy,
+                policyAccount.getAccountUuid(),
+                priorPolicy.purpose(),
+                priorPolicy.creationOperationId()))
         .isInstanceOf(IllegalStateException.class);
     var currentPolicy =
         c.service.reauthenticate(
@@ -1653,37 +1402,33 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
     var executor = Executors.newFixedThreadPool(2);
     try {
       var first =
-          executor.submit(
-              () ->
-                  c.transaction.execute(
-                      status -> {
-                        firstPid.set(c.pid());
-                        var result =
-                            c.service.validateAndConsumeLocked(
-                                evidence,
-                                account.getAccountUuid(),
-                                evidence.purpose(),
-                                evidence.creationOperationId());
-                        enteredFirst.countDown();
-                        awaitLatch(releaseFirst);
-                        return result.disposition();
-                      }));
+          executor.submit(() ->
+              c.transaction.execute(status -> {
+                firstPid.set(c.pid());
+                var result =
+                    c.service.validateAndConsumeLocked(
+                        evidence,
+                        account.getAccountUuid(),
+                        evidence.purpose(),
+                        evidence.creationOperationId());
+                enteredFirst.countDown();
+                awaitLatch(releaseFirst);
+                return result.disposition();
+              }));
       awaitLatch(enteredFirst);
       var second =
-          executor.submit(
-              () ->
-                  c.transaction.execute(
-                      status -> {
-                        secondPid.set(c.pid());
-                        secondEntered.countDown();
-                        return c.service
-                            .validateAndConsumeLocked(
-                                evidence,
-                                account.getAccountUuid(),
-                                evidence.purpose(),
-                                evidence.creationOperationId())
-                            .disposition();
-                      }));
+          executor.submit(() ->
+              c.transaction.execute(status -> {
+                secondPid.set(c.pid());
+                secondEntered.countDown();
+                return c.service
+                    .validateAndConsumeLocked(
+                        evidence,
+                        account.getAccountUuid(),
+                        evidence.purpose(),
+                        evidence.creationOperationId())
+                    .disposition();
+              }));
       awaitLatch(secondEntered);
       awaitBlocked(c, secondPid.get(), firstPid.get());
       releaseFirst.countDown();
@@ -1697,10 +1442,8 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
     assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_consumptions"))
         .isEqualTo(1L);
     assertThat(c.evidenceRow(evidence.evidenceId())).isEqualTo(locked);
-    assertThatThrownBy(
-            () ->
-                c.consume(
-                    evidence, account.getAccountUuid(), evidence.purpose(), UUID.randomUUID()))
+    assertThatThrownBy(() ->
+            c.consume(evidence, account.getAccountUuid(), evidence.purpose(), UUID.randomUUID()))
         .isInstanceOf(AccountRecentReauthenticationService.IdempotencyConflictException.class);
   }
 
@@ -1719,36 +1462,328 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
     assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_consumptions"))
         .isZero();
 
-    assertThatThrownBy(
-            () ->
-                c.tx(
-                    () ->
-                        c.service.validatePendingCreationLocked(
-                            evidence,
-                            UUID.randomUUID(),
-                            evidence.purpose(),
-                            evidence.creationOperationId())))
+    assertThatThrownBy(() ->
+            c.tx(() ->
+                c.service.validatePendingCreationLocked(
+                    evidence,
+                    UUID.randomUUID(),
+                    evidence.purpose(),
+                    evidence.creationOperationId())))
         .isInstanceOf(AccountRecentReauthenticationService.IdempotencyConflictException.class);
-    assertThatThrownBy(
-            () ->
-                c.tx(
-                    () ->
-                        c.service.validatePendingCreationLocked(
-                            evidence,
-                            evidence.accountId(),
-                            "ACCOUNT_SECURITY_CHANGE",
-                            evidence.creationOperationId())))
+    assertThatThrownBy(() ->
+            c.tx(() ->
+                c.service.validatePendingCreationLocked(
+                    evidence,
+                    evidence.accountId(),
+                    "ACCOUNT_SECURITY_CHANGE",
+                    evidence.creationOperationId())))
         .isInstanceOf(AccountRecentReauthenticationService.IdempotencyConflictException.class);
-    assertThatThrownBy(
-            () ->
-                c.tx(
-                    () ->
-                        c.service.validatePendingCreationLocked(
-                            evidence, evidence.accountId(), evidence.purpose(), UUID.randomUUID())))
+    assertThatThrownBy(() ->
+            c.tx(() ->
+                c.service.validatePendingCreationLocked(
+                    evidence, evidence.accountId(), evidence.purpose(), UUID.randomUUID())))
         .isInstanceOf(AccountRecentReauthenticationService.IdempotencyConflictException.class);
     assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_consumptions"))
         .isZero();
     assertThat(c.evidenceRow(evidence.evidenceId())).isEqualTo(original);
+  }
+
+  @Test
+  void concurrentExactBillingReplaysReturnTheSingleOriginalEvidence() throws Exception {
+    Context c = contextAtVersion(true, MigrationVersion.LATEST, true);
+    Account account = c.account("EMAIL_OTP");
+    c.challenge(account);
+    installBillingPolicy(c);
+    var actors = controlledBillingActors(c, account);
+    UUID authorizationId = UUID.randomUUID();
+    var binding =
+        new AccountRecentReauthenticationEvidence.BillingContext(
+            account.getAccountUuid(),
+            UUID.randomUUID(),
+            authorizationId,
+            "sha256:" + "d".repeat(64),
+            3L,
+            billingDatabaseTime(c).plusSeconds(600),
+            authorizationId,
+            0L,
+            AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose.INITIAL_CONFIRMATION);
+    var request =
+        new AccountRecentReauthenticationService.Request(
+            UUID.randomUUID(),
+            account.getAccountUuid(),
+            AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
+            authorizationId,
+            binding,
+            account.getEmail(),
+            OTP);
+    var freshBindingCalls = new AtomicInteger();
+    var original =
+        c.service.reauthenticateAndBindBilling(
+            request,
+            actors,
+            "controlled-bearer",
+            policy -> {},
+            evidence -> {
+              freshBindingCalls.incrementAndGet();
+              assertThat(evidence.billingContext()).isEqualTo(binding);
+              assertThat(evidence.issuedAt()).isBefore(binding.invoiceExpiresAt());
+            });
+    assertThat(freshBindingCalls.get()).isOne();
+    var replayPolicyChecks = new ThreadLocal<AtomicInteger>();
+    org.mockito.Mockito.doAnswer(
+            call -> {
+              var checks = replayPolicyChecks.get();
+              if (checks != null) checks.incrementAndGet();
+              return call.callRealMethod();
+            })
+        .when(c.policies())
+        .resolveCurrentForPurpose(AccountRecentReauthenticationPolicy.BILLING_PURPOSE);
+    java.util.function.Function<AccountControlUiActorService, AccountRecentReauthenticationEvidence>
+        verifyExactReplay =
+            workerActors -> {
+              var checks = new AtomicInteger();
+              replayPolicyChecks.set(checks);
+              try {
+                var replay =
+                    c.service.reauthenticateAndBindBilling(
+                        request,
+                        workerActors,
+                        "controlled-bearer",
+                        policy -> {
+                          throw new AssertionError("Exact replay used the fresh issuance path");
+                        },
+                        evidence -> {});
+                assertThat(checks.get())
+                    .as("current billing policy checks in this replay")
+                    .isPositive();
+                return replay;
+              } finally {
+                replayPolicyChecks.remove();
+              }
+            };
+    assertThat(c.challenges.findByAccountId(account.getId())).isEmpty();
+    Record retained = c.evidenceRow(original.evidenceId());
+    // The row's creation transaction proves it was not rewritten, without
+    // exposing the replay credential material in assertion output.
+    String replayCredentialVersionQuery =
+        "SELECT xmin::text FROM account_recent_reauthentication_replay_credentials"
+            + " WHERE evidence_id = ?";
+    String credentialVersion =
+        c.dsl.fetchSingle(replayCredentialVersionQuery, original.evidenceId()).get(0, String.class);
+    var executor = Executors.newFixedThreadPool(2);
+    var firstPid = new AtomicInteger();
+    var secondPid = new AtomicInteger();
+    var firstActors = controlledBillingActors(c, account, () -> firstPid.set(c.pid()));
+    var secondActors = controlledBillingActors(c, account, () -> secondPid.set(c.pid()));
+    try {
+      var replays =
+          c.tx(() -> {
+            int holderPid = c.pid();
+            // The first replay takes the Account lock before waiting for the request lock.
+            // The second must queue behind that first replay's Account lock.
+            c.evidenceRepository.lockRequest(original.requestId());
+            var first =
+                java.util.concurrent.CompletableFuture.supplyAsync(
+                    () -> verifyExactReplay.apply(firstActors), executor);
+            var second =
+                java.util.concurrent.CompletableFuture.supplyAsync(
+                    () -> verifyExactReplay.apply(secondActors), executor);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            boolean exactWaitsObserved = false;
+            while (!exactWaitsObserved && System.nanoTime() < deadline) {
+              if (first.isDone() || second.isDone()) {
+                if (first.isDone()) first.join();
+                if (second.isDone()) second.join();
+                throw new AssertionError(
+                    "Billing replay returned before the request lock released");
+              }
+              if (firstPid.get() > 0 && secondPid.get() > 0) {
+                exactWaitsObserved =
+                    billingReplayWaitsByLock(c, holderPid, firstPid.get(), secondPid.get())
+                        || billingReplayWaitsByLock(c, holderPid, secondPid.get(), firstPid.get());
+              }
+              if (!exactWaitsObserved) {
+                java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+              }
+            }
+            assertThat(exactWaitsObserved)
+                .as(
+                    "the lead waits for the request lock and the follower waits for the Account"
+                        + " row")
+                .isTrue();
+            try (var probe = c.source().getConnection()) {
+              assertThatThrownBy(() ->
+                      DSL.using(probe)
+                          .fetchOne(
+                              "SELECT account_uuid FROM accounts WHERE account_uuid = ? FOR UPDATE NOWAIT",
+                              account.getAccountUuid()))
+                  .isInstanceOfSatisfying(
+                      DataAccessException.class,
+                      failure -> assertThat(failure.sqlState()).isEqualTo("55P03"));
+            } catch (java.sql.SQLException failure) {
+              throw new AssertionError("Account row lock probe could not connect", failure);
+            }
+            return List.of(first, second);
+          });
+      for (var replay : replays) {
+        assertThat(replay.get(10, TimeUnit.SECONDS)).usingRecursiveComparison().isEqualTo(original);
+      }
+    } finally {
+      executor.shutdownNow();
+      assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+    }
+    assertThat(c.evidenceRow(original.evidenceId())).isEqualTo(retained);
+    assertThat(c.challenges.findByAccountId(account.getId())).isEmpty();
+    assertThat(
+            c.dsl
+                .fetchSingle(replayCredentialVersionQuery, original.evidenceId())
+                .get(0, String.class))
+        .isEqualTo(credentialVersion);
+    assertThat(
+            c.count(
+                "SELECT count(*) FROM account_recent_reauthentication_consumptions"
+                    + " WHERE evidence_id = ?",
+                original.evidenceId()))
+        .isZero();
+    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_evidence"))
+        .isEqualTo(1L);
+    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_replay_failures"))
+        .isZero();
+  }
+
+  @Test
+  void competingFreshOtpBillingRequestsRetainOnlyTheWinnerProof() throws Exception {
+    Context c = context();
+    Account account = c.account("EMAIL_OTP");
+    AccountEmailLoginChallenge challenge = c.challenge(account);
+    installBillingPolicy(c);
+    c.clock.set(BASE);
+    Instant beforeIssuance = billingDatabaseTime(c);
+    Instant invoiceExpiry = beforeIssuance.plusSeconds(60);
+    var primaryAuthentication =
+        (AccountServiceImpl)
+            org.springframework.test.util.ReflectionTestUtils.getField(
+                c.service, "primaryAuthentication");
+    var observedPrimaryAuthentication = org.mockito.Mockito.spy(primaryAuthentication);
+    org.springframework.test.util.ReflectionTestUtils.setField(
+        c.service, "primaryAuthentication", observedPrimaryAuthentication);
+    var successfulOtpPreverifications = new CountDownLatch(2);
+    org.mockito.Mockito.doAnswer(
+            call -> {
+              Object verification = call.callRealMethod();
+              assertThat(
+                      org.springframework.test.util.ReflectionTestUtils.getField(
+                          verification, "otpAccepted"))
+                  .isEqualTo(true);
+              successfulOtpPreverifications.countDown();
+              awaitLatch(successfulOtpPreverifications);
+              return verification;
+            })
+        .when(observedPrimaryAuthentication)
+        .preverifyBillingPrimaryCredential(account.getAccountUuid(), account.getEmail(), OTP);
+    var actors = controlledBillingActors(c, account);
+    UUID subscriptionId = UUID.randomUUID();
+    UUID firstRequestId = UUID.randomUUID();
+    UUID firstOperationId = UUID.randomUUID();
+    UUID secondRequestId = UUID.randomUUID();
+    UUID secondOperationId = UUID.randomUUID();
+    assertThat(firstRequestId).isNotEqualTo(secondRequestId);
+    assertThat(firstOperationId).isNotEqualTo(secondOperationId);
+    var firstBinding =
+        billingContext(account, subscriptionId, firstOperationId, firstOperationId, invoiceExpiry);
+    var secondBinding =
+        billingContext(
+            account, subscriptionId, secondOperationId, secondOperationId, invoiceExpiry);
+    var firstRequest = billingRequest(account, firstRequestId, firstOperationId, firstBinding);
+    var secondRequest = billingRequest(account, secondRequestId, secondOperationId, secondBinding);
+    var boundEvidence =
+        new java.util.concurrent.ConcurrentHashMap<UUID, AccountRecentReauthenticationEvidence>();
+    java.util.function.BiFunction<
+            AccountRecentReauthenticationService.Request, UUID, BillingAttempt>
+        submitBilling =
+            (request, requestId) -> {
+              try {
+                return new BillingAttempt(
+                    c.service.reauthenticateAndBindBilling(
+                        request,
+                        actors,
+                        "controlled-bearer",
+                        policy -> {},
+                        retained -> boundEvidence.put(requestId, retained)),
+                    null);
+              } catch (RuntimeException failure) {
+                return new BillingAttempt(null, failure);
+              }
+            };
+    var executor = Executors.newFixedThreadPool(2);
+    try {
+      var firstWorker = executor.submit(() -> submitBilling.apply(firstRequest, firstRequestId));
+      var secondWorker = executor.submit(() -> submitBilling.apply(secondRequest, secondRequestId));
+      BillingAttempt first = firstWorker.get(10, TimeUnit.SECONDS);
+      BillingAttempt second = secondWorker.get(10, TimeUnit.SECONDS);
+      List<BillingAttempt> winners =
+          List.of(first, second).stream().filter(attempt -> attempt.evidence() != null).toList();
+      List<BillingAttempt> losers =
+          List.of(first, second).stream().filter(attempt -> attempt.failure() != null).toList();
+      assertThat(winners).hasSize(1);
+      assertThat(losers).hasSize(1);
+      assertThat(losers.getFirst().failure())
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Account billing email challenge changed before retention");
+      assertThat(successfulOtpPreverifications.getCount()).isZero();
+
+      var winner = winners.getFirst().evidence();
+      assertThat(winner.accountId()).isEqualTo(account.getAccountUuid());
+      assertThat(winner.purpose()).isEqualTo(AccountRecentReauthenticationPolicy.BILLING_PURPOSE);
+      assertThat(winner.issuedAt()).isBetween(beforeIssuance, billingDatabaseTime(c));
+      assertThat(winner.issuedAt()).isBefore(invoiceExpiry);
+      assertThat(winner.billingContext()).isIn(firstBinding, secondBinding);
+      UUID winningRequestId = winner.requestId();
+      UUID losingRequestId =
+          winningRequestId.equals(firstRequestId) ? secondRequestId : firstRequestId;
+      UUID losingOperationId =
+          winningRequestId.equals(firstRequestId) ? secondOperationId : firstOperationId;
+      var winningBinding = winningRequestId.equals(firstRequestId) ? firstBinding : secondBinding;
+      assertThat(boundEvidence).containsOnlyKeys(winningRequestId);
+      var callbackEvidence = boundEvidence.get(winningRequestId);
+      assertThat(callbackEvidence.evidenceId()).isEqualTo(winner.evidenceId());
+      assertThat(callbackEvidence.billingContext()).isEqualTo(winningBinding);
+      var retainedWinner =
+          c.tx(() -> c.evidenceRepository.findByRequest(winningRequestId)).orElseThrow();
+      assertThat(retainedWinner).usingRecursiveComparison().isEqualTo(winner);
+      assertThat(c.tx(() -> c.evidenceRepository.findByRequest(losingRequestId))).isEmpty();
+      assertThat(c.tx(() -> c.evidenceRepository.findByCreationOperation(losingOperationId)))
+          .isEmpty();
+      assertThat(c.challenges.findByAccountId(account.getId())).isEmpty();
+      assertThat(challenge.getCodeHash()).isNotBlank();
+      assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_evidence"))
+          .isEqualTo(1L);
+    } finally {
+      executor.shutdownNow();
+      assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+    }
+  }
+
+  @Test
+  void billingEvidenceBoundaryRejectsGameCreationPurposeWithoutConsumption() {
+    Context c = context();
+    Account account = c.account("PASSWORD");
+    UUID operationId = UUID.randomUUID();
+    var gameCreationEvidence =
+        c.service.reauthenticate(c.request(account, UUID.randomUUID(), operationId, PASSWORD));
+    Record original = c.evidenceRow(gameCreationEvidence.evidenceId());
+
+    assertThat(gameCreationEvidence.purpose())
+        .isEqualTo(AccountRecentReauthenticationPolicy.PURPOSE);
+    assertThatThrownBy(() ->
+            c.tx(() ->
+                c.service.requireCurrentBillingEvidenceLocked(
+                    gameCreationEvidence.evidenceId(), account.getAccountUuid(), operationId)))
+        .isInstanceOf(AccountRecentReauthenticationService.IdempotencyConflictException.class);
+
+    assertThat(c.evidenceRow(gameCreationEvidence.evidenceId())).isEqualTo(original);
+    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_consumptions"))
+        .isZero();
   }
 
   @Test
@@ -1762,11 +1797,10 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
     ScopeState before =
         c.tx(() -> c.generations.read(AuthorityScope.account(account.getAccountUuid())));
 
-    c.tx(
-        () -> {
-          account.setEmailVerified(true);
-          return c.accounts.save(account);
-        });
+    c.tx(() -> {
+      account.setEmailVerified(true);
+      return c.accounts.save(account);
+    });
     ScopeState after =
         c.tx(() -> c.generations.read(AuthorityScope.account(account.getAccountUuid())));
 
@@ -1787,16 +1821,15 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
             c.request(account, UUID.randomUUID(), UUID.randomUUID(), PASSWORD));
     assertThat(c.validatePending(evidence)).usingRecursiveComparison().isEqualTo(evidence);
 
-    c.tx(
-        () -> {
-          c.dsl.execute(
-              "INSERT INTO account_recent_reauthentication_policy_values "
-                  + "(policy_scope, policy_version, recent_age_seconds, max_clock_skew_seconds) "
-                  + "VALUES ('DEPLOYMENT', 2, 100, 10)");
-          return c.dsl.execute(
-              "UPDATE account_recent_reauthentication_policy_current SET policy_version = 2 "
-                  + "WHERE policy_scope = 'DEPLOYMENT'");
-        });
+    c.tx(() -> {
+      c.dsl.execute(
+          "INSERT INTO account_recent_reauthentication_policy_values "
+              + "(policy_scope, policy_version, recent_age_seconds, max_clock_skew_seconds) "
+              + "VALUES ('DEPLOYMENT', 2, 100, 10)");
+      return c.dsl.execute(
+          "UPDATE account_recent_reauthentication_policy_current SET policy_version = 2 "
+              + "WHERE policy_scope = 'DEPLOYMENT'");
+    });
 
     assertThatThrownBy(() -> c.validatePending(evidence))
         .isInstanceOf(IllegalStateException.class)
@@ -1868,22 +1901,18 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
             c.request(account, UUID.randomUUID(), UUID.randomUUID(), PASSWORD));
     Record original = c.evidenceRow(evidence.evidenceId());
 
-    assertThatThrownBy(
-            () ->
-                c.tx(
-                    () ->
-                        c.dsl.execute(
-                            "UPDATE account_recent_reauthentication_evidence "
-                                + "SET issued_at = clock_timestamp() WHERE evidence_id = ?",
-                            evidence.evidenceId())))
+    assertThatThrownBy(() ->
+            c.tx(() ->
+                c.dsl.execute(
+                    "UPDATE account_recent_reauthentication_evidence "
+                        + "SET issued_at = clock_timestamp() WHERE evidence_id = ?",
+                    evidence.evidenceId())))
         .isInstanceOf(DataAccessException.class);
-    assertThatThrownBy(
-            () ->
-                c.tx(
-                    () ->
-                        c.dsl.execute(
-                            "DELETE FROM account_recent_reauthentication_evidence WHERE evidence_id = ?",
-                            evidence.evidenceId())))
+    assertThatThrownBy(() ->
+            c.tx(() ->
+                c.dsl.execute(
+                    "DELETE FROM account_recent_reauthentication_evidence WHERE evidence_id = ?",
+                    evidence.evidenceId())))
         .isInstanceOf(DataAccessException.class);
     assertThatThrownBy(
             () -> c.tx(() -> c.dsl.execute("TRUNCATE account_recent_reauthentication_evidence")))
@@ -1892,26 +1921,21 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
 
     c.consume(
         evidence, account.getAccountUuid(), evidence.purpose(), evidence.creationOperationId());
-    assertThatThrownBy(
-            () ->
-                c.tx(
-                    () ->
-                        c.dsl.execute(
-                            "UPDATE account_recent_reauthentication_consumptions "
-                                + "SET consumed_at = clock_timestamp() WHERE evidence_id = ?",
-                            evidence.evidenceId())))
+    assertThatThrownBy(() ->
+            c.tx(() ->
+                c.dsl.execute(
+                    "UPDATE account_recent_reauthentication_consumptions "
+                        + "SET consumed_at = clock_timestamp() WHERE evidence_id = ?",
+                    evidence.evidenceId())))
         .isInstanceOf(DataAccessException.class);
-    assertThatThrownBy(
-            () ->
-                c.tx(
-                    () ->
-                        c.dsl.execute(
-                            "DELETE FROM account_recent_reauthentication_consumptions WHERE evidence_id = ?",
-                            evidence.evidenceId())))
+    assertThatThrownBy(() ->
+            c.tx(() ->
+                c.dsl.execute(
+                    "DELETE FROM account_recent_reauthentication_consumptions WHERE evidence_id = ?",
+                    evidence.evidenceId())))
         .isInstanceOf(DataAccessException.class);
-    assertThatThrownBy(
-            () ->
-                c.tx(() -> c.dsl.execute("TRUNCATE account_recent_reauthentication_consumptions")))
+    assertThatThrownBy(() ->
+            c.tx(() -> c.dsl.execute("TRUNCATE account_recent_reauthentication_consumptions")))
         .isInstanceOf(DataAccessException.class);
     assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_consumptions"))
         .isEqualTo(1L);
@@ -1980,6 +2004,32 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
     }
   }
 
+  private static boolean billingReplayWaitsByLock(
+      Context c, int holderPid, int leadPid, int followerPid) {
+    return Boolean.TRUE.equals(
+        c.dsl
+            .fetchSingle(
+                """
+                SELECT ? = ANY(pg_blocking_pids(?))
+                   AND ? = ANY(pg_blocking_pids(?))
+                   AND EXISTS (
+                     SELECT 1 FROM pg_locks
+                     WHERE pid = ? AND NOT granted AND locktype = 'advisory')
+                   AND EXISTS (
+                     SELECT 1 FROM pg_locks
+                     WHERE pid = ? AND NOT granted
+                       AND (locktype = 'transactionid'
+                         OR (locktype = 'tuple' AND relation = 'accounts'::regclass)))
+                """,
+                holderPid,
+                leadPid,
+                leadPid,
+                followerPid,
+                leadPid,
+                followerPid)
+            .get(0, Boolean.class));
+  }
+
   private static void awaitBlocked(Context c, int waitingPid, int blockerPid) {
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
     while (System.nanoTime() < deadline) {
@@ -1995,53 +2045,58 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
     throw new IllegalStateException("Concurrent consume did not wait on the exact evidence row");
   }
 
-  private static Context context() {
+  private Context context() {
     return context(true);
   }
 
-  private static Context context(boolean installApprovedPolicySources) {
+  private Context context(boolean installApprovedPolicySources) {
     return contextAtVersion(installApprovedPolicySources, MigrationVersion.LATEST);
   }
 
-  private static Context contextBeforePolicySourceOrdering() {
-    return contextAtVersion(true, MigrationVersion.fromVersion("1018"));
-  }
-
-  private static Context contextWithHistoricalEvidenceSchema() {
-    return contextAtVersion(true, MigrationVersion.fromVersion("1018"));
-  }
-
-  private static Context contextAtVersion(
+  private Context contextAtVersion(
       boolean installApprovedPolicySources, MigrationVersion migrationTarget) {
-    String schema = "recent_reauth_" + UUID.randomUUID().toString().replace("-", "");
-    var source =
-        new DriverManagerDataSource(
-            postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
-    source.setSchema(schema);
-    Flyway.configure()
-        .dataSource(source)
-        .schemas(schema)
-        .defaultSchema(schema)
-        .placeholders(Map.of("serviceSchema", schema))
-        .locations("classpath:db/migration")
-        .target(migrationTarget)
-        .load()
-        .migrate();
+    return contextAtVersion(installApprovedPolicySources, migrationTarget, false);
+  }
+
+  private Context contextAtVersion(
+      boolean installApprovedPolicySources,
+      MigrationVersion migrationTarget,
+      boolean spyPolicyResolver) {
+    String schema;
+    DriverManagerDataSource source;
+    if (MigrationVersion.LATEST.equals(migrationTarget)) {
+      schema = AccountPostgresIntegrationFixture.FORK_CURRENT_SCHEMA;
+      source = databases.checkout();
+    } else {
+      schema = "recent_reauth_" + UUID.randomUUID().toString().replace("-", "");
+      source =
+          new DriverManagerDataSource(
+              postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+      source.setSchema(schema);
+      Flyway.configure()
+          .dataSource(source)
+          .schemas(schema)
+          .defaultSchema(schema)
+          .placeholders(Map.of("serviceSchema", schema))
+          .locations("classpath:db/migration")
+          .target(migrationTarget)
+          .load()
+          .migrate();
+    }
     DSLContext dsl = DSL.using(new TransactionAwareDataSourceProxy(source), SQLDialect.POSTGRES);
     var manager = new DataSourceTransactionManager(source);
     var transaction = new TransactionTemplate(manager);
     transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
     if (installApprovedPolicySources) {
-      transaction.executeWithoutResult(
-          ignored -> {
-            dsl.execute(
-                "INSERT INTO account_recent_reauthentication_policy_values "
-                    + "(policy_scope, policy_version, recent_age_seconds, max_clock_skew_seconds) "
-                    + "VALUES ('PLATFORM', 1, 300, 30), ('DEPLOYMENT', 1, 300, 30)");
-            dsl.execute(
-                "INSERT INTO account_recent_reauthentication_policy_current "
-                    + "(policy_scope, policy_version) VALUES ('PLATFORM', 1), ('DEPLOYMENT', 1)");
-          });
+      transaction.executeWithoutResult(ignored -> {
+        dsl.execute(
+            "INSERT INTO account_recent_reauthentication_policy_values "
+                + "(policy_scope, policy_version, recent_age_seconds, max_clock_skew_seconds) "
+                + "VALUES ('PLATFORM', 1, 300, 30), ('DEPLOYMENT', 1, 300, 30)");
+        dsl.execute(
+            "INSERT INTO account_recent_reauthentication_policy_current "
+                + "(policy_scope, policy_version) VALUES ('PLATFORM', 1), ('DEPLOYMENT', 1)");
+      });
     }
     var generations = new AccountAuthorityGenerationRepository(dsl);
     var outbox = new AccountAuthorityOutboxRepository(dsl);
@@ -2080,7 +2135,8 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
             null,
             manager);
     var evidence = new AccountRecentReauthenticationRepository(dsl);
-    var policies = new AccountRecentReauthenticationPolicyRepository(dsl);
+    var policyRepository = new AccountRecentReauthenticationPolicyRepository(dsl);
+    var policies = spyPolicyResolver ? org.mockito.Mockito.spy(policyRepository) : policyRepository;
     var clock = new MutableClock(BASE);
     Path custody = keyRoot.resolve(UUID.randomUUID().toString());
     writeCustody(custody.resolve("encryption"), "active enc1 " + encodedKey(11));
@@ -2096,6 +2152,7 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
         challenges,
         generations,
         evidence,
+        policies,
         service,
         transaction,
         clock,
@@ -2111,43 +2168,77 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
   }
 
   /** Exact historical fixture readback before the replay-proof relation exists. */
-  private static AccountRecentReauthenticationEvidence readHistoricalEvidence(
-      Context c, UUID evidenceId) {
-    Record row = c.evidenceRow(evidenceId);
-    return new AccountRecentReauthenticationEvidence(
-        row.get("evidence_id", UUID.class),
-        row.get("request_id", UUID.class),
-        row.get("account_uuid", UUID.class),
-        row.get("purpose", String.class),
-        row.get("creation_operation_id", UUID.class),
-        row.get("request_digest", String.class),
-        net.firedevops.firemud.accountservice.entity.AccountIdentityProvenance.fromStorageValue(
-            row.get("identity_provenance", String.class)),
-        row.get("account_uuid_source_numeric_id", Long.class),
-        AccountLifecycleState.valueOf(row.get("account_lifecycle_state", String.class)),
-        row.get("account_authority_generation", Long.class),
-        row.get("account_authority_source_version", Long.class),
-        row.get("issuance_fence", Long.class),
-        row.get("issuance_fence_source_version", Long.class),
-        row.get("platform_policy_version", Long.class),
-        row.get("deployment_policy_version", Long.class),
-        row.get("effective_policy_version", String.class),
-        row.get("recent_age_seconds", Long.class),
-        row.get("max_clock_skew_seconds", Long.class),
-        row.get("issued_at", java.time.OffsetDateTime.class).toInstant());
+  private static AccountControlUiActorService controlledBillingActors(Context c, Account account) {
+    return controlledBillingActors(c, account, () -> {});
+  }
+
+  private static AccountControlUiActorService controlledBillingActors(
+      Context c, Account account, Runnable beforeActor) {
+    var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+    when(actor.accountId()).thenReturn(account.getAccountUuid());
+    var actors = mock(AccountControlUiActorService.class);
+    when(actors.withCurrentAccount(eq("controlled-bearer"), any()))
+        .thenAnswer(call -> {
+          java.util.function.Function<AccountControlUiActorService.AccountAuthenticatedActor, ?>
+              action = call.getArgument(1);
+          return c.tx(() -> {
+            beforeActor.run();
+            return action.apply(actor);
+          });
+        });
+    return actors;
+  }
+
+  private static AccountRecentReauthenticationEvidence.BillingContext billingContext(
+      Account account,
+      UUID subscriptionId,
+      UUID originalRequestId,
+      UUID authorizationRequestId,
+      Instant invoiceExpiry) {
+    return new AccountRecentReauthenticationEvidence.BillingContext(
+        account.getAccountUuid(),
+        subscriptionId,
+        originalRequestId,
+        "sha256:" + "d".repeat(64),
+        1L,
+        invoiceExpiry,
+        authorizationRequestId,
+        0L,
+        AccountRecentReauthenticationEvidence.BillingAuthorizationPurpose.INITIAL_CONFIRMATION);
+  }
+
+  private static Instant billingDatabaseTime(Context c) {
+    return c.dsl
+        .fetchSingle("SELECT clock_timestamp()")
+        .get(0, java.time.OffsetDateTime.class)
+        .toInstant();
+  }
+
+  private static AccountRecentReauthenticationService.Request billingRequest(
+      Account account,
+      UUID requestId,
+      UUID operationId,
+      AccountRecentReauthenticationEvidence.BillingContext binding) {
+    return new AccountRecentReauthenticationService.Request(
+        requestId,
+        account.getAccountUuid(),
+        AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
+        operationId,
+        binding,
+        account.getEmail(),
+        OTP);
   }
 
   private static void installBillingPolicy(Context c) {
-    c.tx(
-        () -> {
-          c.dsl.execute(
-              "INSERT INTO account_billing_reauthentication_policy_values "
-                  + "(policy_scope, policy_version, recent_age_seconds, max_clock_skew_seconds) "
-                  + "VALUES ('PLATFORM', 1, 300, 30), ('DEPLOYMENT', 1, 300, 30)");
-          return c.dsl.execute(
-              "INSERT INTO account_billing_reauthentication_policy_current "
-                  + "(policy_scope, policy_version) VALUES ('PLATFORM', 1), ('DEPLOYMENT', 1)");
-        });
+    c.tx(() -> {
+      c.dsl.execute(
+          "INSERT INTO account_billing_reauthentication_policy_values "
+              + "(policy_scope, policy_version, recent_age_seconds, max_clock_skew_seconds) "
+              + "VALUES ('PLATFORM', 1, 300, 30), ('DEPLOYMENT', 1, 300, 30)");
+      return c.dsl.execute(
+          "INSERT INTO account_billing_reauthentication_policy_current "
+              + "(policy_scope, policy_version) VALUES ('PLATFORM', 1), ('DEPLOYMENT', 1)");
+    });
   }
 
   private static void assertHistoricalEvidence(Context c, UUID id, Record original) {
@@ -2197,34 +2288,33 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
             purpose,
             new AccountRecentReauthenticationPolicy.PlatformValue(1, 300, 30),
             new AccountRecentReauthenticationPolicy.DeploymentValue(1, 300, 30));
-    c.tx(
-        () -> {
-          var authority = c.generations.read(AuthorityScope.account(account.getAccountUuid()));
-          var fence = authority.issuanceFence();
-          return c.dsl.execute(
-              "INSERT INTO account_recent_reauthentication_evidence"
-                  + " (evidence_id, request_id, account_uuid, purpose, creation_operation_id, request_payload, request_digest,"
-                  + " identity_provenance, account_uuid_source_numeric_id, account_lifecycle_state, account_authority_generation,"
-                  + " account_authority_source_version, issuance_fence, issuance_fence_source_version, platform_policy_version,"
-                  + " deployment_policy_version, effective_policy_version, recent_age_seconds, max_clock_skew_seconds, issued_at)"
-                  + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, 300, 30, ?::timestamptz)",
-              evidenceId,
-              requestId,
-              account.getAccountUuid(),
-              purpose,
-              operationId,
-              bytes,
-              digest,
-              account.getAccountUuidProvenance().name(),
-              account.getAccountUuidSourceNumericId(),
-              account.getLifecycleState().name(),
-              authority.generation(),
-              authority.sourceVersion(),
-              fence.value(),
-              fence.sourceVersion(),
-              policy.effectivePolicyVersion(),
-              java.time.OffsetDateTime.ofInstant(c.clock.instant(), ZoneOffset.UTC));
-        });
+    c.tx(() -> {
+      var authority = c.generations.read(AuthorityScope.account(account.getAccountUuid()));
+      var fence = authority.issuanceFence();
+      return c.dsl.execute(
+          "INSERT INTO account_recent_reauthentication_evidence"
+              + " (evidence_id, request_id, account_uuid, purpose, creation_operation_id, request_payload, request_digest,"
+              + " identity_provenance, account_uuid_source_numeric_id, account_lifecycle_state, account_authority_generation,"
+              + " account_authority_source_version, issuance_fence, issuance_fence_source_version, platform_policy_version,"
+              + " deployment_policy_version, effective_policy_version, recent_age_seconds, max_clock_skew_seconds, issued_at)"
+              + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, 300, 30, ?::timestamptz)",
+          evidenceId,
+          requestId,
+          account.getAccountUuid(),
+          purpose,
+          operationId,
+          bytes,
+          digest,
+          account.getAccountUuidProvenance().name(),
+          account.getAccountUuidSourceNumericId(),
+          account.getLifecycleState().name(),
+          authority.generation(),
+          authority.sourceVersion(),
+          fence.value(),
+          fence.sourceVersion(),
+          policy.effectivePolicyVersion(),
+          java.time.OffsetDateTime.ofInstant(c.clock.instant(), ZoneOffset.UTC));
+    });
     return evidenceId;
   }
 
@@ -2255,6 +2345,7 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
       AccountEmailLoginChallengeRepository challenges,
       AccountAuthorityGenerationRepository generations,
       AccountRecentReauthenticationRepository evidenceRepository,
+      AccountRecentReauthenticationPolicyRepository policies,
       AccountRecentReauthenticationService service,
       TransactionTemplate transaction,
       MutableClock clock,
@@ -2289,18 +2380,17 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
     }
 
     AccountEmailLoginChallenge challenge(Account account) {
-      return tx(
-          () -> {
-            var challenge = new AccountEmailLoginChallenge();
-            var now = LocalDateTime.now().withNano(0);
-            challenge.setAccountId(account.getId());
-            challenge.setCodeHash(hash(OTP));
-            challenge.setExpiresAt(now.plusMinutes(5));
-            challenge.setResendAvailableAt(now.plusMinutes(1));
-            challenge.setCreatedAt(now);
-            challenge.setUpdatedAt(now);
-            return challenges.save(challenge);
-          });
+      return tx(() -> {
+        var challenge = new AccountEmailLoginChallenge();
+        var now = LocalDateTime.now().withNano(0);
+        challenge.setAccountId(account.getId());
+        challenge.setCodeHash(hash(OTP));
+        challenge.setExpiresAt(now.plusMinutes(5));
+        challenge.setResendAvailableAt(now.plusMinutes(1));
+        challenge.setCreatedAt(now);
+        challenge.setUpdatedAt(now);
+        return challenges.save(challenge);
+      });
     }
 
     AccountRecentReauthenticationService.Validation consume(
@@ -2313,13 +2403,9 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
 
     AccountRecentReauthenticationEvidence validatePending(
         AccountRecentReauthenticationEvidence evidence) {
-      return tx(
-          () ->
-              service.validatePendingCreationLocked(
-                  evidence,
-                  evidence.accountId(),
-                  evidence.purpose(),
-                  evidence.creationOperationId()));
+      return tx(() ->
+          service.validatePendingCreationLocked(
+              evidence, evidence.accountId(), evidence.purpose(), evidence.creationOperationId()));
     }
 
     Record evidenceRow(UUID evidenceId) {
@@ -2387,4 +2473,7 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
       return instant;
     }
   }
+
+  private record BillingAttempt(
+      AccountRecentReauthenticationEvidence evidence, RuntimeException failure) {}
 }

@@ -6,7 +6,7 @@ Accepted
 
 ## Implementation Status
 
-The current V3 implementation persists `pluginActivationEpoch` and `lifecycleRevision` on runtime state and plugin-backed ingress, work, audit, schedule, and handoff rows. The local execution path validates captured/current plugin state, version, epoch, and revision before quota/DSL evaluation and gameplay handoff, and persists tuple-wide lifecycle request history including the inactive `DRAIN` `FAILED_PRECONDITION` receipt. A timer due candidate snapshots `pluginId`, `pluginVersionId`, applicable `bindingId`, `pluginActivationEpoch`, and `lifecycleRevision`, then rechecks that snapshot against the schedule row and local plugin-owner state before emission. This candidate check does not yet establish durable winning-admission CAS/barrier ordering, a retained firing claim, or the final Game Session effect fence, so it is not complete timer lifecycle-tuple validation. Pending-transition/admission-barrier ownership, Game Session fence-install acknowledgement/projection, final Game Session effect enforcement, replay/recovery, remote handoff, policy coordination, and complete cleanup remain implementation and proof gaps, not relaxed runtime-fencing behavior.
+Local epoch and lifecycle-revision fencing is implemented; admission-barrier ownership, retained firing claims, Game Session fence acknowledgement and final-effect enforcement, replay/recovery, remote handoff, and complete cleanup are not yet implemented or proven. Status and proof: [Automation and scheduler runtime tracker](../../project-management/implementation-tracking/automation-and-scheduler-runtime.md).
 
 ## Decision Record
 

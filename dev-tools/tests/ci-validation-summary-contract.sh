@@ -54,6 +54,14 @@ split_markers = [step for step in ci['jobs']['validation-gate']['steps']
                  if step.get('name') == 'Declare dev tool contract split']
 if split_markers != [{'name': 'Declare dev tool contract split', 'run': ':'}]:
     raise SystemExit('Split contract inventory must retain its unconditional native source marker')
+helm_markers = [step for step in ci['jobs']['validation-gate']['steps']
+                if step.get('name') == 'Declare combined Helm validation']
+if helm_markers != [{'name': 'Declare combined Helm validation', 'run': ':'}]:
+    raise SystemExit('Combined Helm validation must declare its native source marker')
+sanity_markers = [step for step in ci['jobs']['validation-gate']['steps']
+                  if step.get('name') == 'Declare combined Flyway and gRPC validation']
+if sanity_markers != [{'name': 'Declare combined Flyway and gRPC validation', 'run': ':'}]:
+    raise SystemExit('Combined Flyway and gRPC validation must declare its native source marker')
 names = [job['name'] for job in ci['jobs'].values()]
 for name in names:
     if '${{' not in name and json.dumps(name, ensure_ascii=False) not in script:
@@ -83,6 +91,10 @@ const row = (name, id) => ({ id, name, run_id: 70, run_attempt: 1, head_sha: hea
 const jobs = payload.names.filter(name => !name.includes('${{') && name !== 'World Coverage Aggregate').map((name, i) => row(name, i + 1));
 jobs.find(job => job.name === 'Validation Gate').steps.push({
   name: 'Declare dev tool contract split', status: 'completed', conclusion: 'success',
+}, {
+  name: 'Declare combined Helm validation', status: 'completed', conclusion: 'success',
+}, {
+  name: 'Declare combined Flyway and gRPC validation', status: 'completed', conclusion: 'success',
 });
 jobs.push(
   row('Build and Test (account-service / 1)', 90),
@@ -154,7 +166,30 @@ async function noWrites(config, reject = false) {
   assert.match(successful.calls.creates[0].body, /<!-- firemud-validation-summary -->/);
   assert.match(successful.calls.creates[0].body, /Dev Tools README contract: `success`/);
   assert.match(successful.calls.creates[0].body, /Dev tool validation contracts: `success`/);
-  const historicalContracts = clone(jobs).filter(job => job.name !== 'Dev Tool Validation Contracts');
+  assert.match(successful.calls.creates[0].body, /Helm chart and render validation: `success`/);
+  assert.match(successful.calls.creates[0].body, /Flyway and gRPC sanity checks: `success`/);
+  const olderSanity = clone(jobs).filter(job => job.name !== 'Flyway and gRPC Sanity Checks');
+  olderSanity.find(job => job.name === 'Validation Gate').steps.pop();
+  olderSanity.push(row('Flyway Migration Sanity Checks', 704), row('gRPC Transport Configuration Sanity Checks', 705));
+  const olderSanityRun = harness({ jobs: olderSanity }); await olderSanityRun.run();
+  assert.match(olderSanityRun.calls.creates[0].body, /Flyway migration sanity checks: `success`/);
+  assert.match(olderSanityRun.calls.creates[0].body, /gRPC transport configuration sanity checks: `success`/);
+  await noWrites({ jobs: clone(jobs).filter(job => job.name !== 'Flyway and gRPC Sanity Checks') }, true);
+  const missingSanityMarker = clone(jobs);
+  missingSanityMarker.find(job => job.name === 'Validation Gate').steps.pop();
+  await noWrites({ jobs: missingSanityMarker }, true);
+  const olderHelm = clone(olderSanity).filter(job => job.name !== 'Helm Chart and Render Validation');
+  olderHelm.find(job => job.name === 'Validation Gate').steps.pop();
+  olderHelm.push(row('Helm Chart Lint', 701), row('Helm Render Validation', 702));
+  const olderHelmRun = harness({ jobs: olderHelm }); await olderHelmRun.run();
+  assert.match(olderHelmRun.calls.creates[0].body, /Helm chart lint: `success`/);
+  assert.match(olderHelmRun.calls.creates[0].body, /Helm render validation: `success`/);
+  await noWrites({ jobs: clone(jobs).filter(job => job.name !== 'Helm Chart and Render Validation') }, true);
+  await noWrites({ jobs: [...clone(jobs), row('Helm Chart Lint', 703)] }, true);
+  const missingHelmMarker = clone(olderSanity);
+  missingHelmMarker.find(job => job.name === 'Validation Gate').steps.pop();
+  await noWrites({ jobs: missingHelmMarker }, true);
+  const historicalContracts = clone(olderHelm).filter(job => job.name !== 'Dev Tool Validation Contracts');
   historicalContracts.find(job => job.name === 'Validation Gate').steps.pop();
   const historicalContractsRun = harness({ jobs: historicalContracts }); await historicalContractsRun.run();
   assert.equal(historicalContractsRun.calls.creates.length, 1);
@@ -178,8 +213,27 @@ async function noWrites(config, reject = false) {
         + ': `' + conclusion + '`'));
     }
   }
+  const moduleJobs = [
+    row('Build and Test (recovery-controller-service / full)', 995),
+    row('Build and Test (common-redis-contracts / full)', 996),
+  ];
+  const newModules = harness({jobs: [...clone(jobs), ...moduleJobs]});
+  await newModules.run();
+  assert.match(newModules.calls.creates[0].body, /All validation checks passed/);
+  for (const failedModule of moduleJobs) {
+    const moduleFailure = harness({jobs: [...clone(jobs), ...moduleJobs.map(job =>
+      job.id === failedModule.id ? {...job, conclusion: 'failure'} : job)]});
+    await moduleFailure.run();
+    assert.match(moduleFailure.calls.creates[0].body, /One or more validation checks failed/);
+    assert.match(moduleFailure.calls.creates[0].body, /Service build\/test matrix: `failure`/);
+    assert.doesNotMatch(moduleFailure.calls.creates[0].body, /All validation checks passed/);
+  }
   const metadataSplit = clone(jobs);
   for (const job of metadataSplit) { job.conclusion = 'skipped'; job.steps = []; }
+  const metadataGate = metadataSplit.find(job => job.name === 'Validation Gate');
+  metadataGate.conclusion = 'success';
+  metadataGate.steps = jobs.find(job => job.name === 'Validation Gate').steps.filter(
+    step => step.name === 'Declare dev tool contract split');
   assert.equal((await noWrites({ jobs: metadataSplit })).comments.length, 0);
   // A later native run publishes first; a delayed older callback may neither rewrite it nor delete it as a duplicate.
   const newerSource = { ...clone(source), id: 71, run_number: 8 };

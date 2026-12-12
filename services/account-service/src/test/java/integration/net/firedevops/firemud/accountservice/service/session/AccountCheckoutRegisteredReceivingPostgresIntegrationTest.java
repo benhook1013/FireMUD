@@ -35,6 +35,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.SSLContext;
 import net.firedevops.firemud.account.v1.AccountControlUiCredentialTransportClass;
@@ -162,7 +163,8 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
               "6379");
 
   @Container
-  static final GenericContainer<?> credentialCache = AccountCredentialAbuseCacheFixture.container();
+  static final AccountCredentialAbuseCacheFixture.CacheContainer credentialCache =
+      AccountCredentialAbuseCacheFixture.container();
 
   @TempDir Path temporary;
 
@@ -183,7 +185,10 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
       var source = upstream.receivingSources();
       var hosting =
           CanonicalHostingSubscriptionTestFixture.createAwaitingPayment(
-              Objects.requireNonNull(source.manager.getDataSource()), account, NAMESPACE);
+              Objects.requireNonNull(source.manager.getDataSource()),
+              account,
+              NAMESPACE,
+              temporary);
       assertThat(
               source
                   .dsl
@@ -194,7 +199,8 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
                   .get(0, Long.class))
           .isZero();
       try (var abuse = new AccountCredentialAbuseCacheFixture(credentialCache);
-          var receiving = new RegisteredChain(temporary, upstream, hosting, abuse.service())) {
+          var receiving =
+              new RegisteredChain(temporary, upstream, hosting, abuse.pinAndService(source.dsl))) {
         var login =
             Map.of(
                 "requestId",
@@ -211,9 +217,11 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         // throttle phase. The shared source bucket is still exercised by both phases.
         denied.put("email", otherAccount.getEmail());
         denied.put("secret", "wrong-secret");
+        abuse.awaitAdmissionWindowHeadroom();
         assertThat(receiving.request("POST", "/api/account/auth/login", null, denied).statusCode())
             .isEqualTo(401);
         receiving.resetIngressObservations();
+        abuse.awaitAdmissionWindowHeadroom();
         var signedIn =
             receiving.request(
                 "POST",
@@ -244,12 +252,10 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         var data = JSON.readTree(signedIn.body()).path("data");
         assertThat(data.path("accountId").asText()).isEqualTo(account.getAccountUuid().toString());
         String bearer = data.path("authToken").asText();
-        assertThat(
-                JSON.readTree(
-                        receiving.request("POST", "/api/account/auth/login", null, login).body())
-                    .path("data")
-                    .path("authToken")
-                    .asText())
+        var loginReplay = receiving.request("POST", "/api/account/auth/login", null, login);
+        assertThat(loginReplay.statusCode()).isEqualTo(200);
+        assertThat(loginReplay.headers().firstValue("cache-control")).contains("no-store");
+        assertThat(JSON.readTree(loginReplay.body()).path("data").path("authToken").asText())
             .isEqualTo(bearer);
         assertThat(
                 source
@@ -270,20 +276,21 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         assertThat(owner.statusCode()).isEqualTo(200);
         JsonNode tuple = JSON.readTree(owner.body());
         assertThat(tuple.path("amount").asText()).isEqualTo("2400");
+        assertThat(tuple.path("confirmationRequestId").isNull()).isTrue();
+        assertThat(tuple.path("preRowOriginalRequestId").isNull()).isTrue();
+        abuse.awaitAdmissionWindowHeadroom();
+        var otherLoginRequest =
+            Map.of(
+                "requestId",
+                UUID.randomUUID(),
+                "callerContextId",
+                UUID.randomUUID(),
+                "email",
+                otherAccount.getEmail(),
+                "secret",
+                PASSWORD);
         var otherLogin =
-            receiving.request(
-                "POST",
-                "/api/account/auth/login",
-                null,
-                Map.of(
-                    "requestId",
-                    UUID.randomUUID(),
-                    "callerContextId",
-                    UUID.randomUUID(),
-                    "email",
-                    otherAccount.getEmail(),
-                    "secret",
-                    PASSWORD));
+            receiving.request("POST", "/api/account/auth/login", null, otherLoginRequest);
         assertThat(otherLogin.statusCode()).isEqualTo(200);
         String otherBearer =
             JSON.readTree(otherLogin.body()).path("data").path("authToken").asText();
@@ -292,19 +299,33 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         assertThat(wrongOwner.body())
             .doesNotContain(tuple.path("invoiceId").asText(), "clientSecret", PASSWORD);
 
-        // The fixture uses fixed 60-second windows. If setup crossed a window boundary, the
-        // first phase's source failures may have expired; keep issuing fresh requests until this
-        // distinct candidate reaches its bounded threshold in one window.
+        // Prove one throttle phase in a single Redis window. A single observed rollover
+        // can restart the fixture phase, never an unexplained unavailable response.
         denied.put("email", account.getEmail());
         HttpResponse<String> throttled = null;
-        for (int attempt = 0; attempt < 8; attempt++) {
-          denied.put("requestId", UUID.randomUUID());
-          var response = receiving.request("POST", "/api/account/auth/login", null, denied);
-          if (response.statusCode() == 429) {
-            throttled = response;
-            break;
+        for (int phase = 0; phase < 2 && throttled == null; phase++) {
+          long window = abuse.awaitAdmissionWindowHeadroom();
+          boolean rolledOver = false;
+          for (int attempt = 0; attempt < 8; attempt++) {
+            if (abuse.admissionWindow() != window) {
+              rolledOver = true;
+              break;
+            }
+            denied.put("requestId", UUID.randomUUID());
+            var response = receiving.request("POST", "/api/account/auth/login", null, denied);
+            rolledOver = abuse.admissionWindow() != window;
+            if (!(rolledOver && response.statusCode() == 503)) {
+              assertThat(response.statusCode())
+                  .as("unexpected abuse admission response after sending the request")
+                  .isIn(401, 429);
+            }
+            if (rolledOver) break;
+            if (response.statusCode() == 429) {
+              throttled = response;
+              break;
+            }
           }
-          assertThat(response.statusCode()).isEqualTo(401);
+          if (!rolledOver) break;
         }
         assertThat(throttled)
             .as("Shared Cache throttles within the bounded retry phase")
@@ -312,15 +333,37 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         assertThat(throttled.headers().firstValue("retry-after")).contains("1");
         assertThat(throttled.body()).contains("AUTH_RETRY_LATER");
 
-        abuse.disconnectApplication();
-        denied.put("requestId", UUID.randomUUID());
-        var unavailable = receiving.request("POST", "/api/account/auth/login", null, denied);
-        assertThat(unavailable.statusCode()).isEqualTo(503);
-        assertThat(unavailable.body()).contains("AUTH_ABUSE_CONTROL_UNAVAILABLE");
-        var replay = receiving.request("POST", "/api/account/auth/login", null, login);
+        // Retain a fresh original just before the outage; checkout's original replay is above.
+        // This other candidate did not participate in the throttle phase.
+        abuse.awaitAdmissionWindowHeadroom();
+        var outageOriginal = new HashMap<String, Object>(otherLoginRequest);
+        outageOriginal.put("requestId", UUID.randomUUID());
+        var outageLogin =
+            receiving.request("POST", "/api/account/auth/login", null, outageOriginal);
+        assertThat(outageLogin.statusCode()).isEqualTo(200);
+        String outageBearer =
+            JSON.readTree(outageLogin.body()).path("data").path("authToken").asText();
+        abuse.makeApplicationUnavailable();
+        var replay = receiving.request("POST", "/api/account/auth/login", null, outageOriginal);
         assertThat(replay.statusCode()).isEqualTo(200);
         assertThat(JSON.readTree(replay.body()).path("data").path("authToken").asText())
-            .isEqualTo(bearer);
+            .isEqualTo(outageBearer);
+        assertThat(abuse.admissionWindow()).isPositive();
+        var freshRequestId = UUID.randomUUID();
+        var fresh = new HashMap<String, Object>(login);
+        fresh.put("requestId", freshRequestId);
+        var unavailable = receiving.request("POST", "/api/account/auth/login", null, fresh);
+        assertThat(unavailable.statusCode()).isEqualTo(503);
+        assertThat(unavailable.body()).contains("AUTH_ABUSE_CONTROL_UNAVAILABLE");
+        assertThat(
+                source
+                    .dsl
+                    .fetchSingle(
+                        "SELECT count(*) FROM account_control_ui_issuance_operations WHERE"
+                            + " request_id = ?",
+                        freshRequestId)
+                    .get(0, Long.class))
+            .isZero();
         assertThat(receiving.request("GET", path, bearer, null).statusCode()).isEqualTo(200);
 
         assertThat(hosting.firstInvoiceConfirmations()).isZero();
@@ -347,11 +390,13 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         String authorizationPath = path + "/confirm";
         Map<String, Object> authorization = consent;
         if (preRowRenewal) {
-          assertThat(
-                  JSON.readTree(receiving.request("GET", path, bearer, null).body())
-                      .path("confirmationRequestId")
-                      .isNull())
-              .isTrue();
+          var recoveredResponse = receiving.request("GET", path, bearer, null);
+          assertThat(recoveredResponse.statusCode()).isEqualTo(200);
+          JsonNode recovered = JSON.readTree(recoveredResponse.body());
+          assertThat(recovered.path("confirmationRequestId").isNull()).isTrue();
+          UUID recoveredOriginal =
+              UUID.fromString(recovered.path("preRowOriginalRequestId").asText());
+          assertThat(recoveredOriginal).isEqualTo(confirmation);
           UUID renewal = UUID.randomUUID();
           var renewalProof =
               receiving.request(
@@ -359,10 +404,11 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
                   path + "/reauthenticate",
                   bearer,
                   billingReauthentication(
-                      tuple, confirmation, renewal, "PRE_ROW_RENEWAL", account.getEmail()));
+                      tuple, recoveredOriginal, renewal, "PRE_ROW_RENEWAL", account.getEmail()));
           assertThat(renewalProof.statusCode()).isEqualTo(200);
           authorizationPath = path + "/renew";
           authorization = new HashMap<>(consent);
+          authorization.put("requestId", recoveredOriginal);
           authorization.put("authorizationRequestId", renewal);
           authorization.put("expectedAuthorizationVersion", 0L);
           authorization.put(
@@ -370,12 +416,39 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
               JSON.readTree(renewalProof.body()).path("evidenceId").asText());
         }
         hosting.firstInvoiceConfirmationStatus("requires_action");
+        org.mockito.Mockito.clearInvocations(receiving.rateLimitRedis);
+        receiving.rateLimitAllows = false;
+        try {
+          assertThat(
+                  receiving.request("POST", authorizationPath, bearer, authorization).statusCode())
+              .isEqualTo(429);
+          var bucket = "request_rate_limiter.{account-checkout-receiving.127.0.0.1}.";
+          org.mockito.Mockito.verify(receiving.rateLimitRedis)
+              .execute(
+                  org.mockito.ArgumentMatchers.same(receiving.rateLimitScript),
+                  org.mockito.ArgumentMatchers.eq(List.of(bucket + "tokens", bucket + "timestamp")),
+                  org.mockito.ArgumentMatchers.<String>anyList());
+          assertThat(hosting.firstInvoiceConfirmations()).isZero();
+          for (String table :
+              List.of(
+                  "subscription_first_invoice_confirmations",
+                  "subscription_first_invoice_authorizations",
+                  "subscription_first_invoice_command_claims")) {
+            assertThat(hosting.dsl().fetchCount(org.jooq.impl.DSL.table(table))).isZero();
+          }
+        } finally {
+          receiving.rateLimitAllows = true;
+        }
         var handoff = receiving.request("POST", authorizationPath, bearer, authorization);
-        assertThat(handoff.statusCode()).isEqualTo(200);
-        assertThat(JSON.readTree(handoff.body()).path("status").asText())
-            .isEqualTo("requires_action");
-        assertThat(receiving.request("POST", authorizationPath, bearer, authorization).statusCode())
-            .isEqualTo(200);
+        var sameOwnerRetry = receiving.request("POST", authorizationPath, bearer, authorization);
+        for (var response : List.of(handoff, sameOwnerRetry)) {
+          assertThat(response.statusCode()).isEqualTo(200);
+          assertThat(response.headers().firstValue("cache-control")).contains("no-store");
+          var action = JSON.readTree(response.body());
+          assertThat(action.path("status").asText()).isEqualTo("requires_action");
+          assertThat(action.path("clientSecret").asText())
+              .isEqualTo(tuple.path("paymentIntentId").asText() + "_secret_testOnly");
+        }
         if (preRowRenewal) {
           assertThat(receiving.request("POST", path + "/confirm", bearer, consent).statusCode())
               .isEqualTo(409);
@@ -395,13 +468,6 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
             .isEqualTo("AWAITING_PAYMENT");
         assertThat(receiving.rawWebhook(hosting.signedSuccessPayload(), null).statusCode())
             .isEqualTo(400);
-        // Let the original controlled ten-second provider-dispatch lease expire without issuing
-        // repeated reconciliation commands or changing the real receiving clock.
-        Thread.sleep(Duration.ofSeconds(11));
-        // The controlled provider event follows real owner consent. Advance only the provider
-        // fixture clock; receiving keeps its genuine clock and unchanged consent/lease guards.
-        hosting.clock().advance(Duration.between(hosting.clock().instant(), Instant.now()));
-        var success = hosting.signedSuccess();
         var consentedAt =
             source
                 .dsl
@@ -410,19 +476,56 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
                         + " request_id = ?",
                     confirmation)
                 .get(0, OffsetDateTime.class);
-        assertThat(JSON.readTree(success.payload()).path("created").asLong())
-            .isGreaterThanOrEqualTo(consentedAt.toEpochSecond());
+        // The provider-created second must be strictly later than the committed consent second.
+        long providerSecondDeadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        Instant databaseTime;
+        do {
+          databaseTime =
+              source
+                  .dsl
+                  .fetchSingle("SELECT clock_timestamp()")
+                  .get(0, OffsetDateTime.class)
+                  .toInstant();
+          if (databaseTime.getEpochSecond() > consentedAt.toEpochSecond()) break;
+          if (System.nanoTime() >= providerSecondDeadline)
+            throw new AssertionError("Provider observation did not advance past consent");
+          Thread.sleep(25);
+        } while (true);
+        hosting.clock().advanceToAtLeast(databaseTime);
+        var checkout = hosting.awaitFirstInvoice();
+        var unsignedBytes = checkout.syntheticSignedSuccessAt(databaseTime).payload();
+        var success = checkout.signWebhookPayload(unsignedBytes + "\n");
+        var successEvent = JSON.readTree(success.payload());
+        assertThat(successEvent.path("created").asLong())
+            .isGreaterThan(consentedAt.toEpochSecond());
+        String eventId = successEvent.path("id").asText();
+        String inboxSql = "SELECT 1 FROM stripe_event_inbox WHERE provider_event_id = ?";
+        assertThat(receiving.rawWebhook(unsignedBytes, success.signature()).statusCode())
+            .isEqualTo(400);
+        assertThat(source.dsl.fetchOne(inboxSql, eventId)).isNull();
         var completion = receiving.rawWebhook(success.payload(), success.signature());
         assertThat(completion.statusCode()).isEqualTo(200);
-        assertThat(JSON.readTree(completion.body()).path("state").asText()).isEqualTo("COMMITTED");
+        assertThat(JSON.readTree(completion.body()))
+            .isEqualTo(JSON.readTree("{\"state\":\"COMMITTED\"}"));
         assertThat(hosting.firstInvoiceConfirmations()).isOne();
         assertThat(
                 JSON.readTree(receiving.request("GET", path, bearer, null).body())
                     .path("state")
                     .asText())
             .isEqualTo("COMMITTED");
-        assertThat(receiving.rawWebhook(success.payload(), success.signature()).statusCode())
-            .isEqualTo(200);
+        // Gateway intentionally returns only terminal state, never the internal request ID.
+        String receiptSql =
+            "SELECT request_id, xmin::text AS row_xmin FROM subscription_first_invoice_completions"
+                + " WHERE subscription_id = ?";
+        var exactCompletion =
+            source.dsl.fetchSingle(receiptSql, hosting.creation().subscriptionId());
+        assertThat(exactCompletion.get("request_id", UUID.class)).isEqualTo(confirmation);
+        var replayCompletion = receiving.rawWebhook(success.payload(), success.signature());
+        assertThat(replayCompletion.statusCode()).isEqualTo(200);
+        assertThat(JSON.readTree(replayCompletion.body()))
+            .isEqualTo(JSON.readTree("{\"state\":\"COMMITTED\"}"));
+        assertThat(source.dsl.fetchSingle(receiptSql, hosting.creation().subscriptionId()))
+            .isEqualTo(exactCompletion);
         assertThat(
                 source
                     .dsl
@@ -440,15 +543,20 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
           String tokenHash =
               AccountControlUiIssuanceRepository.hash(
                   bearer.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
-          connection
-              .sync()
-              .del(
-                  ("session:auth:token:" + tokenHash)
-                      .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+          assertThat(
+                  connection
+                      .sync()
+                      .del(
+                          ("session:auth:token:" + tokenHash)
+                              .getBytes(java.nio.charset.StandardCharsets.US_ASCII)))
+              .isOne();
         } finally {
           admin.shutdown();
         }
-        assertThat(receiving.request("GET", path, bearer, null).statusCode()).isEqualTo(401);
+        var revoked = receiving.request("GET", path, bearer, null);
+        assertThat(revoked.statusCode()).isEqualTo(401);
+        // The MVC interceptor gives an empty 401; the service fallback returns a typed error.
+        assertThat(revoked.body()).isEmpty();
         assertThat(hosting.firstInvoiceConfirmations()).isOne();
         org.mockito.Mockito.verify(receiving.rateLimitRedis, org.mockito.Mockito.atLeastOnce())
             .execute(
@@ -485,6 +593,7 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
     private HttpClient browser;
     private URI origin;
     private ReactiveStringRedisTemplate rateLimitRedis;
+    private volatile boolean rateLimitAllows = true;
     private RedisScript<List<Long>> rateLimitScript;
     private final AtomicReference<AuthLoginRequest> observedAuthLogin = new AtomicReference<>();
     private final List<List<String>> rateLimitKeys = new CopyOnWriteArrayList<>();
@@ -615,6 +724,7 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
             () -> new JwtUtil("test-only-legacy-secret-at-least-thirty-two-bytes", 300_000L));
         var http = new HttpAuthProperties();
         http.setEnabled(true);
+        http.setIncludePathPatterns(java.util.List.of("/accounts/**"));
         account.registerBean(HttpAuthProperties.class, () -> http);
         account.registerBean(GrpcAuthProperties.class, GrpcAuthProperties::new);
         account.registerBean(ReceiverMvc.class);
@@ -710,13 +820,12 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         rateLimitRedis = org.mockito.Mockito.mock(ReactiveStringRedisTemplate.class);
         when(rateLimitRedis.execute(
                 same(rateLimitScript), anyList(), eq(List.of("20", "40", "", "1"))))
-            .thenAnswer(
-                invocation -> {
-                  @SuppressWarnings("unchecked")
-                  List<String> keys = invocation.getArgument(1);
-                  rateLimitKeys.add(List.copyOf(keys));
-                  return Flux.just(List.of(1L, 39L));
-                });
+            .thenAnswer(invocation -> {
+              @SuppressWarnings("unchecked")
+              List<String> keys = invocation.getArgument(1);
+              rateLimitKeys.add(List.copyOf(keys));
+              return Flux.just(rateLimitAllows ? List.of(1L, 39L) : List.of(0L, 0L));
+            });
         gateway.registerBean(ReactiveStringRedisTemplate.class, () -> rateLimitRedis);
         gateway.registerBean(
             RedisRateLimiter.REDIS_SCRIPT_NAME, RedisScript.class, () -> rateLimitScript);
@@ -732,7 +841,8 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
                         headerTrust,
                         8080,
                         java.time.Clock.systemUTC(),
-                        java.util.Set.of("test"))));
+                        java.util.Set.of("test")),
+                    gateway.getEnvironment()));
         gateway.register(
             GatewayWebFlux.class,
             net.firedevops.firemud.springcloudgateway.config.AccountCheckoutReceivingConfiguration
@@ -766,8 +876,8 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
       } catch (Exception | Error failure) {
         try {
           close();
-        } catch (Exception cleanup) {
-          failure.addSuppressed(cleanup);
+        } catch (Exception | Error cleanup) {
+          if (cleanup != failure) failure.addSuppressed(cleanup);
         }
         throw failure;
       }
@@ -819,18 +929,47 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
 
     @Override
     public void close() throws Exception {
-      if (browser != null) browser.close();
-      if (gatewayHttps != null) gatewayHttps.disposeNow();
-      if (gateway != null) gateway.close();
-      if (grpc != null) {
-        grpc.shutdownNow();
-        grpc.awaitTermination(5, TimeUnit.SECONDS);
+      // Keep the first teardown failure and close every resource in dependency order.
+      var shutdownInterrupted = new AtomicBoolean();
+      try (AutoCloseable closeAccount =
+              () -> {
+                if (account != null) account.close();
+              };
+          AutoCloseable destroyTomcat =
+              () -> {
+                if (tomcat != null) tomcat.destroy();
+              };
+          AutoCloseable stopTomcat =
+              () -> {
+                if (tomcat != null) tomcat.stop();
+              };
+          AutoCloseable stopGrpc =
+              () -> {
+                if (grpc != null) {
+                  grpc.shutdownNow();
+                  try {
+                    if (!grpc.awaitTermination(5, TimeUnit.SECONDS)) {
+                      throw new IllegalStateException(
+                          "gRPC fixture did not stop within five seconds");
+                    }
+                  } catch (InterruptedException interrupted) {
+                    shutdownInterrupted.set(true);
+                    throw interrupted;
+                  }
+                }
+              };
+          AutoCloseable closeGateway =
+              () -> {
+                if (gateway != null) gateway.close();
+              };
+          AutoCloseable stopGatewayHttps =
+              () -> {
+                if (gatewayHttps != null) gatewayHttps.disposeNow();
+              }) {
+        if (browser != null) browser.close();
+      } finally {
+        if (shutdownInterrupted.get()) Thread.currentThread().interrupt();
       }
-      if (tomcat != null) {
-        tomcat.stop();
-        tomcat.destroy();
-      }
-      if (account != null) account.close();
     }
   }
 

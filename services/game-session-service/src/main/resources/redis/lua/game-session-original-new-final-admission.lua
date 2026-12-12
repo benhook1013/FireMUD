@@ -17,6 +17,11 @@ local sessionNames = {'schemaVersion', 'admissionState', 'originalCandidate', 'b
   'authTokenIssuedAt', 'authTokenExpiresAt', 'tokenGeneration', 'issuanceFence', 'rebindHandle',
   'continuityBindingExpiresAt', 'membershipBaseline', 'authorityTuple', 'outboxCheckpoints',
   'canonicalSessionDurationMillis', 'capacityExecutionDigest'}
+-- Same shape as the SQL selected_owner_id and the region owner id.
+local function ownerIdentity(value)
+  return type(value) == 'string' and #value >= 1 and #value <= 120
+    and string.match(value, '^[%w%.:_%-]+$') ~= nil
+end
 local function uuid(value)
   return type(value) == 'string' and #value == 36 and value == string.lower(value)
     and value ~= '00000000-0000-0000-0000-000000000000'
@@ -31,6 +36,15 @@ local function exactNumber(value)
   local number = tonumber(value)
   if not number or number > 9007199254740991 or string.format('%.0f', number) ~= value then return nil end
   return number
+end
+local function validCommittedEvidence(key, fields)
+  if fields ~= 6 then return false end
+  local sessionSha1 = redis.call('HGET', key, 'sessionSha1')
+  local admissionAt = exactNumber(redis.call('HGET', key, 'admissionAt'))
+  local continuity = exactNumber(redis.call('HGET', key, 'continuityExpiresAt'))
+  return type(sessionSha1) == 'string' and #sessionSha1 == 40
+    and string.match(sessionSha1, '^[0-9a-f]+$') ~= nil and admissionAt ~= nil and continuity ~= nil
+    and continuity > admissionAt and continuity - admissionAt <= 300000
 end
 local function objectWithFields(value, fields)
   if type(value) ~= 'table' then return false end
@@ -62,17 +76,18 @@ local function decode(bytes, maximum)
   if not ok or type(value) ~= 'table' then return nil end
   return value
 end
-local hasOrigin = #KEYS == 8 and #ARGV == 22
-if not hasOrigin and (#KEYS ~= 7 or #ARGV ~= 19) then return -2 end
+local hasOrigin = #KEYS == 8 and #ARGV == 24
+if not hasOrigin and (#KEYS ~= 7 or #ARGV ~= 21) then return -2 end
 local capacityBytes, action, capacityDigest = ARGV[17], ARGV[18], ARGV[19]
 if action ~= 'FINAL' and action ~= 'INSTALL' and action ~= 'CLOSE' and action ~= 'FENCE' then return -2 end
+if action ~= 'FINAL' and (ARGV[20] ~= '0' or ARGV[21] ~= '0') then return -2 end
 local capacity = decode(capacityBytes, 1048576)
 if not capacity or capacity.schema ~= 'gs-original-new-capacity-execution/v1'
     or type(capacityDigest) ~= 'string' or #capacityDigest ~= 71
     or not string.match(capacityDigest, '^sha256:[0-9a-f]+$')
     or not uuid(capacity.requestId) or not uuid(capacity.admissionId)
     or not uuid(capacity.admissionAttemptId) or not uuid(capacity.reservationId)
-    or type(capacity.selectedOwnerId) ~= 'string' or #capacity.selectedOwnerId < 1 or #capacity.selectedOwnerId > 120
+    or not ownerIdentity(capacity.selectedOwnerId)
     or not uuid(capacity.transitionId)
     or not positive(capacity.capacityRearmFence) or not positive(capacity.reservationFence)
     or not positive(capacity.selectedOwnerFence) then return -2 end
@@ -115,9 +130,9 @@ if hasOrigin then
   if KEYS[8] ~= prefix .. 'capacity-origin:' .. slot .. ':' .. capacity.admissionAttemptId
       or redis.call('TYPE', KEYS[8]).ok ~= 'hash' or redis.call('PTTL', KEYS[8]) ~= -1
       or redis.call('HLEN', KEYS[8]) ~= 4
-      or redis.call('HGET', KEYS[8], 'origin') ~= ARGV[20]
-      or redis.call('HGET', KEYS[8], 'owner') ~= ARGV[21]
-      or redis.call('HGET', KEYS[8], 'fence') ~= ARGV[22] then return -1 end
+      or redis.call('HGET', KEYS[8], 'origin') ~= ARGV[22]
+      or redis.call('HGET', KEYS[8], 'owner') ~= ARGV[23]
+      or redis.call('HGET', KEYS[8], 'fence') ~= ARGV[24] then return -1 end
   local custody = redis.call('HGET', KEYS[8], 'state')
   originClose = action == 'CLOSE' and custody == 'CLOSURE_CLAIMED'
   if not originClose and custody ~= 'DISPATCH_CLAIMED' then return -1 end
@@ -134,17 +149,13 @@ if action == 'FENCE' then
         or redis.call('HGET', KEYS[7], 'digest') ~= capacityDigest then return -1 end
     local state, fields = redis.call('HGET', KEYS[7], 'state'), redis.call('HLEN', KEYS[7])
     if state == 'COMMITTED' then
-      local sessionSha1 = redis.call('HGET', KEYS[7], 'sessionSha1')
-      local admissionAt = exactNumber(redis.call('HGET', KEYS[7], 'admissionAt'))
-      local continuity = exactNumber(redis.call('HGET', KEYS[7], 'continuityExpiresAt'))
-      if fields ~= 6 or type(sessionSha1) ~= 'string' or #sessionSha1 ~= 40
-          or not string.match(sessionSha1, '^[0-9a-f]+$') or not admissionAt or not continuity
-          or continuity <= admissionAt or continuity - admissionAt > 300000 then return -1 end
+      if not validCommittedEvidence(KEYS[7], fields) then return -1 end
       return 9
     end
     -- Completed exact outcomes are read-only, even after the operation deadline.
     if state == 'FENCED_INDETERMINATE' then
-      if fields == 3 or (fields == 4 and uuid(redis.call('HGET', KEYS[7], 'fenceDispatchId'))) then return 8 end
+      -- Only this exact dispatch's own four-field marker is its completed outcome.
+      if fields == 4 and redis.call('HGET', KEYS[7], 'fenceDispatchId') == dispatchId then return 8 end
       return -1
     end
     if fields ~= 3 then return -1 end
@@ -177,7 +188,10 @@ if action == 'CLOSE' then
         or redis.call('HGET', KEYS[7], 'digest') ~= capacityDigest then return -1 end
     local state = redis.call('HGET', KEYS[7], 'state')
     if state == 'CLOSED' and redis.call('HLEN', KEYS[7]) == 3 then return 7 end
-    if state == 'COMMITTED' and redis.call('HLEN', KEYS[7]) == 6 then return 9 end
+    if state == 'COMMITTED' then
+      if not validCommittedEvidence(KEYS[7], redis.call('HLEN', KEYS[7])) then return -1 end
+      return 9
+    end
     -- Positive-origin construction must not relabel an already dispatched marker.
     if originClose or state ~= 'AUTHORIZED' or redis.call('HLEN', KEYS[7]) ~= 3 then return -1 end
   end
@@ -290,6 +304,7 @@ if (capacityState == 'AUTHORIZED' and redis.call('HLEN', KEYS[7]) ~= 3)
     or (capacityState == 'COMMITTED' and redis.call('HLEN', KEYS[7]) ~= 6) then return -1 end
 if action == 'INSTALL' then
   if capacityState == 'AUTHORIZED' then return 6 end
+  if not validCommittedEvidence(KEYS[7], redis.call('HLEN', KEYS[7])) then return -1 end
   return 9
 end
 local observed = redis.call('GET', KEYS[1])
@@ -312,14 +327,27 @@ end
 if capacityState ~= 'AUTHORIZED' or now >= capacityExpiry
     or now >= leaseExpiry or now >= expiresAt * 1000
     or issuedAt * 1000 > now + 5000 then return -1 end
+-- The admitted caller sample fixes the written times. Lua TIME only refuses admission.
+local admissionAt, continuityExpiresAt = ARGV[20], ARGV[21]
+local admitted, continuity = exactNumber(admissionAt), exactNumber(continuityExpiresAt)
+if not admitted or not continuity or admitted > 9007199254740991 - duration
+    or continuity ~= admitted + duration or admitted >= deadline then return -2 end
+if now < admitted or now >= continuity then return -1 end
+-- Match the FINAL readback parser's whole-second credential issue window.
+if issuedAt > math.floor(admitted / 1000) + 5 then return -1 end
 local admissionCount, continuityCount
 local finalBytes
 finalBytes, admissionCount = string.gsub(templateBytes, '"admissionAt":"' .. admissionPlaceholder .. '"',
-  '"admissionAt":"' .. string.format('%.0f', now) .. '"')
+  '"admissionAt":"' .. admissionAt .. '"')
 finalBytes, continuityCount = string.gsub(finalBytes, '"continuityBindingExpiresAt":"' .. continuityPlaceholder .. '"',
-  '"continuityBindingExpiresAt":"' .. string.format('%.0f', now + duration) .. '"')
+  '"continuityBindingExpiresAt":"' .. continuityExpiresAt .. '"')
 if admissionCount ~= 1 or continuityCount ~= 1 then return -2 end
+local sessionSha1 = redis.sha1hex(finalBytes)
+-- An ACL error on the second command cannot undo an earlier Redis write.
+if not redis.acl_check_cmd('SET', KEYS[1], finalBytes)
+    or not redis.acl_check_cmd('HSET', KEYS[7], 'state', 'COMMITTED', 'sessionSha1', sessionSha1,
+      'admissionAt', admissionAt, 'continuityExpiresAt', continuityExpiresAt) then return -1 end
 redis.call('SET', KEYS[1], finalBytes)
-redis.call('HSET', KEYS[7], 'state', 'COMMITTED', 'sessionSha1', redis.sha1hex(finalBytes),
-  'admissionAt', string.format('%.0f', now), 'continuityExpiresAt', string.format('%.0f', now + duration))
+redis.call('HSET', KEYS[7], 'state', 'COMMITTED', 'sessionSha1', sessionSha1,
+  'admissionAt', admissionAt, 'continuityExpiresAt', continuityExpiresAt)
 return 1

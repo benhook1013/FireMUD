@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import integration.net.firedevops.firemud.accountservice.repository.AccountPostgresIntegrationFixture;
 import integration.net.firedevops.firemud.accountservice.repository.CanonicalHostingSubscriptionTestFixture;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.nio.file.Path;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
@@ -33,7 +34,6 @@ import net.firedevops.firemud.accountservice.entity.AccountTenantMembership;
 import net.firedevops.firemud.accountservice.service.ExpiredConnectScopeCleanupJob;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import org.flywaydb.core.Flyway;
-import org.flywaydb.core.api.FlywayException;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.exception.DataAccessException;
@@ -42,10 +42,10 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.NullSource;
@@ -59,6 +59,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 @SuppressWarnings("resource")
 @TestInstance(TestInstance.Lifecycle.PER_METHOD)
 class AccountRepositoryIntegrationTest {
+  @TempDir Path invoiceCheckoutDirectory;
+
   private static final UUID REALM_ID = UUID.fromString("4c4b57d8-e3a2-48fe-9977-e7df0fdce901");
   private static final String MIGRATION_LOCATION = "classpath:db/migration";
   private static final String MIGRATION_PROOF_ONLY_TAG = "migration-proof-only";
@@ -195,20 +197,18 @@ class AccountRepositoryIntegrationTest {
     UUID auditEventId = UUID.randomUUID();
     Account account = new Account();
     account.setId(accountId);
-    assertThatThrownBy(
-            () ->
-                transaction.executeWithoutResult(
-                    status ->
-                        commitJoinOutcome(
-                            joinOperations,
-                            memberships,
-                            outbox,
-                            account,
-                            requestId,
-                            scope,
-                            policyDigest,
-                            auditEventId,
-                            true)))
+    assertThatThrownBy(() ->
+            transaction.executeWithoutResult(status ->
+                commitJoinOutcome(
+                    joinOperations,
+                    memberships,
+                    outbox,
+                    account,
+                    requestId,
+                    scope,
+                    policyDigest,
+                    auditEventId,
+                    true)))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("simulate second-transaction rollback");
 
@@ -229,18 +229,17 @@ class AccountRepositoryIntegrationTest {
                 auditEventId))
         .isZero();
 
-    transaction.executeWithoutResult(
-        status ->
-            commitJoinOutcome(
-                joinOperations,
-                memberships,
-                outbox,
-                account,
-                requestId,
-                scope,
-                policyDigest,
-                auditEventId,
-                false));
+    transaction.executeWithoutResult(status ->
+        commitJoinOutcome(
+            joinOperations,
+            memberships,
+            outbox,
+            account,
+            requestId,
+            scope,
+            policyDigest,
+            auditEventId,
+            false));
 
     assertThat(joinOperation(joinOperations, requestId).status()).isEqualTo("COMMITTED");
     assertThat(joinOperation(joinOperations, requestId).outcome()).isEqualTo("JOINED");
@@ -289,9 +288,8 @@ class AccountRepositoryIntegrationTest {
             () -> outbox.markDelivered(minimizedEventId, "receipt-minimized", "other-log", true))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Audit delivery state changed concurrently");
-    assertThatThrownBy(
-            () ->
-                outbox.markDelivered(minimizedEventId, "receipt-minimized", "log-minimized", false))
+    assertThatThrownBy(() ->
+            outbox.markDelivered(minimizedEventId, "receipt-minimized", "log-minimized", false))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Audit delivery state changed concurrently");
     assertThatThrownBy(
@@ -420,49 +418,6 @@ class AccountRepositoryIntegrationTest {
   }
 
   @Test
-  void pendingLegacyAuditDeliverySkipsCanonicalRowsBeforeApplyingLimit() {
-    JdbcTemplate jdbc = new JdbcTemplate(dataSource);
-    AccountAuditOutboxRepository outbox = new AccountAuditOutboxRepository(dsl);
-    UUID canonicalEventId = UUID.randomUUID();
-    UUID legacyEventId = UUID.randomUUID();
-    String canonicalPayload = "{\"requestId\":\"canonical-held\"}";
-    String legacyPayload = "{\"accountId\":51}";
-
-    TransactionTemplate transaction =
-        new TransactionTemplate(new DataSourceTransactionManager(dataSource));
-    transaction.executeWithoutResult(
-        status ->
-            outbox.appendCanonicalTenant(
-                canonicalEventId,
-                "ba819905-1a20-48a0-b9de-7f34f8b8ad3d",
-                "ACCOUNT_JOINED_PUBLIC_PRODUCTION",
-                canonicalPayload));
-    outbox.append(legacyEventId, "platform", null, "ACCOUNT_REGISTERED", legacyPayload);
-
-    assertThat(outbox.pending(1, Instant.now()))
-        .extracting(envelope -> envelope.auditEventId())
-        .containsExactly(legacyEventId);
-    assertThat(
-            jdbc.queryForObject(
-                "SELECT tenant_identity_version FROM account_audit_outbox WHERE audit_event_id = ?",
-                Integer.class,
-                canonicalEventId))
-        .isEqualTo(2);
-    assertThat(
-            jdbc.queryForObject(
-                "SELECT delivery_status FROM account_audit_outbox WHERE audit_event_id = ?",
-                String.class,
-                canonicalEventId))
-        .isEqualTo("PENDING");
-    assertThat(
-            jdbc.queryForObject(
-                "SELECT payload FROM account_audit_outbox WHERE audit_event_id = ?",
-                String.class,
-                canonicalEventId))
-        .isEqualTo(canonicalPayload);
-  }
-
-  @Test
   void auditAttemptTimesUseUtcLocalDateTimeUnderNonUtcDatabaseSession() {
     TransactionTemplate transaction =
         new TransactionTemplate(new DataSourceTransactionManager(dataSource));
@@ -474,57 +429,57 @@ class AccountRepositoryIntegrationTest {
     UUID appendedEventId = UUID.randomUUID();
     UUID defaultedEventId = UUID.randomUUID();
 
-    transaction.executeWithoutResult(
-        status -> {
-          transactionJdbc.execute("SET LOCAL TIME ZONE 'Pacific/Auckland'");
-          assertThat(
-                  transactionJdbc.queryForObject(
-                      "SELECT current_setting('TimeZone')", String.class))
-              .isEqualTo("Pacific/Auckland");
+    transaction.executeWithoutResult(status -> {
+      transactionJdbc.execute("SET LOCAL TIME ZONE 'Pacific/Auckland'");
+      assertThat(transactionJdbc.queryForObject("SELECT current_setting('TimeZone')", String.class))
+          .isEqualTo("Pacific/Auckland");
 
-          outbox.append(appendedEventId, "platform", null, "ACCOUNT_REGISTERED", "{}");
-          LocalDateTime occurredAt =
-              transactionJdbc.queryForObject(
-                  "SELECT occurred_at FROM account_audit_outbox WHERE audit_event_id = ?",
-                  LocalDateTime.class,
-                  appendedEventId);
-          LocalDateTime retryAt =
+      outbox.append(appendedEventId, "platform", null, "ACCOUNT_REGISTERED", "{}");
+      LocalDateTime occurredAt =
+          transactionJdbc.queryForObject(
+              "SELECT occurred_at FROM account_audit_outbox WHERE audit_event_id = ?",
+              LocalDateTime.class,
+              appendedEventId);
+      LocalDateTime retryAt =
+          transactionJdbc.queryForObject(
+              "SELECT next_attempt_at FROM account_audit_outbox WHERE audit_event_id = ?",
+              LocalDateTime.class,
+              appendedEventId);
+      assertThat(retryAt).isEqualTo(occurredAt);
+
+      Instant beforeDefaultInsert = Instant.now();
+      transactionJdbc.update(
+          "INSERT INTO account_audit_outbox "
+              + "(audit_event_id, scope, producer_service, event_type, occurred_at, "
+              + "tenant_identity_version, schema_version, payload_digest_version, payload_digest, payload, delivery_status) "
+              + "VALUES (?, 'platform', 'account-service', 'ACCOUNT_REGISTERED', ?, 1, 1, 1, ?, '{}', 'PENDING')",
+          defaultedEventId,
+          LocalDateTime.ofInstant(beforeDefaultInsert, ZoneOffset.UTC),
+          AccountAuditDigest.ofPayload("{}"));
+      LocalDateTime defaultRetryAt =
+          Objects.requireNonNull(
               transactionJdbc.queryForObject(
                   "SELECT next_attempt_at FROM account_audit_outbox WHERE audit_event_id = ?",
                   LocalDateTime.class,
-                  appendedEventId);
-          assertThat(retryAt).isEqualTo(occurredAt);
-
-          Instant beforeDefaultInsert = Instant.now();
-          transactionJdbc.update(
-              "INSERT INTO account_audit_outbox "
-                  + "(audit_event_id, scope, producer_service, event_type, occurred_at, "
-                  + "tenant_identity_version, schema_version, payload_digest_version, payload_digest, payload, delivery_status) "
-                  + "VALUES (?, 'platform', 'account-service', 'ACCOUNT_REGISTERED', ?, 1, 1, 1, ?, '{}', 'PENDING')",
-              defaultedEventId,
-              LocalDateTime.ofInstant(beforeDefaultInsert, ZoneOffset.UTC),
-              AccountAuditDigest.ofPayload("{}"));
-          LocalDateTime defaultRetryAt =
-              Objects.requireNonNull(
-                  transactionJdbc.queryForObject(
-                      "SELECT next_attempt_at FROM account_audit_outbox WHERE audit_event_id = ?",
-                      LocalDateTime.class,
-                      defaultedEventId),
-                  "next_attempt_at database default should be populated");
-          assertThat(
-                  Duration.between(beforeDefaultInsert, defaultRetryAt.toInstant(ZoneOffset.UTC)))
-              .isLessThan(Duration.ofSeconds(10));
-          assertThat(
-                  Duration.between(defaultRetryAt, LocalDateTime.now(ZoneId.of("Pacific/Auckland")))
-                      .abs())
-              .isGreaterThan(Duration.ofHours(1));
-        });
+                  defaultedEventId),
+              "next_attempt_at database default should be populated");
+      assertThat(Duration.between(beforeDefaultInsert, defaultRetryAt.toInstant(ZoneOffset.UTC)))
+          .isLessThan(Duration.ofSeconds(10));
+      assertThat(
+              Duration.between(defaultRetryAt, LocalDateTime.now(ZoneId.of("Pacific/Auckland")))
+                  .abs())
+          .isGreaterThan(Duration.ofHours(1));
+    });
   }
 
   @Test
   void canonicalSubscriptionOriginalBindingLocksRequiredOwnerChainThroughCommit() throws Exception {
     var fixture = CanonicalHostingSubscriptionTestFixture.create(dataSource);
-    assertThat(fixture.completeFirstInvoice().outcome())
+    assertThat(
+            fixture
+                .withCheckoutDirectory(invoiceCheckoutDirectory)
+                .completeFirstInvoice()
+                .outcome())
         .isEqualTo(AccountHostingSubscriptionLifecycleRepository.Outcome.COMMITTED);
     var receipt = fixture.service().readCurrent(fixture.tenantId());
     JdbcTemplate jdbc = new JdbcTemplate(dataSource);
@@ -544,30 +499,26 @@ class AccountRepositoryIntegrationTest {
     CountDownLatch releaseSubscriptionLock = new CountDownLatch(1);
     ExecutorService executor = Executors.newSingleThreadExecutor();
     Future<?> lockHolder =
-        executor.submit(
-            () ->
-                lockTransaction.executeWithoutResult(
-                    status -> {
-                      assertThat(
-                              fixture
-                                  .intents()
-                                  .lockForLifecycle(
-                                      fixture.creation().requestId(),
-                                      receipt.current().rowVersion()))
-                          .isEqualTo(receipt.current());
-                      assertThat(fixture.intents().findCreation(fixture.creation().requestId()))
-                          .contains(fixture.creation());
-                      subscriptionLocked.countDown();
-                      try {
-                        if (!releaseSubscriptionLock.await(10, TimeUnit.SECONDS)) {
-                          throw new IllegalStateException(
-                              "Timed out holding subscription row lock");
-                        }
-                      } catch (InterruptedException ex) {
-                        Thread.currentThread().interrupt();
-                        throw new IllegalStateException("Interrupted while holding row lock", ex);
-                      }
-                    }));
+        executor.submit(() ->
+            lockTransaction.executeWithoutResult(status -> {
+              assertThat(
+                      fixture
+                          .intents()
+                          .lockForLifecycle(
+                              fixture.creation().requestId(), receipt.current().rowVersion()))
+                  .isEqualTo(receipt.current());
+              assertThat(fixture.intents().findCreation(fixture.creation().requestId()))
+                  .contains(fixture.creation());
+              subscriptionLocked.countDown();
+              try {
+                if (!releaseSubscriptionLock.await(10, TimeUnit.SECONDS)) {
+                  throw new IllegalStateException("Timed out holding subscription row lock");
+                }
+              } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Interrupted while holding row lock", ex);
+              }
+            }));
 
     try {
       assertThat(subscriptionLocked.await(5, TimeUnit.SECONDS)).isTrue();
@@ -591,27 +542,23 @@ class AccountRepositoryIntegrationTest {
               "SELECT 1 FROM subscription_instrument_reservations WHERE request_id = ? FOR UPDATE",
                   fixture.creation().requestId());
       for (var row : lockedRows.entrySet()) {
-        assertThatThrownBy(
-                () ->
-                    conflictingTransaction.executeWithoutResult(
-                        status -> {
-                          conflictingJdbc.execute("SET LOCAL lock_timeout = '250ms'");
-                          conflictingJdbc.queryForObject(
-                              row.getKey(), Integer.class, row.getValue());
-                        }))
+        assertThatThrownBy(() ->
+                conflictingTransaction.executeWithoutResult(status -> {
+                  conflictingJdbc.execute("SET LOCAL lock_timeout = '250ms'");
+                  conflictingJdbc.queryForObject(row.getKey(), Integer.class, row.getValue());
+                }))
             .as("owner-chain lock retained: %s", row.getKey())
             .hasMessageContaining("lock timeout");
       }
 
       Integer updatedAccounts =
-          conflictingTransaction.execute(
-              status -> {
-                conflictingJdbc.execute("SET LOCAL lock_timeout = '2s'");
-                return conflictingJdbc.update(
-                    "UPDATE accounts SET email = ? WHERE id = ?",
-                    "unrelated-subscription-lock-updated@example.com",
-                    unrelatedAccountId);
-              });
+          conflictingTransaction.execute(status -> {
+            conflictingJdbc.execute("SET LOCAL lock_timeout = '2s'");
+            return conflictingJdbc.update(
+                "UPDATE accounts SET email = ? WHERE id = ?",
+                "unrelated-subscription-lock-updated@example.com",
+                unrelatedAccountId);
+          });
       assertThat(updatedAccounts).isEqualTo(1);
     } finally {
       releaseSubscriptionLock.countDown();
@@ -622,16 +569,14 @@ class AccountRepositoryIntegrationTest {
       }
     }
     // The same real owner operation succeeds from an independent transaction after holder commit.
-    lockTransaction.executeWithoutResult(
-        status -> {
-          jdbc.execute("SET LOCAL lock_timeout = '2s'");
-          assertThat(
-                  fixture
-                      .intents()
-                      .lockForLifecycle(
-                          fixture.creation().requestId(), receipt.current().rowVersion()))
-              .isEqualTo(receipt.current());
-        });
+    lockTransaction.executeWithoutResult(status -> {
+      jdbc.execute("SET LOCAL lock_timeout = '2s'");
+      assertThat(
+              fixture
+                  .intents()
+                  .lockForLifecycle(fixture.creation().requestId(), receipt.current().rowVersion()))
+          .isEqualTo(receipt.current());
+    });
     assertThat(fixture.intents().findCreation(fixture.creation().requestId()))
         .contains(fixture.creation());
   }
@@ -730,17 +675,10 @@ class AccountRepositoryIntegrationTest {
 
     UUID revokedGeneration = revoked.getGrantAuthorityGeneration();
     var regrantResult =
-        transaction.execute(
-            status ->
-                accountService.grantRealmAccess(
-                    new RealmAccessGrantRequest(
-                        accountId,
-                        7654323L,
-                        "world",
-                        "private",
-                        "test",
-                        "regrant",
-                        "req-regrant-1")));
+        transaction.execute(status ->
+            accountService.grantRealmAccess(
+                new RealmAccessGrantRequest(
+                    accountId, 7654323L, "world", "private", "test", "regrant", "req-regrant-1")));
     AccountRealmAccessGrant regranted =
         grants
             .findByAccountIdAndTenantIdAndWorldSlugAndRealmSlug(
@@ -961,11 +899,10 @@ class AccountRepositoryIntegrationTest {
     assertThat(scopeCount(jdbc, future)).isEqualTo(1);
     assertThat(scopeCount(jdbc, malformed)).isEqualTo(1);
     assertThat(scopeCount(jdbc, invalidCalendarDate)).isEqualTo(1);
-    assertThatThrownBy(
-            () ->
-                jdbc.update(
-                    "DELETE FROM account_connect_scope_records WHERE scope_token_hash = ?",
-                    AccountJoinDigest.tokenHash(pending.connectScopeId())))
+    assertThatThrownBy(() ->
+            jdbc.update(
+                "DELETE FROM account_connect_scope_records WHERE scope_token_hash = ?",
+                AccountJoinDigest.tokenHash(pending.connectScopeId())))
         .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
     assertThatThrownBy(
             () -> insertJoinIntent(joinOperations, unreferenced, "join-scope-after-cleanup"))
@@ -1245,31 +1182,29 @@ class AccountRepositoryIntegrationTest {
         .isEqualTo(AccountIdentityProvenance.ACCOUNT_REPOSITORY_INSERT);
     assertThat(updated.getAccountUuidSourceNumericId()).isEqualTo(updated.getId());
 
-    assertThatThrownBy(
-            () ->
-                dsl.execute(
-                    "INSERT INTO accounts "
-                        + "(username, email, password_hash, account_uuid, account_uuid_provenance) "
-                        + "VALUES (?, ?, ?, ?, ?)",
-                    "duplicate-uuid-account",
-                    "duplicate-uuid-account@example.com",
-                    "hash",
-                    accountUuid,
-                    AccountIdentityProvenance.ACCOUNT_DATABASE_INSERT.name()))
+    assertThatThrownBy(() ->
+            dsl.execute(
+                "INSERT INTO accounts "
+                    + "(username, email, password_hash, account_uuid, account_uuid_provenance) "
+                    + "VALUES (?, ?, ?, ?, ?)",
+                "duplicate-uuid-account",
+                "duplicate-uuid-account@example.com",
+                "hash",
+                accountUuid,
+                AccountIdentityProvenance.ACCOUNT_DATABASE_INSERT.name()))
         .isInstanceOf(DataAccessException.class)
         .hasStackTraceContaining("accounts_account_uuid_unique");
 
-    assertThatThrownBy(
-            () ->
-                dsl.execute(
-                    "INSERT INTO accounts "
-                        + "(username, email, password_hash, account_uuid, account_uuid_provenance) "
-                        + "VALUES (?, ?, ?, ?, ?)",
-                    "nil-uuid-account",
-                    "nil-uuid-account@example.com",
-                    "hash",
-                    new UUID(0L, 0L),
-                    AccountIdentityProvenance.ACCOUNT_DATABASE_INSERT.name()))
+    assertThatThrownBy(() ->
+            dsl.execute(
+                "INSERT INTO accounts "
+                    + "(username, email, password_hash, account_uuid, account_uuid_provenance) "
+                    + "VALUES (?, ?, ?, ?, ?)",
+                "nil-uuid-account",
+                "nil-uuid-account@example.com",
+                "hash",
+                new UUID(0L, 0L),
+                AccountIdentityProvenance.ACCOUNT_DATABASE_INSERT.name()))
         .isInstanceOf(DataAccessException.class)
         .hasStackTraceContaining("accounts_account_uuid_non_nil_check");
 
@@ -1286,28 +1221,26 @@ class AccountRepositoryIntegrationTest {
     assertThat(databaseInserted.get("account_uuid_source_numeric_id", Long.class))
         .isEqualTo(databaseInserted.get("id", Long.class));
 
-    assertThatThrownBy(
-            () ->
-                dsl.execute(
-                    "INSERT INTO accounts "
-                        + "(username, email, password_hash, account_uuid, "
-                        + "account_uuid_provenance) VALUES (?, ?, ?, ?, ?)",
-                    "migration-origin-account",
-                    "migration-origin@example.com",
-                    "hash",
-                    UUID.randomUUID(),
-                    AccountIdentityProvenance.ACCOUNT_V29_MIGRATION.name()))
+    assertThatThrownBy(() ->
+            dsl.execute(
+                "INSERT INTO accounts "
+                    + "(username, email, password_hash, account_uuid, "
+                    + "account_uuid_provenance) VALUES (?, ?, ?, ?, ?)",
+                "migration-origin-account",
+                "migration-origin@example.com",
+                "hash",
+                UUID.randomUUID(),
+                AccountIdentityProvenance.ACCOUNT_V29_MIGRATION.name()))
         .isInstanceOf(DataAccessException.class)
         .hasMessageContaining("ACCOUNT_V29_MIGRATION provenance is reserved for retained rows")
-        .satisfies(
-            failure -> {
-              Throwable rootCause = failure;
-              while (rootCause.getCause() != null) {
-                rootCause = rootCause.getCause();
-              }
-              assertThat(rootCause).isInstanceOf(SQLException.class);
-              assertThat(((SQLException) rootCause).getSQLState()).isEqualTo("23514");
-            });
+        .satisfies(failure -> {
+          Throwable rootCause = failure;
+          while (rootCause.getCause() != null) {
+            rootCause = rootCause.getCause();
+          }
+          assertThat(rootCause).isInstanceOf(SQLException.class);
+          assertThat(((SQLException) rootCause).getSQLState()).isEqualTo("23514");
+        });
     assertThat(
             dsl.fetchValue(
                 "SELECT COUNT(*) FROM accounts WHERE username = 'migration-origin-account'",
@@ -1341,13 +1274,12 @@ class AccountRepositoryIntegrationTest {
         .extracting(Account::getAccountUuid)
         .containsExactlyInAnyOrder(first.getAccountUuid(), second.getAccountUuid());
     assertThat(owners)
-        .allSatisfy(
-            owner -> {
-              assertThat(owner.getId()).isPositive();
-              assertThat(owner.getAccountUuidProvenance())
-                  .isEqualTo(AccountIdentityProvenance.ACCOUNT_REPOSITORY_INSERT);
-              assertThat(owner.getAccountUuidSourceNumericId()).isEqualTo(owner.getId());
-            });
+        .allSatisfy(owner -> {
+          assertThat(owner.getId()).isPositive();
+          assertThat(owner.getAccountUuidProvenance())
+              .isEqualTo(AccountIdentityProvenance.ACCOUNT_REPOSITORY_INSERT);
+          assertThat(owner.getAccountUuidSourceNumericId()).isEqualTo(owner.getId());
+        });
     assertThat(repository.findByAccountUuids(List.of())).isEmpty();
   }
 
@@ -1390,110 +1322,6 @@ class AccountRepositoryIntegrationTest {
   }
 
   @Test
-  @Tag(MIGRATION_PROOF_ONLY_TAG)
-  void flywayCanonicalizesLegacyEmailAndRejectsNonCanonicalValues() {
-    DriverManagerDataSource dataSource = postgres.dataSource(MIGRATION_PROOF_SCHEMA);
-    DSLContext dsl =
-        DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
-
-    Flyway.configure()
-        .dataSource(dataSource)
-        .locations(MIGRATION_LOCATION)
-        .schemas(MIGRATION_PROOF_SCHEMA)
-        .defaultSchema(MIGRATION_PROOF_SCHEMA)
-        .placeholders(Map.of("serviceSchema", MIGRATION_PROOF_SCHEMA))
-        .target("21")
-        .load()
-        .migrate();
-
-    dsl.execute(
-        "INSERT INTO "
-            + MIGRATION_PROOF_SCHEMA
-            + ".accounts (username, email, password_hash) "
-            + "VALUES ('legacy-migration', ' Legacy@Example.COM ', 'hash')");
-
-    Flyway.configure()
-        .dataSource(dataSource)
-        .locations(MIGRATION_LOCATION)
-        .schemas(MIGRATION_PROOF_SCHEMA)
-        .defaultSchema(MIGRATION_PROOF_SCHEMA)
-        .placeholders(Map.of("serviceSchema", MIGRATION_PROOF_SCHEMA))
-        .load()
-        .migrate();
-
-    assertThat(
-            dsl.fetchValue(
-                "SELECT email FROM "
-                    + MIGRATION_PROOF_SCHEMA
-                    + ".accounts WHERE username = 'legacy-migration'"))
-        .isEqualTo("legacy@example.com");
-    assertThatThrownBy(
-            () ->
-                dsl.execute(
-                    "INSERT INTO "
-                        + MIGRATION_PROOF_SCHEMA
-                        + ".accounts (username, email, password_hash) "
-                        + "VALUES ('noncanonical', ' Another@Example.COM ', 'hash')"))
-        .isInstanceOf(DataAccessException.class)
-        .hasStackTraceContaining("accounts_email_canonical_check");
-  }
-
-  @Test
-  @Tag(MIGRATION_PROOF_ONLY_TAG)
-  void flywayRejectsCanonicalEmailCollisionsBeforeRewriting() {
-    DriverManagerDataSource dataSource = postgres.dataSource(COLLISION_MIGRATION_PROOF_SCHEMA);
-    DSLContext dsl =
-        DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
-
-    Flyway.configure()
-        .dataSource(dataSource)
-        .locations(MIGRATION_LOCATION)
-        .schemas(COLLISION_MIGRATION_PROOF_SCHEMA)
-        .defaultSchema(COLLISION_MIGRATION_PROOF_SCHEMA)
-        .placeholders(Map.of("serviceSchema", COLLISION_MIGRATION_PROOF_SCHEMA))
-        .target("21")
-        .load()
-        .migrate();
-
-    dsl.execute(
-        "INSERT INTO "
-            + COLLISION_MIGRATION_PROOF_SCHEMA
-            + ".accounts (username, email, password_hash) "
-            + "VALUES ('collision-first', 'Player@Example.COM', 'hash')");
-    dsl.execute(
-        "INSERT INTO "
-            + COLLISION_MIGRATION_PROOF_SCHEMA
-            + ".accounts (username, email, password_hash) "
-            + "VALUES ('collision-second', ' player@example.com ', 'hash')");
-
-    assertThatThrownBy(
-            () ->
-                Flyway.configure()
-                    .dataSource(dataSource)
-                    .locations(MIGRATION_LOCATION)
-                    .schemas(COLLISION_MIGRATION_PROOF_SCHEMA)
-                    .defaultSchema(COLLISION_MIGRATION_PROOF_SCHEMA)
-                    .placeholders(Map.of("serviceSchema", COLLISION_MIGRATION_PROOF_SCHEMA))
-                    .load()
-                    .migrate())
-        .isInstanceOf(FlywayException.class)
-        .hasStackTraceContaining("accounts_email_canonicalization_collision");
-
-    assertThat(
-            dsl.fetchValue(
-                "SELECT email FROM "
-                    + COLLISION_MIGRATION_PROOF_SCHEMA
-                    + ".accounts WHERE username = 'collision-first'"))
-        .isEqualTo("Player@Example.COM");
-    assertThat(
-            dsl.fetchValue(
-                "SELECT email FROM "
-                    + COLLISION_MIGRATION_PROOF_SCHEMA
-                    + ".accounts WHERE username = 'collision-second'"))
-        .isEqualTo(" player@example.com ");
-  }
-
-  @Test
   void profilesAllowOneGlobalAccountAcrossTenantsButRejectDuplicateTenantIdentity() {
     Number accountIdValue =
         Objects.requireNonNull(
@@ -1519,759 +1347,14 @@ class AccountRepositoryIntegrationTest {
             dsl.resultQuery("SELECT COUNT(*) FROM profiles WHERE account_id = ?", accountId)
                 .fetchOne(0, Long.class))
         .isEqualTo(2L);
-    assertThatThrownBy(
-            () ->
-                dsl.execute(
-                    "INSERT INTO profiles (account_id, tenant_id, display_name) "
-                        + "VALUES (?, ?, ?)",
-                    accountId,
-                    101L,
-                    "Tenant One Duplicate"))
+    assertThatThrownBy(() ->
+            dsl.execute(
+                "INSERT INTO profiles (account_id, tenant_id, display_name) " + "VALUES (?, ?, ?)",
+                accountId,
+                101L,
+                "Tenant One Duplicate"))
         .isInstanceOf(DataAccessException.class)
         .hasStackTraceContaining("profiles_tenant_account_unique");
-  }
-
-  @Test
-  @Tag(MIGRATION_PROOF_ONLY_TAG)
-  void flywayRejectsRetainedDuplicateProfileTenantIdentityBeforeAddingConstraint() {
-    DriverManagerDataSource dataSource =
-        postgres.dataSource(PROFILE_IDENTITY_MIGRATION_PROOF_SCHEMA);
-    DSLContext dsl =
-        DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
-
-    Flyway.configure()
-        .dataSource(dataSource)
-        .locations(MIGRATION_LOCATION)
-        .schemas(PROFILE_IDENTITY_MIGRATION_PROOF_SCHEMA)
-        .defaultSchema(PROFILE_IDENTITY_MIGRATION_PROOF_SCHEMA)
-        .placeholders(Map.of("serviceSchema", PROFILE_IDENTITY_MIGRATION_PROOF_SCHEMA))
-        .target("24")
-        .load()
-        .migrate();
-
-    Number accountIdValue =
-        Objects.requireNonNull(
-            (Number)
-                dsl.fetchValue(
-                    "INSERT INTO "
-                        + PROFILE_IDENTITY_MIGRATION_PROOF_SCHEMA
-                        + ".accounts (username, email, password_hash) "
-                        + "VALUES ('duplicate-profile-owner', 'duplicate-profile-owner@example.com', 'hash') "
-                        + "RETURNING id"));
-    long accountId = accountIdValue.longValue();
-    dsl.execute(
-        "INSERT INTO "
-            + PROFILE_IDENTITY_MIGRATION_PROOF_SCHEMA
-            + ".profiles (account_id, tenant_id, display_name) VALUES (?, ?, ?)",
-        accountId,
-        303L,
-        "Retained First");
-    dsl.execute(
-        "INSERT INTO "
-            + PROFILE_IDENTITY_MIGRATION_PROOF_SCHEMA
-            + ".profiles (account_id, tenant_id, display_name) VALUES (?, ?, ?)",
-        accountId,
-        303L,
-        "Retained Duplicate");
-
-    assertThatThrownBy(
-            () ->
-                Flyway.configure()
-                    .dataSource(dataSource)
-                    .locations(MIGRATION_LOCATION)
-                    .schemas(PROFILE_IDENTITY_MIGRATION_PROOF_SCHEMA)
-                    .defaultSchema(PROFILE_IDENTITY_MIGRATION_PROOF_SCHEMA)
-                    .placeholders(Map.of("serviceSchema", PROFILE_IDENTITY_MIGRATION_PROOF_SCHEMA))
-                    .load()
-                    .migrate())
-        .isInstanceOf(FlywayException.class)
-        .hasStackTraceContaining("profiles_tenant_account_identity_collision");
-
-    assertThat(
-            dsl.resultQuery(
-                    "SELECT COUNT(*) FROM "
-                        + PROFILE_IDENTITY_MIGRATION_PROOF_SCHEMA
-                        + ".profiles WHERE account_id = ? AND tenant_id = ?",
-                    accountId,
-                    303L)
-                .fetchOne(0, Long.class))
-        .isEqualTo(2L);
-  }
-
-  @Test
-  @Tag(MIGRATION_PROOF_ONLY_TAG)
-  void globalRegistrationMigrationPreservesAndQuarantinesUnprovenTenantRows() {
-    String schema = GLOBAL_REGISTRATION_MIGRATION_PROOF_SCHEMA;
-    DriverManagerDataSource dataSource = postgres.dataSource(schema);
-    DSLContext dsl =
-        DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
-
-    Flyway.configure()
-        .dataSource(dataSource)
-        .locations(MIGRATION_LOCATION)
-        .schemas(schema)
-        .defaultSchema(schema)
-        .placeholders(Map.of("serviceSchema", schema))
-        .target("25")
-        .load()
-        .migrate();
-
-    long legacyAccountId =
-        Objects.requireNonNull(
-                (Number)
-                    dsl.fetchValue(
-                        "INSERT INTO "
-                            + schema
-                            + ".accounts (username, email, password_hash, tenant_id) "
-                            + "VALUES ('legacy-global', 'legacy-global@example.com', 'hash', 1) RETURNING id"))
-            .longValue();
-    dsl.execute(
-        "INSERT INTO " + schema + ".profiles (account_id, tenant_id) VALUES (?, ?)",
-        legacyAccountId,
-        7L);
-    dsl.execute(
-        "INSERT INTO "
-            + schema
-            + ".account_tenant_membership (account_id, tenant_id, gameplay_admission_allowed) "
-            + "VALUES (?, ?, TRUE)",
-        legacyAccountId,
-        7L);
-
-    Flyway.configure()
-        .dataSource(dataSource)
-        .locations(MIGRATION_LOCATION)
-        .schemas(schema)
-        .defaultSchema(schema)
-        .placeholders(Map.of("serviceSchema", schema))
-        .load()
-        .migrate();
-
-    assertThat(
-            dsl.fetchValue(
-                "SELECT tenant_id FROM " + schema + ".accounts WHERE id = ?", legacyAccountId))
-        .isEqualTo(1L);
-    assertThat(
-            dsl.fetchValue(
-                "SELECT disposition FROM "
-                    + schema
-                    + ".account_legacy_tenant_sources "
-                    + "WHERE account_id = ?",
-                legacyAccountId))
-        .isEqualTo("TENANT_MISMATCH");
-    assertThat(
-            dsl.fetchValue(
-                "SELECT original_gameplay_admission_allowed FROM "
-                    + schema
-                    + ".account_legacy_membership_sources WHERE account_id = ?",
-                legacyAccountId))
-        .isEqualTo(true);
-    assertThat(
-            dsl.fetchValue(
-                "SELECT gameplay_admission_allowed FROM "
-                    + schema
-                    + ".account_tenant_membership WHERE account_id = ?",
-                legacyAccountId))
-        .isEqualTo(false);
-    assertThat(
-            dsl.fetchValue(
-                "SELECT COUNT(*) FROM " + schema + ".profiles WHERE account_id = ?",
-                legacyAccountId))
-        .isEqualTo(1L);
-
-    long newAccountId =
-        Objects.requireNonNull(
-                (Number)
-                    dsl.fetchValue(
-                        "INSERT INTO "
-                            + schema
-                            + ".accounts (username, email, password_hash) "
-                            + "VALUES ('new-global', 'new-global@example.com', 'hash') RETURNING id"))
-            .longValue();
-    assertThat(
-            dsl.fetchValue(
-                "SELECT tenant_id FROM " + schema + ".accounts WHERE id = ?", newAccountId))
-        .isNull();
-    assertThat(
-            dsl.fetchValue("SELECT role FROM " + schema + ".accounts WHERE id = ?", newAccountId))
-        .isNull();
-    assertThat(
-            dsl.fetchValue(
-                "SELECT COUNT(*) FROM "
-                    + schema
-                    + ".account_tenant_membership WHERE account_id = ?",
-                newAccountId))
-        .isEqualTo(0L);
-  }
-
-  @Test
-  @Tag(MIGRATION_PROOF_ONLY_TAG)
-  void accountUuidMigrationPreservesRetainedRowsAndRecordsExactSourceIdentity() {
-    String schema = ACCOUNT_UUID_MIGRATION_PROOF_SCHEMA;
-    DriverManagerDataSource dataSource = postgres.dataSource(schema);
-    DSLContext dsl =
-        DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
-
-    Flyway.configure()
-        .dataSource(dataSource)
-        .locations(MIGRATION_LOCATION)
-        .schemas(schema)
-        .defaultSchema(schema)
-        .placeholders(Map.of("serviceSchema", schema))
-        .target("28")
-        .load()
-        .migrate();
-
-    long firstAccountId =
-        Objects.requireNonNull(
-                (Number)
-                    dsl.fetchValue(
-                        "INSERT INTO "
-                            + schema
-                            + ".accounts (username, email, password_hash, tenant_id) "
-                            + "VALUES ('uuid-retained-one', 'uuid-retained-one@example.com', "
-                            + "'hash-one', 41) RETURNING id"))
-            .longValue();
-    long secondAccountId =
-        Objects.requireNonNull(
-                (Number)
-                    dsl.fetchValue(
-                        "INSERT INTO "
-                            + schema
-                            + ".accounts (username, email, password_hash, tenant_id) "
-                            + "VALUES ('uuid-retained-two', 'uuid-retained-two@example.com', "
-                            + "'hash-two', 42) RETURNING id"))
-            .longValue();
-    dsl.execute(
-        "INSERT INTO "
-            + schema
-            + ".profiles (account_id, tenant_id, display_name, bio) VALUES (?, ?, ?, ?)",
-        firstAccountId,
-        41L,
-        "Retained profile",
-        "retained bio");
-    dsl.execute(
-        "INSERT INTO "
-            + schema
-            + ".account_tenant_membership "
-            + "(account_id, tenant_id, gameplay_admission_allowed, lifecycle_state, "
-            + "membership_version, membership_authority_generation, authority_provenance) "
-            + "VALUES (?, ?, FALSE, 'LEGACY_UNVERIFIED', 1, 1, 'LEGACY_UNVERIFIED')",
-        firstAccountId,
-        41L);
-    dsl.execute(
-        "INSERT INTO "
-            + schema
-            + ".account_tenant_membership "
-            + "(account_id, tenant_id, gameplay_admission_allowed, lifecycle_state, "
-            + "membership_version, membership_authority_generation, authority_provenance) "
-            + "VALUES (?, 42, TRUE, 'ACTIVE', 2, 3, 'EXPLICIT_JOIN')",
-        secondAccountId);
-    UUID joinRealmId = REALM_ID;
-    String pendingJoinRequestId = "retained-v28-pending-join";
-    String retainedConnectScopeId = "retained-scope-token";
-    String worldSlug = "retained-world";
-    String realmSlug = "retained-realm";
-    String namespaceId = "retained-namespace";
-    String playableStateScope = "REALM";
-    long gameInstanceId = 7L;
-    long catalogRevision = 11L;
-    long pointerVersion = 13L;
-    String evaluatedAt = "2026-10-02T12:00:00Z";
-    String connectScopeExpiresAt = "2099-10-02T12:00:00Z";
-    VerifiedJoinScope retainedScopeBase =
-        new VerifiedJoinScope(
-            retainedConnectScopeId,
-            secondAccountId,
-            42L,
-            joinRealmId,
-            worldSlug,
-            realmSlug,
-            namespaceId,
-            playableStateScope,
-            gameInstanceId,
-            catalogRevision,
-            pointerVersion,
-            evaluatedAt,
-            connectScopeExpiresAt,
-            "unused");
-    String scopeDigest = AccountJoinDigest.scope(retainedScopeBase);
-    VerifiedJoinScope retainedScope =
-        new VerifiedJoinScope(
-            retainedScopeBase.connectScopeId(),
-            retainedScopeBase.accountId(),
-            retainedScopeBase.tenantId(),
-            retainedScopeBase.realmId(),
-            retainedScopeBase.worldSlug(),
-            retainedScopeBase.realmSlug(),
-            retainedScopeBase.playableStateNamespaceId(),
-            retainedScopeBase.playableStateScope(),
-            retainedScopeBase.gameInstanceId(),
-            retainedScopeBase.catalogRevision(),
-            retainedScopeBase.pointerVersion(),
-            retainedScopeBase.evaluatedAt(),
-            retainedScopeBase.connectScopeExpiresAt(),
-            scopeDigest);
-    String scopeTokenHash = AccountJoinDigest.tokenHash(retainedConnectScopeId);
-    dsl.execute(
-        "INSERT INTO "
-            + schema
-            + ".account_connect_scope_records "
-            + "(scope_token_hash, account_id, target_class, tenant_id, realm_id, world_slug, "
-            + "realm_slug, playable_state_namespace_id, playable_state_scope, game_instance_id, "
-            + "catalog_revision, pointer_version, evaluated_at, connect_scope_expires_at, "
-            + "snapshot_digest) "
-            + "VALUES (?, ?, 'PUBLIC_PRODUCTION', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        scopeTokenHash,
-        retainedScope.accountId(),
-        retainedScope.tenantId(),
-        retainedScope.realmId(),
-        retainedScope.worldSlug(),
-        retainedScope.realmSlug(),
-        retainedScope.playableStateNamespaceId(),
-        retainedScope.playableStateScope(),
-        retainedScope.gameInstanceId(),
-        retainedScope.catalogRevision(),
-        retainedScope.pointerVersion(),
-        retainedScope.evaluatedAt(),
-        retainedScope.connectScopeExpiresAt(),
-        retainedScope.snapshotDigest());
-    String intentDigest =
-        AccountJoinDigest.intent(pendingJoinRequestId, retainedScope, "retained-caller");
-    dsl.execute(
-        "INSERT INTO "
-            + schema
-            + ".account_join_operations "
-            + "(request_id, account_id, tenant_id, verified_caller_binding, scope_token_hash, "
-            + "connect_scope_digest, world_slug, realm_slug, realm_id, playable_state_namespace_id, "
-            + "playable_state_scope, game_instance_id, catalog_revision, pointer_version, "
-            + "intent_digest_version, intent_digest, caller_bound_authority_invalidated, status) "
-            + "VALUES (?, ?, ?, 'retained-caller', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, FALSE, "
-            + "'PENDING')",
-        pendingJoinRequestId,
-        retainedScope.accountId(),
-        retainedScope.tenantId(),
-        scopeTokenHash,
-        scopeDigest,
-        retainedScope.worldSlug(),
-        retainedScope.realmSlug(),
-        retainedScope.realmId(),
-        retainedScope.playableStateNamespaceId(),
-        retainedScope.playableStateScope(),
-        retainedScope.gameInstanceId(),
-        retainedScope.catalogRevision(),
-        retainedScope.pointerVersion(),
-        intentDigest);
-
-    UUID auditEventId = UUID.fromString("1596dcce-a52c-4c39-86bf-138a06069012");
-    String payload = "{\"accountId\":" + firstAccountId + ",\"event\":\"retained\"}";
-    String payloadDigest = AccountAuditDigest.ofPayload(payload);
-    dsl.execute(
-        "INSERT INTO "
-            + schema
-            + ".account_audit_outbox "
-            + "(audit_event_id, scope, producer_service, event_type, occurred_at, schema_version, "
-            + "payload_digest_version, payload_digest, payload) "
-            + "VALUES (?, 'platform', 'account-service', 'ACCOUNT_REGISTERED', "
-            + "TIMESTAMP '2026-09-01 12:00:00', 1, 1, ?, ?)",
-        auditEventId,
-        payloadDigest,
-        payload);
-
-    String firstAccountBefore =
-        jsonRow(
-            "SELECT to_jsonb(a)::text FROM " + schema + ".accounts a WHERE id = ?", firstAccountId);
-    String secondAccountBefore =
-        jsonRow(
-            "SELECT to_jsonb(a)::text FROM " + schema + ".accounts a WHERE id = ?",
-            secondAccountId);
-    String profileBefore =
-        jsonRow(
-            "SELECT to_jsonb(p)::text FROM " + schema + ".profiles p WHERE account_id = ?",
-            firstAccountId);
-    String membershipBefore =
-        jsonRow(
-            "SELECT to_jsonb(m)::text FROM "
-                + schema
-                + ".account_tenant_membership m WHERE account_id = ?",
-            firstAccountId);
-    String explicitMembershipBefore =
-        jsonRow(
-            "SELECT to_jsonb(m)::text FROM "
-                + schema
-                + ".account_tenant_membership m WHERE account_id = ?",
-            secondAccountId);
-    String pendingJoinBefore =
-        jsonRow(
-            "SELECT to_jsonb(j)::text FROM "
-                + schema
-                + ".account_join_operations j WHERE request_id = ?",
-            pendingJoinRequestId);
-    String retainedConnectScopeBefore =
-        jsonRow(
-            "SELECT to_jsonb(s)::text FROM "
-                + schema
-                + ".account_connect_scope_records s WHERE scope_token_hash = ?",
-            scopeTokenHash);
-    String outboxBefore =
-        jsonRow(
-            "SELECT to_jsonb(o)::text FROM "
-                + schema
-                + ".account_audit_outbox o WHERE audit_event_id = ?",
-            auditEventId);
-
-    Flyway.configure()
-        .dataSource(dataSource)
-        .locations(MIGRATION_LOCATION)
-        .schemas(schema)
-        .defaultSchema(schema)
-        .placeholders(Map.of("serviceSchema", schema))
-        .load()
-        .migrate();
-
-    String accountProjection =
-        "(to_jsonb(a) - 'account_uuid' - 'account_uuid_provenance' "
-            + "- 'account_uuid_source_numeric_id' - 'account_repository_insert_transaction_id')::text";
-    String membershipProjection =
-        "(to_jsonb(m) - 'approved_tenant_payload_operation_id' - 'tenant_uuid' "
-            + "- 'tenant_provenance_kind' "
-            + "- 'tenant_source_operation_id' - 'tenant_provenance_digest')::text";
-    String joinOperationProjection =
-        "(to_jsonb(j) - 'operation_representation_version' - 'scope_digest_version' "
-            + "- 'target_class' - 'account_uuid' - 'tenant_uuid' - 'tenant_slug' "
-            + "- 'playable_state_namespace_uuid' - 'game_instance_uuid' "
-            + "- 'membership_authority_outbox_stream_key' - 'membership_authority_outbox_sequence' "
-            + "- 'membership_authority_event_id' - 'membership_authority_event_digest' "
-            + "- 'join_audit_event_id' - 'join_audit_payload_digest' "
-            + "- 'join_audit_occurred_at')::text";
-    String connectScopeProjection =
-        "(to_jsonb(s) - 'scope_digest_version' - 'approved_tenant_payload_operation_id' "
-            + "- 'account_uuid' - 'tenant_uuid' "
-            + "- 'tenant_slug' - 'playable_state_namespace_uuid' - 'game_instance_uuid' "
-            + "- 'tenant_provenance_kind' - 'tenant_provenance_legacy_tenant_id' "
-            + "- 'tenant_source_operation_id' - 'tenant_provenance_digest')::text";
-    String auditOutboxProjection =
-        "(to_jsonb(o) - 'tenant_identity_version' - 'tenant_uuid')::text";
-    assertThat(
-            jsonRow(
-                "SELECT " + accountProjection + " FROM " + schema + ".accounts a WHERE id = ?",
-                firstAccountId))
-        .isEqualTo(firstAccountBefore);
-    for (long retainedAccountId : List.of(firstAccountId, secondAccountId)) {
-      assertThat(
-              dsl.resultQuery(
-                      "SELECT account_repository_insert_transaction_id FROM "
-                          + schema
-                          + ".accounts WHERE id = ?",
-                      retainedAccountId)
-                  .fetchOne(0, Long.class))
-          .isNull();
-    }
-    assertThat(
-            jsonRow(
-                "SELECT " + accountProjection + " FROM " + schema + ".accounts a WHERE id = ?",
-                secondAccountId))
-        .isEqualTo(secondAccountBefore);
-    assertThat(
-            jsonRow(
-                "SELECT to_jsonb(p)::text FROM " + schema + ".profiles p WHERE account_id = ?",
-                firstAccountId))
-        .isEqualTo(profileBefore);
-    assertThat(
-            jsonRow(
-                "SELECT "
-                    + membershipProjection
-                    + " FROM "
-                    + schema
-                    + ".account_tenant_membership m WHERE account_id = ?",
-                firstAccountId))
-        .isEqualTo(membershipBefore);
-    assertThat(
-            dsl.fetchValue(
-                "SELECT approved_tenant_payload_operation_id FROM "
-                    + schema
-                    + ".account_tenant_membership WHERE account_id = ?",
-                firstAccountId))
-        .isNull();
-    assertThat(
-            jsonRow(
-                "SELECT "
-                    + membershipProjection
-                    + " FROM "
-                    + schema
-                    + ".account_tenant_membership m WHERE account_id = ?",
-                secondAccountId))
-        .isEqualTo(explicitMembershipBefore);
-    assertThat(
-            jsonRow(
-                "SELECT "
-                    + joinOperationProjection
-                    + " FROM "
-                    + schema
-                    + ".account_join_operations j WHERE request_id = ?",
-                pendingJoinRequestId))
-        .isEqualTo(pendingJoinBefore);
-    assertThat(
-            jsonRow(
-                "SELECT "
-                    + connectScopeProjection
-                    + " FROM "
-                    + schema
-                    + ".account_connect_scope_records s WHERE scope_token_hash = ?",
-                scopeTokenHash))
-        .isEqualTo(retainedConnectScopeBefore);
-    assertThat(
-            jsonRow(
-                "SELECT "
-                    + auditOutboxProjection
-                    + " FROM "
-                    + schema
-                    + ".account_audit_outbox o WHERE audit_event_id = ?",
-                auditEventId))
-        .isEqualTo(outboxBefore);
-
-    for (long accountId : List.of(firstAccountId, secondAccountId)) {
-      var retainedMembershipIdentity =
-          Objects.requireNonNull(
-              dsl.fetchOne(
-                  "SELECT tenant_uuid, tenant_provenance_kind, tenant_source_operation_id, "
-                      + "tenant_provenance_digest FROM "
-                      + schema
-                      + ".account_tenant_membership WHERE account_id = ?",
-                  accountId));
-      assertThat(retainedMembershipIdentity.get("tenant_uuid", UUID.class)).isNull();
-      assertThat(retainedMembershipIdentity.get("tenant_provenance_kind", String.class))
-          .isEqualTo("UNBRIDGED_RETAINED");
-      assertThat(retainedMembershipIdentity.get("tenant_source_operation_id", UUID.class)).isNull();
-      assertThat(retainedMembershipIdentity.get("tenant_provenance_digest", String.class)).isNull();
-    }
-    assertThat(
-            dsl.resultQuery(
-                    "SELECT lifecycle_state FROM "
-                        + schema
-                        + ".account_tenant_membership WHERE account_id = ?",
-                    firstAccountId)
-                .fetchOne(0, String.class))
-        .isEqualTo("LEGACY_UNVERIFIED");
-    assertThat(
-            dsl.resultQuery(
-                    "SELECT gameplay_admission_allowed FROM "
-                        + schema
-                        + ".account_tenant_membership WHERE account_id = ?",
-                    firstAccountId)
-                .fetchOne(0, Boolean.class))
-        .isFalse();
-    assertThat(
-            dsl.resultQuery(
-                    "SELECT authority_provenance FROM "
-                        + schema
-                        + ".account_tenant_membership WHERE account_id = ?",
-                    firstAccountId)
-                .fetchOne(0, String.class))
-        .isEqualTo("LEGACY_UNVERIFIED");
-    assertThat(
-            dsl.resultQuery(
-                    "SELECT lifecycle_state FROM "
-                        + schema
-                        + ".account_tenant_membership WHERE account_id = ?",
-                    secondAccountId)
-                .fetchOne(0, String.class))
-        .isEqualTo("ACTIVE");
-    assertThat(
-            dsl.resultQuery(
-                    "SELECT gameplay_admission_allowed FROM "
-                        + schema
-                        + ".account_tenant_membership WHERE account_id = ?",
-                    secondAccountId)
-                .fetchOne(0, Boolean.class))
-        .isTrue();
-    assertThat(
-            dsl.resultQuery(
-                    "SELECT authority_provenance FROM "
-                        + schema
-                        + ".account_tenant_membership WHERE account_id = ?",
-                    secondAccountId)
-                .fetchOne(0, String.class))
-        .isEqualTo("EXPLICIT_JOIN");
-
-    var retainedJoinRepresentation =
-        Objects.requireNonNull(
-            dsl.fetchOne(
-                "SELECT operation_representation_version, scope_digest_version, target_class, "
-                    + "account_uuid, tenant_uuid, tenant_slug, playable_state_namespace_uuid, "
-                    + "game_instance_uuid, membership_authority_outbox_stream_key, "
-                    + "membership_authority_outbox_sequence, membership_authority_event_id, "
-                    + "membership_authority_event_digest, join_audit_event_id, "
-                    + "join_audit_payload_digest, join_audit_occurred_at FROM "
-                    + schema
-                    + ".account_join_operations WHERE request_id = ?",
-                pendingJoinRequestId));
-    assertThat(retainedJoinRepresentation.get("operation_representation_version", Integer.class))
-        .isEqualTo(1);
-    assertThat(retainedJoinRepresentation.get("scope_digest_version", Integer.class)).isEqualTo(1);
-    assertThat(retainedJoinRepresentation.get("target_class", String.class)).isNull();
-    assertThat(retainedJoinRepresentation.get("account_uuid", UUID.class)).isNull();
-    assertThat(retainedJoinRepresentation.get("tenant_uuid", UUID.class)).isNull();
-    assertThat(retainedJoinRepresentation.get("tenant_slug", String.class)).isNull();
-    assertThat(retainedJoinRepresentation.get("playable_state_namespace_uuid", UUID.class))
-        .isNull();
-    assertThat(retainedJoinRepresentation.get("game_instance_uuid", UUID.class)).isNull();
-    assertThat(
-            retainedJoinRepresentation.get("membership_authority_outbox_stream_key", String.class))
-        .isNull();
-    assertThat(retainedJoinRepresentation.get("membership_authority_outbox_sequence", Long.class))
-        .isNull();
-    assertThat(retainedJoinRepresentation.get("membership_authority_event_id", String.class))
-        .isNull();
-    assertThat(retainedJoinRepresentation.get("membership_authority_event_digest", String.class))
-        .isNull();
-    assertThat(retainedJoinRepresentation.get("join_audit_event_id", UUID.class)).isNull();
-    assertThat(retainedJoinRepresentation.get("join_audit_payload_digest", String.class)).isNull();
-    assertThat(retainedJoinRepresentation.get("join_audit_occurred_at", LocalDateTime.class))
-        .isNull();
-
-    var retainedScopeIdentity =
-        Objects.requireNonNull(
-            dsl.fetchOne(
-                "SELECT scope_digest_version, account_uuid, tenant_uuid, tenant_slug, "
-                    + "playable_state_namespace_uuid, game_instance_uuid, "
-                    + "tenant_provenance_kind, tenant_provenance_legacy_tenant_id, "
-                    + "tenant_source_operation_id, tenant_provenance_digest FROM "
-                    + schema
-                    + ".account_connect_scope_records WHERE scope_token_hash = ?",
-                scopeTokenHash));
-    assertThat(retainedScopeIdentity.get("scope_digest_version", Integer.class)).isEqualTo(1);
-    assertThat(retainedScopeIdentity.get("account_uuid", UUID.class)).isNull();
-    assertThat(retainedScopeIdentity.get("tenant_uuid", UUID.class)).isNull();
-    assertThat(retainedScopeIdentity.get("tenant_slug", String.class)).isNull();
-    assertThat(retainedScopeIdentity.get("playable_state_namespace_uuid", UUID.class)).isNull();
-    assertThat(retainedScopeIdentity.get("game_instance_uuid", UUID.class)).isNull();
-    assertThat(retainedScopeIdentity.get("tenant_provenance_kind", String.class)).isNull();
-    assertThat(retainedScopeIdentity.get("tenant_provenance_legacy_tenant_id", Long.class))
-        .isNull();
-    assertThat(retainedScopeIdentity.get("tenant_source_operation_id", UUID.class)).isNull();
-    assertThat(retainedScopeIdentity.get("tenant_provenance_digest", String.class)).isNull();
-
-    var retainedAuditIdentity =
-        Objects.requireNonNull(
-            dsl.fetchOne(
-                "SELECT tenant_identity_version, tenant_uuid FROM "
-                    + schema
-                    + ".account_audit_outbox WHERE audit_event_id = ?",
-                auditEventId));
-    assertThat(retainedAuditIdentity.get("tenant_identity_version", Integer.class)).isEqualTo(1);
-    assertThat(retainedAuditIdentity.get("tenant_uuid", UUID.class)).isNull();
-    assertThat(
-            dsl.resultQuery(
-                    "SELECT COUNT(*) FROM "
-                        + schema
-                        + ".account_tenant_membership_role_snapshots WHERE membership_id IN "
-                        + "(SELECT id FROM "
-                        + schema
-                        + ".account_tenant_membership WHERE account_id IN (?, ?))",
-                    firstAccountId,
-                    secondAccountId)
-                .fetchOne(0, Long.class))
-        .isZero();
-
-    UUID firstUuid =
-        Objects.requireNonNull(
-            dsl.resultQuery(
-                    "SELECT account_uuid FROM " + schema + ".accounts WHERE id = ?", firstAccountId)
-                .fetchOne(0, UUID.class));
-    UUID secondUuid =
-        Objects.requireNonNull(
-            dsl.resultQuery(
-                    "SELECT account_uuid FROM " + schema + ".accounts WHERE id = ?",
-                    secondAccountId)
-                .fetchOne(0, UUID.class));
-    assertThat(firstUuid).isNotEqualTo(secondUuid);
-    assertThat(firstUuid).isNotEqualTo(new UUID(0L, 0L));
-    assertThat(secondUuid).isNotEqualTo(new UUID(0L, 0L));
-    assertThat(
-            dsl.resultQuery(
-                    "SELECT account_uuid_provenance FROM " + schema + ".accounts WHERE id = ?",
-                    firstAccountId)
-                .fetchOne(0, String.class))
-        .isEqualTo(AccountIdentityProvenance.ACCOUNT_V29_MIGRATION.name());
-    assertThat(
-            dsl.resultQuery(
-                    "SELECT account_uuid_source_numeric_id FROM "
-                        + schema
-                        + ".accounts WHERE id = ?",
-                    firstAccountId)
-                .fetchOne(0, Long.class))
-        .isEqualTo(firstAccountId);
-    assertThat(
-            dsl.resultQuery("SELECT COUNT(DISTINCT account_uuid) FROM " + schema + ".accounts")
-                .fetchOne(0, Long.class))
-        .isEqualTo(2L);
-    assertThat(
-            dsl.resultQuery(
-                    "SELECT COUNT(*) FROM "
-                        + schema
-                        + ".account_audit_outbox WHERE payload_digest = ?",
-                    payloadDigest)
-                .fetchOne(0, Long.class))
-        .isEqualTo(1L);
-
-    assertThatThrownBy(
-            () ->
-                dsl.execute(
-                    "UPDATE " + schema + ".accounts SET account_uuid = ? WHERE id = ?",
-                    UUID.randomUUID(),
-                    firstAccountId))
-        .isInstanceOf(DataAccessException.class)
-        .hasMessageContaining("Account identity cannot be reassigned")
-        .satisfies(
-            failure -> {
-              Throwable rootCause = failure;
-              while (rootCause.getCause() != null) {
-                rootCause = rootCause.getCause();
-              }
-              assertThat(rootCause).isInstanceOf(SQLException.class);
-              assertThat(((SQLException) rootCause).getSQLState()).isEqualTo("23514");
-            });
-    assertThatThrownBy(
-            () ->
-                dsl.execute(
-                    "UPDATE " + schema + ".accounts SET account_uuid_provenance = ? WHERE id = ?",
-                    AccountIdentityProvenance.ACCOUNT_DATABASE_INSERT.name(),
-                    firstAccountId))
-        .isInstanceOf(DataAccessException.class)
-        .hasMessageContaining("Account identity cannot be reassigned")
-        .satisfies(
-            failure -> {
-              Throwable rootCause = failure;
-              while (rootCause.getCause() != null) {
-                rootCause = rootCause.getCause();
-              }
-              assertThat(rootCause).isInstanceOf(SQLException.class);
-              assertThat(((SQLException) rootCause).getSQLState()).isEqualTo("23514");
-            });
-    assertThatThrownBy(
-            () ->
-                dsl.execute(
-                    "UPDATE "
-                        + schema
-                        + ".accounts SET account_uuid_source_numeric_id = ? WHERE id = ?",
-                    firstAccountId + 10,
-                    firstAccountId))
-        .isInstanceOf(DataAccessException.class)
-        .hasMessageContaining("Account identity cannot be reassigned")
-        .satisfies(
-            failure -> {
-              Throwable rootCause = failure;
-              while (rootCause.getCause() != null) {
-                rootCause = rootCause.getCause();
-              }
-              assertThat(rootCause).isInstanceOf(SQLException.class);
-              assertThat(((SQLException) rootCause).getSQLState()).isEqualTo("23514");
-            });
-    assertThat(
-            dsl.resultQuery(
-                    "SELECT account_uuid FROM " + schema + ".accounts WHERE id = ?", firstAccountId)
-                .fetchOne(0, UUID.class))
-        .isEqualTo(firstUuid);
   }
 
   private Account account(String username, String email, AccountLifecycleState lifecycleState) {

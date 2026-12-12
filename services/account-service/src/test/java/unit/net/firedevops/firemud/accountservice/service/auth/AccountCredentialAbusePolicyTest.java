@@ -36,16 +36,76 @@ class AccountCredentialAbusePolicyTest {
 
   @Test
   void validatesResourceEnvelopeInsteadOfTreatingLimitFieldsAsAuthority() {
-    assertThat(fixture(rules()).maximumKeys()).isEqualTo(18);
-    assertThatThrownBy(() -> fixture(rules(), 8, 18_431, 1_024))
+    assertThat(fixture(rules()).maximumKeys()).isEqualTo(8);
+    assertThatThrownBy(() -> fixture(rules(), 8, 8_191, 1_024))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                fixture(
-                    rules(), AccountCredentialAbusePolicy.MAX_EXACT_REDIS_INTEGER, 65_536, 1_024))
+    assertThatThrownBy(() ->
+            fixture(rules(), AccountCredentialAbusePolicy.MAX_EXACT_REDIS_INTEGER, 65_536, 1_024))
         .isInstanceOf(IllegalArgumentException.class);
     assertThat(fixture(rules()).toString())
         .isEqualTo("AccountCredentialAbusePolicy[explicit,non-authorizing]");
+  }
+
+  @Test
+  void appliesOneLiveKeyCeilingAcrossAllRetainedWindows() {
+    var original = fixture(rules(), 1_000, 32L << 20, 1_024);
+    var policy =
+        withTiming(
+            original,
+            original.validFrom(),
+            original.validUntil(),
+            original.window(),
+            original.window().multipliedBy(60),
+            60,
+            original.decisionTimeout(),
+            original.maximumSignalSkew(),
+            original.maximumRetry(),
+            original.unavailableRetry());
+    assertThat(policy.maximumKeys()).isEqualTo(1_000);
+    assertThat(policy.maximumLiveWindows()).isEqualTo(60);
+  }
+
+  @Test
+  void requiresEnoughStandaloneKeySlotsForOneAdmission() {
+    assertThatThrownBy(() -> fixture(rules(), 2, 65_536, 1_024))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThat(fixture(rules(), 3, 65_536, 1_024).maximumActiveSubjects()).isEqualTo(3);
+  }
+
+  @Test
+  void rejectsSkewThatCannotBeMeasuredInMonotonicNanoseconds() {
+    var p = fixture(rules());
+    var largestWholeMillisecond = Duration.ofMillis(Duration.ofNanos(Long.MAX_VALUE).toMillis());
+    var overNanoBound = largestWholeMillisecond.plusMillis(1);
+    var largeWindow = overNanoBound.plusSeconds(1);
+    assertThat(
+            withTiming(
+                    p,
+                    START,
+                    p.validUntil(),
+                    largeWindow,
+                    largeWindow,
+                    1,
+                    largestWholeMillisecond,
+                    largestWholeMillisecond,
+                    p.maximumRetry(),
+                    p.unavailableRetry())
+                .maximumSignalSkew())
+        .isEqualTo(largestWholeMillisecond);
+    assertThatThrownBy(() ->
+            withTiming(
+                p,
+                START,
+                p.validUntil(),
+                largeWindow,
+                largeWindow,
+                1,
+                p.decisionTimeout(),
+                overNanoBound,
+                p.maximumRetry(),
+                p.unavailableRetry()))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Invalid explicit credential-abuse policy");
   }
 
   @Test
@@ -57,12 +117,11 @@ class AccountCredentialAbusePolicyTest {
         .isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> fixture(List.of(new Rule(1_001, 1, 1, Duration.ofSeconds(1)))))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                fixture(
-                    List.of(
-                        new Rule(1, 1, 1, Duration.ofSeconds(5)),
-                        new Rule(2, 2, 2, Duration.ofSeconds(1)))))
+    assertThatThrownBy(() ->
+            fixture(
+                List.of(
+                    new Rule(1, 1, 1, Duration.ofSeconds(5)),
+                    new Rule(2, 2, 2, Duration.ofSeconds(1)))))
         .isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> fixture(List.of())).isInstanceOf(IllegalArgumentException.class);
   }
@@ -94,49 +153,46 @@ class AccountCredentialAbusePolicyTest {
     var p = fixture(rules());
     for (Instant invalid :
         List.of(Instant.MIN, Instant.MAX, START.plusNanos(1), Instant.ofEpochMilli(-1))) {
-      assertThatThrownBy(
-              () ->
-                  withTiming(
-                      p,
-                      invalid,
-                      p.validUntil(),
-                      p.window(),
-                      p.timeToLive(),
-                      2,
-                      p.decisionTimeout(),
-                      p.maximumSignalSkew(),
-                      p.maximumRetry(),
-                      p.unavailableRetry()))
+      assertThatThrownBy(() ->
+              withTiming(
+                  p,
+                  invalid,
+                  p.validUntil(),
+                  p.window(),
+                  p.timeToLive(),
+                  2,
+                  p.decisionTimeout(),
+                  p.maximumSignalSkew(),
+                  p.maximumRetry(),
+                  p.unavailableRetry()))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessage("Invalid explicit credential-abuse policy");
     }
-    assertThatThrownBy(
-            () ->
-                withTiming(
-                    p,
-                    null,
-                    p.validUntil(),
-                    p.window(),
-                    p.timeToLive(),
-                    2,
-                    p.decisionTimeout(),
-                    p.maximumSignalSkew(),
-                    p.maximumRetry(),
-                    p.unavailableRetry()))
+    assertThatThrownBy(() ->
+            withTiming(
+                p,
+                null,
+                p.validUntil(),
+                p.window(),
+                p.timeToLive(),
+                2,
+                p.decisionTimeout(),
+                p.maximumSignalSkew(),
+                p.maximumRetry(),
+                p.unavailableRetry()))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                withTiming(
-                    p,
-                    START,
-                    START,
-                    p.window(),
-                    p.timeToLive(),
-                    2,
-                    p.decisionTimeout(),
-                    p.maximumSignalSkew(),
-                    p.maximumRetry(),
-                    p.unavailableRetry()))
+    assertThatThrownBy(() ->
+            withTiming(
+                p,
+                START,
+                START,
+                p.window(),
+                p.timeToLive(),
+                2,
+                p.decisionTimeout(),
+                p.maximumSignalSkew(),
+                p.maximumRetry(),
+                p.unavailableRetry()))
         .isInstanceOf(IllegalArgumentException.class);
   }
 
@@ -150,142 +206,133 @@ class AccountCredentialAbusePolicyTest {
             Duration.ofNanos(1),
             Duration.ofSeconds(Long.MAX_VALUE),
             Duration.ofMillis(AccountCredentialAbusePolicy.MAX_EXACT_REDIS_INTEGER + 1))) {
-      assertThatThrownBy(
-              () ->
-                  withTiming(
-                      p,
-                      START,
-                      p.validUntil(),
-                      invalid,
-                      p.timeToLive(),
-                      2,
-                      p.decisionTimeout(),
-                      p.maximumSignalSkew(),
-                      p.maximumRetry(),
-                      p.unavailableRetry()))
+      assertThatThrownBy(() ->
+              withTiming(
+                  p,
+                  START,
+                  p.validUntil(),
+                  invalid,
+                  p.timeToLive(),
+                  2,
+                  p.decisionTimeout(),
+                  p.maximumSignalSkew(),
+                  p.maximumRetry(),
+                  p.unavailableRetry()))
           .isInstanceOf(IllegalArgumentException.class);
     }
-    assertThatThrownBy(
-            () ->
-                withTiming(
-                    p,
-                    START,
-                    p.validUntil(),
-                    null,
-                    p.timeToLive(),
-                    2,
-                    p.decisionTimeout(),
-                    p.maximumSignalSkew(),
-                    p.maximumRetry(),
-                    p.unavailableRetry()))
+    assertThatThrownBy(() ->
+            withTiming(
+                p,
+                START,
+                p.validUntil(),
+                null,
+                p.timeToLive(),
+                2,
+                p.decisionTimeout(),
+                p.maximumSignalSkew(),
+                p.maximumRetry(),
+                p.unavailableRetry()))
         .isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test
   void requiresFiniteLiveWindowsAndSignalAndRetryTimingRelationships() {
     var p = fixture(rules());
-    assertThatThrownBy(
-            () ->
-                withTiming(
-                    p,
-                    START,
-                    p.validUntil(),
-                    p.window(),
-                    p.timeToLive(),
-                    1,
-                    p.decisionTimeout(),
-                    p.maximumSignalSkew(),
-                    p.maximumRetry(),
-                    p.unavailableRetry()))
+    assertThatThrownBy(() ->
+            withTiming(
+                p,
+                START,
+                p.validUntil(),
+                p.window(),
+                p.timeToLive(),
+                1,
+                p.decisionTimeout(),
+                p.maximumSignalSkew(),
+                p.maximumRetry(),
+                p.unavailableRetry()))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                withTiming(
-                    p,
-                    START,
-                    p.validUntil(),
-                    p.window(),
-                    Duration.ofSeconds(59),
-                    2,
-                    p.decisionTimeout(),
-                    p.maximumSignalSkew(),
-                    p.maximumRetry(),
-                    p.unavailableRetry()))
+    assertThatThrownBy(() ->
+            withTiming(
+                p,
+                START,
+                p.validUntil(),
+                p.window(),
+                Duration.ofSeconds(59),
+                2,
+                p.decisionTimeout(),
+                p.maximumSignalSkew(),
+                p.maximumRetry(),
+                p.unavailableRetry()))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                withTiming(
-                    p,
-                    START,
-                    p.validUntil(),
-                    p.window(),
-                    p.timeToLive(),
-                    2,
-                    Duration.ofMillis(201),
-                    p.maximumSignalSkew(),
-                    p.maximumRetry(),
-                    p.unavailableRetry()))
+    assertThatThrownBy(() ->
+            withTiming(
+                p,
+                START,
+                p.validUntil(),
+                p.window(),
+                p.timeToLive(),
+                2,
+                Duration.ofMillis(201),
+                p.maximumSignalSkew(),
+                p.maximumRetry(),
+                p.unavailableRetry()))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                withTiming(
-                    p,
-                    START,
-                    p.validUntil(),
-                    p.window(),
-                    p.timeToLive(),
-                    2,
-                    p.decisionTimeout(),
-                    p.window(),
-                    p.maximumRetry(),
-                    p.unavailableRetry()))
+    assertThatThrownBy(() ->
+            withTiming(
+                p,
+                START,
+                p.validUntil(),
+                p.window(),
+                p.timeToLive(),
+                2,
+                p.decisionTimeout(),
+                p.window(),
+                p.maximumRetry(),
+                p.unavailableRetry()))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                withTiming(
-                    p,
-                    START,
-                    p.validUntil(),
-                    p.window(),
-                    p.timeToLive(),
-                    2,
-                    p.decisionTimeout(),
-                    p.maximumSignalSkew(),
-                    Duration.ofSeconds(121),
-                    p.unavailableRetry()))
+    assertThatThrownBy(() ->
+            withTiming(
+                p,
+                START,
+                p.validUntil(),
+                p.window(),
+                p.timeToLive(),
+                2,
+                p.decisionTimeout(),
+                p.maximumSignalSkew(),
+                Duration.ofSeconds(121),
+                p.unavailableRetry()))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                withTiming(
-                    p,
-                    START,
-                    p.validUntil(),
-                    p.window(),
-                    p.timeToLive(),
-                    2,
-                    p.decisionTimeout(),
-                    p.maximumSignalSkew(),
-                    p.maximumRetry(),
-                    Duration.ofSeconds(11)))
+    assertThatThrownBy(() ->
+            withTiming(
+                p,
+                START,
+                p.validUntil(),
+                p.window(),
+                p.timeToLive(),
+                2,
+                p.decisionTimeout(),
+                p.maximumSignalSkew(),
+                p.maximumRetry(),
+                Duration.ofSeconds(11)))
         .isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test
   void roundsUpDeclaredLiveWindowsAndRejectsNullRulesAndUnboundedSignals() {
     var p = fixture(rules());
-    assertThatThrownBy(
-            () ->
-                withTiming(
-                    p,
-                    START,
-                    p.validUntil(),
-                    p.window(),
-                    Duration.ofMillis(120_001),
-                    2,
-                    p.decisionTimeout(),
-                    p.maximumSignalSkew(),
-                    p.maximumRetry(),
-                    p.unavailableRetry()))
+    assertThatThrownBy(() ->
+            withTiming(
+                p,
+                START,
+                p.validUntil(),
+                p.window(),
+                Duration.ofMillis(120_001),
+                2,
+                p.decisionTimeout(),
+                p.maximumSignalSkew(),
+                p.maximumRetry(),
+                p.unavailableRetry()))
         .isInstanceOf(IllegalArgumentException.class);
     assertThat(
             withTiming(
@@ -300,7 +347,7 @@ class AccountCredentialAbusePolicyTest {
                     p.maximumRetry(),
                     p.unavailableRetry())
                 .maximumKeys())
-        .isEqualTo(27);
+        .isEqualTo(p.maximumKeys());
     var nullRule = new ArrayList<Rule>();
     nullRule.add(null);
     assertThatThrownBy(() -> fixture(nullRule))

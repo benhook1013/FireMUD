@@ -205,19 +205,76 @@ class CanonicalInitialPlayerLocationClientTest {
         .hasMessageContaining("incomplete or stale");
   }
 
+  // A longer caller deadline (60 s) cannot extend the RPC past the client's 20-second cap, and a
+  // shorter one (5 s) is kept exactly. 0 means no caller deadline.
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(longs = {0L, 60L, 5L})
+  void regionReadAppliesTheEffectiveDeadlineOnTheActualCall(long callerDeadlineSeconds)
+      throws Exception {
+    var request = request();
+    var region = regionResponse(request);
+    var channel = mock(ManagedChannel.class);
+    @SuppressWarnings("unchecked")
+    ClientCall<CanonicalInitialPlayerLocationRequest, CanonicalInitialPlayerLocationRegionResponse>
+        call = mock(ClientCall.class);
+    var ssl = mock(javax.net.ssl.SSLSession.class);
+    var certificate = mock(X509Certificate.class);
+    when(ssl.getPeerCertificates()).thenReturn(new java.security.cert.Certificate[] {certificate});
+    when(certificate.getSubjectAlternativeNames())
+        .thenReturn(List.of(List.of(6, EXPECTED_WORLD_PEER)));
+    when(call.getAttributes())
+        .thenReturn(
+            Attributes.newBuilder().set(io.grpc.Grpc.TRANSPORT_ATTR_SSL_SESSION, ssl).build());
+    doAnswer(
+            invocation -> {
+              ClientCall.Listener<CanonicalInitialPlayerLocationRegionResponse> listener =
+                  invocation.getArgument(0);
+              listener.onMessage(region);
+              listener.onClose(Status.OK, new Metadata());
+              return null;
+            })
+        .when(call)
+        .start(any(), any());
+    var method =
+        CanonicalInitialPlayerLocationServiceGrpc.getReadInitialPlayerLocationRegionMethod();
+    when(channel.newCall(org.mockito.ArgumentMatchers.eq(method), any())).thenReturn(call);
+    when(channels.buildChannel(anyString(), anyInt(), any(), anyBoolean())).thenReturn(channel);
+    var client = newClient();
+    client.init();
+
+    Deadline callerDeadline =
+        callerDeadlineSeconds == 0L
+            ? null
+            : Deadline.after(callerDeadlineSeconds, TimeUnit.SECONDS);
+    Deadline earliest = Deadline.after(20L, TimeUnit.SECONDS);
+    assertThat(client.readInitialPlayerLocationRegion(request, callerDeadline)).isEqualTo(region);
+    Deadline latest = Deadline.after(20L, TimeUnit.SECONDS);
+
+    var optionsCaptor = org.mockito.ArgumentCaptor.forClass(CallOptions.class);
+    verify(channel).newCall(org.mockito.ArgumentMatchers.eq(method), optionsCaptor.capture());
+    var actual = optionsCaptor.getValue().getDeadline();
+    assertThat(actual).isNotNull();
+    if (callerDeadlineSeconds > 0L && callerDeadlineSeconds < 20L) {
+      assertThat(actual.compareTo(callerDeadline)).isZero();
+      return;
+    }
+    assertThat(actual.compareTo(earliest)).isGreaterThanOrEqualTo(0);
+    assertThat(actual.compareTo(latest)).isLessThanOrEqualTo(0);
+  }
+
   @Test
   void deadlineBoundRegionReadDoesNotWaitForStalledTlsReload() throws Exception {
     var request = request();
     var stub = mockStub();
     var region = regionResponse(request);
     var deadlineApplied = new CountDownLatch(1);
+    var deadlineStub = mockStub();
     when(stub.withDeadline(any(Deadline.class)))
-        .thenAnswer(
-            invocation -> {
-              deadlineApplied.countDown();
-              return stub;
-            });
-    when(stub.readInitialPlayerLocationRegion(request)).thenReturn(region);
+        .thenAnswer(invocation -> {
+          deadlineApplied.countDown();
+          return deadlineStub;
+        });
+    when(deadlineStub.readInitialPlayerLocationRegion(request)).thenReturn(region);
     var client = clientWithStub(stub);
     Deadline callerDeadline = Deadline.after(100L, TimeUnit.MILLISECONDS);
 
@@ -232,6 +289,7 @@ class CanonicalInitialPlayerLocationClientTest {
       }
     }
     verify(stub).withDeadline(callerDeadline);
+    verify(deadlineStub).readInitialPlayerLocationRegion(request);
   }
 
   @Test
@@ -589,32 +647,28 @@ class CanonicalInitialPlayerLocationClientTest {
   void constructorRejectsPlaintextMissingTlsAndInvalidNamespace() {
     var plaintext = tls.copy();
     plaintext.setPlaintext(true);
-    assertThatThrownBy(
-            () ->
-                new CanonicalInitialPlayerLocationClient(
-                    new ServiceEndpointsProperties(), plaintext, channels, NAMESPACE))
+    assertThatThrownBy(() ->
+            new CanonicalInitialPlayerLocationClient(
+                new ServiceEndpointsProperties(), plaintext, channels, NAMESPACE))
         .isInstanceOf(IllegalArgumentException.class);
 
     var classpath = tls.copy();
     classpath.setCertChain("classpath:client.crt");
-    assertThatThrownBy(
-            () ->
-                new CanonicalInitialPlayerLocationClient(
-                    new ServiceEndpointsProperties(), classpath, channels, NAMESPACE))
+    assertThatThrownBy(() ->
+            new CanonicalInitialPlayerLocationClient(
+                new ServiceEndpointsProperties(), classpath, channels, NAMESPACE))
         .isInstanceOf(IllegalArgumentException.class);
 
     var missing = tls.copy();
     missing.setCaCert(directory.resolve("missing-ca.crt").toString());
-    assertThatThrownBy(
-            () ->
-                new CanonicalInitialPlayerLocationClient(
-                    new ServiceEndpointsProperties(), missing, channels, NAMESPACE))
+    assertThatThrownBy(() ->
+            new CanonicalInitialPlayerLocationClient(
+                new ServiceEndpointsProperties(), missing, channels, NAMESPACE))
         .isInstanceOf(IllegalArgumentException.class);
 
-    assertThatThrownBy(
-            () ->
-                new CanonicalInitialPlayerLocationClient(
-                    new ServiceEndpointsProperties(), tls, channels, "bad/namespace"))
+    assertThatThrownBy(() ->
+            new CanonicalInitialPlayerLocationClient(
+                new ServiceEndpointsProperties(), tls, channels, "bad/namespace"))
         .isInstanceOf(IllegalArgumentException.class);
   }
 

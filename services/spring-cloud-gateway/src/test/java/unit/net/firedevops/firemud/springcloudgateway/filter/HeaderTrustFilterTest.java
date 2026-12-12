@@ -7,6 +7,8 @@ import static org.mockito.Mockito.withSettings;
 
 import io.netty.channel.Channel;
 import java.io.InputStream;
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.security.cert.CertificateFactory;
@@ -21,6 +23,9 @@ import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.springcloudgateway.config.GatewayHeaderTrustProperties;
 import net.firedevops.firemud.springcloudgateway.config.GatewayTcpProxyListenerProperties;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.http.HttpCookie;
 import org.springframework.http.HttpHeaders;
@@ -83,9 +88,19 @@ class HeaderTrustFilterTest {
             .header("X-Proxy-Client-IP", "198.51.100.50")
             .build();
     var original = MockServerWebExchange.from(request);
-    var canonical = filterThroughChain(legacyFilter(properties), original);
-    assertThat(VerifiedHttpClientOrigin.from(canonical)).isNull();
-    assertThat(canonical.getRequest().getHeaders().getFirst("X-Client-IP")).isNull();
+    AtomicReference<ServerWebExchange> delegated = new AtomicReference<>();
+    isolatedLoginFilter(properties)
+        .filter(
+            original,
+            candidate -> {
+              delegated.set(candidate);
+              return Mono.empty();
+            })
+        .block();
+    assertThat(delegated.get()).isNull();
+    assertThat(original.getResponse().getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+    assertThat(original.getResponse().getHeaders().getCacheControl()).isEqualTo("no-store");
+    assertThat(VerifiedHttpClientOrigin.from(original)).isNull();
   }
 
   @Test
@@ -133,12 +148,14 @@ class HeaderTrustFilterTest {
             new DefaultWebSessionManager(),
             ServerCodecConfigurer.create(),
             new AcceptHeaderLocaleContextResolver());
-    var canonical = filterThroughChain(legacyFilter(properties), originalExchange);
+    var canonical = filterThroughChain(isolatedLoginFilter(properties), originalExchange);
     var origin = VerifiedHttpClientOrigin.from(canonical);
 
     assertThat(canonical.getRequest().getHeaders().getFirst("X-Client-IP")).isEqualTo("192.0.2.10");
     assertThat(origin).isNotNull();
     assertThat(origin.sourceContext().canonicalClientAddress()).isEqualTo("192.0.2.10");
+    assertThat((String) canonical.getAttribute(HeaderTrustFilter.VERIFIED_CLIENT_IP_ATTRIBUTE))
+        .isEqualTo("192.0.2.10");
   }
 
   @Test
@@ -367,30 +384,73 @@ class HeaderTrustFilterTest {
     }
   }
 
-  @Test
-  void derivesClientIpFromForwardedHeadersOnlyWhenRemoteIsTrusted() {
+  @ParameterizedTest
+  @EnumSource(GatewayHeaderTrustProperties.ForwardedClientIp.SourceHeader.class)
+  void derivesClientIpFromConfiguredProxyChain(
+      GatewayHeaderTrustProperties.ForwardedClientIp.SourceHeader sourceHeader) {
     GatewayHeaderTrustProperties props = new GatewayHeaderTrustProperties();
-    props.getForwardedClientIp().setTrustedProxyCidrs(List.of("1.2.3.4/32"));
+    props.getForwardedClientIp().setSourceHeader(sourceHeader);
+    props.getForwardedClientIp().setTrustedProxyCidrs(List.of("192.0.2.0/24"));
     HeaderTrustFilter filter = legacyFilter(props);
-
-    MockServerHttpRequest request =
-        MockServerHttpRequest.get("/")
-            .header("X-Forwarded-For", "198.51.100.7, 203.0.113.10")
-            .remoteAddress(new InetSocketAddress("1.2.3.4", 0))
-            .build();
+    var builder =
+        MockServerHttpRequest.get("/").remoteAddress(new InetSocketAddress("192.0.2.1", 0));
+    if (sourceHeader == GatewayHeaderTrustProperties.ForwardedClientIp.SourceHeader.FORWARDED) {
+      builder.header("Forwarded", "for=198.51.100.7", "for=203.0.113.8", "for=192.0.2.10");
+    } else {
+      builder.header("X-Forwarded-For", "198.51.100.7", "203.0.113.8", "192.0.2.10");
+    }
 
     ServerWebExchange mutatedExchange =
-        filterThroughChain(filter, MockServerWebExchange.from(request));
+        filterThroughChain(filter, MockServerWebExchange.from(builder.build()));
 
     assertThat(mutatedExchange.getRequest().getHeaders().getFirst("X-Client-IP"))
-        .isEqualTo("198.51.100.7");
+        .isEqualTo("203.0.113.8");
+    assertThat(
+            (String) mutatedExchange.getAttribute(HeaderTrustFilter.VERIFIED_CLIENT_IP_ATTRIBUTE))
+        .isEqualTo("203.0.113.8");
+  }
+
+  @Test
+  void directLoginUsesCanonicalBytesFromAScopedIpv6SocketPeer() throws Exception {
+    var scoped = Inet6Address.getByAddress(null, InetAddress.getByName("fe80::10").getAddress(), 3);
+    var socketPeer = new InetSocketAddress(scoped, 443);
+    HttpServerRequest nativeRequest =
+        mock(HttpServerRequest.class, withSettings().extraInterfaces(Connection.class));
+    Channel channel = mock(Channel.class);
+    when(((Connection) nativeRequest).channel()).thenReturn(channel);
+    when(channel.remoteAddress()).thenReturn(socketPeer);
+    var request =
+        new NativeSocketServerHttpRequest(
+            URI.create("https://localhost/api/account/auth/login"),
+            new HttpHeaders(),
+            socketPeer,
+            mock(SslInfo.class),
+            nativeRequest);
+    var exchange =
+        new DefaultServerWebExchange(
+            request,
+            new MockServerHttpResponse(),
+            new DefaultWebSessionManager(),
+            ServerCodecConfigurer.create(),
+            new AcceptHeaderLocaleContextResolver());
+
+    var canonical =
+        filterThroughChain(isolatedLoginFilter(new GatewayHeaderTrustProperties()), exchange);
+    var origin = VerifiedHttpClientOrigin.from(canonical);
+    assertThat(origin).isNotNull();
+    assertThat(origin.sourceContext().canonicalClientAddress()).isEqualTo("fe80:0:0:0:0:0:0:10");
+    assertThat(canonical.getRequest().getHeaders().getFirst("X-Client-IP"))
+        .isEqualTo("fe80:0:0:0:0:0:0:10");
   }
 
   @Test
   void directLoginOverrideIsLimitedToExactPostHttpsRoute() {
     GatewayHeaderTrustProperties props = new GatewayHeaderTrustProperties();
     props.getForwardedClientIp().setTrustedProxyCidrs(List.of("192.0.2.0/24"));
-    HeaderTrustFilter filter = legacyFilter(props);
+    props
+        .getForwardedClientIp()
+        .setSourceHeader(GatewayHeaderTrustProperties.ForwardedClientIp.SourceHeader.FORWARDED);
+    HeaderTrustFilter filter = isolatedLoginFilter(props);
 
     for (MockServerHttpRequest request :
         List.of(
@@ -569,7 +629,7 @@ class HeaderTrustFilterTest {
             8080,
             TCP_PROXY_CERTIFICATE_CLOCK,
             Set.of("test"));
-    HeaderTrustFilter filter = new HeaderTrustFilter(headerProperties, policy);
+    HeaderTrustFilter filter = new HeaderTrustFilter(headerProperties, policy, true);
     var request =
         MockServerHttpRequest.post("https://localhost/api/account/auth/login")
             .localAddress(new InetSocketAddress("127.0.0.1", 8443))
@@ -586,8 +646,10 @@ class HeaderTrustFilterTest {
     assertThat(canonical.getRequest().getHeaders().getFirst("X-Client-IP")).isEqualTo("127.0.0.1");
   }
 
-  @Test
-  void rejectsUntrustedAccountLoginOnDedicatedTcpProxyListener() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void rejectsUntrustedAccountLoginOnDedicatedTcpProxyListener(boolean receivingEnabled)
+      throws Exception {
     GatewayHeaderTrustProperties headerProperties = new GatewayHeaderTrustProperties();
     TcpProxyTrustPolicy policy =
         new TcpProxyTrustPolicy(
@@ -596,7 +658,7 @@ class HeaderTrustFilterTest {
             8080,
             TCP_PROXY_CERTIFICATE_CLOCK,
             Set.of("test"));
-    HeaderTrustFilter filter = new HeaderTrustFilter(headerProperties, policy);
+    HeaderTrustFilter filter = new HeaderTrustFilter(headerProperties, policy, receivingEnabled);
     var request =
         MockServerHttpRequest.post("https://localhost/api/account/auth/login")
             .localAddress(new InetSocketAddress("127.0.0.1", 8443))
@@ -1044,6 +1106,22 @@ class HeaderTrustFilterTest {
     properties.getTcpProxy().setAllowInsecureHeadersFromTrustedCidrs(true);
     properties.getTcpProxy().setInsecureTrustedCidrs(List.of("10.0.0.0/8"));
     return legacyFilter(properties);
+  }
+
+  private static HeaderTrustFilter isolatedLoginFilter(GatewayHeaderTrustProperties properties) {
+    var environment =
+        new org.springframework.mock.env.MockEnvironment()
+            .withProperty("firemud.account.checkout-receiving.enabled", "true");
+    environment.setActiveProfiles("isolated-checkout-receiving");
+    return new HeaderTrustFilter(
+        properties,
+        new TcpProxyTrustPolicy(
+            new GatewayTcpProxyListenerProperties(),
+            properties,
+            8080,
+            Clock.systemUTC(),
+            Set.of("test")),
+        environment);
   }
 
   static HeaderTrustFilter legacyFilter(GatewayHeaderTrustProperties properties) {

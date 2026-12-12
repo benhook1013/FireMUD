@@ -2,7 +2,6 @@ package net.firedevops.firemud.accountservice.security;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -16,6 +15,7 @@ import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import io.grpc.protobuf.StatusProto;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.util.List;
@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.SSLSession;
 import net.firedevops.firemud.account.v1.AccountServiceGrpc;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
 import org.junit.jupiter.api.AfterEach;
@@ -73,12 +74,11 @@ class AccountTenantCapacityWorkloadGuardTest {
             GrpcPeerIdentity.CONTEXT_KEY,
             GrpcPeerIdentity.parseUri("spiffe://firemud/ns/firemud/sa/game-session-service")
                 .orElseThrow())
-        .run(
-            () -> {
-              assertThat(invoke(method, null).getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
-              assertThatThrownBy(guard::requireAuthenticatedCaller)
-                  .isInstanceOf(StatusRuntimeException.class);
-            });
+        .run(() -> {
+          assertThat(invoke(method, null).getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
+          assertThatThrownBy(guard::requireAuthenticatedCaller)
+              .isInstanceOf(StatusRuntimeException.class);
+        });
     for (boolean internal : List.of(true, false)) {
       if (internal)
         SessionContext.setContext(
@@ -88,6 +88,41 @@ class AccountTenantCapacityWorkloadGuardTest {
           .isEqualTo(Status.Code.PERMISSION_DENIED);
       SessionContext.clear();
     }
+  }
+
+  @Test
+  void admissionOutcomeReadRequiresExactGameSessionTlsWithoutAmbientAuthority() throws Exception {
+    var method = AccountServiceGrpc.getReadTenantCapacityAdmissionOutcomeMethod();
+    var gameSession = tls("firemud", "game-session-service");
+    assertThat(invoke(method, gameSession, "spiffe://firemud/ns/firemud/sa/game-session-service"))
+        .isNull();
+    assertThatThrownBy(guard::requireAdmissionOutcomeReader)
+        .isInstanceOf(StatusRuntimeException.class);
+    assertThat(invoke(method, null).getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
+    assertThat(invoke(method, tls("firemud", "world-management-service")).getCode())
+        .isEqualTo(Status.Code.PERMISSION_DENIED);
+    assertThat(invoke(method, tls("other", "game-session-service")).getCode())
+        .isEqualTo(Status.Code.PERMISSION_DENIED);
+    SessionContext.setContext("caller", List.of(), Map.of());
+    assertThat(invoke(method, gameSession).getCode()).isEqualTo(Status.Code.PERMISSION_DENIED);
+  }
+
+  @Test
+  void admissionReservationReadRequiresExactGameSessionTlsWithoutAmbientAuthority()
+      throws Exception {
+    var method = AccountServiceGrpc.getReadTenantCapacityAdmissionReservationMethod();
+    var gameSession = tls("firemud", "game-session-service");
+    assertThat(invoke(method, gameSession, "spiffe://firemud/ns/firemud/sa/game-session-service"))
+        .isNull();
+    assertThatThrownBy(guard::requireAdmissionReservationReader)
+        .isInstanceOf(StatusRuntimeException.class);
+    assertThat(invoke(method, null).getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
+    assertThat(invoke(method, tls("firemud", "world-management-service")).getCode())
+        .isEqualTo(Status.Code.PERMISSION_DENIED);
+    assertThat(invoke(method, tls("other", "game-session-service")).getCode())
+        .isEqualTo(Status.Code.PERMISSION_DENIED);
+    SessionContext.setContext("caller", List.of(), Map.of());
+    assertThat(invoke(method, gameSession).getCode()).isEqualTo(Status.Code.PERMISSION_DENIED);
   }
 
   private Status invoke(MethodDescriptor<?, ?> method, SSLSession ssl) {
@@ -106,14 +141,46 @@ class AccountTenantCapacityWorkloadGuardTest {
     AtomicInteger starts = new AtomicInteger();
     ServerCallHandler next =
         (ignored, headers) -> {
-          assertThat(guard.requireAuthenticatedCaller()).isEqualTo(expectedCallerUri);
+          if (AccountServiceGrpc.getReadTenantCapacityAdmissionOutcomeMethod()
+              .getFullMethodName()
+              .equals(method.getFullMethodName())) {
+            assertThat(guard.requireAdmissionOutcomeReader()).isEqualTo(expectedCallerUri);
+            assertThatThrownBy(guard::requireAdmissionReservationReader)
+                .isInstanceOf(StatusRuntimeException.class);
+            assertThatThrownBy(guard::requireAuthenticatedCaller)
+                .isInstanceOf(StatusRuntimeException.class);
+          } else if (AccountServiceGrpc.getReadTenantCapacityAdmissionReservationMethod()
+              .getFullMethodName()
+              .equals(method.getFullMethodName())) {
+            assertThat(guard.requireAdmissionReservationReader()).isEqualTo(expectedCallerUri);
+            assertThatThrownBy(guard::requireAdmissionOutcomeReader)
+                .isInstanceOf(StatusRuntimeException.class);
+            assertThatThrownBy(guard::requireAuthenticatedCaller)
+                .isInstanceOf(StatusRuntimeException.class);
+          } else {
+            assertThat(guard.requireAuthenticatedCaller()).isEqualTo(expectedCallerUri);
+            assertThatThrownBy(guard::requireAdmissionReservationReader)
+                .isInstanceOf(StatusRuntimeException.class);
+            assertThatThrownBy(guard::requireAdmissionOutcomeReader)
+                .isInstanceOf(StatusRuntimeException.class);
+          }
           starts.incrementAndGet();
           return new ServerCall.Listener() {};
         };
     guard.interceptCall(call, new Metadata(), next);
     var captured = ArgumentCaptor.forClass(Status.class);
-    verify(call, org.mockito.Mockito.atMostOnce()).close(captured.capture(), any(Metadata.class));
+    var trailers = ArgumentCaptor.forClass(Metadata.class);
+    verify(call, org.mockito.Mockito.atMostOnce()).close(captured.capture(), trailers.capture());
     assertThat(starts.get()).isEqualTo(captured.getAllValues().isEmpty() ? 1 : 0);
+    if (!captured.getAllValues().isEmpty()) {
+      // Denials carry exactly the bounded capacity detail for their status, not bare status.
+      var expected =
+          captured.getValue().getCode() == Status.Code.UNAUTHENTICATED
+              ? Failure.AUTH_UNAVAILABLE
+              : Failure.PERMISSION_DENIED;
+      assertThat(StatusProto.fromStatusAndTrailers(captured.getValue(), trailers.getValue()))
+          .isEqualTo(StatusProto.fromThrowable(expected.toStatusException()));
+    }
     return captured.getAllValues().isEmpty() ? null : captured.getValue();
   }
 

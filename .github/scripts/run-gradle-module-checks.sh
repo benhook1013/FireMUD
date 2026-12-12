@@ -22,6 +22,7 @@ if [[ ( "$MODULE" == "account-service" || "$MODULE" == "game-session-service" ||
   declare -a CLASS_DIR_ARGS=(
     --classes-dir "test=$SERVICE_DIR/build/classes/java/test"
   )
+  declare -a STATIC_SOURCE_SETS=(Main Test)
   for task_name in integrationTest crossServiceTest; do
     source_set="${task_name/integrationTest/integration}"
     if [[ "$task_name" == "crossServiceTest" ]]; then
@@ -29,6 +30,7 @@ if [[ ( "$MODULE" == "account-service" || "$MODULE" == "game-session-service" ||
     fi
     if [[ -d "$SERVICE_DIR/src/test/java/$source_set" ]]; then
       PREPARE_TASKS+=(":${MODULE}:${task_name}Classes")
+      STATIC_SOURCE_SETS+=("${task_name^}")
       CLASS_DIR_ARGS+=(
         --classes-dir "$task_name=$SERVICE_DIR/build/classes/java/$task_name"
       )
@@ -55,6 +57,18 @@ if [[ ( "$MODULE" == "account-service" || "$MODULE" == "game-session-service" ||
     --output-dir "$PARTITION_DIR" \
     "${CLASS_DIR_ARGS[@]}"
   CHECK_ARGS+=("-PslowServiceCiPartitionModule=$MODULE" "-PslowServiceCiPartition=$PARTITION")
+  if [[ "$PARTITION" != 1 ]]; then
+    # All partitions compile the same full source sets. The required first
+    # partition runs the module-wide checks, and every partition still runs
+    # its selected tests and publishes its own coverage evidence.
+    if [[ -d "$SERVICE_DIR/src/testFixtures/java" ]]; then
+      STATIC_SOURCE_SETS+=(TestFixtures)
+    fi
+    for source_set in "${STATIC_SOURCE_SETS[@]}"; do
+      CHECK_ARGS+=(-x ":${MODULE}:checkstyle${source_set}" -x ":${MODULE}:spotbugs${source_set}")
+    done
+    CHECK_ARGS+=(-x ":${MODULE}:spotlessCheck")
+  fi
 fi
 
 # Keep the original recovery policy and complete check; diagnostics never retry it.
