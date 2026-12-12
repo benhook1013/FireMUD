@@ -2400,6 +2400,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       assertThat(captured).extracting(item -> item.ordinal()).containsExactly(0L, 1L);
       var survivingExecution = captured.getFirst().execution();
       var missingExecution = captured.getLast().execution();
+      byte[] missingKey = proof.physicalExecutionKey(missingExecution);
 
       var connectionDuringInstall = new AtomicReference<String>();
       var checkedAfterCommit = new AtomicBoolean();
@@ -2419,7 +2420,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                 connectionDuringInstall.set(
                     transferReadbackClientId(inspection.sync().clientList()));
                 // Keep ordinal zero so inspecting only the first marker cannot pass this proof.
-                proof.losePhysicalExecution(missingExecution);
+                assertThat(inspection.sync().del(missingKey)).isEqualTo(1L);
               } else if (connectionDuringInstall.get() != null
                   && sql.contains("t.state='COMPLETED'")
                   && checkedAfterCommit.compareAndSet(false, true)) {
