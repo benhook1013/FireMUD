@@ -158,3 +158,16 @@ services:
     networks:
       default:
         ipv4_address: 172.30.0.20
+
+  # Readiness lists its components and their details here only, so the health wait can confirm
+  # that the gameplay route is the only reason these two are out of service. Production and the
+  # protected digest stack keep the default bodies.
+  gateway:
+    environment:
+      MANAGEMENT_ENDPOINT_HEALTH_GROUP_READINESS_SHOWCOMPONENTS: always
+      MANAGEMENT_ENDPOINT_HEALTH_GROUP_READINESS_SHOWDETAILS: always
+
+  tcp-proxy-service:
+    environment:
+      MANAGEMENT_ENDPOINT_HEALTH_GROUP_READINESS_SHOWCOMPONENTS: always
+      MANAGEMENT_ENDPOINT_HEALTH_GROUP_READINESS_SHOWDETAILS: always

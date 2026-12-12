@@ -1760,6 +1760,10 @@ jobs:
         if: ${{ needs.image-meta.outputs.runtime_smoke_required == 'true' }}
         env:
           FIREMUD_SMOKE_ADMISSION_QUALIFICATION: baseline
+          # Lets the health wait accept the gameplay-route-only readiness gap; the terminal guard
+          # still re-reads the live label before any waiver.
+          FIREMUD_SMOKE_CANONICAL_PLAY_TRANSITION: >-
+            ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'canonical-play-transition') }}
           SMOKE_MINIO_SERVER_IMAGE_ID: >-
             ${{ steps.minio-source.outputs.server_image_id }}
           SMOKE_MINIO_CLIENT_IMAGE_ID: >-

@@ -869,7 +869,90 @@ if [[ "$(grep -Fc 'pull_policy: ${SMOKE_IMAGE_PULL_POLICY:-always}' "$ROOT_DIR/d
   exit 1
 fi
 
+run_play_transition_health_regressions() (
+  # verify-compose-health.sh accepts gateway/TCP Proxy OUT_OF_SERVICE only under the label, with
+  # liveness UP and the gameplay route as the only out-of-service component and dependency.
+  docker() {
+    [[ "$1" == compose ]] || return 1
+    local args=("$@") operation index
+    for ((index = 1; index < ${#args[@]}; index++)); do
+      case "${args[$index]}" in
+        -f) ((index++)) ;;
+        *) operation="${args[$index]}"; break ;;
+      esac
+    done
+    case "$operation" in
+      ps)
+        local service health
+        for service in account-service automation-scripting-service entity-management-service \
+          game-design-service game-logic-service game-session-service gateway logging-admin-service \
+          minio postgres redis-cache redis-coord social-groups-service tcp-proxy-service \
+          world-management-service; do
+          health=healthy
+          [[ "$service" != gateway && "$service" != tcp-proxy-service ]] || health=unhealthy
+          jq -cn --arg service "$service" --arg health "$health" \
+            '{Service: $service, State: "running", Health: $health, Status: "Up"}'
+        done
+        ;;
+      exec)
+        local service="${args[$((index + 2))]}" path="${args[-1]##*/}"
+        local key="HEALTH_TEST_${service//-/_}_${path}"
+        if [[ "$path" == liveness ]]; then
+          [[ "${HEALTH_TEST_LIVENESS:-UP}" == UP ]] || return 22
+          printf '{"status":"UP"}'
+        else
+          printf '%s\n503' "${!key}"
+        fi
+        ;;
+      *) return 0 ;;
+    esac
+  }
+  export -f docker
+  ready_body() {
+    jq -cn --arg component "$1" --arg dependency "$2" --arg other "$3" --arg extra "${4:-UP}" '
+      {status: "OUT_OF_SERVICE", components: {
+        readinessState: {status: $extra},
+        ($component): {status: "OUT_OF_SERVICE", details: {failingDependency: $dependency,
+          dependencies: ({($dependency): {status: "DOWN"}} +
+            (if $other == "" then {} else {($other): {status: "UP"}} end))}}}}'
+  }
+  export HEALTH_TEST_gateway_readiness HEALTH_TEST_tcp_proxy_service_readiness
+  HEALTH_TEST_gateway_readiness="$(ready_body gameplayRouteReadiness gameplayRoute "")"
+  HEALTH_TEST_tcp_proxy_service_readiness="$(ready_body trafficAdmissionReadiness gatewayGameplayPath telnetListener)"
+  local health="$ROOT_DIR/dev-tools/verify-compose-health.sh"
+  run_health() {
+    SMOKE_HEALTH_TIMEOUT_SECONDS=1 SMOKE_HEALTH_POLL_INTERVAL_SECONDS=1 bash "$health" >"$OUT_FILE" 2>"$ERR_FILE"
+  }
+
+  FIREMUD_SMOKE_CANONICAL_PLAY_TRANSITION=true run_health || {
+    cat "$OUT_FILE" "$ERR_FILE" >&2
+    echo "labelled health wait refused gameplay-route-only OUT_OF_SERVICE" >&2
+    return 1
+  }
+  ! run_health || { echo "unlabelled health wait accepted OUT_OF_SERVICE readiness" >&2; return 1; }
+  ! HEALTH_TEST_LIVENESS=DOWN FIREMUD_SMOKE_CANONICAL_PLAY_TRANSITION=true run_health || {
+    echo "labelled health wait accepted a failed liveness probe" >&2
+    return 1
+  }
+  ! HEALTH_TEST_gateway_readiness="$(ready_body gameplayRouteReadiness gameplayRoute "" OUT_OF_SERVICE)" \
+    FIREMUD_SMOKE_CANONICAL_PLAY_TRANSITION=true run_health || {
+    echo "labelled health wait accepted another out-of-service component" >&2
+    return 1
+  }
+  ! HEALTH_TEST_tcp_proxy_service_readiness="$(ready_body trafficAdmissionReadiness telnetListener gatewayGameplayPath)" \
+    FIREMUD_SMOKE_CANONICAL_PLAY_TRANSITION=true run_health || {
+    echo "labelled health wait accepted a non-gameplay failing dependency" >&2
+    return 1
+  }
+  ! HEALTH_TEST_gateway_readiness='{"status":"OUT_OF_SERVICE"}' \
+    FIREMUD_SMOKE_CANONICAL_PLAY_TRANSITION=true run_health || {
+    echo "labelled health wait accepted a readiness body without components" >&2
+    return 1
+  }
+)
+
 run_failure_diagnostic_regressions
 run_protected_digest_regressions
+run_play_transition_health_regressions
 
 echo "smoke image env contract checks passed"

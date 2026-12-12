@@ -10,6 +10,10 @@ ROOT_DIR="$SMOKE_TOOLS_ROOT"
 if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
   ROOT_DIR="${FIREMUD_SMOKE_SOURCE_ROOT:-$SMOKE_TOOLS_ROOT}"
 fi
+if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" && "${FIREMUD_SMOKE_CANONICAL_PLAY_TRANSITION:-false}" != false ]]; then
+  echo "Protected digest smoke never accepts the canonical PLAY transition readiness gap." >&2
+  exit 1
+fi
 DOCKER_DIR="$ROOT_DIR/docker"
 ROOT_ENV_FILE="$ROOT_DIR/.env"
 ROOT_ENV_SAMPLE="$ROOT_DIR/.env.sample"
