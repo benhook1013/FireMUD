@@ -1058,12 +1058,12 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     } else if (before.ownerKind()
         == CanonicalGameplayProtectedIncarnationReceiver.OwnerKind.ORIGIN_OWNER_TRANSFER) {
       var origins = new CanonicalGameplayCapacityOriginTransferRepository(this);
-      long absoluteDeadline = budget().absoluteDeadlineMillis();
+      var observationBudget = budget();
       if (!origins
-              .readCurrent(transferId, before.targetOrdinal(), absoluteDeadline)
+              .readCurrent(transferId, before.targetOrdinal(), observationBudget)
               .equals(before.originTransferContext())
           || !origins
-              .readCurrent(transferId, after.targetOrdinal(), absoluteDeadline)
+              .readCurrent(transferId, after.targetOrdinal(), observationBudget)
               .equals(after.originTransferContext())
           || !"FROZEN".equals(before.originTransferContext().controlState())
           || !"FROZEN".equals(after.originTransferContext().controlState())) throw unavailable();
