@@ -487,7 +487,7 @@ class AccountControlUiIssuancePostgresIntegrationTest {
 
   @Test
   void replayDenialsPersistBoundedHistoryWithoutChangingRetainedIssuanceAccountOrOtp() {
-    Context c = contextAt("1043");
+    Context c = context();
     Fixture f = new Fixture(c);
     var original = f.prepare(300_000L, AccountControlUiOwnerSourcesFixture.CALLER);
     var issuanceBefore = issuanceRow(c, original.requestId);
@@ -505,7 +505,6 @@ class AccountControlUiIssuancePostgresIntegrationTest {
     var otpBefore =
         Objects.requireNonNull(c.dsl.fetchOne("SELECT * FROM account_email_login_challenge"))
             .intoMap();
-    migrateToLatest(c);
     var primary = mock(AccountServiceImpl.class);
     var cryptography = mock(AccountControlUiResponseCryptography.class);
     when(cryptography.requestDigest(anyString(), any(byte[].class))).thenReturn("a".repeat(64));
@@ -1018,10 +1017,6 @@ class AccountControlUiIssuancePostgresIntegrationTest {
   }
 
   private static Context context() {
-    return contextAt(null);
-  }
-
-  private static Context contextAt(String targetVersion) {
     String schema = "control_ui_storage_" + UUID.randomUUID().toString().replace("-", "");
     var source =
         new DriverManagerDataSource(
@@ -1034,9 +1029,6 @@ class AccountControlUiIssuancePostgresIntegrationTest {
             .defaultSchema(schema)
             .placeholders(Map.of("serviceSchema", schema))
             .locations("classpath:db/migration");
-    if (targetVersion != null) {
-      migration.target(org.flywaydb.core.api.MigrationVersion.fromVersion(targetVersion));
-    }
     migration.load().migrate();
     DSLContext dsl = DSL.using(new TransactionAwareDataSourceProxy(source), SQLDialect.POSTGRES);
     var transaction = new TransactionTemplate(new DataSourceTransactionManager(source));
