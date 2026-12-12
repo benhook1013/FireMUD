@@ -2,6 +2,15 @@ package net.firedevops.firemud.entitymanagement;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.time.Duration;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.entitymanagement.entity.Character;
 import net.firedevops.firemud.entitymanagement.entity.Item;
 import net.firedevops.firemud.entitymanagement.entity.ItemStackCompatibilityMode;
@@ -22,9 +31,12 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
 import org.springframework.data.domain.Pageable;
 import org.springframework.grpc.server.lifecycle.GrpcServerLifecycle;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -65,6 +77,8 @@ class ContainerInstanceLocationIntegrationTest {
   @Autowired private ItemInstanceRepository itemInstanceRepository;
   @Autowired private ItemStackRepository itemStackRepository;
   @Autowired private ContainerInstanceRepository containerInstanceRepository;
+  @Autowired private JdbcTemplate jdbcTemplate;
+  @Autowired private PlatformTransactionManager transactionManager;
 
   @MockitoBean private GrpcServerLifecycle grpcServerLifecycle;
 
@@ -268,6 +282,186 @@ class ContainerInstanceLocationIntegrationTest {
     assertThat(secondContents.getContent())
         .singleElement()
         .satisfies(item -> assertThat(item.itemName()).isEqualTo("Ration"));
+  }
+
+  @Test
+  void concurrentPlayersCannotBothPickupLastStackUnit() throws Exception {
+    assertOnlyOnePlayerCanPickupLastGroundItem(true);
+  }
+
+  @Test
+  void concurrentPlayersCannotBothPickupSameGroundItemInstance() throws Exception {
+    assertOnlyOnePlayerCanPickupLastGroundItem(false);
+  }
+
+  private void assertOnlyOnePlayerCanPickupLastGroundItem(boolean stackable) throws Exception {
+    Character alice = characterRepository.save(character("Alice"));
+    Character bob = characterRepository.save(character("Bob"));
+    Item item = ordinaryItem(stackable ? "Last stack unit" : "Last item instance");
+    item.setStackable(stackable);
+    Item savedItem = itemRepository.save(item);
+
+    inventoryService.addItem(
+        tenantId, alice.getId(), GAME_INSTANCE_ID, PLAYABLE_STATE_SCOPE, savedItem.getId(), 1);
+    var aliceInventory =
+        inventoryService.listInventory(
+            tenantId, alice.getId(), GAME_INSTANCE_ID, PLAYABLE_STATE_SCOPE, Pageable.unpaged());
+    var ownedItem =
+        aliceInventory.getContent().stream()
+            .filter(entry -> entry.itemId().equals(savedItem.getId()))
+            .findFirst()
+            .orElseThrow();
+    inventoryService.dropItemToRoom(
+        tenantId,
+        alice.getId(),
+        GAME_INSTANCE_ID,
+        PLAYABLE_STATE_SCOPE,
+        ROOM_INSTANCE_ID,
+        savedItem.getId(),
+        stackable ? null : ownedItem.itemInstanceId(),
+        null,
+        null,
+        1,
+        null,
+        null);
+
+    String sourceTable = stackable ? "item_stacks" : "item_instances";
+    CountDownLatch sourceLocked = new CountDownLatch(1);
+    CountDownLatch releaseSourceLock = new CountDownLatch(1);
+    CountDownLatch participantsStarted = new CountDownLatch(2);
+    var aliceBackend = new AtomicInteger();
+    var bobBackend = new AtomicInteger();
+    ExecutorService executor = Executors.newFixedThreadPool(3);
+    try {
+      Future<?> lockHolder =
+          executor.submit(
+              () ->
+                  new TransactionTemplate(transactionManager)
+                      .executeWithoutResult(
+                          status -> {
+                            jdbcTemplate.queryForObject(
+                                "SELECT id FROM "
+                                    + sourceTable
+                                    + " WHERE tenant_id = ? AND game_instance_id = ?"
+                                    + " AND room_instance_id = ? AND item_id = ?"
+                                    + " AND character_id IS NULL AND equipment_slot IS NULL"
+                                    + (stackable ? " AND container_instance_id IS NULL" : "")
+                                    + " FOR UPDATE",
+                                Long.class,
+                                tenantId,
+                                GAME_INSTANCE_ID,
+                                ROOM_INSTANCE_ID,
+                                savedItem.getId());
+                            sourceLocked.countDown();
+                            awaitLatch(releaseSourceLock, "release source row lock");
+                          }));
+      assertThat(sourceLocked.await(10, TimeUnit.SECONDS)).isTrue();
+
+      Future<Boolean> alicePickup =
+          executor.submit(() -> tryPickup(alice, savedItem, aliceBackend, participantsStarted));
+      Future<Boolean> bobPickup =
+          executor.submit(() -> tryPickup(bob, savedItem, bobBackend, participantsStarted));
+      assertThat(participantsStarted.await(5, TimeUnit.SECONDS)).isTrue();
+      awaitTwoPickupRowLockWaiters(aliceBackend.get(), bobBackend.get(), alicePickup, bobPickup);
+      releaseSourceLock.countDown();
+      lockHolder.get(10, TimeUnit.SECONDS);
+
+      List<Boolean> outcomes =
+          List.of(alicePickup.get(10, TimeUnit.SECONDS), bobPickup.get(10, TimeUnit.SECONDS));
+      assertThat(outcomes).containsExactlyInAnyOrder(true, false);
+
+      Long remainingGroundItems =
+          jdbcTemplate.queryForObject(
+              "SELECT count(*) FROM "
+                  + sourceTable
+                  + " WHERE tenant_id = ? AND game_instance_id = ? AND room_instance_id = ?"
+                  + " AND item_id = ? AND character_id IS NULL",
+              Long.class,
+              tenantId,
+              GAME_INSTANCE_ID,
+              ROOM_INSTANCE_ID,
+              savedItem.getId());
+      assertThat(remainingGroundItems).isZero();
+
+      String totalQuery =
+          stackable
+              ? "SELECT coalesce(sum(quantity), 0) FROM item_stacks WHERE tenant_id = ?"
+                  + " AND item_id = ? AND character_id IN (?, ?)"
+              : "SELECT count(*) FROM item_instances WHERE tenant_id = ? AND item_id = ?"
+                  + " AND character_id IN (?, ?)";
+      Long playerOwnedCount =
+          jdbcTemplate.queryForObject(
+              totalQuery, Long.class, tenantId, savedItem.getId(), alice.getId(), bob.getId());
+      assertThat(playerOwnedCount).isEqualTo(1L);
+    } finally {
+      releaseSourceLock.countDown();
+      executor.shutdownNow();
+      assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+    }
+  }
+
+  private boolean tryPickup(
+      Character character, Item item, AtomicInteger backend, CountDownLatch started) {
+    try {
+      new TransactionTemplate(transactionManager)
+          .executeWithoutResult(
+              status -> {
+                backend.set(jdbcTemplate.queryForObject("SELECT pg_backend_pid()", Integer.class));
+                started.countDown();
+                inventoryService.pickupItemFromRoom(
+                    tenantId,
+                    character.getId(),
+                    GAME_INSTANCE_ID,
+                    PLAYABLE_STATE_SCOPE,
+                    ROOM_INSTANCE_ID,
+                    item.getId(),
+                    null,
+                    null,
+                    null,
+                    1,
+                    UUID.randomUUID().toString(),
+                    null);
+              });
+      return true;
+    } catch (IllegalArgumentException expectedLostClaim) {
+      return false;
+    }
+  }
+
+  private void awaitTwoPickupRowLockWaiters(
+      int firstBackend, int secondBackend, Future<Boolean> first, Future<Boolean> second)
+      throws Exception {
+    long deadline = System.nanoTime() + Duration.ofSeconds(8).toNanos();
+    while (System.nanoTime() < deadline) {
+      for (var completed : List.of(first, second)) {
+        if (completed.isDone()) {
+          throw new AssertionError(
+              "Pickup completed while its ground source was locked: " + completed.get());
+        }
+      }
+      Boolean blocked =
+          jdbcTemplate.queryForObject(
+              "SELECT cardinality(pg_blocking_pids(?)) > 0 AND cardinality(pg_blocking_pids(?)) > 0",
+              Boolean.class,
+              firstBackend,
+              secondBackend);
+      if (Boolean.TRUE.equals(blocked)) {
+        return;
+      }
+      Thread.sleep(10);
+    }
+    throw new AssertionError("Both pickup transactions did not wait on the locked ground source");
+  }
+
+  private static void awaitLatch(CountDownLatch latch, String description) {
+    try {
+      if (!latch.await(10, TimeUnit.SECONDS)) {
+        throw new AssertionError("Timed out waiting to " + description);
+      }
+    } catch (InterruptedException ex) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError("Interrupted while waiting to " + description, ex);
+    }
   }
 
   private Character character(String name) {
