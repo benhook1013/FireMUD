@@ -286,16 +286,15 @@ class GameSessionWebSocketHandlerIntegrationTest {
             java.util.Optional.of(java.util.UUID.fromString(CANONICAL_TENANT_UUID)))
         .when(gameDesignClient)
         .resolveCanonicalTenantId(org.mockito.ArgumentMatchers.anyLong());
-    org.mockito.Mockito.doAnswer(
-            invocation ->
-                GetTenantEntitlementsForRuntimeResponse.newBuilder()
-                    .setTenantId(CANONICAL_TENANT_UUID)
-                    .setGameplayAvailable(true)
-                    .setAllowPublicJoin(true)
-                    .setEntitlementVersion(1L)
-                    .setTenantBillingSequence(1L)
-                    .setEvaluatedAt(java.time.Instant.now().toString())
-                    .build())
+    org.mockito.Mockito.doAnswer(invocation ->
+            GetTenantEntitlementsForRuntimeResponse.newBuilder()
+                .setTenantId(CANONICAL_TENANT_UUID)
+                .setGameplayAvailable(true)
+                .setAllowPublicJoin(true)
+                .setEntitlementVersion(1L)
+                .setTenantBillingSequence(1L)
+                .setEvaluatedAt(java.time.Instant.now().toString())
+                .build())
         .when(accountClient)
         .getTenantEntitlementsForRuntime(
             org.mockito.ArgumentMatchers.anyString(),
