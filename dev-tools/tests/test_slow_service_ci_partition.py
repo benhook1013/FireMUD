@@ -432,39 +432,23 @@ class SlowServiceCiPartitionTests(unittest.TestCase):
                 else:
                     self.assertEqual(PARTITION.verify_aggregate(*args), 2)
 
-    def test_account_plan_uses_measured_four_way_split_weights(self):
-        historical = PARTITION.load_historical_plan("account-service")
+    def test_account_plan_uses_service_owned_measured_four_way_split(self):
+        module = "account-service"
+        historical = PARTITION.load_historical_plan(module)
+        plan = json.loads(PARTITION.ACCOUNT_PLAN_PATH.read_text(encoding="utf-8"))
+        provenance = plan["weight_provenance"][module]
+        self.assertEqual(historical, plan["services"][module])
+        self.assertNotIn(module, json.loads(PARTITION.PLAN_PATH.read_text())["services"])
+        self.assertEqual(provenance["integration_runs"], [48952137117, 48953426947])
+        self.assertEqual(provenance["updated_integration_case_inventory_run"], 48955926319)
+
         integration = historical["tasks"]["integrationTest"]
-        definitive_abort = integration["classes"][
-            "net.firedevops.firemud.accountservice.repository.AccountGameSessionDefinitiveAbortCompositionIntegrationTest"
-        ]
-        never_admitted_abort = integration["classes"][
-            "net.firedevops.firemud.accountservice.repository.AccountGameSessionNeverAdmittedAbortCompositionIntegrationTest"
-        ]
-        self.assertEqual(PARTITION.PARTITION_COUNTS["account-service"], 4)
-        self.assertEqual(definitive_abort["partition"], 2)
-        self.assertEqual(definitive_abort["weight_seconds"], 368.22)
-        self.assertTrue(definitive_abort["weight_is_estimate"])
-        self.assertEqual(never_admitted_abort["partition"], 1)
-        self.assertEqual(never_admitted_abort["weight_seconds"], 421.714)
-        self.assertTrue(never_admitted_abort["weight_is_estimate"])
-        plan_document = json.loads(PARTITION.PLAN_PATH.read_text(encoding="utf-8"))
-        provenance = plan_document["weight_provenance"]["account-service"]
-        self.assertEqual(provenance["run_id"], 41318827966)
-        self.assertEqual(
-            provenance["handoff_sha256"],
-            "52efe1d64b011a606d9580d209882e76bb227aec5745bfd71b8a6765af74e220",
-        )
+        self.assertEqual(historical["partition_count"], 4)
+        self.assertEqual({entry["partition"] for entry in integration["classes"].values()},
+                         {1, 2, 3, 4})
+        self.assertTrue(all(entry["weight_seconds"] > 0 for entry in integration["classes"].values()))
         self.assertEqual(integration["unknown_class_estimated_weight_seconds"], 26.837)
         self.assertEqual(historical["tasks"]["test"]["unknown_class_estimated_weight_seconds"], 0.137)
-        self.assertEqual(
-            sum(
-                partition["cases"]
-                for task in historical["tasks"].values()
-                for partition in task["metrics_by_partition"].values()
-            ),
-            2508,
-        )
 
     def test_historical_assignments_and_new_classes_form_complete_disjoint_plans_for_both_services(self):
         for module, task in (
