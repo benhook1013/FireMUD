@@ -6,6 +6,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -397,8 +398,10 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
       Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> requireCurrentGrant) {
     Objects.requireNonNull(preparation, "timeline preparation");
     Objects.requireNonNull(requireCurrentGrant, "current successor grant check");
-    return repository.within(
+    var commitMayBeSent = new AtomicBoolean();
+    return installWithin(
         deadline,
+        commitMayBeSent,
         budget -> {
           origins.requireCaptured(transferId);
           var first = repository.page(transferId, -1);
@@ -415,6 +418,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
                               requireCurrentSource.run();
                               requireCurrentGrant.accept(budget);
                               proof.requireFresh();
+                              commitMayBeSent.set(true);
                             }))
                     .installOwner(
                         source,
@@ -483,6 +487,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
                                   requireCurrentGrant.accept(budget);
                                   reader.requireTransferReadbackConnection();
                                   proof.requireFresh();
+                                  commitMayBeSent.set(true);
                                 }))
                         .installOwner(
                             source,
@@ -512,6 +517,21 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
           repository.requireLiveObservation(verified.freshness());
           return verified;
         });
+  }
+
+  private VerifiedSuccessor installWithin(
+      OperationDeadline deadline,
+      AtomicBoolean commitMayBeSent,
+      Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, VerifiedSuccessor> install) {
+    try {
+      return repository.within(deadline, install);
+    } catch (CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable unavailable) {
+      // The budget rechecks cancellation and the wall cutoff after the guard, before sending
+      // COMMIT. A timed-out waiter cancels before reaching this catch, so a worker which has
+      // not yet reached the marker cannot send the commit afterward.
+      if (!commitMayBeSent.get()) throw unavailable;
+      throw new IllegalStateException("Original NEW capacity execution is indeterminate");
+    }
   }
 
   /** Rechecks the exact completed successor. This path cannot enroll, fence or install. */

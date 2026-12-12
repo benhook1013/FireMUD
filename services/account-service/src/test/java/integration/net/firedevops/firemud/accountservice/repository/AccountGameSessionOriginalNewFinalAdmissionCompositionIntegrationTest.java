@@ -472,8 +472,12 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           .containsEntry("state", "DENIED")
           .containsEntry("pttl", "-1");
       var replay =
-          assertThrows(CapacityRefusedException.class, () -> session.capacityOwner.commit(request, GS));
-      assertThat(assertExactAccountQuotaDenial(session, request, replay)).isEqualTo(denied.denialId());
+          assertThrows(
+              AccountTenantCapacityRepository.CapacityException.class,
+              () -> session.capacityOwner.commit(request, GS));
+      assertThat(replay.code()).isEqualTo(Failure.CAPACITY_QUOTA_EXCEEDED);
+      assertThat(replay.durableDenialId()).isEqualTo(denied.denialId());
+      assertExactAccountDenial(session, request, replay.code(), replay.durableDenialId());
       assertThat(
               session.dsl.fetchCount(
                   org.jooq.impl.DSL.table("account_tenant_capacity_reservations")))

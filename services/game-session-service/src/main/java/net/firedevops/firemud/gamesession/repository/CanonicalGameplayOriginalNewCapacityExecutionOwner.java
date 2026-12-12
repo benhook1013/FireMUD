@@ -181,6 +181,8 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
         originRedis()
             .readExact(origin, retained.ownerId(), retained.ownerFence(), retained.state());
       }
+      // Only proven physical custody may later travel with an owner transfer.
+      repository.recordPhysicalMarker(origin);
     } else if (retained.state() == CanonicalGameplayCapacityOrigin.State.DISPATCH_CLAIMED) {
       requireResumableOriginReplay(source, origin, retained);
     } else if (retained.state() != CanonicalGameplayCapacityOrigin.State.DENIED) {
@@ -238,6 +240,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     var repository = new CanonicalGameplayCapacityOriginRepository(sql());
     return repository.admitObservation(
         repository.readOrigin(request),
+        clock,
         clock.instant(),
         java.time.Instant.ofEpochMilli(budget.absoluteDeadlineMillis()));
   }
