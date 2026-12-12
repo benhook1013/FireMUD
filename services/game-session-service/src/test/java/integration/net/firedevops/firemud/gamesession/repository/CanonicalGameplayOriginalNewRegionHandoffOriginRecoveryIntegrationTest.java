@@ -236,8 +236,11 @@ class CanonicalGameplayOriginalNewRegionHandoffOriginRecoveryIntegrationTest
     var observationSource =
         new CanonicalGameplayRegionOwnerTransferObservationSource() {
           @Override
-          public Context readCurrent(UUID transferId, long targetOrdinal) {
-            var current = repository.readCurrent(transferId, targetOrdinal);
+          public Context readCurrent(
+              UUID transferId,
+              long targetOrdinal,
+              CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+            var current = repository.readCurrent(transferId, targetOrdinal, budget);
             if ("COMPLETED".equals(current.controlState())
                 && interruptConfirmation.getAndSet(false)) {
               throw new IllegalStateException("Controlled completed observation failure");
@@ -247,8 +250,10 @@ class CanonicalGameplayOriginalNewRegionHandoffOriginRecoveryIntegrationTest
 
           @Override
           public CanonicalGameplayTenantGameplayTagRepository.Assignment readAssignment(
-              UUID transitionId, CanonicalGameplayTenantGameplayTagRepository sourceTags) {
-            return repository.readAssignment(transitionId, sourceTags);
+              Context context,
+              CanonicalGameplayTenantGameplayTagRepository sourceTags,
+              CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+            return repository.readAssignment(context, sourceTags, budget);
           }
         };
     var receiver =

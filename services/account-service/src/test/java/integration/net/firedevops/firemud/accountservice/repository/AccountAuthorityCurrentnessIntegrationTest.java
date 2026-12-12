@@ -3,10 +3,10 @@ package integration.net.firedevops.firemud.accountservice.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -22,13 +22,14 @@ import net.firedevops.firemud.accountservice.repository.AccountAuthorityOutboxRe
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionCurrentReceipt;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
 import net.firedevops.firemud.accountservice.repository.AccountRealmAccessGrantRepository;
-import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
-import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
@@ -36,44 +37,57 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /** Canonical hosting lifecycle/source currentness and separate realm-grant tombstone/CAS proof. */
 class AccountAuthorityCurrentnessIntegrationTest {
-  private static final AccountPostgresIntegrationFixture postgres =
-      new AccountPostgresIntegrationFixture();
+  @TempDir Path invoiceCheckoutDirectory;
+
+  private AccountPostgresIntegrationFixture.OwnedDatabase database;
 
   @BeforeAll
-  static void startPostgres() {
-    postgres.start();
+  static void preparePostgres() {
+    AccountPostgresIntegrationFixture.prepareForkCurrentTemplate();
   }
 
-  @AfterAll
-  static void stopPostgres() {
-    postgres.stop();
+  @BeforeEach
+  void checkoutDatabase() {
+    database = AccountPostgresIntegrationFixture.checkoutForkCurrentDatabase();
+  }
+
+  @AfterEach
+  void dropDatabase() {
+    if (database != null) database.close();
   }
 
   @Test
   void subscriptionAndRealmGrantMutationsAdvanceCurrentnessAndKeepRevocationTombstone() {
-    String schema = "account_currentness_" + UUID.randomUUID().toString().replace("-", "");
-    var dataSource = postgres.dataSource(schema);
-    Flyway.configure()
-        .dataSource(dataSource)
-        .schemas(schema)
-        .defaultSchema(schema)
-        .placeholders(Map.of("serviceSchema", schema))
-        .locations("classpath:db/migration")
-        .load()
-        .migrate();
+    var dataSource = database.dataSource(AccountPostgresIntegrationFixture.FORK_CURRENT_SCHEMA);
     JdbcTemplate jdbc = new JdbcTemplate(dataSource);
     DSLContext dsl =
         DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
-    var fixture = CanonicalHostingSubscriptionTestFixture.create(dataSource);
-    var initialCommit = fixture.completeFirstInvoice();
-    UUID initialRequest = initialCommit.requestId();
-    long initialExpectedVersion =
+    var fixture =
+        CanonicalHostingSubscriptionTestFixture.create(dataSource)
+            .withCheckoutDirectory(invoiceCheckoutDirectory);
+    var checkout = fixture.awaitFirstInvoice();
+    var dispatch = checkout.authorize(CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    var originalConfirmation =
+        checkout.retainSignedSuccess(() ->
+            fixture
+                .transaction()
+                .executeWithoutResult(ignored ->
+                    assertThat(
+                            checkout
+                                .payments()
+                                .hasQualifyingSignedSuccessIntake(
+                                    checkout.invoice(), dispatch.requestId()))
+                        .isTrue()));
+    fixture.providerStatus("active");
+    var initialCommit =
         fixture
-            .dsl()
-            .fetchSingle(
-                "SELECT expected_row_version FROM subscription_lifecycle_operations WHERE request_id = ?",
-                initialRequest)
-            .get(0, Long.class);
+            .service()
+            .reconcile(
+                originalConfirmation.lifecycleRequestId(),
+                fixture.creation().requestId(),
+                originalConfirmation.expectedRowVersion(),
+                fixture.providerId(),
+                null);
     assertThat(initialCommit.outcome()).isEqualTo(Outcome.COMMITTED);
     var initial = fixture.service().readCurrent(fixture.tenantId());
     assertThat(initial.entitlementVersion()).isOne();
@@ -83,9 +97,9 @@ class AccountAuthorityCurrentnessIntegrationTest {
             fixture
                 .service()
                 .reconcile(
-                    initialRequest,
+                    originalConfirmation.lifecycleRequestId(),
                     fixture.creation().requestId(),
-                    initialExpectedVersion,
+                    originalConfirmation.expectedRowVersion(),
                     fixture.providerId(),
                     null))
         .isEqualTo(initialCommit);
@@ -120,11 +134,10 @@ class AccountAuthorityCurrentnessIntegrationTest {
         .isNotEqualTo(initial.tenantAuthorityEvent().eventId());
     assertCanonicalCheckpoint(fixture, changed);
 
-    assertThatThrownBy(
-            () ->
-                jdbc.update(
-                    "UPDATE subscription SET status = 'active', row_version = row_version + 1 WHERE subscription_id = ?",
-                    fixture.creation().subscriptionId()))
+    assertThatThrownBy(() ->
+            jdbc.update(
+                "UPDATE subscription SET status = 'active', row_version = row_version + 1 WHERE subscription_id = ?",
+                fixture.creation().subscriptionId()))
         .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
     int changedReads = fixture.transport().reads();
     assertThat(
@@ -191,10 +204,9 @@ class AccountAuthorityCurrentnessIntegrationTest {
 
     TransactionTemplate transaction =
         new TransactionTemplate(new DataSourceTransactionManager(dataSource));
-    transaction.executeWithoutResult(
-        status ->
-            grants.revokeByAccountIdAndTenantIdAndWorldSlugAndRealmSlug(
-                accountId, tenantId, "world", "private"));
+    transaction.executeWithoutResult(status ->
+        grants.revokeByAccountIdAndTenantIdAndWorldSlugAndRealmSlug(
+            accountId, tenantId, "world", "private"));
     AccountRealmAccessGrant revoked =
         grants
             .findByAccountIdAndTenantIdAndWorldSlugAndRealmSlug(
@@ -226,59 +238,48 @@ class AccountAuthorityCurrentnessIntegrationTest {
     assertThat(event.tenantBillingEventDigest()).isEqualTo(receipt.billingEventDigest());
     fixture
         .transaction()
-        .executeWithoutResult(
-            status -> {
-              var currentGeneration =
-                  new AccountAuthorityGenerationRepository(fixture.dsl())
-                      .read(AuthorityScope.tenant(fixture.tenantId()));
-              assertThat(currentGeneration.generation())
-                  .isEqualTo(event.tenantAuthorityGeneration());
-              assertThat(currentGeneration.sourceVersion())
-                  .isEqualTo(event.tenantAuthoritySourceVersion());
-              var checkpoint =
-                  new AccountAuthorityOutboxRepository(fixture.dsl())
-                      .readCheckpoint(event.outboxStreamKey())
-                      .orElseThrow();
-              assertThat(checkpoint.outboxSequence()).isEqualTo(event.outboxSequence());
-              assertThat(checkpoint.sourceEventId()).isEqualTo(event.eventId().toString());
-              assertThat(checkpoint.sourceEventDigest()).isEqualTo(event.eventDigest());
-              assertThat(
-                      fixture
-                          .jdbc()
-                          .queryForObject(
-                              "SELECT event_digest FROM account_tenant_entitlement_outbox_events WHERE tenant_uuid = ? AND tenant_billing_sequence = ? AND event_id = ?",
-                              String.class,
-                              fixture.tenantId(),
-                              receipt.tenantBillingSequence(),
-                              receipt.billingEventId()))
-                  .isEqualTo(receipt.billingEventDigest());
-              assertThat(
-                      fixture
-                          .jdbc()
-                          .queryForMap(
-                              "SELECT current_generation, tenant_billing_sequence, last_outbox_sequence, "
-                                  + "last_event_id, last_event_digest FROM account_tenant_authority_source_records WHERE tenant_uuid = ?",
-                              fixture.tenantId()))
-                  .containsEntry("current_generation", event.tenantAuthorityGeneration())
-                  .containsEntry("tenant_billing_sequence", receipt.tenantBillingSequence())
-                  .containsEntry("last_outbox_sequence", checkpoint.outboxSequence())
-                  .containsEntry("last_event_id", event.eventId().toString())
-                  .containsEntry("last_event_digest", event.eventDigest());
-            });
+        .executeWithoutResult(status -> {
+          var currentGeneration =
+              new AccountAuthorityGenerationRepository(fixture.dsl())
+                  .read(AuthorityScope.tenant(fixture.tenantId()));
+          assertThat(currentGeneration.generation()).isEqualTo(event.tenantAuthorityGeneration());
+          assertThat(currentGeneration.sourceVersion())
+              .isEqualTo(event.tenantAuthoritySourceVersion());
+          var checkpoint =
+              new AccountAuthorityOutboxRepository(fixture.dsl())
+                  .readCheckpoint(event.outboxStreamKey())
+                  .orElseThrow();
+          assertThat(checkpoint.outboxSequence()).isEqualTo(event.outboxSequence());
+          assertThat(checkpoint.sourceEventId()).isEqualTo(event.eventId().toString());
+          assertThat(checkpoint.sourceEventDigest()).isEqualTo(event.eventDigest());
+          assertThat(
+                  fixture
+                      .jdbc()
+                      .queryForObject(
+                          "SELECT event_digest FROM account_tenant_entitlement_outbox_events WHERE tenant_uuid = ? AND tenant_billing_sequence = ? AND event_id = ?",
+                          String.class,
+                          fixture.tenantId(),
+                          receipt.tenantBillingSequence(),
+                          receipt.billingEventId()))
+              .isEqualTo(receipt.billingEventDigest());
+          assertThat(
+                  fixture
+                      .jdbc()
+                      .queryForMap(
+                          "SELECT current_generation, tenant_billing_sequence, last_outbox_sequence, "
+                              + "last_event_id, last_event_digest FROM account_tenant_authority_source_records WHERE tenant_uuid = ?",
+                          fixture.tenantId()))
+              .containsEntry("current_generation", event.tenantAuthorityGeneration())
+              .containsEntry("tenant_billing_sequence", receipt.tenantBillingSequence())
+              .containsEntry("last_outbox_sequence", checkpoint.outboxSequence())
+              .containsEntry("last_event_id", event.eventId().toString())
+              .containsEntry("last_event_digest", event.eventDigest());
+        });
   }
 
   @Test
   void concurrentRealmGrantWritersCannotOverwriteAnObservedGeneration() throws Exception {
-    String schema = "account_grant_cas_" + UUID.randomUUID().toString().replace("-", "");
-    var dataSource = postgres.dataSource(schema);
-    Flyway.configure()
-        .dataSource(dataSource)
-        .schemas(schema)
-        .defaultSchema(schema)
-        .placeholders(Map.of("serviceSchema", schema))
-        .locations("classpath:db/migration")
-        .load()
-        .migrate();
+    var dataSource = database.dataSource(AccountPostgresIntegrationFixture.FORK_CURRENT_SCHEMA);
     JdbcTemplate jdbc = new JdbcTemplate(dataSource);
     DSLContext dsl =
         DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
@@ -332,8 +333,17 @@ class AccountAuthorityCurrentnessIntegrationTest {
         new TransactionTemplate(new DataSourceTransactionManager(dataSource));
     CountDownLatch ready = new CountDownLatch(2);
     CountDownLatch release = new CountDownLatch(1);
-    ExecutorService executor = Executors.newFixedThreadPool(2);
-    try {
+    Objects.requireNonNull(dataSource.getConnectionProperties()).setProperty("socketTimeout", "8");
+    ExecutorService executor =
+        Executors.newFixedThreadPool(2, Thread.ofPlatform().daemon().factory());
+    try (AutoCloseable stopWorkers =
+        () -> {
+          release.countDown();
+          executor.shutdownNow();
+          assertThat(executor.awaitTermination(20, TimeUnit.SECONDS))
+              .as("realm grant test workers terminated before database cleanup")
+              .isTrue();
+        }) {
       Future<String> first =
           executor.submit(() -> updateGrant(transaction, grants, firstWriter, ready, release));
       Future<String> second =
@@ -342,9 +352,6 @@ class AccountAuthorityCurrentnessIntegrationTest {
       release.countDown();
       assertThat(List.of(first.get(5, TimeUnit.SECONDS), second.get(5, TimeUnit.SECONDS)))
           .containsExactlyInAnyOrder("committed", "stale");
-    } finally {
-      release.countDown();
-      executor.shutdownNow();
     }
 
     AccountRealmAccessGrant persisted =

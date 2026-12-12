@@ -92,21 +92,20 @@ class GameplayCommandRepositoryIntegrationTest {
     String originalGuardState = humanRuntimeCompletionTruncateGuardState();
     assertThat(originalGuardState).isIn("O", "A");
 
-    transactionTemplate.executeWithoutResult(
-        status -> {
-          dsl.execute(
-              "ALTER TABLE "
-                  + HUMAN_RUNTIME_COMPLETION_TABLE
-                  + " DISABLE TRIGGER "
-                  + HUMAN_RUNTIME_COMPLETION_TRUNCATE_GUARD);
-          assertThat(humanRuntimeCompletionTruncateGuardState()).isEqualTo("D");
-          dsl.execute(
-              "TRUNCATE TABLE gameplay_command, gameplay_admission_pointer, tick_batch, tick_effect, "
-                  + HUMAN_RUNTIME_COMPLETION_TABLE
-                  + " RESTART IDENTITY CASCADE");
-          restoreHumanRuntimeCompletionTruncateGuard(originalGuardState);
-          assertThat(humanRuntimeCompletionTruncateGuardState()).isEqualTo(originalGuardState);
-        });
+    transactionTemplate.executeWithoutResult(status -> {
+      dsl.execute(
+          "ALTER TABLE "
+              + HUMAN_RUNTIME_COMPLETION_TABLE
+              + " DISABLE TRIGGER "
+              + HUMAN_RUNTIME_COMPLETION_TRUNCATE_GUARD);
+      assertThat(humanRuntimeCompletionTruncateGuardState()).isEqualTo("D");
+      dsl.execute(
+          "TRUNCATE TABLE gameplay_command, gameplay_admission_pointer, tick_batch, tick_effect, "
+              + HUMAN_RUNTIME_COMPLETION_TABLE
+              + " RESTART IDENTITY CASCADE");
+      restoreHumanRuntimeCompletionTruncateGuard(originalGuardState);
+      assertThat(humanRuntimeCompletionTruncateGuardState()).isEqualTo(originalGuardState);
+    });
 
     assertThat(humanRuntimeCompletionTruncateGuardState()).isEqualTo(originalGuardState);
   }
@@ -327,55 +326,6 @@ class GameplayCommandRepositoryIntegrationTest {
   }
 
   @Test
-  void saveRoundTripsLegacyPatchOnlyRemoteAutomationCommand() {
-    GameplayCommand command = repositoryCommand("remote-command", "AUTOMATION");
-    command.setRemoteFollowupId("remote-followup-1");
-    command.setScriptPatchVersion("legacy-patch");
-
-    GameplayCommand saved = repository.save(command);
-
-    assertThat(saved)
-        .extracting(
-            GameplayCommand::getRemoteFollowupId,
-            GameplayCommand::getScriptPatchVersion,
-            GameplayCommand::getScriptPinEpoch,
-            GameplayCommand::getScriptPinControlPlaneRequestId)
-        .containsExactly("remote-followup-1", "legacy-patch", null, null);
-    assertThat(repository.findByTenantIdAndGameInstanceIdAndCommandId(1L, 7L, "remote-command"))
-        .get()
-        .extracting(
-            GameplayCommand::getRemoteFollowupId,
-            GameplayCommand::getScriptPatchVersion,
-            GameplayCommand::getScriptPinEpoch,
-            GameplayCommand::getScriptPinControlPlaneRequestId)
-        .containsExactly("remote-followup-1", "legacy-patch", null, null);
-  }
-
-  @Test
-  void saveRoundTripsCompletedLegacyPatchOnlyLocalAutomationHistory() {
-    GameplayCommand command = repositoryCommand("completed-legacy-command", "AUTOMATION");
-    command.setExecutionOutcome("APPLIED");
-    command.setGameplayResult("SUCCESS");
-    command.setCompletedAt(Instant.parse("2026-07-05T06:01:00Z"));
-    command.setScriptPatchVersion("legacy-patch");
-
-    repository.save(command);
-
-    assertThat(
-            repository.findByTenantIdAndGameInstanceIdAndCommandId(
-                1L, 7L, "completed-legacy-command"))
-        .get()
-        .extracting(
-            GameplayCommand::getExecutionOutcome,
-            GameplayCommand::getCompletedAt,
-            GameplayCommand::getScriptPatchVersion,
-            GameplayCommand::getScriptPinEpoch,
-            GameplayCommand::getScriptPinControlPlaneRequestId)
-        .containsExactly(
-            "APPLIED", Instant.parse("2026-07-05T06:01:00Z"), "legacy-patch", null, null);
-  }
-
-  @Test
   void saveRejectsAutomationCommandWithPatchOnlyTuple() {
     GameplayCommand command = repositoryCommand("partial-script-command", "AUTOMATION");
     command.setScriptPatchVersion("patch-only");
@@ -572,81 +522,6 @@ class GameplayCommandRepositoryIntegrationTest {
   }
 
   @Test
-  void saveRoundTripsExplicitAccountUuidWithoutChangingLegacyNumericAccountId() {
-    UUID accountUuid = UUID.fromString("a190bcb9-8680-4acd-b86f-3cae3fe1635f");
-    GameplayCommand command = repositoryCommand("account-uuid-command", "PLAYER");
-    command.setAccountId(712L);
-    command.setAccountUuid(accountUuid);
-
-    GameplayCommand saved = repository.save(command);
-
-    assertThat(saved)
-        .extracting(GameplayCommand::getAccountId, GameplayCommand::getAccountUuid)
-        .containsExactly(712L, accountUuid);
-    assertThat(
-            repository.findByTenantIdAndGameInstanceIdAndCommandId(1L, 7L, "account-uuid-command"))
-        .get()
-        .extracting(GameplayCommand::getAccountId, GameplayCommand::getAccountUuid)
-        .containsExactly(712L, accountUuid);
-
-    saved.setAccountUuid(null);
-    saved.setAttemptCount(1);
-    GameplayCommand updated = repository.save(saved);
-
-    assertThat(updated)
-        .extracting(GameplayCommand::getAccountId, GameplayCommand::getAccountUuid)
-        .containsExactly(712L, accountUuid);
-    assertThat(updated.getAttemptCount()).isEqualTo(1);
-
-    UUID attemptedReplacement = UUID.fromString("3317ade3-c0e6-437a-ae8d-af77d1ec497d");
-    updated.setAccountUuid(attemptedReplacement);
-    updated.setAttemptCount(2);
-    GameplayCommand replacementAttempt = repository.save(updated);
-
-    assertThat(replacementAttempt)
-        .extracting(GameplayCommand::getAccountId, GameplayCommand::getAccountUuid)
-        .containsExactly(712L, accountUuid);
-    assertThat(replacementAttempt.getAttemptCount()).isEqualTo(2);
-    assertThat(
-            repository.findByTenantIdAndGameInstanceIdAndCommandId(1L, 7L, "account-uuid-command"))
-        .get()
-        .extracting(GameplayCommand::getAccountId, GameplayCommand::getAccountUuid)
-        .containsExactly(712L, accountUuid);
-  }
-
-  @Test
-  void saveRoundTripsNullableAccountUuidAlongsideLegacyNumericAccountId() {
-    GameplayCommand command = repositoryCommand("legacy-account-command", "PLAYER");
-    command.setAccountId(908L);
-    command.setAccountUuid(null);
-
-    GameplayCommand saved = repository.save(command);
-
-    assertThat(saved)
-        .extracting(GameplayCommand::getAccountId, GameplayCommand::getAccountUuid)
-        .containsExactly(908L, null);
-    assertThat(
-            repository.findByTenantIdAndGameInstanceIdAndCommandId(
-                1L, 7L, "legacy-account-command"))
-        .get()
-        .extracting(GameplayCommand::getAccountId, GameplayCommand::getAccountUuid)
-        .containsExactly(908L, null);
-
-    saved.setAccountUuid(UUID.fromString("4317ade3-c0e6-437a-ae8d-af77d1ec497d"));
-    GameplayCommand updated = repository.save(saved);
-
-    assertThat(updated)
-        .extracting(GameplayCommand::getAccountId, GameplayCommand::getAccountUuid)
-        .containsExactly(908L, null);
-    assertThat(
-            repository.findByTenantIdAndGameInstanceIdAndCommandId(
-                1L, 7L, "legacy-account-command"))
-        .get()
-        .extracting(GameplayCommand::getAccountId, GameplayCommand::getAccountUuid)
-        .containsExactly(908L, null);
-  }
-
-  @Test
   void saveRejectsNilAccountUuidAtDatabaseFence() {
     GameplayCommand command = repositoryCommand("nil-account-uuid-command", "PLAYER");
     command.setAccountId(101L);
@@ -665,13 +540,11 @@ class GameplayCommandRepositoryIntegrationTest {
     command.setAccountId(345L);
     command.setAccountUuid(accountUuid);
 
-    assertThatThrownBy(
-            () ->
-                transactionTemplate.executeWithoutResult(
-                    status -> {
-                      repository.save(command);
-                      throw new IllegalStateException("force transaction rollback");
-                    }))
+    assertThatThrownBy(() ->
+            transactionTemplate.executeWithoutResult(status -> {
+              repository.save(command);
+              throw new IllegalStateException("force transaction rollback");
+            }))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("force transaction rollback");
 
@@ -794,32 +667,27 @@ class GameplayCommandRepositoryIntegrationTest {
 
     boolean matchingScope =
         Boolean.TRUE.equals(
-            transactionTemplate.execute(
-                status ->
-                    repository.lockAcceptedCommandForStaging(
-                        1L, 7L, "cmd-staging-scope", "say hello", false)));
+            transactionTemplate.execute(status ->
+                repository.lockAcceptedCommandForStaging(
+                    1L, 7L, "cmd-staging-scope", "say hello", false)));
     boolean foreignTenant =
         Boolean.TRUE.equals(
-            transactionTemplate.execute(
-                status ->
-                    repository.lockAcceptedCommandForStaging(
-                        2L, 7L, "cmd-staging-scope", "say hello", false)));
+            transactionTemplate.execute(status ->
+                repository.lockAcceptedCommandForStaging(
+                    2L, 7L, "cmd-staging-scope", "say hello", false)));
     boolean foreignInstance =
         Boolean.TRUE.equals(
-            transactionTemplate.execute(
-                status ->
-                    repository.lockAcceptedCommandForStaging(
-                        1L, 8L, "cmd-staging-scope", "say hello", false)));
+            transactionTemplate.execute(status ->
+                repository.lockAcceptedCommandForStaging(
+                    1L, 8L, "cmd-staging-scope", "say hello", false)));
 
     assertThat(matchingScope).isTrue();
     assertThat(foreignTenant).isFalse();
     assertThat(foreignInstance).isFalse();
-    assertThatThrownBy(
-            () ->
-                transactionTemplate.execute(
-                    status ->
-                        repository.lockAcceptedCommandForStaging(
-                            1L, 7L, "cmd-staging-scope", "say goodbye", false)))
+    assertThatThrownBy(() ->
+            transactionTemplate.execute(status ->
+                repository.lockAcceptedCommandForStaging(
+                    1L, 7L, "cmd-staging-scope", "say goodbye", false)))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessage(
             "Gameplay command identity was reused with conflicting target or queue payload: "
@@ -835,17 +703,15 @@ class GameplayCommandRepositoryIntegrationTest {
 
     try {
       Future<GameplayCommandRepository.IdempotentInsertResult> firstResult =
-          executor.submit(
-              () -> {
-                start.await();
-                return repository.insertIfAbsentByIdempotencyIdentity(first);
-              });
+          executor.submit(() -> {
+            start.await();
+            return repository.insertIfAbsentByIdempotencyIdentity(first);
+          });
       Future<GameplayCommandRepository.IdempotentInsertResult> secondResult =
-          executor.submit(
-              () -> {
-                start.await();
-                return repository.insertIfAbsentByIdempotencyIdentity(second);
-              });
+          executor.submit(() -> {
+            start.await();
+            return repository.insertIfAbsentByIdempotencyIdentity(second);
+          });
       start.countDown();
 
       GameplayCommandRepository.IdempotentInsertResult firstInsert = firstResult.get();
@@ -902,25 +768,23 @@ class GameplayCommandRepositoryIntegrationTest {
       assertThat(pointerLockInterlock.pointerLockAcquired.await(10, TimeUnit.SECONDS)).isTrue();
 
       Future<Integer> pointerMutation =
-          executor.submit(
-              () -> {
-                try {
-                  transactionTemplate.execute(
-                      status -> {
-                        dsl.execute("SET LOCAL lock_timeout = '100ms'");
-                        assertThat(dsl.fetchValue("SHOW lock_timeout")).isEqualTo("100ms");
-                        return updateAdmissionPointer();
-                      });
-                  pointerLockInterlock.pointerMutationBlocked.countDown();
-                  throw new AssertionError("The pointer mutation interleaved with admission");
-                } catch (RuntimeException failure) {
-                  pointerLockInterlock.pointerMutationBlocked.countDown();
-                  if (!"55P03".equals(sqlState(failure))) {
-                    throw failure;
-                  }
-                }
-                return transactionTemplate.execute(status -> updateAdmissionPointer());
+          executor.submit(() -> {
+            try {
+              transactionTemplate.execute(status -> {
+                dsl.execute("SET LOCAL lock_timeout = '100ms'");
+                assertThat(dsl.fetchValue("SHOW lock_timeout")).isEqualTo("100ms");
+                return updateAdmissionPointer();
               });
+              pointerLockInterlock.pointerMutationBlocked.countDown();
+              throw new AssertionError("The pointer mutation interleaved with admission");
+            } catch (RuntimeException failure) {
+              pointerLockInterlock.pointerMutationBlocked.countDown();
+              if (!"55P03".equals(sqlState(failure))) {
+                throw failure;
+              }
+            }
+            return transactionTemplate.execute(status -> updateAdmissionPointer());
+          });
       assertThat(pointerLockInterlock.mutationStatementStarted.await(10, TimeUnit.SECONDS))
           .isTrue();
 

@@ -270,23 +270,17 @@ class AccountHostingSubscriptionTerminalResolutionCompositionPostgresIntegration
               .tx(() -> generations.read(AuthorityScope.account(hosting.accountUuid())));
       hosting
           .transport()
-          .duringRead(
-              () ->
-                  issued
-                      .sources()
-                      .tx(
-                          () -> {
-                            var account =
-                                issued
-                                    .sources()
-                                    .accounts
-                                    .findById(hosting.accountId())
-                                    .orElseThrow();
-                            account.setRole("admin");
-                            // Generic authority events lack the closed operation receipt required
-                            // by current-source readback, so this advance must fail closed there.
-                            return issued.sources().accounts.save(account);
-                          }));
+          .duringRead(() ->
+              issued
+                  .sources()
+                  .tx(() -> {
+                    var account =
+                        issued.sources().accounts.findById(hosting.accountId()).orElseThrow();
+                    account.setRole("admin");
+                    // Generic authority events lack the closed operation receipt required
+                    // by current-source readback, so this advance must fail closed there.
+                    return issued.sources().accounts.save(account);
+                  }));
       assertThatThrownBy(() -> resolve(failed, issued.account().getEmail(), OTP))
           .isExactlyInstanceOf(SourceEvidenceUnavailableException.class)
           .hasMessage("Account authority source evidence is unavailable or inconsistent");
@@ -340,12 +334,25 @@ class AccountHostingSubscriptionTerminalResolutionCompositionPostgresIntegration
     var hosting =
         CanonicalHostingSubscriptionTestFixture.create(
             Objects.requireNonNull(issued.sources().manager.getDataSource()), issued.account());
-    var claim =
+    var lifecycle = hosting.longClaimLifecycleRepository();
+    var workerClaim =
         Objects.requireNonNull(
-            hosting
-                .service()
-                .claimProvisioning(hosting.creation().requestId(), 1, UUID.randomUUID())
+            Objects.requireNonNull(
+                    hosting
+                        .transaction()
+                        .execute(status ->
+                            lifecycle.claim(hosting.creation().requestId(), 1, UUID.randomUUID())))
                 .claim());
+    // Retain the original dispatch before observing the controlled provider subscription.
+    var prepared =
+        hosting
+            .transaction()
+            .execute(status -> lifecycle.prepareProviderDispatch(workerClaim, UUID.randomUUID()));
+    var dispatch =
+        Objects.requireNonNull(
+            hosting.transaction().execute(status -> lifecycle.readProviderDispatch(prepared)));
+    assertThat(dispatch.initialCallAllowed()).isTrue();
+    var claim = dispatch.claim();
     UUID failedRequest = UUID.randomUUID();
     hosting.providerStatus("incomplete");
     Outcome outcome = null;
@@ -537,6 +544,7 @@ class AccountHostingSubscriptionTerminalResolutionCompositionPostgresIntegration
             "subscription",
             "subscription_current_observations",
             "subscription_provisioning_work",
+            "subscription_provider_dispatch_claim",
             "subscription_lifecycle_operations",
             "subscription_lifecycle_attempts",
             "subscription_lifecycle_observations",

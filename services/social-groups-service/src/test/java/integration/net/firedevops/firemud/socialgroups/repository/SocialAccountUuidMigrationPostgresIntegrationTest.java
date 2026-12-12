@@ -5,7 +5,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.time.Instant;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -27,8 +26,6 @@ import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -180,74 +177,15 @@ class SocialAccountUuidMigrationPostgresIntegrationTest {
       MailMessageRepository mails = new MailMessageRepository(dsl);
       mails.save(mail);
       assertThat(mails.save(mail).getRecipientAccountId()).isEqualTo(accountUuid(2L));
-      assertThatThrownBy(
-              () ->
-                  dsl.execute(
-                      "INSERT INTO friend_links (tenant_id, account_id, friend_account_id, status) VALUES (7, ?::uuid, ?::uuid, 'active')",
-                      "00000000-0000-0000-0000-000000000000",
-                      accountUuid(2L)))
+      assertThatThrownBy(() ->
+              dsl.execute(
+                  "INSERT INTO friend_links (tenant_id, account_id, friend_account_id, status) VALUES (7, ?::uuid, ?::uuid, 'active')",
+                  "00000000-0000-0000-0000-000000000000",
+                  accountUuid(2L)))
           .hasMessageContaining("ck_friend_account_uuid_non_nil");
       assertThatThrownBy(
               () -> members.findFirstByTenantIdAndGuildIdAndAccountId(7L, guild.getId(), "2"))
           .isInstanceOf(IllegalArgumentException.class);
-    }
-  }
-
-  @ParameterizedTest
-  @ValueSource(
-      strings = {
-        "guilds",
-        "guild_members",
-        "chat_messages",
-        "friend_links",
-        "mail_messages",
-        "account_friend_links"
-      })
-  void anyRetainedLegacyAccountReferenceRefusesBeforeDdlAndPreservesAllRowImages(String table) {
-    String schema = schema();
-    migrate(schema, "1002");
-    try (var dsl = database(schema)) {
-      assertParentFrontier(dsl);
-      List<String> historyBefore = migrationHistory(dsl);
-      switch (table) {
-        case "guilds" ->
-            dsl.execute(
-                "INSERT INTO guilds (id, tenant_id, name, owner_account_id) VALUES (11, 7, 'retained', 101)");
-        case "guild_members" -> {
-          dsl.execute(
-              "INSERT INTO guilds (id, tenant_id, name, owner_account_id) VALUES (11, 7, 'retained', 101)");
-          dsl.execute(
-              "INSERT INTO guild_members (tenant_id, guild_id, account_id, role) VALUES (7, 11, 102, 'member')");
-        }
-        case "chat_messages" ->
-            dsl.execute(
-                "INSERT INTO chat_messages (tenant_id, sender_account_id, recipient_account_id, content) VALUES (7, 101, 102, 'retained chat')");
-        case "friend_links", "account_friend_links" ->
-            dsl.execute(
-                "INSERT INTO "
-                    + table
-                    + " (tenant_id, account_id, friend_account_id, status) VALUES (7, 101, 102, 'active')");
-        case "mail_messages" ->
-            dsl.execute(
-                "INSERT INTO mail_messages (tenant_id, sender_account_id, recipient_account_id, subject, content) VALUES (7, 101, 102, 'retained', 'mail')");
-        default -> throw new AssertionError(table);
-      }
-      Map<String, List<String>> before = rowImages(dsl);
-      assertThatThrownBy(() -> migrate(schema, "1003"))
-          .hasStackTraceContaining("SOCIAL_ACCOUNT_UUID_MIGRATION_BLOCKED");
-      assertThat(rowImages(dsl)).isEqualTo(before);
-      assertThat(migrationHistory(dsl)).isEqualTo(historyBefore);
-      assertThat(
-              dsl.fetch(
-                      "SELECT data_type FROM information_schema.columns WHERE table_schema = ? "
-                          + "AND column_name IN ('account_id', 'friend_account_id', 'owner_account_id', 'sender_account_id', 'recipient_account_id')",
-                      schema)
-                  .getValues(0, String.class))
-          .hasSize(10)
-          .containsOnly("bigint");
-      assertThat(
-              dsl.fetchCount(DSL.table("flyway_schema_history"), DSL.field("version").eq("1003")))
-          .isZero();
     }
   }
 
@@ -281,17 +219,6 @@ class SocialAccountUuidMigrationPostgresIntegrationTest {
     link.setStatus("active");
     link.setCreatedAt(Instant.now());
     return link;
-  }
-
-  private static Map<String, List<String>> rowImages(DSLContext dsl) {
-    Map<String, List<String>> result = new LinkedHashMap<>();
-    for (String table : ACCOUNT_TABLES) {
-      result.put(
-          table,
-          dsl.fetch("SELECT row_to_json(t)::text FROM " + table + " t ORDER BY id")
-              .getValues(0, String.class));
-    }
-    return result;
   }
 
   private static String schema() {

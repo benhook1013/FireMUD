@@ -6,7 +6,7 @@ Accepted
 
 ## Implementation Status
 
-The current first implementation cut has fenced preparation and activation seams and a synchronous termination surface with Entity Management cleanup, but the architecture does not yet prove the complete Temporal-coordinated lifecycle, termination from `PREPARING`, separate failed-instance cleanup convergence, an extensible durable-owner acknowledgement registry, all-owner `TERMINATED` gating, or the required stuck-state telemetry. Replacement cutover also lacks the World-owned one-shot hold record, pointer-commit reconciliation, termination predicate, and focused proof described below. This decision records the target contract and does not claim those gaps are closed.
+The complete Temporal-coordinated lifecycle, owner cleanup acknowledgement, all-owner `TERMINATED` gating, stuck-state telemetry, and the replacement-cutover hold are not yet implemented or proven. Status and proof: [Game authoring, publishing, and activation tracker](../../project-management/implementation-tracking/game-authoring-publishing-and-activation.md).
 
 ## Decision Record
 

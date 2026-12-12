@@ -134,12 +134,19 @@ validation_cancelled_before_checks() {
      "ShellCheck", "Frontend Checks", "Dev Tool Contract Checks", "Helm Transaction Proof", "Account Coverage Aggregate",
      "Game Session Coverage Aggregate", "World Coverage Aggregate", "Validation Gate"] as $historical_names
     | [$gate.steps[] | select(.name == "Declare dev tool contract split")] as $split_markers
-    | (if ($split_markers | length) == 1
-       then [($historical_names + ["Dev Tool Validation Contracts"])]
-       else [$historical_names, ($historical_names + ["Dev Tool Validation Contracts"])] end) as $inventories
+    | [$gate.steps[] | select(.name == "Declare combined Helm validation")] as $helm_markers
+    | [$gate.steps[] | select(.name == "Declare combined Flyway and gRPC validation")] as $sanity_markers
+    | ($historical_names + ["Dev Tool Validation Contracts"]) as $split_names
+    | ($split_names - ["Helm Chart Lint", "Helm Render Validation"] + ["Helm Chart and Render Validation"]) as $combined_helm_names
+    | ($combined_helm_names - ["Flyway Migration Sanity Checks", "gRPC Transport Configuration Sanity Checks"] + ["Flyway and gRPC Sanity Checks"]) as $combined_sanity_names
+    | (if ($sanity_markers | length) == 1 then [$combined_sanity_names]
+       elif ($helm_markers | length) == 1 then [$combined_helm_names, $combined_sanity_names]
+       elif ($split_markers | length) == 1 then [$split_names, $combined_helm_names, $combined_sanity_names]
+       else [$historical_names, $split_names, $combined_helm_names, $combined_sanity_names] end) as $inventories
     | .[0] as $snapshot
     | type == "array" and length == 1 and ($snapshot.jobs | type) == "array" and
-      ($split_markers | length) <= 1 and
+      ($split_markers | length) <= 1 and ($helm_markers | length) <= 1 and
+      ($sanity_markers | length) <= 1 and
       any($inventories[]; . as $names |
         $snapshot.total_count == ($names | length) and
         ($snapshot.jobs | length) == ($names | length) and
@@ -344,12 +351,12 @@ while IFS=$'\t' read -r app_slug check_name details_url check_run_id check_statu
     --arg expected_pr "${PR_NUMBER}" \
     --arg expected_display_title "${expected_display_title}" \
     '. as $run
-    | ((try (.display_title | capture("^(?<name>.*) pr-(?<pr>[1-9][0-9]*) base-(?<base>[0-9A-Fa-f]{40}) head-(?<head>[0-9A-Fa-f]{40})$")) catch null) // {}) as $title
+    | ((try (.display_title | capture("^(?<name>.*) pr-(?<pr>[1-9][0-9]*) base-(?<base>[0-9A-Fa-f]{40}) head-(?<head>[0-9A-Fa-f]{40})( merge-[0-9A-Fa-f]{40} mode-(required|metadata))?$")) catch null) // {}) as $title
     | if ($run.id | type) == "number" and
           ($run.workflow_id | type) == "number" and
           ($run.id == ($expected_id | tonumber)) and
           ($run.workflow_id == ($expected_workflow_id | tonumber)) and
-        ($run.name == $expected_name or $run.name == $expected_display_title) and
+        ($run.name == $expected_name or (($run.name // "") | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == $expected_display_title) and
         (
           $run.path == $expected_path or
           (
@@ -365,10 +372,10 @@ while IFS=$'\t' read -r app_slug check_name details_url check_run_id check_statu
           (($run.pull_requests | length) > 0 and
             any($run.pull_requests[]; ((.number // null) | tostring) == $expected_pr)) or
           (($run.pull_requests | length) == 0 and
-            ($run.display_title // null) == $expected_display_title)
+            (($run.display_title // "") | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == $expected_display_title)
         )
       then
-        if ($run.display_title // null) == $expected_display_title then
+        if (($run.display_title // "") | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == $expected_display_title then
           "current"
         elif (($run.pull_requests | length) > 0) and
           $title.name == $expected_name and $title.pr == $expected_pr and
@@ -439,7 +446,7 @@ while IFS=$'\t' read -r app_slug check_name details_url check_run_id check_statu
           .run_id == ($expected_run_id | tonumber) and
           .name == $expected_gate_name and
           (.workflow_name == $expected_workflow_name or
-            .workflow_name == $expected_display_title) and
+            ((.workflow_name // "") | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == $expected_display_title) and
           .head_sha == $expected_head and
           ((.check_run_url // "") | endswith("/check-runs/\($expected_check_run_id)"))
       then "true" else "false" end' \

@@ -1,7 +1,7 @@
 {
   "scriptId": "game-session.original-new-origin-final-admission.v1",
   "resourcePath": "redis/lua/game-session-original-new-final-admission.lua",
-  "sha256": "dbe6c73f1ab47d4155d20494d4566fb75025b5f003f1c853d12643b2eb0ee953",
+  "sha256": "0c1a79d16877c24ed676a3a2cf0721165252c8b62e45319c83487e821cd4d2db",
   "owner": "game-session-service",
   "principal": "gamesession_coord_app",
   "role": "COORDINATION",
@@ -104,6 +104,12 @@
     },
     {
       "name": "capacityExecutionDigest"
+    },
+    {
+      "name": "finalAdmissionAtMillis"
+    },
+    {
+      "name": "finalContinuityExpiresAtMillis"
     },
     {
       "name": "originDigest"

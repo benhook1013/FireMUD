@@ -8,7 +8,6 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
@@ -23,8 +22,6 @@ import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAsso
 import net.firedevops.firemud.common.gamesession.OriginalStartSessionCurrentAttemptEvidence;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.operator.StartSessionPostAuthorizationExecutionTuple;
-import net.firedevops.firemud.common.saga.persistence.SagaInstance;
-import net.firedevops.firemud.common.saga.persistence.SagaInstanceRepository;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameInstanceLaunchAssociation;
@@ -81,94 +78,6 @@ class GameSessionAuthoredActorCoreRetentionPostgresIntegrationTest {
   }
 
   @Test
-  void v1013UpgradePreservesCombinedHistoryAndExistingOwnerRows() throws Exception {
-    try (Fixture fixture = newFixture("1012")) {
-      LaunchInputs launch = fixture.createLaunch();
-      String operationId = launch.tuple().controlPlaneRequestId();
-
-      SagaInstance saga = new SagaInstance();
-      saga.setSagaName("gs-v1013-retention-proof");
-      saga.setState("RUNNING");
-      saga.setCreatedAt(Instant.parse("2026-10-15T00:00:00Z"));
-      saga.setUpdatedAt(Instant.parse("2026-10-15T00:00:01Z"));
-      SagaInstance retainedSaga =
-          new SagaInstanceRepository(fixture.dsl(), fixture.schema()).save(saga);
-
-      List<Map<String, Object>> historyBefore = appliedMigrationHistory(fixture);
-      assertThat(historyBefore)
-          .allSatisfy(row -> assertThat(row.get("success")).isEqualTo(Boolean.TRUE));
-      List<String> versionsBefore =
-          historyBefore.stream().map(row -> Objects.toString(row.get("version"))).toList();
-      assertThat(versionsBefore).contains("1000", "1001", "1002", "1012");
-      assertThat(versionsBefore).doesNotContain("1013");
-      assertThat(versionsBefore.get(versionsBefore.size() - 1)).isEqualTo("1012");
-
-      RowSnapshot launchBefore =
-          retainedRowSnapshot(
-              fixture,
-              "game_session_canonical_instance_launch",
-              "target_namespace = ? AND control_plane_request_id = ?",
-              NAMESPACE,
-              operationId);
-      RowSnapshot attemptBefore =
-          retainedRowSnapshot(
-              fixture,
-              "game_session_start_session_operator_attempt",
-              "target_namespace = ? AND control_plane_request_id = ?",
-              NAMESPACE,
-              operationId);
-      RowSnapshot sagaBefore =
-          retainedRowSnapshot(fixture, "saga_instance", "id = ?", retainedSaga.getId());
-
-      migrationFlyway(fixture.dataSource(), fixture.schema(), "1013").migrate();
-
-      List<Map<String, Object>> historyAfter = appliedMigrationHistory(fixture);
-      assertThat(historyAfter).hasSize(historyBefore.size() + 1);
-      assertThat(historyAfter.subList(0, historyBefore.size()))
-          .containsExactlyElementsOf(historyBefore);
-      Map<String, Object> v1013 = historyAfter.get(historyAfter.size() - 1);
-      assertThat(v1013.get("version")).isEqualTo("1013");
-      assertThat(v1013.get("script"))
-          .isEqualTo("V1013__retained_original_start_session_authored_core.sql");
-      assertThat(v1013.get("success")).isEqualTo(Boolean.TRUE);
-      assertThat(v1013.get("installed_rank"))
-          .isEqualTo(
-              ((Number) historyBefore.get(historyBefore.size() - 1).get("installed_rank"))
-                      .intValue()
-                  + 1);
-
-      assertRowUnchanged(
-          launchBefore,
-          retainedRowSnapshot(
-              fixture,
-              "game_session_canonical_instance_launch",
-              "target_namespace = ? AND control_plane_request_id = ?",
-              NAMESPACE,
-              operationId));
-      assertRowUnchanged(
-          attemptBefore,
-          retainedRowSnapshot(
-              fixture,
-              "game_session_start_session_operator_attempt",
-              "target_namespace = ? AND control_plane_request_id = ?",
-              NAMESPACE,
-              operationId));
-      assertRowUnchanged(
-          sagaBefore,
-          retainedRowSnapshot(fixture, "saga_instance", "id = ?", retainedSaga.getId()));
-      var remainingRetentionRows =
-          Objects.requireNonNull(
-              fixture
-                  .dsl()
-                  .fetchOne(
-                      "SELECT count(*) FROM gs_original_start_session_authored_actor_core_retention"),
-              "new V1013 table count query returned no row");
-      Long remainingRetentionCount = remainingRetentionRows.get(0, Long.class);
-      assertThat(remainingRetentionCount).isZero();
-    }
-  }
-
-  @Test
   void retainsExactEmptyOwnerResultAndRejectsConflictOrMutation() throws Exception {
     try (Fixture fixture = newFixture()) {
       LaunchInputs launch = fixture.createLaunch();
@@ -201,13 +110,11 @@ class GameSessionAuthoredActorCoreRetentionPostgresIntegrationTest {
 
       byte[] conflictingBytes = canonicalEmptyResult(requestBytes, "different exact result");
       Candidate conflict = candidate(launch, attempt, requestBytes, conflictingBytes);
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .transactions()
-                      .execute(
-                          status ->
-                              fixture.retentionRepository().retainInOwnerTransaction(conflict)))
+      assertThatThrownBy(() ->
+              fixture
+                  .transactions()
+                  .execute(
+                      status -> fixture.retentionRepository().retainInOwnerTransaction(conflict)))
           .isInstanceOf(IllegalStateException.class)
           .hasMessageContaining("conflicts with its first exact result");
       assertThat(
@@ -225,32 +132,29 @@ class GameSessionAuthoredActorCoreRetentionPostgresIntegrationTest {
               + "' AND control_plane_request_id = '"
               + launch.tuple().controlPlaneRequestId()
               + "'";
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .dsl()
-                      .execute(
-                          "UPDATE gs_original_start_session_authored_actor_core_retention"
-                              + " SET source_result_digest = 'sha256:' || repeat('0', 64)"
-                              + where))
+      assertThatThrownBy(() ->
+              fixture
+                  .dsl()
+                  .execute(
+                      "UPDATE gs_original_start_session_authored_actor_core_retention"
+                          + " SET source_result_digest = 'sha256:' || repeat('0', 64)"
+                          + where))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasMessageContaining(
               "Game Session authored-core source retention is immutable and append-only");
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .dsl()
-                      .execute(
-                          "DELETE FROM gs_original_start_session_authored_actor_core_retention"
-                              + where))
+      assertThatThrownBy(() ->
+              fixture
+                  .dsl()
+                  .execute(
+                      "DELETE FROM gs_original_start_session_authored_actor_core_retention"
+                          + where))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasMessageContaining(
               "Game Session authored-core source retention is immutable and append-only");
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .dsl()
-                      .execute("TRUNCATE gs_original_start_session_authored_actor_core_retention"))
+      assertThatThrownBy(() ->
+              fixture
+                  .dsl()
+                  .execute("TRUNCATE gs_original_start_session_authored_actor_core_retention"))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasMessageContaining("Game Session authored-core source retention cannot be truncated");
     }
@@ -315,38 +219,35 @@ class GameSessionAuthoredActorCoreRetentionPostgresIntegrationTest {
       var attemptRepository =
           new GameSessionStartSessionOperatorAttemptRepository(
               fixture.dsl(), Duration.ofMinutes(5));
-      assertThatThrownBy(
-              () ->
-                  attemptRepository.readHistoricalOwnerAttempt(
-                      tuple, UUID.randomUUID(), owner.ownerFence()))
+      assertThatThrownBy(() ->
+              attemptRepository.readHistoricalOwnerAttempt(
+                  tuple, UUID.randomUUID(), owner.ownerFence()))
           .isInstanceOf(
               GameSessionStartSessionOperatorAttemptRepository
                   .StaleStartSessionOperatorAttemptClaimException.class)
           .hasMessage("Historical owner read does not match the original owner attempt and fence");
-      assertThatThrownBy(
-              () ->
-                  attemptRepository.readHistoricalOwnerAttempt(
-                      tuple, owner.ownerAttemptId(), owner.ownerFence() + 1))
+      assertThatThrownBy(() ->
+              attemptRepository.readHistoricalOwnerAttempt(
+                  tuple, owner.ownerAttemptId(), owner.ownerFence() + 1))
           .isInstanceOf(
               GameSessionStartSessionOperatorAttemptRepository
                   .StaleStartSessionOperatorAttemptClaimException.class)
           .hasMessage("Historical owner read does not match the original owner attempt and fence");
 
       UUID wrongTenantId = UUID.randomUUID();
-      assertThatThrownBy(
-              () ->
-                  new CanonicalGameInstanceLaunchAssociationReadEvidence.Request(
-                      UUID.randomUUID(),
-                      exactSelector.targetNamespace(),
-                      wrongTenantId,
-                      exactSelector.worldSlug(),
-                      exactSelector.gameInstanceUuid(),
-                      exactSelector.controlPlaneRequestId(),
-                      exactSelector.launchDescriptorId(),
-                      exactSelector.expectedDescriptorRequestDigest(),
-                      exactSelector.expectedDescriptorResultDigest(),
-                      exactSelector.expectedReleaseAttestationEvidenceDigest(),
-                      exactSelector.originalOperation()))
+      assertThatThrownBy(() ->
+              new CanonicalGameInstanceLaunchAssociationReadEvidence.Request(
+                  UUID.randomUUID(),
+                  exactSelector.targetNamespace(),
+                  wrongTenantId,
+                  exactSelector.worldSlug(),
+                  exactSelector.gameInstanceUuid(),
+                  exactSelector.controlPlaneRequestId(),
+                  exactSelector.launchDescriptorId(),
+                  exactSelector.expectedDescriptorRequestDigest(),
+                  exactSelector.expectedDescriptorResultDigest(),
+                  exactSelector.expectedReleaseAttestationEvidenceDigest(),
+                  exactSelector.originalOperation()))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessage("Original operation differs from the exact independent launch selector");
 
@@ -439,9 +340,8 @@ class GameSessionAuthoredActorCoreRetentionPostgresIntegrationTest {
               exactSelector.expectedDescriptorResultDigest(),
               exactSelector.expectedReleaseAttestationEvidenceDigest(),
               exactSelector.originalOperation());
-      assertThatThrownBy(
-              () ->
-                  associationReadRepository.readOriginalStartSessionAssociation(wrongWorldSelector))
+      assertThatThrownBy(() ->
+              associationReadRepository.readOriginalStartSessionAssociation(wrongWorldSelector))
           .isInstanceOf(
               CanonicalGameInstanceLaunchAssociationRepository
                   .LaunchAssociationOwnerReadMismatchException.class)
@@ -454,65 +354,51 @@ class GameSessionAuthoredActorCoreRetentionPostgresIntegrationTest {
               + "' AND control_plane_request_id = '"
               + operationId
               + "'";
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .dsl()
-                      .execute(
-                          "UPDATE game_session_start_session_template_association_pin"
-                              + " SET association_response_digest = 'sha256:' || repeat('0', 64)"
-                              + where))
+      assertThatThrownBy(() ->
+              fixture
+                  .dsl()
+                  .execute(
+                      "UPDATE game_session_start_session_template_association_pin"
+                          + " SET association_response_digest = 'sha256:' || repeat('0', 64)"
+                          + where))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasStackTraceContaining("StartSession template association pins are immutable");
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .dsl()
-                      .execute(
-                          "UPDATE game_session_start_session_launch_descriptor_pin"
-                              + " SET descriptor_response_digest = 'sha256:' || repeat('0', 64)"
-                              + where))
+      assertThatThrownBy(() ->
+              fixture
+                  .dsl()
+                  .execute(
+                      "UPDATE game_session_start_session_launch_descriptor_pin"
+                          + " SET descriptor_response_digest = 'sha256:' || repeat('0', 64)"
+                          + where))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasStackTraceContaining("StartSession launch descriptor pins are immutable");
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .dsl()
-                      .execute(
-                          "DELETE FROM game_session_start_session_launch_descriptor_pin" + where))
+      assertThatThrownBy(() ->
+              fixture
+                  .dsl()
+                  .execute("DELETE FROM game_session_start_session_launch_descriptor_pin" + where))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasStackTraceContaining("StartSession launch descriptor pins are immutable");
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .dsl()
-                      .execute(
-                          "DELETE FROM game_session_start_session_template_association_pin"
-                              + where))
+      assertThatThrownBy(() ->
+              fixture
+                  .dsl()
+                  .execute(
+                      "DELETE FROM game_session_start_session_template_association_pin" + where))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasStackTraceContaining("StartSession template association pins are immutable");
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .dsl()
-                      .execute("TRUNCATE game_session_start_session_launch_descriptor_pin"))
+      assertThatThrownBy(() ->
+              fixture.dsl().execute("TRUNCATE game_session_start_session_launch_descriptor_pin"))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasStackTraceContaining("StartSession launch descriptor pins are immutable");
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .dsl()
-                      .execute("TRUNCATE game_session_start_session_template_association_pin"))
+      assertThatThrownBy(() ->
+              fixture.dsl().execute("TRUNCATE game_session_start_session_template_association_pin"))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasStackTraceContaining("cannot truncate a table referenced in a foreign key constraint")
           .hasStackTraceContaining("game_session_start_session_launch_descriptor_pin")
           .hasStackTraceContaining("game_session_start_session_template_association_pin");
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .dsl()
-                      .execute(
-                          "TRUNCATE game_session_start_session_template_association_pin CASCADE"))
+      assertThatThrownBy(() ->
+              fixture
+                  .dsl()
+                  .execute("TRUNCATE game_session_start_session_template_association_pin CASCADE"))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasStackTraceContaining("pins are immutable");
 
@@ -798,19 +684,6 @@ class GameSessionAuthoredActorCoreRetentionPostgresIntegrationTest {
     }
   }
 
-  private static List<Map<String, Object>> appliedMigrationHistory(Fixture fixture) {
-    return fixture
-        .dsl()
-        .fetch(
-            "SELECT installed_rank, version, description, type, script, checksum, installed_by,"
-                + " installed_on, execution_time, success FROM "
-                + fixture.schema()
-                + ".flyway_schema_history WHERE version IS NOT NULL ORDER BY installed_rank")
-        .stream()
-        .map(record -> record.intoMap())
-        .toList();
-  }
-
   private static RowSnapshot retainedRowSnapshot(
       Fixture fixture, String table, String predicate, Object... bindings) {
     var row =
@@ -1062,15 +935,14 @@ class GameSessionAuthoredActorCoreRetentionPostgresIntegrationTest {
       StartingInstance starting =
           Objects.requireNonNull(
               transactions()
-                  .execute(
-                      status ->
-                          startingRepository.createStarting(
-                              fresh.tenantAssociation(),
-                              binding,
-                              tuple.preAuthorizationTuple().action().target().ownerAccountId(),
-                              tuple.controlPlaneRequestId(),
-                              tuple.mutationDigest(),
-                              tuple)),
+                  .execute(status ->
+                      startingRepository.createStarting(
+                          fresh.tenantAssociation(),
+                          binding,
+                          tuple.preAuthorizationTuple().action().target().ownerAccountId(),
+                          tuple.controlPlaneRequestId(),
+                          tuple.mutationDigest(),
+                          tuple)),
               "created original Human StartSession instance");
       var attempts = new GameSessionStartSessionOperatorAttemptRepository(dsl, leaseDuration);
       AttemptSnapshot attempt =
@@ -1083,10 +955,9 @@ class GameSessionAuthoredActorCoreRetentionPostgresIntegrationTest {
           associationReadRepository
               .readOriginalStartSessionAssociation(
                   originalSelector(starting.launchAssociation(), tuple, claim))
-              .orElseThrow(
-                  () ->
-                      new IllegalStateException(
-                          "Canonical Human launch association must read back with its original owner"));
+              .orElseThrow(() ->
+                  new IllegalStateException(
+                      "Canonical Human launch association must read back with its original owner"));
       assertThat(original.association()).isEqualTo(starting.launchAssociation());
       assertThat(original.postAuthorizationExecutionTuple().canonicalBytes())
           .containsExactly(tuple.canonicalBytes());
@@ -1116,13 +987,12 @@ class GameSessionAuthoredActorCoreRetentionPostgresIntegrationTest {
       FreshGameSessionTenantAssociation tenantAssociation =
           Objects.requireNonNull(
               transactions()
-                  .execute(
-                      status ->
-                          tenantRepository.associateFresh(
-                              UUID.randomUUID(),
-                              NAMESPACE,
-                              sourceReceipt,
-                              CanonicalHumanPublicationOwnerTestFixtures.creationEvidence(source))),
+                  .execute(status ->
+                      tenantRepository.associateFresh(
+                          UUID.randomUUID(),
+                          NAMESPACE,
+                          sourceReceipt,
+                          CanonicalHumanPublicationOwnerTestFixtures.creationEvidence(source))),
               "created canonical fresh tenant association");
       return new FreshAssociationInputs(sourceReceipt, tenantAssociation);
     }

@@ -42,7 +42,10 @@ class AccountCredentialAbuseServiceTest {
     try (var key = key()) {
       var owner =
           new AccountCredentialAbuseService(
-              AccountCredentialAbusePolicySource.controlled(policy(), key), backend, clock);
+              AccountCredentialAbusePolicySource.controlled(policy(), key),
+              backend,
+              clock,
+              () -> 0L);
       var other = service(key, backend);
       var permit = owner.admit(source(Transport.HTTP), "player@example.test").permit();
       assertThat(owner.isUsable(permit)).isTrue();
@@ -192,6 +195,17 @@ class AccountCredentialAbuseServiceTest {
             .admit(source(Transport.HTTP), "unknown@example.test");
     assertThat(result.outcome()).isEqualTo(Outcome.UNAVAILABLE);
     assertThat(result.toString()).doesNotContain("private-input", "unknown@example.test");
+
+    backend.admissionFailure = new IllegalStateException("private backend diagnostic");
+    try (var key = key()) {
+      var failed = service(key, backend).admit(source(Transport.HTTP), "unknown@example.test");
+      assertThat(backend.buckets).hasSize(1);
+      assertThat(failed.outcome()).isEqualTo(Outcome.UNAVAILABLE);
+      assertThat(failed.retryAfter()).isEqualTo(policy().unavailableRetry());
+      assertThat(failed.permit()).isNull();
+      assertThat(failed.toString())
+          .doesNotContain("private backend diagnostic", "unknown@example.test");
+    }
   }
 
   static AccountCredentialAbusePolicy policy() {
@@ -224,7 +238,7 @@ class AccountCredentialAbuseServiceTest {
   private static AccountCredentialAbuseService service(
       AccountCredentialAbuseSubjectKeys.DigestKey key, Backend backend) {
     return new AccountCredentialAbuseService(
-        AccountCredentialAbusePolicySource.controlled(policy(), key), backend, CLOCK);
+        AccountCredentialAbusePolicySource.controlled(policy(), key), backend, CLOCK, () -> 0L);
   }
 
   private static CredentialSourceContext source(Transport transport) {
@@ -236,11 +250,13 @@ class AccountCredentialAbuseServiceTest {
     AccountCredentialAbusePolicy.Signals signals =
         new AccountCredentialAbusePolicy.Signals(0, 0, 0);
     boolean recorded = true;
+    RuntimeException admissionFailure;
     int failures;
 
     public AccountCredentialAbusePolicy.Signals admit(
         AccountCredentialAbusePolicy policy, Buckets input, Instant now) {
       buckets.add(input);
+      if (admissionFailure != null) throw admissionFailure;
       return signals;
     }
 

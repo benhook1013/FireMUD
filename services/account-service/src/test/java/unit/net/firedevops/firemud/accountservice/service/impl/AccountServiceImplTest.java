@@ -8,6 +8,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
@@ -152,6 +154,48 @@ class AccountServiceImplTest {
 
   private AccountServiceImpl service;
   private JwtUtil jwtUtil;
+
+  @Test
+  void guardedControlUiLookupUsesCanonicalEmailAndRechecksAdmissionOnAnOrdinaryMiss() {
+    var admission = org.mockito.Mockito.mock(Runnable.class);
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    try {
+      var failure =
+          assertThrows(
+              AuthenticationException.class,
+              () ->
+                  service.authenticateControlUiPrimaryIdentity(
+                      "  Owner@Example.Test  ", "unused-fixture-secret", admission));
+      assertEquals(AuthenticationErrorCodes.INVALID_CREDENTIALS, failure.getCode());
+      var ordered = org.mockito.Mockito.inOrder(accountRepository, admission);
+      ordered.verify(accountRepository).findByEmail("owner@example.test");
+      ordered.verify(admission).run();
+      verify(accountRepository, never()).findByUsername(org.mockito.ArgumentMatchers.anyString());
+      verifyNoInteractions(accountEmailLoginChallengeRepository);
+    } finally {
+      TransactionSynchronizationManager.clear();
+    }
+  }
+
+  @Test
+  void legacyControlUiLookupStillUsesTheOrdinaryUsernameFallback() {
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    try {
+      var failure =
+          assertThrows(
+              AuthenticationException.class,
+              () ->
+                  service.authenticateControlUiPrimaryIdentity(
+                      "OrdinaryOwner", "unused-fixture-secret"));
+      assertEquals(AuthenticationErrorCodes.INVALID_CREDENTIALS, failure.getCode());
+      var ordered = org.mockito.Mockito.inOrder(accountRepository);
+      ordered.verify(accountRepository).findByEmail("ordinaryowner");
+      ordered.verify(accountRepository).findByUsername("OrdinaryOwner");
+      verifyNoInteractions(accountEmailLoginChallengeRepository);
+    } finally {
+      TransactionSynchronizationManager.clear();
+    }
+  }
 
   @BeforeEach
   void setup() {
@@ -330,11 +374,10 @@ class AccountServiceImplTest {
     service.setCanonicalPublicRealmScopeOwner(owner);
     SessionContext.setContext("e9e3aa54-9712-4e01-8767-f23f3c662e64", List.of(), Map.of());
     when(owner.listRealmScopes("bootstrap", "source-tenant", "demo"))
-        .thenAnswer(
-            invocation -> {
-              assertTrue(SessionContext.hasAuthenticatedCallerContext());
-              throw new IllegalStateException("Canonical source requires workload-only context");
-            });
+        .thenAnswer(invocation -> {
+          assertTrue(SessionContext.hasAuthenticatedCallerContext());
+          throw new IllegalStateException("Canonical source requires workload-only context");
+        });
     try {
       assertThrows(
           IllegalStateException.class,
@@ -452,10 +495,9 @@ class AccountServiceImplTest {
   private static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments>
       ordinaryIssuanceIdentityFailures() {
     return java.util.Arrays.stream(OrdinaryIssuance.values())
-        .flatMap(
-            mode ->
-                java.util.Arrays.stream(IdentityFailure.values())
-                    .map(failure -> org.junit.jupiter.params.provider.Arguments.of(mode, failure)));
+        .flatMap(mode ->
+            java.util.Arrays.stream(IdentityFailure.values())
+                .map(failure -> org.junit.jupiter.params.provider.Arguments.of(mode, failure)));
   }
 
   @ParameterizedTest
@@ -555,6 +597,189 @@ class AccountServiceImplTest {
     org.mockito.Mockito.verify(accountRepository, org.mockito.Mockito.never())
         .findByAccountUuid(org.mockito.ArgumentMatchers.any());
     verifyNoInteractions(sessionService);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"password, true, false", "123456, false, true", "wrong, false, false"})
+  void billingVerificationKeepsOnlyAcceptedPasswordWhenChallengeIsReplaced(
+      String credential, boolean passwordAccepted, boolean otpAccepted) {
+    Account account = ordinaryIssuanceAccount();
+    ordinaryIssuanceChallenge(account);
+    var verification =
+        service.preverifyBillingPrimaryCredential(
+            account.getAccountUuid(), account.getEmail(), credential);
+
+    var replacement = ordinaryIssuanceChallenge(account);
+    replacement.setId(4L);
+    if (!passwordAccepted) {
+      when(accountEmailLoginChallengeRepository.tryLockAccountChallenge(account.getId()))
+          .thenReturn(true);
+    }
+
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    try {
+      if (passwordAccepted) {
+        assertEquals(
+            account.getAccountUuid(),
+            service.applyBillingPrimaryVerification(account, verification).accountId());
+        verify(accountEmailLoginChallengeRepository, never())
+            .tryLockAccountChallenge(account.getId());
+      } else if (otpAccepted) {
+        assertThrows(
+            IllegalStateException.class,
+            () -> service.applyBillingPrimaryVerification(account, verification));
+      } else {
+        var denied =
+            assertThrows(
+                AuthenticationException.class,
+                () -> service.applyBillingPrimaryVerification(account, verification));
+        assertEquals(AuthenticationErrorCodes.INVALID_CREDENTIALS, denied.getCode());
+      }
+    } finally {
+      TransactionSynchronizationManager.clear();
+    }
+
+    assertEquals(0, replacement.getInvalidAttemptCount());
+    verify(accountEmailLoginChallengeRepository, never())
+        .delete(org.mockito.ArgumentMatchers.any());
+    verify(accountEmailLoginChallengeRepository, never()).save(org.mockito.ArgumentMatchers.any());
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void billingVerificationPreservesPasswordWhenMatchingOtpBecomesStale(boolean replaceChallenge) {
+    Account account = ordinaryIssuanceAccount();
+    var original = ordinaryIssuanceChallenge(account);
+    original.setCodeHash(hash("password"));
+    var verification =
+        service.preverifyBillingPrimaryCredential(
+            account.getAccountUuid(), account.getEmail(), "password");
+
+    var current = original;
+    if (replaceChallenge) {
+      current = ordinaryIssuanceChallenge(account);
+      current.setId(4L);
+      current.setCodeHash(hash("replacement-otp"));
+    } else {
+      current.setExpiresAt(java.time.LocalDateTime.now().minusSeconds(1));
+    }
+    when(accountEmailLoginChallengeRepository.tryLockAccountChallenge(account.getId()))
+        .thenReturn(true);
+
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    try {
+      assertEquals(
+          account.getAccountUuid(),
+          service.applyBillingPrimaryVerification(account, verification).accountId());
+    } finally {
+      TransactionSynchronizationManager.clear();
+    }
+
+    if (replaceChallenge) {
+      verify(accountEmailLoginChallengeRepository, never())
+          .delete(org.mockito.ArgumentMatchers.any());
+    } else {
+      verify(accountEmailLoginChallengeRepository).delete(original);
+    }
+    verify(accountEmailLoginChallengeRepository, never()).save(org.mockito.ArgumentMatchers.any());
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void billingVerificationStillRequiresCurrentPasswordHashAndMode(boolean changedPassword) {
+    Account account = ordinaryIssuanceAccount();
+    ordinaryIssuanceChallenge(account);
+    var verification =
+        service.preverifyBillingPrimaryCredential(
+            account.getAccountUuid(), account.getEmail(), "password");
+    Account locked = new Account();
+    locked.setId(account.getId());
+    locked.setAccountUuid(account.getAccountUuid());
+    locked.setAccountUuidSourceNumericId(account.getAccountUuidSourceNumericId());
+    locked.setAccountUuidProvenance(account.getAccountUuidProvenance());
+    locked.setEmail(account.getEmail());
+    locked.setLoginAuthModes(changedPassword ? account.getLoginAuthModes() : "EMAIL_OTP");
+    locked.setPasswordHash(changedPassword ? hash("replacement") : account.getPasswordHash());
+    ordinaryIssuanceChallenge(account).setId(4L);
+
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    try {
+      assertThrows(
+          IllegalStateException.class,
+          () -> service.applyBillingPrimaryVerification(locked, verification));
+    } finally {
+      TransactionSynchronizationManager.clear();
+    }
+
+    verify(accountEmailLoginChallengeRepository, never()).tryLockAccountChallenge(account.getId());
+  }
+
+  @ParameterizedTest
+  @CsvSource({"1,true", "5,false"})
+  void billingVerificationConsumesMatchedOtpAfterAnotherAttemptOnlyWhileStillActive(
+      int invalidAttempts, boolean active) {
+    Account account = ordinaryIssuanceAccount();
+    var original = ordinaryIssuanceChallenge(account);
+    var verification =
+        service.preverifyBillingPrimaryCredential(
+            account.getAccountUuid(), account.getEmail(), "123456");
+    var current = ordinaryIssuanceChallenge(account);
+    current.setCodeHash(original.getCodeHash());
+    current.setExpiresAt(original.getExpiresAt());
+    current.setInvalidAttemptCount(invalidAttempts);
+    current.setUpdatedAt(java.time.LocalDateTime.now());
+    when(accountEmailLoginChallengeRepository.tryLockAccountChallenge(account.getId()))
+        .thenReturn(true);
+    if (active) {
+      when(accountEmailLoginChallengeRepository.consumeCurrent(current)).thenReturn(true);
+    }
+
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    try {
+      if (active) {
+        assertEquals(
+            account.getAccountUuid(),
+            service.applyBillingPrimaryVerification(account, verification).accountId());
+      } else {
+        assertThrows(
+            AuthenticationException.class,
+            () -> service.applyBillingPrimaryVerification(account, verification));
+      }
+    } finally {
+      TransactionSynchronizationManager.clear();
+    }
+    if (active) {
+      verify(accountEmailLoginChallengeRepository).consumeCurrent(current);
+    } else {
+      verify(accountEmailLoginChallengeRepository, never())
+          .consumeCurrent(org.mockito.ArgumentMatchers.any());
+    }
+    verify(accountEmailLoginChallengeRepository, never()).save(org.mockito.ArgumentMatchers.any());
+  }
+
+  @Test
+  void billingVerificationCountsFailedCredentialAgainstUnchangedChallenge() {
+    Account account = ordinaryIssuanceAccount();
+    var challenge = ordinaryIssuanceChallenge(account);
+    var verification =
+        service.preverifyBillingPrimaryCredential(
+            account.getAccountUuid(), account.getEmail(), "wrong");
+    when(accountEmailLoginChallengeRepository.tryLockAccountChallenge(account.getId()))
+        .thenReturn(true);
+
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    try {
+      var denied =
+          assertThrows(
+              AuthenticationException.class,
+              () -> service.applyBillingPrimaryVerification(account, verification));
+      assertEquals(AuthenticationErrorCodes.INVALID_CREDENTIALS, denied.getCode());
+    } finally {
+      TransactionSynchronizationManager.clear();
+    }
+
+    assertEquals(1, challenge.getInvalidAttemptCount());
+    verify(accountEmailLoginChallengeRepository).save(challenge);
   }
 
   private Account ordinaryIssuanceAccount() {
@@ -780,15 +1005,14 @@ class AccountServiceImplTest {
         new CreateAccountRequest("demo", "  DEMO@example.com ", "password");
     UUID accountUuid = UUID.fromString("4cae05e8-7a6b-4b14-9d44-665e3eec450b");
     when(accountRepository.save(org.mockito.ArgumentMatchers.any(Account.class)))
-        .thenAnswer(
-            invocation -> {
-              Account saved = invocation.getArgument(0);
-              saved.setId(1L);
-              saved.setAccountUuid(accountUuid);
-              saved.setAccountUuidProvenance(AccountIdentityProvenance.ACCOUNT_REPOSITORY_INSERT);
-              saved.setAccountUuidSourceNumericId(1L);
-              return saved;
-            });
+        .thenAnswer(invocation -> {
+          Account saved = invocation.getArgument(0);
+          saved.setId(1L);
+          saved.setAccountUuid(accountUuid);
+          saved.setAccountUuidProvenance(AccountIdentityProvenance.ACCOUNT_REPOSITORY_INSERT);
+          saved.setAccountUuidSourceNumericId(1L);
+          return saved;
+        });
 
     AccountDto dto = service.createAccount(request);
 
@@ -812,15 +1036,14 @@ class AccountServiceImplTest {
   @Test
   void createAccountRejectsPublicIdentityWithoutExactPersistedSourceRow() {
     when(accountRepository.save(org.mockito.ArgumentMatchers.any(Account.class)))
-        .thenAnswer(
-            invocation -> {
-              Account saved = invocation.getArgument(0);
-              saved.setId(1L);
-              saved.setAccountUuid(UUID.fromString("4cae05e8-7a6b-4b14-9d44-665e3eec450b"));
-              saved.setAccountUuidProvenance(AccountIdentityProvenance.ACCOUNT_REPOSITORY_INSERT);
-              saved.setAccountUuidSourceNumericId(2L);
-              return saved;
-            });
+        .thenAnswer(invocation -> {
+          Account saved = invocation.getArgument(0);
+          saved.setId(1L);
+          saved.setAccountUuid(UUID.fromString("4cae05e8-7a6b-4b14-9d44-665e3eec450b"));
+          saved.setAccountUuidProvenance(AccountIdentityProvenance.ACCOUNT_REPOSITORY_INSERT);
+          saved.setAccountUuidSourceNumericId(2L);
+          return saved;
+        });
 
     assertThrows(
         IllegalStateException.class,
@@ -876,6 +1099,15 @@ class AccountServiceImplTest {
     assertEquals(generation, result.membershipAuthorityGeneration());
     assertFalse(result.replayed());
     assertTrue(result.gameplayAdmissionAllowed());
+    var sourceOrder = org.mockito.Mockito.inOrder(accountRepository, f.sources);
+    sourceOrder
+        .verify(accountRepository)
+        .lockCanonicalJoinAccounts(f.scope.tenantId(), f.scope.accountId());
+    sourceOrder.verify(f.sources).readCurrentSourceSelection(f.scope.tenantId());
+    sourceOrder
+        .verify(accountRepository)
+        .lockCanonicalJoinAccounts(f.scope.tenantId(), f.scope.accountId());
+    sourceOrder.verify(f.sources).readCurrentSourceSelection(f.scope.tenantId());
     org.mockito.Mockito.verify(f.demos).revalidate(f.demo);
     org.mockito.Mockito.verify(f.targets, org.mockito.Mockito.times(2))
         .readPublishedRealmAdmissionOwner(org.mockito.ArgumentMatchers.any());
@@ -984,6 +1216,27 @@ class AccountServiceImplTest {
     assertEquals("ACTIVE", f.currentMembership.getLifecycleState());
     assertEquals(9L, f.currentMembership.getMembershipVersion());
     assertEquals(4L, f.currentMembership.getMembershipAuthorityGeneration());
+
+    if ("paid".equals(sourceKind)) {
+      var order =
+          org.mockito.Mockito.inOrder(accountRepository, accountJoinOperationRepository, f.hosting);
+      order.verify(accountRepository).findByAccountUuidForUpdate(f.scope.accountId());
+      order
+          .verify(accountJoinOperationRepository)
+          .insertCanonicalIntent(f.requestId, f.scope, f.binding);
+      order
+          .verify(accountRepository)
+          .lockCanonicalJoinAccounts(f.scope.tenantId(), f.scope.accountId());
+      order.verify(accountRepository).findByAccountUuidForUpdate(f.scope.accountId());
+      order.verify(f.hosting).prepareCurrentRead(f.scope.tenantId());
+      order
+          .verify(accountRepository)
+          .lockCanonicalJoinAccounts(f.scope.tenantId(), f.scope.accountId());
+      order.verify(accountRepository).findByAccountUuidForUpdate(f.scope.accountId());
+      order.verify(f.hosting).readCurrent(paidFence, null);
+      org.mockito.Mockito.verify(accountRepository, org.mockito.Mockito.times(3))
+          .findByAccountUuidForUpdate(f.scope.accountId());
+    }
 
     org.mockito.Mockito.verify(f.terminal)
         .commitCanonicalJoin(
@@ -1105,6 +1358,8 @@ class AccountServiceImplTest {
       String outcome) {
     var f = canonicalJoinFixture();
     when(f.pending.status()).thenReturn("FAILED");
+    when(accountJoinOperationRepository.findCanonicalEvidenceByRequestId(f.requestId))
+        .thenReturn(Optional.of(f.pending));
     when(f.pending.outcome()).thenReturn(outcome);
     when(accountJoinOperationRepository.finishCanonicalFailure(
             f.requestId, f.scope, f.binding, outcome))
@@ -1117,6 +1372,8 @@ class AccountServiceImplTest {
     assertTrue(result.replayed());
     assertEquals(outcome, result.outcomeCode());
     verifyNoInteractions(f.targets, f.sources, f.demos, f.hosting, f.observer, f.terminal);
+    org.mockito.Mockito.verify(accountRepository, org.mockito.Mockito.never())
+        .lockCanonicalJoinAccounts(f.scope.tenantId(), f.scope.accountId());
     org.mockito.Mockito.verify(accountJoinOperationRepository)
         .finishCanonicalFailure(f.requestId, f.scope, f.binding, outcome);
     org.mockito.Mockito.verify(sessionService, org.mockito.Mockito.times(2))
@@ -1127,6 +1384,8 @@ class AccountServiceImplTest {
   void canonicalFailedRetryStillChecksLockedRequestIdentity() {
     var f = canonicalJoinFixture();
     when(f.pending.status()).thenReturn("FAILED");
+    when(accountJoinOperationRepository.findCanonicalEvidenceByRequestId(f.requestId))
+        .thenReturn(Optional.of(f.pending));
     when(f.pending.outcome()).thenReturn("PUBLIC_PRODUCTION_ADMISSION_DENIED");
     when(accountJoinOperationRepository.finishCanonicalFailure(
             f.requestId, f.scope, f.binding, "PUBLIC_PRODUCTION_ADMISSION_DENIED"))
@@ -1136,7 +1395,7 @@ class AccountServiceImplTest {
     assertEquals(
         "IDEMPOTENCY_CONFLICT",
         assertThrows(AuthenticationException.class, f::browserJoin).getCode());
-    org.mockito.Mockito.verify(accountJoinOperationRepository, org.mockito.Mockito.times(2))
+    org.mockito.Mockito.verify(accountJoinOperationRepository)
         .findCanonicalEvidenceForUpdateByRequestId(f.requestId);
     verifyNoInteractions(f.targets, f.sources, f.demos, f.hosting, f.observer, f.terminal);
   }
@@ -1145,6 +1404,8 @@ class AccountServiceImplTest {
   void canonicalFailedRetryStillRechecksCallerBeforeLockedReplay() {
     var f = canonicalJoinFixture();
     when(f.pending.status()).thenReturn("FAILED");
+    when(accountJoinOperationRepository.findCanonicalEvidenceByRequestId(f.requestId))
+        .thenReturn(Optional.of(f.pending));
     when(sessionService.isAccountSessionActive(f.account.getId(), f.bootstrap))
         .thenReturn(true, false);
     assertEquals(
@@ -1232,18 +1493,16 @@ class AccountServiceImplTest {
           when(f.demos.revalidate(f.demo)).thenThrow(unavailable).thenReturn(f.demo);
       case "member" ->
           org.mockito.Mockito.doThrow(unavailable)
-              .doAnswer(
-                  invocation ->
-                      f.joined.get() ? Optional.of(f.currentMembership) : Optional.empty())
+              .doAnswer(invocation ->
+                  f.joined.get() ? Optional.of(f.currentMembership) : Optional.empty())
               .when(accountTenantMembershipRepository)
               .findFreshMembershipForUpdate(f.scope.accountId(), f.scope.tenantId());
       case "terminal" ->
           org.mockito.Mockito.doThrow(unavailable)
-              .doAnswer(
-                  invocation -> {
-                    f.joined.set(true);
-                    return f.committed;
-                  })
+              .doAnswer(invocation -> {
+                f.joined.set(true);
+                return f.committed;
+              })
               .when(f.terminal)
               .commitCanonicalJoin(f.scope, f.requestId, f.binding, null, null, null);
       default -> throw new AssertionError(stage);
@@ -1311,10 +1570,8 @@ class AccountServiceImplTest {
         org.mockito.Mockito.mock(Target.class, org.mockito.AdditionalAnswers.delegatesTo(f.target));
     when(changed.activeWorldEpoch()).thenReturn(2L);
     var reads = new java.util.concurrent.atomic.AtomicInteger();
-    org.mockito.Mockito.doAnswer(
-            invocation ->
-                f.resolve(
-                    invocation.getArgument(0), reads.incrementAndGet() == 1 ? f.target : changed))
+    org.mockito.Mockito.doAnswer(invocation ->
+            f.resolve(invocation.getArgument(0), reads.incrementAndGet() == 1 ? f.target : changed))
         .when(f.targets)
         .resolvePublishedRealmAdmissionTarget(org.mockito.ArgumentMatchers.any());
     assertEquals(
@@ -1472,10 +1729,9 @@ class AccountServiceImplTest {
     var f = canonicalJoinFixture();
     var clock = org.mockito.Mockito.mock(Clock.class);
     when(clock.instant())
-        .thenAnswer(
-            invocation ->
-                Instant.parse(f.scope.evaluatedAt())
-                    .plusSeconds(!afterCoordinator || f.joined.get() ? 120 : 1));
+        .thenAnswer(invocation ->
+            Instant.parse(f.scope.evaluatedAt())
+                .plusSeconds(!afterCoordinator || f.joined.get() ? 120 : 1));
     f.compose(clock);
 
     assertEquals(
@@ -1512,9 +1768,8 @@ class AccountServiceImplTest {
     var committed = new AtomicBoolean();
     var clock = org.mockito.Mockito.mock(Clock.class);
     when(clock.instant())
-        .thenAnswer(
-            invocation ->
-                Instant.parse(f.scope.evaluatedAt()).plusSeconds(committed.get() ? 120 : 1));
+        .thenAnswer(invocation ->
+            Instant.parse(f.scope.evaluatedAt()).plusSeconds(committed.get() ? 120 : 1));
     f.compose(clock);
     org.mockito.Mockito.doAnswer(
             invocation -> {
@@ -1676,11 +1931,10 @@ class AccountServiceImplTest {
     org.mockito.Mockito.clearInvocations(sessionService);
     var result =
         canonicalGameSessionPeer()
-            .call(
-                () ->
-                    service.joinPublicProductionFromGameSession(
-                        caller,
-                        new JoinPublicProductionRequest(f.scope.connectScopeId(), f.requestId)));
+            .call(() ->
+                service.joinPublicProductionFromGameSession(
+                    caller,
+                    new JoinPublicProductionRequest(f.scope.connectScopeId(), f.requestId)));
     assertTrue(result.success());
     assertEquals(f.scope.tenantId(), result.tenantId());
     assertFalse(result.replayed());
@@ -1708,15 +1962,14 @@ class AccountServiceImplTest {
     }
     assertEquals(
         "AUTH_UNAVAILABLE",
-        peer.call(
-                () ->
-                    assertThrows(
-                        AuthenticationException.class,
-                        () ->
-                            service.joinPublicProductionFromGameSession(
-                                f.directCaller(f.requestId),
-                                new JoinPublicProductionRequest(
-                                    f.scope.connectScopeId(), f.requestId))))
+        peer.call(() ->
+                assertThrows(
+                    AuthenticationException.class,
+                    () ->
+                        service.joinPublicProductionFromGameSession(
+                            f.directCaller(f.requestId),
+                            new JoinPublicProductionRequest(
+                                f.scope.connectScopeId(), f.requestId))))
             .getCode());
     verifyNoInteractions(f.reader, accountJoinOperationRepository, f.terminal);
   }
@@ -1739,15 +1992,14 @@ class AccountServiceImplTest {
     assertEquals(
         "CONNECT_SCOPE_MISMATCH",
         canonicalGameSessionPeer()
-            .call(
-                () ->
-                    assertThrows(
-                        AuthenticationException.class,
-                        () ->
-                            service.joinPublicProductionFromGameSession(
-                                caller,
-                                new JoinPublicProductionRequest(
-                                    f.scope.connectScopeId(), f.requestId))))
+            .call(() ->
+                assertThrows(
+                    AuthenticationException.class,
+                    () ->
+                        service.joinPublicProductionFromGameSession(
+                            caller,
+                            new JoinPublicProductionRequest(
+                                f.scope.connectScopeId(), f.requestId))))
             .getCode());
     verifyNoInteractions(accountJoinOperationRepository, f.terminal);
   }
@@ -1893,43 +2145,42 @@ class AccountServiceImplTest {
       when(targets.resolvePublishedRealmAdmissionTarget(org.mockito.ArgumentMatchers.any()))
           .thenAnswer(invocation -> resolve(invocation.getArgument(0), target));
       when(targets.readPublishedRealmAdmissionOwner(org.mockito.ArgumentMatchers.any()))
-          .thenAnswer(
-              invocation -> {
-                var strict =
-                    invocation.getArgument(
-                        0,
-                        net.firedevops.firemud.common.world.CanonicalGameplayRosterOwnerReadEvidence
-                            .Request.class);
-                Target currentTarget = resolvedTarget;
-                long activeWorldEpoch = currentTarget.activeWorldEpoch();
-                var published =
-                    org.mockito.Mockito.mock(
-                        net.firedevops.firemud.common.gamesession
-                            .CanonicalGameplayAdmissionDecisionReadGrpcCodec.PublishedRealmEvidence
-                            .class);
-                when(published.selector()).thenReturn(strict);
-                when(published.currentTarget()).thenReturn(currentTarget);
-                var sourceEvidence =
-                    org.mockito.Mockito.mock(
-                        net.firedevops.firemud.common.world.CanonicalGameplayRosterOwnerReadEvidence
-                            .class);
-                when(sourceEvidence.request()).thenReturn(strict);
-                var policies =
-                    org.mockito.Mockito.mock(
-                        net.firedevops.firemud.common.publication
-                            .PublishedRealmEntryPolicySetEvidence.class);
-                when(policies.canonicalBytes()).thenReturn(policyBytes);
-                when(sourceEvidence.publishedPolicySetEvidence()).thenReturn(policies);
-                when(published.sourceEvidence()).thenReturn(sourceEvidence);
-                var world =
-                    org.mockito.Mockito.mock(
-                        net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence
-                            .class);
-                when(world.lifecycleStatus()).thenReturn("ACTIVE");
-                when(world.lifecycleEpoch()).thenReturn(activeWorldEpoch);
-                when(published.worldLifecycleEvidence()).thenReturn(world);
-                return published;
-              });
+          .thenAnswer(invocation -> {
+            var strict =
+                invocation.getArgument(
+                    0,
+                    net.firedevops.firemud.common.world.CanonicalGameplayRosterOwnerReadEvidence
+                        .Request.class);
+            Target currentTarget = resolvedTarget;
+            long activeWorldEpoch = currentTarget.activeWorldEpoch();
+            var published =
+                org.mockito.Mockito.mock(
+                    net.firedevops.firemud.common.gamesession
+                        .CanonicalGameplayAdmissionDecisionReadGrpcCodec.PublishedRealmEvidence
+                        .class);
+            when(published.selector()).thenReturn(strict);
+            when(published.currentTarget()).thenReturn(currentTarget);
+            var sourceEvidence =
+                org.mockito.Mockito.mock(
+                    net.firedevops.firemud.common.world.CanonicalGameplayRosterOwnerReadEvidence
+                        .class);
+            when(sourceEvidence.request()).thenReturn(strict);
+            var policies =
+                org.mockito.Mockito.mock(
+                    net.firedevops.firemud.common.publication.PublishedRealmEntryPolicySetEvidence
+                        .class);
+            when(policies.canonicalBytes()).thenReturn(policyBytes);
+            when(sourceEvidence.publishedPolicySetEvidence()).thenReturn(policies);
+            when(published.sourceEvidence()).thenReturn(sourceEvidence);
+            var world =
+                org.mockito.Mockito.mock(
+                    net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence
+                        .class);
+            when(world.lifecycleStatus()).thenReturn("ACTIVE");
+            when(world.lifecycleEpoch()).thenReturn(activeWorldEpoch);
+            when(published.worldLifecycleEvidence()).thenReturn(world);
+            return published;
+          });
       when(pending.status()).thenReturn("PENDING");
       when(accountJoinOperationRepository.findCanonicalEvidenceForUpdateByRequestId(requestId))
           .thenReturn(Optional.of(pending));
@@ -1963,11 +2214,10 @@ class AccountServiceImplTest {
               org.mockito.ArgumentMatchers.isNull(),
               org.mockito.ArgumentMatchers.isNull(),
               org.mockito.ArgumentMatchers.isNull()))
-          .thenAnswer(
-              invocation -> {
-                joined.set(true);
-                return committed;
-              });
+          .thenAnswer(invocation -> {
+            joined.set(true);
+            return committed;
+          });
       service.setAccountBootstrapRosterReadClient(roster);
       compose(Clock.fixed(now.plusSeconds(1), java.time.ZoneOffset.UTC));
     }
@@ -2086,10 +2336,9 @@ class AccountServiceImplTest {
     assertEquals(List.of(12, 37), actors.stream().map(value -> value.level()).toList());
     assertTrue(
         actors.stream()
-            .allMatch(
-                value ->
-                    "SHARED".equals(value.stateScope())
-                        && "PRESEEDED_ONLY".equals(value.characterCreationPolicy())));
+            .allMatch(value ->
+                "SHARED".equals(value.stateScope())
+                    && "PRESEEDED_ONLY".equals(value.characterCreationPolicy())));
     var target =
         org.mockito.ArgumentCaptor.forClass(
             net.firedevops.firemud.common.gamesession
@@ -2115,6 +2364,60 @@ class AccountServiceImplTest {
   }
 
   @Test
+  void paidBootstrapCharactersLocksCanonicalAccountsBeforeEveryHostingRead() {
+    var f = canonicalJoinFixture();
+    f.joined.set(true);
+    when(f.source.kind()).thenReturn(SourceKind.PAID_HOSTING);
+    var paidFence =
+        org.mockito.Mockito.mock(AccountHostingSubscriptionLifecycleRepository.ReadFence.class);
+    var paidReceipt = org.mockito.Mockito.mock(AccountHostingSubscriptionCurrentReceipt.class);
+    when(f.hosting.prepareCurrentRead(f.scope.tenantId())).thenReturn(paidFence);
+    when(f.hosting.readCurrent(paidFence, null)).thenReturn(paidReceipt);
+    when(paidReceipt.gameplayAvailable()).thenReturn(true);
+    when(f.observer.observe(paidFence.binding()))
+        .thenAnswer(invocation -> {
+          assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+          assertFalse(TransactionSynchronizationManager.isSynchronizationActive());
+          return null;
+        });
+    when(f.roster.read(
+            org.mockito.ArgumentMatchers.any(),
+            org.mockito.ArgumentMatchers.eq(f.scope.accountId()),
+            org.mockito.ArgumentMatchers.any()))
+        .thenReturn(List.of());
+
+    assertTrue(f.characters().isEmpty());
+
+    var order = org.mockito.Mockito.inOrder(accountRepository, f.hosting, f.observer, f.roster);
+    order
+        .verify(accountRepository)
+        .lockCanonicalJoinAccounts(f.scope.tenantId(), f.scope.accountId());
+    order.verify(accountRepository).findByAccountUuidForUpdate(f.scope.accountId());
+    order.verify(f.hosting).prepareCurrentRead(f.scope.tenantId());
+    order.verify(f.observer).observe(paidFence.binding());
+    order
+        .verify(accountRepository)
+        .lockCanonicalJoinAccounts(f.scope.tenantId(), f.scope.accountId());
+    order.verify(accountRepository).findByAccountUuidForUpdate(f.scope.accountId());
+    order.verify(f.hosting).readCurrent(paidFence, null);
+    order
+        .verify(f.roster)
+        .read(
+            org.mockito.ArgumentMatchers.any(),
+            org.mockito.ArgumentMatchers.eq(f.scope.accountId()),
+            org.mockito.ArgumentMatchers.any());
+    order.verify(f.observer).observe(paidFence.binding());
+    order
+        .verify(accountRepository)
+        .lockCanonicalJoinAccounts(f.scope.tenantId(), f.scope.accountId());
+    order.verify(accountRepository).findByAccountUuidForUpdate(f.scope.accountId());
+    order.verify(f.hosting).readCurrent(paidFence, null);
+    org.mockito.Mockito.verify(accountRepository, org.mockito.Mockito.times(3))
+        .findByAccountUuidForUpdate(f.scope.accountId());
+    verifyNoInteractions(accountJoinOperationRepository, accountAuditOutboxRepository);
+  }
+
+  @Test
   void canonicalBootstrapCharactersReturnsEmptyOnlyAfterSuccessfulSupportedOwnerRead() {
     var f = canonicalJoinFixture();
     f.joined.set(true);
@@ -2124,10 +2427,36 @@ class AccountServiceImplTest {
             org.mockito.ArgumentMatchers.any()))
         .thenReturn(List.of());
     assertTrue(f.characters().isEmpty());
-    org.mockito.Mockito.verify(f.roster)
+    var membershipOrder =
+        org.mockito.Mockito.inOrder(accountRepository, accountTenantMembershipRepository, f.roster);
+    membershipOrder
+        .verify(accountRepository)
+        .lockCanonicalJoinAccounts(f.scope.tenantId(), f.scope.accountId());
+    membershipOrder
+        .verify(accountTenantMembershipRepository)
+        .findFreshMembershipForUpdate(f.scope.accountId(), f.scope.tenantId());
+    membershipOrder
+        .verify(accountRepository)
+        .lockCanonicalJoinAccounts(f.scope.tenantId(), f.scope.accountId());
+    membershipOrder
+        .verify(accountTenantMembershipRepository)
+        .findFreshMembershipForUpdate(f.scope.accountId(), f.scope.tenantId());
+    membershipOrder
+        .verify(f.roster)
         .read(
             org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.eq(f.scope.accountId()),
+            org.mockito.ArgumentMatchers.any());
+    membershipOrder
+        .verify(accountRepository)
+        .lockCanonicalJoinAccounts(f.scope.tenantId(), f.scope.accountId());
+    membershipOrder
+        .verify(accountTenantMembershipRepository)
+        .findFreshMembershipForUpdate(f.scope.accountId(), f.scope.tenantId());
+    verify(f.roster)
+        .read(
+            org.mockito.ArgumentMatchers.any(),
+            org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.any());
     verifyNoInteractions(accountJoinOperationRepository, accountAuditOutboxRepository);
   }
@@ -2268,13 +2597,12 @@ class AccountServiceImplTest {
             org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.any()))
-        .thenAnswer(
-            invocation -> {
-              drift.set(true);
-              return List.of(
-                  new net.firedevops.firemud.accountservice.client.AccountBootstrapRosterReadClient
-                      .Actor(UUID.randomUUID(), "Ada", 12));
-            });
+        .thenAnswer(invocation -> {
+          drift.set(true);
+          return List.of(
+              new net.firedevops.firemud.accountservice.client.AccountBootstrapRosterReadClient
+                  .Actor(UUID.randomUUID(), "Ada", 12));
+        });
     assertEquals(
         "CONNECT_SCOPE_MISMATCH",
         assertThrows(AuthenticationException.class, f::characters).getCode());
@@ -2289,14 +2617,13 @@ class AccountServiceImplTest {
             org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.any()))
-        .thenAnswer(
-            invocation -> {
-              f.currentMembership.setLifecycleState("INACTIVE");
-              f.currentMembership.setGameplayAdmissionAllowed(false);
-              return List.of(
-                  new net.firedevops.firemud.accountservice.client.AccountBootstrapRosterReadClient
-                      .Actor(UUID.randomUUID(), "Ada", 12));
-            });
+        .thenAnswer(invocation -> {
+          f.currentMembership.setLifecycleState("INACTIVE");
+          f.currentMembership.setGameplayAdmissionAllowed(false);
+          return List.of(
+              new net.firedevops.firemud.accountservice.client.AccountBootstrapRosterReadClient
+                  .Actor(UUID.randomUUID(), "Ada", 12));
+        });
     var failure = assertThrows(AuthenticationException.class, f::characters);
     assertEquals("AUTH_UNAVAILABLE", failure.getCode());
     assertEquals("Bootstrap membership changed during discovery", failure.getMessage());
@@ -2317,22 +2644,21 @@ class AccountServiceImplTest {
             org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.any()))
-        .thenAnswer(
-            invocation -> {
-              switch (changed) {
-                case "version" ->
-                    f.currentMembership.setMembershipVersion(
-                        f.currentMembership.getMembershipVersion() + 1L);
-                case "generation" ->
-                    f.currentMembership.setMembershipAuthorityGeneration(
-                        f.currentMembership.getMembershipAuthorityGeneration() + 1L);
-                case "membership-id" -> f.currentMembership.setId(702L);
-                default -> throw new AssertionError(changed);
-              }
-              return List.of(
-                  new net.firedevops.firemud.accountservice.client.AccountBootstrapRosterReadClient
-                      .Actor(UUID.randomUUID(), "Withheld", 12));
-            });
+        .thenAnswer(invocation -> {
+          switch (changed) {
+            case "version" ->
+                f.currentMembership.setMembershipVersion(
+                    f.currentMembership.getMembershipVersion() + 1L);
+            case "generation" ->
+                f.currentMembership.setMembershipAuthorityGeneration(
+                    f.currentMembership.getMembershipAuthorityGeneration() + 1L);
+            case "membership-id" -> f.currentMembership.setId(702L);
+            default -> throw new AssertionError(changed);
+          }
+          return List.of(
+              new net.firedevops.firemud.accountservice.client.AccountBootstrapRosterReadClient
+                  .Actor(UUID.randomUUID(), "Withheld", 12));
+        });
     assertEquals(
         "AUTH_UNAVAILABLE", assertThrows(AuthenticationException.class, f::characters).getCode());
     verifyNoInteractions(accountJoinOperationRepository, accountAuditOutboxRepository);
@@ -2346,14 +2672,13 @@ class AccountServiceImplTest {
             org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.any()))
-        .thenAnswer(
-            invocation -> {
-              f.policyBytes =
-                  "changed-controlled-policy-set".getBytes(java.nio.charset.StandardCharsets.UTF_8);
-              return List.of(
-                  new net.firedevops.firemud.accountservice.client.AccountBootstrapRosterReadClient
-                      .Actor(UUID.randomUUID(), "Withheld", 12));
-            });
+        .thenAnswer(invocation -> {
+          f.policyBytes =
+              "changed-controlled-policy-set".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+          return List.of(
+              new net.firedevops.firemud.accountservice.client.AccountBootstrapRosterReadClient
+                  .Actor(UUID.randomUUID(), "Withheld", 12));
+        });
     assertEquals(
         "CONNECT_SCOPE_MISMATCH",
         assertThrows(AuthenticationException.class, f::characters).getCode());
@@ -2368,18 +2693,15 @@ class AccountServiceImplTest {
             org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.any()))
-        .thenAnswer(
-            invocation -> {
-              when(f.demos.readCurrent(f.scope.tenantId()))
-                  .thenThrow(
-                      new DataAccessResourceFailureException("controlled late billing outage"));
-              when(f.demos.revalidate(f.demo))
-                  .thenThrow(
-                      new DataAccessResourceFailureException("controlled late billing outage"));
-              return List.of(
-                  new net.firedevops.firemud.accountservice.client.AccountBootstrapRosterReadClient
-                      .Actor(UUID.randomUUID(), "Ada", 12));
-            });
+        .thenAnswer(invocation -> {
+          when(f.demos.readCurrent(f.scope.tenantId()))
+              .thenThrow(new DataAccessResourceFailureException("controlled late billing outage"));
+          when(f.demos.revalidate(f.demo))
+              .thenThrow(new DataAccessResourceFailureException("controlled late billing outage"));
+          return List.of(
+              new net.firedevops.firemud.accountservice.client.AccountBootstrapRosterReadClient
+                  .Actor(UUID.randomUUID(), "Ada", 12));
+        });
     assertEquals(
         "ENTITLEMENT_UNAVAILABLE",
         assertThrows(AuthenticationException.class, f::characters).getCode());
@@ -2428,13 +2750,12 @@ class AccountServiceImplTest {
             org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.any()))
-        .thenAnswer(
-            invocation -> {
-              time.set(Instant.parse(f.scope.connectScopeExpiresAt()));
-              return List.of(
-                  new net.firedevops.firemud.accountservice.client.AccountBootstrapRosterReadClient
-                      .Actor(UUID.randomUUID(), "Ada", 12));
-            });
+        .thenAnswer(invocation -> {
+          time.set(Instant.parse(f.scope.connectScopeExpiresAt()));
+          return List.of(
+              new net.firedevops.firemud.accountservice.client.AccountBootstrapRosterReadClient
+                  .Actor(UUID.randomUUID(), "Ada", 12));
+        });
     assertEquals(
         "CONNECT_SCOPE_INVALID",
         assertThrows(AuthenticationException.class, f::characters).getCode());
@@ -2484,14 +2805,13 @@ class AccountServiceImplTest {
             org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.any()))
-        .thenAnswer(
-            invocation -> {
-              when(sessionService.isAccountSessionActive(f.account.getId(), f.bootstrap))
-                  .thenReturn(false);
-              return List.of(
-                  new net.firedevops.firemud.accountservice.client.AccountBootstrapRosterReadClient
-                      .Actor(UUID.randomUUID(), "Withheld", 12));
-            });
+        .thenAnswer(invocation -> {
+          when(sessionService.isAccountSessionActive(f.account.getId(), f.bootstrap))
+              .thenReturn(false);
+          return List.of(
+              new net.firedevops.firemud.accountservice.client.AccountBootstrapRosterReadClient
+                  .Actor(UUID.randomUUID(), "Withheld", 12));
+        });
     assertEquals(
         "CONNECT_CONTEXT_INVALID",
         assertThrows(AuthenticationException.class, f::characters).getCode());
@@ -2555,18 +2875,17 @@ class AccountServiceImplTest {
     // Retained resolution admits PRESEEDED_ONLY only. Change this controlled owner response
     // after that check to exercise the facade's own unsupported-policy refusal, not the codec.
     when(f.targets.readPublishedRealmAdmissionOwner(org.mockito.ArgumentMatchers.any()))
-        .thenAnswer(
-            invocation -> {
-              when(f.target.characterCreationPolicy()).thenReturn(policy);
-              var published =
-                  org.mockito.Mockito.mock(
-                      net.firedevops.firemud.common.gamesession
-                          .CanonicalGameplayAdmissionDecisionReadGrpcCodec.PublishedRealmEvidence
-                          .class);
-              when(published.selector()).thenReturn(invocation.getArgument(0));
-              when(published.currentTarget()).thenReturn(f.target);
-              return published;
-            });
+        .thenAnswer(invocation -> {
+          when(f.target.characterCreationPolicy()).thenReturn(policy);
+          var published =
+              org.mockito.Mockito.mock(
+                  net.firedevops.firemud.common.gamesession
+                      .CanonicalGameplayAdmissionDecisionReadGrpcCodec.PublishedRealmEvidence
+                      .class);
+          when(published.selector()).thenReturn(invocation.getArgument(0));
+          when(published.currentTarget()).thenReturn(f.target);
+          return published;
+        });
     var failure = assertThrows(AuthenticationException.class, f::characters);
     assertEquals("REALM_UNAVAILABLE", failure.getCode());
     assertEquals(
@@ -2613,13 +2932,12 @@ class AccountServiceImplTest {
     when(accountRepository.findByEmail("verified@example.com")).thenReturn(Optional.of(account));
     when(accountEmailLoginChallengeRepository.findByAccountId(9L)).thenReturn(Optional.empty());
     when(accountEmailLoginChallengeRepository.save(org.mockito.ArgumentMatchers.any()))
-        .thenAnswer(
-            invocation -> {
-              net.firedevops.firemud.accountservice.entity.AccountEmailLoginChallenge challenge =
-                  invocation.getArgument(0);
-              challenge.setId(3L);
-              return challenge;
-            });
+        .thenAnswer(invocation -> {
+          net.firedevops.firemud.accountservice.entity.AccountEmailLoginChallenge challenge =
+              invocation.getArgument(0);
+          challenge.setId(3L);
+          return challenge;
+        });
 
     service.requestEmailLoginOtp("verified@example.com");
 
@@ -4349,11 +4667,10 @@ class AccountServiceImplTest {
             org.mockito.ArgumentMatchers.eq(65536),
             org.mockito.ArgumentMatchers.eq(1),
             org.mockito.ArgumentMatchers.any(char[].class)))
-        .thenAnswer(
-            invocation -> {
-              candidateVerifierPrepared.set(true);
-              return "prepared-candidate-verifier";
-            });
+        .thenAnswer(invocation -> {
+          candidateVerifierPrepared.set(true);
+          return "prepared-candidate-verifier";
+        });
     org.mockito.Mockito.doAnswer(
             invocation -> {
               assertTrue(
@@ -4438,17 +4755,16 @@ class AccountServiceImplTest {
             org.mockito.ArgumentMatchers.anyString(),
             org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.any()))
-        .thenAnswer(
-            invocation ->
-                sourceChanges.participate(
-                    invocation.getArgument(0),
-                    invocation.getArgument(1),
-                    invocation.getArgument(2),
-                    invocation.getArgument(3),
-                    invocation.getArgument(4),
-                    invocation.getArgument(5),
-                    invocation.getArgument(6),
-                    invocation.getArgument(7)));
+        .thenAnswer(invocation ->
+            sourceChanges.participate(
+                invocation.getArgument(0),
+                invocation.getArgument(1),
+                invocation.getArgument(2),
+                invocation.getArgument(3),
+                invocation.getArgument(4),
+                invocation.getArgument(5),
+                invocation.getArgument(6),
+                invocation.getArgument(7)));
 
     org.springframework.transaction.support.TransactionSynchronizationManager
         .setActualTransactionActive(true);
@@ -4640,10 +4956,9 @@ class AccountServiceImplTest {
               "demo@example.com"));
       assertTrue(
           appender.list.stream()
-              .anyMatch(
-                  event ->
-                      "Recovery email delivery failed; cause=RuntimeException"
-                          .equals(event.getFormattedMessage())));
+              .anyMatch(event ->
+                  "Recovery email delivery failed; cause=RuntimeException"
+                      .equals(event.getFormattedMessage())));
       assertFalse(
           appender.list.stream()
               .anyMatch(event -> event.getFormattedMessage().contains("SMTP failure")));

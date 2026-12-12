@@ -220,9 +220,16 @@ public final class AccountSelectedGameplayAuthorityProjection {
       AccountSelectedGameplayAuthorityProjection prior) {
     MembershipAuthorityEventV1Codec.MembershipEvent currentEvent = membershipEvent();
     MembershipAuthorityEventV1Codec.MembershipEvent priorEvent = prior.membershipEvent();
+    BigInteger currentTenantGeneration =
+        new BigInteger(
+            currentEvent.authorityTuple().tenantAuthorityGeneration().get(currentEvent.tenantId()));
+    BigInteger priorTenantGeneration =
+        new BigInteger(
+            priorEvent.authorityTuple().tenantAuthorityGeneration().get(priorEvent.tenantId()));
     if (!generation().equals(prior.generation())
         || !sourceVersion().equals(prior.sourceVersion())
         || !membershipVersion().equals(prior.membershipVersion())
+        || currentTenantGeneration.compareTo(priorTenantGeneration) <= 0
         || !sameMembershipFacts(currentEvent, priorEvent)) {
       throw invalid();
     }

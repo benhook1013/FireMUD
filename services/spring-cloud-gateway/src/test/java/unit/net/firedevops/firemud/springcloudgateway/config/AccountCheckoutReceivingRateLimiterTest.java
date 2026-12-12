@@ -15,14 +15,18 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 import net.firedevops.firemud.springcloudgateway.controller.AccountCheckoutGatewayController;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.cloud.gateway.config.GatewayProperties;
 import org.springframework.cloud.gateway.filter.FilterDefinition;
 import org.springframework.cloud.gateway.filter.ratelimit.RateLimiter;
@@ -42,6 +46,7 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 import reactor.test.publisher.TestPublisher;
+import reactor.test.scheduler.VirtualTimeScheduler;
 
 class AccountCheckoutReceivingRateLimiterTest {
   @Test
@@ -54,29 +59,90 @@ class AccountCheckoutReceivingRateLimiterTest {
     var exchange =
         MockServerWebExchange.from(
             MockServerHttpRequest.post("https://localhost/api/account/auth/login")
-                .header("X-Client-IP", "192.0.2.123"));
+                .remoteAddress(new java.net.InetSocketAddress("192.0.2.123", 443)));
     var forwarded = new AtomicBoolean();
-    StepVerifier.withVirtualTime(
-            () ->
-                configuredFilter(redis, script)
-                    .filter(
-                        exchange,
-                        ignored -> {
-                          forwarded.set(true);
-                          return Mono.empty();
-                        }))
+    StepVerifier.withVirtualTime(() ->
+            configuredFilter(redis, script)
+                .filter(
+                    exchange,
+                    ignored -> {
+                      forwarded.set(true);
+                      return Mono.empty();
+                    }))
         .thenAwait(Duration.ofMillis(1_999))
-        .then(
-            () -> {
-              assertThat(cancelled).isFalse();
-              assertThat(exchange.getResponse().getStatusCode()).isNull();
-            })
+        .then(() -> {
+          assertThat(cancelled).isFalse();
+          assertThat(exchange.getResponse().getStatusCode()).isNull();
+        })
         .thenAwait(Duration.ofMillis(1))
-        .verifyComplete();
+        .expectComplete()
+        .verify(Duration.ofSeconds(5));
     assertThat(cancelled).isTrue();
     assertThat(forwarded).isFalse();
     assertThat(exchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
     assertThat(exchange.getResponse().getHeaders().getCacheControl()).contains("no-store");
+  }
+
+  @Test
+  void coldRedisAcquisitionDoesNotDelayFailClosedAdmission() throws Exception {
+    var redis = mock(ReactiveStringRedisTemplate.class);
+    var script = tokenBucketScript();
+    var acquisitionStarted = new CountDownLatch(1);
+    var acquisitionFinished = new CountDownLatch(1);
+    var releaseAcquisition =
+        new CompletableFuture<Void>().completeOnTimeout(null, 5, TimeUnit.SECONDS);
+    var acquisitionThread = new AtomicReference<Thread>();
+    when(redis.execute(eq(script), anyList(), anyList()))
+        .thenReturn(
+            Flux.defer(() -> {
+              acquisitionThread.set(Thread.currentThread());
+              acquisitionStarted.countDown();
+              releaseAcquisition.join();
+              acquisitionFinished.countDown();
+              return Flux.just(List.of(1L, 38L));
+            }));
+    var exchange =
+        MockServerWebExchange.from(
+            MockServerHttpRequest.post("https://localhost/api/account/auth/login"));
+    var forwarded = new AtomicBoolean();
+    var clock = VirtualTimeScheduler.create();
+    try {
+      var limiter =
+          new AccountCheckoutReceivingRateLimiter(
+              redis,
+              script,
+              new GatewayRateLimiterConfig.DefaultRequestRateLimiterArguments(20, 40L, 2),
+              2_000,
+              clock);
+      var filter =
+          AccountCheckoutReceivingConfiguration.receivingRateLimitWebFilter(
+              limiter, ignored -> Mono.just("test-client"));
+      var reply =
+          filter
+              .filter(
+                  exchange,
+                  ignored -> {
+                    forwarded.set(true);
+                    return Mono.empty();
+                  })
+              .toFuture();
+
+      assertThat(acquisitionStarted.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(acquisitionThread.get()).isNotSameAs(Thread.currentThread());
+      clock.advanceTimeBy(Duration.ofMillis(1_999));
+      assertThat(reply).isNotDone();
+      clock.advanceTimeBy(Duration.ofMillis(1));
+      reply.get(5, TimeUnit.SECONDS);
+      assertThat(exchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+      assertThat(forwarded).isFalse();
+
+      releaseAcquisition.complete(null);
+      assertThat(acquisitionFinished.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(forwarded).isFalse();
+    } finally {
+      releaseAcquisition.complete(null);
+      clock.dispose();
+    }
   }
 
   @Test
@@ -89,19 +155,19 @@ class AccountCheckoutReceivingRateLimiterTest {
     var exchange =
         MockServerWebExchange.from(
             MockServerHttpRequest.post("https://localhost/api/account/auth/login")
-                .header("X-Client-IP", "192.0.2.123"));
+                .remoteAddress(new java.net.InetSocketAddress("192.0.2.123", 443)));
     var forwarded = new AtomicBoolean();
-    StepVerifier.withVirtualTime(
-            () ->
-                configuredFilter(redis, script)
-                    .filter(
-                        exchange,
-                        ignored -> {
-                          forwarded.set(true);
-                          return Mono.empty();
-                        }))
+    StepVerifier.withVirtualTime(() ->
+            configuredFilter(redis, script)
+                .filter(
+                    exchange,
+                    ignored -> {
+                      forwarded.set(true);
+                      return Mono.empty();
+                    }))
         .thenAwait(Duration.ofSeconds(2))
-        .verifyComplete();
+        .expectComplete()
+        .verify(Duration.ofSeconds(5));
     publisher.assertCancelled();
     publisher.emit(List.of(1L, 38L));
     assertThat(forwarded).isFalse();
@@ -132,17 +198,15 @@ class AccountCheckoutReceivingRateLimiterTest {
     String firstInvoice =
         "/api/account/billing/hosting/subscriptions/927fb6a8-3975-4cba-8145-c2a8f4a9b0d1/first-invoice";
     return Stream.of(false, true)
-        .flatMap(
-            synchronous ->
-                Stream.of(
-                    Arguments.of(synchronous, HttpMethod.POST, "/api/account/auth/login"),
-                    Arguments.of(
-                        synchronous, HttpMethod.POST, "/api/account/billing/hosting/webhook"),
-                    Arguments.of(synchronous, HttpMethod.GET, firstInvoice),
-                    Arguments.of(synchronous, HttpMethod.HEAD, firstInvoice),
-                    Arguments.of(synchronous, HttpMethod.POST, firstInvoice + "/reauthenticate"),
-                    Arguments.of(synchronous, HttpMethod.POST, firstInvoice + "/confirm"),
-                    Arguments.of(synchronous, HttpMethod.POST, firstInvoice + "/renew")));
+        .flatMap(synchronous ->
+            Stream.of(
+                Arguments.of(synchronous, HttpMethod.POST, "/api/account/auth/login"),
+                Arguments.of(synchronous, HttpMethod.POST, "/api/account/billing/hosting/webhook"),
+                Arguments.of(synchronous, HttpMethod.GET, firstInvoice),
+                Arguments.of(synchronous, HttpMethod.HEAD, firstInvoice),
+                Arguments.of(synchronous, HttpMethod.POST, firstInvoice + "/reauthenticate"),
+                Arguments.of(synchronous, HttpMethod.POST, firstInvoice + "/confirm"),
+                Arguments.of(synchronous, HttpMethod.POST, firstInvoice + "/renew")));
   }
 
   @ParameterizedTest(name = "{0}")
@@ -177,12 +241,13 @@ class AccountCheckoutReceivingRateLimiterTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void configuredFilterPreservesTokenBucketArgumentsAndNormalAllowOr429(boolean allowed) {
+  @CsvSource({"true,38", "false,0", "false,1"})
+  void configuredFilterPreservesTokenBucketArgumentsAndNormalAllowOr429(
+      boolean allowed, long remaining) {
     var redis = mock(ReactiveStringRedisTemplate.class);
     var script = tokenBucketScript();
     when(redis.execute(eq(script), anyList(), anyList()))
-        .thenReturn(Flux.just(List.of(allowed ? 1L : 0L, allowed ? 38L : 0L)));
+        .thenReturn(Flux.just(List.of(allowed ? 1L : 0L, remaining)));
 
     assertDecision(
         configuredFilter(redis, script), allowed ? null : HttpStatus.TOO_MANY_REQUESTS, allowed);
@@ -259,17 +324,16 @@ class AccountCheckoutReceivingRateLimiterTest {
     String invoice =
         "/api/account/billing/hosting/subscriptions/927fb6a8-3975-4cba-8145-c2a8f4a9b0d1/first-invoice";
     return Stream.of(-1, 0, 1)
-        .flatMap(
-            decision ->
-                Stream.of(
-                    Arguments.of(HttpMethod.POST, "/api/account/auth/%6cogin", decision),
-                    Arguments.of(HttpMethod.POST, "/api/account/auth/login;x=1", decision),
-                    Arguments.of(HttpMethod.GET, invoice + ";x=1", decision),
-                    Arguments.of(HttpMethod.HEAD, invoice, decision),
-                    Arguments.of(
-                        HttpMethod.HEAD,
-                        invoice.replace("first-invoice", "%66irst-invoice"),
-                        decision)));
+        .flatMap(decision ->
+            Stream.of(
+                Arguments.of(HttpMethod.POST, "/api/account/auth/%6cogin", decision),
+                Arguments.of(HttpMethod.POST, "/api/account/auth/login;x=1", decision),
+                Arguments.of(HttpMethod.GET, invoice + ";x=1", decision),
+                Arguments.of(HttpMethod.HEAD, invoice, decision),
+                Arguments.of(
+                    HttpMethod.HEAD,
+                    invoice.replace("first-invoice", "%66irst-invoice"),
+                    decision)));
   }
 
   private static WebFilter configuredFilter(
@@ -310,7 +374,7 @@ class AccountCheckoutReceivingRateLimiterTest {
     var exchange =
         MockServerWebExchange.from(
             MockServerHttpRequest.method(method, "https://localhost" + path)
-                .header("X-Client-IP", "192.0.2.123"));
+                .remoteAddress(new java.net.InetSocketAddress("192.0.2.123", 443)));
     var forwarded = new AtomicBoolean();
 
     filter

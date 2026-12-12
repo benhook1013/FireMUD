@@ -6,7 +6,7 @@ Accepted
 
 ## Implementation Status
 
-The command/effect boundary and single logical terminal outcome are accepted target state; complete durable identity guards, evidence-based reconciliation, and focused crash/replay proof remain incomplete. Deterministic command-plan ordering, `planOrdinal`, and root-allocation details are defined separately by accepted [ADR 0183](./adr-0183-deterministic-effect-id-allocation-and-replay-binding.md); implementation and proof remain incomplete under their owner contracts.
+Complete durable identity guards, evidence-based reconciliation, and focused crash/replay proof are not yet implemented. Status and proof: [Game Session runtime and tick coordination tracker](../../project-management/implementation-tracking/game-session-runtime-and-tick-coordination.md).
 
 ## Canonical Design
 

@@ -2,6 +2,8 @@ package net.firedevops.firemud.accountservice.config;
 
 import io.lettuce.core.api.StatefulRedisConnection;
 import java.time.Clock;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Supplier;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbusePolicySource;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseRedisStore;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
@@ -23,6 +25,18 @@ public final class AccountCredentialAbuseConfiguration {
         dedicatedCacheConnection == null
             ? null
             : new AccountCredentialAbuseRedisStore(dedicatedCacheConnection),
+        clock);
+  }
+
+  /** Non-production owner assembly with explicit same-authority connection recovery. */
+  public static AccountCredentialAbuseService controlledRecovering(
+      AccountCredentialAbusePolicySource policies,
+      StatefulRedisConnection<byte[], byte[]> dedicatedCacheConnection,
+      Supplier<CompletableFuture<StatefulRedisConnection<byte[], byte[]>>> reopen,
+      Clock clock) {
+    return new AccountCredentialAbuseService(
+        policies,
+        AccountCredentialAbuseRedisStore.recovering(dedicatedCacheConnection, reopen),
         clock);
   }
 }

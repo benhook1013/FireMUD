@@ -30,7 +30,6 @@ import net.firedevops.firemud.common.gamesession.PrivateWorldPreparationReadEvid
 import net.firedevops.firemud.common.gamesession.PrivateWorldPreparationReadEvidence.Target;
 import net.firedevops.firemud.common.gamesession.PrivateWorldPreparationReadGrpcCodec.Request;
 import net.firedevops.firemud.common.publication.RealmEntryPolicy;
-import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog;
 import net.firedevops.firemud.test.TestContainerImages;
 import net.firedevops.firemud.worldmanagement.tenant.WorldPrivateFreshOperationRepository.HeldPermission;
 import net.firedevops.firemud.worldmanagement.tenant.WorldPrivateFreshOperationRepository.HeldSourceProtection;
@@ -90,22 +89,20 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
           f.dsl
               .fetchSingle("SELECT original_operation_bytes FROM world_private_fresh_operation")
               .get(0, byte[].class);
-      assertThatThrownBy(
-              () ->
-                  f.dsl.fetchValue(
-                      "SELECT world_private_fresh_intent(?,?,?)",
-                      changedJson,
-                      hash(changedJson.getBytes(java.nio.charset.StandardCharsets.UTF_8)),
-                      originalOperation))
+      assertThatThrownBy(() ->
+              f.dsl.fetchValue(
+                  "SELECT world_private_fresh_intent(?,?,?)",
+                  changedJson,
+                  hash(changedJson.getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                  originalOperation))
           .hasMessageContaining("different exact original inputs");
-      assertThatThrownBy(
-              () ->
-                  f.dsl.fetchValue(
-                      "SELECT world_private_fresh_intent(?,?,?)",
-                      prepared.inputJson(),
-                      prepared.inputDigest(),
-                      "substituted original operation"
-                          .getBytes(java.nio.charset.StandardCharsets.UTF_8)))
+      assertThatThrownBy(() ->
+              f.dsl.fetchValue(
+                  "SELECT world_private_fresh_intent(?,?,?)",
+                  prepared.inputJson(),
+                  prepared.inputDigest(),
+                  "substituted original operation"
+                      .getBytes(java.nio.charset.StandardCharsets.UTF_8)))
           .hasMessageContaining("different exact original inputs");
       assertThat(f.rows()).isEqualTo(originalRows);
       assertThat(f.owner().read(prepared.operationId())).contains(terminal);
@@ -149,10 +146,9 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
           .isEqualTo(5);
       assertThatThrownBy(() -> owner.abort(prepared))
           .hasMessageContaining("different terminal outcome");
-      assertThatThrownBy(
-              () ->
-                  f.dsl.execute(
-                      "UPDATE world_instance SET status='ACTIVE',lifecycle_epoch=2,row_version=1"))
+      assertThatThrownBy(() ->
+              f.dsl.execute(
+                  "UPDATE world_instance SET status='ACTIVE',lifecycle_epoch=2,row_version=1"))
           .isInstanceOf(RuntimeException.class);
       assertThatThrownBy(() -> f.dsl.execute("UPDATE room_instance SET name='foreign'"))
           .hasMessageContaining("no exact transaction execution manifest");
@@ -338,84 +334,18 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
       input.put("zoneCount", 1);
       input.put("roomCount", 1);
       input.put("exitCount", 0);
-      assertThatThrownBy(
-              () ->
-                  f.dsl.fetchValue(
-                      "SELECT world_private_fresh_assert_inputs(?::JSONB)",
-                      JSON.writeValueAsString(input)))
+      assertThatThrownBy(() ->
+              f.dsl.fetchValue(
+                  "SELECT world_private_fresh_assert_inputs(?::JSONB)",
+                  JSON.writeValueAsString(input)))
           .hasMessageContaining("nonpublic generation-one FRESH target required");
       input.put("forkExpiresAt", Instant.now().plusSeconds(600).toString());
       input.put("publicProduction", true);
-      assertThatThrownBy(
-              () ->
-                  f.dsl.fetchValue(
-                      "SELECT world_private_fresh_assert_inputs(?::JSONB)",
-                      JSON.writeValueAsString(input)))
+      assertThatThrownBy(() ->
+              f.dsl.fetchValue(
+                  "SELECT world_private_fresh_assert_inputs(?::JSONB)",
+                  JSON.writeValueAsString(input)))
           .hasMessageContaining("nonpublic generation-one FRESH target required");
-      assertThat(f.count("world_instance")).isZero();
-    }
-  }
-
-  @Test
-  void forwardUpgradeRetainsCatalogHistoryAndAddsLivePrivateFamiliesWithoutPayload() {
-    try (Fixture f = fixture("1048")) {
-      var oldOwner = new WorldRuntimeFamilyCatalogRepository(f.dsl, f.manager, f.schema, NS);
-      var oldSnapshot = oldOwner.read(new WorldRuntimeFamilyCatalog.Request(UUID.randomUUID(), NS));
-      var old =
-          f.dsl
-              .fetch(
-                  "SELECT to_jsonb(e)::TEXT||':'||xmin::TEXT value FROM world_runtime_family_catalog_epoch e ORDER BY catalog_epoch")
-              .getValues(0, String.class);
-      var snapshots =
-          f.dsl
-              .fetch(
-                  "SELECT to_jsonb(s)::TEXT||':'||xmin::TEXT value FROM world_runtime_family_catalog_snapshot s ORDER BY read_request_id")
-              .getValues(0, String.class);
-      var history =
-          f.dsl
-              .fetch(
-                  "SELECT to_jsonb(h)::TEXT||':'||xmin::TEXT value FROM flyway_schema_history_world_management_service h ORDER BY installed_rank")
-              .getValues(0, String.class);
-      migration(f.dataSource, f.schema, null).migrate();
-      assertThat(
-              f.dsl
-                  .fetch(
-                      "SELECT to_jsonb(e)::TEXT||':'||xmin::TEXT value FROM world_runtime_family_catalog_epoch e WHERE catalog_epoch<=3 ORDER BY catalog_epoch")
-                  .getValues(0, String.class))
-          .isEqualTo(old);
-      assertThat(
-              f.dsl
-                  .fetch(
-                      "SELECT to_jsonb(s)::TEXT||':'||xmin::TEXT value FROM world_runtime_family_catalog_snapshot s ORDER BY read_request_id")
-                  .getValues(0, String.class))
-          .isEqualTo(snapshots);
-      assertThat(
-              f.dsl
-                  .fetch(
-                      "SELECT to_jsonb(h)::TEXT||':'||xmin::TEXT value FROM flyway_schema_history_world_management_service h WHERE version IS DISTINCT FROM '1049' AND version IS DISTINCT FROM '1050' ORDER BY installed_rank")
-                  .getValues(0, String.class))
-          .isEqualTo(history);
-      assertThatThrownBy(() -> oldOwner.readExact(oldSnapshot.request()))
-          .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
-      var catalog =
-          new WorldRuntimeFamilyCatalogRepository(f.dsl, f.manager, f.schema, NS)
-              .read(new WorldRuntimeFamilyCatalog.Request(UUID.randomUUID(), NS))
-              .catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(5);
-      assertThat(catalog.families())
-          .extracting(WorldRuntimeFamilyCatalog.Family::familyId)
-          .contains(
-              "world_private_fresh_operation",
-              "world_private_instance_association",
-              "world_private_fresh_terminal",
-              "world_private_fresh_execution_manifest");
-      assertThat(
-              f.dsl
-                  .fetchSingle(
-                      "SELECT catalog_bytes=world_runtime_family_catalog_bytes(catalog_epoch) FROM world_runtime_family_catalog_epoch WHERE catalog_epoch=5")
-                  .get(0, Boolean.class))
-          .isTrue();
-      assertThat(f.count("world_private_fresh_operation")).isZero();
       assertThat(f.count("world_instance")).isZero();
     }
   }

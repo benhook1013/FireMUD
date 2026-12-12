@@ -2,7 +2,7 @@ name: Resolve Required Gates
 
 on:
   workflow_run:
-    workflows: ['CI — Validation', Security Gate, CodeQL Analysis, License Gate, PR Smoke Gate]
+    workflows: ['CI — Validation', Security Gate, CodeQL Analysis, License Gate, Build Runtime Images]
     types: [completed]
 
 run-name: Resolve Required Gates workflow-${{ github.event.workflow_run.workflow_id }} head-${{ github.event.workflow_run.head_sha }} source-${{ github.event.workflow_run.id }}
@@ -29,21 +29,91 @@ jobs:
       actions: write # Only rerun an attributable completed deferred gate job.
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
+      - name: Check completed source against the current pull
+        id: source-head
+        continue-on-error: true
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const {action, repository, workflow_run: source} = context.payload;
+            const positiveInteger = value => Number.isSafeInteger(value) && value > 0;
+            const isSha = value => typeof value === 'string' && /^[0-9a-f]{40}$/i.test(value);
+            const isRef = value => typeof value === 'string' && value.length > 0;
+            const isSameRepository = candidate => candidate?.id === repository.id;
+            const workflowNames = new Map([
+              ['.github/workflows/ci.yml', 'CI — Validation'],
+              ['.github/workflows/security.yml', 'Security Gate'],
+              ['.github/workflows/codeql.yml', 'CodeQL Analysis'],
+              ['.github/workflows/license-scan.yml', 'License Gate'],
+              ['.github/workflows/runtime-images.yml', 'Build Runtime Images'],
+            ]);
+            const terminalConclusions = new Set([
+              'action_required', 'cancelled', 'failure', 'neutral', 'skipped', 'stale',
+              'startup_failure', 'success', 'timed_out',
+            ]);
+            const {owner, repo} = context.repo;
+            if (action !== 'completed' || source?.event !== 'pull_request' ||
+                source.status !== 'completed' || !terminalConclusions.has(source.conclusion) ||
+                !positiveInteger(repository?.id) || repository.full_name !== `${owner}/${repo}` ||
+                !positiveInteger(source.id) || !positiveInteger(source.workflow_id) ||
+                !isSameRepository(source.repository) || !isSameRepository(source.head_repository) ||
+                !isSha(source.head_sha) || !isRef(source.head_branch) ||
+                typeof source.path !== 'string' || typeof source.display_title !== 'string' ||
+                !Array.isArray(source.pull_requests) || source.pull_requests.length !== 1) return;
+
+            const [association] = source.pull_requests;
+            const [workflowPath] = source.path.split('@', 1);
+            const workflowName = workflowNames.get(workflowPath);
+            // Build Runtime Images titles also carry the merge and mode they built.
+            const title = /^(.*) pr-([1-9][0-9]*) base-([0-9a-fA-F]{40}) head-([0-9a-fA-F]{40})(?: merge-[0-9a-fA-F]{40} mode-(?:required|metadata))?$/.exec(source.display_title);
+            if (!workflowName || source.path === `${workflowPath}@` ||
+                (source.name !== workflowName && source.name !== source.display_title) ||
+                title?.[1] !== workflowName || title[4] !== source.head_sha ||
+                !positiveInteger(association?.number) || title[2] !== String(association.number) ||
+                !isSameRepository(association.head?.repo) || !isSameRepository(association.base?.repo) ||
+                association.head.ref !== source.head_branch || !isRef(association.base.ref) ||
+                !isSha(association.head.sha)) return;
+
+            // The attached association identifies the PR. Only a live read proves obsolescence.
+            let pull;
+            try {
+              ({data: pull} = await github.rest.pulls.get({owner, repo, pull_number: association.number}));
+            } catch {
+              core.notice('Current pull head unavailable; using normal gate resolution.');
+              return;
+            }
+            if (pull?.number !== association.number ||
+                !isSameRepository(pull.head?.repo) || !isSameRepository(pull.base?.repo) ||
+                pull.head.ref !== source.head_branch || pull.base.ref !== association.base.ref ||
+                !isSha(pull.head.sha)) return;
+
+            if (pull.state === 'closed') {
+              core.notice('Source pull request is closed; skipping gate resolution.');
+            } else if (pull.state === 'open' && pull.head.sha.toLowerCase() !== source.head_sha.toLowerCase()) {
+              core.notice('Source head is obsolete; skipping gate resolution.');
+            } else {
+              return;
+            }
+            core.setOutput('obsolete', 'true');
+
       - name: Check out trusted resolver
+        if: ${{ steps.source-head.outputs.obsolete != 'true' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Set up canonical GitHub CLI
+        if: ${{ steps.source-head.outputs.obsolete != 'true' }}
         uses: ./.github/actions/setup-gh
 
       - name: Preflight deferred gate resolution
         id: preflight
+        if: ${{ steps.source-head.outputs.obsolete != 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/actions/preserve-required-gate/resolve-deferred-gate.sh preflight
@@ -62,7 +132,7 @@ jobs:
         run: ':'
 
       - name: Reconcile supplementary required gate status
-        if: ${{ always() }}
+        if: ${{ always() && steps.source-head.outputs.obsolete != 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/actions/preserve-required-gate/resolve-deferred-gate.sh reconcile

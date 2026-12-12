@@ -37,8 +37,8 @@ public record AccountCredentialAbusePolicy(
     if (!validFrom.isBefore(validUntil)) throw invalid();
     long windowMillis = positiveMillis(window);
     long ttlMillis = positiveMillis(timeToLive);
-    long decisionMillis = positiveMillis(decisionTimeout);
-    long skewMillis = positiveMillis(maximumSignalSkew);
+    long decisionMillis = positiveMillisWithNanosecondBound(decisionTimeout);
+    long skewMillis = positiveMillisWithNanosecondBound(maximumSignalSkew);
     long retryMillis = positiveMillis(maximumRetry);
     long unavailableMillis = positiveMillis(unavailableRetry);
     if (maximumLiveWindows <= 0
@@ -48,6 +48,8 @@ public record AccountCredentialAbusePolicy(
         || skewMillis >= windowMillis
         || retryMillis > ttlMillis
         || unavailableMillis > retryMillis) throw invalid();
+    // One standalone admission needs pressure, source and candidate keys.
+    if (maximumActiveSubjects < 3) throw invalid();
     positiveExact(maximumActiveSubjects);
     positiveExact(maximumMemoryBytes);
     positiveExact(maximumBucketMemoryBytes);
@@ -55,11 +57,10 @@ public record AccountCredentialAbusePolicy(
     positiveExact(maximumCounter);
     if (maximumAdmissionsPerWindow > maximumCounter) throw invalid();
     try {
-      // Each active subject has one bucket per live window; pressure adds one per window.
-      long maximumKeys =
-          Math.multiplyExact(Math.addExact(maximumActiveSubjects, 1L), maximumLiveWindows);
-      long declaredBucketEnvelope = Math.multiplyExact(maximumKeys, maximumBucketMemoryBytes);
-      if (maximumKeys > MAX_EXACT_REDIS_INTEGER || declaredBucketEnvelope > maximumMemoryBytes) {
+      // The dedicated store charges every live key, including pressure and retained windows,
+      // against this single database ceiling.
+      if (Math.multiplyExact(maximumActiveSubjects, maximumBucketMemoryBytes)
+          > maximumMemoryBytes) {
         throw invalid();
       }
     } catch (ArithmeticException overflow) {
@@ -72,9 +73,6 @@ public record AccountCredentialAbusePolicy(
     }
     rules = List.copyOf(rules);
     long previousRetry = 0;
-    boolean source = false;
-    boolean candidate = false;
-    boolean pressure = false;
     for (Rule rule : rules) {
       if (rule == null
           || rule.sourceFailures() > maximumCounter
@@ -83,12 +81,36 @@ public record AccountCredentialAbusePolicy(
       long ruleRetry = positiveMillis(rule.retryAfter());
       if (ruleRetry <= previousRetry || ruleRetry > retryMillis) throw invalid();
       previousRetry = ruleRetry;
+    }
+    requireEffectiveSignals(rules);
+  }
+
+  /** Count only rules that can win at their own minimum signal values. */
+  private static void requireEffectiveSignals(List<Rule> rules) {
+    boolean source = false;
+    boolean candidate = false;
+    boolean pressure = false;
+    for (int i = rules.size() - 1; i >= 0; i--) {
+      Rule rule = rules.get(i);
+      boolean shadowed = false;
+      for (int j = i + 1; j < rules.size(); j++) {
+        Rule later = rules.get(j);
+        // Later matching rules always win. One that matches this minimum vector
+        // matches every vector accepted by the earlier rule.
+        if (later.sourceFailures() <= rule.sourceFailures()
+            && later.candidateFailures() <= rule.candidateFailures()
+            && later.globalPressure() <= rule.globalPressure()) {
+          shadowed = true;
+          break;
+        }
+      }
+      if (shadowed) continue;
       source |= rule.sourceFailures() > 0;
       candidate |= rule.candidateFailures() > 0;
       pressure |= rule.globalPressure() > 0;
+      if (source && candidate && pressure) return;
     }
-    // A complete profile must use the three signals; it cannot silently become an IP-only policy.
-    if (!source || !candidate || !pressure) throw invalid();
+    throw invalid();
   }
 
   public boolean isEffectiveAt(Instant instant) {
@@ -111,8 +133,9 @@ public record AccountCredentialAbusePolicy(
     return Optional.ofNullable(result);
   }
 
+  /** Total enforced live-key ceiling, including retained-window and pressure keys. */
   public long maximumKeys() {
-    return Math.multiplyExact(Math.addExact(maximumActiveSubjects, 1L), maximumLiveWindows);
+    return maximumActiveSubjects;
   }
 
   /** Fixed-window expiration never extends when a bucket is retried or its counter changes. */
@@ -172,6 +195,12 @@ public record AccountCredentialAbusePolicy(
     } catch (ArithmeticException overflow) {
       throw invalid();
     }
+  }
+
+  private static long positiveMillisWithNanosecondBound(Duration value) {
+    long milliseconds = positiveMillis(value);
+    if (value.compareTo(Duration.ofNanos(Long.MAX_VALUE)) > 0) throw invalid();
+    return milliseconds;
   }
 
   private static void exactEpochMillis(Instant value) {

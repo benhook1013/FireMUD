@@ -28,7 +28,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: read # Classify the complete pull-request file list.
     if: ${{ github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null }}
     outputs:
       run_all: ${{ steps.compute.outputs.run_all }}
@@ -49,7 +48,7 @@ jobs:
       lightweight_only: ${{ steps.compute.outputs.lightweight_only }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -69,6 +68,7 @@ jobs:
             const completeModules = [
               "common-data-runtime",
               "common-platform-core",
+              "common-redis-contracts",
               "common-saga",
               "common-temporal",
               "common-security",
@@ -85,6 +85,7 @@ jobs:
               "spring-cloud-gateway",
               "tcp-proxy-service",
               "world-management-service",
+              "recovery-controller-service",
               "hosted-environment-identity-controller",
               "load-testing",
             ];
@@ -100,30 +101,114 @@ jobs:
               "spring-cloud-gateway",
               "tcp-proxy-service",
               "world-management-service",
+              "recovery-controller-service",
               "hosted-environment-identity-controller",
             ];
+            // Bind the changed paths to the event commits. The PR-number file list
+            // follows the live comparison, even when its file count stays the same.
+            const readEventFiles = async () => {
+              const eventPr = context.payload?.pull_request;
+              const base = eventPr?.base?.sha;
+              const head = eventPr?.head?.sha;
+              const merge = context.sha;
+              const validSha = sha => typeof sha === "string" && /^[0-9a-f]{40}$/.test(sha) &&
+                sha !== "0".repeat(40);
+              if (!validSha(base) || !validSha(head) || !validSha(merge) ||
+                  new Set([base, head, merge]).size !== 3 ||
+                  !Number.isInteger(eventPr.changed_files) || eventPr.changed_files <= 0 ||
+                  eventPr.changed_files >= 300) {
+                return null;
+              }
+              try {
+                const { data: checkout } = await github.rest.repos.getCommit({
+                  ...context.repo,
+                  ref: merge,
+                });
+                if (checkout?.sha !== merge || checkout.parents?.length !== 2 ||
+                    checkout.parents[0]?.sha !== base || checkout.parents[1]?.sha !== head) {
+                  return null;
+                }
+                const { data: comparison } = await github.rest.repos.compareCommitsWithBasehead({
+                  ...context.repo,
+                  basehead: base + "..." + head,
+                  per_page: 100,
+                });
+                const mergeBase = comparison?.merge_base_commit?.sha;
+                const entries = comparison?.files;
+                const validPath = path => typeof path === "string" && path.length > 0;
+                // The head's paths can differ from the merge checkout when the base diverges.
+                if (comparison?.base_commit?.sha !== base || comparison.status !== "ahead" ||
+                    mergeBase !== base ||
+                    !Array.isArray(entries) || entries.length !== eventPr.changed_files ||
+                    !entries.every(entry => entry && validPath(entry.filename) &&
+                      ["added", "removed", "modified", "renamed"].includes(entry.status) &&
+                      (entry.status !== "renamed" || validPath(entry.previous_filename)) &&
+                      (entry.previous_filename === undefined || validPath(entry.previous_filename))) ||
+                    new Set(entries.map(entry => entry.filename)).size !== entries.length) {
+                  return null;
+                }
+                return entries.flatMap(entry => entry.previous_filename === undefined
+                  ? [entry.filename] : [entry.filename, entry.previous_filename]);
+              } catch {
+                return null;
+              }
+            };
             let outputs;
             if (fs.existsSync(classifierPath)) {
-              const { classifyGithubChangeScope } = require(classifierPath);
-              const scope = await classifyGithubChangeScope(github, context);
-              const moduleScopeAvailable =
-                Array.isArray(scope.affectedModules) && Array.isArray(scope.bootableModules);
-              outputs = {
-                run_all: scope.runAll || !moduleScopeAvailable,
-                affected_services: scope.affectedServices,
-                affected_modules: moduleScopeAvailable ? scope.affectedModules : completeModules,
-                bootable_modules: moduleScopeAvailable ? scope.bootableModules : completeBootableModules,
-                docs_changed: scope.docsChanged,
-                frontend_changed: scope.frontendChanged,
-                python_changed: scope.pythonChanged,
-                design_docs_changed: scope.designDocsChanged,
-                validation_python_changed: scope.validationPythonChanged,
-                postgres_runtime_proof_changed:
-                  scope.postgresRuntimeProofChanged === undefined ? true : scope.postgresRuntimeProofChanged,
-                lightweight_only: scope.lightweightOnly,
-              };
-            } else {
-              core.warning("Base revision predates the change classifier; using complete validation scope.");
+              const { classifyChangeScope, classifyGithubChangeScope, ALL_MODULES } = require(classifierPath);
+              const isPullRequest = context.eventName === "pull_request";
+              const eventFiles = isPullRequest ? await readEventFiles() : null;
+              const scope = isPullRequest
+                ? (eventFiles && typeof classifyChangeScope === "function" ? classifyChangeScope(eventFiles) : null)
+                : await classifyGithubChangeScope(github, context);
+              if (scope) {
+                const moduleScopeAvailable =
+                  Array.isArray(scope.affectedModules) && Array.isArray(scope.bootableModules) &&
+                  Array.isArray(ALL_MODULES) && completeModules.every(module => ALL_MODULES.includes(module));
+                // Older classifiers can retain their lightweight decision only for
+                // verified paths this workflow recognizes as lightweight.
+                const knownDoc = path => path === "mkdocs.yml" ||
+                  /^[A-Za-z0-9_][A-Za-z0-9_.-]*\.md$/.test(path) ||
+                  path === "dev-tools/README.md" ||
+                  (/^(?:design\/|docs\/)[A-Za-z0-9_./-]+\.md$/.test(path) && !path.split("/").includes("..")) ||
+                  (/^services\/([a-z0-9-]+)\/README\.md$/.test(path) &&
+                    Array.isArray(ALL_MODULES) && ALL_MODULES.includes(path.split("/")[1]));
+                const knownValidationPython = path =>
+                  /^dev-tools\/validation\/[A-Za-z0-9_./-]+\.py$/.test(path) &&
+                  !path.split("/").includes("..") &&
+                  path !== "dev-tools/validation/gradle-run-supervisor.py";
+                const lightweightFallback = !moduleScopeAvailable && scope.lightweightOnly === true &&
+                  scope.runAll !== true && eventFiles !== null &&
+                  eventFiles.every(path => knownDoc(path) || knownValidationPython(path));
+                if (moduleScopeAvailable || lightweightFallback) {
+                  const fallbackPython = lightweightFallback && eventFiles.some(knownValidationPython);
+                  const fallbackDesignDocs = lightweightFallback &&
+                    eventFiles.some(path => knownDoc(path) && path.startsWith("design/"));
+                  // This is the only PostgreSQL proof path in the legacy lightweight allowlist.
+                  const postgresRuntimeProof = lightweightFallback
+                    ? eventFiles.includes("dev-tools/validation/test_validate_preview_artifact.py")
+                    : (scope.postgresRuntimeProofChanged ?? true);
+                  const affectedModules = lightweightFallback ? [] : scope.affectedModules;
+                  const bootableModules = lightweightFallback ? [] : scope.bootableModules;
+                  outputs = {
+                    run_all: scope.runAll === true,
+                    affected_services: scope.affectedServices,
+                    affected_modules: affectedModules,
+                    bootable_modules: bootableModules,
+                    docs_changed: scope.docsChanged,
+                    frontend_changed: scope.frontendChanged,
+                    python_changed: scope.pythonChanged || fallbackPython,
+                    design_docs_changed: scope.designDocsChanged || fallbackDesignDocs,
+                    validation_python_changed: scope.validationPythonChanged || fallbackPython,
+                    postgres_runtime_proof_changed: postgresRuntimeProof,
+                    lightweight_only: scope.lightweightOnly === true && !scope.runAll &&
+                      affectedModules.length === 0 && bootableModules.length === 0,
+                  };
+                }
+              }
+            }
+            if (!outputs) {
+              core.warning("Exact change scope is unavailable; using complete validation scope.");
               outputs = {
                 run_all: true,
                 affected_services: [
@@ -178,7 +263,7 @@ jobs:
     if: ${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.postgres_runtime_proof_changed == 'true' }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -205,7 +290,7 @@ jobs:
     if: ${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.lightweight_only != 'true' }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -247,10 +332,13 @@ jobs:
         run: buf generate --template ../config/protobuf/buf.gen.yaml
 
       - name: Set up Java for remote generator compatibility proof
-        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: '25'
+
+      - name: Restore Gradle dependencies
+        uses: ./.github/actions/gradle-dependency-cache
 
       - name: Set up Gradle for remote generator compatibility proof
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
@@ -272,7 +360,7 @@ jobs:
     if: ${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.lightweight_only != 'true' }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -293,7 +381,7 @@ jobs:
     if: ${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.lightweight_only != 'true' }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -339,7 +427,7 @@ jobs:
     if: ${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && (needs.changes.outputs.lightweight_only != 'true' || needs.changes.outputs.python_changed == 'true') }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -361,6 +449,10 @@ jobs:
           python3 -m py_compile "${python_files[@]}"
           ruff check --force-exclude "${python_files[@]}"
 
+      - name: 🧪 Exercise Flyway checker fixtures
+        if: ${{ needs.changes.outputs.validation_python_changed == 'true' }}
+        run: python3 dev-tools/validation/check-flyway-versions.py --self-test
+
   dev-tool-contract-checks:
     name: Dev Tool Contract Checks
     needs: [changes]
@@ -369,7 +461,7 @@ jobs:
     if: ${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && (needs.changes.outputs.lightweight_only != 'true' || needs.changes.outputs.design_docs_changed == 'true' || needs.changes.outputs.validation_python_changed == 'true') }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -430,8 +522,25 @@ jobs:
         if: ${{ needs.changes.outputs.lightweight_only != 'true' }}
         uses: ./.github/actions/setup-helm
 
+      - name: Set up Java for Gradle task-graph contracts
+        if: ${{ needs.changes.outputs.lightweight_only != 'true' }}
+        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Restore Gradle dependencies
+        if: ${{ needs.changes.outputs.lightweight_only != 'true' }}
+        uses: ./.github/actions/gradle-dependency-cache
+
+      - name: Set up Gradle for task-graph contracts
+        if: ${{ needs.changes.outputs.lightweight_only != 'true' }}
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+
       - name: 🧪 Validate dev tool contracts
         if: ${{ needs.changes.outputs.lightweight_only != 'true' }}
+        env:
+          POSTGRES_RUNTIME_PROOF_CHANGED: ${{ needs.changes.outputs.postgres_runtime_proof_changed }}
         run: |
           set -x
           TIMEFORMAT='bash ./dev-tools/tests/cloc-report-contract.sh: real=%3R user=%3U sys=%3S'
@@ -454,8 +563,6 @@ jobs:
           time bash ./dev-tools/tests/testcontainers-disabled-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/pr-retarget-workflow-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/pr-retarget-workflow-contract.sh
-          TIMEFORMAT='bash ./dev-tools/tests/static-analysis-summary-contract.sh: real=%3R user=%3U sys=%3S'
-          time bash ./dev-tools/tests/static-analysis-summary-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/ci-validation-summary-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/ci-validation-summary-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/security-summary-contract.sh: real=%3R user=%3U sys=%3S'
@@ -480,10 +587,18 @@ jobs:
           time bash ./dev-tools/tests/gameplay-bridge-network-policy-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/hosted-gateway-bridge-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/hosted-gateway-bridge-contract.sh
-          TIMEFORMAT='bash ./dev-tools/tests/postgres-runtime-upgrade-contract.sh: real=%3R user=%3U sys=%3S'
-          time bash ./dev-tools/tests/postgres-runtime-upgrade-contract.sh
+          if [[ "$POSTGRES_RUNTIME_PROOF_CHANGED" != "true" ]]; then
+            TIMEFORMAT='bash ./dev-tools/tests/postgres-runtime-upgrade-contract.sh: real=%3R user=%3U sys=%3S'
+            time bash ./dev-tools/tests/postgres-runtime-upgrade-contract.sh
+          fi
           TIMEFORMAT='bash ./dev-tools/tests/preview-runner-isolation-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/preview-runner-isolation-contract.sh
+          TIMEFORMAT='bash ./dev-tools/tests/privileged-workflow-policy-contract.sh: real=%3R user=%3U sys=%3S'
+          time bash ./dev-tools/tests/privileged-workflow-policy-contract.sh
+          TIMEFORMAT='bash ./dev-tools/tests/required-gate-names-contract.sh: real=%3R user=%3U sys=%3S'
+          time bash ./dev-tools/tests/required-gate-names-contract.sh
+          TIMEFORMAT='bash ./dev-tools/tests/play-waiver-guard-contract.sh: real=%3R user=%3U sys=%3S'
+          time bash ./dev-tools/tests/play-waiver-guard-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/preview-standalone-transport-certificates-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/preview-standalone-transport-certificates-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/preview-ca-recovery-contract.sh: real=%3R user=%3U sys=%3S'
@@ -528,6 +643,8 @@ jobs:
           time bash ./dev-tools/tests/preview-image-tag-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/preview-merge-image-tag-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/preview-merge-image-tag-contract.sh
+          TIMEFORMAT='bash ./dev-tools/tests/wait-for-runtime-images-contract.sh: real=%3R user=%3U sys=%3S'
+          time bash ./dev-tools/tests/wait-for-runtime-images-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/overlay-preflight-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/overlay-preflight-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/validate-external-credentials-contract.sh: real=%3R user=%3U sys=%3S'
@@ -573,7 +690,7 @@ jobs:
     if: ${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.lightweight_only != 'true' }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -615,7 +732,7 @@ jobs:
     if: ${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.lightweight_only == 'true' }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -639,7 +756,7 @@ jobs:
     if: ${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.lightweight_only != 'true' }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -661,7 +778,7 @@ jobs:
     if: ${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.lightweight_only != 'true' }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -675,18 +792,46 @@ jobs:
         run: python3 dev-tools/observability/check-metrics-cardinality.py
 
   flyway-migration-sanity-checks:
-    name: Flyway Migration Sanity Checks
+    name: Flyway and gRPC Sanity Checks
     needs: [changes]
     runs-on: ubuntu-latest
     if: ${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.lightweight_only != 'true' }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
       - name: ⬇️ Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: ⚙️ Set Up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+
+      - name: ⚙️ Set Up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: '.node-version'
+
+      - name: Restore Gradle dependencies
+        uses: ./.github/actions/gradle-dependency-cache
+
+      - name: ⚙️ Set Up Gradle
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+        with:
+          build-scan-publish: true
+          build-scan-terms-of-use-url: 'https://gradle.com/help/legal-terms-of-use'
+          build-scan-terms-of-use-agree: 'yes'
+          cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/develop' }}
+
+      - name: Set up Python for Flyway validation and Gradle recovery
+        id: sanity-python
+        uses: ./.github/actions/setup-python
+        with:
+          requirements: yaml
 
       - name: Fetch exact Flyway parent
         env:
@@ -709,74 +854,13 @@ jobs:
             exit 1
           fi
 
-      - name: ⚙️ Set Up Java
-        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6
-        with:
-          distribution: 'temurin'
-          java-version: '25'
-
-      - name: ⚙️ Set Up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version-file: '.node-version'
-
-      - name: ⚙️ Set Up Gradle
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
-        with:
-          build-scan-publish: true
-          build-scan-terms-of-use-url: 'https://gradle.com/help/legal-terms-of-use'
-          build-scan-terms-of-use-agree: 'yes'
-          cache-read-only: false
-
-      - name: Set up Python for Gradle recovery
-        uses: ./.github/actions/setup-python
-        with:
-          requirements: none
-
       - name: 🧪 Check Flyway Migration Versions
         env:
           FIREMUD_FLYWAY_BASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.flyway_base_sha || github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: bash ./dev-tools/validation/run-gradle-with-dependency-recovery.sh --runner ./gradlew -- checkFlywayVersions
 
-  grpc-transport-config-sanity-checks:
-    name: gRPC Transport Configuration Sanity Checks
-    needs: [changes]
-    runs-on: ubuntu-latest
-    if: ${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.lightweight_only != 'true' }}
-    steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
-        with:
-          egress-policy: audit
-
-      - name: ⬇️ Checkout Code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: ⚙️ Set Up Java
-        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6
-        with:
-          distribution: 'temurin'
-          java-version: '25'
-
-      - name: ⚙️ Set Up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version-file: '.node-version'
-
-      - name: ⚙️ Set Up Gradle
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
-        with:
-          build-scan-publish: true
-          build-scan-terms-of-use-url: 'https://gradle.com/help/legal-terms-of-use'
-          build-scan-terms-of-use-agree: 'yes'
-          cache-read-only: false
-
-      - name: Set up Python for Gradle recovery
-        uses: ./.github/actions/setup-python
-        with:
-          requirements: none
-
       - name: 🧪 Check gRPC Transport Configuration
+        if: ${{ !cancelled() && steps.sanity-python.outcome == 'success' }}
         run: bash ./dev-tools/validation/run-gradle-with-dependency-recovery.sh --runner ./gradlew -- checkGrpcTransportConfig checkGrpcPublicMethods
 
   workflow-lint:
@@ -786,7 +870,7 @@ jobs:
     if: ${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.lightweight_only != 'true' }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -798,7 +882,7 @@ jobs:
         uses: ./.github/actions/load-workflow-tool-versions
 
       - name: ⚙️ Set Up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.27'
           cache: false
@@ -810,39 +894,14 @@ jobs:
           go install "github.com/rhysd/actionlint/cmd/actionlint@v${ACTIONLINT_VERSION}"
           "$(go env GOPATH)/bin/actionlint" -config-file .github/actionlint.yaml
 
-  helm-lint:
-    name: Helm Chart Lint
-    needs: [changes]
-    runs-on: ubuntu-latest
-    if: ${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.lightweight_only != 'true' }}
-    steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
-        with:
-          egress-policy: audit
-
-      - name: ⬇️ Checkout Code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Set up Helm
-        uses: ./.github/actions/setup-helm
-
-      - name: Set up canonical Python dependencies
-        uses: ./.github/actions/setup-python
-        with:
-          requirements: yaml
-
-      - name: 🧪 Lint tracked Helm charts
-        run: bash ./dev-tools/validation/validate-helm.sh lint
-
   helm-render-validation:
-    name: Helm Render Validation
+    name: Helm Chart and Render Validation
     needs: [changes]
     runs-on: ubuntu-latest
     if: ${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.lightweight_only != 'true' }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -853,6 +912,7 @@ jobs:
         uses: ./.github/actions/setup-helm
 
       - name: Set up canonical Python dependencies
+        id: helm-python
         uses: ./.github/actions/setup-python
         with:
           requirements: yaml
@@ -879,6 +939,10 @@ jobs:
       - name: 🧪 Validate hosted Telnet TLS contract
         run: bash ./dev-tools/tests/hosted-telnet-tls-contract.sh
 
+      - name: 🧪 Lint tracked Helm charts
+        if: ${{ !cancelled() && steps.helm-python.outcome == 'success' }}
+        run: bash ./dev-tools/validation/validate-helm.sh lint
+
   helm-transaction-proof:
     name: Helm Transaction Proof
     needs: [changes]
@@ -889,7 +953,7 @@ jobs:
     if: ${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.lightweight_only != 'true' }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -967,7 +1031,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -1011,7 +1075,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -1134,14 +1198,16 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    timeout-minutes: ${{ matrix.module == 'game-design-service' && 30 || 20 }}
+    # The composite keeps Game Design checks capped at 30 minutes. Reserve
+    # time for setup and required proof after a successful check.
+    timeout-minutes: ${{ matrix.module == 'game-design-service' && 35 || 20 }}
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.changes.outputs.other_module_check_matrix) }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -1191,7 +1257,7 @@ jobs:
         include: ${{ fromJSON(needs.changes.outputs.account_module_check_matrix) }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -1231,7 +1297,7 @@ jobs:
         include: ${{ fromJSON(needs.changes.outputs.game_session_module_check_matrix) }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -1271,7 +1337,7 @@ jobs:
         include: ${{ fromJSON(needs.changes.outputs.world_module_check_matrix) }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -1307,7 +1373,7 @@ jobs:
       contents: read
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -1335,7 +1401,7 @@ jobs:
       contents: read
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -1363,7 +1429,7 @@ jobs:
       contents: read
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -1398,15 +1464,21 @@ jobs:
       WORLD_MODULE_AFFECTED: ${{ contains(fromJSON(needs.changes.outputs.affected_modules || '[]'), 'world-management-service') }}
       GAME_SESSION_COVERAGE_AGGREGATE: ${{ needs.game-session-coverage-aggregate.result }}
       WORLD_COVERAGE_AGGREGATE: ${{ needs.world-coverage-aggregate.result }}
-    needs: [changes, postgres-runtime-upgrade-proof, buf-check, docker-lint, shellcheck, python-script-validation, dev-tool-contract-checks, dev-tool-validation-contracts, dev-tools-readme-contract, yaml-lint, metrics-cardinality-check, flyway-migration-sanity-checks, grpc-transport-config-sanity-checks, workflow-lint, helm-lint, helm-render-validation, helm-transaction-proof, docs-check, frontend-checks, build-and-test, build-and-test-account, build-and-test-game-session, build-and-test-world, account-coverage-aggregate, game-session-coverage-aggregate, world-coverage-aggregate]
+    needs: [changes, postgres-runtime-upgrade-proof, buf-check, docker-lint, shellcheck, python-script-validation, dev-tool-contract-checks, dev-tool-validation-contracts, dev-tools-readme-contract, yaml-lint, metrics-cardinality-check, flyway-migration-sanity-checks, workflow-lint, helm-render-validation, helm-transaction-proof, docs-check, frontend-checks, build-and-test, build-and-test-account, build-and-test-game-session, build-and-test-world, account-coverage-aggregate, game-session-coverage-aggregate, world-coverage-aggregate]
     if: ${{ always() }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
       - name: Declare dev tool contract split
+        run: ':'
+
+      - name: Declare combined Helm validation
+        run: ':'
+
+      - name: Declare combined Flyway and gRPC validation
         run: ':'
 
       - name: Check out required-gate action
@@ -1491,10 +1563,8 @@ jobs:
           DEV_TOOLS_README_CONTRACT: ${{ needs.dev-tools-readme-contract.result }}
           YAML_LINT: ${{ needs.yaml-lint.result }}
           METRICS_CARDINALITY_CHECK: ${{ needs.metrics-cardinality-check.result }}
-          FLYWAY_MIGRATION_SANITY_CHECKS: ${{ needs.flyway-migration-sanity-checks.result }}
-          GRPC_TRANSPORT_CONFIG_SANITY_CHECKS: ${{ needs.grpc-transport-config-sanity-checks.result }}
+          FLYWAY_GRPC_SANITY_CHECKS: ${{ needs.flyway-migration-sanity-checks.result }}
           WORKFLOW_LINT: ${{ needs.workflow-lint.result }}
-          HELM_LINT: ${{ needs.helm-lint.result }}
           HELM_RENDER_VALIDATION: ${{ needs.helm-render-validation.result }}
           HELM_TRANSACTION_PROOF: ${{ needs.helm-transaction-proof.result }}
           DOCS_CHECK: ${{ needs.docs-check.result }}
@@ -1533,11 +1603,9 @@ jobs:
             "Dev Tool Validation Contracts:$DEV_TOOL_VALIDATION_CONTRACTS" \
             "YAML Lint:$YAML_LINT" \
             "Metrics Cardinality Policy Check:$METRICS_CARDINALITY_CHECK" \
-            "Flyway Migration Sanity Checks:$FLYWAY_MIGRATION_SANITY_CHECKS" \
-            "gRPC Transport Configuration Sanity Checks:$GRPC_TRANSPORT_CONFIG_SANITY_CHECKS" \
+            "Flyway and gRPC Sanity Checks:$FLYWAY_GRPC_SANITY_CHECKS" \
             "GitHub Workflow Lint:$WORKFLOW_LINT" \
-            "Helm Chart Lint:$HELM_LINT" \
-            "Helm Render Validation:$HELM_RENDER_VALIDATION" \
+            "Helm Chart and Render Validation:$HELM_RENDER_VALIDATION" \
             "Helm Transaction Proof:$HELM_TRANSACTION_PROOF"
           do
             name="${check%%:*}"

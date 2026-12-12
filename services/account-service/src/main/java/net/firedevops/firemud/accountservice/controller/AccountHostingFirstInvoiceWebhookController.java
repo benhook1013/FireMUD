@@ -44,13 +44,22 @@ public final class AccountHostingFirstInvoiceWebhookController {
     if (signatures == null || !signatures.hasMoreElements())
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
     String signature = signatures.nextElement();
-    if (signatures.hasMoreElements() || signature.isBlank() || signature.length() > 4096)
+    if (signatures.hasMoreElements()
+        || signature.isBlank()
+        || signature.length() > 4096
+        || Arrays.stream(signature.split(","))
+                .map(String::strip)
+                .filter(parameter -> parameter.startsWith("t="))
+                .count()
+            != 1) {
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+    }
     if (request.getContentLengthLong() > MAX_BODY_BYTES)
       throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE);
     byte[] bytes = request.getInputStream().readNBytes(MAX_BODY_BYTES + 1);
     try {
-      if (bytes.length == 0 || bytes.length > MAX_BODY_BYTES)
+      if (bytes.length == 0) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+      if (bytes.length > MAX_BODY_BYTES)
         throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE);
       String raw =
           StandardCharsets.UTF_8
@@ -65,6 +74,7 @@ public final class AccountHostingFirstInvoiceWebhookController {
       String state = completion.state();
       boolean terminal =
           "COMMITTED".equals(state)
+              || "CANCELED".equals(state)
               || "IGNORED".equals(state)
               || "OPERATOR_RECONCILIATION_REQUIRED".equals(state);
       return ResponseEntity.status(terminal ? HttpStatus.OK : HttpStatus.SERVICE_UNAVAILABLE)

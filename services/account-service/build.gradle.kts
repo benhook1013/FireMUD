@@ -67,6 +67,7 @@ dependencies {
     compileOnly("com.google.code.gson:gson")
 
     testFixturesImplementation(platform(libs.spring.boot.dependencies))
+    testFixturesCompileOnly(libs.spotbugs.annotations)
     testFixturesImplementation(project(":common-platform-core"))
     testFixturesImplementation(project(":common-security"))
     testFixturesImplementation(project(":common-data-runtime"))

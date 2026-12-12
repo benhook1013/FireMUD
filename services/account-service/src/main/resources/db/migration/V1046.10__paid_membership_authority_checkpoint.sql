@@ -75,6 +75,7 @@ DECLARE
     pair account_membership_pair_authority%ROWTYPE;
     member account_tenant_membership%ROWTYPE;
     tenant account_tenant_authority_source_records%ROWTYPE;
+    paid_receipt_valid_until TIMESTAMPTZ;
     account_source account_authority_source_records%ROWTYPE;
     issuer_source account_authority_source_records%ROWTYPE;
     private_account_id BIGINT;
@@ -181,8 +182,12 @@ BEGIN
             WHERE fresh.canonical_tenant_id = pair.tenant_uuid
                 AND fresh.operation_id = pair.tenant_source_operation_id
                 AND fresh.evidence_digest = pair.tenant_provenance_digest)
-        OR NOT EXISTS (
-            SELECT 1
+    THEN
+        RAISE EXCEPTION 'Membership checkpoint requires newer exact current paid tenant authority'
+            USING ERRCODE = '23514', CONSTRAINT = 'account_membership_checkpoint_paid_source';
+    END IF;
+
+    SELECT receipt.valid_until INTO paid_receipt_valid_until
             FROM account_authority_generations generation
             JOIN subscription_lifecycle_receipts receipt ON receipt.request_id = tenant.last_request_id
             JOIN subscription_lifecycle_operations operation USING (request_id, subscription_id)
@@ -208,7 +213,6 @@ BEGIN
                     current_subscription.provider_subscription_id)
                     = (receipt.tenant_id, receipt.subscription_row_version, receipt.status, receipt.provider_subscription_id)
                 AND receipt.status IN ('trialing', 'active', 'past_due')
-                AND receipt.valid_until > clock_timestamp()
                 AND convert_from(receipt.receipt_payload, 'UTF8')::jsonb->'hardCutoff' = 'false'::jsonb
                 AND (receipt.authority_generation, receipt.authority_source_version, receipt.authority_sequence,
                     receipt.authority_event_id, receipt.authority_event_digest)
@@ -222,7 +226,10 @@ BEGIN
                     = (receipt.billing_sequence, receipt.request_id, receipt.billing_event_id, receipt.billing_event_digest)
                 AND convert_from(billing_event.payload, 'UTF8')::jsonb->>'schemaVersion' = 'account-hosting-subscription-event/v1'
                 AND convert_from(billing_event.payload, 'UTF8')::jsonb->'receipt' = convert_from(receipt.receipt_payload, 'UTF8')::jsonb
-            FOR SHARE OF current_subscription)
+            FOR SHARE OF current_subscription;
+
+    -- Sample only after the current subscription lock is held.
+    IF NOT FOUND OR paid_receipt_valid_until <= clock_timestamp()
         OR NOT COALESCE(
             (prior->'authorityTuple'->'tenantAuthorityGeneration'->>pair.tenant_uuid::TEXT)::BIGINT
                 < tenant.current_generation, FALSE) THEN
@@ -333,4 +340,37 @@ CREATE CONSTRAINT TRIGGER account_paid_membership_checkpoint_consistency
     AFTER INSERT ON account_authority_outbox_events
     DEFERRABLE INITIALLY DEFERRED
     FOR EACH ROW EXECUTE FUNCTION account_paid_membership_checkpoint_consistency();
+
+-- The existing INSERT guard checks freshness before insertion. Recheck when this deferred
+-- trigger executes; forcing it immediate does not prove freshness at physical COMMIT. Paid NEW
+-- creation bounds expires_at_ms by the exact observation cutoff, and the owner independently
+-- checks the original deadline before returning a pending lease or first-finalizing it. Use the
+-- retained billing event to distinguish paid hosting from a protected demo entitlement.
+CREATE FUNCTION account_paid_new_lease_deadline_guard()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE
+    evidence JSONB := NEW.evidence_json::jsonb;
+    tenant_key TEXT := evidence #>> '{bindingScope,tenantId}';
+BEGIN
+    IF evidence->>'leaseKind' = 'NEW_BINDING'
+        AND NEW.expires_at_ms <= floor(extract(epoch FROM clock_timestamp()) * 1000)
+        AND EXISTS (
+            SELECT 1 FROM account_tenant_entitlement_outbox_events billing_event
+            WHERE billing_event.tenant_uuid = tenant_key::UUID
+                AND billing_event.tenant_billing_sequence =
+                    (evidence #>> ARRAY['authorityTuple', 'tenantBillingCutoff', tenant_key, 'tenantBillingSequence'])::BIGINT
+                AND convert_from(billing_event.payload, 'UTF8')::jsonb->>'schemaVersion' =
+                    'account-hosting-subscription-event/v1'
+        ) THEN
+        RAISE EXCEPTION 'Original paid NEW lease deadline expired before commit'
+            USING ERRCODE = '23514', CONSTRAINT = 'account_paid_new_lease_deadline';
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+CREATE CONSTRAINT TRIGGER account_paid_new_lease_deadline
+    AFTER INSERT ON account_gameplay_admission_lease_operations
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION account_paid_new_lease_deadline_guard();
 -- [jooq ignore stop]

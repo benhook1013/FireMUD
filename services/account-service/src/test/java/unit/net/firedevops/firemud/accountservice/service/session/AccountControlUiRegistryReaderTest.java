@@ -38,7 +38,7 @@ class AccountControlUiRegistryReaderTest {
   }
 
   @Test
-  void invalidOptionsReconnectAndWrongAclRemainRefusals() {
+  void wrongRegistryIdentityIsUnavailableBeforeAnyRecordRead() {
     StatefulRedisConnection<byte[], byte[]> connection = mock(StatefulRedisConnection.class);
     when(connection.isOpen()).thenReturn(true);
     var reader = new AccountControlUiRegistryReader(() -> connection);
@@ -49,8 +49,28 @@ class AccountControlUiRegistryReaderTest {
     RedisCommands<byte[], byte[]> commands = mock(RedisCommands.class);
     when(connection.sync()).thenReturn(commands);
     when(commands.aclWhoami()).thenReturn("wrong_acl");
-    assertRefused(reader);
+    assertThatThrownBy(() -> reader.readActive(TOKEN_HASH))
+        .isInstanceOf(AccountControlUiRegistryReader.RegistryUnavailableException.class)
+        .hasNoCause();
     verify(commands, org.mockito.Mockito.never()).get(any(byte[].class));
+    verify(commands, org.mockito.Mockito.never()).pexpiretime(any(byte[].class));
+  }
+
+  @Test
+  void classifiesAbsentAndReadableContradictoryRecordsSeparately() {
+    StatefulRedisConnection<byte[], byte[]> connection = mock(StatefulRedisConnection.class);
+    when(connection.isOpen()).thenReturn(true);
+    when(connection.getOptions()).thenReturn(ClientOptions.builder().autoReconnect(false).build());
+    RedisCommands<byte[], byte[]> commands = mock(RedisCommands.class);
+    when(connection.sync()).thenReturn(commands);
+    when(commands.aclWhoami()).thenReturn(AccountControlUiRegistryReader.REQUIRED_ACL_IDENTITY);
+    when(commands.get(any(byte[].class))).thenReturn(null, new byte[0]);
+    var reader = new AccountControlUiRegistryReader(() -> connection);
+    assertThatThrownBy(() -> reader.readActive(TOKEN_HASH))
+        .isExactlyInstanceOf(AccountControlUiRegistryReader.RegistryAbsentException.class);
+    assertThatThrownBy(() -> reader.readActive(TOKEN_HASH))
+        .isExactlyInstanceOf(AccountControlUiRegistryReader.RegistryRefusedException.class);
+    verify(commands, org.mockito.Mockito.never()).pexpiretime(any(byte[].class));
   }
 
   private static void assertRefused(AccountControlUiRegistryReader reader) {
@@ -62,10 +82,9 @@ class AccountControlUiRegistryReaderTest {
   @Test
   void dependencyFailureIsUnavailableRatherThanEvidenceOfRevocation() {
     var reader =
-        new AccountControlUiRegistryReader(
-            () -> {
-              throw new io.lettuce.core.RedisConnectionException("controlled transport failure");
-            });
+        new AccountControlUiRegistryReader(() -> {
+          throw new io.lettuce.core.RedisConnectionException("controlled transport failure");
+        });
     assertThatThrownBy(() -> reader.readActive(TOKEN_HASH))
         .isInstanceOf(AccountControlUiRegistryReader.RegistryUnavailableException.class)
         .hasNoCause();
@@ -92,10 +111,9 @@ class AccountControlUiRegistryReaderTest {
 
     Map<String, Object> missingDeadline = new LinkedHashMap<>(record());
     missingDeadline.remove("registryCleanupDeadlineEpochMillis");
-    assertThatThrownBy(
-            () ->
-                AccountControlUiRegistryReader.parseActiveRecord(
-                    canonicalBytes(missingDeadline), TOKEN_HASH))
+    assertThatThrownBy(() ->
+            AccountControlUiRegistryReader.parseActiveRecord(
+                canonicalBytes(missingDeadline), TOKEN_HASH))
         .isInstanceOf(IllegalStateException.class);
 
     String canonical = new String(canonicalRecord(), StandardCharsets.UTF_8);
@@ -146,12 +164,11 @@ class AccountControlUiRegistryReaderTest {
     AccountControlUiRegistryReader reader = new AccountControlUiRegistryReader(() -> connection);
 
     assertThatThrownBy(() -> reader.readActive(TOKEN_HASH))
-        .isInstanceOf(IllegalStateException.class)
-        .isNotInstanceOf(AccountControlUiRegistryReader.RegistryUnavailableException.class);
+        .isExactlyInstanceOf(AccountControlUiRegistryReader.RegistryExpiryRefusedException.class);
   }
 
   @Test
-  void refusesMissingKeyWithoutReportingRegistryUnavailable() {
+  void deniesWhenKeyDisappearsBetweenReadAndExpiryCheck() throws Exception {
     StatefulRedisConnection<byte[], byte[]> connection = mock(StatefulRedisConnection.class);
     ClientOptions options = mock(ClientOptions.class);
     @SuppressWarnings("unchecked")
@@ -161,13 +178,13 @@ class AccountControlUiRegistryReaderTest {
     when(options.isAutoReconnect()).thenReturn(false);
     when(connection.sync()).thenReturn(commands);
     when(commands.aclWhoami()).thenReturn(AccountControlUiRegistryReader.REQUIRED_ACL_IDENTITY);
-    when(commands.get(any(byte[].class))).thenReturn(null);
+    when(commands.get(any(byte[].class))).thenReturn(canonicalRecord());
+    when(commands.pexpiretime(any(byte[].class))).thenReturn(-2L);
 
     AccountControlUiRegistryReader reader = new AccountControlUiRegistryReader(() -> connection);
 
     assertThatThrownBy(() -> reader.readActive(TOKEN_HASH))
-        .isInstanceOf(IllegalStateException.class)
-        .isNotInstanceOf(AccountControlUiRegistryReader.RegistryUnavailableException.class);
+        .isExactlyInstanceOf(AccountControlUiRegistryReader.RegistryAbsentException.class);
     verify(commands).aclWhoami();
     verify(commands).get(any(byte[].class));
   }
@@ -181,15 +198,13 @@ class AccountControlUiRegistryReaderTest {
     assertThatThrownBy(
             () -> AccountControlUiRegistryReader.checkedCleanupDeadlineMillis(1_800_000_000L, null))
         .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(
-            () ->
-                AccountControlUiRegistryReader.checkedCleanupDeadlineMillis(
-                    1_800_000_000L, 1_799_999_999_999L))
+    assertThatThrownBy(() ->
+            AccountControlUiRegistryReader.checkedCleanupDeadlineMillis(
+                1_800_000_000L, 1_799_999_999_999L))
         .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(
-            () ->
-                AccountControlUiRegistryReader.checkedCleanupDeadlineMillis(
-                    Long.MAX_VALUE, 9_007_199_254_740_991L))
+    assertThatThrownBy(() ->
+            AccountControlUiRegistryReader.checkedCleanupDeadlineMillis(
+                Long.MAX_VALUE, 9_007_199_254_740_991L))
         .isInstanceOf(IllegalStateException.class);
   }
 

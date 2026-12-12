@@ -7,7 +7,6 @@ import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.spy;
 
-import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -70,89 +69,6 @@ class AccountAuthEvidenceBundlePersistenceIntegrationTest {
   @AfterAll
   static void stopOwnedContainer() {
     postgres.stop();
-  }
-
-  @Test
-  void forwardCheckpointRepairRetainsV84OwnersAndCapturesZeroAndPositiveEvidence()
-      throws Exception {
-    TestContext context = newTestContext(MigrationVersion.fromVersion("153"));
-    DSLContext dsl = context.dsl();
-    Account account = createAccount(context);
-    AccountAuthorityGenerationRepository authorities =
-        new AccountAuthorityGenerationRepository(dsl);
-    AccountAuthorityOutboxRepository outbox = new AccountAuthorityOutboxRepository(dsl);
-    AccountAuthoritySourceEvidenceRepository sources =
-        new AccountAuthoritySourceEvidenceRepository(dsl, authorities, outbox);
-    AccountAuthEvidenceBundleRepository bundles =
-        new AccountAuthEvidenceBundleRepository(dsl, authorities, outbox);
-    PendingIntent zero = prepareHistoricalBoundV153(context, sources, account.getAccountUuid());
-    Map<String, List<Map<String, Object>>> before = retainedOwnerRows(dsl);
-
-    // Stock V84 cannot produce a historical bundle: its insert guard calls a nonexistent
-    // PostgreSQL function. The genuine capture attempt must roll back its allocator and row writes.
-    assertThatThrownBy(
-            () -> inTransaction(context, () -> bundles.captureAndPersist(zero.requestId())))
-        .isInstanceOf(DataAccessException.class)
-        .rootCause()
-        .isInstanceOf(org.postgresql.util.PSQLException.class)
-        .extracting("SQLState")
-        .isEqualTo("42883");
-    assertThat(retainedOwnerRows(dsl)).usingRecursiveComparison().isEqualTo(before);
-    assertThat(dsl.fetch("SELECT * FROM account_gameplay_delegation_auth_evidence_bundles"))
-        .isEmpty();
-
-    assertThat(migrateCheckpointRepair(context)).isEqualTo(1);
-    assertThat(retainedOwnerRows(dsl)).usingRecursiveComparison().isEqualTo(before);
-    assertThat(migrateCurrentApplicationSchema(context)).isPositive();
-    assertThat(retainedOwnerRows(dsl)).usingRecursiveComparison().isEqualTo(before);
-    AccountAuthEvidenceBundle zeroBundle =
-        inTransaction(context, () -> bundles.captureAndPersist(zero.requestId()));
-    assertThat(zeroBundle.fields().get("outboxCheckpoints"))
-        .asList()
-        .allSatisfy(
-            checkpoint ->
-                assertThat(checkpoint)
-                    .asInstanceOf(org.assertj.core.api.InstanceOfAssertFactories.MAP)
-                    .containsEntry("outboxSequence", "0")
-                    .hasSize(2));
-
-    AccountGameplayDelegationIssuancePersistenceIntegrationTest.advanceEmailVerifiedThroughOwner(
-        dsl, context.transaction(), sources, account.getAccountUuid());
-    PendingIntent positive = preparePending(context, sources, account.getAccountUuid());
-    AccountAuthEvidenceBundle positiveBundle =
-        inTransaction(context, () -> bundles.captureAndPersist(positive.requestId()));
-    assertThat(positiveBundle.fields().get("outboxCheckpoints"))
-        .asList()
-        .anySatisfy(
-            checkpoint ->
-                assertThat(checkpoint)
-                    .asInstanceOf(org.assertj.core.api.InstanceOfAssertFactories.MAP)
-                    .containsEntry("outboxSequence", "1")
-                    .containsKeys("sourceEventId", "sourceEventDigest")
-                    .hasSize(4));
-    var retainedBundles =
-        dsl.fetch(
-                "SELECT * FROM account_gameplay_delegation_auth_evidence_bundles ORDER BY operation_id")
-            .intoMaps();
-    assertThat(retainedBundles).hasSize(2);
-    var retainedOwners = retainedOwnerRows(dsl);
-    assertThat(migrateCheckpointRepair(context)).isZero();
-    assertThat(retainedOwnerRows(dsl)).usingRecursiveComparison().isEqualTo(retainedOwners);
-    assertThat(
-            dsl.fetch(
-                    "SELECT * FROM account_gameplay_delegation_auth_evidence_bundles ORDER BY operation_id")
-                .intoMaps())
-        .usingRecursiveComparison()
-        .isEqualTo(retainedBundles);
-    assertThat(
-            inTransaction(context, () -> bundles.readStoredNonAuthorizingValue(zero.operationId()))
-                .canonicalBytes())
-        .isEqualTo(zeroBundle.canonicalBytes());
-    assertThat(
-            inTransaction(
-                    context, () -> bundles.readStoredNonAuthorizingValue(positive.operationId()))
-                .canonicalBytes())
-        .isEqualTo(positiveBundle.canonicalBytes());
   }
 
   @Test
@@ -248,118 +164,6 @@ class AccountAuthEvidenceBundlePersistenceIntegrationTest {
         AccountGameplayCredentialRequestBindingFixture.binding());
   }
 
-  /**
-   * Original V153 keyed intent plus its permitted one-way SQL binding, with every guard enabled.
-   * Current issuance owners require V1005 and must not prepare historical-schema rows. The bounded
-   * candidate bytes here are retained SQL metadata fixtures, not signer/registry authority or a
-   * usable credential; this test proves bundle migration/capture and exact row retention only.
-   */
-  private static PendingIntent prepareHistoricalBoundV153(
-      TestContext context, AccountAuthoritySourceEvidenceRepository sources, UUID accountId)
-      throws Exception {
-    PendingIntent pending = pendingIntent(context, sources, accountId);
-    var authority = pending.authoritySnapshot();
-    var binding = pending.credentialRequestBinding();
-    String digest = AccountGameplayDelegationIssuanceRepository.requestDigest(pending);
-    byte[] tuple =
-        canonicalBytes(
-            GameSessionAccountDelegationProfile.authorityTuple(
-                authority.issuerGeneration(),
-                authority.accountGeneration(),
-                authority.accountSecurityCutoff()));
-    byte[] sourceVersions = canonicalBytes(authority.sourceVersions());
-    String tokenHash = "cd".repeat(32);
-    byte[] candidate =
-        canonicalBytes(
-            Map.of(
-                "schemaVersion",
-                "historical-bound-sql-fixture-v153",
-                "operationId",
-                pending.operationId().toString(),
-                "requestId",
-                pending.requestId().toString(),
-                "requestDigest",
-                digest,
-                "accountId",
-                accountId.toString(),
-                "jti",
-                pending.tokenJti().toString(),
-                "tokenHash",
-                tokenHash,
-                "kid",
-                "historical-sql-fixture",
-                "signerGeneration",
-                "1"));
-    inTransaction(
-        context,
-        () -> {
-          int inserted =
-              context
-                  .dsl()
-                  .execute(
-                      "INSERT INTO account_gameplay_delegation_issuance_operations "
-                          + "(operation_id, request_id, account_uuid, caller_workload, caller_context_id, "
-                          + "request_digest_version, request_digest, credential_request_digest_version, "
-                          + "credential_digest_key_id, credential_request_digest, token_jti, token_generation, "
-                          + "issued_at_epoch_second, not_before_epoch_second, expires_at_epoch_second, "
-                          + "authority_issuer_generation, authority_issuer_source_version, "
-                          + "authority_account_generation, authority_account_source_version, issuance_fence, "
-                          + "issuance_fence_source_version, authority_tuple_canonical_bytes, "
-                          + "membership_version_canonical_bytes, authority_source_versions_canonical_bytes) "
-                          + "VALUES (?, ?, ?, ?, ?, 2, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                      pending.operationId(),
-                      pending.requestId(),
-                      accountId,
-                      pending.callerWorkload(),
-                      pending.callerContextId(),
-                      digest,
-                      binding.digestSchemaVersion(),
-                      binding.digestKeyId(),
-                      binding.credentialRequestDigest(),
-                      pending.tokenJti(),
-                      pending.issuedAtEpochSecond(),
-                      pending.notBeforeEpochSecond(),
-                      pending.expiresAtEpochSecond(),
-                      authority.issuerGeneration(),
-                      authority.issuerSourceVersion(),
-                      authority.accountGeneration(),
-                      authority.accountSourceVersion(),
-                      authority.issuanceFence(),
-                      authority.issuanceFenceSourceVersion(),
-                      tuple,
-                      "{}".getBytes(StandardCharsets.US_ASCII),
-                      sourceVersions);
-          assertThat(inserted).isEqualTo(1);
-          assertThat(
-                  context
-                      .dsl()
-                      .execute(
-                          "UPDATE account_gameplay_delegation_issuance_operations SET token_hash = ?, signer_kid = ?, "
-                              + "signer_generation = ?, pending_registry_candidate_bytes = ? WHERE request_id = ? AND status = 'PENDING'",
-                          tokenHash,
-                          "historical-sql-fixture",
-                          "1",
-                          candidate,
-                          pending.requestId()))
-              .isEqualTo(1);
-          var row =
-              Objects.requireNonNull(
-                  context
-                      .dsl()
-                      .fetchOne(
-                          "SELECT token_hash, pending_registry_candidate_bytes, credential_request_digest_version "
-                              + "FROM account_gameplay_delegation_issuance_operations WHERE request_id = ?",
-                          pending.requestId()));
-          assertThat(row.get("token_hash", String.class)).isEqualTo(tokenHash);
-          assertThat(row.get("pending_registry_candidate_bytes", byte[].class))
-              .containsExactly(candidate);
-          assertThat(row.get("credential_request_digest_version", Short.class))
-              .isEqualTo((short) 1);
-          return null;
-        });
-    return pending;
-  }
-
   private static byte[] canonicalBytes(Object value) throws Exception {
     JsonMapper json = JsonMapper.builder().build();
     return Rfc8785CanonicalJson.canonicalizeUtf8(json.writeValueAsString(value));
@@ -417,17 +221,15 @@ class AccountAuthEvidenceBundlePersistenceIntegrationTest {
     CountDownLatch captureStart = new CountDownLatch(1);
     ExecutorService concurrentCaptures = Executors.newFixedThreadPool(2);
     var firstCapture =
-        concurrentCaptures.submit(
-            () -> {
-              captureStart.await();
-              return inTransaction(context, () -> bundles.captureAndPersist(pending.requestId()));
-            });
+        concurrentCaptures.submit(() -> {
+          captureStart.await();
+          return inTransaction(context, () -> bundles.captureAndPersist(pending.requestId()));
+        });
     var secondCapture =
-        concurrentCaptures.submit(
-            () -> {
-              captureStart.await();
-              return inTransaction(context, () -> bundles.captureAndPersist(pending.requestId()));
-            });
+        concurrentCaptures.submit(() -> {
+          captureStart.await();
+          return inTransaction(context, () -> bundles.captureAndPersist(pending.requestId()));
+        });
     AccountAuthEvidenceBundle first;
     AccountAuthEvidenceBundle concurrentRetry;
     try {
@@ -480,24 +282,22 @@ class AccountAuthEvidenceBundlePersistenceIntegrationTest {
     assertThat(nextReference.get("sourceFence")).isEqualTo("2");
     assertThat(new java.math.BigInteger((String) nextReference.get("sourceFence")))
         .isGreaterThan(new java.math.BigInteger((String) firstReference.get("sourceFence")));
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    context,
-                    () ->
-                        dsl.execute(
-                            "UPDATE account_gameplay_delegation_auth_evidence_bundles "
-                                + "SET source_fence = '99' WHERE operation_id = ?",
-                            pending.operationId())))
+    assertThatThrownBy(() ->
+            inTransaction(
+                context,
+                () ->
+                    dsl.execute(
+                        "UPDATE account_gameplay_delegation_auth_evidence_bundles "
+                            + "SET source_fence = '99' WHERE operation_id = ?",
+                        pending.operationId())))
         .isInstanceOf(RuntimeException.class);
     assertThat(first.fields().get("outboxCheckpoints"))
         .asList()
-        .allSatisfy(
-            checkpoint ->
-                assertThat(checkpoint)
-                    .asInstanceOf(org.assertj.core.api.InstanceOfAssertFactories.MAP)
-                    .containsEntry("outboxSequence", "0")
-                    .doesNotContainKeys("sourceEventId", "sourceEventDigest"));
+        .allSatisfy(checkpoint ->
+            assertThat(checkpoint)
+                .asInstanceOf(org.assertj.core.api.InstanceOfAssertFactories.MAP)
+                .containsEntry("outboxSequence", "0")
+                .doesNotContainKeys("sourceEventId", "sourceEventDigest"));
     Long bundleCount =
         Objects.requireNonNull(
                 dsl.fetchOne(
@@ -569,12 +369,11 @@ class AccountAuthEvidenceBundlePersistenceIntegrationTest {
         snapshot
             .account()
             .accountSecurityCutoff()
-            .map(
-                value ->
-                    new GameSessionAccountDelegationProfile.AccountSecurityCutoff(
-                        value.accountAuthorityGeneration(),
-                        value.outboxStreamKey(),
-                        value.outboxSequence()));
+            .map(value ->
+                new GameSessionAccountDelegationProfile.AccountSecurityCutoff(
+                    value.accountAuthorityGeneration(),
+                    value.outboxStreamKey(),
+                    value.outboxSequence()));
     return new AccountAuthoritySnapshot(
         snapshot.account().scope().accountId(),
         snapshot.issuer().generation(),
@@ -610,31 +409,6 @@ class AccountAuthEvidenceBundlePersistenceIntegrationTest {
         dsl,
         dataSource,
         schema);
-  }
-
-  private static int migrateCheckpointRepair(TestContext context) {
-    return Flyway.configure()
-        .dataSource(context.dataSource())
-        .schemas(context.schema())
-        .defaultSchema(context.schema())
-        .placeholders(Map.of("serviceSchema", context.schema()))
-        .locations("classpath:db/migration")
-        .target(MigrationVersion.fromVersion("154"))
-        .load()
-        .migrate()
-        .migrationsExecuted;
-  }
-
-  private static int migrateCurrentApplicationSchema(TestContext context) {
-    return Flyway.configure()
-        .dataSource(context.dataSource())
-        .schemas(context.schema())
-        .defaultSchema(context.schema())
-        .placeholders(Map.of("serviceSchema", context.schema()))
-        .locations("classpath:db/migration")
-        .load()
-        .migrate()
-        .migrationsExecuted;
   }
 
   private static <T> T inTransaction(

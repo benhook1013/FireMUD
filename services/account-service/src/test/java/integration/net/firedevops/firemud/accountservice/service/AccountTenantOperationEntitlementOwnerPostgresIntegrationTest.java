@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import integration.net.firedevops.firemud.accountservice.repository.CanonicalHostingSubscriptionTestFixture;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -23,6 +24,7 @@ import net.firedevops.firemud.common.account.authority.TenantAuthorityEventV1Cod
 import net.firedevops.firemud.test.TestContainerImages;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -37,6 +39,8 @@ import org.testcontainers.junit.jupiter.Testcontainers;
  */
 @Testcontainers(disabledWithoutDocker = true)
 class AccountTenantOperationEntitlementOwnerPostgresIntegrationTest {
+  @TempDir Path invoiceCheckoutDirectory;
+
   private static final String WORLD = "spiffe://firemud/ns/prod/sa/world-management-service";
 
   @Container
@@ -94,7 +98,7 @@ class AccountTenantOperationEntitlementOwnerPostgresIntegrationTest {
   void paidUsesActualReceiptSdkAndAuthorityCheckpointWithFreshEvaluationOfSameSnapshot() {
     Context c = context();
     var f = c.fixture();
-    var committed = f.completeFirstInvoice();
+    var committed = f.withCheckoutDirectory(invoiceCheckoutDirectory).completeFirstInvoice();
     assertThat(committed.outcome()).isEqualTo(Outcome.COMMITTED);
     int beforeReads = f.transport().reads();
     UUID requestId = UUID.randomUUID();
@@ -145,25 +149,23 @@ class AccountTenantOperationEntitlementOwnerPostgresIntegrationTest {
   void captureRunsInsideFinalWritableTransactionAndFailureRollsBackCapturedSql() {
     Context c = context();
     var f = c.fixture();
-    var committed = f.completeFirstInvoice();
+    var committed = f.withCheckoutDirectory(invoiceCheckoutDirectory).completeFirstInvoice();
     assertThat(committed.outcome()).isEqualTo(Outcome.COMMITTED);
     String marker = "capture_marker_" + UUID.randomUUID().toString().replace("-", "");
     AtomicInteger captures = new AtomicInteger();
-    assertThatThrownBy(
-            () ->
-                f.service()
-                    .readCurrentAndCapture(
-                        f.tenantId(),
-                        receipt -> {
-                          captures.incrementAndGet();
-                          assertThat(TransactionSynchronizationManager.isActualTransactionActive())
-                              .isTrue();
-                          assertThat(
-                                  TransactionSynchronizationManager.isCurrentTransactionReadOnly())
-                              .isFalse();
-                          f.dsl().execute("CREATE TABLE " + marker + " (id bigint)");
-                          throw new IllegalStateException("controlled capture rollback");
-                        }))
+    assertThatThrownBy(() ->
+            f.service()
+                .readCurrentAndCapture(
+                    f.tenantId(),
+                    receipt -> {
+                      captures.incrementAndGet();
+                      assertThat(TransactionSynchronizationManager.isActualTransactionActive())
+                          .isTrue();
+                      assertThat(TransactionSynchronizationManager.isCurrentTransactionReadOnly())
+                          .isFalse();
+                      f.dsl().execute("CREATE TABLE " + marker + " (id bigint)");
+                      throw new IllegalStateException("controlled capture rollback");
+                    }))
         .hasMessageContaining("ENTITLEMENT_UNAVAILABLE")
         .hasCauseInstanceOf(IllegalStateException.class)
         .hasRootCauseMessage("controlled capture rollback");
@@ -185,26 +187,25 @@ class AccountTenantOperationEntitlementOwnerPostgresIntegrationTest {
     var tenantSources = new FreshTenantIdentityAssociationRepository(f.dsl(), "prod");
     var committed =
         f.transaction()
-            .execute(
-                status -> {
-                  var source = tenantSources.read(f.tenantId()).orElseThrow();
-                  return c.demos()
-                      .provision(
-                          new DemoTenantEntitlementRequest(
-                              UUID.randomUUID(),
-                              f.tenantId(),
-                              source.creationRequestId(),
-                              source.requestDigest(),
-                              null,
-                              null,
-                              null,
-                              true,
-                              false,
-                              true,
-                              false,
-                              new DemoTenantEntitlementRequest.Quotas(3, 1, 500)),
-                          source);
-                });
+            .execute(status -> {
+              var source = tenantSources.read(f.tenantId()).orElseThrow();
+              return c.demos()
+                  .provision(
+                      new DemoTenantEntitlementRequest(
+                          UUID.randomUUID(),
+                          f.tenantId(),
+                          source.creationRequestId(),
+                          source.requestDigest(),
+                          null,
+                          null,
+                          null,
+                          true,
+                          false,
+                          true,
+                          false,
+                          new DemoTenantEntitlementRequest.Quotas(3, 1, 500)),
+                      source);
+            });
     assertThat(committed).isNotNull();
     int beforeReads = f.transport().reads();
     var evaluated = c.owner().evaluateDemo(new Request(f.tenantId(), UUID.randomUUID(), WORLD));
@@ -227,21 +228,19 @@ class AccountTenantOperationEntitlementOwnerPostgresIntegrationTest {
   void wrongWorkloadNamespaceAndPlayerRequestsFailBeforeSourceReads() {
     Context c = context();
     var f = c.fixture();
-    assertThatThrownBy(
-            () ->
-                c.owner()
-                    .evaluatePaid(
-                        new Request(
-                            f.tenantId(),
-                            UUID.randomUUID(),
-                            "spiffe://firemud/ns/another/sa/world-management-service")))
+    assertThatThrownBy(() ->
+            c.owner()
+                .evaluatePaid(
+                    new Request(
+                        f.tenantId(),
+                        UUID.randomUUID(),
+                        "spiffe://firemud/ns/another/sa/world-management-service")))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                new Request(
-                    f.tenantId(),
-                    UUID.randomUUID(),
-                    "spiffe://firemud/ns/prod/sa/game-session-service"))
+    assertThatThrownBy(() ->
+            new Request(
+                f.tenantId(),
+                UUID.randomUUID(),
+                "spiffe://firemud/ns/prod/sa/game-session-service"))
         .isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> new Request(new UUID(0L, 0L), UUID.randomUUID(), WORLD))
         .isInstanceOf(IllegalArgumentException.class);
@@ -254,12 +253,10 @@ class AccountTenantOperationEntitlementOwnerPostgresIntegrationTest {
     var expected =
         c.fixture()
             .transaction()
-            .execute(
-                status ->
-                    new AccountAuthorityOutboxRepository(c.fixture().dsl())
-                        .readCheckpoint(
-                            TenantAuthorityEventV1Codec.streamKey(c.fixture().tenantId()))
-                        .orElseThrow());
+            .execute(status ->
+                new AccountAuthorityOutboxRepository(c.fixture().dsl())
+                    .readCheckpoint(TenantAuthorityEventV1Codec.streamKey(c.fixture().tenantId()))
+                    .orElseThrow());
     assertThat(expected).isNotNull();
     var actual = (List<Map<String, Object>>) value.fields().get("outboxCheckpoints");
     assertThat(actual)

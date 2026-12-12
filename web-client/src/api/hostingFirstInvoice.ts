@@ -9,7 +9,12 @@ export interface FirstInvoice {
   currency: string;
   tupleDigest: string;
   expectedRowVersion: number;
-  state: 'AWAITING_PAYMENT' | 'COMMITTED' | 'CANCELED';
+  state:
+    | 'AWAITING_PAYMENT'
+    | 'RECONCILING'
+    | 'OPERATOR_RECONCILIATION_REQUIRED'
+    | 'COMMITTED'
+    | 'CANCELED';
   expiresAt: string;
   confirmationRequestId: string | null;
   /** Server-verified original identity only, never restored consent or proof. */
@@ -75,10 +80,12 @@ export interface FirstInvoiceClient {
  * log or persist request/response bodies. A gameplay token is not authority.
  * This module neither creates a session nor accepts a pasted bearer token.
  */
+export type ControlUiOwnerResponse = Pick<Response, 'ok' | 'status' | 'json'>;
+
 export type ControlUiAuthenticatedRequest = (
   url: URL,
   init: RequestInit
-) => Promise<Response>;
+) => Promise<ControlUiOwnerResponse>;
 
 export class FirstInvoiceError extends Error {
   readonly status: number;
@@ -95,11 +102,25 @@ export class FirstInvoiceError extends Error {
   }
 }
 
+const guardedAuthenticationErrors = new WeakMap<
+  ControlUiOwnerResponse,
+  () => NonNullable<FirstInvoiceError['code']>
+>();
+
+export function registerGuardedAuthenticationErrorCode(
+  response: ControlUiOwnerResponse,
+  read: () => NonNullable<FirstInvoiceError['code']>
+): void {
+  guardedAuthenticationErrors.set(response, read);
+}
+
 export async function authenticationErrorCode(
-  response: Response
+  response: ControlUiOwnerResponse
 ): Promise<FirstInvoiceError['code']> {
+  const read = guardedAuthenticationErrors.get(response);
+  if (read) return read();
   try {
-    const body = record(await response.clone().json());
+    const body = record(await response.json());
     const error = record(body.error);
     return error.code === 'AUTH_INVALID_CREDENTIALS' ||
       error.code === 'INVALID_CREDENTIALS'
@@ -144,6 +165,8 @@ function invoice(value: unknown, subscriptionId: string): FirstInvoice {
     !Number.isSafeInteger(data.authorizationVersion) ||
     (data.authorizationVersion as number) < 0 ||
     (data.state !== 'AWAITING_PAYMENT' &&
+      data.state !== 'RECONCILING' &&
+      data.state !== 'OPERATOR_RECONCILIATION_REQUIRED' &&
       data.state !== 'COMMITTED' &&
       data.state !== 'CANCELED') ||
     typeof data.expiresAt !== 'string' ||
@@ -202,10 +225,10 @@ export function createFirstInvoiceClient(
   ): Promise<unknown> {
     requireUuid(subscriptionId);
     const url = new URL(
-      `/api/account/billing/hosting/subscriptions/${subscriptionId}/first-invoice${suffix}`,
+      `/api/account/billing/hosting/subscriptions/${subscriptionId.toLowerCase()}/first-invoice${suffix}`,
       origin
     );
-    let response: Response;
+    let response: ControlUiOwnerResponse;
     try {
       response = await authenticatedRequest(url, {
         method: body ? 'POST' : 'GET',
@@ -225,10 +248,14 @@ export function createFirstInvoiceClient(
     }
     if (!response.ok) {
       // Retain only Account's two known reauthentication codes, never the error message/body.
-      const code =
-        response.status === 401
-          ? await authenticationErrorCode(response)
-          : null;
+      let code: FirstInvoiceError['code'] = null;
+      if (response.status === 401) {
+        try {
+          code = await authenticationErrorCode(response);
+        } catch {
+          throw new FirstInvoiceError(0);
+        }
+      }
       throw new FirstInvoiceError(response.status, code);
     }
     try {
@@ -245,6 +272,7 @@ export function createFirstInvoiceClient(
     body: FirstInvoiceConsent | FirstInvoiceRenewal
   ): Promise<FirstInvoiceHandoff> {
     const data = record(await request(subscriptionId, suffix, body));
+    const secretPrefix = `${paymentIntentId}_secret_`;
     if (
       typeof data.status !== 'string' ||
       ![
@@ -257,22 +285,25 @@ export function createFirstInvoiceClient(
       ].includes(data.status) ||
       (data.status === 'requires_action'
         ? typeof data.clientSecret !== 'string' ||
-          !data.clientSecret.startsWith(`${paymentIntentId}_secret_`)
-        : data.clientSecret !== null)
+          !data.clientSecret.startsWith(secretPrefix) ||
+          data.clientSecret.length <= secretPrefix.length
+        : data.clientSecret !== null && data.clientSecret !== undefined)
     )
       throw new FirstInvoiceError(0);
     return {
       status: data.status,
-      clientSecret: data.clientSecret as string | null,
+      clientSecret: (data.clientSecret ?? null) as string | null,
     };
   }
 
   return {
-    read: async (subscriptionId, signal) =>
-      invoice(
-        await request(subscriptionId, '', undefined, signal),
-        subscriptionId
-      ),
+    read: async (subscriptionId, signal) => {
+      const canonical = subscriptionId.toLowerCase();
+      return invoice(
+        await request(canonical, '', undefined, signal),
+        canonical
+      );
+    },
     reauthenticate: async (subscriptionId, body) => {
       const data = record(
         await request(subscriptionId, '/reauthenticate', body)

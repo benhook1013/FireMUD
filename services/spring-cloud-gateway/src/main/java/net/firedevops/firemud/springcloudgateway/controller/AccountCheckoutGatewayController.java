@@ -1,10 +1,14 @@
 package net.firedevops.firemud.springcloudgateway.controller;
 
+import io.grpc.Deadline;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec.Authenticated;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec.Request;
@@ -91,93 +95,97 @@ public final class AccountCheckoutGatewayController {
       return Mono.just(jsonResponse(HttpStatus.SERVICE_UNAVAILABLE, errorJson("ERROR")));
     }
     return boundedBody(exchange, MAX_LOGIN_BODY_BYTES)
-        .flatMap(
-            body -> {
-              final LoginBody input;
-              final Request request;
-              try {
-                input = JSON.readValue(body, LoginBody.class);
-                if (input == null) throw new IllegalArgumentException("Login object required");
-                request =
-                    new Request(
-                        parseUuid(input.requestId()),
-                        parseUuid(input.callerContextId()),
-                        workloadNamespace,
-                        input.email(),
-                        input.secret(),
-                        origin.sourceContext());
-              } catch (JacksonException | IllegalArgumentException malformed) {
-                return Mono.just(jsonResponse(HttpStatus.BAD_REQUEST, errorJson("ERROR")));
-              }
-              return Mono.fromCallable(() -> authenticationClient.login(request))
-                  .subscribeOn(Schedulers.boundedElastic())
-                  .map(
-                      result -> {
-                        if (result.outcome()
-                            == AccountControlUiAuthenticationGrpcCodec.Outcome.DENIED) {
-                          return jsonResponse(HttpStatus.UNAUTHORIZED, errorJson("DENIED"));
-                        }
-                        if (result.outcome()
-                                == AccountControlUiAuthenticationGrpcCodec.Outcome.RETRY_LATER
-                            || result.outcome()
-                                == AccountControlUiAuthenticationGrpcCodec.Outcome
-                                    .ABUSE_UNAVAILABLE) {
-                          boolean retry =
-                              result.outcome()
-                                  == AccountControlUiAuthenticationGrpcCodec.Outcome.RETRY_LATER;
-                          var builder =
-                              ResponseEntity.status(
-                                      retry
-                                          ? HttpStatus.TOO_MANY_REQUESTS
-                                          : HttpStatus.SERVICE_UNAVAILABLE)
-                                  .cacheControl(CacheControl.noStore())
-                                  .header(HttpHeaders.PRAGMA, "no-cache")
-                                  .header(HttpHeaders.EXPIRES, "0")
-                                  .contentType(MediaType.APPLICATION_JSON);
-                          if (result.retryAfterMillis() != null) {
-                            long millis = result.retryAfterMillis();
-                            builder.header(
-                                HttpHeaders.RETRY_AFTER,
-                                Long.toString(millis / 1000 + (millis % 1000 == 0 ? 0 : 1)));
-                          }
-                          return builder.body(
-                              errorJson(
-                                  retry ? "AUTH_RETRY_LATER" : "AUTH_ABUSE_CONTROL_UNAVAILABLE"));
-                        }
-                        Authenticated authenticated = result.authenticated();
-                        LoginSuccess success =
-                            new LoginSuccess(
-                                "SUCCESS",
-                                new LoginData(
-                                    authenticated.accountId().toString(),
-                                    authenticated.authToken(),
-                                    Instant.ofEpochSecond(authenticated.expiresAtEpochSeconds())
-                                        .toString()));
-                        try {
-                          return jsonResponse(HttpStatus.OK, JSON.writeValueAsBytes(success));
-                        } catch (JacksonException serializationFailure) {
-                          return jsonResponse(HttpStatus.BAD_GATEWAY, errorJson("ERROR"));
-                        }
-                      })
-                  .onErrorResume(
-                      AccountControlUiAuthenticationClient.AuthenticationInvalidRequestException
-                          .class,
-                      invalid ->
-                          Mono.just(jsonResponse(HttpStatus.BAD_REQUEST, errorJson("ERROR"))))
-                  .onErrorResume(
-                      AccountControlUiAuthenticationClient.AuthenticationConflictException.class,
-                      conflict ->
-                          Mono.just(jsonResponse(HttpStatus.CONFLICT, errorJson("CONFLICT"))))
-                  .onErrorResume(
-                      AccountControlUiAuthenticationClient.AuthenticationUnavailableException.class,
-                      unavailable ->
-                          Mono.just(
-                              jsonResponse(HttpStatus.SERVICE_UNAVAILABLE, errorJson("ERROR"))))
-                  .onErrorResume(
-                      IllegalStateException.class,
-                      invalid ->
-                          Mono.just(jsonResponse(HttpStatus.BAD_GATEWAY, errorJson("ERROR"))));
-            })
+        .flatMap(body -> {
+          final LoginBody input;
+          final Request request;
+          try {
+            var node = JSON.readTree(body);
+            if (node == null
+                || !node.isObject()
+                || !node.path("requestId").isTextual()
+                || !node.path("callerContextId").isTextual()
+                || !node.path("email").isTextual()
+                || !node.path("secret").isTextual()) {
+              throw new IllegalArgumentException("Login requires exact string fields");
+            }
+            input = JSON.treeToValue(node, LoginBody.class);
+            request =
+                new Request(
+                    parseUuid(input.requestId()),
+                    parseUuid(input.callerContextId()),
+                    workloadNamespace,
+                    input.email(),
+                    input.secret(),
+                    origin.sourceContext());
+          } catch (JacksonException | IllegalArgumentException malformed) {
+            return Mono.just(jsonResponse(HttpStatus.BAD_REQUEST, errorJson("ERROR")));
+          }
+          Duration budget = AccountControlUiAuthenticationClient.LOGIN_CALL_BUDGET;
+          Deadline deadline = Deadline.after(budget.toNanos(), TimeUnit.NANOSECONDS);
+          return Mono.fromCallable(() -> authenticationClient.login(request, deadline))
+              .subscribeOn(Schedulers.boundedElastic())
+              .timeout(budget)
+              .map(result -> {
+                if (result.outcome() == AccountControlUiAuthenticationGrpcCodec.Outcome.DENIED) {
+                  return jsonResponse(HttpStatus.UNAUTHORIZED, errorJson("DENIED"));
+                }
+                if (result.outcome() == AccountControlUiAuthenticationGrpcCodec.Outcome.RETRY_LATER
+                    || result.outcome()
+                        == AccountControlUiAuthenticationGrpcCodec.Outcome.ABUSE_UNAVAILABLE) {
+                  boolean retry =
+                      result.outcome()
+                          == AccountControlUiAuthenticationGrpcCodec.Outcome.RETRY_LATER;
+                  var builder =
+                      ResponseEntity.status(
+                              retry ? HttpStatus.TOO_MANY_REQUESTS : HttpStatus.SERVICE_UNAVAILABLE)
+                          .cacheControl(CacheControl.noStore())
+                          .header(HttpHeaders.PRAGMA, "no-cache")
+                          .header(HttpHeaders.EXPIRES, "0")
+                          .contentType(MediaType.APPLICATION_JSON);
+                  if (result.retryAfterMillis() != null) {
+                    long millis = result.retryAfterMillis();
+                    builder.header(
+                        HttpHeaders.RETRY_AFTER,
+                        Long.toString(millis / 1000 + (millis % 1000 == 0 ? 0 : 1)));
+                  }
+                  return builder.body(
+                      errorJson(retry ? "AUTH_RETRY_LATER" : "AUTH_ABUSE_CONTROL_UNAVAILABLE"));
+                }
+                Authenticated authenticated = result.authenticated();
+                LoginSuccess success =
+                    new LoginSuccess(
+                        "SUCCESS",
+                        new LoginData(
+                            authenticated.accountId().toString(),
+                            authenticated.authToken(),
+                            Instant.ofEpochSecond(authenticated.expiresAtEpochSeconds())
+                                .toString()));
+                try {
+                  return jsonResponse(HttpStatus.OK, JSON.writeValueAsBytes(success));
+                } catch (JacksonException serializationFailure) {
+                  return jsonResponse(HttpStatus.BAD_GATEWAY, errorJson("ERROR"));
+                }
+              })
+              .onErrorResume(
+                  AccountControlUiAuthenticationClient.AuthenticationInvalidRequestException.class,
+                  invalid -> Mono.just(jsonResponse(HttpStatus.BAD_REQUEST, errorJson("ERROR"))))
+              .onErrorResume(
+                  AccountControlUiAuthenticationClient.AuthenticationConflictException.class,
+                  conflict -> Mono.just(jsonResponse(HttpStatus.CONFLICT, errorJson("CONFLICT"))))
+              .onErrorResume(
+                  failure ->
+                      failure instanceof TimeoutException
+                          || failure instanceof RejectedExecutionException,
+                  unavailable ->
+                      Mono.just(jsonResponse(HttpStatus.SERVICE_UNAVAILABLE, errorJson("ERROR"))))
+              .onErrorResume(
+                  AccountControlUiAuthenticationClient.AuthenticationUnavailableException.class,
+                  unavailable ->
+                      Mono.just(jsonResponse(HttpStatus.SERVICE_UNAVAILABLE, errorJson("ERROR"))))
+              .onErrorResume(
+                  IllegalStateException.class,
+                  invalid -> Mono.just(jsonResponse(HttpStatus.BAD_GATEWAY, errorJson("ERROR"))));
+        })
         .onErrorResume(
             DataBufferLimitException.class,
             oversized -> Mono.just(jsonResponse(HttpStatus.PAYLOAD_TOO_LARGE, errorJson("ERROR"))))
@@ -189,10 +197,18 @@ public final class AccountCheckoutGatewayController {
   @GetMapping("/billing/hosting/subscriptions/{subscriptionId}/first-invoice")
   public Mono<ResponseEntity<byte[]>> getFirstInvoice(
       @PathVariable String subscriptionId, ServerWebExchange exchange) {
-    if (!isSecureRequest(exchange) || hasQuery(exchange) || !canonicalUuid(subscriptionId)) {
+    if (!HttpMethod.GET.equals(exchange.getRequest().getMethod())) {
+      var response = jsonResponse(HttpStatus.METHOD_NOT_ALLOWED, errorJson("ERROR"));
+      var headers = new HttpHeaders();
+      headers.putAll(response.getHeaders());
+      headers.setAllow(java.util.Set.of(HttpMethod.GET));
+      return Mono.just(new ResponseEntity<>(response.getBody(), headers, response.getStatusCode()));
+    }
+    UUID subscription = fullUuidOrNull(subscriptionId);
+    if (!isSecureRequest(exchange) || hasQuery(exchange) || subscription == null) {
       return Mono.just(jsonResponse(HttpStatus.BAD_REQUEST, errorJson("ERROR")));
     }
-    return forward(exchange, HttpMethod.GET, firstInvoicePath(subscriptionId));
+    return forward(exchange, HttpMethod.GET, firstInvoicePath(subscription));
   }
 
   @PostMapping("/billing/hosting/subscriptions/{subscriptionId}/first-invoice/reauthenticate")
@@ -235,14 +251,15 @@ public final class AccountCheckoutGatewayController {
 
   private Mono<ResponseEntity<byte[]>> postSubscriptionAction(
       String subscriptionId, ServerWebExchange exchange, String action) {
-    if (!isSecureRequest(exchange) || hasQuery(exchange) || !canonicalUuid(subscriptionId)) {
+    UUID subscription = fullUuidOrNull(subscriptionId);
+    if (!isSecureRequest(exchange) || hasQuery(exchange) || subscription == null) {
       return Mono.just(jsonResponse(HttpStatus.BAD_REQUEST, errorJson("ERROR")));
     }
     String contentType = oneHeader(exchange.getRequest().getHeaders(), HttpHeaders.CONTENT_TYPE);
     if (!isJsonContentType(contentType)) {
       return Mono.just(jsonResponse(HttpStatus.UNSUPPORTED_MEDIA_TYPE, errorJson("ERROR")));
     }
-    String path = firstInvoicePath(subscriptionId) + "/" + action;
+    String path = firstInvoicePath(subscription) + "/" + action;
     return forward(exchange, HttpMethod.POST, path);
   }
 
@@ -275,9 +292,10 @@ public final class AccountCheckoutGatewayController {
       return Mono.error(new DataBufferLimitException("Request body exceeds the route limit"));
     }
     return DataBufferUtils.join(exchange.getRequest().getBody(), maximumBytes)
+        // Transfer ownership to ordinary bytes before a timeout can drop a late value.
+        .map(AccountCheckoutGatewayController::readAndRelease)
         .timeout(
             REQUEST_BODY_TIMEOUT, Mono.defer(() -> Mono.error(new RequestBodyTimeoutException())))
-        .map(AccountCheckoutGatewayController::readAndRelease)
         .defaultIfEmpty(new byte[0]);
   }
 
@@ -316,28 +334,34 @@ public final class AccountCheckoutGatewayController {
   private static boolean isJsonContentType(String contentType) {
     if (contentType == null || contentType.isBlank()) return false;
     try {
-      return MediaType.APPLICATION_JSON.isCompatibleWith(MediaType.parseMediaType(contentType));
+      MediaType parsed = MediaType.parseMediaType(contentType);
+      return "application".equalsIgnoreCase(parsed.getType())
+          && "json".equalsIgnoreCase(parsed.getSubtype());
     } catch (RuntimeException malformed) {
       return false;
     }
   }
 
   private static UUID parseUuid(String value) {
-    if (!canonicalUuid(value)) throw new IllegalArgumentException("Canonical UUID required");
-    return UUID.fromString(value);
+    UUID parsed = fullUuidOrNull(value);
+    if (parsed == null) throw new IllegalArgumentException("Full non-nil UUID required");
+    return parsed;
   }
 
-  private static boolean canonicalUuid(String value) {
-    if (value == null) return false;
+  private static UUID fullUuidOrNull(String value) {
+    if (value == null) return null;
     try {
       UUID parsed = UUID.fromString(value);
-      return !parsed.equals(new UUID(0L, 0L)) && parsed.toString().equals(value);
+      // UUID.fromString also normalizes shortened groups, which are not a public spelling.
+      return !parsed.equals(new UUID(0L, 0L)) && parsed.toString().equalsIgnoreCase(value)
+          ? parsed
+          : null;
     } catch (IllegalArgumentException malformed) {
-      return false;
+      return null;
     }
   }
 
-  private static String firstInvoicePath(String subscriptionId) {
+  private static String firstInvoicePath(UUID subscriptionId) {
     return "/billing/hosting/subscriptions/" + subscriptionId + "/first-invoice";
   }
 

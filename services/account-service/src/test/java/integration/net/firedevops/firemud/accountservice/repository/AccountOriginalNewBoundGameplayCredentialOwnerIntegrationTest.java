@@ -2,7 +2,10 @@ package net.firedevops.firemud.accountservice.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -12,6 +15,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -19,6 +25,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.accountservice.client.AccountOriginalNewFinalAdmissionReadClient;
@@ -26,11 +34,13 @@ import net.firedevops.firemud.accountservice.client.AccountOriginalNewFinalAdmis
 import net.firedevops.firemud.accountservice.client.AccountOriginalNewFinalAdmissionReadClient.ExpectedOriginalAdmission;
 import net.firedevops.firemud.accountservice.dto.AccountGameplayTokenIdentityFence.SourceKind;
 import net.firedevops.firemud.accountservice.dto.AccountGameplayTokenIdentityFence.TokenIdentity;
+import net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionPaidSource.CommitDeadline;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationResponseEnvelopeRepository.CallerIdentity;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationResponseEnvelopeRepository.RecoveredCredential;
 import net.firedevops.firemud.accountservice.repository.AccountOriginalNewBoundGameplayIssuanceRepository.Genesis;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayAdmissionCallerVerifier;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationRedisClient.ActiveRegistryReadback;
+import net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationRedisClient.OriginalNewActivationReadback;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationTokenRegistry;
 import net.firedevops.firemud.accountservice.service.session.AccountResponseEnvelopeCryptography;
 import net.firedevops.firemud.accountservice.service.session.AccountResponseEnvelopeKeyring;
@@ -107,7 +117,6 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
     paidFixture = null;
     redisFixture =
         AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest.PhysicalRedisFixture.start();
-    sourceFixture = fixtureHarness.newFixture(redisFixture.client());
   }
 
   @AfterEach
@@ -134,10 +143,47 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
   }
 
   @Test
+  void nearLimitPaidReadsFitTheOriginalLeaseAndIssuanceDeadline() throws Exception {
+    paidFixture = fixtureHarness.newPaidFixture(redisFixture.client());
+    sourceFixture = paidFixture.caller();
+    exerciseFinalConfirmation(false, false, FinalWindowExpiry.NONE, false, Duration.ofMillis(800));
+  }
+
+  @Test
   void paidSourceHeadChangeDuringObservationRefusesOriginalCredentialIssuance() throws Exception {
     paidFixture = fixtureHarness.newPaidFixture(redisFixture.client());
     sourceFixture = paidFixture.caller();
     exerciseFinalConfirmation(false, true);
+  }
+
+  @Test
+  void paidConfirmationWithElapsedContinuityLeavesRegistryPending() throws Exception {
+    paidFixture = fixtureHarness.newPaidFixture(redisFixture.client());
+    sourceFixture = paidFixture.caller();
+    exerciseFinalConfirmation(false, false, FinalWindowExpiry.CONTINUITY, false);
+  }
+
+  @Test
+  void paidIssuanceWithCallerExpiringDuringCommitObservationLeavesGenesisPending()
+      throws Exception {
+    paidFixture = fixtureHarness.newPaidFixture(redisFixture.client());
+    sourceFixture = paidFixture.caller();
+    exerciseFinalConfirmation(false, false, FinalWindowExpiry.NONE, true);
+  }
+
+  @Test
+  void paidObservationCutoffBeforeActivationLeavesExactCredentialPending() throws Exception {
+    paidFixture = fixtureHarness.newPaidFixture(redisFixture.client());
+    sourceFixture = paidFixture.caller();
+    exerciseFinalConfirmation(false, false, FinalWindowExpiry.PAID_OBSERVATION, false);
+  }
+
+  @Test
+  void paidObservationCutoffDuringActivationRefusesConfirmationAndRetainsExactActiveRecord()
+      throws Exception {
+    paidFixture = fixtureHarness.newPaidFixture(redisFixture.client());
+    sourceFixture = paidFixture.caller();
+    exerciseFinalConfirmation(false, false, FinalWindowExpiry.PAID_ACTIVATION, false);
   }
 
   private void exerciseFinalConfirmation(boolean revokeCallerDuringFinalRead) throws Exception {
@@ -147,6 +193,54 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
   private void exerciseFinalConfirmation(
       boolean revokeCallerDuringFinalRead, boolean changePaidSourceDuringObservation)
       throws Exception {
+    exerciseFinalConfirmation(
+        revokeCallerDuringFinalRead,
+        changePaidSourceDuringObservation,
+        FinalWindowExpiry.NONE,
+        false);
+  }
+
+  private void exerciseFinalConfirmation(
+      boolean revokeCallerDuringFinalRead,
+      boolean changePaidSourceDuringObservation,
+      FinalWindowExpiry finalWindowExpiry,
+      boolean expireCallerDuringIssuanceObservation)
+      throws Exception {
+    exerciseFinalConfirmation(
+        revokeCallerDuringFinalRead,
+        changePaidSourceDuringObservation,
+        finalWindowExpiry,
+        expireCallerDuringIssuanceObservation,
+        Duration.ZERO);
+  }
+
+  private void exerciseFinalConfirmation(
+      boolean revokeCallerDuringFinalRead,
+      boolean changePaidSourceDuringObservation,
+      FinalWindowExpiry finalWindowExpiry,
+      boolean expireCallerDuringIssuanceObservation,
+      Duration paidReadDelay)
+      throws Exception {
+    if (paidFixture == null) sourceFixture = fixtureHarness.newFixture(redisFixture.client());
+    AtomicReference<Clock> selectedOwnerClock = new AtomicReference<>(Clock.systemUTC());
+    Clock ownerClock =
+        new Clock() {
+          @Override
+          public ZoneId getZone() {
+            return selectedOwnerClock.get().getZone();
+          }
+
+          @Override
+          public Clock withZone(ZoneId zone) {
+            return selectedOwnerClock.get().withZone(zone);
+          }
+
+          @Override
+          public Instant instant() {
+            return selectedOwnerClock.get().instant();
+          }
+        };
+    AtomicInteger windowAdvances = new AtomicInteger();
     DSLContext dsl =
         DSL.using(
             new TransactionAwareDataSourceProxy(sourceFixture.dataSource), SQLDialect.POSTGRES);
@@ -180,6 +274,8 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
             Clock.systemUTC(),
             GameSessionAccountDelegationProfile.MAX_REGISTRY_RECORD_BYTES,
             REDIS_CLEANUP_MARGIN_MILLIS);
+    var credentialRegistry =
+        finalWindowExpiry == FinalWindowExpiry.PAID_ACTIVATION ? spy(tokenRegistry) : tokenRegistry;
     AccountResponseEnvelopeCryptography responseCryptography =
         testResponseCryptography(temporaryDirectory.resolve("original-new-response-keyring"));
     AtomicInteger finalReadCalls = new AtomicInteger();
@@ -189,7 +285,55 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
     List<ExpectedOriginalAdmission> finalReadExpectations = new ArrayList<>();
     List<FinalReadMode> observedFinalReadModes = new ArrayList<>();
     List<AuthenticatedFinalAdmissionReadback> finalReadResults = new ArrayList<>();
-    long controlledAdmissionAtMillis = System.currentTimeMillis() - 100L;
+    long controlledAdmissionAtMillis = ownerClock.millis() - 100L;
+    AtomicInteger paidChecksBeforeExpiry = new AtomicInteger();
+    AtomicReference<CommitDeadline> latestPaidDeadline = new AtomicReference<>();
+    AccountGameplayAdmissionPaidSource paidSource =
+        paidFixture == null ? null : paidFixture.hosting().admissionPaidSource();
+    if (finalWindowExpiry == FinalWindowExpiry.PAID_OBSERVATION
+        || finalWindowExpiry == FinalWindowExpiry.PAID_ACTIVATION) {
+      paidSource = spy(paidSource);
+      doAnswer(
+              invocation -> {
+                CommitDeadline deadline = (CommitDeadline) invocation.callRealMethod();
+                latestPaidDeadline.set(deadline);
+                if (paidChecksBeforeExpiry.getAndUpdate(remaining -> Math.max(0, remaining - 1))
+                    == 1) {
+                  assertThat(deadline.toEpochMilli())
+                      .isGreaterThan(controlledAdmissionAtMillis)
+                      .isLessThan(controlledAdmissionAtMillis + SESSION_DURATION_MILLIS);
+                  paidFixture
+                      .hosting()
+                      .clock()
+                      .advanceToAtLeast(Instant.ofEpochMilli(deadline.toEpochMilli() + 1));
+                  windowAdvances.incrementAndGet();
+                }
+                return deadline;
+              })
+          .when(paidSource)
+          .requireReceiptStillCurrent(any());
+    }
+    if (finalWindowExpiry == FinalWindowExpiry.PAID_ACTIVATION) {
+      doAnswer(
+              invocation -> {
+                CommitDeadline deadline = latestPaidDeadline.get();
+                assertThat(deadline).isNotNull();
+                deadline.requireStillCurrent();
+                // Let the owned physical Redis CAS, AOF acknowledgement and exact readback finish.
+                // Expire the observation before the already-started activation returns to Account.
+                var activation = (OriginalNewActivationReadback) invocation.callRealMethod();
+                assertThat(activation).isNotNull();
+                long expiredAt = deadline.toEpochMilli() + 1;
+                assertThat(expiredAt)
+                    .isGreaterThan(controlledAdmissionAtMillis)
+                    .isLessThan(controlledAdmissionAtMillis + SESSION_DURATION_MILLIS);
+                paidFixture.hosting().clock().advanceToAtLeast(Instant.ofEpochMilli(expiredAt));
+                windowAdvances.incrementAndGet();
+                return activation;
+              })
+          .when(credentialRegistry)
+          .activateOriginalNewCommittedPending(any());
+    }
     AccountOriginalNewFinalAdmissionReadClient controlledFinalReadback =
         expected -> {
           finalReadCalls.incrementAndGet();
@@ -212,6 +356,33 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
           when(readback.canonicalSessionDurationMillis()).thenReturn(SESSION_DURATION_MILLIS);
           when(readback.canonicalReadbackSha256()).thenReturn("f".repeat(64));
           finalReadResults.add(readback);
+          if (finalWindowExpiry == FinalWindowExpiry.CONTINUITY
+              || finalWindowExpiry == FinalWindowExpiry.PAID_OBSERVATION) {
+            selectedOwnerClock.set(
+                Clock.fixed(
+                    Instant.ofEpochMilli(controlledAdmissionAtMillis + 1), ZoneId.of("UTC")));
+            paidFixture
+                .hosting()
+                .transport()
+                .duringRead(() -> {
+                  assertThat(
+                          org.springframework.transaction.support.TransactionSynchronizationManager
+                              .isActualTransactionActive())
+                      .isFalse();
+                  if (finalWindowExpiry == FinalWindowExpiry.PAID_OBSERVATION) {
+                    // The paid-source read checks its receipt, then CurrentSources rechecks it
+                    // after the remaining SQL reads. Advance only after that final qualification.
+                    paidChecksBeforeExpiry.set(2);
+                  } else {
+                    selectedOwnerClock.set(
+                        Clock.fixed(
+                            Instant.ofEpochMilli(
+                                controlledAdmissionAtMillis + SESSION_DURATION_MILLIS),
+                            ZoneId.of("UTC")));
+                    windowAdvances.incrementAndGet();
+                  }
+                });
+          }
           if (revokeCallerDuringFinalRead) {
             // The normal revocation owner lawfully changes the genuine LOGIN identity fence
             // after Account began its reverse read, without changing the original NEW lineage.
@@ -227,14 +398,13 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
                     sourceFixture.committedCandidate.authoritySnapshot().issuanceFence());
             UUID revocationRequestId = UUID.randomUUID();
             var revocation =
-                serializable.execute(
-                    status ->
-                        new AccountGameplayTokenIdentityFenceRepository(dsl)
-                            .beginRevocationIntent(
-                                loginIdentity,
-                                revocationRequestId,
-                                AccountGameplayTokenIdentityFenceRepository.revocationDigest(
-                                    loginIdentity, revocationRequestId)));
+                serializable.execute(status ->
+                    new AccountGameplayTokenIdentityFenceRepository(dsl)
+                        .beginRevocationIntent(
+                            loginIdentity,
+                            revocationRequestId,
+                            AccountGameplayTokenIdentityFenceRepository.revocationDigest(
+                                loginIdentity, revocationRequestId)));
             assertThat(revocation).isNotNull();
             assertThat(revocation.tokenIdentityFence()).isEqualTo(2L);
             callerRevocations.incrementAndGet();
@@ -253,23 +423,23 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
                 NAMESPACE,
                 callerVerifier,
                 sourceFixture.signerFixture.signer(),
-                tokenRegistry,
+                credentialRegistry,
                 responseCryptography,
-                Clock.systemUTC(),
+                ownerClock,
                 controlledFinalReadback)
             : new AccountOriginalNewBoundGameplayCredentialOwner(
                 sourceFixture.dataSource,
                 NAMESPACE,
                 callerVerifier,
                 sourceFixture.signerFixture.signer(),
-                tokenRegistry,
+                credentialRegistry,
                 responseCryptography,
-                Clock.systemUTC(),
+                ownerClock,
                 controlledFinalReadback,
-                paidFixture.hosting().admissionPaidSource());
+                paidSource);
     GrpcPeerIdentity peer = GrpcPeerIdentity.parseUri(GAME_SESSION_WORKLOAD).orElseThrow();
     AccountGameplayAdmissionLeaseEvidence originalLease =
-        commitActualOriginalNewLease(dsl, serializable);
+        commitActualOriginalNewLease(dsl, serializable, paidReadDelay);
     UUID originalRequestId = UUID.fromString((String) originalLease.carrier().get("requestId"));
     UUID originalDecisionId =
         dsl.fetchSingle(
@@ -282,11 +452,10 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
 
     if (changePaidSourceDuringObservation) {
       paidFixture.hosting().transport().duringRead(paidFixture::refresh);
-      assertThatThrownBy(
-              () ->
-                  Context.current()
-                      .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer)
-                      .call(() -> owner.issue(loginJwt, originalLease)))
+      assertThatThrownBy(() ->
+              Context.current()
+                  .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer)
+                  .call(() -> owner.issue(loginJwt, originalLease)))
           .isInstanceOf(AccountSubscriptionIntentRepository.FenceRejectedException.class);
       assertThat(dsl.fetchCount(DSL.table("account_original_new_bound_gameplay_issuances")))
           .isZero();
@@ -295,85 +464,172 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
       return;
     }
 
-    OriginalNewCredential first =
-        Context.current()
-            .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer)
-            .call(() -> owner.issue(loginJwt, originalLease));
-    OriginalNewCredential lostReplyRetry =
-        Context.current()
-            .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer)
-            .call(() -> owner.issue(loginJwt, originalLease));
-    try (first;
-        lostReplyRetry) {
-      Genesis committed = readGenesis(dsl, serializable, originalLease);
-      byte[] firstHandle = first.opaqueRebindHandle();
-      byte[] retryHandle = lostReplyRetry.opaqueRebindHandle();
-      byte[] pendingRecord = committed.pendingRegistryRecordBytes();
-      byte[] encryptedResult = committed.encryptedResultEnvelopeBytes();
-      try {
-        assertThat(committed.status())
-            .isEqualTo(AccountOriginalNewBoundGameplayIssuanceRepository.Status.COMMITTED);
-        assertThat(committed.tokenGeneration()).isEqualTo(1L);
-        assertThat(committed.originalLeaseEvidenceSha256()).isEqualTo(originalEvidenceSha256);
-        assertThat(committed.bindingDecisionId()).isEqualTo(originalDecisionId);
-        assertThat(committed.issuanceFence())
-            .isEqualTo(Long.parseLong((String) originalLease.carrier().get("issuanceFence")));
-        assertExactLeaseSource(committed, originalLease, "authorityTuple");
-        assertExactLeaseSource(committed, originalLease, "membershipBaseline");
-        assertExactLeaseSource(committed, originalLease, "outboxCheckpoints");
-        assertThat(committed.lineageId()).isEqualTo(first.lineageId());
-        assertThat(committed.tokenJti()).isEqualTo(first.tokenJti());
-        assertThat(first.lineageId()).isNotEqualTo(first.tokenJti());
-        assertThat(first.tokenJti()).isNotEqualTo(initialIdentity.tokenJti());
-        assertThat(first.originalLeaseId())
-            .isEqualTo(UUID.fromString((String) originalLease.carrier().get("leaseId")));
-        assertThat(first.originalLeaseFence())
-            .isEqualTo(originalLease.leaseFence().longValueExact());
-        assertThat(first.issuanceFence()).isEqualTo(committed.issuanceFence());
-        assertThat(first.tokenSha256()).isEqualTo(committed.tokenHash());
-        assertThat(first.checkpointsSha256())
-            .isEqualTo(sha256AndWipe(committed.outboxCheckpointsCanonicalBytes()));
-        assertThat(sha256(firstHandle)).isEqualTo(committed.rebindHandleSha256());
-        assertThat(MessageDigest.isEqual(firstHandle, retryHandle)).isTrue();
-        assertThat(lostReplyRetry.tokenSha256()).isEqualTo(first.tokenSha256());
-        assertThat(lostReplyRetry.lineageId()).isEqualTo(first.lineageId());
-        assertThat(lostReplyRetry.tokenJti()).isEqualTo(first.tokenJti());
-        assertThat(lostReplyRetry.issuanceFence()).isEqualTo(first.issuanceFence());
-        assertThat(lostReplyRetry.originalAckReceiptXid()).isEqualTo(first.originalAckReceiptXid());
-        assertThat(lostReplyRetry.checkpointsSha256()).isEqualTo(first.checkpointsSha256());
-        assertThat(committed.confirmedAdmissionAtMillis()).isNull();
-        assertThat(committed.handleConsumedAtMillis()).isNull();
-        assertThat(encryptedResult.length > 0).isTrue();
-        assertThat(first.toString())
-            .isEqualTo("AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewCredential[redacted]");
-        redisFixture
-            .client()
-            .requirePendingRecord(
-                committed.tokenHash(),
-                pendingRecord,
-                Math.addExact(
-                    Math.multiplyExact(committed.expiresAtEpochSecond(), 1_000L),
-                    REDIS_CLEANUP_MARGIN_MILLIS));
-        TokenIdentity registeredIdentity = activeIdentity(dsl, committed);
-        assertThat(registeredIdentity.sourceKind()).isEqualTo(SourceKind.ORIGINAL_NEW);
-        assertThat(registeredIdentity.operationId()).isEqualTo(committed.lineageId());
-        assertThat(registeredIdentity.tokenJti()).isEqualTo(first.tokenJti());
-        assertThat(registeredIdentity.tokenSha256()).isEqualTo(first.tokenSha256());
-        assertThat(registeredIdentity.tokenGeneration()).isEqualTo(1L);
-        assertThat(registeredIdentity.issuanceFence()).isEqualTo(committed.issuanceFence());
-        assertThat(dsl.fetchCount(DSL.table("account_original_new_bound_gameplay_issuances")))
-            .isOne();
-      } finally {
-        Arrays.fill(firstHandle, (byte) 0);
-        Arrays.fill(retryHandle, (byte) 0);
-        Arrays.fill(pendingRecord, (byte) 0);
-        Arrays.fill(encryptedResult, (byte) 0);
+    if (expireCallerDuringIssuanceObservation) {
+      var issuances = DSL.table("account_original_new_bound_gameplay_issuances");
+      var committedIssuances = DSL.field("status", String.class).eq("COMMITTED");
+      var identityFences = DSL.table("account_gameplay_token_identity_fences");
+      int committedCount = dsl.fetchCount(issuances, committedIssuances);
+      int fenceCount = dsl.fetchCount(identityFences);
+      var transport = paidFixture.hosting().transport();
+      int before = transport.reads();
+      Instant callerExpiry = Instant.ofEpochSecond(initialIdentity.expiresAtEpochSecond());
+      // Let the initial source read and signed-candidate binding finish before advancing time.
+      transport.duringRead(() ->
+          transport.duringRead(() ->
+              transport.duringRead(
+                  () -> selectedOwnerClock.set(Clock.fixed(callerExpiry, ZoneId.of("UTC"))))));
+
+      assertThatThrownBy(() ->
+              Context.current()
+                  .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer)
+                  .call(() -> owner.issue(loginJwt, originalLease)))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Original-new bound gameplay credential is unavailable");
+      assertPaidObservationReadsSince(before, 3);
+      assertThat(ownerClock.instant()).isEqualTo(callerExpiry);
+      assertThat(dsl.fetchCount(issuances, committedIssuances)).isEqualTo(committedCount);
+      assertThat(dsl.fetchCount(identityFences)).isEqualTo(fenceCount);
+      Genesis pending = readGenesis(dsl, serializable, originalLease);
+      assertThat(pending.status())
+          .isEqualTo(AccountOriginalNewBoundGameplayIssuanceRepository.Status.PENDING);
+      assertThat(pending.tokenHash()).isNotNull();
+      assertThat(pending.committedRegistryReceiptSha256()).isNull();
+      assertThat(finalReadCalls.get()).isZero();
+      assertOriginalLeaseAndAckRemainExact(dsl, originalLease, originalEvidenceSha256);
+      return;
+    }
+
+    var authenticated = Context.current().withValue(GrpcPeerIdentity.CONTEXT_KEY, peer);
+    boolean delayed = !paidReadDelay.isZero();
+    int paidReadsBeforeIssue = paidObservationReads();
+    if (delayed) delayPaidReads(4, paidReadDelay);
+    // Four paid reads use 3.2 s. The rest of issue() takes about 0.8 s locally and more on a
+    // loaded runner, so 8 s leaves room for both. The 15 s original lease is checked below.
+    try (var timer = delayed ? Executors.newSingleThreadScheduledExecutor() : null;
+        var bounded = delayed ? authenticated.withDeadlineAfter(8, TimeUnit.SECONDS, timer) : null;
+        var first =
+            (bounded == null ? authenticated : bounded)
+                .call(() -> owner.issue(loginJwt, originalLease))) {
+      if (bounded != null) {
+        assertThat(bounded.isCancelled()).isFalse();
+        assertPaidObservationReadsSince(paidReadsBeforeIssue, 4);
+        long databaseTime =
+            dsl.fetchSingle("SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint")
+                .get(0, Long.class);
+        assertThat(databaseTime)
+            .isLessThan(Long.parseLong((String) originalLease.carrier().get("expiresAt")));
+      }
+
+      int paidReadsBeforeCommittedRetry = paidObservationReads();
+      Genesis committed;
+      try (OriginalNewCredential lostReplyRetry =
+          authenticated.call(() -> owner.issue(loginJwt, originalLease))) {
+        // Current source, issuance fence, and a single source for opening the committed result.
+        assertPaidObservationReadsSince(paidReadsBeforeCommittedRetry, 3);
+        committed = readGenesis(dsl, serializable, originalLease);
+        byte[] firstHandle = first.opaqueRebindHandle();
+        byte[] retryHandle = lostReplyRetry.opaqueRebindHandle();
+        byte[] pendingRecord = committed.pendingRegistryRecordBytes();
+        byte[] encryptedResult = committed.encryptedResultEnvelopeBytes();
+        try {
+          assertThat(committed.status())
+              .isEqualTo(AccountOriginalNewBoundGameplayIssuanceRepository.Status.COMMITTED);
+          assertThat(committed.tokenGeneration()).isEqualTo(1L);
+          assertThat(committed.originalLeaseEvidenceSha256()).isEqualTo(originalEvidenceSha256);
+          assertThat(committed.bindingDecisionId()).isEqualTo(originalDecisionId);
+          assertThat(committed.issuanceFence())
+              .isEqualTo(Long.parseLong((String) originalLease.carrier().get("issuanceFence")));
+          assertExactLeaseSource(committed, originalLease, "authorityTuple");
+          assertExactLeaseSource(committed, originalLease, "membershipBaseline");
+          assertExactLeaseSource(committed, originalLease, "outboxCheckpoints");
+          assertThat(committed.lineageId()).isEqualTo(first.lineageId());
+          assertThat(committed.tokenJti()).isEqualTo(first.tokenJti());
+          assertThat(first.lineageId()).isNotEqualTo(first.tokenJti());
+          assertThat(first.tokenJti()).isNotEqualTo(initialIdentity.tokenJti());
+          assertThat(first.originalLeaseId())
+              .isEqualTo(UUID.fromString((String) originalLease.carrier().get("leaseId")));
+          assertThat(first.originalLeaseFence())
+              .isEqualTo(originalLease.leaseFence().longValueExact());
+          assertThat(first.issuanceFence()).isEqualTo(committed.issuanceFence());
+          assertThat(first.tokenSha256()).isEqualTo(committed.tokenHash());
+          assertThat(first.checkpointsSha256())
+              .isEqualTo(sha256AndWipe(committed.outboxCheckpointsCanonicalBytes()));
+          assertThat(sha256(firstHandle)).isEqualTo(committed.rebindHandleSha256());
+          assertThat(MessageDigest.isEqual(firstHandle, retryHandle)).isTrue();
+          assertThat(lostReplyRetry.tokenSha256()).isEqualTo(first.tokenSha256());
+          assertThat(lostReplyRetry.lineageId()).isEqualTo(first.lineageId());
+          assertThat(lostReplyRetry.tokenJti()).isEqualTo(first.tokenJti());
+          assertThat(lostReplyRetry.issuanceFence()).isEqualTo(first.issuanceFence());
+          assertThat(lostReplyRetry.originalAckReceiptXid())
+              .isEqualTo(first.originalAckReceiptXid());
+          assertThat(lostReplyRetry.checkpointsSha256()).isEqualTo(first.checkpointsSha256());
+          assertThat(committed.confirmedAdmissionAtMillis()).isNull();
+          assertThat(committed.handleConsumedAtMillis()).isNull();
+          assertThat(encryptedResult.length > 0).isTrue();
+          assertThat(first.toString())
+              .isEqualTo("AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewCredential[redacted]");
+          redisFixture
+              .client()
+              .requirePendingRecord(
+                  committed.tokenHash(),
+                  pendingRecord,
+                  Math.addExact(
+                      Math.multiplyExact(committed.expiresAtEpochSecond(), 1_000L),
+                      REDIS_CLEANUP_MARGIN_MILLIS));
+          TokenIdentity registeredIdentity = activeIdentity(dsl, committed);
+          assertThat(registeredIdentity.sourceKind()).isEqualTo(SourceKind.ORIGINAL_NEW);
+          assertThat(registeredIdentity.operationId()).isEqualTo(committed.lineageId());
+          assertThat(registeredIdentity.tokenJti()).isEqualTo(first.tokenJti());
+          assertThat(registeredIdentity.tokenSha256()).isEqualTo(first.tokenSha256());
+          assertThat(registeredIdentity.tokenGeneration()).isEqualTo(1L);
+          assertThat(registeredIdentity.issuanceFence()).isEqualTo(committed.issuanceFence());
+          assertThat(dsl.fetchCount(DSL.table("account_original_new_bound_gameplay_issuances")))
+              .isOne();
+        } finally {
+          Arrays.fill(firstHandle, (byte) 0);
+          Arrays.fill(retryHandle, (byte) 0);
+          Arrays.fill(pendingRecord, (byte) 0);
+          Arrays.fill(encryptedResult, (byte) 0);
+        }
       }
 
       long exactRedisExpiryMillis =
           Math.addExact(
               Math.multiplyExact(committed.expiresAtEpochSecond(), 1_000L),
               REDIS_CLEANUP_MARGIN_MILLIS);
+      if (finalWindowExpiry == FinalWindowExpiry.PAID_ACTIVATION) {
+        String before = issuancePhysicalImage(dsl);
+        int paidReadsBeforeConfirmation = paidObservationReads();
+        assertFinalConfirmationUnavailable(owner, peer, loginJwt, originalLease);
+        assertThat(finalReadCalls.get()).isOne();
+        assertThat(windowAdvances.get()).isOne();
+        // The post-activation check refuses before Account obtains another paid observation.
+        assertPaidObservationReadsSince(paidReadsBeforeConfirmation, 4);
+        Genesis unconfirmed = assertUnconfirmed(dsl, serializable, originalLease);
+        var active = tokenRegistry.requireExactOriginalNewActiveRecord(unconfirmed);
+        assertThat(active.absoluteExpiryMillis()).isEqualTo(exactRedisExpiryMillis);
+        assertThat(issuancePhysicalImage(dsl)).isEqualTo(before);
+        assertOriginalLeaseAndAckRemainExact(dsl, originalLease, originalEvidenceSha256);
+        return;
+      }
+      if (finalWindowExpiry != FinalWindowExpiry.NONE) {
+        String before = issuancePhysicalImage(dsl);
+        assertFinalConfirmationUnavailable(owner, peer, loginJwt, originalLease);
+        assertThat(finalReadCalls.get()).isOne();
+        assertThat(windowAdvances.get()).isOne();
+        assertUnconfirmed(dsl, serializable, originalLease);
+        byte[] expectedPending = committed.pendingRegistryRecordBytes();
+        try {
+          redisFixture
+              .client()
+              .requirePendingRecord(committed.tokenHash(), expectedPending, exactRedisExpiryMillis);
+        } finally {
+          Arrays.fill(expectedPending, (byte) 0);
+        }
+        assertThat(issuancePhysicalImage(dsl)).isEqualTo(before);
+        assertOriginalLeaseAndAckRemainExact(dsl, originalLease, originalEvidenceSha256);
+        return;
+      }
       if (revokeCallerDuringFinalRead) {
         String issuanceBefore =
             dsl.fetchSingle(
@@ -414,11 +670,10 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
       }
       installOwnedConfirmationUpdateFailure(dsl);
       try {
-        assertThatThrownBy(
-                () ->
-                    Context.current()
-                        .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer)
-                        .call(() -> owner.confirmOriginalFinalAdmission(loginJwt, originalLease)))
+        assertThatThrownBy(() ->
+                Context.current()
+                    .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer)
+                    .call(() -> owner.confirmOriginalFinalAdmission(loginJwt, originalLease)))
             .isInstanceOf(RuntimeException.class)
             .hasMessageContaining("controlled owned original-new confirmation SQL fault");
       } finally {
@@ -485,7 +740,10 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
 
       // ACTIVE Redis state cannot substitute for a new authenticated Game Session final read.
       finalReadMode.set(FinalReadMode.CHANGED);
+      int paidReadsBeforeChangedFinal = paidObservationReads();
       assertFinalConfirmationUnavailable(owner, peer, loginJwt, originalLease);
+      // Refusal happens after the same single frozen-credential open, before another paid read.
+      assertPaidObservationReadsSince(paidReadsBeforeChangedFinal, 3);
       Genesis afterChangedRead = assertUnconfirmed(dsl, serializable, originalLease);
       assertSameActiveRegistryReadback(
           activeAfterLostConfirmation,
@@ -501,7 +759,10 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
       // Recovery makes a fresh read of the same controlled final result and confirms the same
       // frozen lineage, token, anchors, continuity deadline, and physical registry expiry.
       finalReadMode.set(FinalReadMode.EXACT);
+      int paidReadsBeforeExactFinal = paidObservationReads();
       var confirmed = confirm(owner, peer, loginJwt, originalLease);
+      // Early source, genesis, frozen-credential open, preactivation, and final confirmation.
+      assertPaidObservationReadsSince(paidReadsBeforeExactFinal, 5);
       assertThat(confirmed.lineageId()).isEqualTo(first.lineageId());
       assertThat(confirmed.originalLeaseId())
           .isEqualTo(UUID.fromString((String) originalLease.carrier().get("leaseId")));
@@ -576,11 +837,57 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
         assertThat(finalReadCalls.get()).isEqualTo(4);
       }
       assertOriginalLeaseAndAckRemainExact(dsl, originalLease, originalEvidenceSha256);
+      if (paidFixture != null) {
+        var transport = paidFixture.hosting().transport();
+        int before = transport.reads();
+        var observationsAtRefresh = new AtomicInteger();
+        String issuanceBefore = issuancePhysicalImage(dsl);
+        // Only change the paid source at the committed credential open, after the earlier
+        // current-source and issuance-fence reads succeeded.
+        transport.duringRead(() ->
+            transport.duringRead(() ->
+                transport.duringRead(() -> {
+                  observationsAtRefresh.set(transport.reads() - before);
+                  paidFixture.refresh();
+                })));
+        assertThatThrownBy(() ->
+                Context.current()
+                    .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer)
+                    .call(() -> owner.issue(loginJwt, originalLease)))
+            .isInstanceOf(AccountSubscriptionIntentRepository.FenceRejectedException.class);
+        assertThat(observationsAtRefresh.get()).isEqualTo(3);
+        assertThat(issuancePhysicalImage(dsl)).isEqualTo(issuanceBefore);
+        assertOriginalLeaseAndAckRemainExact(dsl, originalLease, originalEvidenceSha256);
+      }
     }
   }
 
+  private int paidObservationReads() {
+    return paidFixture == null ? 0 : paidFixture.hosting().transport().reads();
+  }
+
+  private void delayPaidReads(int remaining, Duration delay) {
+    paidFixture
+        .hosting()
+        .transport()
+        .duringRead(() -> {
+          try {
+            // The controlled paid observer caps an individual exchange at one second.
+            Thread.sleep(delay);
+          } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("Controlled paid response was interrupted", interrupted);
+          }
+          if (remaining > 1) delayPaidReads(remaining - 1, delay);
+        });
+  }
+
+  private void assertPaidObservationReadsSince(int prior, int expectedPaid) {
+    assertThat(paidObservationReads() - prior).isEqualTo(paidFixture == null ? 0 : expectedPaid);
+  }
+
   private AccountGameplayAdmissionLeaseEvidence commitActualOriginalNewLease(
-      DSLContext dsl, TransactionTemplate serializable) {
+      DSLContext dsl, TransactionTemplate serializable, Duration paidReadDelay) {
     UUID accountId = sourceFixture.committedCandidate.identity().accountId();
     AccountGameplayAdmissionLeaseEvidence evidence;
     if (paidFixture == null) {
@@ -595,17 +902,17 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
         throw new IllegalStateException("Current-source fixture tenant is absent");
 
       evidence =
-          serializable.execute(
-              status -> {
-                var current =
-                    AccountGameplayAdmissionCurrentSources.bind(dsl, NAMESPACE)
-                        .readCurrentPublicProductionNew(
-                            tenantId,
-                            sourceFixture.committedCandidate.identity().tokenJti(),
-                            sourceFixture.committedCandidate);
-                return beginPendingLease(dsl, accountId, tenantId, current);
-              });
+          serializable.execute(status -> {
+            var current =
+                AccountGameplayAdmissionCurrentSources.bind(dsl, NAMESPACE)
+                    .readCurrentPublicProductionNew(
+                        tenantId,
+                        sourceFixture.committedCandidate.identity().tokenJti(),
+                        sourceFixture.committedCandidate);
+            return beginPendingLease(dsl, accountId, tenantId, current);
+          });
     } else {
+      paidFixture.alignClockToDatabase();
       var observed = paidFixture.prepare().observeOutsideSql();
       var current = paidFixture.read(observed);
       UUID tenantId = paidFixture.hosting().tenantId();
@@ -614,6 +921,7 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
     }
 
     UUID decisionId = UUID.randomUUID();
+    if (!paidReadDelay.isZero()) delayPaidReads(1, paidReadDelay);
     var paidObservation = paidFixture == null ? null : paidFixture.prepare().observeOutsideSql();
     var acknowledgement =
         new AccountGameplayAdmissionOriginalCommitExecutor(sourceFixture.dataSource)
@@ -684,14 +992,20 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
     return originalLease;
   }
 
+  private static String issuancePhysicalImage(DSLContext dsl) {
+    return dsl.fetchSingle(
+            "SELECT xmin::text || ':' || to_jsonb(issuance)::text"
+                + " FROM account_original_new_bound_gameplay_issuances issuance")
+        .get(0, String.class);
+  }
+
   private static Genesis readGenesis(
       DSLContext dsl,
       TransactionTemplate transaction,
       AccountGameplayAdmissionLeaseEvidence originalLease) {
-    return transaction.execute(
-        status ->
-            new AccountOriginalNewBoundGameplayIssuanceRepository(dsl)
-                .readByLease(UUID.fromString((String) originalLease.carrier().get("leaseId"))));
+    return transaction.execute(status ->
+        new AccountOriginalNewBoundGameplayIssuanceRepository(dsl)
+            .readByLease(UUID.fromString((String) originalLease.carrier().get("leaseId"))));
   }
 
   private static AccountOriginalNewBoundGameplayCredentialOwner.OriginalAdmissionConfirmation
@@ -880,6 +1194,13 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
     } finally {
       Arrays.fill(bytes, (byte) 0);
     }
+  }
+
+  private enum FinalWindowExpiry {
+    NONE,
+    CONTINUITY,
+    PAID_OBSERVATION,
+    PAID_ACTIVATION
   }
 
   private enum FinalReadMode {
