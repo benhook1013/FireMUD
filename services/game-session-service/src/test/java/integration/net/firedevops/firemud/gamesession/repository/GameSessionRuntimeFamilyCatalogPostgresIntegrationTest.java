@@ -751,7 +751,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       migration(f.source, f.schema, f.history, "1063").migrate();
       assertThat(f.rows(before.keySet())).isEqualTo(before);
       assertThat(f.classificationRows())
-          .hasSize(classifications.size() + 2)
+          .hasSize(classifications.size() + 4)
           .containsAllEntriesOf(classifications);
       assertThat(
               f.classificationRows().keySet().stream()
@@ -759,7 +759,9 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   .toList())
           .containsExactlyInAnyOrder(
               "game_session_original_new_capacity_execution",
-              "game_session_canonical_binding_transition.original_new_capacity_execution_digest");
+              "game_session_canonical_binding_transition.original_new_capacity_execution_digest",
+              "game_session_capacity_evidence_budget",
+              "game_session_capacity_evidence_charge");
       assertThat(
               f.dsl
                   .fetch(
@@ -2162,6 +2164,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           issuerReservationFence,
           candidate.reservation().issuerCoverageOperationId(),
           ref.bytes());
+      CanonicalGameplayBindingRuntimeTestFixtures.markProvisional(
+          dsl, target, ref.bytes(), requestId);
       dsl.execute(
           """
           UPDATE game_session_canonical_binding_transition
