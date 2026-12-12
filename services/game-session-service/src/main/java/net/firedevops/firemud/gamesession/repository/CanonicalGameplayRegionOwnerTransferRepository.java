@@ -317,11 +317,10 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     sql()
         .transaction(configuration -> {
           var tx = DSL.using(configuration);
-          // Bridge retries take inventory before region. Retained tag validation below must
-          // join this transaction, so no separate connection waits behind our own clock lock.
-          CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(tx);
+          // requireOldOwner already locks inventory before region. Keep the transfer lock and
+          // retained tag validation in this same transaction without reacquiring inventory.
           requireOldOwner(tx, source, prior);
-          var row = current(tx, original.transferId(), true);
+          var row = readCurrentTransfer(tx, original.transferId(), true);
           if (!sourceDigest(source, prior).equals(row.get("source_digest", String.class))
               || !original.equals(readFrozenOriginal(tx, original.candidate().bindingDecisionId())))
             throw unavailable();
@@ -1520,6 +1519,10 @@ final class CanonicalGameplayRegionOwnerTransferRepository
 
   static Record current(DSLContext tx, UUID id, boolean lock) {
     if (lock) CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(tx);
+    return readCurrentTransfer(tx, id, lock);
+  }
+
+  private static Record readCurrentTransfer(DSLContext tx, UUID id, boolean lock) {
     Record row =
         tx.fetchOne(
             CURRENT_PROJECTION
