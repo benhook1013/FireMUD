@@ -21,6 +21,7 @@ import io.grpc.Server;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.protobuf.StatusProto;
+import java.io.ByteArrayOutputStream;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -68,6 +69,7 @@ import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEnt
 import net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation.Permit;
 import net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
+import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecutionReadGrpcCodec;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
@@ -1003,6 +1005,38 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                       reservation.admissionAttemptId())
                   .get(0, Long.class))
           .isEqualTo(2L);
+      var committedEvidence =
+          session.dsl.fetchSingle(
+              "SELECT canonical_readback, readback_digest FROM account_tenant_capacity_recovery_evidence"
+                  + " WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?"
+                  + " AND admission_attempt_id = ? AND outcome = 'COMMITTED'",
+              reservation.identity().tenantId(),
+              reservation.identity().requestId(),
+              reservation.identity().admissionId(),
+              reservation.admissionAttemptId());
+      byte[] historicalReceipt =
+          OriginalNewCapacityExecutionReadGrpcCodec.toHistoricalResponse(
+                  new OriginalNewCapacityExecutionReadGrpcCodec.Selector(
+                      session.capacityRequest, reservation),
+                  historical.receipt())
+              .toByteArray();
+      var expectedReadback = new ByteArrayOutputStream();
+      for (byte[] field :
+          List.of(
+              "account-capacity-historical-final/v1".getBytes(StandardCharsets.US_ASCII),
+              historical.authenticatedOwnerWorkload().getBytes(StandardCharsets.US_ASCII),
+              historicalReceipt)) {
+        expectedReadback.writeBytes(
+            Integer.toString(field.length).getBytes(StandardCharsets.US_ASCII));
+        expectedReadback.write(':');
+        expectedReadback.writeBytes(field);
+      }
+      byte[] retainedReadback = committedEvidence.get("canonical_readback", byte[].class);
+      assertThat(retainedReadback).containsExactly(expectedReadback.toByteArray());
+      assertThat(committedEvidence.get("readback_digest", String.class))
+          .isEqualTo(
+              java.util.HexFormat.of()
+                  .formatHex(MessageDigest.getInstance("SHA-256").digest(retainedReadback)));
       assertThat(session.gs.physicalSession()).containsExactly(finalSession);
       assertThat(session.gs.capacityStateImage()).isEqualTo(frozenGameSession);
       assertThat(session.gs.accountAdmissionFenceImage()).isEqualTo(frozenAccountFence);
