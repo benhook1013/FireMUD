@@ -1000,7 +1000,13 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThatThrownBy(() ->
               session.capacityRead.readExact(
                   session.capacityRequest, reservation, CLOCK.instant().plusSeconds(5)))
-          .isInstanceOf(StatusRuntimeException.class);
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure -> {
+                assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+                assertThat(failure.getStatus().getDescription())
+                    .isEqualTo("Original NEW capacity execution is unavailable");
+              });
 
       var settledUsage =
           session.dsl.fetchSingle(
