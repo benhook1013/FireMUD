@@ -118,7 +118,11 @@ esac
 # The proof's mTLS profile must be last so it supersedes the ordinary local
 # plaintext override and all image/MinIO-specific overlays.
 COMPOSE_FILES+=( -f "$DOCKER_DIR/docker-compose.grpc-mtls.override.yml" )
-COMPOSE_FILES+=( -f "$DOCKER_DIR/docker-compose.pre-v1-login.override.yml" )
+# Pre-v1 LOGIN fixtures are for tag-only smoke only; protected digest runs keep
+# the canonical four-file stack.
+if [[ -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
+  COMPOSE_FILES+=( -f "$DOCKER_DIR/docker-compose.pre-v1-login.override.yml" )
+fi
 
 if [[ "$SMOKE_MINIO_LOCAL_ONLY" == "true" && "${SMOKE_COMPOSE_CONFIG_ONLY:-false}" != "true" ]]; then
   for image_ref_and_id in "$SMOKE_MINIO_SERVER_IMAGE|$SMOKE_MINIO_SERVER_IMAGE_ID" \
