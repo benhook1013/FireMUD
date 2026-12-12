@@ -130,7 +130,7 @@ public final class AuthenticatedDirectTextSessions {
         menu = null;
         selectedScope = null;
         credentials =
-            InitialGameplayLoginCredentialPresentation.fromAuthenticatedIngress(
+            InitialGameplayLoginCredentialPresentation.fromAuthenticatedTcp(
                 ingress, email, ownedSecret);
         requireLive();
         InitialGameplayLoginOwner.Outcome received =

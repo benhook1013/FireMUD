@@ -691,10 +691,9 @@ public class AccountJwtSignerMaterializationService
       return Status.ALREADY_EXISTS.withDescription(
           "JWT materialization operation or public result conflicts with retained Account evidence");
     }
-    if (exception instanceof BootstrapOperationException bootstrapFailure) {
+    if (exception instanceof BootstrapOperationException) {
       return Status.FAILED_PRECONDITION.withDescription(
-          "Account JWT signer bootstrap enrollment is quarantined: "
-              + bootstrapFailure.failureCode());
+          "Account JWT signer bootstrap enrollment is quarantined");
     }
     if (exception instanceof AccountJwtSignerDesiredStateRepository.NoPreparedPromotionException) {
       return Status.NOT_FOUND.withDescription("No Account-authorized signer promotion is pending");

@@ -3,7 +3,6 @@ package net.firedevops.firemud.springcloudgateway.health;
 import java.util.Map;
 import net.firedevops.firemud.common.health.DependencyReadinessSupport;
 import net.firedevops.firemud.common.health.ReadinessTransitionTracker;
-import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import org.springframework.boot.health.contributor.HealthIndicator;
 import org.springframework.stereotype.Component;
 
@@ -17,27 +16,14 @@ public class GameplayRouteReadinessHealthIndicator implements HealthIndicator {
           + "signing keys are not qualified";
 
   private final ReadinessTransitionTracker readinessTransitionTracker;
-  private final PreV1GateWaivers waivers;
 
   public GameplayRouteReadinessHealthIndicator(
-      ReadinessTransitionTracker readinessTransitionTracker, PreV1GateWaivers waivers) {
+      ReadinessTransitionTracker readinessTransitionTracker) {
     this.readinessTransitionTracker = readinessTransitionTracker;
-    this.waivers = waivers;
   }
 
   @Override
   public org.springframework.boot.health.contributor.Health health() {
-    if (waivers.enabled()) {
-      // Pre-v1 waiver (ADR 0185): the qualification above is owed before v1.
-      return DependencyReadinessSupport.recordUp(
-          readinessTransitionTracker,
-          COMPONENT,
-          CONTRACT,
-          Map.of(
-              "gameplayRoute",
-              DependencyReadinessSupport.upDependency(
-                  "websocketUpgrade", "first-party admission", "PRE_V1_WAIVED")));
-    }
     return DependencyReadinessSupport.recordOutOfService(
         readinessTransitionTracker,
         COMPONENT,

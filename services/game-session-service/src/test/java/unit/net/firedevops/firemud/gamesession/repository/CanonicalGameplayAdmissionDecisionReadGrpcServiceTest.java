@@ -137,7 +137,8 @@ class CanonicalGameplayAdmissionDecisionReadGrpcServiceTest {
   @Test
   void discoveryDoesNotHideMalformedPlayerCreatedAuthority() {
     var created = discoveryTarget("created", "World", "PLAYER_CREATED");
-    var malformed = org.mockito.Mockito.spy(created);
+    var malformed =
+        mock(CanonicalPlayableTarget.class, org.mockito.AdditionalAnswers.delegatesTo(created));
     org.mockito.Mockito.doReturn("not-a-proof-digest").when(malformed).ownerProofDigest();
     var routes = mock(CanonicalPlayerRouteReadService.class);
     when(routes.readVisiblePublicProductionTargets()).thenReturn(List.of(malformed));
