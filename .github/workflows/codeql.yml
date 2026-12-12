@@ -34,7 +34,7 @@ jobs:
       should_run: ${{ steps.compute.outputs.should_run }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
 
@@ -154,7 +154,7 @@ jobs:
 
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
 
@@ -170,7 +170,7 @@ jobs:
 
       - name: ⚙️ Set Up Gradle
         if: matrix.language == 'java'
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
         with:
           build-scan-publish: true
           build-scan-terms-of-use-url: 'https://gradle.com/help/legal-terms-of-use'
@@ -178,7 +178,7 @@ jobs:
 
       - name: 🔍 Initialize CodeQL (Java PR Fast Path)
         if: matrix.language == 'java' && github.event_name == 'pull_request'
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         with:
           languages: ${{ matrix.language }}
           dependency-caching: ${{ github.event_name == 'pull_request' && 'restore' || 'true' }}
@@ -186,7 +186,7 @@ jobs:
 
       - name: 🔍 Initialize CodeQL (Java Full Scan)
         if: matrix.language == 'java' && github.event_name != 'pull_request'
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         with:
           languages: ${{ matrix.language }}
           dependency-caching: true
@@ -194,7 +194,7 @@ jobs:
 
       - name: 🔍 Initialize CodeQL
         if: matrix.language != 'java'
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         with:
           languages: ${{ matrix.language }}
           dependency-caching: ${{ github.event_name == 'pull_request' && 'restore' || 'true' }}
@@ -204,7 +204,7 @@ jobs:
         run: ./gradlew codeqlClasses
 
       - name: 📊 Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4
 
   codeql-gate:
     name: CodeQL Gate
@@ -220,7 +220,7 @@ jobs:
     if: ${{ always() && github.event_name == 'pull_request' }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
 
