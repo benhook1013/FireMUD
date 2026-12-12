@@ -238,11 +238,23 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     if (budget == null)
       return withinBackground(deadline, owner -> owner.beginOriginObservation(request, deadline));
     var repository = new CanonicalGameplayCapacityOriginRepository(sql());
-    return repository.admitObservation(
-        repository.readOrigin(request),
-        clock,
-        clock.instant(),
-        java.time.Instant.ofEpochMilli(budget.absoluteDeadlineMillis()));
+    var admittedCutoff = new AtomicReference<java.time.Instant>();
+    Runnable requireLiveAdmission =
+        () -> {
+          var cutoff = admittedCutoff.get();
+          if (cutoff == null || !clock.instant().isBefore(cutoff)) throw unavailable();
+        };
+    var permit =
+        repository.admitObservation(
+            repository.readOrigin(request),
+            clock,
+            clock.instant(),
+            java.time.Instant.ofEpochMilli(budget.absoluteDeadlineMillis()),
+            budget.sqlWithCommitGuard(dsl, requireLiveAdmission),
+            admittedCutoff::set);
+    // Once admitted to commit, a late or uncertain reply cannot refund the ordinal.
+    requireLiveAdmission.run();
+    return permit;
   }
 
   /** Called only by the separate authenticated receiving composition, never by readExact. */
