@@ -1110,13 +1110,13 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
 
   @Test
   void originCustodyUpgradeSealsNewFamiliesWithoutInventingPriorOriginEvidence() {
-    try (Fixture f = fixture("1065.0.4")) {
+    try (Fixture f = fixture("1065")) {
       f.populatePredecessor();
       var attemptedOrigin = f.populateCapacityDispatchPredecessor();
       String executionTable = "game_session_original_new_capacity_execution";
       assertThat(f.count(executionTable)).isOne();
       var original = f.owner().capture(request());
-      assertThat(original.catalog().catalogEpoch()).isEqualTo(13);
+      assertThat(original.catalog().catalogEpoch()).isEqualTo(8);
       var history = f.historyRows(false);
       var classifications = f.classificationRows();
       var oldEpochs =
@@ -1143,11 +1143,11 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
 
       migration(f.source, f.schema, f.history, "1065.0.13").migrate();
       var beforeOriginCustody = f.owner().capture(request());
-      assertThat(beforeOriginCustody.catalog().catalogEpoch()).isEqualTo(22);
+      assertThat(beforeOriginCustody.catalog().catalogEpoch()).isEqualTo(9);
       assertThat(f.owner().readExact(beforeOriginCustody.request())).isEqualTo(beforeOriginCustody);
       byte[] beforeOriginCustodyEvidence = f.evidence(beforeOriginCustody.request());
 
-      // Apply the immutable child only after the parent's .0.8 through .0.13 seals.
+      // Apply the immutable child only after the parent's .0.13 seal.
       migration(f.source, f.schema, f.history, "1065.1").migrate();
 
       assertThat(f.evidence(beforeOriginCustody.request())).isEqualTo(beforeOriginCustodyEvidence);
@@ -1168,17 +1168,17 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           .hasMessageContaining(
               "Historical execution cannot acquire fabricated pre-Account origin");
       assertThat(f.rows(predecessorExecution.keySet())).isEqualTo(predecessorExecution);
-      assertThat(f.historyRows(false)).hasSize(history.size() + 10);
+      assertThat(f.historyRows(false)).hasSize(history.size() + 2);
       assertThat(f.historyRows(false).subList(0, history.size())).isEqualTo(history);
       assertThat(f.classificationRows())
           .containsAllEntriesOf(classifications)
-          .hasSize(classifications.size() + 5);
+          .hasSize(classifications.size() + 2);
       assertThat(
               f.dsl
                   .fetch(
                       "SELECT to_jsonb(e)::text||':'||xmin::text FROM "
                           + EPOCHS
-                          + " e WHERE catalog_epoch<=13 ORDER BY catalog_epoch")
+                          + " e WHERE catalog_epoch<=8 ORDER BY catalog_epoch")
                   .getValues(0, String.class))
           .isEqualTo(oldEpochs);
       assertThat(f.evidence(original.request()))
@@ -1187,7 +1187,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           .isInstanceOf(GameSessionRuntimeFamilyCatalogRepository.CatalogConflictException.class);
 
       var current = f.owner().capture(request());
-      assertThat(current.catalog().catalogEpoch()).isEqualTo(23);
+      assertThat(current.catalog().catalogEpoch()).isEqualTo(10);
       assertThat(f.owner().readExact(current.request())).isEqualTo(current);
       for (String family :
           List.of(
@@ -1285,14 +1285,13 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
-  void
-      genuineV1065Point0Point1ToPoint0Point2UpgradeRetainsPopulatedCatalogAndAddsFrozenInsertGuard() {
-    try (Fixture f = fixture("1065.0.1")) {
-      assertCapacityCatalogGuardUpgrade(
+  void v1065CatalogInstallsFrozenInsertGuard() {
+    try (Fixture f = fixture("1065")) {
+      assertInstalledCapacityCatalogGuards(
           f,
-          "1065.0.2",
-          10,
-          "V1065.0.2__require_frozen_region_transfer_insert.sql",
+          "1065",
+          8,
+          "V1065__original_new_capacity_owner_transfer_fencing.sql",
           "require_gs_frozen_region_owner_transfer_insert()",
           "game_session_region_owner_transfer.gs_region_owner_transfer_frozen_insert",
           List.of(
@@ -1309,14 +1308,13 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
-  void
-      genuineV1065Point0Point2ToPoint0Point3UpgradeRetainsPopulatedCatalogAndAddsInitialDispatchGuard() {
-    try (Fixture f = fixture("1065.0.2")) {
-      assertCapacityCatalogGuardUpgrade(
+  void v1063CatalogInstallsInitialDispatchGuard() {
+    try (Fixture f = fixture("1063")) {
+      assertInstalledCapacityCatalogGuards(
           f,
-          "1065.0.3",
-          11,
-          "V1065.0.3__require_initial_capacity_execution_dispatch.sql",
+          "1063",
+          7,
+          "V1063__original_new_tenant_capacity_execution.sql",
           "require_gs_initial_capacity_execution_dispatch()",
           "game_session_original_new_capacity_execution.gs_capacity_execution_initial_dispatch",
           List.of(
@@ -1327,14 +1325,13 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
-  void
-      genuineV1065Point0Point3ToPoint0Point4UpgradeRetainsCatalogAndSerializesCapacityTransferGuards() {
-    try (Fixture f = fixture("1065.0.3")) {
-      assertCapacityCatalogGuardUpgrade(
+  void v1065Point0Point13CatalogRetainsSerializedCapacityTransferGuards() {
+    try (Fixture f = fixture("1065.0.13")) {
+      assertInstalledCapacityCatalogGuards(
           f,
-          "1065.0.4",
-          12,
-          "V1065.0.4__serialize_original_capacity_transfer_guards.sql",
+          "1065.0.13",
+          9,
+          "V1065.0.13__qualify_capacity_send_and_region_transfer_custody.sql",
           Map.of(
               "reject_gs_capacity_close_after_final_receipt()",
               List.of(
@@ -1375,8 +1372,48 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   "i.verified_round IS DISTINCT FROM NEW.verification_round",
                   "Captured region transfer item lacks its full exact current receipt")),
           "game_session_original_new_capacity_execution.gs_capacity_close_after_final_receipt",
-          "reject_gs_capacity_close_after_final_receipt()");
+          "reject_gs_capacity_close_after_final_receipt()",
+          "BEFORE UPDATE");
     }
+  }
+
+  private static void assertInstalledCapacityCatalogGuards(
+      Fixture f,
+      String version,
+      long epoch,
+      String script,
+      String routine,
+      String trigger,
+      List<String> fragments) {
+    assertInstalledCapacityCatalogGuards(
+        f, version, epoch, script, Map.of(routine, fragments), trigger, routine, "BEFORE INSERT");
+  }
+
+  private static void assertInstalledCapacityCatalogGuards(
+      Fixture f,
+      String version,
+      long epoch,
+      String script,
+      Map<String, List<String>> guardFragmentsByRoutine,
+      String trigger,
+      String triggerRoutine,
+      String triggerEvent) {
+    f.populatePredecessor();
+    var installed =
+        f.dsl.fetchSingle(
+            "SELECT type,script,success FROM " + f.history + " WHERE version=?", version);
+    assertThat(installed.get("type", String.class)).isEqualTo("SQL");
+    assertThat(installed.get("script", String.class)).isEqualTo(script);
+    assertThat(installed.get("success", Boolean.class)).isTrue();
+    var routines = f.routines();
+    guardFragmentsByRoutine.forEach(
+        (routine, fragments) ->
+            fragments.forEach(fragment -> assertThat(routines.get(routine)).contains(fragment)));
+    assertThat(f.guards().get(trigger))
+        .contains(triggerEvent, "EXECUTE FUNCTION", triggerRoutine);
+    var current = f.owner().capture(request());
+    assertThat(current.catalog().catalogEpoch()).isEqualTo(epoch);
+    assertThat(f.owner().readExact(current.request())).isEqualTo(current);
   }
 
   private static void assertCapacityCatalogGuardUpgrade(
@@ -2227,6 +2264,34 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               TenantCapacityAdmission.State.RESERVED,
               capacityRequest.evidence().snapshotIdentity(),
               capacityRequest.evidence().evaluationIdentity());
+      // At V1065 the original execution requires its exact, constraint-backed charge.
+      assertThat(
+              dsl.execute(
+                  """
+                  INSERT INTO game_session_capacity_evidence_budget
+                      (tenant_id,maximum_records,maximum_binding_bytes,maximum_retained_records)
+                  VALUES (?,1,1048576,3)
+                  """,
+                  binding.tenantId()))
+          .isOne();
+      assertThat(
+              dsl.execute(
+                  """
+                  INSERT INTO game_session_capacity_evidence_charge
+                      (admission_attempt_id,tenant_id,request_id,admission_id,capacity_rearm_fence,
+                       mutation_digest,candidate_digest,selected_owner_id,selected_owner_fence)
+                  VALUES (?,?,?,?,?,?,?,?,?)
+                  """,
+                  capacityRequest.admissionAttemptId(),
+                  binding.tenantId(),
+                  requestId,
+                  transitionId,
+                  capacityRequest.capacityRearmFence(),
+                  capacityRequest.mutationDigest(),
+                  candidateDigest,
+                  owner,
+                  ownerFence))
+          .isOne();
       var execution =
           new OriginalNewCapacityExecution(
               capacityRequest, reservation, transitionId, candidateDigest, owner, ownerFence);
