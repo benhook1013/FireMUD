@@ -465,10 +465,12 @@ class CanonicalGameplayIssuerRetirementMutationLineageIntegrationTest
   }
 
   private static Map<String, List<String>> retainedRows(DSLContext dsl, boolean includeXmin) {
+    // Compare per-row digests: full row images of every table, held across several
+    // snapshots, exhausted the shared test JVM heap. Equality semantics are unchanged.
     String rowImage =
         includeXmin
-            ? "retained.xmin::text || ':' || to_jsonb(retained)::text"
-            : "to_jsonb(retained)::text";
+            ? "md5(retained.xmin::text || ':' || to_jsonb(retained)::text)"
+            : "md5(to_jsonb(retained)::text)";
     Map<String, List<String>> rows = new LinkedHashMap<>();
     for (String table :
         dsl.fetch(
