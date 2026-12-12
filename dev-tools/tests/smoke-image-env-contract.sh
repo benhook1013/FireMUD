@@ -85,6 +85,12 @@ docker() {
       ;;
     compose\ *)
       shift
+      local explicit_project=false
+      if [[ "${1:-}" == --project-name ]]; then
+        [[ -n "${COMPOSE_PROJECT_NAME:-}" && "${2:-}" == "$COMPOSE_PROJECT_NAME" ]] || return 97
+        explicit_project=true
+        shift 2
+      fi
       local -a compose_options=()
       while [[ "${1:-}" == -f || "${1:-}" == --project-directory ]]; do
         [[ $# -ge 3 ]] || return 97
@@ -92,6 +98,11 @@ docker() {
         shift 2
       done
       local operation="${1:-}"
+      if [[ "$explicit_project" == true ]]; then
+        [[ "$operation" == down && $# -eq 3 && "$2" == -v && "$3" == --remove-orphans ]] || return 97
+      elif [[ "$operation" == -* ]]; then
+        return 97
+      fi
       local protected_options_match=false
       if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
         local compose_root="$FIREMUD_SMOKE_SOURCE_ROOT/docker"
