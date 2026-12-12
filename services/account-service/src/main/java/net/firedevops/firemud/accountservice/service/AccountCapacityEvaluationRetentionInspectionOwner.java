@@ -267,13 +267,12 @@ public final class AccountCapacityEvaluationRetentionInspectionOwner {
 
     List<Scope> orderedScopes =
         requiredScopes.stream()
-            .sorted(
-                (left, right) -> {
-                  int tenantOrder = left.tenantId().compareTo(right.tenantId());
-                  return tenantOrder != 0
-                      ? tenantOrder
-                      : left.ownerService().compareTo(right.ownerService());
-                })
+            .sorted((left, right) -> {
+              int tenantOrder = left.tenantId().compareTo(right.tenantId());
+              return tenantOrder != 0
+                  ? tenantOrder
+                  : left.ownerService().compareTo(right.ownerService());
+            })
             .toList();
     Set<Scope> unqualified = new HashSet<>();
     if (orderedScopes.size() > MAX_REFERENCE_SCOPES) {
@@ -390,12 +389,11 @@ public final class AccountCapacityEvaluationRetentionInspectionOwner {
       String callerWorkload = row.get("caller_workload", String.class);
       ReservationKey reservation =
           qualifiedReservations.stream()
-              .filter(
-                  candidate ->
-                      candidate.scope().equals(scope)
-                          && candidate.requestId().equals(requestId)
-                          && candidate.admissionId().equals(admissionId)
-                          && candidate.callerWorkload().equals(callerWorkload))
+              .filter(candidate ->
+                  candidate.scope().equals(scope)
+                      && candidate.requestId().equals(requestId)
+                      && candidate.admissionId().equals(admissionId)
+                      && candidate.callerWorkload().equals(callerWorkload))
               .findFirst()
               .orElse(null);
       if (reservation == null) {
@@ -474,12 +472,11 @@ public final class AccountCapacityEvaluationRetentionInspectionOwner {
       UUID attemptId = row.get("admission_attempt_id", UUID.class);
       HistoryKey expected =
           keysToRead.stream()
-              .filter(
-                  key ->
-                      key.reservation().scope().tenantId().equals(tenantId)
-                          && key.reservation().requestId().equals(requestId)
-                          && key.reservation().admissionId().equals(admissionId)
-                          && key.attemptId().equals(attemptId))
+              .filter(key ->
+                  key.reservation().scope().tenantId().equals(tenantId)
+                      && key.reservation().requestId().equals(requestId)
+                      && key.reservation().admissionId().equals(admissionId)
+                      && key.attemptId().equals(attemptId))
               .findFirst()
               .orElse(null);
       Scope scope = expected == null ? null : expected.reservation().scope();
