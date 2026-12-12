@@ -26,10 +26,9 @@ class AccountGameplayLoginProtectedSourcesConfigurationTest {
   @Test
   void plaintextCoordinationIsAcceptedOnlyUnderPreV1Waiver() {
     String plaintext = "redis://account_coord_app:test-only-password@redis-coord:6379/0";
-    org.assertj.core.api.Assertions.assertThatThrownBy(
-            () ->
-                AccountGameplayLoginProtectedSourcesConfiguration.requiredCoordinationUri(
-                    plaintext, 875))
+    org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+            AccountGameplayLoginProtectedSourcesConfiguration.requiredCoordinationUri(
+                plaintext, 875))
         .isInstanceOf(IllegalArgumentException.class);
 
     RedisURI waived =

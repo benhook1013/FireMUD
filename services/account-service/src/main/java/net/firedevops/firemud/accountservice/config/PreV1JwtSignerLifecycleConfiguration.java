@@ -111,12 +111,11 @@ public class PreV1JwtSignerLifecycleConfiguration {
   ScheduledExecutorService preV1SelfAttestedReadinessSchedule(
       PreV1SelfAttestedReadinessDriver driver) {
     ScheduledExecutorService executor =
-        Executors.newSingleThreadScheduledExecutor(
-            task -> {
-              Thread thread = new Thread(task, "pre-v1-self-attested-readiness");
-              thread.setDaemon(true);
-              return thread;
-            });
+        Executors.newSingleThreadScheduledExecutor(task -> {
+          Thread thread = new Thread(task, "pre-v1-self-attested-readiness");
+          thread.setDaemon(true);
+          return thread;
+        });
     executor.scheduleWithFixedDelay(driver::driveOnce, 10, 5, TimeUnit.SECONDS);
     return executor;
   }
