@@ -38,8 +38,7 @@ public final class AccountPublicBootstrapEntitlementOwner {
       PlatformTransactionManager transactions,
       Clock clock) {
     this.sources = Objects.requireNonNull(sources);
-    // Null when checkout receiving is not composed; paid tenants then fail closed.
-    this.hosting = hosting;
+    this.hosting = Objects.requireNonNull(hosting);
     this.demos = Objects.requireNonNull(demos);
     this.clock = Objects.requireNonNull(clock);
     transaction = new TransactionTemplate(Objects.requireNonNull(transactions));
@@ -70,9 +69,8 @@ public final class AccountPublicBootstrapEntitlementOwner {
       Evaluation evaluation =
           switch (prepared.selection().kind()) {
             case PAID_HOSTING ->
-                requirePaidHosting()
-                    .readCurrentAndCapture(
-                        tenantId, receipt -> capturePaid(tenantId, prepared.selection(), receipt));
+                hosting.readCurrentAndCapture(
+                    tenantId, receipt -> capturePaid(tenantId, prepared.selection(), receipt));
             case NON_PAID_DEMO ->
                 Objects.requireNonNull(
                     transaction.execute(status -> captureDemo(tenantId, prepared)));
@@ -82,13 +80,6 @@ public final class AccountPublicBootstrapEntitlementOwner {
     } catch (RuntimeException exception) {
       throw new UnavailableException(exception);
     }
-  }
-
-  private AccountHostingSubscriptionLifecycleService requirePaidHosting() {
-    if (hosting == null) {
-      throw new IllegalStateException("Paid hosting entitlement source is not composed");
-    }
-    return hosting;
   }
 
   private Evaluation capturePaid(
