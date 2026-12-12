@@ -11,6 +11,7 @@ import argparse
 import hmac
 import json
 import os
+import re
 import shutil
 import ssl
 import tempfile
@@ -20,6 +21,8 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CONFIG_MAP_NAME = "jwt-jwks"
+CONFIG_MAP_DATA_KEYS = frozenset({"jwks.json", "jwt-generation.json"})
+PROJECTION_STATE_FILE = "..configmap-state.json"
 POD_TEMPLATE_HASH = "standin1"
 RUNTIME_CONFIG_ENV = "FIREMUD_JWT_VERIFIER_CONFIG"
 
@@ -206,37 +209,79 @@ class State:
         # Helm seeds the public ConfigMap with an empty key set; Account enrolls against it.
         self.data = {"jwks.json": json.dumps({"keys": []}, separators=(",", ":"))}
 
-    def project(self):
-        """Mirror ConfigMap data into a mounted directory with kubelet's AtomicWriter layout.
+    @staticmethod
+    def valid_data(data):
+        if not isinstance(data, dict) or "jwks.json" not in data or not data.keys() <= CONFIG_MAP_DATA_KEYS:
+            return False
+        if any(not isinstance(value, str) for value in data.values()):
+            return False
+        try:
+            jwks = json.loads(data["jwks.json"])
+            marker = json.loads(data["jwt-generation.json"]) if "jwt-generation.json" in data else {}
+        except ValueError:
+            return False
+        return isinstance(jwks, dict) and isinstance(jwks.get("keys"), list) and isinstance(marker, dict)
 
-        Each publication lands in a fresh root-owned ``..<version>`` directory; ``..data`` is
-        swapped to it atomically and every key is a ``key -> ..data/key`` symlink.
-        """
+    def identity(self):
+        return [self.cluster_uid, self.namespace_uid, self.namespace, self.config_map_uid]
+
+    def restore_or_seed(self):
+        if not self.projection_dir:
+            return
+        current = os.path.join(self.projection_dir, "..data")
+        if not os.path.lexists(current):
+            self.project(self.data, self.resource_version)
+            return
+        generation = os.readlink(current)
+        if not re.fullmatch(r"\.\.[1-9][0-9]*_[a-z0-9_]+", generation):
+            raise ValueError("Unexpected projected ConfigMap generation")
+        with open(os.path.join(current, PROJECTION_STATE_FILE), encoding="utf-8") as handle:
+            retained = json.load(handle)
+        version = retained["version"]
+        data = retained["data"]
+        if retained["identity"] != self.identity() or type(version) is not int or version < 1 or not self.valid_data(data):
+            raise ValueError("Unexpected projected ConfigMap state")
+        for key, value in data.items():
+            with open(os.path.join(current, key), encoding="utf-8") as handle:
+                if handle.read() != value:
+                    raise ValueError("Projected ConfigMap data disagrees with retained state")
+        self.data, self.resource_version = data, version
+
+    def project(self, data, resource_version):
+        """Publish public files and retained CAS state with one AtomicWriter symlink swap."""
         if not self.projection_dir:
             return
         root = self.projection_dir
-        version = tempfile.mkdtemp(prefix=f"..{self.resource_version}_", dir=root)
-        os.chmod(version, 0o755)
-        for key, value in self.data.items():
-            path = os.path.join(version, key)
-            with open(path, "w", encoding="utf-8") as handle:
-                handle.write(value)
-            os.chmod(path, 0o444)
+        current = os.path.join(root, "..data")
         data_tmp = os.path.join(root, "..data_tmp")
-        if os.path.lexists(data_tmp):
-            os.unlink(data_tmp)
-        os.symlink(os.path.basename(version), data_tmp)
-        previous = os.readlink(os.path.join(root, "..data")) if os.path.islink(
-            os.path.join(root, "..data")) else None
-        os.replace(data_tmp, os.path.join(root, "..data"))
-        for key in self.data:
-            link = os.path.join(root, key)
-            if not os.path.islink(link):
-                os.symlink(os.path.join("..data", key), link)
-        for entry in os.listdir(root):
-            link = os.path.join(root, entry)
-            if os.path.islink(link) and not entry.startswith("..") and entry not in self.data:
-                os.unlink(link)
+        previous = os.readlink(current) if os.path.lexists(current) else None
+        if previous is not None and not re.fullmatch(r"\.\.[1-9][0-9]*_[a-z0-9_]+", previous):
+            raise ValueError("Unexpected projected ConfigMap generation")
+        version = tempfile.mkdtemp(prefix=f"..{resource_version}_", dir=root)
+        try:
+            os.chmod(version, 0o755)
+            for key, value in data.items():
+                with open(os.path.join(version, key), "w", encoding="utf-8") as handle:
+                    handle.write(value)
+                os.chmod(os.path.join(version, key), 0o444)
+            state_path = os.path.join(version, PROJECTION_STATE_FILE)
+            with open(state_path, "w", encoding="utf-8") as handle:
+                json.dump({"identity": self.identity(), "version": resource_version, "data": data}, handle)
+            os.chmod(state_path, 0o600)
+            for key in data:
+                link = os.path.join(root, key)
+                target = os.path.join("..data", key)
+                if not os.path.lexists(link):
+                    os.symlink(target, link)
+                elif os.readlink(link) != target:
+                    raise ValueError("Unexpected projected ConfigMap key link")
+            if os.path.lexists(data_tmp):
+                os.unlink(data_tmp)
+            os.symlink(os.path.basename(version), data_tmp)
+            os.replace(data_tmp, current)
+        except (OSError, ValueError):
+            shutil.rmtree(version, ignore_errors=True)
+            raise
         if previous:
             shutil.rmtree(os.path.join(root, previous), ignore_errors=True)
 
@@ -335,20 +380,28 @@ def make_handler(state):
                 patch = json.loads(self.body())
             except ValueError:
                 return self.reply(400, {"kind": "Status", "code": 400})
-            metadata = patch.get("metadata") or {}
+            if not isinstance(patch, dict):
+                return self.reply(400, {"kind": "Status", "code": 400})
+            metadata = patch.get("metadata", {})
+            updates = patch.get("data")
+            if (not isinstance(metadata, dict) or not isinstance(updates, dict)
+                    or not updates or not updates.keys() <= CONFIG_MAP_DATA_KEYS):
+                return self.reply(400, {"kind": "Status", "code": 400})
             with state.lock:
                 if metadata.get("uid") not in (None, state.config_map_uid):
                     return self.reply(409, {"kind": "Status", "code": 409})
                 expected = metadata.get("resourceVersion")
                 if expected is not None and expected != str(state.resource_version):
                     return self.reply(409, {"kind": "Status", "code": 409})
-                for key, value in (patch.get("data") or {}).items():
-                    if value is None:
-                        state.data.pop(key, None)
-                    else:
-                        state.data[key] = value
-                state.resource_version += 1
-                state.project()
+                candidate = state.data | updates
+                if not state.valid_data(candidate):
+                    return self.reply(400, {"kind": "Status", "code": 400})
+                version = state.resource_version + 1
+                try:
+                    state.project(candidate, version)
+                except (OSError, ValueError):
+                    return self.reply(500, {"kind": "Status", "code": 500})
+                state.data, state.resource_version = candidate, version
                 return self.reply(200, state.config_map())
 
     return Handler
@@ -369,7 +422,7 @@ def main():
     parser.add_argument("--inventory", help="protected validator inventory binding to serve")
     args = parser.parse_args()
     state = State(args)
-    state.project()
+    state.restore_or_seed()
     server = ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(state))
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
