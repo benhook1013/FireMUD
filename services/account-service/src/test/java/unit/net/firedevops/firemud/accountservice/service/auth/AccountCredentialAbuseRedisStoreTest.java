@@ -500,6 +500,38 @@ class AccountCredentialAbuseRedisStoreTest {
   }
 
   @Test
+  void recoveringStoreReplacesTransportAfterPreparationTimeoutOnNextRequest() {
+    var old = new AsyncFixture();
+    var replacement = new AsyncFixture();
+    old.completion =
+        (command, evaluation, reply, timeout, unit) -> {
+          throw new TimeoutException("Preparation wait expired");
+        };
+    var closed = new AtomicInteger();
+    old.close =
+        () -> {
+          closed.incrementAndGet();
+          old.open.set(false);
+          return CompletableFuture.completedFuture(null);
+        };
+    var store =
+        new AccountCredentialAbuseRedisStore(
+            old.connection,
+            old.nanos::get,
+            () -> CompletableFuture.completedFuture(replacement.connection));
+
+    assertThat(store.admit(old.policy, old.buckets, old.now)).isNull();
+    assertThat(old.calls).containsExactly("WHOAMI");
+    assertThat(closed).hasValue(0);
+
+    assertThat(store.admit(old.policy, old.buckets, old.now)).isNotNull();
+    assertThat(closed).hasValue(1);
+    assertThat(old.calls).containsExactly("WHOAMI");
+    assertThat(replacement.calls)
+        .containsExactly("WHOAMI", "LOAD", "EVAL:ADMIT", "LOAD", "EVAL:READ", "EVAL:READ");
+  }
+
+  @Test
   void confirmedCacheMissRefusesOnlyThisAttemptWithoutReplayOrRefund() {
     var fixture = new AsyncFixture();
     var store = fixture.store();

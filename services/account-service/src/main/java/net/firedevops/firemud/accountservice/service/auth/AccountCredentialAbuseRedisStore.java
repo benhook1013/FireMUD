@@ -50,6 +50,7 @@ public final class AccountCredentialAbuseRedisStore
   // The invocation lock owns all connection and lifecycle state.
   private StatefulRedisConnection<byte[], byte[]> connection;
   private volatile boolean fenced; // State transitions still require invocation ownership.
+  private boolean preparationTransportSuspect; // Guarded by invocation.
   private CompletableFuture<Void> retirement;
   private CompletableFuture<StatefulRedisConnection<byte[], byte[]>> opening;
   private final RedisScriptCatalog catalog;
@@ -309,7 +310,7 @@ public final class AccountCredentialAbuseRedisStore
   }
 
   private boolean recoverIfFenced(Attempt attempt) throws Exception {
-    if (!fenced && connection.isOpen()) return true;
+    if (!fenced && !preparationTransportSuspect && connection.isOpen()) return true;
     if (reopen == null) return false;
     // Start recovery on a fresh invocation only. Retirement proves local transport custody,
     // not whether Redis applied the old command. Never replay, refund or settle that command.
@@ -336,6 +337,7 @@ public final class AccountCredentialAbuseRedisStore
     retirement = null;
     opening = null;
     fenced = false;
+    preparationTransportSuspect = false;
     return true;
   }
 
@@ -476,6 +478,9 @@ public final class AccountCredentialAbuseRedisStore
       attempt.remainingNanos();
       return result;
     } catch (Exception failure) {
+      if (nonMutating && failure instanceof TimeoutException && !hasCompletedReply(future)) {
+        attempt.markPreparationTransportSuspect();
+      }
       if (failure instanceof InterruptedException && hasCompletedReply(future)) {
         // Refuse this interrupted request, but a received reply settles its mutation outcome.
         attempt.inFlight = false;
@@ -525,6 +530,13 @@ public final class AccountCredentialAbuseRedisStore
 
     private Attempt(long budget) {
       this.budget = budget;
+    }
+
+    private void markPreparationTransportSuspect() {
+      // A preparation timeout cannot have changed bucket custody. Only
+      // stores that own replacement can retire this suspect transport.
+      // The fixed connection remains caller-owned and this request refuses.
+      if (reopen != null) preparationTransportSuspect = true;
     }
 
     private long remainingNanos() throws TimeoutException, InterruptedException {
