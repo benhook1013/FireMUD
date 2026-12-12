@@ -1090,35 +1090,19 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     var transfer =
         new CanonicalGameplayRegionOwnerTransferCoordinator(
             transferSql, CLOCK, repository, originExecutionOwner(CLOCK), receiver, originReceiver);
-    administration.sync().pexpire(ascii(regionInstallation.grant.key()), 0);
+    var original = regionInstallation;
+    administration.sync().pexpire(ascii(original.grant.key()), 0);
+    var successor = composeRegionLeaseOwner("final-owner-handoff");
+    CanonicalGameplayRegionLeaseOwner.Installation installed;
     if (loseConfirmation) {
-      var successor =
-          CanonicalGameplayRegionLeaseOwnerFactory.compose(
-              sql,
-              coordination,
-              coordinationUri,
-              scripts,
-              CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
-                  ::controlledRegionIncarnation,
-              sources.resolver,
-              new RuntimeIdentity(
-                  "game-session-service",
-                  "final-owner-handoff",
-                  "localhost",
-                  CLOCK.instant(),
-                  "test",
-                  "test",
-                  "controlled-test-image"),
-              Duration.ofSeconds(30),
-              CLOCK);
       var unconfirmed =
           org.junit.jupiter.api.Assertions.assertThrows(
               CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed.class,
               () ->
                   successor.installForTransition(
                       null,
-                      regionInstallation.transitionId,
-                      regionInstallation.worldRequest,
+                      original.transitionId,
+                      original.worldRequest,
                       transfer,
                       CLOCK.millis() + 5000));
       org.assertj.core.api.Assertions.assertThat(fail).isFalse();
@@ -1127,27 +1111,21 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       org.assertj.core.api.Assertions.assertThat(before.get("state", String.class))
           .isEqualTo("COMPLETED");
       if (beforeRecovery != null) beforeRecovery.call();
-      regionInstallation = successor.resumeCompletedTransfer(unconfirmed, CLOCK.millis() + 5000);
+      installed = successor.resumeCompletedTransfer(unconfirmed, CLOCK.millis() + 5000);
       org.assertj.core.api.Assertions.assertThat(
               sql.fetchSingle("SELECT * FROM game_session_region_owner_transfer"))
           .isEqualTo(before);
       org.assertj.core.api.Assertions.assertThat(
               sql.fetch("SELECT * FROM game_session_capacity_origin_transfer_item"))
           .isEqualTo(retainedItems);
-      return;
+    } else {
+      installed =
+          successor.installForTransition(
+              null, original.transitionId, original.worldRequest, transfer, CLOCK.millis() + 5000);
     }
-    regionInstallation =
-        CanonicalGameplayRegionOwnerCompositionFixture.handoffExistingOriginal(
-            binding.dsl(),
-            coordination,
-            coordinationUri,
-            scripts,
-            regionInstallation,
-            sources.resolver,
-            CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
-                ::controlledRegionIncarnation,
-            transfer,
-            CLOCK.millis() + 5000);
+    var successorRegion = new CanonicalGameplayRegionBindingBridgeOwner(successor, sources.entity);
+    regionInstallation = installed;
+    region = successorRegion;
   }
 
   public Candidate candidate() {
