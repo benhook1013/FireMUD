@@ -2228,6 +2228,97 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
     return value.getBytes(StandardCharsets.US_ASCII);
   }
 
+  /** Persists a real Game Session movement root before a controlled World MOVE is submitted. */
+  public static MovementRoot reserveMovementRoot(
+      DSLContext dsl,
+      UUID tenantId,
+      UUID gameInstanceId,
+      UUID namespaceId,
+      String playableStateScope,
+      UUID characterId,
+      UUID regionId,
+      long regionEpoch,
+      long executorFence,
+      String commandId,
+      long fromRoomId,
+      long fromLocationVersion,
+      long toRoomId) {
+    var plan =
+        new CanonicalMovementPlan(
+            tenantId,
+            gameInstanceId,
+            namespaceId,
+            playableStateScope,
+            characterId,
+            regionId,
+            regionEpoch,
+            executorFence,
+            commandId,
+            fromRoomId,
+            fromLocationVersion,
+            toRoomId);
+    var root =
+        new CanonicalMovementRootRepository(dsl)
+            .reserve(plan)
+            .orElseThrow(
+                () -> new IllegalStateException("Current Game Session movement owner refused"));
+    return new MovementRoot(plan, root);
+  }
+
+  /** Records only the exact persisted World receipt, then reconstructs the retained GS root. */
+  public static void completeMovementRoot(
+      DSLContext dsl,
+      MovementRoot root,
+      UUID receiptEffectId,
+      String receiptRequestDigest,
+      long receiptRoomId,
+      long receiptLocationVersion) {
+    var repository = new CanonicalMovementRootRepository(dsl);
+    boolean applied =
+        repository.complete(
+            root.plan(),
+            new CanonicalMovementRootRepository.WorldReceipt(
+                receiptEffectId, receiptRequestDigest, receiptRoomId, receiptLocationVersion));
+    if (!applied) {
+      throw new IllegalStateException("Exact World movement receipt did not complete its root");
+    }
+  }
+
+  /** Reconstructs the existing identity through a new repository instance for replay proof. */
+  public static MovementRoot readMovementRoot(DSLContext dsl, MovementRoot root) {
+    var retained =
+        new CanonicalMovementRootRepository(dsl)
+            .readRetained(root.plan())
+            .orElseThrow(() -> new IllegalStateException("Retained Game Session root disappeared"));
+    return new MovementRoot(root.plan(), retained);
+  }
+
+  public static final class MovementRoot {
+    private final CanonicalMovementPlan plan;
+    private final CanonicalMovementRootRepository.Root root;
+
+    private MovementRoot(CanonicalMovementPlan plan, CanonicalMovementRootRepository.Root root) {
+      this.plan = plan;
+      this.root = root;
+    }
+
+    private CanonicalMovementPlan plan() {
+      return plan;
+    }
+
+    public UUID effectId() {
+      return root.effectId();
+    }
+
+    public String requestDigest() {
+      return root.requestDigest();
+    }
+
+    public boolean applied() {
+      return root.applied();
+    }
+  }
+
   public record Proof(
       UUID transitionId,
       UUID sessionId,

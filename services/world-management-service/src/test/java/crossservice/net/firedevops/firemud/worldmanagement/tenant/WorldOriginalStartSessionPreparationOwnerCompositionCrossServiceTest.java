@@ -4089,6 +4089,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               assertThat(regionProofs.expiredGrantRejectedWithoutStateChange()).isTrue();
 
               exerciseWorldLocalMovement(
+                  gs,
                   world,
                   placementRequest,
                   regionProof.operationalRegionId(),
@@ -4127,6 +4128,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
   }
 
   private static void exerciseWorldLocalMovement(
+      Database gs,
       Database world,
       CanonicalInitialPlayerLocationRequest placement,
       UUID regionId,
@@ -4159,28 +4161,77 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                 scope.gameInstanceId(),
                 from.roomInstanceId())
             .get("room_instance_row_id", Long.class);
-    UUID effectId =
-        world.dsl().fetchSingle("SELECT uuidv7() AS effect_id").get("effect_id", UUID.class);
-    String digest = "sha256:" + "f".repeat(64);
+    var root =
+        CanonicalGameplayRegionOwnerCompositionFixture.reserveMovementRoot(
+            gs.dsl(),
+            scope.tenantId(),
+            scope.gameInstanceId(),
+            scope.namespaceId(),
+            scope.playableStateScope(),
+            characterId,
+            regionId,
+            regionEpoch,
+            executorFence,
+            UUID.randomUUID().toString(),
+            from.roomInstanceId(),
+            from.version(),
+            destination);
+    assertThat(root.applied()).isFalse();
     var move =
         new WorldPlayerMovementRepository.Move(
-            actor, effectId, digest, regionId, regionEpoch, executorFence, from, destination);
+            actor,
+            root.effectId(),
+            root.requestDigest(),
+            regionId,
+            regionEpoch,
+            executorFence,
+            from,
+            destination);
 
     assertThat(movement.listOccupants(scope, from.roomInstanceId(), null, 10))
         .contains(characterId);
     var committed = movement.commit(move);
     var current = new WorldPlayerMovementRepository.Location(destination, from.version() + 1);
     assertThat(committed.destination()).isEqualTo(current);
+    var worldReadback =
+        new WorldPlayerMovementRepository(world.dsl(), world.manager())
+            .readReceipt(move)
+            .orElseThrow();
+    assertThat(worldReadback).isEqualTo(committed);
+    CanonicalGameplayRegionOwnerCompositionFixture.completeMovementRoot(
+        gs.dsl(),
+        root,
+        worldReadback.effectId(),
+        worldReadback.requestDigest(),
+        worldReadback.destination().roomInstanceId(),
+        worldReadback.destination().version());
+    var replayedRoot =
+        CanonicalGameplayRegionOwnerCompositionFixture.readMovementRoot(gs.dsl(), root);
+    assertThat(replayedRoot.effectId()).isEqualTo(root.effectId());
+    assertThat(replayedRoot.requestDigest()).isEqualTo(root.requestDigest());
+    assertThat(replayedRoot.applied()).isTrue();
     assertThat(movement.read(actor)).contains(current);
     assertThat(movement.listOccupants(scope, from.roomInstanceId(), null, 10))
         .doesNotContain(characterId);
     assertThat(movement.listOccupants(scope, destination, null, 10)).contains(characterId);
     assertThat(movement.commit(move)).isEqualTo(committed);
+    assertThat(
+            world
+                .dsl()
+                .fetchSingle(
+                    "SELECT count(*) FROM world_player_movement_receipt"
+                        + " WHERE canonical_tenant_id = ? AND canonical_game_instance_id = ?"
+                        + " AND effect_id = ?",
+                    scope.tenantId(),
+                    scope.gameInstanceId(),
+                    root.effectId())
+                .get(0, Long.class))
+        .isEqualTo(1L);
 
     var conflictingReplay =
         new WorldPlayerMovementRepository.Move(
             actor,
-            effectId,
+            root.effectId(),
             "sha256:" + "b".repeat(64),
             regionId,
             regionEpoch,

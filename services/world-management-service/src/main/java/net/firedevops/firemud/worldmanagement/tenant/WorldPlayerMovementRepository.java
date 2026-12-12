@@ -5,6 +5,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import org.jooq.DSLContext;
+import org.jooq.Record;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -105,13 +106,53 @@ public final class WorldPlayerMovementRepository {
                       move.from().roomInstanceId(),
                       move.destinationRoomInstanceId(),
                       move.from().version());
-              return new Receipt(
-                  row.get("effect_id", UUID.class),
-                  row.get("request_digest", String.class),
-                  new Location(
-                      row.get("to_room_instance_id", Long.class),
-                      row.get("to_location_version", Long.class)));
+              return receipt(row);
             }));
+  }
+
+  /** Reads the original terminal movement receipt without re-entering the write transaction. */
+  public Optional<Receipt> readReceipt(Move move) {
+    var scope = move.actor().scope();
+    return dsl.fetchOptional(
+            """
+            SELECT receipt.effect_id, receipt.request_digest, receipt.to_room_instance_id,
+                   receipt.to_location_version
+            FROM world_player_movement_receipt receipt
+            JOIN character_location location
+              ON location.canonical_tenant_id = receipt.canonical_tenant_id
+             AND location.canonical_game_instance_id = receipt.canonical_game_instance_id
+             AND location.playable_state_namespace_id = receipt.playable_state_namespace_id
+             AND location.character_id = receipt.character_id
+            WHERE receipt.canonical_tenant_id = ? AND receipt.canonical_game_instance_id = ?
+              AND receipt.playable_state_namespace_id = ? AND location.playable_state_scope = ?
+              AND receipt.character_id = ? AND receipt.effect_id = ? AND receipt.request_digest = ?
+              AND receipt.operational_region_id = ? AND receipt.region_epoch = ?
+              AND receipt.executor_fence = ? AND receipt.from_room_instance_id = ?
+              AND receipt.from_location_version = ? AND receipt.to_room_instance_id = ?
+            """,
+            scope.tenantId(),
+            scope.gameInstanceId(),
+            scope.namespaceId(),
+            scope.playableStateScope(),
+            move.actor().characterId(),
+            move.effectId(),
+            move.requestDigest(),
+            move.operationalRegionId(),
+            move.regionEpoch(),
+            move.executorFence(),
+            move.from().roomInstanceId(),
+            move.from().version(),
+            move.destinationRoomInstanceId())
+        .map(WorldPlayerMovementRepository::receipt);
+  }
+
+  private static Receipt receipt(Record row) {
+    return new Receipt(
+        row.get("effect_id", UUID.class),
+        row.get("request_digest", String.class),
+        new Location(
+            row.get("to_room_instance_id", Long.class),
+            row.get("to_location_version", Long.class)));
   }
 
   public record Scope(
