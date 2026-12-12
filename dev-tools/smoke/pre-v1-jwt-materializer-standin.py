@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pre-v1 stand-in for Account's interim mounted-key JWT signer materializer.
 
-Compose smoke only, under the pre-v1 gate waiver (ADR 0185). It polls Account's
+Compose smoke only; signer custody and readiness remain to be qualified. It polls Account's
 AccountJwtSignerMaterializationService over mTLS as spiffe://firemud/ns/dev/sa/account-jwt-materializer
 and keeps a directory standing in for the private Kubernetes Secret that Account mounts at
 /var/run/secrets/firemud/jwt. The "Secret" uid and resourceVersion live in that directory's

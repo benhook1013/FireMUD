@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate pre-v1 Compose fixtures for Account's JWT signer lifecycle.
 
-Compose smoke only, under the pre-v1 gate waiver (ADR 0185). Writes, under OUTPUT_DIR:
+Compose smoke only; production signer custody and readiness are not qualified. Writes, under OUTPUT_DIR:
 
   kube/            TLS leaf, key and bearer token for dev-tools/smoke/pre-v1-kube-api-standin.py
   account-jwt-api/ Account's protected API binding (binding.json), serving CA pin and
@@ -206,7 +206,7 @@ def main():
         "apiBindingDigest": api_binding["bindingDigest"],
         # Promotion needs the complete production matrix: Account itself validates every
         # production profile and Game Session the representative one. Readiness is
-        # self-attested under the waiver, so the Account Pod IP is a placeholder.
+        # self-attested in this fixture, so the Account Pod IP is a placeholder.
         "validators": [
             {
                 "validatorId": "account-service",
