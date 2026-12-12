@@ -103,17 +103,14 @@ class AccountOriginalNewCapacityExecutionReadClientTest {
         Files.writeString(Path.of(tls.getCertChain()), "\n", StandardOpenOption.APPEND);
         assertThat(factory.reloadStarted.await(5, TimeUnit.SECONDS)).isTrue();
         var read =
-            executor.submit(
-                () ->
-                    assertThatThrownBy(
-                            () ->
-                                client.readExact(
-                                    request, reservation, Instant.now().plusSeconds(2)))
-                        .isInstanceOfSatisfying(
-                            StatusRuntimeException.class,
-                            failure ->
-                                assertThat(failure.getStatus().getCode())
-                                    .isEqualTo(Status.Code.DEADLINE_EXCEEDED)));
+            executor.submit(() ->
+                assertThatThrownBy(
+                        () -> client.readExact(request, reservation, Instant.now().plusSeconds(2)))
+                    .isInstanceOfSatisfying(
+                        StatusRuntimeException.class,
+                        failure ->
+                            assertThat(failure.getStatus().getCode())
+                                .isEqualTo(Status.Code.DEADLINE_EXCEEDED)));
         assertThat(readStarted.await(3, TimeUnit.SECONDS)).isTrue();
         read.get(4, TimeUnit.SECONDS);
       } finally {

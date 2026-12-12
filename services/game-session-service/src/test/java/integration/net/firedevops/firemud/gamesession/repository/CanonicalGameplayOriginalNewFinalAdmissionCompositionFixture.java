@@ -996,10 +996,9 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     administration
         .sync()
         .hgetall(ascii(key))
-        .forEach(
-            (k, v) ->
-                result.put(
-                    new String(k, StandardCharsets.UTF_8), new String(v, StandardCharsets.UTF_8)));
+        .forEach((k, v) ->
+            result.put(
+                new String(k, StandardCharsets.UTF_8), new String(v, StandardCharsets.UTF_8)));
     result.put("pttl", Long.toString(administration.sync().pttl(ascii(key))));
     return result;
   }

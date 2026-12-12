@@ -463,18 +463,44 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
           }
           var verified =
               owner.withTransferReadback(reader -> {
-                var before = first.isEmpty()
-                    ? observeOrigin(firstOrigins.getFirst(), budget) : observe(first.getFirst(), budget);
+                var before =
+                    first.isEmpty()
+                        ? observeOrigin(firstOrigins.getFirst(), budget)
+                        : observe(first.getFirst(), budget);
                 // Both inventories share the authenticated readback connection and the one budget.
-                var inventory = first.isEmpty() ? null : readProtectedInventory(
-                    first, ordinal -> repository.page(transferId, ordinal), before, budget, reader);
-                var originInventory = firstOrigins.isEmpty() ? null : readOriginInventory(
-                    transferId, firstOrigins, before.incarnationDigest(), originRound, budget, reader);
-                var after = inventory == null ? originInventory.primaryAfter() : inventory.primaryAfter();
+                var inventory =
+                    first.isEmpty()
+                        ? null
+                        : readProtectedInventory(
+                            first,
+                            ordinal -> repository.page(transferId, ordinal),
+                            before,
+                            budget,
+                            reader);
+                var originInventory =
+                    firstOrigins.isEmpty()
+                        ? null
+                        : readOriginInventory(
+                            transferId,
+                            firstOrigins,
+                            before.incarnationDigest(),
+                            originRound,
+                            budget,
+                            reader);
+                var after =
+                    inventory == null ? originInventory.primaryAfter() : inventory.primaryAfter();
                 var freshness = inventory == null ? budget.deadline() : inventory.freshness();
-                if (originInventory != null) freshness = freshness.withLimit(originInventory.freshness());
-                var proof = repository.qualify(
-                    transferId, before, after, originRound, ownerInstanceId, leaseCorrelation, freshness);
+                if (originInventory != null)
+                  freshness = freshness.withLimit(originInventory.freshness());
+                var proof =
+                    repository.qualify(
+                        transferId,
+                        before,
+                        after,
+                        originRound,
+                        ownerInstanceId,
+                        leaseCorrelation,
+                        freshness);
                 var requireCurrentSource = prepareCurrentSourceCheck.apply(budget);
                 var installed =
                     new CanonicalGameplayRegionRuntimeStatusRepository(
@@ -618,7 +644,12 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
             .forTransferBudget(budget)
             .withTransferReadback(reader ->
                 requireCompletedInventory(
-                    transferId, completed, firstPage, firstOrigins, budget, reader,
+                    transferId,
+                    completed,
+                    firstPage,
+                    firstOrigins,
+                    budget,
+                    reader,
                     allowCommittedProgress));
     repository.requireLiveObservation(verified.freshness());
     return verified;
@@ -633,13 +664,25 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
       CanonicalGameplayOriginalNewCapacityExecutionOwner reader,
       boolean allowCommittedProgress) {
-    var before = firstPage.isEmpty()
-        ? observeOrigin(firstOrigins.getFirst(), budget) : observe(firstPage.getFirst(), budget);
+    var before =
+        firstPage.isEmpty()
+            ? observeOrigin(firstOrigins.getFirst(), budget)
+            : observe(firstPage.getFirst(), budget);
     if (!before.incarnationDigest().equals(completed.incarnationDigest())) throw held();
-    var inventory = firstPage.isEmpty() ? null : readProtectedInventory(
-        firstPage, ordinal -> repository.completedPage(transferId, ordinal), before, budget, reader);
-    var originInventory = firstOrigins.isEmpty() ? null : readOriginInventory(
-        transferId, firstOrigins, completed.incarnationDigest(), null, budget, reader);
+    var inventory =
+        firstPage.isEmpty()
+            ? null
+            : readProtectedInventory(
+                firstPage,
+                ordinal -> repository.completedPage(transferId, ordinal),
+                before,
+                budget,
+                reader);
+    var originInventory =
+        firstOrigins.isEmpty()
+            ? null
+            : readOriginInventory(
+                transferId, firstOrigins, completed.incarnationDigest(), null, budget, reader);
     var after = inventory == null ? originInventory.primaryAfter() : inventory.primaryAfter();
     if (!after.incarnationDigest().equals(completed.incarnationDigest())) throw held();
     var freshness = inventory == null ? budget.deadline() : inventory.freshness();
@@ -751,8 +794,8 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
         var after = observeOrigin(item, budget);
         if (!after.incarnationDigest().equals(incarnationDigest)
             || !after.originTransferContext().equals(before.originTransferContext())) throw held();
-        freshness = repository.limitToObservation(
-            repository.limitToObservation(freshness, before), after);
+        freshness =
+            repository.limitToObservation(repository.limitToObservation(freshness, before), after);
         repository.requireLiveObservation(freshness);
         if (verificationRound == null) {
           origins.requireRetainedPhysical(item, actual, incarnationDigest);
@@ -773,9 +816,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
     if (originObservations == null) throw held();
     var value =
         originObservations.observeForOriginTransfer(item.transferId(), item.ordinal(), budget);
-    if (!origins
-            .requireCurrent(item, budget)
-            .equals(value.originTransferContext())
+    if (!origins.requireCurrent(item, budget).equals(value.originTransferContext())
         || value.ownerKind()
             != CanonicalGameplayProtectedIncarnationReceiver.OwnerKind.ORIGIN_OWNER_TRANSFER)
       throw held();

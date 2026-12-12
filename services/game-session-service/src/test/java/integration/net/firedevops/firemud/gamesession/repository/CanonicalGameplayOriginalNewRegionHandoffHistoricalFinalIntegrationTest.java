@@ -55,10 +55,9 @@ class CanonicalGameplayOriginalNewRegionHandoffHistoricalFinalIntegrationTest
       assertThat(intent.state().name()).isEqualTo("ACQUISITION_INTENT");
       assertThat(barrier.readFinalObservation(intent.operationId())).isEmpty();
       assertThat(intent.cohortRows())
-          .filteredOn(
-              row ->
-                  row.kind() == CanonicalGameplayAccountAdmissionFenceIntent.CohortKind.TRANSITION
-                      && row.sourceKey().equals(fixture.transitionId().toString()))
+          .filteredOn(row ->
+              row.kind() == CanonicalGameplayAccountAdmissionFenceIntent.CohortKind.TRANSITION
+                  && row.sourceKey().equals(fixture.transitionId().toString()))
           .hasSize(1);
       String frozenSql = sqlImage();
       var beforeFinal = physicalImage();
@@ -82,11 +81,10 @@ class CanonicalGameplayOriginalNewRegionHandoffHistoricalFinalIntegrationTest
         assertThatThrownBy(() -> inventory.commitOriginalNewFinalAdmission(actual))
             .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
             .hasMessage("Account-fence acquisition intent blocks a new binding transition");
-        assertThatThrownBy(
-                () ->
-                    capacityOwner()
-                        .retainCommittedBeforeCleanup(
-                            controlledCapacity.request(), controlledCapacity.reservation()))
+        assertThatThrownBy(() ->
+                capacityOwner()
+                    .retainCommittedBeforeCleanup(
+                        controlledCapacity.request(), controlledCapacity.reservation()))
             .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class);
         assertThatThrownBy(
                 () -> reader().readActualOriginalFinalAdmission(credential.selector(), "test"))
@@ -326,11 +324,10 @@ class CanonicalGameplayOriginalNewRegionHandoffHistoricalFinalIntegrationTest
       assertThat(transition.get("status", String.class)).isEqualTo("PROVISIONAL");
       assertThat(transition.get("original_new_final_session_sha256", String.class)).isNull();
       var frozenSql = sqlImage();
-      assertThatThrownBy(
-              () ->
-                  capacityOwner()
-                      .retainCommittedBeforeCleanup(
-                          controlledCapacity.request(), controlledCapacity.reservation()))
+      assertThatThrownBy(() ->
+              capacityOwner()
+                  .retainCommittedBeforeCleanup(
+                      controlledCapacity.request(), controlledCapacity.reservation()))
           .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class);
       assertThat(recreated.beginFenceIntent(accountId, fenceRequest).cohortDigest())
           .isEqualTo(intent.cohortDigest());

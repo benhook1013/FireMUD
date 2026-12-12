@@ -1313,11 +1313,7 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
         new CanonicalGameplayIssuerBindingLocalOperationRepository(dsl, issuerSource)
             .beginOrResumeOrdinaryNew(
                 new CanonicalGameplayIssuerBindingLocalOperation.Request(
-                    requestId,
-                    transitionId,
-                    other,
-                    null,
-                    null));
+                    requestId, transitionId, other, null, null));
     otherOperations.put(seed, operation);
     return operation.operationId();
   }

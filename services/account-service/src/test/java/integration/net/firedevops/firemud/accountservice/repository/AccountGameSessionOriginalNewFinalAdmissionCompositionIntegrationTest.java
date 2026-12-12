@@ -198,10 +198,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           .isInstanceOf(StatusRuntimeException.class);
       assertThat(session.gs.originPhysicalImage()).isEqualTo(physical);
       assertThat(session.gs.physicalSession()).containsExactly(candidate);
-      assertThatThrownBy(
-              () ->
-                  session.capacityRead.readExact(
-                      session.capacityRequest, reservation, CLOCK.instant().plusSeconds(5)))
+      assertThatThrownBy(() ->
+              session.capacityRead.readExact(
+                  session.capacityRequest, reservation, CLOCK.instant().plusSeconds(5)))
           .isInstanceOf(StatusRuntimeException.class);
       assertThat(
               session
@@ -221,10 +220,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       var clockBehindRedis = Clock.offset(CLOCK, java.time.Duration.ofSeconds(-10));
       long callerDeadline = CLOCK.millis() + 30_000L;
       String accountCapacity = session.capacityImage();
-      assertThatThrownBy(
-              () ->
-                  session.gs.prepareReceivingOrigin(
-                      session.capacityRequest, clockBehindRedis, callerDeadline))
+      assertThatThrownBy(() ->
+              session.gs.prepareReceivingOrigin(
+                  session.capacityRequest, clockBehindRedis, callerDeadline))
           .isInstanceOf(IllegalStateException.class)
           .hasMessage("Exact physical capacity origin custody unavailable");
       String retainedOrigin = session.gs.originSqlImage();
@@ -292,23 +290,21 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       var start = new java.util.concurrent.CountDownLatch(1);
       try (var executor = java.util.concurrent.Executors.newFixedThreadPool(2)) {
         var callback =
-            executor.submit(
-                () -> {
-                  start.await();
-                  try {
-                    session.deliverOriginResolution(denied, permit, CLOCK);
-                    return true;
-                  } catch (StatusRuntimeException refusal) {
-                    return false;
-                  }
-                });
+            executor.submit(() -> {
+              start.await();
+              try {
+                session.deliverOriginResolution(denied, permit, CLOCK);
+                return true;
+              } catch (StatusRuntimeException refusal) {
+                return false;
+              }
+            });
         var movement =
-            executor.submit(
-                () -> {
-                  start.await();
-                  session.gs.handoffReceivingOrigin();
-                  return true;
-                });
+            executor.submit(() -> {
+              start.await();
+              session.gs.handoffReceivingOrigin();
+              return true;
+            });
         start.countDown();
         assertThat(movement.get(10, TimeUnit.SECONDS)).isTrue();
         boolean received = callback.get(10, TimeUnit.SECONDS);
@@ -393,15 +389,14 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           .containsEntry("pttl", "-1");
       assertThat(session.gs.finalReadCalls()).isZero();
       var physical = session.gs.originPhysicalImage();
-      assertThatThrownBy(
-              () ->
-                  session.gs.complete(
-                      session.client,
-                      session.jwks,
-                      session.jwt,
-                      CLOCK.millis() + 5000,
-                      session.capacityClient,
-                      session.capacityRequest))
+      assertThatThrownBy(() ->
+              session.gs.complete(
+                  session.client,
+                  session.jwks,
+                  session.jwt,
+                  CLOCK.millis() + 5000,
+                  session.capacityClient,
+                  session.capacityRequest))
           .isInstanceOf(RuntimeException.class);
       assertThat(session.gs.originPhysicalImage()).isEqualTo(physical);
       assertThat(
@@ -538,13 +533,12 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       session.enableOriginReceiving();
       var request = session.prepareReceivingOriginWithRetainedQuotaDenial();
       var denied = session.capacityOwner.resolveOrigin(request, GS, true);
-      session.gs.handoffReceivingOriginAfterLostConfirmation(
-          () -> {
-            var permit = session.beginOriginObservation(request, CLOCK);
-            session.deliverOriginResolution(denied, permit, CLOCK);
-            assertThat(session.gs.originPhysicalImage()).containsEntry("state", "DENIED");
-            return null;
-          });
+      session.gs.handoffReceivingOriginAfterLostConfirmation(() -> {
+        var permit = session.beginOriginObservation(request, CLOCK);
+        session.deliverOriginResolution(denied, permit, CLOCK);
+        assertThat(session.gs.originPhysicalImage()).containsEntry("state", "DENIED");
+        return null;
+      });
       assertThat(session.gs.originBudgetImage()).containsEntry("state", "DENIED");
       assertThat(session.gs.originPhysicalImage()).containsEntry("state", "DENIED");
     }
@@ -2850,10 +2844,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     }
 
     private void provisionOriginRefusalBudget(int maximumActiveRecords) {
-      serializable.executeWithoutResult(
-          status ->
-              new AccountCapacityRefusalBudgetRepository(dsl)
-                  .provision(capacityRequest.identity().tenantId(), maximumActiveRecords));
+      serializable.executeWithoutResult(status ->
+          new AccountCapacityRefusalBudgetRepository(dsl)
+              .provision(capacityRequest.identity().tenantId(), maximumActiveRecords));
     }
 
     private net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation.Permit
@@ -2880,10 +2873,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           pki.keyManagerFactory(pki.identity("gs")),
           pki.trustManagerFactory(),
           pki.keyManagerFactory(pki.identity("account-client")),
-          net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest.preimage(
-              request),
-          headers ->
-              receiver.beginObservation(request, clock.instant().plusSeconds(5), headers));
+          net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest.preimage(request),
+          headers -> receiver.beginObservation(request, clock.instant().plusSeconds(5), headers));
     }
 
     private void deliverOriginResolution(
@@ -3024,7 +3015,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         capacityRead =
             new net.firedevops.firemud.accountservice.client
                 .AccountOriginalNewCapacityExecutionReadClient(
-                    endpoints, accountTls, new GrpcChannelFactory(), "test", CLOCK);
+                endpoints, accountTls, new GrpcChannelFactory(), "test", CLOCK);
         capacityRead.init();
       } catch (Exception | Error failure) {
         try {
