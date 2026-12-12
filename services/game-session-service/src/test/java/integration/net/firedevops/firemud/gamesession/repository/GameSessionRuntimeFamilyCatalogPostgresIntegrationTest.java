@@ -1956,6 +1956,14 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           ref.bytes());
       CanonicalGameplayBindingRuntimeTestFixtures.markProvisional(
           dsl, target, ref.bytes(), requestId);
+      assertThat(
+              dsl.execute(
+                  "UPDATE game_session_canonical_gameplay_binding_inventory"
+                      + " SET lifecycle = 'PROVISIONAL' WHERE binding_ref = ? AND transition_id = ?"
+                      + " AND lifecycle = 'CANDIDATE_PREPARED' AND inventory_revision = 1",
+                  ref.bytes(),
+                  transitionId))
+          .isOne();
       dsl.execute(
           """
           UPDATE game_session_canonical_binding_transition
