@@ -562,7 +562,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       session.enableOriginReceiving();
       var request = session.capacityRequest;
       session.gs.prepareReceivingOrigin(request);
-      var reservation = session.capacityClient.commit(request, CLOCK.millis() + 5000);
+      // GS records that its Account send may have happened before Account commits.
+      var reservation = session.gs.commitWithReceivingOrigin(session.capacityClient, request);
       assertThat(reservation.state()).isEqualTo(TenantCapacityAdmission.State.RESERVED);
       var original = session.beginOriginObservation(CLOCK);
       var resolution = session.capacityOwner.resolveOrigin(request, GS, false);
