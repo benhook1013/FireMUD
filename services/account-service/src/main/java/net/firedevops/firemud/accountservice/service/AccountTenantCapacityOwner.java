@@ -407,10 +407,11 @@ public final class AccountTenantCapacityOwner {
   private record CommitDecision(Result reservation, Refusal denial) {}
 
   /**
-   * Bounded private recovery entrypoint, not registered as an RPC. A lookup does not mutate.
-   * Explicit retirement is a durable Account refusal, not an inference from a missing reply. The
-   * caller must independently own an OPEN Game Session origin; this result never grants dispatch
-   * permission, capacity release, rearm, or negative execution evidence.
+   * Bounded private lookup of an exact retained outcome, not registered as an RPC. This does not
+   * retire an attempt or create a refusal: without a retained reservation or refusal, the result is
+   * UNKNOWN. The retirement flag only requires the initial rearm fence on that missing-outcome path.
+   * Caller-owned Game Session custody is separate; this result never grants dispatch permission,
+   * capacity release, rearm, or negative execution evidence.
    */
   public AccountCapacityOriginResolution resolveOrigin(
       Request request, String authenticatedCaller, boolean retireIfUnaccepted) {

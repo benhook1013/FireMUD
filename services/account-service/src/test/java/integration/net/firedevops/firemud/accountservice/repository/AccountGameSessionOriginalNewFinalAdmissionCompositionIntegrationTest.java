@@ -683,7 +683,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       String durable = session.durableImage();
       byte[] physical = session.gs.physicalSession();
       session.restartAccount();
+      int commitsBeforeReplay = session.capacityCommitRpcCalls.get();
       assertThat(session.complete()).isEqualTo(first);
+      assertThat(session.capacityCommitRpcCalls).hasValue(commitsBeforeReplay);
       int confirmedReads = session.gs.finalReadCalls();
       session.gs.useOrdinaryFinalAdmission();
       assertThatThrownBy(session::complete)
