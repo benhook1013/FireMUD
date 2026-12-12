@@ -3,6 +3,7 @@ package integration.net.firedevops.firemud.gamesession.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.file.Path;
@@ -11,6 +12,7 @@ import java.security.NoSuchAlgorithmException;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.time.OffsetDateTime;
+import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -57,22 +59,22 @@ import net.firedevops.firemud.gamesession.repository.GameSessionPrivateFreshTarg
 import net.firedevops.firemud.gamesession.repository.GameSessionPrivatePreparationProtectionRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionPrivateWorldPreparationBuildReader;
 import net.firedevops.firemud.gamesession.repository.GameSessionPrivateWorldPreparationSourceReader;
-import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
-import net.firedevops.firemud.test.TestContainerImages;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.ConnectionSettings;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.Database;
 import org.awaitility.Awaitility;
 import org.jooq.DSLContext;
 import org.jooq.Field;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
-import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
-import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -91,16 +93,25 @@ class GameSessionInitialPlaytestLifecyclePostgresIntegrationTest {
   private static final String TABLE = "game_session_initial_playtest_preparations";
   private static final String REVISION_HISTORY = "game_session_private_catalog_revision_history";
   private static final String REVISION_HEAD = "game_session_current_private_catalog_revisions";
+  private static final String MIGRATIONS =
+      "filesystem:" + Path.of("src/main/resources/db/migration").toAbsolutePath().normalize();
+  private static final String CURRENT_SCHEMA = "initial_playtest_current";
+  private static final ForkPostgresDatabaseTemplate CURRENT_DATABASES =
+      new ForkPostgresDatabaseTemplate(connection ->
+          CanonicalGameplayIssuerTestFixtures.migrateSchema(
+              dataSource(connection, CURRENT_SCHEMA), CURRENT_SCHEMA, MIGRATIONS, null));
   private static final tools.jackson.databind.ObjectMapper POLICY_JSON =
       JsonMapper.builder().build();
 
-  @Container
-  static PostgreSQLContainer<?> postgres =
-      new PostgreSQLContainer<>(TestContainerImages.postgres());
+  private final List<Database> currentDatabases = new ArrayList<>();
 
-  @BeforeAll
-  static void awaitPostgresReady() {
-    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(postgres);
+  @AfterEach
+  void closeCurrentDatabases() {
+    try {
+      assertAll(currentDatabases.reversed().stream().<Executable>map(database -> database::close));
+    } finally {
+      currentDatabases.clear();
+    }
   }
 
   @Test
@@ -2990,22 +3001,10 @@ class GameSessionInitialPlaytestLifecyclePostgresIntegrationTest {
   }
 
   private Context context(boolean withSource, List<RealmEntryPolicy> privatePolicies) {
-    return context(withSource, privatePolicies, null);
-  }
-
-  private Context context(
-      boolean withSource, List<RealmEntryPolicy> privatePolicies, String targetVersion) {
-    String schema = "initial_playtest_" + UUID.randomUUID().toString().replace("-", "");
-    DriverManagerDataSource dataSource = new DriverManagerDataSource();
-    dataSource.setUrl(postgres.getJdbcUrl());
-    dataSource.setUsername(postgres.getUsername());
-    dataSource.setPassword(postgres.getPassword());
-    dataSource.setSchema(schema);
-    CanonicalGameplayIssuerTestFixtures.migrateSchema(
-        dataSource,
-        schema,
-        "filesystem:" + Path.of("src/main/resources/db/migration").toAbsolutePath().normalize(),
-        targetVersion);
+    Database database = CURRENT_DATABASES.checkout();
+    currentDatabases.add(database);
+    String schema = CURRENT_SCHEMA;
+    DriverManagerDataSource dataSource = dataSource(database.connectionSettings(), schema);
     DSLContext dsl =
         DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
     var transactionManager = new DataSourceTransactionManager(dataSource);
@@ -3115,6 +3114,15 @@ class GameSessionInitialPlaytestLifecyclePostgresIntegrationTest {
         catalogs,
         catalog,
         published);
+  }
+
+  private static DriverManagerDataSource dataSource(ConnectionSettings connection, String schema) {
+    var dataSource = new DriverManagerDataSource();
+    dataSource.setUrl(connection.url());
+    dataSource.setUsername(connection.username());
+    dataSource.setPassword(connection.password());
+    dataSource.setSchema(schema);
+    return dataSource;
   }
 
   private static RealmEntryPolicy privatePolicy(

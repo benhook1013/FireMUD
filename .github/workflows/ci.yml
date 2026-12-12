@@ -792,7 +792,7 @@ jobs:
         run: python3 dev-tools/observability/check-metrics-cardinality.py
 
   flyway-migration-sanity-checks:
-    name: Flyway Migration Sanity Checks
+    name: Flyway and gRPC Sanity Checks
     needs: [changes]
     runs-on: ubuntu-latest
     if: ${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.lightweight_only != 'true' }}
@@ -804,27 +804,6 @@ jobs:
 
       - name: ⬇️ Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Fetch exact Flyway parent
-        env:
-          FLYWAY_BASE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.flyway_base_sha || github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-          FLYWAY_EVENT_NAME: ${{ github.event_name }}
-        run: |
-          if [[ "$FLYWAY_BASE_SHA" == "0000000000000000000000000000000000000000" && "$FLYWAY_EVENT_NAME" != "workflow_dispatch" ]]; then
-            exit 0
-          fi
-          if [[ ! "$FLYWAY_BASE_SHA" =~ ^[[:xdigit:]]{40}$ || "$FLYWAY_BASE_SHA" == "0000000000000000000000000000000000000000" ]]; then
-            echo "Flyway parent requires a full nonzero immutable 40-character SHA" >&2
-            exit 1
-          fi
-          if ! git cat-file -e "${FLYWAY_BASE_SHA}^{commit}" 2>/dev/null; then
-            git fetch --no-tags --depth=1 origin "$FLYWAY_BASE_SHA"
-          fi
-          resolved_sha="$(git rev-parse --verify "${FLYWAY_BASE_SHA}^{commit}")"
-          if [[ "${resolved_sha,,}" != "${FLYWAY_BASE_SHA,,}" ]]; then
-            echo "Flyway base SHA did not resolve to the requested commit" >&2
-            exit 1
-          fi
 
       - name: ⚙️ Set Up Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
@@ -849,57 +828,39 @@ jobs:
           cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/develop' }}
 
       - name: Set up Python for Flyway validation and Gradle recovery
+        id: sanity-python
         uses: ./.github/actions/setup-python
         with:
           requirements: yaml
+
+      - name: Fetch exact Flyway parent
+        env:
+          FLYWAY_BASE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.flyway_base_sha || github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          FLYWAY_EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [[ "$FLYWAY_BASE_SHA" == "0000000000000000000000000000000000000000" && "$FLYWAY_EVENT_NAME" != "workflow_dispatch" ]]; then
+            exit 0
+          fi
+          if [[ ! "$FLYWAY_BASE_SHA" =~ ^[[:xdigit:]]{40}$ || "$FLYWAY_BASE_SHA" == "0000000000000000000000000000000000000000" ]]; then
+            echo "Flyway parent requires a full nonzero immutable 40-character SHA" >&2
+            exit 1
+          fi
+          if ! git cat-file -e "${FLYWAY_BASE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$FLYWAY_BASE_SHA"
+          fi
+          resolved_sha="$(git rev-parse --verify "${FLYWAY_BASE_SHA}^{commit}")"
+          if [[ "${resolved_sha,,}" != "${FLYWAY_BASE_SHA,,}" ]]; then
+            echo "Flyway base SHA did not resolve to the requested commit" >&2
+            exit 1
+          fi
 
       - name: 🧪 Check Flyway Migration Versions
         env:
           FIREMUD_FLYWAY_BASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.flyway_base_sha || github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: bash ./dev-tools/validation/run-gradle-with-dependency-recovery.sh --runner ./gradlew -- checkFlywayVersions
 
-  grpc-transport-config-sanity-checks:
-    name: gRPC Transport Configuration Sanity Checks
-    needs: [changes]
-    runs-on: ubuntu-latest
-    if: ${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.lightweight_only != 'true' }}
-    steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
-        with:
-          egress-policy: audit
-
-      - name: ⬇️ Checkout Code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: ⚙️ Set Up Java
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
-        with:
-          distribution: 'temurin'
-          java-version: '25'
-
-      - name: ⚙️ Set Up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version-file: '.node-version'
-
-      - name: Restore Gradle dependencies
-        uses: ./.github/actions/gradle-dependency-cache
-
-      - name: ⚙️ Set Up Gradle
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
-        with:
-          build-scan-publish: true
-          build-scan-terms-of-use-url: 'https://gradle.com/help/legal-terms-of-use'
-          build-scan-terms-of-use-agree: 'yes'
-          cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/develop' }}
-
-      - name: Set up Python for Gradle recovery
-        uses: ./.github/actions/setup-python
-        with:
-          requirements: none
-
       - name: 🧪 Check gRPC Transport Configuration
+        if: ${{ !cancelled() && steps.sanity-python.outcome == 'success' }}
         run: bash ./dev-tools/validation/run-gradle-with-dependency-recovery.sh --runner ./gradlew -- checkGrpcTransportConfig checkGrpcPublicMethods
 
   workflow-lint:
@@ -933,33 +894,8 @@ jobs:
           go install "github.com/rhysd/actionlint/cmd/actionlint@v${ACTIONLINT_VERSION}"
           "$(go env GOPATH)/bin/actionlint" -config-file .github/actionlint.yaml
 
-  helm-lint:
-    name: Helm Chart Lint
-    needs: [changes]
-    runs-on: ubuntu-latest
-    if: ${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.lightweight_only != 'true' }}
-    steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
-        with:
-          egress-policy: audit
-
-      - name: ⬇️ Checkout Code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Set up Helm
-        uses: ./.github/actions/setup-helm
-
-      - name: Set up canonical Python dependencies
-        uses: ./.github/actions/setup-python
-        with:
-          requirements: yaml
-
-      - name: 🧪 Lint tracked Helm charts
-        run: bash ./dev-tools/validation/validate-helm.sh lint
-
   helm-render-validation:
-    name: Helm Render Validation
+    name: Helm Chart and Render Validation
     needs: [changes]
     runs-on: ubuntu-latest
     if: ${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.lightweight_only != 'true' }}
@@ -976,6 +912,7 @@ jobs:
         uses: ./.github/actions/setup-helm
 
       - name: Set up canonical Python dependencies
+        id: helm-python
         uses: ./.github/actions/setup-python
         with:
           requirements: yaml
@@ -1001,6 +938,10 @@ jobs:
 
       - name: 🧪 Validate hosted Telnet TLS contract
         run: bash ./dev-tools/tests/hosted-telnet-tls-contract.sh
+
+      - name: 🧪 Lint tracked Helm charts
+        if: ${{ !cancelled() && steps.helm-python.outcome == 'success' }}
+        run: bash ./dev-tools/validation/validate-helm.sh lint
 
   helm-transaction-proof:
     name: Helm Transaction Proof
@@ -1523,7 +1464,7 @@ jobs:
       WORLD_MODULE_AFFECTED: ${{ contains(fromJSON(needs.changes.outputs.affected_modules || '[]'), 'world-management-service') }}
       GAME_SESSION_COVERAGE_AGGREGATE: ${{ needs.game-session-coverage-aggregate.result }}
       WORLD_COVERAGE_AGGREGATE: ${{ needs.world-coverage-aggregate.result }}
-    needs: [changes, postgres-runtime-upgrade-proof, buf-check, docker-lint, shellcheck, python-script-validation, dev-tool-contract-checks, dev-tool-validation-contracts, dev-tools-readme-contract, yaml-lint, metrics-cardinality-check, flyway-migration-sanity-checks, grpc-transport-config-sanity-checks, workflow-lint, helm-lint, helm-render-validation, helm-transaction-proof, docs-check, frontend-checks, build-and-test, build-and-test-account, build-and-test-game-session, build-and-test-world, account-coverage-aggregate, game-session-coverage-aggregate, world-coverage-aggregate]
+    needs: [changes, postgres-runtime-upgrade-proof, buf-check, docker-lint, shellcheck, python-script-validation, dev-tool-contract-checks, dev-tool-validation-contracts, dev-tools-readme-contract, yaml-lint, metrics-cardinality-check, flyway-migration-sanity-checks, workflow-lint, helm-render-validation, helm-transaction-proof, docs-check, frontend-checks, build-and-test, build-and-test-account, build-and-test-game-session, build-and-test-world, account-coverage-aggregate, game-session-coverage-aggregate, world-coverage-aggregate]
     if: ${{ always() }}
     steps:
       - name: Harden runner
@@ -1532,6 +1473,12 @@ jobs:
           egress-policy: audit
 
       - name: Declare dev tool contract split
+        run: ':'
+
+      - name: Declare combined Helm validation
+        run: ':'
+
+      - name: Declare combined Flyway and gRPC validation
         run: ':'
 
       - name: Check out required-gate action
@@ -1616,10 +1563,8 @@ jobs:
           DEV_TOOLS_README_CONTRACT: ${{ needs.dev-tools-readme-contract.result }}
           YAML_LINT: ${{ needs.yaml-lint.result }}
           METRICS_CARDINALITY_CHECK: ${{ needs.metrics-cardinality-check.result }}
-          FLYWAY_MIGRATION_SANITY_CHECKS: ${{ needs.flyway-migration-sanity-checks.result }}
-          GRPC_TRANSPORT_CONFIG_SANITY_CHECKS: ${{ needs.grpc-transport-config-sanity-checks.result }}
+          FLYWAY_GRPC_SANITY_CHECKS: ${{ needs.flyway-migration-sanity-checks.result }}
           WORKFLOW_LINT: ${{ needs.workflow-lint.result }}
-          HELM_LINT: ${{ needs.helm-lint.result }}
           HELM_RENDER_VALIDATION: ${{ needs.helm-render-validation.result }}
           HELM_TRANSACTION_PROOF: ${{ needs.helm-transaction-proof.result }}
           DOCS_CHECK: ${{ needs.docs-check.result }}
@@ -1658,11 +1603,9 @@ jobs:
             "Dev Tool Validation Contracts:$DEV_TOOL_VALIDATION_CONTRACTS" \
             "YAML Lint:$YAML_LINT" \
             "Metrics Cardinality Policy Check:$METRICS_CARDINALITY_CHECK" \
-            "Flyway Migration Sanity Checks:$FLYWAY_MIGRATION_SANITY_CHECKS" \
-            "gRPC Transport Configuration Sanity Checks:$GRPC_TRANSPORT_CONFIG_SANITY_CHECKS" \
+            "Flyway and gRPC Sanity Checks:$FLYWAY_GRPC_SANITY_CHECKS" \
             "GitHub Workflow Lint:$WORKFLOW_LINT" \
-            "Helm Chart Lint:$HELM_LINT" \
-            "Helm Render Validation:$HELM_RENDER_VALIDATION" \
+            "Helm Chart and Render Validation:$HELM_RENDER_VALIDATION" \
             "Helm Transaction Proof:$HELM_TRANSACTION_PROOF"
           do
             name="${check%%:*}"

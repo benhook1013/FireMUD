@@ -2,6 +2,7 @@ package integration.net.firedevops.firemud.gamedesign.publication;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 import io.grpc.Context;
 import io.grpc.ForwardingServerCall;
@@ -93,6 +94,9 @@ import net.firedevops.firemud.gamedesign.service.impl.PublishedWorldSelectorFixt
 import net.firedevops.firemud.gamedesign.service.impl.VersionAssetArtifactServiceImpl;
 import net.firedevops.firemud.gamedesign.service.impl.VersionAssetExportCandidateServiceImpl;
 import net.firedevops.firemud.gamedesign.v1.ReadGameDesignPublicationTerminalResponse;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.ConnectionSettings;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.Database;
 import net.firedevops.firemud.test.TestContainerImages;
 import net.firedevops.firemud.test.TlsTestSupport;
 import net.firedevops.firemud.worldmanagement.tenant.WorldPublicationTerminal;
@@ -116,7 +120,9 @@ import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -135,11 +141,27 @@ import tools.jackson.databind.ObjectMapper;
 /** Actual GD owner DB guard proof; every upstream creator/source/freeze input is ISOLATED. */
 @Testcontainers(disabledWithoutDocker = true)
 class GameDesignPublicationOperationPostgresIntegrationTest {
+  private static final String CURRENT_SCHEMA = "gd_pub_op_current";
+  private static final ForkPostgresDatabaseTemplate CURRENT_DATABASES =
+      new ForkPostgresDatabaseTemplate(
+          connection -> migrate(dataSource(connection, CURRENT_SCHEMA), CURRENT_SCHEMA, null));
+
   @Container
   static PostgreSQLContainer<?> postgres =
       new PostgreSQLContainer<>(TestContainerImages.postgres());
 
   private static final AtomicLong TEST_CERTIFICATE_SERIAL = new AtomicLong(1);
+
+  private final List<Database> currentDatabases = new ArrayList<>();
+
+  @AfterEach
+  void closeCurrentDatabases() {
+    try {
+      assertAll(currentDatabases.reversed().stream().<Executable>map(database -> database::close));
+    } finally {
+      currentDatabases.clear();
+    }
+  }
 
   /**
    * Genuine GD SQL result and physical workload identity; upstream creator/export/freeze remain
@@ -1985,35 +2007,54 @@ class GameDesignPublicationOperationPostgresIntegrationTest {
   }
 
   private Fixture fixture() throws Exception {
-    return fixture(null, false, true);
+    var database = CURRENT_DATABASES.checkout();
+    currentDatabases.add(database);
+    return fixture(
+        CURRENT_SCHEMA,
+        dataSource(database.connectionSettings(), CURRENT_SCHEMA),
+        null,
+        false,
+        true);
   }
 
   private Fixture historicalFixture(String migrationTarget) throws Exception {
-    return fixture(migrationTarget, true, true);
+    return historicalFixture(migrationTarget, true);
   }
 
   /** This profile proves retained operation history without seeding unrelated old asset rows. */
   private Fixture historicalOperationOnlyFixture(String migrationTarget) throws Exception {
-    return fixture(migrationTarget, true, false);
+    return historicalFixture(migrationTarget, false);
   }
 
-  private Fixture fixture(
-      String migrationTarget, boolean historicalV1, boolean includeAssetCandidate)
+  private Fixture historicalFixture(String migrationTarget, boolean includeAssetCandidate)
       throws Exception {
-    if (historicalV1 && !List.of("50.6", "50.7").contains(migrationTarget)) {
+    if (!List.of("50.6", "50.7").contains(migrationTarget)) {
       throw new IllegalArgumentException("Historical operation fixture must target pre-V56 schema");
     }
     String schema = "gd_pub_op_" + UUID.randomUUID().toString().replace("-", "");
-    var source =
-        new DriverManagerDataSource(
+    var connection =
+        new ConnectionSettings(
             postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+    var source = dataSource(connection, schema);
+    migrate(source, schema, migrationTarget);
+    return fixture(schema, source, migrationTarget, true, includeAssetCandidate);
+  }
+
+  private static DriverManagerDataSource dataSource(ConnectionSettings connection, String schema) {
+    var source =
+        new DriverManagerDataSource(connection.url(), connection.username(), connection.password());
     source.setSchema(schema);
+    return source;
+  }
+
+  private static void migrate(
+      DriverManagerDataSource source, String schema, String migrationTarget) {
     var flyway =
         Flyway.configure()
             .dataSource(source)
             .schemas(schema)
             .defaultSchema(schema)
-            .placeholders(java.util.Map.of("serviceSchema", schema))
+            .placeholders(Map.of("serviceSchema", schema))
             .locations(
                 "filesystem:"
                     + Path.of("src/main/resources/db/migration").toAbsolutePath().normalize())
@@ -2022,6 +2063,15 @@ class GameDesignPublicationOperationPostgresIntegrationTest {
       flyway.target(migrationTarget);
     }
     flyway.load().migrate();
+  }
+
+  private Fixture fixture(
+      String schema,
+      DriverManagerDataSource source,
+      String migrationTarget,
+      boolean historicalV1,
+      boolean includeAssetCandidate)
+      throws Exception {
     var transactions = new DataSourceTransactionManager(source);
     var write = new TransactionTemplate(transactions);
     write.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
@@ -2151,18 +2201,7 @@ class GameDesignPublicationOperationPostgresIntegrationTest {
         operation,
         readCandidate,
         historicalV1,
-        () ->
-            Flyway.configure()
-                .dataSource(source)
-                .schemas(schema)
-                .defaultSchema(schema)
-                .placeholders(java.util.Map.of("serviceSchema", schema))
-                .locations(
-                    "filesystem:"
-                        + Path.of("src/main/resources/db/migration").toAbsolutePath().normalize())
-                .table("flyway_schema_history_game_design_service")
-                .load()
-                .migrate());
+        () -> migrate(source, schema, null));
   }
 
   private FrozenAssetExportCandidate candidate(

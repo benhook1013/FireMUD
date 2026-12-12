@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamedesign.draft;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 import java.io.ByteArrayOutputStream;
 import java.math.BigDecimal;
@@ -11,6 +12,7 @@ import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -53,13 +55,18 @@ import net.firedevops.firemud.gamedesign.repository.GameRepository;
 import net.firedevops.firemud.gamedesign.repository.PublishAttemptRepository;
 import net.firedevops.firemud.gamedesign.repository.VersionRepository;
 import net.firedevops.firemud.gamedesign.service.PublishGateFailureException;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.ConnectionSettings;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.Database;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.MigrationVersion;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.postgresql.util.PSQLException;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -73,9 +80,25 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 /** Real local source writers and coordinator SQL; publication Account and World remain isolated. */
 @Testcontainers(disabledWithoutDocker = true)
 class GameDesignSourcePostgresIntegrationTest {
+  private static final String CURRENT_SCHEMA = "gd_combined_current";
+  private static final ForkPostgresDatabaseTemplate CURRENT_DATABASES =
+      new ForkPostgresDatabaseTemplate(
+          connection -> migrate(dataSource(connection, CURRENT_SCHEMA), CURRENT_SCHEMA, null));
+
   @Container
   static final PostgreSQLContainer<?> POSTGRES =
       new PostgreSQLContainer<>(TestContainerImages.postgres());
+
+  private final List<Database> currentDatabases = new ArrayList<>();
+
+  @AfterEach
+  void closeCurrentDatabases() {
+    try {
+      assertAll(currentDatabases.reversed().stream().<Executable>map(database -> database::close));
+    } finally {
+      currentDatabases.clear();
+    }
+  }
 
   @Test
   void exactReviewedClaimReplayPreservesAllRetainedRowsAndChangedInputCannotRewriteThem() {
@@ -297,7 +320,7 @@ class GameDesignSourcePostgresIntegrationTest {
     assertFirstReferenceRejectsStaleUpdate(true, true);
   }
 
-  private static void assertFirstReferenceRejectsStaleUpdate(boolean branding, boolean metadata)
+  private void assertFirstReferenceRejectsStaleUpdate(boolean branding, boolean metadata)
       throws Exception {
     Fixture fixture = fixture();
     byte[] bytes = {0, 1, (byte) 0xff};
@@ -316,9 +339,7 @@ class GameDesignSourcePostgresIntegrationTest {
         .isEqualTo(1);
     String history =
         branding ? "game_design_branding_source_revision" : "game_design_asset_source_revision";
-    try (Connection stale =
-        DriverManager.getConnection(
-            POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
+    try (Connection stale = fixture.openConnection()) {
       stale.setSchema(fixture.schema());
       stale.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
       stale.setAutoCommit(false);
@@ -1331,7 +1352,7 @@ class GameDesignSourcePostgresIntegrationTest {
 
   @Test
   void preGameplayTerminalCaptureStaysUnknownAndCannotBeExtendedAfterV1032() throws Exception {
-    Fixture fixture = fixture("1031");
+    Fixture fixture = historicalFixture("1031");
     var authored =
         binding(
             fixture.target(),
@@ -1401,23 +1422,7 @@ class GameDesignSourcePostgresIntegrationTest {
     var templateConfigBefore =
         retainedCapture(fixture, "game_design_template_config_source_capture");
 
-    var migrationDataSource =
-        new DriverManagerDataSource(
-            POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-    migrationDataSource.setSchema(fixture.schema());
-    Flyway.configure()
-        .dataSource(migrationDataSource)
-        .schemas(fixture.schema())
-        .defaultSchema(fixture.schema())
-        .placeholders(Map.of("serviceSchema", fixture.schema()))
-        .locations(
-            "filesystem:"
-                + java.nio.file.Path.of("src/main/resources/db/migration")
-                    .toAbsolutePath()
-                    .normalize())
-        .table("flyway_schema_history_game_design_service")
-        .load()
-        .migrate();
+    migrate(fixture.dataSource(), fixture.schema(), null);
 
     var operationAfter =
         Objects.requireNonNull(
@@ -1963,9 +1968,7 @@ class GameDesignSourcePostgresIntegrationTest {
   }
 
   private Connection storageConnection(Fixture local, int isolation) throws SQLException {
-    var connection =
-        DriverManager.getConnection(
-            POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+    var connection = local.openConnection();
     connection.setSchema(local.schema());
     connection.setTransactionIsolation(isolation);
     connection.setAutoCommit(false);
@@ -2100,16 +2103,31 @@ class GameDesignSourcePostgresIntegrationTest {
         selected.canonicalJson());
   }
 
-  private static Fixture fixture() {
-    return fixture(null);
+  private Fixture fixture() {
+    var database = CURRENT_DATABASES.checkout();
+    currentDatabases.add(database);
+    return fixture(CURRENT_SCHEMA, dataSource(database.connectionSettings(), CURRENT_SCHEMA));
   }
 
-  private static Fixture fixture(String migrationTarget) {
+  private static Fixture historicalFixture(String migrationTarget) {
     String schema = "gd_combined_" + UUID.randomUUID().toString().replace("-", "");
-    var dataSource =
-        new DriverManagerDataSource(
+    var connection =
+        new ConnectionSettings(
             POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+    var dataSource = dataSource(connection, schema);
+    migrate(dataSource, schema, migrationTarget);
+    return fixture(schema, dataSource);
+  }
+
+  private static DriverManagerDataSource dataSource(ConnectionSettings connection, String schema) {
+    var dataSource =
+        new DriverManagerDataSource(connection.url(), connection.username(), connection.password());
     dataSource.setSchema(schema);
+    return dataSource;
+  }
+
+  private static void migrate(
+      DriverManagerDataSource dataSource, String schema, String migrationTarget) {
     var migration =
         Flyway.configure()
             .dataSource(dataSource)
@@ -2124,6 +2142,9 @@ class GameDesignSourcePostgresIntegrationTest {
             .table("flyway_schema_history_game_design_service");
     if (migrationTarget != null) migration.target(MigrationVersion.fromVersion(migrationTarget));
     migration.load().migrate();
+  }
+
+  private static Fixture fixture(String schema, DriverManagerDataSource dataSource) {
     var write = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
     write.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
     var dsl = DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
@@ -2150,6 +2171,7 @@ class GameDesignSourcePostgresIntegrationTest {
         });
     return new Fixture(
         schema,
+        dataSource,
         dsl,
         write,
         target,
@@ -2159,11 +2181,17 @@ class GameDesignSourcePostgresIntegrationTest {
 
   private record Fixture(
       String schema,
+      DriverManagerDataSource dataSource,
       DSLContext dsl,
       TransactionTemplate write,
       TargetProof target,
       GameDesignSourceRepository sources,
       DraftCommitCoordinatorRepository coordinator) {
+    Connection openConnection() throws SQLException {
+      return DriverManager.getConnection(
+          dataSource.getUrl(), dataSource.getUsername(), dataSource.getPassword());
+    }
+
     <T> T tx(Supplier<T> work) {
       return write.execute(status -> work.get());
     }
