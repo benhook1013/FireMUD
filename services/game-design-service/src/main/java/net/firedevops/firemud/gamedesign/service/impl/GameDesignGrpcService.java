@@ -848,10 +848,21 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
       if (gameRepository == null) {
         throw new IllegalStateException("Game Design tenant identity is unavailable");
       }
+      java.util.Optional<net.firedevops.firemud.gamedesign.repository.GameTenantIdentity> resolved;
+      try {
+        resolved = gameRepository.findRuntimeTenantIdentityByTenantKey(request.getTenantId());
+      } catch (IllegalArgumentException invalidTenant) {
+        throw invalidTenant;
+      } catch (RuntimeException unavailable) {
+        GrpcAppErrors.internal(meterRegistry, logger, "ResolveCanonicalTenant", unavailable);
+        responseObserver.onError(
+            io.grpc.Status.INTERNAL
+                .withDescription("Game Design tenant identity is unavailable")
+                .asRuntimeException());
+        return;
+      }
       var identity =
-          gameRepository
-              .findRuntimeTenantIdentityByTenantKey(request.getTenantId())
-              .orElseThrow(() -> new IllegalArgumentException("Unknown Game Design tenant"));
+          resolved.orElseThrow(() -> new IllegalArgumentException("Unknown Game Design tenant"));
       if (identity.canonicalTenantId() == null) {
         throw new IllegalArgumentException("Game Design tenant has no canonical identity");
       }
