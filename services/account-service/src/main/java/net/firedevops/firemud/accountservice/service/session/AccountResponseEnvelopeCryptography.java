@@ -63,7 +63,7 @@ public final class AccountResponseEnvelopeCryptography {
     validateResponse(exactResponseBytes);
     long expiryMillis = exactEpochMillis(immutableRecoveryExpiry);
     if (!clock.instant().isBefore(immutableRecoveryExpiry)) {
-      throw new IllegalArgumentException("Recovery expiry must be in the future when sealing");
+      throw new ResponseSealExpiredException();
     }
 
     AccountResponseEnvelopeKeyring.KeyEntry active = keyring.readCurrent().activeKey();
@@ -382,6 +382,12 @@ public final class AccountResponseEnvelopeCryptography {
   }
 
   /** Maps only the immutable owner-recorded response horizon to the canonical terminal outcome. */
+  static final class ResponseSealExpiredException extends IllegalArgumentException {
+    private ResponseSealExpiredException() {
+      super("Recovery expiry must be in the future when sealing");
+    }
+  }
+
   public static final class ResponseRecoveryExpiredException extends RuntimeException {
     private ResponseRecoveryExpiredException() {
       super("Account response recovery horizon has expired");

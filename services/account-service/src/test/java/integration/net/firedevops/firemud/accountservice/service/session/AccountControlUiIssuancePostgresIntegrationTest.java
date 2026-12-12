@@ -7,6 +7,9 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.lettuce.core.ClientOptions;
@@ -14,6 +17,7 @@ import io.lettuce.core.ScriptOutputType;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.api.sync.RedisCommands;
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -22,10 +26,16 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAuthority;
+import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository;
 import net.firedevops.firemud.accountservice.entity.Account;
+import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService.CapturedEnvironmentBoundary;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
+import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl.ControlUiPrimaryIdentity;
 import net.firedevops.firemud.accountservice.service.session.AccountCoordinationPinnedConnectionProvider.AcknowledgementRequirements;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceEvidence;
@@ -40,6 +50,7 @@ import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -59,6 +70,42 @@ class AccountControlUiIssuancePostgresIntegrationTest {
   @Container
   static PostgreSQLContainer<?> postgres =
       new PostgreSQLContainer<>(TestContainerImages.postgres());
+
+  @Test
+  void replayLockPreservesTheCallerTimeoutAndRemainsHeldUntilCommit() throws Exception {
+    Context c = context();
+    try (var owner = c.dataSource.getConnection();
+        var observer = c.dataSource.getConnection()) {
+      var source = new SingleConnectionDataSource(owner, true);
+      var dsl = DSL.using(new TransactionAwareDataSourceProxy(source), SQLDialect.POSTGRES);
+      var ownerDsl = DSL.using(owner, SQLDialect.POSTGRES);
+      var observerDsl = DSL.using(observer, SQLDialect.POSTGRES);
+      var operations = new AccountControlUiIssuanceRepository(dsl);
+      var transaction = new TransactionTemplate(new DataSourceTransactionManager(source));
+      transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+      int ownerPid = ownerDsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+      for (String lockTimeout : List.of("0", "100ms", "3s")) {
+        transaction.executeWithoutResult(ignored -> {
+          dsl.fetch("SELECT set_config('lock_timeout', ?, true)", lockTimeout);
+          operations.lockReplayRequest(UUID.randomUUID());
+          assertThat(dsl.fetchSingle("SHOW lock_timeout").get(0, String.class))
+              .isEqualTo(lockTimeout);
+          assertThat(advisoryLockCount(observerDsl, ownerPid)).isEqualTo(1L);
+        });
+        assertThat(ownerDsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class))
+            .isEqualTo(ownerPid);
+        assertThat(advisoryLockCount(observerDsl, ownerPid)).isZero();
+      }
+    }
+  }
+
+  private static long advisoryLockCount(DSLContext observer, int ownerPid) {
+    return observer
+        .fetchSingle(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = ? AND granted",
+            ownerPid)
+        .get(0, Long.class);
+  }
 
   @Test
   void originalPreparedCandidateCommittedAndLostResponseReadBackExactOwnerBytes() {
@@ -95,6 +142,252 @@ class AccountControlUiIssuancePostgresIntegrationTest {
     assertThat(envelope.binding()).isEqualTo(f.ownerBinding);
     assertThat(c.dsl.fetchCount(DSL.table("account_control_ui_issuance_operations"))).isEqualTo(1);
     assertThat(c.dsl.fetchCount(DSL.table("account_control_ui_response_envelopes"))).isEqualTo(1);
+  }
+
+  @Test
+  void replayDenialsPersistBoundedHistoryWithoutChangingRetainedIssuanceAccountOrOtp() {
+    Context c = contextAt("1043");
+    Fixture f = new Fixture(c);
+    var original = f.prepare(300_000L, AccountControlUiOwnerSourcesFixture.CALLER);
+    var issuanceBefore = issuanceRow(c, original.requestId);
+    c.tx(() ->
+        c.dsl.execute(
+            "INSERT INTO account_email_login_challenge"
+                + " (account_id, code_hash, expires_at, resend_available_at, created_at, updated_at)"
+                + " SELECT id, 'test-only-original-otp-hash', CURRENT_TIMESTAMP + INTERVAL '5 minutes',"
+                + " CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM accounts WHERE account_uuid = ?",
+            f.actor));
+    var accountBefore =
+        Objects.requireNonNull(
+                c.dsl.fetchOne("SELECT * FROM accounts WHERE account_uuid = ?", f.actor))
+            .intoMap();
+    var otpBefore =
+        Objects.requireNonNull(c.dsl.fetchOne("SELECT * FROM account_email_login_challenge"))
+            .intoMap();
+    migrateToLatest(c);
+    var primary = mock(AccountServiceImpl.class);
+    var cryptography = mock(AccountControlUiResponseCryptography.class);
+    when(cryptography.requestDigest(anyString(), any(byte[].class))).thenReturn("a".repeat(64));
+    var service = replayService(c, c.operations, primary, cryptography);
+    var request =
+        new AccountControlUiIssuanceService.Request(
+            original.requestId,
+            "owner@example.test",
+            "wrong-secret",
+            original.tenantId,
+            original.callerContextId);
+    try (var peer = AccountControlUiOwnerSourcesFixture.withPeer(original.caller)) {
+      for (int failure = 1; failure <= 5; failure++) {
+        assertThatThrownBy(() -> service.issue(request, mock(CapturedEnvironmentBoundary.class)))
+            .isInstanceOf(AccountControlUiIssuanceService.IdempotencyConflictException.class);
+        // A fresh transaction/repository observes the denial's committed history.
+        assertThat(
+                c.<Integer>tx(() ->
+                    new AccountControlUiIssuanceRepository(c.dsl).countReplayFailures(original)))
+            .isEqualTo(failure);
+      }
+      // Even a now-correct secret cannot reach its MAC verifier after budget exhaustion.
+      when(cryptography.requestDigest(anyString(), any(byte[].class)))
+          .thenReturn(original.requestDigest);
+      assertThatThrownBy(() -> service.issue(request, mock(CapturedEnvironmentBoundary.class)))
+          .isInstanceOf(AccountControlUiIssuanceService.IdempotencyConflictException.class);
+    }
+    verify(cryptography, times(5)).requestDigest(anyString(), any(byte[].class));
+    verifyNoInteractions(primary);
+    assertThat(
+            Objects.requireNonNull(
+                    c.dsl.fetchOne("SELECT * FROM accounts WHERE account_uuid = ?", f.actor))
+                .intoMap())
+        .isEqualTo(accountBefore);
+    assertThat(
+            Objects.requireNonNull(c.dsl.fetchOne("SELECT * FROM account_email_login_challenge"))
+                .intoMap())
+        .isEqualTo(otpBefore);
+    assertThat(issuanceRow(c, original.requestId))
+        .usingRecursiveComparison()
+        .isEqualTo(issuanceBefore);
+    var independent =
+        c.tx(() ->
+            c.operations.prepare(
+                UUID.randomUUID(),
+                original.caller,
+                UUID.randomUUID(),
+                "test-mac1",
+                "c".repeat(64),
+                f.primary,
+                f.authority,
+                f.signer,
+                Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS),
+                300_000L));
+    assertThat(c.<Integer>tx(() -> c.operations.countReplayFailures(independent))).isZero();
+
+    assertThatThrownBy(() ->
+            c.tx(() ->
+                c.dsl.execute(
+                    "INSERT INTO account_control_ui_issuance_replay_failures VALUES (?, ?, 1)",
+                    independent.operationId,
+                    original.requestId)))
+        .isInstanceOf(DataAccessException.class)
+        .hasMessageContaining("exact original request");
+    assertThatThrownBy(() ->
+            c.tx(() ->
+                c.dsl.execute(
+                    "INSERT INTO account_control_ui_issuance_replay_failures VALUES (?, ?, 6)",
+                    original.operationId,
+                    original.requestId)))
+        .isInstanceOf(DataAccessException.class);
+    assertThatThrownBy(() ->
+            c.tx(() ->
+                c.dsl.execute(
+                    "UPDATE account_control_ui_issuance_replay_failures SET failure_number = 1")))
+        .isInstanceOf(DataAccessException.class)
+        .hasMessageContaining("immutable");
+    assertThatThrownBy(() ->
+            c.tx(() -> c.dsl.execute("DELETE FROM account_control_ui_issuance_replay_failures")))
+        .isInstanceOf(DataAccessException.class)
+        .hasMessageContaining("immutable");
+    assertThatThrownBy(
+            () -> c.tx(() -> c.dsl.execute("TRUNCATE account_control_ui_issuance_replay_failures")))
+        .isInstanceOf(DataAccessException.class)
+        .hasMessageContaining("immutable");
+  }
+
+  @Test
+  void maintenanceStatementTimeoutPreservesStricterConfiguration() {
+    Context c = context();
+    for (int configured : new int[] {0, 100, 750, 1200}) {
+      c.tx(() -> {
+        c.dsl.fetch("SELECT set_config('statement_timeout', ?, true)", configured + "ms");
+        c.operations.boundRevocationMaintenanceQueries();
+        assertThat(
+                c.dsl
+                    .fetchSingle(
+                        "SELECT setting::integer FROM pg_catalog.pg_settings"
+                            + " WHERE name = 'statement_timeout'")
+                    .get(0, Integer.class))
+            .isEqualTo(configured == 0 ? 750 : Math.min(configured, 750));
+        return null;
+      });
+    }
+  }
+
+  @Test
+  void concurrentReplayGuessesShareOneFiveFailureBudget() throws Exception {
+    Context c = context();
+    var connectionOptions = new java.util.Properties();
+    connectionOptions.setProperty("options", "-c lock_timeout=10s -c statement_timeout=12s");
+    c.dataSource.setConnectionProperties(connectionOptions);
+    Fixture f = new Fixture(c);
+    var original = f.prepare(300_000L, AccountControlUiOwnerSourcesFixture.CALLER);
+    var issuanceBefore = issuanceRow(c, original.requestId);
+    var primary = mock(AccountServiceImpl.class);
+    var cryptography = mock(AccountControlUiResponseCryptography.class);
+    when(cryptography.requestDigest(anyString(), any(byte[].class))).thenReturn("a".repeat(64));
+    var replayOperations =
+        new AccountControlUiIssuanceRepository(c.dsl) {
+          @Override
+          void lockReplayRequest(UUID requestId) {
+            try {
+              super.lockReplayRequest(requestId);
+            } catch (DataAccessException failure) {
+              // Only this pre-credential acquisition is safe to retry after transaction rollback.
+              if ("55P03".equals(failure.sqlState())) {
+                throw new ReplayLockAcquisitionTimedOut(failure);
+              }
+              throw failure;
+            }
+          }
+        };
+    var service = replayService(c, replayOperations, primary, cryptography);
+    var request =
+        new AccountControlUiIssuanceService.Request(
+            original.requestId,
+            "owner@example.test",
+            "wrong-secret",
+            original.tenantId,
+            original.callerContextId);
+    var start = new CountDownLatch(1);
+    var workers = Executors.newFixedThreadPool(8);
+    var attempts = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+    try {
+      for (int index = 0; index < 8; index++) {
+        attempts.add(
+            workers.submit(() -> {
+              try (var peer = AccountControlUiOwnerSourcesFixture.withPeer(original.caller)) {
+                if (!start.await(10, TimeUnit.SECONDS))
+                  throw new AssertionError("Replay start timed out");
+                requireReplayCredentialConflict(service, request);
+              }
+              return null;
+            }));
+      }
+      start.countDown();
+      for (var attempt : attempts) attempt.get(15, TimeUnit.SECONDS);
+    } finally {
+      attempts.forEach(attempt -> attempt.cancel(true));
+      workers.shutdownNow();
+      assertThat(workers.awaitTermination(15, TimeUnit.SECONDS)).isTrue();
+    }
+    assertThat(c.<Integer>tx(() -> c.operations.countReplayFailures(original))).isEqualTo(5);
+    verify(cryptography, times(5)).requestDigest(anyString(), any(byte[].class));
+    verifyNoInteractions(primary);
+    assertThat(issuanceRow(c, original.requestId))
+        .usingRecursiveComparison()
+        .isEqualTo(issuanceBefore);
+  }
+
+  private static void requireReplayCredentialConflict(
+      AccountControlUiIssuanceService service, AccountControlUiIssuanceService.Request request) {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    while (true) {
+      try {
+        service.issue(request, mock(CapturedEnvironmentBoundary.class));
+        throw new AssertionError("Expected the replay request to end in a credential conflict");
+      } catch (AccountControlUiIssuanceService.IdempotencyConflictException expected) {
+        return;
+      } catch (ReplayLockAcquisitionTimedOut contention) {
+        // TransactionTemplate has already rolled back. A rollback failure cannot reach this catch.
+        if (System.nanoTime() - deadline >= 0) {
+          throw new AssertionError("Replay lock acquisition retry budget expired", contention);
+        }
+      }
+    }
+  }
+
+  private static final class ReplayLockAcquisitionTimedOut extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+
+    private ReplayLockAcquisitionTimedOut(DataAccessException failure) {
+      super(failure);
+    }
+  }
+
+  private static java.util.Map<String, Object> issuanceRow(Context c, UUID requestId) {
+    return Objects.requireNonNull(
+            c.dsl.fetchOne(
+                "SELECT * FROM account_control_ui_issuance_operations WHERE request_id = ?",
+                requestId))
+        .intoMap();
+  }
+
+  private static AccountControlUiIssuanceService replayService(
+      Context c,
+      AccountControlUiIssuanceRepository operations,
+      AccountServiceImpl primary,
+      AccountControlUiResponseCryptography cryptography) {
+    return new AccountControlUiIssuanceService(
+        primary,
+        operations,
+        mock(AccountControlUiAuthority.class),
+        mock(DraftAuthorizationFenceRepository.class),
+        mock(AccountControlUiSignerOwner.class),
+        cryptography,
+        mock(AccountControlUiCoordination.class),
+        mock(AccountControlUiActorService.class),
+        Objects.requireNonNull(c.transaction.getTransactionManager()),
+        Clock.systemUTC(),
+        300_000L,
+        AccountControlUiOwnerSourcesFixture.CALLER);
   }
 
   @Test
@@ -321,6 +614,9 @@ class AccountControlUiIssuancePostgresIntegrationTest {
     assertThat(observed.operationId).isEqualTo(original.operationId);
     assertThat(observed.requestId).isEqualTo(original.requestId);
     assertThat(observed.jti).isEqualTo(original.jti);
+    assertThat(observed.accountId).isEqualTo(original.accountId);
+    assertThat(observed.tenantId).isEqualTo(original.tenantId);
+    assertThat(observed.scopeKind).isEqualTo(original.scopeKind);
     assertThat(observed.claims).isEqualTo(original.claims);
     assertThat(observed.sources).isEqualTo(original.sources);
     assertThat(observed.bundle).isEqualTo(original.bundle);
@@ -449,10 +745,15 @@ class AccountControlUiIssuancePostgresIntegrationTest {
     }
 
     AccountControlUiIssuanceRepository.Stored prepare(long sessionSafetyMarginMillis) {
+      return prepare(sessionSafetyMarginMillis, "spiffe://test-only/control-ui");
+    }
+
+    AccountControlUiIssuanceRepository.Stored prepare(
+        long sessionSafetyMarginMillis, String caller) {
       return c.tx(() ->
           c.operations.prepare(
               request,
-              "spiffe://test-only/control-ui",
+              caller,
               UUID.randomUUID(),
               "test-mac1",
               "c".repeat(64),

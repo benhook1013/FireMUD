@@ -204,6 +204,7 @@ class AccountGameplayPrimaryCredentialVerifierTest {
   void existingControlUiPrimaryHookRetainsItsImmediateOtpConsumption(String secret) {
     when(accounts.findByEmail("player@example.com")).thenReturn(Optional.of(account));
     when(accounts.findByIdForUpdate(account.getId())).thenReturn(Optional.of(account));
+    if (secret.equals("246810")) when(challenges.consumeUnexpired(challenge)).thenReturn(true);
     assertThat(
             authority
                 .authenticateControlUiPrimaryIdentity("player@example.com", secret)
@@ -213,8 +214,9 @@ class AccountGameplayPrimaryCredentialVerifierTest {
     ownerOrder.verify(accounts).findByEmail("player@example.com");
     ownerOrder.verify(accounts).findByIdForUpdate(account.getId());
     ownerOrder.verify(challenges).lockAccountChallenge(account.getId());
-    if (secret.equals("246810")) verify(challenges).delete(challenge);
-    else verify(challenges, never()).delete(any());
+    if (secret.equals("246810")) ownerOrder.verify(challenges).consumeUnexpired(challenge);
+    else verify(challenges, never()).consumeUnexpired(any());
+    verify(challenges, never()).delete(any());
   }
 
   @ParameterizedTest

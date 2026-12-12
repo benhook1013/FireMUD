@@ -1,5 +1,6 @@
 package net.firedevops.firemud.accountservice.client;
 
+import com.google.gson.JsonParseException;
 import com.stripe.exception.SignatureVerificationException;
 import com.stripe.model.Event;
 import com.stripe.net.Webhook;
@@ -8,6 +9,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.HexFormat;
 import java.util.Objects;
@@ -59,27 +61,46 @@ public final class StripeHostingWebhookVerifier {
       throw new IllegalArgumentException("Webhook payload must be representable as exact UTF-8");
     }
     Instant receivedAt = clock.instant().truncatedTo(ChronoUnit.MICROS);
-    // constructEvent deserializes before checking the signature. Authenticate the exact bytes
-    // first so forged malformed JSON never reaches that parser, and malformed timestamps have
-    // the same typed rejection as other invalid signature headers.
+    // The pinned SDK verifies the exact body before its v1 parser. Use that single
+    // verification against the same instant recorded for receipt.
+    Clock receiptClock = Clock.fixed(receivedAt, ZoneOffset.UTC);
+    Event event;
     try {
-      Webhook.Signature.verifyHeader(
-          rawPayload, signatureHeader, webhookSecret, Webhook.DEFAULT_TOLERANCE, clock);
-    } catch (RuntimeException malformedHeader) {
+      if (!rawPayload.stripLeading().startsWith("{")) {
+        // Authenticate the exact bytes before refusing the shape, without passing non-objects
+        // to the SDK event parser (which cannot construct an Event for JSON null).
+        Webhook.Signature.verifyHeader(
+            rawPayload, signatureHeader, webhookSecret, Webhook.DEFAULT_TOLERANCE, receiptClock);
+        throw new IllegalArgumentException("Verified Stripe event must be a JSON object");
+      }
+      event =
+          Webhook.constructEvent(
+              rawPayload, signatureHeader, webhookSecret, Webhook.DEFAULT_TOLERANCE, receiptClock);
+    } catch (NumberFormatException | ArrayIndexOutOfBoundsException malformedHeader) {
       throw new SignatureVerificationException(
           "Malformed Stripe signature header", signatureHeader);
+    } catch (JsonParseException | UnsupportedOperationException | IllegalStateException malformed) {
+      throw new IllegalArgumentException("Verified Stripe event must be valid JSON");
     }
-    Event event =
-        Webhook.constructEvent(
-            rawPayload, signatureHeader, webhookSecret, Webhook.DEFAULT_TOLERANCE, clock);
+    // The SDK may coerce primitive fields. Check the authenticated JSON envelope itself
+    // for every event before projecting an immutable receipt.
+    var envelope = StripeVerifiedPaymentIntent.readVerifiedEvent(rawPayload);
+    if (event == null) {
+      throw new IllegalArgumentException("Verified Stripe event must be a JSON object");
+    }
+    String eventType = requiredEventValue(envelope.path("type").textValue(), "event type");
+    var apiVersion = envelope.get("api_version");
     return new VerifiedEvent(
         rawPayload,
-        requiredEventValue(event.getId(), "event ID"),
-        requiredEventValue(event.getType(), "event type"),
-        Objects.requireNonNull(event.getCreated(), "Stripe event creation time is required"),
-        event.getApiVersion(),
-        Objects.requireNonNull(event.getLivemode(), "Stripe event livemode is required"),
-        receivedAt);
+        requiredEventValue(envelope.path("id").textValue(), "event ID"),
+        eventType,
+        envelope.path("created").longValue(),
+        apiVersion != null && apiVersion.isTextual() ? apiVersion.textValue() : null,
+        envelope.path("livemode").booleanValue(),
+        receivedAt,
+        "payment_intent.succeeded".equals(eventType)
+            ? StripeVerifiedPaymentIntent.fromVerifiedEvent(envelope)
+            : null);
   }
 
   private static String requiredEventValue(String value, String label) {
@@ -122,14 +143,12 @@ public final class StripeHostingWebhookVerifier {
         long eventCreatedAtEpochSeconds,
         String providerApiVersion,
         boolean livemode,
-        Instant receivedAt) {
+        Instant receivedAt,
+        StripeVerifiedPaymentIntent successfulPaymentIntent) {
       this.payloadSha256 = sha256(rawPayload);
       this.providerEventId = Objects.requireNonNull(providerEventId, "event ID is required");
       this.eventType = Objects.requireNonNull(eventType, "event type is required");
-      this.successfulPaymentIntent =
-          "payment_intent.succeeded".equals(eventType)
-              ? StripeVerifiedPaymentIntent.fromVerifiedPayload(rawPayload)
-              : null;
+      this.successfulPaymentIntent = successfulPaymentIntent;
       this.eventCreatedAtEpochSeconds = eventCreatedAtEpochSeconds;
       this.providerApiVersion = providerApiVersion;
       this.livemode = livemode;

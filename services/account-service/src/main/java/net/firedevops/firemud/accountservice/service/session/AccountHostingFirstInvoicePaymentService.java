@@ -12,6 +12,8 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
+import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountAuthorityUnavailable;
+import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountRestrictionRefused;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.BearerExpiredBeforePost;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.Handoff;
@@ -19,17 +21,30 @@ import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePay
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.ProviderEvidenceRefused;
 import net.firedevops.firemud.accountservice.client.StripeHostingFirstInvoicePaymentClient.SignedPaymentRead;
 import net.firedevops.firemud.accountservice.client.StripeHostingWebhookVerifier;
+import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidenceRepository.SourceEvidenceUnavailableException;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePayment;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.BillingTimeExpired;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimBearerBudgetRefused;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.ClaimTransportBudgetRefused;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.FreshReauthenticationInvoiceBusy;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.LatePaidReplayObservationUnavailable;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.UnconsentedObservationExpired;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
+import net.firedevops.firemud.accountservice.repository.AccountPlatformRestrictionOperationRepository.RestrictionProjectionUnavailableException;
 import net.firedevops.firemud.accountservice.repository.StripeEventInboxRepository;
 import net.firedevops.firemud.accountservice.service.AccountHostingSubscriptionLifecycleService;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService.AccountBearerCurrentnessRefused;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader.RegistryRefusedException;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader.RegistryUnavailableException;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiSignerOwner.SignerReceiptRefusedException;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiSignerOwner.SignerSourceUnavailableException;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationException;
+import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationUnavailableException;
+import net.firedevops.firemud.common.security.AccountPublicJwksCache.SourceUnavailableException;
 import org.postgresql.util.PSQLException;
+import org.springframework.dao.CannotAcquireLockException;
 import org.springframework.dao.TransientDataAccessException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -138,22 +153,25 @@ public final class AccountHostingFirstInvoicePaymentService {
           } else {
             state = uncompletedOwnerState(invoice, confirmationRequestId, canceled);
           }
-          return new OwnerView(
-              invoice.subscriptionId(),
-              invoice.invoiceId(),
-              invoice.paymentIntentId(),
-              invoice.paymentInstrumentId(),
-              Long.toString(invoice.amount()),
-              invoice.currency(),
-              invoice.digest(),
-              rowVersion,
-              state,
-              invoice.expiresAt(),
-              confirmationRequestId,
-              confirmationRequestId == null && "AWAITING_PAYMENT".equals(state)
-                  ? payments.openingRequestId(invoice, rowVersion)
-                  : null,
-              payments.authorizationVersion(subscriptionId));
+          var view =
+              new OwnerView(
+                  invoice.subscriptionId(),
+                  invoice.invoiceId(),
+                  invoice.paymentIntentId(),
+                  invoice.paymentInstrumentId(),
+                  Long.toString(invoice.amount()),
+                  invoice.currency(),
+                  invoice.digest(),
+                  rowVersion,
+                  state,
+                  invoice.expiresAt(),
+                  confirmationRequestId,
+                  confirmationRequestId == null && "AWAITING_PAYMENT".equals(state)
+                      ? payments.preRowOriginalRequestId(subscriptionId, actor.accountId())
+                      : null,
+                  payments.authorizationVersion(subscriptionId));
+          actors.requireCurrentOriginalToken(actor);
+          return view;
         });
   }
 
@@ -198,56 +216,67 @@ public final class AccountHostingFirstInvoicePaymentService {
       String email,
       String secret) {
     outsideSql();
-    var snapshot =
-        actors.withCurrentAccount(
-            bearer,
-            actor -> {
-              var invoice = payments.requireOwner(subscriptionId, actor.accountId());
-              long rowVersion = payments.ownerRowVersion(subscriptionId, actor.accountId());
-              if (expectedRowVersion != rowVersion
-                  || !Objects.equals(acceptedTupleDigest, invoice.digest())
-                  || !Objects.equals(invoiceExpiresAt, invoice.expiresAt())) {
-                throw new IllegalStateException(
-                    "Exact current first-invoice reauthentication binding refused");
-              }
-              payments.requireBillingInvoiceUnexpired(invoice);
-              return new OwnerReauthenticationSnapshot(actor.accountId(), invoice);
-            });
-    var context =
-        new AccountRecentReauthenticationEvidence.BillingContext(
-            snapshot.accountId(),
-            subscriptionId,
-            originalRequestId,
-            acceptedTupleDigest,
-            expectedRowVersion,
-            invoiceExpiresAt,
-            authorizationRequestId,
-            expectedAuthorizationVersion,
-            authorizationPurpose);
-    var evidence =
-        reauthentication.reauthenticateAndBindBilling(
-            new AccountRecentReauthenticationService.Request(
-                reauthenticationRequestId,
-                snapshot.accountId(),
-                AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
-                authorizationRequestId,
-                context,
-                email,
-                secret),
-            actors,
-            bearer,
-            policy -> {
-              // The owner invokes this callback only for a new proof; exact request replay
-              // returns its retained evidence before the fresh-state check. The eligibility check
-              // fences signed-success retention through the fresh proof transaction.
-              requireCompatibleBillingWindow(
-                  policy.recentAgeSeconds(), policy.maxClockSkewSeconds());
-              payments.requireReauthenticationEligible(snapshot.invoice(), snapshot.accountId());
-            },
-            current ->
-                payments.bindReauthenticationContext(
-                    snapshot.accountId(), subscriptionId, context, current));
-    return evidence.evidenceId();
+    try {
+      var snapshot =
+          actors.withCurrentAccount(
+              bearer,
+              actor -> {
+                var binding =
+                    payments.readReauthenticationOwnerBinding(subscriptionId, actor.accountId());
+                var invoice = binding.invoice();
+                if (expectedRowVersion != binding.rowVersion()
+                    || !Objects.equals(acceptedTupleDigest, invoice.digest())
+                    || !Objects.equals(invoiceExpiresAt, invoice.expiresAt())) {
+                  throw new IllegalStateException(
+                      "Exact current first-invoice reauthentication binding refused");
+                }
+                try {
+                  payments.requireBillingInvoiceUnexpired(invoice);
+                } catch (BillingTimeExpired expired) {
+                  requireCurrentCheckoutBearer(actor);
+                  throw expired;
+                }
+                return new OwnerReauthenticationSnapshot(actor.accountId(), binding);
+              });
+      var context =
+          new AccountRecentReauthenticationEvidence.BillingContext(
+              snapshot.accountId(),
+              subscriptionId,
+              originalRequestId,
+              acceptedTupleDigest,
+              expectedRowVersion,
+              invoiceExpiresAt,
+              authorizationRequestId,
+              expectedAuthorizationVersion,
+              authorizationPurpose);
+      var evidence =
+          reauthentication.reauthenticateAndBindBilling(
+              new AccountRecentReauthenticationService.Request(
+                  reauthenticationRequestId,
+                  snapshot.accountId(),
+                  AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
+                  authorizationRequestId,
+                  context,
+                  email,
+                  secret),
+              actors,
+              bearer,
+              policy -> {
+                // The owner invokes this callback only for a new proof; exact request replay
+                // returns its retained evidence before the fresh-state check. The eligibility check
+                // fences signed-success retention through the fresh proof transaction.
+                requireCompatibleBillingWindow(
+                    policy.recentAgeSeconds(), policy.maxClockSkewSeconds());
+                payments.requireReauthenticationEligible(snapshot.binding(), snapshot.accountId());
+              },
+              current ->
+                  payments.bindReauthenticationContext(
+                      snapshot.accountId(), subscriptionId, context, current));
+      return evidence.evidenceId();
+    } catch (FreshReauthenticationInvoiceBusy busy) {
+      // The owner transaction has unwound; a busy invoice is not a credential refusal.
+      throw new CannotAcquireLockException("First-invoice billing proof is temporarily busy", busy);
+    }
   }
 
   /**
@@ -266,26 +295,34 @@ public final class AccountHostingFirstInvoicePaymentService {
         actors.withCurrentAccount(
             bearer,
             actor -> {
-              var evidence =
-                  reauthentication.requireCurrentBillingEvidenceLocked(
-                      reauthenticationEvidenceId, actor.accountId(), requestId);
-              requireCompatibleBillingWindow(evidence);
-              reauthentication.validateAndConsumeLocked(
-                  evidence,
-                  actor.accountId(),
-                  AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
-                  requestId);
-              var consent =
-                  payments.prepareConfirmation(
-                      actor.accountId(),
-                      requestId,
-                      subscriptionId,
-                      expectedRowVersion,
-                      acceptedTupleDigest,
-                      evidence);
+              AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch consent;
+              try {
+                var evidence =
+                    reauthentication.requireCurrentBillingEvidenceLocked(
+                        reauthenticationEvidenceId, actor.accountId(), requestId);
+                requireCompatibleBillingWindow(evidence);
+                reauthentication.validateAndConsumeLocked(
+                    evidence,
+                    actor.accountId(),
+                    AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
+                    requestId);
+                consent =
+                    payments.prepareConfirmation(
+                        actor.accountId(),
+                        requestId,
+                        subscriptionId,
+                        expectedRowVersion,
+                        acceptedTupleDigest,
+                        evidence);
+              } catch (SignedSuccessAlreadyRetained
+                  | AccountRecentReauthenticationService.BillingProofExpired
+                  | BillingTimeExpired refused) {
+                requireCurrentCheckoutBearer(actor);
+                throw refused;
+              }
               // The owner transaction must not retain consent under a bearer that elapsed while
               // waiting for the billing locks.
-              actors.requireCurrentOriginalToken(actor);
+              requireCurrentCheckoutBearer(actor);
               return consent;
             });
     return dispatch(bearer, prepared);
@@ -307,31 +344,48 @@ public final class AccountHostingFirstInvoicePaymentService {
         actors.withCurrentAccount(
             bearer,
             actor -> {
-              var evidence =
-                  reauthentication.requireCurrentBillingEvidenceLocked(
-                      reauthenticationEvidenceId, actor.accountId(), authorizationRequestId);
-              requireCompatibleBillingWindow(evidence);
-              reauthentication.validateAndConsumeLocked(
-                  evidence,
-                  actor.accountId(),
-                  AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
-                  authorizationRequestId);
-              var consent =
-                  payments.renewAuthorization(
-                      actor.accountId(),
-                      requestId,
-                      authorizationRequestId,
-                      subscriptionId,
-                      expectedRowVersion,
-                      expectedAuthorizationVersion,
-                      acceptedTupleDigest,
-                      evidence);
+              AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch consent;
+              try {
+                var evidence =
+                    reauthentication.requireCurrentBillingEvidenceLocked(
+                        reauthenticationEvidenceId, actor.accountId(), authorizationRequestId);
+                requireCompatibleBillingWindow(evidence);
+                reauthentication.validateAndConsumeLocked(
+                    evidence,
+                    actor.accountId(),
+                    AccountRecentReauthenticationPolicy.BILLING_PURPOSE,
+                    authorizationRequestId);
+                consent =
+                    payments.renewAuthorization(
+                        actor.accountId(),
+                        requestId,
+                        authorizationRequestId,
+                        subscriptionId,
+                        expectedRowVersion,
+                        expectedAuthorizationVersion,
+                        acceptedTupleDigest,
+                        evidence);
+              } catch (SignedSuccessAlreadyRetained
+                  | AccountRecentReauthenticationService.BillingProofExpired
+                  | BillingTimeExpired refused) {
+                requireCurrentCheckoutBearer(actor);
+                throw refused;
+              }
               // The owner transaction must not retain consent under a bearer that elapsed while
               // waiting for the billing locks.
-              actors.requireCurrentOriginalToken(actor);
+              requireCurrentCheckoutBearer(actor);
               return consent;
             });
     return dispatch(bearer, prepared);
+  }
+
+  private void requireCurrentCheckoutBearer(
+      AccountControlUiActorService.AccountAuthenticatedActor actor) {
+    try {
+      actors.requireCurrentOriginalToken(actor);
+    } catch (AccountControlUiActorService.OriginalAccountBearerTimeRefused expired) {
+      throw new VerificationException();
+    }
   }
 
   private void requireCompatibleBillingWindow(AccountRecentReauthenticationEvidence evidence) {
@@ -355,16 +409,22 @@ public final class AccountHostingFirstInvoicePaymentService {
         actors.withCurrentAccount(
             bearer,
             actor -> {
-              reauthentication.requireCurrentBillingEvidenceLocked(
-                  prepared.reauthenticationEvidenceId(),
-                  actor.accountId(),
-                  prepared.authorizationRequestId());
-              return payments.readDispatch(prepared, actor.accountId());
+              try {
+                reauthentication.requireCurrentBillingEvidenceLocked(
+                    prepared.reauthenticationEvidenceId(),
+                    actor.accountId(),
+                    prepared.authorizationRequestId());
+                return payments.readDispatch(prepared, actor.accountId());
+              } catch (AccountRecentReauthenticationService.BillingProofExpired
+                  | AccountHostingFirstInvoicePaymentRepository.HandoffExpired expired) {
+                requireCurrentCheckoutBearer(actor);
+                throw expired;
+              }
             });
     outsideSql();
     // The provider callback may translate a same-claim billing refusal into a
     // no-send witness. Preserve the bearer failure for this invocation only.
-    var concurrentBearerRefusal = new AtomicReference<VerificationException>();
+    var concurrentBearerRefusal = new AtomicReference<RuntimeException>();
     try {
       Handoff handoff =
           provider.confirm(
@@ -373,20 +433,28 @@ public final class AccountHostingFirstInvoicePaymentService {
                   actors.withCurrentAccount(
                       bearer,
                       actor -> {
-                        var evidence =
-                            reauthentication.requireCurrentBillingEvidenceLocked(
-                                dispatch.reauthenticationEvidenceId(),
-                                actor.accountId(),
-                                dispatch.authorizationRequestId());
-                        if (evidence.billingContext() == null) {
-                          throw new IllegalStateException(
-                              "Exact first-invoice billing binding required");
+                        try {
+                          var evidence =
+                              reauthentication.requireCurrentBillingEvidenceLocked(
+                                  dispatch.reauthenticationEvidenceId(),
+                                  actor.accountId(),
+                                  dispatch.authorizationRequestId());
+                          if (evidence.billingContext() == null) {
+                            throw new IllegalStateException(
+                                "Exact first-invoice billing binding required");
+                          }
+                          return payments.claimCommand(
+                              dispatch,
+                              actor.accountId(),
+                              provider.confirmationTransportBudget(),
+                              actor.expiresAt());
+                        } catch (AccountRecentReauthenticationService.BillingProofExpired
+                            | AccountHostingFirstInvoicePaymentRepository.HandoffExpired expired) {
+                          // No claim committed. Keep billing-only refusal and never create a
+                          // no-send observation.
+                          requireCurrentCheckoutBearer(actor);
+                          throw expired;
                         }
-                        return payments.claimCommand(
-                            dispatch,
-                            actor.accountId(),
-                            provider.confirmationTransportBudget(),
-                            actor.expiresAt());
                       }),
               claim -> authorizeDispatch(bearer, dispatch, claim, concurrentBearerRefusal));
       if (handoff.clientSecret() != null) {
@@ -394,23 +462,52 @@ public final class AccountHostingFirstInvoicePaymentService {
             actors.withCurrentAccount(
                 bearer,
                 actor -> {
-                  var evidence =
-                      reauthentication.requireCurrentBillingEvidenceLocked(
-                          dispatch.reauthenticationEvidenceId(),
-                          actor.accountId(),
-                          dispatch.authorizationRequestId());
-                  payments.validateHandoffAuthorization(dispatch, actor.accountId(), evidence);
-                  actors.requireCurrentOriginalToken(actor);
-                  payments.requireUnexpiredHandoff(dispatch);
+                  try {
+                    var evidence =
+                        reauthentication.requireCurrentBillingEvidenceLocked(
+                            dispatch.reauthenticationEvidenceId(),
+                            actor.accountId(),
+                            dispatch.authorizationRequestId());
+                    payments.validateHandoffAuthorization(dispatch, actor.accountId(), evidence);
+                    actors.requireCurrentOriginalToken(actor);
+                    payments.requireUnexpiredHandoff(dispatch);
+                  } catch (AccountRecentReauthenticationService.BillingProofExpired
+                      | AccountHostingFirstInvoicePaymentRepository.HandoffExpired expired) {
+                    // Prefer the reauthentication response when both final clocks elapsed.
+                    actors.requireCurrentOriginalToken(actor);
+                    throw expired;
+                  }
                   return actor.expiresAt();
                 });
         Instant now = clock.instant();
-        if (!now.isBefore(dispatch.validUntil()) || !now.isBefore(bearerExpiry)) {
+        if (!now.isBefore(bearerExpiry)) throw new VerificationException();
+        if (!now.isBefore(dispatch.validUntil())) {
           throw new IllegalStateException(
               "Exact current first-invoice owner/payment evidence refused");
         }
+      } else {
+        requireCurrentCheckoutBearer(bearer);
       }
       return handoff;
+    } catch (StripeHostingFirstInvoicePaymentClient.ConsentRefusedBeforeProviderRead
+        | ProviderEvidenceRefused refusal) {
+      // An evidence refusal may follow read-only provider I/O and proves nothing about a send.
+      requireCurrentCheckoutBearer(bearer);
+      throw refusal;
+    } catch (StripeException providerFailure) {
+      // Dispatch may already have run. Keep its claim held; rechecking authority does not prove no
+      // send.
+      requireCurrentCheckoutBearer(bearer);
+      throw providerFailure;
+    } catch (StripeHostingFirstInvoicePaymentClient.ProviderResultExpired expired) {
+      // The provider response is already observed. Never retain a no-send marker or retry.
+      actors.withCurrentAccount(
+          bearer,
+          actor -> {
+            actors.requireCurrentOriginalToken(actor);
+            return null;
+          });
+      throw expired;
     } catch (BearerExpiredBeforePost expired) {
       NoSendBeforePost billingNoSend = expired.billingNoSend();
       if (billingNoSend != null) {
@@ -421,6 +518,7 @@ public final class AccountHostingFirstInvoicePaymentService {
       boolean retained = retainOriginalNoSendObservation(observation);
       var bearerRefusal = concurrentBearerRefusal.get();
       if (bearerRefusal != null) throw bearerRefusal;
+      requireCurrentCheckoutBearer(bearer);
       if (retained) {
         return Handoff.authorizedNotConfirmed();
       }
@@ -428,29 +526,51 @@ public final class AccountHostingFirstInvoicePaymentService {
     }
   }
 
+  private void requireCurrentCheckoutBearer(String bearer) {
+    actors.withCurrentAccount(
+        bearer,
+        actor -> {
+          requireCurrentCheckoutBearer(actor);
+          return null;
+        });
+  }
+
   private Instant authorizeDispatch(
       String bearer,
       AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch dispatch,
       AccountHostingFirstInvoicePaymentRepository.CommandClaim claim,
-      AtomicReference<VerificationException> concurrentBearerRefusal) {
+      AtomicReference<RuntimeException> concurrentBearerRefusal) {
     var transportBudget = provider.confirmationTransportBudget();
+    var authenticatedExpiry = new AtomicReference<Instant>();
     try {
       return actors.withCurrentAccount(
           bearer,
           actor -> {
+            authenticatedExpiry.set(actor.expiresAt());
             var evidence =
                 reauthentication.requireCurrentBillingEvidenceLocked(
                     dispatch.reauthenticationEvidenceId(),
                     actor.accountId(),
                     dispatch.authorizationRequestId());
-            payments.authorizeClaimedDispatch(
-                dispatch, claim, actor.accountId(), evidence, transportBudget, actor.expiresAt());
+            try {
+              payments.authorizeClaimedDispatch(
+                  dispatch, claim, actor.accountId(), evidence, transportBudget, actor.expiresAt());
+            } catch (ClaimTransportBudgetRefused billingRefusal) {
+              // Keep the exact billing witness when both deadlines were reached at its sample.
+              if (!billingRefusal.observedAtFor(claim).isBefore(actor.expiresAt())) {
+                concurrentBearerRefusal.set(new VerificationException());
+              }
+              throw billingRefusal;
+            }
             actors.requireCurrentOriginalToken(actor);
             return actor.expiresAt();
           });
     } catch (ClaimTransportBudgetRefused | ClaimBearerBudgetRefused exactRefusal) {
       throw exactRefusal;
-    } catch (IllegalStateException | VerificationException authorizationRefusal) {
+    } catch (IllegalStateException
+        | SourceUnavailableException
+        | VerificationException
+        | VerificationUnavailableException authorizationRefusal) {
       RuntimeException surfacedRefusal =
           authorizationRefusal
                   instanceof AccountControlUiActorService.OriginalAccountBearerTimeRefused
@@ -461,12 +581,23 @@ public final class AccountHostingFirstInvoicePaymentService {
       // produce a no-send observation. This read cannot authorize dispatch.
       try {
         outsideSql();
-        transaction.executeWithoutResult(status ->
-            payments.requireClaimTransportAvailable(
-                dispatch, claim, dispatch.invoice().ownerAccountId(), transportBudget));
+        Instant observedAt =
+            transaction.execute(status ->
+                payments.requireClaimTransportAvailable(
+                    dispatch, claim, dispatch.invoice().ownerAccountId(), transportBudget));
+        Instant bearerExpiresAt = authenticatedExpiry.get();
+        if (!isAuthenticationRefusal(surfacedRefusal)
+            && observedAt != null
+            && bearerExpiresAt != null
+            && !observedAt.isBefore(bearerExpiresAt)) {
+          surfacedRefusal = new VerificationException();
+        }
       } catch (ClaimTransportBudgetRefused exactRefusal) {
-        if (surfacedRefusal instanceof VerificationException bearerRefusal) {
-          concurrentBearerRefusal.set(bearerRefusal);
+        if (isAuthenticationRefusal(surfacedRefusal)) {
+          concurrentBearerRefusal.set(surfacedRefusal);
+        } else if (authenticatedExpiry.get() != null
+            && !exactRefusal.observedAtFor(claim).isBefore(authenticatedExpiry.get())) {
+          concurrentBearerRefusal.set(new VerificationException());
         }
         throw exactRefusal;
       } catch (RuntimeException unprovenExpiry) {
@@ -474,6 +605,21 @@ public final class AccountHostingFirstInvoicePaymentService {
       }
       throw surfacedRefusal;
     }
+  }
+
+  private static boolean isAuthenticationRefusal(RuntimeException failure) {
+    return failure instanceof AccountBearerCurrentnessRefused
+        || failure instanceof AccountAuthorityUnavailable
+        || failure instanceof SourceEvidenceUnavailableException
+        || failure instanceof AccountRestrictionRefused
+        || failure instanceof RestrictionProjectionUnavailableException
+        || failure instanceof RegistryRefusedException
+        || failure instanceof RegistryUnavailableException
+        || failure instanceof SignerReceiptRefusedException
+        || failure instanceof SignerSourceUnavailableException
+        || failure instanceof SourceUnavailableException
+        || failure instanceof VerificationException
+        || failure instanceof VerificationUnavailableException;
   }
 
   private boolean retainOriginalNoSendObservation(NoSendBeforePost observation) {
@@ -574,6 +720,7 @@ public final class AccountHostingFirstInvoicePaymentService {
     }
     var classification =
         Objects.requireNonNull(transaction.execute(status -> payments.classifySignedEvent(event)));
+    if (classification.vetoOnly()) return new Completion("RECONCILING", null);
     var candidate = classification.candidate();
     if (candidate == null) {
       if (!classification.reconciliationOnly()) return new Completion("IGNORED", null);
@@ -784,7 +931,7 @@ public final class AccountHostingFirstInvoicePaymentService {
       String state,
       java.time.Instant expiresAt,
       UUID confirmationRequestId,
-      UUID openingRequestId,
+      UUID preRowOriginalRequestId,
       long authorizationVersion) {}
 
   public record Completion(String state, UUID requestId, String reason) {
@@ -794,5 +941,6 @@ public final class AccountHostingFirstInvoicePaymentService {
   }
 
   private record OwnerReauthenticationSnapshot(
-      UUID accountId, AccountHostingFirstInvoicePayment invoice) {}
+      UUID accountId,
+      AccountHostingFirstInvoicePaymentRepository.ReauthenticationOwnerBinding binding) {}
 }

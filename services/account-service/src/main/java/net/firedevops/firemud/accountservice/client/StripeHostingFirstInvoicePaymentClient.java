@@ -268,7 +268,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
       throws StripeException {
     outsideSql();
     if (!dispatch.independentlyRead() || !clock.instant().isBefore(dispatch.validUntil())) {
-      throw new IllegalStateException("Committed current billing-owner consent required");
+      throw new ConsentRefusedBeforeProviderRead();
     }
     var read = observeOriginal(dispatch.invoice(), InvoiceReadPurpose.ALLOW_UNASSIGNED);
     PaymentIntent intent =
@@ -284,6 +284,7 @@ public final class StripeHostingFirstInvoicePaymentClient {
         dispatch.invoice().paymentIntentId().equals(intent.getId())
             && Long.valueOf(dispatch.invoice().amount()).equals(intent.getAmount())
             && dispatch.invoice().currency().equals(intent.getCurrency()));
+    Instant bearerExpiresAt = null;
     if (preConfirmation(intent.getStatus())) {
       require(
           preConfirmation(read.observation().status())
@@ -319,7 +320,6 @@ public final class StripeHostingFirstInvoicePaymentClient {
               .toBuilderFullCopy()
               .setIdempotencyKey(dispatch.providerIdempotencyId().toString())
               .build();
-      Instant bearerExpiresAt;
       try {
         bearerExpiresAt = Objects.requireNonNull(authorizeDispatch.apply(claim));
       } catch (ClaimBearerBudgetRefused refused) {
@@ -351,22 +351,38 @@ public final class StripeHostingFirstInvoicePaymentClient {
       }
       intent = stripe.paymentIntents().confirm(intent.getId(), params, confirmOptions);
     }
-    validateIntent(
-        intent,
-        dispatch.invoice().providerCustomerId(),
-        dispatch.invoice().providerPaymentMethodId(),
-        dispatch.invoice().livemode(),
-        false);
-    require(
-        dispatch.invoice().paymentIntentId().equals(intent.getId())
-            && Long.valueOf(dispatch.invoice().amount()).equals(intent.getAmount())
-            && dispatch.invoice().currency().equals(intent.getCurrency()));
-    require(clock.instant().isBefore(dispatch.validUntil()));
-    String secret = "requires_action".equals(intent.getStatus()) ? intent.getClientSecret() : null;
-    require(
-        !"requires_action".equals(intent.getStatus())
-            || (secret != null && secret.startsWith(intent.getId() + "_secret_")));
-    return new Handoff(intent.getStatus(), secret);
+    try {
+      validateIntent(
+          intent,
+          dispatch.invoice().providerCustomerId(),
+          dispatch.invoice().providerPaymentMethodId(),
+          dispatch.invoice().livemode(),
+          false);
+      require(
+          dispatch.invoice().paymentIntentId().equals(intent.getId())
+              && Long.valueOf(dispatch.invoice().amount()).equals(intent.getAmount())
+              && dispatch.invoice().currency().equals(intent.getCurrency()));
+      Instant observedAt = clock.instant();
+      if (!observedAt.isBefore(dispatch.validUntil())
+          || (bearerExpiresAt != null && !observedAt.isBefore(bearerExpiresAt))) {
+        // A bound provider result exists; let the service prioritize bearer expiry
+        // without creating a no-send witness or replaying confirmation.
+        throw new ProviderResultExpired();
+      }
+      boolean requiresAction = "requires_action".equals(intent.getStatus());
+      String secret = requiresAction ? intent.getClientSecret() : null;
+      require(
+          !requiresAction || (secret != null && secret.startsWith(intent.getId() + "_secret_")));
+      return new Handoff(intent.getStatus(), secret);
+    } catch (ProviderEvidenceRefused refused) {
+      // A typed binding refusal from a returned POST is not evidence that no command ran.
+      if (bearerExpiresAt != null && !clock.instant().isBefore(bearerExpiresAt)) {
+        var expired = new ProviderResultExpired();
+        expired.initCause(refused);
+        throw expired;
+      }
+      throw refused;
+    }
   }
 
   private InvoiceRead readInvoice(
@@ -606,6 +622,22 @@ public final class StripeHostingFirstInvoicePaymentClient {
     private static final long serialVersionUID = 1L;
 
     public ProviderEvidenceRefused() {
+      super("Exact existing first-invoice provider binding refused");
+    }
+  }
+
+  /** The retained consent is no longer current before the first provider read. */
+  public static final class ConsentRefusedBeforeProviderRead extends IllegalStateException {
+    private ConsentRefusedBeforeProviderRead() {
+      super("Committed current billing-owner consent required");
+    }
+  }
+
+  /** The exact response no longer permits disclosure; it is never evidence that no POST ran. */
+  public static final class ProviderResultExpired extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    private ProviderResultExpired() {
       super("Exact existing first-invoice provider binding refused");
     }
   }

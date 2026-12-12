@@ -14,6 +14,7 @@ import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -24,6 +25,9 @@ import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerati
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository.AuthorityScope;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository.IssuanceFence;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository.ScopeState;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.BillingTimeExpired;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.FreshReauthenticationInvoiceBusy;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
@@ -85,6 +89,7 @@ public final class AccountRecentReauthenticationService {
         request,
         action -> transaction.execute(ignored -> action.get()),
         policy -> {},
+        () -> {},
         account ->
             primaryAuthentication.authenticateControlUiPrimaryIdentity(
                 EmailCanonicalization.normalize(request.email), request.secret));
@@ -110,31 +115,58 @@ public final class AccountRecentReauthenticationService {
             ? null
             : primaryAuthentication.preverifyBillingPrimaryCredential(
                 request.accountId, EmailCanonicalization.normalize(request.email), request.secret);
-    return reauthenticate(
-        request,
-        action ->
-            actors.withCurrentAccount(
-                bearer,
-                actor -> {
-                  if (!request.accountId.equals(actor.accountId())) throw conflict();
-                  Attempt attempt = action.get();
-                  if (attempt.denial == null) {
-                    var evidence =
-                        requireCurrentBillingEvidenceLocked(
-                            attempt.evidence.evidenceId(),
-                            actor.accountId(),
-                            request.creationOperationId);
-                    bind.accept(evidence);
-                    Instant validatedAt = requireCurrentEvidence(evidence);
-                    if (!validatedAt.isBefore(evidence.billingContext().invoiceExpiresAt())) {
-                      throw unavailable();
-                    }
-                    actors.requireCurrentOriginalToken(actor);
-                  }
-                  return attempt;
-                }),
-        validatePolicy,
-        account -> primaryAuthentication.applyBillingPrimaryVerification(account, verification));
+    var authorizedActor =
+        new AtomicReference<AccountControlUiActorService.AccountAuthenticatedActor>();
+    var retainedEvidence =
+        reauthenticate(
+            request,
+            action ->
+                actors.withCurrentAccount(
+                    bearer,
+                    actor -> {
+                      if (!request.accountId.equals(actor.accountId())) throw conflict();
+                      authorizedActor.set(actor);
+                      try {
+                        Attempt attempt = action.get();
+                        if (attempt.denial == null) {
+                          var evidence =
+                              requireCurrentBillingEvidenceLocked(
+                                  attempt.evidence.evidenceId(),
+                                  actor.accountId(),
+                                  request.creationOperationId);
+                          bind.accept(evidence);
+                          Instant validatedAt = requireCurrentEvidence(evidence);
+                          if (!validatedAt.isBefore(evidence.billingContext().invoiceExpiresAt())) {
+                            throw new BillingTimeExpired();
+                          }
+                          actors.requireCurrentOriginalToken(actor);
+                        } else {
+                          try {
+                            actors.requireCurrentOriginalToken(actor);
+                          } catch (
+                              AccountControlUiActorService.OriginalAccountBearerTimeRefused
+                                  expired) {
+                            // Keep the denial as a normal transaction result so failed-attempt
+                            // accounting commits before returning the session refusal.
+                            return new Attempt(null, attempt.denial, expired);
+                          }
+                        }
+                        return attempt;
+                      } catch (SignedSuccessAlreadyRetained
+                          | BillingTimeExpired
+                          | BillingProofExpired
+                          | FreshReauthenticationInvoiceBusy refused) {
+                        // Eligibility and binding may wait past bearer and billing deadlines.
+                        actors.requireCurrentOriginalToken(actor);
+                        throw refused;
+                      }
+                    }),
+            validatePolicy,
+            () -> actors.requireCurrentOriginalToken(Objects.requireNonNull(authorizedActor.get())),
+            account ->
+                primaryAuthentication.applyBillingPrimaryVerification(account, verification));
+    actors.requireCurrentOriginalToken(Objects.requireNonNull(authorizedActor.get()));
+    return retainedEvidence;
   }
 
   private static void requireRequest(Request request) {
@@ -163,6 +195,7 @@ public final class AccountRecentReauthenticationService {
       Request request,
       Function<Supplier<Attempt>, Attempt> retainInOwnerTransaction,
       Consumer<AccountRecentReauthenticationPolicy.Effective> validatePolicy,
+      Runnable afterCommittedDenial,
       Function<Account, ControlUiPrimaryIdentity> authenticate) {
     byte[] credentialRequest = credentialRequest(request);
     Attempt attempt;
@@ -264,7 +297,9 @@ public final class AccountRecentReauthenticationService {
       if (attempt == null) {
         throw unavailable();
       }
+      if (attempt.bearerTimeRefusal != null) throw attempt.bearerTimeRefusal;
       if (attempt.denial != null) {
+        afterCommittedDenial.run();
         throw new AuthenticationException(attempt.denial.code, attempt.denial.message);
       }
       var expected = Objects.requireNonNull(attempt.evidence);
@@ -479,8 +514,36 @@ public final class AccountRecentReauthenticationService {
       throw unavailable();
     }
     Instant validatedAt = proofClock(evidence.purpose());
-    if (!policy.isRecent(evidence.issuedAt(), validatedAt)) throw unavailable();
+    if (!policy.isRecent(evidence.issuedAt(), validatedAt)) {
+      if (AccountRecentReauthenticationPolicy.BILLING_PURPOSE.equals(evidence.purpose())
+          && billingProofElapsed(evidence, validatedAt)) {
+        throw new BillingProofExpired();
+      }
+      throw unavailable();
+    }
     return validatedAt;
+  }
+
+  private static boolean billingProofElapsed(
+      AccountRecentReauthenticationEvidence evidence, Instant validatedAt) {
+    try {
+      return !validatedAt.isBefore(
+          evidence
+              .issuedAt()
+              .plusSeconds(evidence.recentAgeSeconds())
+              .minusSeconds(evidence.maxClockSkewSeconds()));
+    } catch (ArithmeticException | java.time.DateTimeException invalidTimestamp) {
+      return false;
+    }
+  }
+
+  /** The otherwise-current exact billing proof elapsed at the authoritative wall clock. */
+  public static final class BillingProofExpired extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    private BillingProofExpired() {
+      super("Account recent-reauthentication authority is unavailable");
+    }
   }
 
   private Account requireCurrentAccount(UUID accountId) {
@@ -643,13 +706,22 @@ public final class AccountRecentReauthenticationService {
   private static final class Attempt {
     private final AccountRecentReauthenticationEvidence evidence;
     private final PrimaryDenial denial;
+    private final AccountControlUiActorService.OriginalAccountBearerTimeRefused bearerTimeRefusal;
 
     private Attempt(AccountRecentReauthenticationEvidence evidence, PrimaryDenial denial) {
+      this(evidence, denial, null);
+    }
+
+    private Attempt(
+        AccountRecentReauthenticationEvidence evidence,
+        PrimaryDenial denial,
+        AccountControlUiActorService.OriginalAccountBearerTimeRefused bearerTimeRefusal) {
       if ((evidence == null) == (denial == null)) {
         throw new IllegalArgumentException("Exactly one reauthentication result is required");
       }
       this.evidence = evidence;
       this.denial = denial;
+      this.bearerTimeRefusal = bearerTimeRefusal;
     }
 
     static Attempt success(AccountRecentReauthenticationEvidence evidence) {

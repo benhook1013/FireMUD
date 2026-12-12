@@ -10,6 +10,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAuthority;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl.ControlUiPrimaryIdentity;
@@ -24,6 +25,8 @@ import tools.jackson.databind.json.JsonMapper;
 /** Genuine durable control-ui owner state. No caller-provided registry or evidence is accepted. */
 public class AccountControlUiIssuanceRepository {
   private static final String TABLE = "account_control_ui_issuance_operations";
+  private static final int REPLAY_LOCK_TIMEOUT_MILLIS = 750;
+  private static final int REVOCATION_STATEMENT_TIMEOUT_MILLIS = 750;
   static final long MAX_REDIS_SAFE_INTEGER = 9_007_199_254_740_991L;
   private static final JsonMapper JSON =
       JsonMapper.builder()
@@ -46,6 +49,66 @@ public class AccountControlUiIssuanceRepository {
     requireTransaction();
     Record row = dsl.fetchOne("SELECT * FROM " + TABLE + " WHERE request_id = ?", requestId);
     return row == null ? null : decodeStored(row);
+  }
+
+  /** Serialize the bounded credential-replay budget without locking an Account source row. */
+  void lockReplayRequest(UUID requestId) {
+    requireTransaction();
+    Objects.requireNonNull(requestId);
+    withReplayLockTimeout(() ->
+        dsl.fetch(
+            "SELECT pg_advisory_xact_lock(hashtextextended(?::text, ?))",
+            requestId,
+            "control-ui-issuance-replay".hashCode()));
+  }
+
+  private <T> T withReplayLockTimeout(Supplier<T> statement) {
+    Integer previous =
+        dsl.fetchSingle(
+                "SELECT setting::integer FROM pg_catalog.pg_settings"
+                    + " WHERE name = 'lock_timeout' AND unit = 'ms'")
+            .get(0, Integer.class);
+    if (previous == null || previous < 0) throw denied();
+    boolean override = previous == 0 || previous > REPLAY_LOCK_TIMEOUT_MILLIS;
+    if (override) setReplayLockTimeout(REPLAY_LOCK_TIMEOUT_MILLIS);
+    T result = statement.get();
+    // A failed lock statement aborts this transaction, clearing the local setting on rollback.
+    // On success restore the prior budget without releasing transaction-owned locks.
+    if (override) setReplayLockTimeout(previous);
+    return result;
+  }
+
+  private void setReplayLockTimeout(int milliseconds) {
+    dsl.fetch("SELECT set_config('lock_timeout', ?, true)", milliseconds + "ms");
+  }
+
+  int countReplayFailures(Stored original) {
+    requireTransaction();
+    Record row =
+        dsl.fetchOne(
+            "SELECT count(*)::integer AS failures FROM account_control_ui_issuance_replay_failures"
+                + " WHERE operation_id = ? AND request_id = ?",
+            original.operationId,
+            original.requestId);
+    Integer failures = row == null ? null : row.get("failures", Integer.class);
+    if (failures == null || failures < 0 || failures > 5) throw denied();
+    return failures;
+  }
+
+  void recordReplayFailure(Stored original) {
+    requireTransaction();
+    int next = countReplayFailures(original) + 1;
+    if (next > 5) throw denied();
+    // The foreign-key check can wait for a lock on the exact issuance row.
+    int inserted =
+        withReplayLockTimeout(() ->
+            dsl.execute(
+                "INSERT INTO account_control_ui_issuance_replay_failures"
+                    + " (operation_id, request_id, failure_number) VALUES (?, ?, ?)",
+                original.operationId,
+                original.requestId,
+                next));
+    if (inserted != 1) throw denied();
   }
 
   Stored findToken(String tokenHash) {
@@ -233,12 +296,12 @@ public class AccountControlUiIssuanceRepository {
         "INSERT INTO "
             + TABLE
             + " (request_id, operation_id, token_jti, account_uuid, tenant_uuid,"
-            + " authorization_scope, caller_workload,"
-            + " caller_context_id, request_mac_key_id, request_digest, claims_payload, source_payload,"
-            + " bundle_payload, signer_receipt, issued_at_epoch_second, expires_at_epoch_second,"
-            + " registry_cleanup_deadline_epoch_millis, recovery_expires_at, status)"
-            + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::timestamptz, 'PREPARED')"
-            + " ON CONFLICT (request_id) DO NOTHING",
+            + " authorization_scope, caller_workload, caller_context_id, request_mac_key_id,"
+            + " request_digest, claims_payload, source_payload, bundle_payload, signer_receipt,"
+            + " issued_at_epoch_second, expires_at_epoch_second,"
+            + " registry_cleanup_deadline_epoch_millis, recovery_expires_at, status) VALUES (?, ?,"
+            + " ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::timestamptz, 'PREPARED') ON"
+            + " CONFLICT (request_id) DO NOTHING",
         values);
   }
 
@@ -280,15 +343,18 @@ public class AccountControlUiIssuanceRepository {
       AccountControlUiSignerOwner.Capture signer) {
     requireTransaction();
     Stored current = lockExact(original);
-    if (!Arrays.equals(current.signerReceipt, signer.receipt())
-        || !"PREPARED".equals(current.status)) {
-      throw denied();
+    requireNotDurablyDenied(current);
+    if (!Arrays.equals(current.signerReceipt, signer.receipt())) throw denied();
+    if ("CANDIDATE".equals(current.status) || "COMMITTED".equals(current.status)) {
+      // Exact retry lost the transition. Only the existing envelope may now be recovered.
+      return current;
     }
+    if (!"PREPARED".equals(current.status)) throw denied();
     byte[] pending = registry(current, signer, tokenHash, false);
     byte[] active = registry(current, signer, tokenHash, true);
     dsl.execute(
-        "INSERT INTO account_control_ui_response_envelopes"
-            + " (operation_id, encrypted_response, owner_binding, recovery_expires_at) VALUES (?, ?, ?, ?::timestamptz)",
+        "INSERT INTO account_control_ui_response_envelopes (operation_id, encrypted_response,"
+            + " owner_binding, recovery_expires_at) VALUES (?, ?, ?, ?::timestamptz)",
         current.operationId,
         envelope,
         binding,
@@ -296,8 +362,8 @@ public class AccountControlUiIssuanceRepository {
     if (dsl.execute(
             "UPDATE "
                 + TABLE
-                + " SET status = 'CANDIDATE', token_hash = ?, pending_registry = ?, active_registry = ?"
-                + " WHERE operation_id = ? AND status = 'PREPARED'",
+                + " SET status = 'CANDIDATE', token_hash = ?, pending_registry = ?, active_registry"
+                + " = ? WHERE operation_id = ? AND status = 'PREPARED'",
             tokenHash,
             pending,
             active,
@@ -311,11 +377,18 @@ public class AccountControlUiIssuanceRepository {
   Committed commit(Stored original, AccountControlUiCoordination.Receipt pending) {
     requireTransaction();
     Stored current = lockExact(original);
-    if (!Objects.equals(current.tokenHash, pending.tokenHash)
+    requireNotDurablyDenied(current);
+    boolean alreadyCommitted = "COMMITTED".equals(current.status);
+    if ((!alreadyCommitted && !"CANDIDATE".equals(current.status))
+        || !Objects.equals(current.tokenHash, pending.tokenHash)
+        || current.pendingRegistry == null
         || !hash(current.pendingRegistry).equals(pending.recordDigest)
-        || current.expiryMillis() != pending.expiryMillis
-        || !"CANDIDATE".equals(current.status)) {
+        || current.expiryMillis() != pending.expiryMillis) {
       throw denied();
+    }
+    if (alreadyCommitted) {
+      // Another exact retry committed after this caller obtained its pending readback.
+      return new Committed(current);
     }
     byte[] receipt =
         AccountControlUiAuthority.canonical(
@@ -347,8 +420,14 @@ public class AccountControlUiIssuanceRepository {
     return requireCommitted(findRequest(current.requestId));
   }
 
+  boolean isDurablyRevoked(Stored original) {
+    var current = readExact(original, false);
+    return "REVOKING".equals(current.status) || "REVOKED".equals(current.status);
+  }
+
   Committed requireCommitted(Stored original) {
     Stored current = lockExact(original);
+    requireNotDurablyDenied(current);
     if (!"COMMITTED".equals(current.status)) {
       throw denied();
     }
@@ -374,6 +453,37 @@ public class AccountControlUiIssuanceRepository {
       throw denied();
     }
     return findRequest(current.requestId);
+  }
+
+  void boundRevocationMaintenanceQueries() {
+    requireTransaction();
+    Integer previous =
+        dsl.fetchSingle(
+                "SELECT setting::integer FROM pg_catalog.pg_settings"
+                    + " WHERE name = 'statement_timeout' AND unit = 'ms'")
+            .get(0, Integer.class);
+    if (previous == null || previous < 0) throw denied();
+    if (previous == 0 || previous > REVOCATION_STATEMENT_TIMEOUT_MILLIS) {
+      dsl.fetch(
+          "SELECT set_config('statement_timeout', ?, true)",
+          REVOCATION_STATEMENT_TIMEOUT_MILLIS + "ms");
+    }
+  }
+
+  /** One already-durable, non-authorizing intent. Never holds SQL across Coordination. */
+  Stored nextDurableRevocation(UUID after, long nowMillis) {
+    requireTransaction();
+    String eligible =
+        "SELECT * FROM "
+            + TABLE
+            + " WHERE status = 'REVOKING'"
+            + " AND registry_cleanup_deadline_epoch_millis > ?";
+    Record row =
+        after == null
+            ? dsl.fetchOne(eligible + " ORDER BY operation_id LIMIT 1", nowMillis)
+            : dsl.fetchOne(
+                eligible + " AND operation_id > ? ORDER BY operation_id LIMIT 1", nowMillis, after);
+    return row == null ? null : decodeStored(row);
   }
 
   void finishRecoveryFailure(Stored original, AccountControlUiCoordination.Receipt receipt) {
@@ -443,11 +553,22 @@ public class AccountControlUiIssuanceRepository {
         value.get("encrypted_response", byte[].class), value.get("owner_binding", byte[].class));
   }
 
+  private static void requireNotDurablyDenied(Stored current) {
+    if (java.util.List.of("FAILED", "REVOKING", "REVOKED").contains(current.status)) {
+      throw new AccountControlUiIssuanceService.PermanentRecoveryDenialException();
+    }
+  }
+
   private Stored lockExact(Stored original) {
+    return readExact(original, true);
+  }
+
+  private Stored readExact(Stored original, boolean lock) {
     requireTransaction();
     Record row =
         dsl.fetchOne(
-            "SELECT * FROM " + TABLE + " WHERE operation_id = ? FOR UPDATE", original.operationId);
+            "SELECT * FROM " + TABLE + " WHERE operation_id = ?" + (lock ? " FOR UPDATE" : ""),
+            original.operationId);
     if (row == null) {
       throw denied();
     }

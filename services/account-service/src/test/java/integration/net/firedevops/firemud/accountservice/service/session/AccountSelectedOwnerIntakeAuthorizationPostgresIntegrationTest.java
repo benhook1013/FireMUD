@@ -619,7 +619,9 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
         assertThat(revoking.status).isEqualTo("REVOKING");
       } else {
         serviceClock.advance(Duration.ofSeconds(31));
-        assertThatThrownBy(fixture::issueCreator).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(fixture::issueCreator)
+            .isInstanceOf(AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
+        awaitDurableRevocation(fixture, f.dsl, issuanceOperationId);
       }
       assertThat(
               f.dsl
@@ -2613,6 +2615,25 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
       Thread.sleep(10);
     } while (System.nanoTime() < deadline);
     throw new AssertionError("Original Account issuance did not reach its immutable DB expiry");
+  }
+
+  private static void awaitDurableRevocation(
+      AccountControlUiOriginalOrderFixture fixture, DSLContext dsl, UUID issuanceOperationId)
+      throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+    String status;
+    do {
+      // A failed acknowledgement leaves the durable row pending and may require a cursor reset.
+      fixture.runIssuanceRevocationMaintenance();
+      status =
+          dsl.fetchSingle(
+                  "SELECT status FROM account_control_ui_issuance_operations WHERE operation_id = ?",
+                  issuanceOperationId)
+              .get("status", String.class);
+      if ("REVOKED".equals(status)) return;
+      Thread.sleep(20);
+    } while (System.nanoTime() - deadline < 0);
+    assertThat(status).as("durable issuer revocation").isEqualTo("REVOKED");
   }
 
   private static void awaitRecoverySourceLockWait(DSLContext dsl, int finalizationBackendPid)

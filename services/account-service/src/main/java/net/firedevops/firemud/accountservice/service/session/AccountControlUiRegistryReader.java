@@ -83,29 +83,40 @@ public final class AccountControlUiRegistryReader {
       throw denied();
     }
     try (var connection = connections.openPinnedConnection()) {
-      if (connection == null
-          || !connection.isOpen()
-          || connection.getOptions() == null
-          || connection.getOptions().isAutoReconnect()) {
+      if (connection == null || !connection.isOpen()) {
+        throw new RegistryUnavailableException();
+      }
+      if (connection.getOptions() == null || connection.getOptions().isAutoReconnect()) {
         throw denied();
       }
       RedisCommands<byte[], byte[]> commands = connection.sync();
       if (!REQUIRED_ACL_IDENTITY.equals(commands.aclWhoami())) {
-        throw denied();
+        throw new RegistryUnavailableException();
       }
       byte[] key = (TOKEN_KEY_PREFIX + tokenHash).getBytes(StandardCharsets.US_ASCII);
       byte[] exact = commands.get(key);
+      if (exact == null) {
+        throw new RegistryAbsentException();
+      }
       Map<String, Object> record = parseActiveRecord(exact, tokenHash);
       long expiresAtMillis =
           checkedCleanupDeadlineMillis(
               record.get("exp"), record.get("registryCleanupDeadlineEpochMillis"));
       Long physicalExpiry = commands.pexpiretime(key);
-      if (physicalExpiry == null || physicalExpiry.longValue() != expiresAtMillis) {
-        throw denied();
+      if (physicalExpiry == null) {
+        throw new RegistryUnavailableException();
+      }
+      if (physicalExpiry.longValue() == -2L) {
+        throw new RegistryAbsentException();
+      }
+      if (physicalExpiry.longValue() != expiresAtMillis) {
+        throw new RegistryExpiryRefusedException();
       }
       return exact.clone();
+    } catch (RegistryRefusedException | RegistryUnavailableException classified) {
+      throw classified;
     } catch (RuntimeException unavailable) {
-      throw denied();
+      throw new RegistryUnavailableException();
     }
   }
 
@@ -213,7 +224,25 @@ public final class AccountControlUiRegistryReader {
   }
 
   private static IllegalStateException denied() {
-    return new IllegalStateException(
-        "Exact Account active control-ui registry evidence unavailable");
+    return new RegistryRefusedException();
+  }
+
+  /** Dependency failure cannot certify revocation or make a cached token authoritative. */
+  public static final class RegistryUnavailableException extends IllegalStateException {
+    private RegistryUnavailableException() {
+      super("Account control-ui registry transport unavailable");
+    }
+  }
+
+  /** The active record was absent, rather than present but unusable. */
+  public static final class RegistryAbsentException extends RegistryRefusedException {}
+
+  /** A readable record contradicted its physical expiry, not merely absent evidence. */
+  public static final class RegistryExpiryRefusedException extends RegistryRefusedException {}
+
+  public static class RegistryRefusedException extends IllegalStateException {
+    public RegistryRefusedException() {
+      super("Exact Account active control-ui registry evidence unavailable");
+    }
   }
 }

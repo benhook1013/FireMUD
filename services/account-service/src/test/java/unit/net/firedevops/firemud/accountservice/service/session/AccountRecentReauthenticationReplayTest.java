@@ -31,6 +31,7 @@ import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerati
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository.AuthorityScope;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository.IssuanceFence;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository.ScopeState;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.FreshReauthenticationInvoiceBusy;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
@@ -519,9 +520,11 @@ class AccountRecentReauthenticationReplayTest {
             })
         .when(bind)
         .accept(bound.evidence);
+    var bearerCheckTransactions = new ArrayList<Boolean>();
     doAnswer(
             call -> {
-              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+              bearerCheckTransactions.add(
+                  TransactionSynchronizationManager.isActualTransactionActive());
               return null;
             })
         .when(actors)
@@ -530,9 +533,12 @@ class AccountRecentReauthenticationReplayTest {
             bound.service.reauthenticateAndBindBilling(
                 exactRequest, actors, "controlled-bearer", effective -> {}, bind))
         .isSameAs(bound.evidence);
-    var bindingOrder = inOrder(bind, actors);
+    var bindingOrder = inOrder(bind, actors, bound.repository);
     bindingOrder.verify(bind).accept(bound.evidence);
     bindingOrder.verify(actors).requireCurrentOriginalToken(actor);
+    bindingOrder.verify(bound.repository).readExactOriginal(bound.evidence);
+    bindingOrder.verify(actors).requireCurrentOriginalToken(actor);
+    assertThat(bearerCheckTransactions).containsExactly(true, false);
     verify(bound.repository).findByEvidenceId(evidenceId);
     verify(bound.crypto, times(2)).recentReauthenticationRequestMac(eq("prior-key"), any());
     verify(bound.crypto, never()).currentKeyId();
@@ -568,6 +574,62 @@ class AccountRecentReauthenticationReplayTest {
         .isInstanceOf(AccountRecentReauthenticationService.IdempotencyConflictException.class);
     verify(bind, times(1)).accept(any());
     verifyNoInteractions(bound.primary);
+
+    var signedIntake =
+        new net.firedevops.firemud.accountservice.repository
+            .AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained();
+    org.mockito.Mockito.doThrow(signedIntake).when(bind).accept(bound.evidence);
+    assertThatThrownBy(() ->
+            bound.service.reauthenticateAndBindBilling(
+                exactRequest, actors, "controlled-bearer", effective -> {}, bind))
+        .isSameAs(signedIntake);
+    var billingExpiry =
+        new net.firedevops.firemud.accountservice.repository
+            .AccountHostingFirstInvoicePaymentRepository.BillingTimeExpired();
+    org.mockito.Mockito.doAnswer(
+            ignored -> {
+              throw billingExpiry;
+            })
+        .when(bind)
+        .accept(bound.evidence);
+    assertThatThrownBy(() ->
+            bound.service.reauthenticateAndBindBilling(
+                exactRequest, actors, "controlled-bearer", effective -> {}, bind))
+        .isSameAs(billingExpiry);
+
+    // The fixture raises only the typed business refusal; no database or lock is involved.
+    var busy = mock(FreshReauthenticationInvoiceBusy.class);
+    org.mockito.Mockito.doThrow(busy).when(bind).accept(bound.evidence);
+    assertThatThrownBy(() ->
+            bound.service.reauthenticateAndBindBilling(
+                exactRequest, actors, "controlled-bearer", effective -> {}, bind))
+        .isSameAs(busy);
+    var expired = mock(AccountControlUiActorService.OriginalAccountBearerTimeRefused.class);
+    org.mockito.Mockito.doThrow(expired).when(actors).requireCurrentOriginalToken(actor);
+    assertThatThrownBy(() ->
+            bound.service.reauthenticateAndBindBilling(
+                exactRequest, actors, "controlled-bearer", effective -> {}, bind))
+        .isSameAs(expired);
+
+    // Readback succeeds, but the original bearer is no longer current at response time.
+    org.mockito.Mockito.clearInvocations(bind, actors, bound.repository);
+    org.mockito.Mockito.doNothing().when(bind).accept(bound.evidence);
+    doAnswer(
+            ignored -> {
+              if (!TransactionSynchronizationManager.isActualTransactionActive()) throw expired;
+              return null;
+            })
+        .when(actors)
+        .requireCurrentOriginalToken(actor);
+    assertThatThrownBy(() ->
+            bound.service.reauthenticateAndBindBilling(
+                exactRequest, actors, "controlled-bearer", effective -> {}, bind))
+        .isSameAs(expired);
+    var expiryOrder = inOrder(bind, actors, bound.repository);
+    expiryOrder.verify(bind).accept(bound.evidence);
+    expiryOrder.verify(actors).requireCurrentOriginalToken(actor);
+    expiryOrder.verify(bound.repository).readExactOriginal(bound.evidence);
+    expiryOrder.verify(actors).requireCurrentOriginalToken(actor);
   }
 
   private static byte[] credentialFrame(byte[] payload) {

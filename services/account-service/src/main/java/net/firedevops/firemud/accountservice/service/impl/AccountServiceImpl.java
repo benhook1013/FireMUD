@@ -1414,13 +1414,46 @@ public class AccountServiceImpl implements AccountService {
       noRollbackFor = AuthenticationException.class)
   public ControlUiPrimaryIdentity authenticateControlUiPrimaryIdentity(
       String email, String secret) {
+    return authenticateControlUiPrimaryIdentity(email, secret, false);
+  }
+
+  /** Authenticates a checkout Account using only the canonical email selector. */
+  @Transactional(
+      propagation = org.springframework.transaction.annotation.Propagation.MANDATORY,
+      noRollbackFor = AuthenticationException.class)
+  public ControlUiPrimaryIdentity authenticateControlUiPrimaryIdentityByEmail(
+      String email, String secret) {
+    return authenticateControlUiPrimaryIdentity(email, secret, true);
+  }
+
+  private ControlUiPrimaryIdentity authenticateControlUiPrimaryIdentity(
+      String selector, String secret, boolean emailOnly) {
     if (!TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
       throw new IllegalStateException("Writable Account issuance transaction required");
     }
-    Account account = lockSelectedAccountForPrimaryAuthentication(email);
-    PrimaryAuthentication result = authenticateAccountIdentity(account, secret, true);
-    result.emailLoginChallenge().ifPresent(accountEmailLoginChallengeRepository::delete);
+    GameplayCredentialVerificationWork work =
+        emailOnly ? new GameplayCredentialVerificationWork(secret) : null;
+    PrimaryAuthentication result;
+    try {
+      Account account = lockSelectedAccountForPrimaryAuthentication(selector, emailOnly);
+      result = authenticateAccountIdentity(account, secret, true, work);
+      var challenge = result.emailLoginChallenge();
+      if (challenge.isPresent()
+          && !accountEmailLoginChallengeRepository.consumeUnexpired(challenge.orElseThrow())
+          && (!allowsPassword(account)
+              || !(work == null
+                  ? verifyPassword(secret, account.getPasswordHash())
+                  : work.verify(account.getPasswordHash())))) {
+        // A failed exact challenge consumption cannot authorize the request.
+        // The same secret may still independently prove the locked password.
+        throw invalidCredentials();
+      }
+    } finally {
+      // Checkout uses the same bounded verification budget even when selection
+      // or a real credential check refuses the request.
+      if (work != null) work.complete();
+    }
     UUID accountUuid = UUID.fromString(accountMapper.toDto(result.account()).id());
     return new ControlUiPrimaryIdentity(accountUuid);
   }
@@ -1557,17 +1590,20 @@ public class AccountServiceImpl implements AccountService {
     }
   }
 
-  private Account lockSelectedAccountForPrimaryAuthentication(String selector) {
+  private Account lockSelectedAccountForPrimaryAuthentication(String selector, boolean emailOnly) {
     String normalizedSelector = EmailCanonicalization.normalize(selector);
     Account selectedAccount =
-        findAccountForAuthentication(selector).orElseThrow(this::invalidCredentials);
+        (emailOnly
+                ? accountRepository.findByEmail(normalizedSelector)
+                : findAccountForAuthentication(selector))
+            .orElseThrow(this::invalidCredentials);
     if (selectedAccount.getId() == null || selectedAccount.getId() <= 0L) {
       throw invalidCredentials();
     }
     boolean selectedByEmail =
         normalizedSelector.equals(EmailCanonicalization.normalize(selectedAccount.getEmail()));
     boolean selectedByUsername =
-        !selectedByEmail && Objects.equals(selector, selectedAccount.getUsername());
+        !emailOnly && !selectedByEmail && Objects.equals(selector, selectedAccount.getUsername());
     if (!selectedByEmail && !selectedByUsername) {
       throw invalidCredentials();
     }

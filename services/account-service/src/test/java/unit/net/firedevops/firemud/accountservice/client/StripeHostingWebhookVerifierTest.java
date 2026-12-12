@@ -1,6 +1,7 @@
 package net.firedevops.firemud.accountservice.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.stripe.exception.SignatureVerificationException;
@@ -20,6 +21,7 @@ import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class StripeHostingWebhookVerifierTest {
   private static final String SECRET = "whsec_local_test_secret";
@@ -48,6 +50,18 @@ class StripeHostingWebhookVerifierTest {
     assertEquals("2025-02-24.acacia", event.providerApiVersion());
     assertEquals(false, event.livemode());
     assertEquals(NOW, event.receivedAt());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"", "\"api_version\":null,"})
+  void verifiesSignedEnvelopeWithoutATextualApiVersion(String replacement) throws Exception {
+    String payload = PAYLOAD.replace("\"api_version\":\"2025-02-24.acacia\",", replacement);
+    String signature = signatureHeader(SECRET, payload, NOW.getEpochSecond());
+
+    var event = new StripeHostingWebhookVerifier(SECRET, CLOCK).verify(payload, signature);
+
+    assertEquals("evt_local_signature_test", event.providerEventId());
+    assertNull(event.providerApiVersion());
   }
 
   @ParameterizedTest
@@ -86,6 +100,46 @@ class StripeHostingWebhookVerifierTest {
     assertThrows(
         SignatureVerificationException.class,
         () -> verifier.verify("not-json", "t=" + NOW.getEpochSecond() + ",v1=forged"));
+  }
+
+  @Test
+  void rejectsNonObjectEventEnvelopeAfterSignatureVerification() throws Exception {
+    StripeHostingWebhookVerifier verifier = new StripeHostingWebhookVerifier(SECRET, CLOCK);
+    String nonObject = " null ";
+    String signature = signatureHeader(SECRET, nonObject, NOW.getEpochSecond());
+    assertThrows(IllegalArgumentException.class, () -> verifier.verify(nonObject, signature));
+  }
+
+  @Test
+  void normalizesMalformedSignedEventObjectToInputRejection() throws Exception {
+    StripeHostingWebhookVerifier verifier = new StripeHostingWebhookVerifier(SECRET, CLOCK);
+    String malformed = "{\"object\":[]}";
+    String signature = signatureHeader(SECRET, malformed, NOW.getEpochSecond());
+    var rejection =
+        assertThrows(IllegalArgumentException.class, () -> verifier.verify(malformed, signature));
+    org.assertj.core.api.Assertions.assertThat(rejection)
+        .hasMessage("Verified Stripe event must be valid JSON")
+        .hasNoCause();
+  }
+
+  @ParameterizedTest
+  @MethodSource("malformedSignedEnvelopes")
+  void refusesInvalidOuterFieldsForNonPaymentEvents(String payload) throws Exception {
+    StripeHostingWebhookVerifier verifier = new StripeHostingWebhookVerifier(SECRET, CLOCK);
+    String signature = signatureHeader(SECRET, payload, NOW.getEpochSecond());
+
+    var rejection =
+        assertThrows(IllegalArgumentException.class, () -> verifier.verify(payload, signature));
+    org.assertj.core.api.Assertions.assertThat(rejection).hasNoCause();
+  }
+
+  private static Stream<String> malformedSignedEnvelopes() {
+    return Stream.of(
+        PAYLOAD.replace("\"livemode\":false", "\"livemode\":\"not-a-boolean\""),
+        PAYLOAD.replace(
+            "\"created\":" + NOW.getEpochSecond(), "\"created\":\"" + NOW.getEpochSecond() + "\""),
+        PAYLOAD.replace("\"api_version\":\"2025-02-24.acacia\"", "\"api_version\":15"),
+        PAYLOAD.replace("\"type\":\"customer.subscription.updated\"", "\"type\":5"));
   }
 
   @Test
