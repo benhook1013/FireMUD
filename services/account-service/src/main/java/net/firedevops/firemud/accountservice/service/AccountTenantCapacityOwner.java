@@ -35,6 +35,9 @@ import net.firedevops.firemud.accountservice.repository.AccountTenantCapacityRep
 import net.firedevops.firemud.accountservice.repository.AccountTenantCapacityRepository.CapacityException;
 import net.firedevops.firemud.accountservice.repository.AccountTenantCapacityRepository.PreAcceptanceExpiredException;
 import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
+import net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation;
+import net.firedevops.firemud.common.account.capacity.AccountCapacityOriginResolution;
+import net.firedevops.firemud.common.account.capacity.AccountCapacityOriginResolution.Status;
 import net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Evidence;
@@ -403,6 +406,49 @@ public final class AccountTenantCapacityOwner {
 
   private record CommitDecision(Result reservation, Refusal denial) {}
 
+  /**
+   * Bounded private lookup of an exact retained outcome, not registered as an RPC. This does not
+   * retire an attempt or create a refusal: without a retained reservation or refusal, the result is
+   * UNKNOWN. The retirement flag only requires the initial rearm fence on that missing-outcome path.
+   * Caller-owned Game Session custody is separate; this result never grants dispatch permission,
+   * capacity release, rearm, or negative execution evidence.
+   */
+  public AccountCapacityOriginResolution resolveOrigin(
+      Request request, String authenticatedCaller, boolean retireIfUnaccepted) {
+    requireCaller(request, authenticatedCaller);
+    request.requireStructurallyValid();
+    requireSupportedShape(request);
+    return inTransaction(
+        () -> {
+          lockPlayerAccount(request);
+          Record reservation = capacity.find(request.identity());
+          if (reservation != null) {
+            Result exact = capacity.exact(request, reservation);
+            return new AccountCapacityOriginResolution(
+                request,
+                Status.RESERVATION_RETAINED,
+                exact,
+                null,
+                AccountCapacityOriginContinuation.retained(
+                    request,
+                    exact,
+                    AccountTenantCapacityRepository.time(reservation, "reconcile_deadline")));
+          }
+          Record decision = originDecisions.find(request);
+          if (decision != null) {
+            if (!"NO_ACCEPT".equals(decision.get("decision", String.class))) throw unavailable();
+            return new AccountCapacityOriginResolution(
+                request, Status.NO_ACCEPT_RETAINED, null, decision.get("decision_id", UUID.class));
+          }
+          if (!retireIfUnaccepted)
+            return new AccountCapacityOriginResolution(request, Status.UNKNOWN, null, null);
+          // A missing initial reservation cannot authorize a made-up later rearm attempt.
+          if (request.capacityRearmFence() != 1) throw conflict();
+          // No exact denial was retained. Independent origin retirement is not authorized here.
+          return new AccountCapacityOriginResolution(request, Status.UNKNOWN, null, null);
+        });
+  }
+
   /** Only the Account-owned recovery worker calls this after storing terminal no-commit proof. */
   Result rearm(Request prior, Request next, UUID recoveryOwner, long claimFence) {
     prior.requireCommittable();
@@ -466,7 +512,7 @@ public final class AccountTenantCapacityOwner {
               CapacityAdmissionDigest.preimage(next),
               next.evidence().evaluationIdentity(),
               at(next.evidence().expiresAt()),
-              at(next.evidence().expiresAt().plusSeconds(60)),
+              at(AccountCapacityOriginContinuation.reconcileDeadline(next.evidence().expiresAt())),
               prior.identity().tenantId(),
               prior.identity().requestId(),
               prior.identity().admissionId(),

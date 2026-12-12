@@ -3200,7 +3200,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           coordinator.advanceWithSuccessorGrant(
               proof.scope, proof.prior, wall.get() + 5_000, null, budget -> budget.check());
       assertThat(id).isNotNull();
-      String before = proof.transferImage(id);
+      String retained = proof.itemImage(id);
       expireAfterLock.set(true);
       long deadline = wall.get() + 5_000;
       assertThatThrownBy(() -> proof.install(coordinator, id, deadline))
@@ -3208,7 +3208,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       assertThat(expireAfterLock).isFalse();
       assertThat(wall.get()).isLessThan(deadline);
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
-      assertThat(proof.transferImage(id)).isEqualTo(before);
+      assertThat(proof.transfers.readCurrent(id, 0).controlState()).isEqualTo("FROZEN");
+      assertThat(proof.itemImage(id)).isEqualTo(retained);
     }
   }
 

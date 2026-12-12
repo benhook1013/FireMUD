@@ -685,7 +685,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
         @Override
         public <RequestT, ResponseT> ClientCall<RequestT, ResponseT> newCall(
             MethodDescriptor<RequestT, ResponseT> method, CallOptions options) {
-          if (method.getBareMethodName().equals(withholdWorldRead.rpcMethod))
+          var selected = withholdWorldRead;
+          if (selected != null && method.getBareMethodName().equals(selected.rpcMethod))
             dispatchedWorldReadDeadline = options.getDeadline();
           return delegate.newCall(method, options);
         }

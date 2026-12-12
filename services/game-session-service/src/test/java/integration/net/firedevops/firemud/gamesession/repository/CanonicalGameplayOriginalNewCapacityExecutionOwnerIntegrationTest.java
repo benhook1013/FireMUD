@@ -14,15 +14,18 @@ import com.zaxxer.hikari.HikariDataSource;
 import io.grpc.Context;
 import io.grpc.ManagedChannel;
 import io.grpc.Status;
+import io.lettuce.core.AclSetuserArgs;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.codec.ByteArrayCodec;
 import io.lettuce.core.event.command.CommandListener;
 import io.lettuce.core.event.command.CommandStartedEvent;
 import io.lettuce.core.event.command.CommandSucceededEvent;
 import io.lettuce.core.protocol.CommandType;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Map;
@@ -36,13 +39,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import net.firedevops.firemud.common.account.capacity.AccountCapacityOriginResolution;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.gamesession.OperationDeadline;
-import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendClaimNotInvoked;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition;
+import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.DSLContext;
@@ -1624,6 +1628,263 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     assertThat(admin.type(ascii(capacityKey))).isEqualTo("none");
     assertThat(sqlImage()).isEqualTo(sqlBefore);
     assertThat(physicalImage()).isEqualTo(physicalBefore);
+  }
+
+  private void retainExactOriginSendWitness(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      CanonicalGameplayCapacityOrigin origin) {
+    var claim =
+        capacityOwner()
+            .authorizeAccountSendOwned(
+                source,
+                origin.request(),
+                new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
+                    origin.selectedOwnerId(), origin.selectedOwnerFence()),
+                OperationDeadline.start(CLOCK, deadline()),
+                origin);
+    assertThat(claim.disposition())
+        .isEqualTo(
+            net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition
+                .AUTHORIZE_NEW);
+    claim.finish().accept(true);
+  }
+
+  @Test
+  void acknowledgedOriginInstallResumesExactFinalWithoutRedisInstallReplay() throws Exception {
+    repairAccountMember();
+    bridge(false);
+    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
+    var origin = prepareControlledOrigin(source);
+    retainExactOriginSendWitness(source, origin);
+    var account = controlledAccountOpen();
+    var issuer = issuerOpen();
+    try (var credential =
+            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
+        var template = credential.template();
+        var bound = template.bindCapacityExecution(controlledCapacity)) {
+      capacityOwner()
+          .authorizeWithOrigin(
+              source,
+              bound,
+              account,
+              issuer,
+              controlledCapacity,
+              OperationDeadline.start(CLOCK, deadline()),
+              origin);
+      var assignment = tags.assignmentForTransition(fixture.transitionId());
+      var executionKey = ascii(capacityKey(assignment));
+      assertThat(admin.hget(executionKey, ascii("state"))).containsExactly(ascii("AUTHORIZED"));
+      assertThat(admin.get(ascii(installation.sessionKey())))
+          .containsExactly(source.candidate().canonicalBytes());
+      var executionBeforeRetry =
+          fixture
+              .dsl()
+              .fetchSingle(
+                  "SELECT status, xmin::text AS revision FROM"
+                      + " game_session_original_new_capacity_execution WHERE execution_digest = ?",
+                  controlledCapacity.digest());
+      assertThat(executionBeforeRetry.get("status", String.class)).isEqualTo("AUTHORIZED");
+
+      // A recreated owner resumes after acknowledged INSTALL and before the first FINAL.
+      var restarted = capacityOwner();
+      String retainedBeforeOrdinary = sqlImage();
+      Map<String, String> physicalBeforeOrdinary = physicalImage();
+      assertThatThrownBy(() -> restarted.requireOrdinaryAdmission(origin.request(), deadline()))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Exact capacity origin custody unavailable");
+      assertThatThrownBy(
+              () ->
+                  restarted.authorize(
+                      source, bound, account, issuer, controlledCapacity, deadline()))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Exact capacity origin custody unavailable");
+      assertThat(sqlImage()).isEqualTo(retainedBeforeOrdinary);
+      assertThat(physicalImage()).isEqualTo(physicalBeforeOrdinary);
+      admin.aclSetuser(PRINCIPAL, new AclSetuserArgs().removeCommand(CommandType.EVALSHA));
+      try {
+        byte[] originKey = ascii(origin.redisKey());
+        admin.pexpire(originKey, 60_000);
+        assertThatThrownBy(
+                () ->
+                    restarted.authorizeWithOrigin(
+                        source,
+                        bound,
+                        account,
+                        issuer,
+                        controlledCapacity,
+                        OperationDeadline.start(CLOCK, deadline()),
+                        origin))
+            .isInstanceOf(IllegalStateException.class);
+        assertThat(admin.persist(originKey)).isTrue();
+        restarted.authorizeWithOrigin(
+            source,
+            bound,
+            account,
+            issuer,
+            controlledCapacity,
+            OperationDeadline.start(CLOCK, deadline()),
+            origin);
+      } finally {
+        admin.aclSetuser(PRINCIPAL, new AclSetuserArgs().addCommand(CommandType.EVALSHA));
+      }
+      assertThat(
+              fixture
+                  .dsl()
+                  .fetchSingle(
+                      "SELECT status, xmin::text AS revision FROM"
+                          + " game_session_original_new_capacity_execution WHERE execution_digest ="
+                          + " ?",
+                      controlledCapacity.digest()))
+          .isEqualTo(executionBeforeRetry);
+      regionBinding.owner().revalidateOriginalNewFinalBinding(regionBinding.installation(), source);
+      var finalOwner =
+          restarted.bindFinalOwnerToOrigin(
+              new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
+                  ownerClient, catalog, CLOCK, tags),
+              origin,
+              deadline());
+      try (var actual =
+          finalOwner.finalizeOriginalNewOnce(
+              source, bound, account, issuer, controlledCapacity, deadline())) {
+        inventory.commitOriginalNewFinalAdmission(actual);
+        assertThat(admin.get(ascii(installation.sessionKey())))
+            .containsExactly(actual.exactCanonicalBytes());
+        assertThat(admin.hget(executionKey, ascii("state"))).containsExactly(ascii("COMMITTED"));
+      }
+    }
+  }
+
+  @Test
+  void expiredRedisBudgetCannotDispatchOriginWithLongerCallerDeadline() throws Exception {
+    repairAccountMember();
+    bridge(false);
+    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
+    var origin = prepareControlledOrigin(source);
+    retainExactOriginSendWitness(source, origin);
+    var assignment = tags.assignmentForTransition(fixture.transitionId());
+    Clock skewedClock = Clock.offset(CLOCK, Duration.ofSeconds(-10));
+    var account = controlledAccountOpen(skewedClock);
+    var issuer = issuerOpen();
+    var skewedOwner =
+        new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+            fixture.dsl(), ownerClient, catalog, skewedClock, tags);
+    long callerDeadline = CLOCK.millis() + 30_000L;
+    try (var credential =
+            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
+        var template = credential.template();
+        var bound = template.bindCapacityExecution(controlledCapacity)) {
+      assertThatThrownBy(
+              () ->
+                  skewedOwner.authorizeWithOrigin(
+                      source,
+                      bound,
+                      account,
+                      issuer,
+                      controlledCapacity,
+                      OperationDeadline.start(skewedClock, callerDeadline),
+                      origin))
+          .isInstanceOf(IllegalStateException.class);
+    }
+    assertThat(admin.hget(ascii(origin.redisKey()), ascii("state"))).containsExactly(ascii("OPEN"));
+    assertThat(admin.exists(ascii(capacityKey(assignment)))).isZero();
+    var repository = new CanonicalGameplayCapacityOriginRepository(fixture.dsl());
+    assertThat(repository.read(origin).state())
+        .isEqualTo(CanonicalGameplayCapacityOrigin.State.DISPATCH_CLAIMED);
+    assertThat(
+            fixture
+                .dsl()
+                .fetchSingle(
+                    "SELECT status FROM game_session_original_new_capacity_execution WHERE"
+                        + " execution_digest=?",
+                    controlledCapacity.digest())
+                .get(0, String.class))
+        .isEqualTo("INSTALL_DISPATCHED");
+  }
+
+  @Test
+  void originRecoveryUsesTheTwoBackgroundSlotsAndTheFourOperationCeiling() throws Exception {
+    repairAccountMember();
+    bridge(false);
+    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
+    var origin = prepareControlledOrigin(source);
+    var owner = capacityOwner();
+    var permit = owner.beginOriginObservation(origin.request(), deadline());
+    var refusal =
+        new AccountCapacityOriginResolution(
+            origin.request(),
+            AccountCapacityOriginResolution.Status.NO_ACCEPT_RETAINED,
+            null,
+            UUID.randomUUID());
+    var backgroundEntered = new CountDownLatch(2);
+    var foregroundEntered = new CountDownLatch(2);
+    var release = new CompletableFuture<Void>();
+    try (var callers = Executors.newFixedThreadPool(4)) {
+      java.util.function.Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, Boolean>
+          background =
+              budget -> {
+                backgroundEntered.countDown();
+                release.join();
+                return true;
+              };
+      java.util.function.Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, Boolean>
+          foreground =
+              budget -> {
+                foregroundEntered.countDown();
+                release.join();
+                return true;
+              };
+      var firstBackground =
+          callers.submit(
+              () ->
+                  CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
+                      CLOCK, deadline(), background));
+      var secondBackground =
+          callers.submit(
+              () ->
+                  CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
+                      CLOCK, deadline(), background));
+      try {
+        assertThat(backgroundEntered.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThatThrownBy(() -> owner.beginOriginObservation(origin.request(), deadline()))
+            .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> owner.receiveOriginResolution(refusal, permit, deadline()))
+            .isInstanceOf(IllegalStateException.class);
+        var firstForeground =
+            callers.submit(
+                () ->
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+                        CLOCK, deadline(), foreground));
+        var secondForeground =
+            callers.submit(
+                () ->
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+                        CLOCK, deadline(), foreground));
+        assertThat(foregroundEntered.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThatThrownBy(
+                () ->
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+                        CLOCK, deadline(), budget -> true))
+            .isInstanceOf(IllegalStateException.class);
+        release.complete(null);
+        assertThat(firstForeground.get(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(secondForeground.get(2, TimeUnit.SECONDS)).isTrue();
+      } finally {
+        release.complete(null);
+      }
+      assertThat(firstBackground.get(2, TimeUnit.SECONDS)).isTrue();
+      assertThat(secondBackground.get(2, TimeUnit.SECONDS)).isTrue();
+    }
+    Clock afterPermit =
+        Clock.offset(CLOCK, Duration.between(CLOCK.instant(), permit.deadline()).plusMillis(1));
+    var resumedOwner =
+        new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+            fixture.dsl(), ownerClient, catalog, afterPermit, tags);
+    long resumedDeadline = afterPermit.millis() + 10_000L;
+    var nextPermit = resumedOwner.beginOriginObservation(origin.request(), resumedDeadline);
+    assertThat(nextPermit.ordinal()).isEqualTo(permit.ordinal() + 1);
+    resumedOwner.receiveOriginResolution(refusal, nextPermit, resumedDeadline);
+    assertThat(admin.hget(ascii(origin.redisKey()), ascii("state")))
+        .containsExactly(ascii("DENIED"));
   }
 
   @Test

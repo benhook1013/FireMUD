@@ -26,6 +26,7 @@ import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecis
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
+import net.firedevops.firemud.gamesession.service.CanonicalGameplayCapacityOriginCustodyRedisScriptContribution;
 import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -107,6 +108,9 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSup
                     .CanonicalGameplayOriginalNewCandidateRedisScriptContribution(),
                 new net.firedevops.firemud.gamesession.service
                     .CanonicalGameplayOriginalNewFinalAdmissionRedisScriptContribution(),
+                new net.firedevops.firemud.gamesession.service
+                    .CanonicalGameplayOriginalNewOriginFinalAdmissionRedisScriptContribution(),
+                new CanonicalGameplayCapacityOriginCustodyRedisScriptContribution(),
                 new net.firedevops.firemud.gamesession.service
                     .CanonicalGameplayAccountMemberRepairRedisScriptContribution(),
                 new net.firedevops.firemud.gamesession.service
@@ -748,5 +752,44 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSup
 
   static byte[] ascii(String value) {
     return value.getBytes(StandardCharsets.US_ASCII);
+  }
+
+  CanonicalGameplayCapacityOrigin prepareControlledOrigin(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source)
+      throws java.io.IOException {
+    var assignment = tags.assignmentForTransition(fixture.transitionId());
+    var origin =
+        new CanonicalGameplayCapacityOrigin(
+            controlledCapacity.request(),
+            source.candidate(),
+            assignment.tenantGameplayTag(),
+            controlledCapacity.selectedOwnerId(),
+            controlledCapacity.selectedOwnerFence());
+    assertThat(
+            new CanonicalGameplayCapacityOriginRepository(fixture.dsl())
+                .prepare(origin)
+                .insertedByThisCall())
+        .isTrue();
+    var descriptor =
+        catalog.require(CanonicalGameplayCapacityOriginCustodyRedisScriptContribution.SCRIPT_ID);
+    try (var input = getClass().getClassLoader().getResourceAsStream(descriptor.resourcePath())) {
+      if (input == null) throw new IllegalStateException("Origin custody script is unavailable");
+      new CanonicalGameplayCapacityOriginRedisOwner(
+              () -> ownerClient.connect(ByteArrayCodec.INSTANCE),
+              () -> TimeUnit.SECONDS.toMillis(5),
+              close -> close.orTimeout(5, TimeUnit.SECONDS).join(),
+              input.readAllBytes(),
+              descriptor.sha256())
+          .apply(
+              origin,
+              CanonicalGameplayCapacityOriginRedisOwner.Action.INIT,
+              origin.selectedOwnerId(),
+              origin.selectedOwnerFence(),
+              origin.selectedOwnerId(),
+              origin.selectedOwnerFence(),
+              CanonicalGameplayCapacityOrigin.State.OPEN,
+              deadline());
+    }
+    return origin;
   }
 }

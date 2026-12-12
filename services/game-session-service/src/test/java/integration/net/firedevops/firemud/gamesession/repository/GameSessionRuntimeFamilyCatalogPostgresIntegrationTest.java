@@ -4,9 +4,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import integration.net.firedevops.firemud.gamesession.repository.CanonicalHumanPublicationOwnerTestFixtures;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.time.OffsetDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -16,6 +19,10 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest;
+import net.firedevops.firemud.common.account.capacity.CapacityAdmissionTestFixture;
+import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.gamesession.GameSessionRuntimeFamilyCatalog;
 import net.firedevops.firemud.common.gamesession.GameSessionRuntimeFamilyCatalog.FactKind;
 import net.firedevops.firemud.common.gamesession.GameSessionRuntimeFamilyCatalog.FreshDisposition;
@@ -26,8 +33,10 @@ import net.firedevops.firemud.common.gamesession.GameSessionRuntimeFamilyCatalog
 import net.firedevops.firemud.common.gamesession.GameSessionRuntimeFamilyCatalog.StateClass;
 import net.firedevops.firemud.common.gamesession.GameSessionRuntimeFamilyCatalogCodec;
 import net.firedevops.firemud.common.publication.RealmEntryPolicy;
+import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
+import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.dto.CreateCanonicalRealmCatalogRequest;
 import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate;
 import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.ConnectionSettings;
@@ -94,7 +103,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       Map<String, String> before = f.rows(f.tables());
       var evidence = f.owner().capture(request());
       var catalog = evidence.catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(9);
+      assertThat(catalog.catalogEpoch()).isEqualTo(11);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -105,22 +114,24 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           .isEqualTo(f.tables().size());
       for (String name : List.of("gameplay_command", "remote_followup")) {
         assertThat(catalog.families())
-            .anySatisfy(family -> {
-              assertThat(family.familyId()).isEqualTo(name);
-              assertThat(family.stateClass()).isEqualTo(StateClass.UNKNOWN);
-              assertThat(family.freshDisposition())
-                  .isEqualTo(FreshDisposition.STATE_CLASS_UNKNOWN_BLOCKING);
-            });
+            .anySatisfy(
+                family -> {
+                  assertThat(family.familyId()).isEqualTo(name);
+                  assertThat(family.stateClass()).isEqualTo(StateClass.UNKNOWN);
+                  assertThat(family.freshDisposition())
+                      .isEqualTo(FreshDisposition.STATE_CLASS_UNKNOWN_BLOCKING);
+                });
       }
       assertThat(catalog.families())
-          .anySatisfy(family -> {
-            assertThat(family.familyId()).isEqualTo("game_manifest");
-            assertThat(family.stateClass()).isEqualTo(StateClass.UNRESOLVED);
-            assertThat(family.freshDisposition())
-                .isEqualTo(FreshDisposition.UNSUPPORTED_SOURCE_BLOCKING);
-            assertThat(family.ownerConsequence())
-                .contains("legacy", "tenant", "Not build or FRESH authority");
-          });
+          .anySatisfy(
+              family -> {
+                assertThat(family.familyId()).isEqualTo("game_manifest");
+                assertThat(family.stateClass()).isEqualTo(StateClass.UNRESOLVED);
+                assertThat(family.freshDisposition())
+                    .isEqualTo(FreshDisposition.UNSUPPORTED_SOURCE_BLOCKING);
+                assertThat(family.ownerConsequence())
+                    .contains("legacy", "tenant", "Not build or FRESH authority");
+              });
       for (String name :
           List.of(
               "tick_batch",
@@ -130,17 +141,19 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "game_session_region_runtime_status",
               "game_session_region_timeline_preparation")) {
         assertThat(catalog.families())
-            .anySatisfy(family -> {
-              assertThat(family.familyId()).isEqualTo(name);
-              assertThat(family.freshDisposition())
-                  .isEqualTo(FreshDisposition.RUNTIME_EVIDENCE_BLOCKING);
-            });
+            .anySatisfy(
+                family -> {
+                  assertThat(family.familyId()).isEqualTo(name);
+                  assertThat(family.freshDisposition())
+                      .isEqualTo(FreshDisposition.RUNTIME_EVIDENCE_BLOCKING);
+                });
       }
       assertThat(catalog.families())
-          .anySatisfy(family -> {
-            assertThat(family.familyId()).isEqualTo("player_command_history");
-            assertThat(family.role()).isEqualTo(Role.AUDIT);
-          });
+          .anySatisfy(
+              family -> {
+                assertThat(family.familyId()).isEqualTo("player_command_history");
+                assertThat(family.role()).isEqualTo(Role.AUDIT);
+              });
       for (String name :
           List.of(
               "saga_instance",
@@ -150,6 +163,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "gs_canonical_account_coverage_snapshot_region_obligation",
               "game_session_canonical_account_admission_fence_intent_cohort_ro",
               "game_session_canonical_account_admission_fence_intent_barrier_t",
+              "game_session_account_fence_final_observation",
               "game_instances.script_patch_version",
               "gameplay_command.declared_effects_json",
               "game_session_canonical_binding_transition.admission_request_id",
@@ -161,10 +175,11 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       assertPrivateRevisionClassifications(catalog);
       assertPrivateRuntimeClassification(catalog);
       assertThat(catalog.families())
-          .noneMatch(family ->
-              family.familyId().equals("redis_session")
-                  || family.familyId().equals("tick_queue")
-                  || family.familyId().equals("issuer_redis_index"));
+          .noneMatch(
+              family ->
+                  family.familyId().equals("redis_session")
+                      || family.familyId().equals("tick_queue")
+                      || family.familyId().equals("issuer_redis_index"));
       assertThat(catalog.families())
           .allSatisfy(family -> assertThat(family.ownerConsequence()).isNotBlank());
       assertThat(catalog.nonSqlGaps())
@@ -173,16 +188,18 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       assertThat(catalog.schemaFacts())
           .anyMatch(fact -> fact.kind() == FactKind.ROUTINE)
           .anyMatch(fact -> fact.kind() == FactKind.MIGRATION)
-          .anyMatch(fact ->
-              fact.kind() == FactKind.TRIGGER
-                  && fact.identity()
-                      .equals(
-                          "game_session_region_owner_transfer.gs_region_owner_transfer_frozen_insert"))
-          .anyMatch(fact ->
-              fact.kind() == FactKind.TRIGGER
-                  && fact.identity()
-                      .equals(
-                          "game_session_original_new_capacity_execution.gs_capacity_execution_initial_dispatch"))
+          .anyMatch(
+              fact ->
+                  fact.kind() == FactKind.TRIGGER
+                      && fact.identity()
+                          .equals(
+                              "game_session_region_owner_transfer.gs_region_owner_transfer_frozen_insert"))
+          .anyMatch(
+              fact ->
+                  fact.kind() == FactKind.TRIGGER
+                      && fact.identity()
+                          .equals(
+                              "game_session_original_new_capacity_execution.gs_capacity_execution_initial_dispatch"))
           .anyMatch(fact -> fact.kind() == FactKind.SEQUENCE);
       assertThat(
               catalog.schemaFacts().stream()
@@ -198,17 +215,22 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "catalog-installation:1062",
               "catalog-installation:1063",
               "catalog-installation:1065",
-              "catalog-installation:1065.0.13")
-          .noneMatch(identity ->
-              identity.contains(":1057:")
-                  || identity.contains(":1058:")
-                  || identity.contains(":1059:")
-                  || identity.contains(":1060:")
-                  || identity.contains(":1061:")
-                  || identity.contains(":1062:")
-                  || identity.contains(":1063:")
-                  || identity.contains(":1065:")
-                  || identity.contains(":1065.0.13:"));
+              "catalog-installation:1065.0.13",
+              "catalog-installation:1065.1",
+              "catalog-installation:1065.2")
+          .noneMatch(
+              identity ->
+                  identity.contains(":1057:")
+                      || identity.contains(":1058:")
+                      || identity.contains(":1059:")
+                      || identity.contains(":1060:")
+                      || identity.contains(":1061:")
+                      || identity.contains(":1062:")
+                      || identity.contains(":1063:")
+                      || identity.contains(":1065:")
+                      || identity.contains(":1065.0.13:")
+                      || identity.contains(":1065.1:")
+                      || identity.contains(":1065.2:"));
       assertThat(
               f.dsl
                   .fetchSingle(
@@ -242,10 +264,11 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       try (Fixture f = fixture(null, history)) {
         var evidence = f.owner().capture(request());
         assertThat(evidence.catalog().families())
-            .anySatisfy(family -> {
-              assertThat(family.familyId()).isEqualTo(history);
-              assertThat(family.freshDisposition()).isEqualTo(FreshDisposition.CONTROL_ONLY);
-            });
+            .anySatisfy(
+                family -> {
+                  assertThat(family.familyId()).isEqualTo(history);
+                  assertThat(family.freshDisposition()).isEqualTo(FreshDisposition.CONTROL_ONLY);
+                });
         assertThat(f.owner().readExact(evidence.request())).isEqualTo(evidence);
         assertThat(
                 f.dsl
@@ -293,15 +316,17 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       Request read = request();
       var start = new CountDownLatch(1);
       var first =
-          workers.submit(() -> {
-            start.await();
-            return f.owner().capture(read);
-          });
+          workers.submit(
+              () -> {
+                start.await();
+                return f.owner().capture(read);
+              });
       var second =
-          workers.submit(() -> {
-            start.await();
-            return f.owner().capture(read);
-          });
+          workers.submit(
+              () -> {
+                start.await();
+                return f.owner().capture(read);
+              });
       start.countDown();
       var evidence = first.get(30, TimeUnit.SECONDS);
       assertThat(second.get(30, TimeUnit.SECONDS)).isEqualTo(evidence);
@@ -324,13 +349,15 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
             "CREATE MATERIALIZED VIEW catalog_probe_materialized AS SELECT id,description FROM game_manifest WITH NO DATA");
         migration(f.source, f.schema, f.history, null).migrate();
         var original = f.owner().capture(request());
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(9);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(11);
         assertThat(original.catalog().schemaFacts())
-            .anyMatch(fact ->
-                fact.kind() == FactKind.VIEW && fact.identity().equals("catalog_probe_view"))
-            .anyMatch(fact ->
-                fact.kind() == FactKind.VIEW
-                    && fact.identity().equals("catalog_probe_materialized"));
+            .anyMatch(
+                fact ->
+                    fact.kind() == FactKind.VIEW && fact.identity().equals("catalog_probe_view"))
+            .anyMatch(
+                fact ->
+                    fact.kind() == FactKind.VIEW
+                        && fact.identity().equals("catalog_probe_materialized"));
         Map<String, String> before = f.rows(f.tables());
         var definitions =
             f.dsl.fetch(
@@ -451,7 +478,18 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
     }
     try (Fixture f = fixture(null)) {
       for (String version :
-          List.of("1057", "1058", "1059", "1060", "1061", "1062", "1063", "1065", "1065.0.13")) {
+          List.of(
+              "1057",
+              "1058",
+              "1059",
+              "1060",
+              "1061",
+              "1062",
+              "1063",
+              "1065",
+              "1065.0.13",
+              "1065.1",
+              "1065.2")) {
         String columns =
             "installed_rank,version,description,type,script,checksum,installed_by,execution_time,success";
         var original =
@@ -496,7 +534,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           f.dsl.execute("DELETE FROM " + f.history + " WHERE installed_rank=10000");
         }
       }
-      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(9);
+      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(11);
     }
   }
 
@@ -550,49 +588,53 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
             .hasMessageContaining("immutable");
       }
       for (String consequence : List.of(" ", "\t")) {
-        assertThatThrownBy(() ->
-                f.dsl.execute(
-                    "INSERT INTO "
-                        + CLASSIFICATIONS
-                        + " VALUES('game_manifest.description','game_manifest','description','SOURCE','UNRESOLVED',"
-                        + "'UNSUPPORTED_SOURCE_BLOCKING','UNRESOLVED_RETAINED',?)",
-                    consequence))
+        assertThatThrownBy(
+                () ->
+                    f.dsl.execute(
+                        "INSERT INTO "
+                            + CLASSIFICATIONS
+                            + " VALUES('game_manifest.description','game_manifest','description','SOURCE','UNRESOLVED',"
+                            + "'UNSUPPORTED_SOURCE_BLOCKING','UNRESOLVED_RETAINED',?)",
+                        consequence))
             .hasMessageContaining("ck_gs_runtime_family_consequence");
       }
-      assertThatThrownBy(() ->
-              f.dsl.execute(
-                  "INSERT INTO "
-                      + EPOCHS
-                      + "(catalog_epoch,catalog_bytes,catalog_digest)"
-                      + " SELECT catalog_epoch+1,catalog_bytes,catalog_digest FROM "
-                      + EPOCHS
-                      + " ORDER BY catalog_epoch DESC LIMIT 1"))
+      assertThatThrownBy(
+              () ->
+                  f.dsl.execute(
+                      "INSERT INTO "
+                          + EPOCHS
+                          + "(catalog_epoch,catalog_bytes,catalog_digest)"
+                          + " SELECT catalog_epoch+1,catalog_bytes,catalog_digest FROM "
+                          + EPOCHS
+                          + " ORDER BY catalog_epoch DESC LIMIT 1"))
           .hasMessageContaining("exact classified installed schema");
-      assertThatThrownBy(() ->
-              f.dsl.execute(
-                  "INSERT INTO "
-                      + SNAPSHOTS
-                      + "(read_request_id,target_namespace,request_bytes,request_digest,snapshot_id,catalog_epoch,catalog_digest,evidence_bytes,evidence_digest)"
-                      + " SELECT ?,target_namespace,request_bytes,request_digest,?,catalog_epoch,catalog_digest,evidence_bytes,evidence_digest"
-                      + " FROM "
-                      + SNAPSHOTS
-                      + " WHERE read_request_id=?",
-                  UUID.randomUUID(),
-                  UUID.randomUUID(),
-                  original.request().readRequestId()))
+      assertThatThrownBy(
+              () ->
+                  f.dsl.execute(
+                      "INSERT INTO "
+                          + SNAPSHOTS
+                          + "(read_request_id,target_namespace,request_bytes,request_digest,snapshot_id,catalog_epoch,catalog_digest,evidence_bytes,evidence_digest)"
+                          + " SELECT ?,target_namespace,request_bytes,request_digest,?,catalog_epoch,catalog_digest,evidence_bytes,evidence_digest"
+                          + " FROM "
+                          + SNAPSHOTS
+                          + " WHERE read_request_id=?",
+                      UUID.randomUUID(),
+                      UUID.randomUUID(),
+                      original.request().readRequestId()))
           .hasMessageContaining("complete exact request and evidence");
-      assertThatThrownBy(() ->
-              f.dsl.execute(
-                  "INSERT INTO "
-                      + SNAPSHOTS
-                      + "(read_request_id,target_namespace,request_bytes,request_digest,snapshot_id,catalog_epoch,catalog_digest,evidence_bytes,evidence_digest)"
-                      + " SELECT ?,target_namespace,request_bytes,request_digest,?,catalog_epoch,'sha256:'||repeat('0',64),evidence_bytes,evidence_digest"
-                      + " FROM "
-                      + SNAPSHOTS
-                      + " WHERE read_request_id=?",
-                  UUID.randomUUID(),
-                  UUID.randomUUID(),
-                  original.request().readRequestId()))
+      assertThatThrownBy(
+              () ->
+                  f.dsl.execute(
+                      "INSERT INTO "
+                          + SNAPSHOTS
+                          + "(read_request_id,target_namespace,request_bytes,request_digest,snapshot_id,catalog_epoch,catalog_digest,evidence_bytes,evidence_digest)"
+                          + " SELECT ?,target_namespace,request_bytes,request_digest,?,catalog_epoch,'sha256:'||repeat('0',64),evidence_bytes,evidence_digest"
+                          + " FROM "
+                          + SNAPSHOTS
+                          + " WHERE read_request_id=?",
+                      UUID.randomUUID(),
+                      UUID.randomUUID(),
+                      original.request().readRequestId()))
           .hasMessageContaining("new owner epoch required");
       assertThat(f.count(SNAPSHOTS)).isEqualTo(1);
     }
@@ -665,6 +707,119 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           .isInstanceOf(IllegalStateException.class)
           .hasMessageContaining("independent");
       assertThat(f.count(SNAPSHOTS)).isEqualTo(1);
+    }
+  }
+
+  @Test
+  void
+      genuineV1062ToV1063CapacityUpgradeRetainsCensusRowsEpochsAndSnapshotsBeforeSealingEpochSeven() {
+    try (Fixture f = fixture("1062")) {
+      f.populatePredecessor();
+      var original = f.owner().capture(request());
+      assertThat(original.catalog().catalogEpoch()).isEqualTo(6);
+      Map<String, String> before = f.rows(f.tables());
+      before.remove(f.history);
+      before.remove(EPOCHS);
+      before.remove(CLASSIFICATIONS);
+      var classifications = f.classificationRows();
+      var epochs =
+          f.dsl
+              .fetch(
+                  "SELECT to_jsonb(e)::text||':'||xmin::text FROM "
+                      + EPOCHS
+                      + " e ORDER BY catalog_epoch")
+              .getValues(0, String.class);
+      var snapshots =
+          f.dsl
+              .fetch(
+                  "SELECT to_jsonb(s)::text||':'||xmin::text FROM "
+                      + SNAPSHOTS
+                      + " s ORDER BY read_request_id")
+              .getValues(0, String.class);
+      var history = f.historyRows(false);
+      var sequences = f.sequencePositions();
+      var guards = f.guards();
+      var constraints = f.constraints();
+      var indexes = f.indexes();
+      var routines = f.routines();
+      routines.remove("gs_runtime_family_catalog_installed()");
+      routines.remove("gs_runtime_family_catalog_bytes(p_epoch bigint)");
+      // Only the existing final-receipt allowlists gain the capacity execution digest.
+      routines.remove("require_running_runtime_for_lease_bound_binding_decision()");
+      routines.remove("reject_unowned_lease_bound_binding_release()");
+      byte[] evidence = f.evidence(original.request());
+      migration(f.source, f.schema, f.history, "1063").migrate();
+      assertThat(f.rows(before.keySet())).isEqualTo(before);
+      assertThat(f.classificationRows())
+          .hasSize(classifications.size() + 4)
+          .containsAllEntriesOf(classifications);
+      assertThat(
+              f.classificationRows().keySet().stream()
+                  .filter(id -> !classifications.containsKey(id))
+                  .toList())
+          .containsExactlyInAnyOrder(
+              "game_session_original_new_capacity_execution",
+              "game_session_canonical_binding_transition.original_new_capacity_execution_digest",
+              "game_session_capacity_evidence_budget",
+              "game_session_capacity_evidence_charge");
+      assertThat(
+              f.dsl
+                  .fetch(
+                      "SELECT to_jsonb(e)::text||':'||xmin::text FROM "
+                          + EPOCHS
+                          + " e WHERE catalog_epoch<=6 ORDER BY catalog_epoch")
+                  .getValues(0, String.class))
+          .isEqualTo(epochs);
+      assertThat(
+              f.dsl
+                  .fetch(
+                      "SELECT to_jsonb(s)::text||':'||xmin::text FROM "
+                          + SNAPSHOTS
+                          + " s ORDER BY read_request_id")
+                  .getValues(0, String.class))
+          .isEqualTo(snapshots);
+      assertThat(f.historyRows(false)).hasSize(history.size() + 1);
+      assertThat(f.historyRows(false).subList(0, history.size())).isEqualTo(history);
+      assertThat(f.sequencePositions()).isEqualTo(sequences);
+      assertThat(f.guards()).containsAllEntriesOf(guards);
+      assertThat(f.constraints()).containsAllEntriesOf(constraints);
+      assertThat(f.indexes()).containsAllEntriesOf(indexes);
+      assertThat(f.routines()).containsAllEntriesOf(routines);
+      assertThat(f.count("game_session_original_new_capacity_execution")).isZero();
+      assertThat(f.count(EPOCHS)).isEqualTo(7);
+      assertThat(f.evidence(original.request())).isEqualTo(evidence);
+      assertThatThrownBy(() -> f.owner().readExact(original.request()))
+          .isInstanceOf(GameSessionRuntimeFamilyCatalogRepository.CatalogConflictException.class);
+      assertThatThrownBy(() -> f.owner().capture(original.request()))
+          .isInstanceOf(GameSessionRuntimeFamilyCatalogRepository.CatalogConflictException.class);
+      var current = f.owner().capture(request());
+      assertThat(current.catalog().catalogEpoch()).isEqualTo(7);
+      assertThat(current.catalog().families())
+          .anyMatch(
+              family -> family.familyId().equals("game_session_original_new_capacity_execution"))
+          .anyMatch(
+              family ->
+                  family
+                      .familyId()
+                      .equals(
+                          "game_session_canonical_binding_transition.original_new_capacity_execution_digest"));
+      assertThat(f.owner().readExact(current.request())).isEqualTo(current);
+      assertThat(
+              f.dsl
+                  .fetchSingle(
+                      "SELECT catalog_bytes=gs_runtime_family_catalog_bytes(7) FROM "
+                          + EPOCHS
+                          + " WHERE catalog_epoch=7")
+                  .get(0, Boolean.class))
+          .isTrue();
+      var installed =
+          f.dsl.fetchSingle(
+              "SELECT type,script,success FROM " + f.history + " WHERE version='1063'");
+      assertThat(installed.get("type", String.class)).isEqualTo("SQL");
+      assertThat(installed.get("script", String.class))
+          .isEqualTo("V1063__original_new_tenant_capacity_execution.sql");
+      assertThat(installed.get("success", Boolean.class)).isTrue();
+      migration(f.source, f.schema, f.history, "1063").validate();
     }
   }
 
@@ -955,22 +1110,541 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
     return new PredecessorCapacityCharge(binding, admission, attempt);
   }
 
-  /** Populates only the retained SQL shape under the predecessor's production constraints. */
+  @Test
+  void originCustodyUpgradeSealsNewFamiliesWithoutInventingPriorOriginEvidence() {
+    try (Fixture f = fixture("1065")) {
+      f.populatePredecessor();
+      var attemptedOrigin = f.populateCapacityDispatchPredecessor();
+      String executionTable = "game_session_original_new_capacity_execution";
+      assertThat(f.count(executionTable)).isOne();
+      var original = f.owner().capture(request());
+      assertThat(original.catalog().catalogEpoch()).isEqualTo(8);
+      var history = f.historyRows(false);
+      var classifications = f.classificationRows();
+      var oldEpochs =
+          f.dsl
+              .fetch(
+                  "SELECT to_jsonb(e)::text||':'||xmin::text FROM "
+                      + EPOCHS
+                      + " e ORDER BY catalog_epoch")
+              .getValues(0, String.class);
+      var predecessorExecution =
+          f.rows(
+              List.of(
+                  executionTable,
+                  "game_session_canonical_gameplay_binding_inventory",
+                  "game_session_canonical_binding_transition",
+                  "game_session_canonical_binding_region_bridge_obligation",
+                  "game_session_canonical_issuer_partition_reservation",
+                  "game_session_canonical_tenant_gameplay_tag",
+                  "game_session_region_runtime_status"));
+      byte[] executionBytes =
+          f.dsl
+              .fetchSingle("SELECT canonical_execution FROM " + executionTable)
+              .get(0, byte[].class);
+
+      migration(f.source, f.schema, f.history, "1065.0.13").migrate();
+      var beforeOriginCustody = f.owner().capture(request());
+      assertThat(beforeOriginCustody.catalog().catalogEpoch()).isEqualTo(9);
+      assertThat(f.owner().readExact(beforeOriginCustody.request())).isEqualTo(beforeOriginCustody);
+      byte[] beforeOriginCustodyEvidence = f.evidence(beforeOriginCustody.request());
+
+      // Apply the immutable child only after the parent's .0.13 seal.
+      migration(f.source, f.schema, f.history, "1065.1").migrate();
+
+      assertThat(f.evidence(beforeOriginCustody.request())).isEqualTo(beforeOriginCustodyEvidence);
+      assertThat(f.rows(predecessorExecution.keySet())).isEqualTo(predecessorExecution);
+      assertThat(
+              f.dsl
+                  .fetchSingle("SELECT canonical_execution FROM " + executionTable)
+                  .get(0, byte[].class))
+          .isEqualTo(executionBytes);
+      assertThatThrownBy(
+              () ->
+                  f.dsl.execute(
+                      "UPDATE " + executionTable + " SET selected_owner_id='replacement-owner'"))
+          .isInstanceOf(org.jooq.exception.DataAccessException.class)
+          .hasMessageContaining("Original NEW capacity execution identity/outcome is immutable");
+      assertThatThrownBy(() -> f.tryBackfillCapacityOrigin(attemptedOrigin))
+          .isInstanceOf(org.jooq.exception.DataAccessException.class)
+          .hasMessageContaining(
+              "Historical execution cannot acquire fabricated pre-Account origin");
+      assertThat(f.rows(predecessorExecution.keySet())).isEqualTo(predecessorExecution);
+      assertThat(f.historyRows(false)).hasSize(history.size() + 2);
+      assertThat(f.historyRows(false).subList(0, history.size())).isEqualTo(history);
+      assertThat(f.classificationRows())
+          .containsAllEntriesOf(classifications)
+          .hasSize(classifications.size() + 2);
+      assertThat(
+              f.dsl
+                  .fetch(
+                      "SELECT to_jsonb(e)::text||':'||xmin::text FROM "
+                          + EPOCHS
+                          + " e WHERE catalog_epoch<=8 ORDER BY catalog_epoch")
+                  .getValues(0, String.class))
+          .isEqualTo(oldEpochs);
+      assertThat(f.evidence(original.request()))
+          .isEqualTo(GameSessionRuntimeFamilyCatalogCodec.evidenceBytes(original));
+      assertThatThrownBy(() -> f.owner().readExact(original.request()))
+          .isInstanceOf(GameSessionRuntimeFamilyCatalogRepository.CatalogConflictException.class);
+
+      var current = f.owner().capture(request());
+      assertThat(current.catalog().catalogEpoch()).isEqualTo(10);
+      assertThat(f.owner().readExact(current.request())).isEqualTo(current);
+      for (String family :
+          List.of(
+              "game_session_original_new_capacity_origin",
+              "game_session_capacity_origin_transfer_item")) {
+        assertThat(current.catalog().families()).anyMatch(item -> item.familyId().equals(family));
+        assertThat(f.count(family)).isZero();
+        assertThatThrownBy(() -> f.dsl.execute("TRUNCATE " + family + " CASCADE"))
+            .hasMessageContaining("Region owner transfer custody is retained");
+      }
+      migration(f.source, f.schema, f.history, "1065.1").validate();
+    }
+  }
+
+  @Test
+  void historicalFinalObservationUpgradePreservesPopulatedV1065Point1AndSealsEpochEleven() {
+    try (Fixture f = fixture("1065.1")) {
+      f.populatePredecessor();
+      assertThat(f.count("gameplay_command")).isPositive();
+      assertThat(f.count("game_session_canonical_account_coverage_control")).isPositive();
+      assertThat(f.count("saga_instance")).isPositive();
+      String observationFamily = "game_session_account_fence_final_observation";
+      assertThat(f.tables()).doesNotContain(observationFamily);
+      var original = f.owner().capture(request());
+      assertThat(original.catalog().catalogEpoch()).isEqualTo(10);
+      assertThat(f.owner().readExact(original.request())).isEqualTo(original);
+
+      Map<String, String> predecessorRows = f.rows(f.tables());
+      predecessorRows.remove(f.history);
+      predecessorRows.remove(EPOCHS);
+      predecessorRows.remove(CLASSIFICATIONS);
+      var classifications = f.classificationRows();
+      var history = f.historyRows(false);
+      byte[] snapshot = f.evidence(original.request());
+      var predecessorEpochs =
+          f.dsl
+              .fetch(
+                  "SELECT to_jsonb(e)::text||':'||xmin::text FROM "
+                      + EPOCHS
+                      + " e ORDER BY catalog_epoch")
+              .getValues(0, String.class);
+
+      migration(f.source, f.schema, f.history, "1065.2").migrate();
+
+      assertThat(f.rows(predecessorRows.keySet())).isEqualTo(predecessorRows);
+      assertThat(f.classificationRows())
+          .containsAllEntriesOf(classifications)
+          .containsKey(observationFamily)
+          .hasSize(classifications.size() + 1);
+      var installedHistory = f.historyRows(false);
+      assertThat(installedHistory).hasSize(history.size() + 1);
+      assertThat(installedHistory.subList(0, history.size())).isEqualTo(history);
+      var installed =
+          f.dsl.fetchSingle(
+              "SELECT type,script,success FROM " + f.history + " WHERE version='1065.2'");
+      assertThat(installed.get("type", String.class)).isEqualTo("SQL");
+      assertThat(installed.get("script", String.class))
+          .isEqualTo("V1065.2__account_fence_historical_final_observation.sql");
+      assertThat(installed.get("success", Boolean.class)).isTrue();
+      assertThat(
+              f.dsl
+                  .fetch(
+                      "SELECT to_jsonb(e)::text||':'||xmin::text FROM "
+                          + EPOCHS
+                          + " e WHERE catalog_epoch<=10 ORDER BY catalog_epoch")
+                  .getValues(0, String.class))
+          .isEqualTo(predecessorEpochs);
+      assertThat(f.evidence(original.request())).isEqualTo(snapshot);
+      assertThatThrownBy(() -> f.owner().readExact(original.request()))
+          .isInstanceOf(GameSessionRuntimeFamilyCatalogRepository.CatalogConflictException.class);
+      assertThat(f.count(observationFamily)).isZero();
+
+      assertThat(f.count(EPOCHS)).isEqualTo(predecessorEpochs.size() + 1L);
+      var current = f.owner().capture(request());
+      assertThat(current.catalog().catalogEpoch()).isEqualTo(11);
+      assertThat(current.catalog().families())
+          .anySatisfy(
+              family -> {
+                assertThat(family.familyId()).isEqualTo(observationFamily);
+                assertThat(family.role()).isEqualTo(Role.CONTROL);
+                assertThat(family.retentionDisposition())
+                    .isEqualTo(RetentionDisposition.OWNER_POLICY_RETAINED);
+              });
+      assertThat(f.owner().readExact(current.request())).isEqualTo(current);
+      assertThat(
+              f.dsl
+                  .fetchSingle(
+                      "SELECT catalog_bytes=gs_runtime_family_catalog_bytes(catalog_epoch) FROM "
+                          + EPOCHS
+                          + " WHERE catalog_epoch=11")
+                  .get(0, Boolean.class))
+          .isTrue();
+      migration(f.source, f.schema, f.history, "1065.2").validate();
+    }
+  }
+
+  @Test
+  void v1065CatalogInstallsFrozenInsertGuard() {
+    try (Fixture f = fixture("1065")) {
+      assertInstalledCapacityCatalogGuards(
+          f,
+          "1065",
+          8,
+          "V1065__original_new_capacity_owner_transfer_fencing.sql",
+          "require_gs_frozen_region_owner_transfer_insert()",
+          "game_session_region_owner_transfer.gs_region_owner_transfer_frozen_insert",
+          List.of(
+              "NEW.state IS DISTINCT FROM 'FROZEN'",
+              "NEW.incarnation_digest IS NOT NULL",
+              "NEW.verification_round IS NOT NULL",
+              "NEW.verification_cursor IS DISTINCT FROM -1",
+              "NEW.verification_complete IS DISTINCT FROM false",
+              "NEW.new_owner_id IS NOT NULL",
+              "NEW.new_owner_fence IS NOT NULL",
+              "NEW.new_lease_correlation IS NOT NULL",
+              "Region transfer must start as a clean frozen intent"));
+    }
+  }
+
+  @Test
+  void v1063CatalogInstallsInitialDispatchGuard() {
+    try (Fixture f = fixture("1063")) {
+      assertInstalledCapacityCatalogGuards(
+          f,
+          "1063",
+          7,
+          "V1063__original_new_tenant_capacity_execution.sql",
+          "require_gs_initial_capacity_execution_dispatch()",
+          "game_session_original_new_capacity_execution.gs_capacity_execution_initial_dispatch",
+          List.of(
+              "NEW.status IN ('AUTHORIZED','COMMITTED','CLOSED')",
+              "NEW.terminal_readback IS NOT NULL",
+              "Original NEW capacity execution cannot start with an authorization or terminal proof"));
+    }
+  }
+
+  @Test
+  void v1065Point0Point13CatalogRetainsSerializedCapacityTransferGuards() {
+    try (Fixture f = fixture("1065.0.13")) {
+      assertInstalledCapacityCatalogGuards(
+          f,
+          "1065.0.13",
+          9,
+          "V1065.0.13__qualify_capacity_send_and_region_transfer_custody.sql",
+          Map.of(
+              "reject_gs_capacity_close_after_final_receipt()",
+              List.of(
+                  "OLD.status='AUTHORIZED' AND NEW.status='CLOSED'",
+                  "t.original_new_capacity_execution_digest=OLD.execution_digest",
+                  "Original NEW execution cannot close after retained final receipt"),
+              "guard_gs_original_new_capacity_receipt()",
+              List.of(
+                  "SET status=e.status",
+                  "e.request_id=NEW.admission_request_id",
+                  "e.admission_id=NEW.transition_id",
+                  "exact authorized capacity execution"),
+              "fence_gs_capacity_dispatch_during_transfer()",
+              List.of(
+                  "transaction_isolation",
+                  "Region dispatch requires READ COMMITTED owner fencing",
+                  "FOR UPDATE",
+                  "Region dispatch is frozen for normal owner transfer"),
+              "require_gs_frozen_region_owner_transfer_insert()",
+              List.of(
+                  "Region transfer freeze requires READ COMMITTED owner fencing",
+                  "FOR UPDATE",
+                  "current_owner.owner_instance_id IS DISTINCT FROM NEW.old_owner_id",
+                  "Region transfer freeze requires the exact current owner"),
+              "guard_gs_region_owner_transfer_item()",
+              List.of(
+                  "FOR UPDATE",
+                  "UPDATE game_session_region_owner_transfer SET state=state",
+                  "FOR SHARE OF e",
+                  "e.status IN ('INSTALL_DISPATCHED','AUTHORIZED')",
+                  "Transfer item differs from unresolved original region execution"),
+              "guard_gs_region_owner_transfer()",
+              List.of(
+                  "NEW.state='COMPLETED' AND OLD.state='FROZEN'",
+                  "NEW.verification_complete IS DISTINCT FROM true",
+                  "i.before_payload_digest IS NULL",
+                  "i.after_payload_digest IS NULL",
+                  "i.verified_round IS DISTINCT FROM NEW.verification_round",
+                  "Captured region transfer item lacks its full exact current receipt")),
+          "game_session_original_new_capacity_execution.gs_capacity_close_after_final_receipt",
+          "reject_gs_capacity_close_after_final_receipt()",
+          "BEFORE UPDATE");
+    }
+  }
+
+  private static void assertInstalledCapacityCatalogGuards(
+      Fixture f,
+      String version,
+      long epoch,
+      String script,
+      String routine,
+      String trigger,
+      List<String> fragments) {
+    assertInstalledCapacityCatalogGuards(
+        f, version, epoch, script, Map.of(routine, fragments), trigger, routine, "BEFORE INSERT");
+  }
+
+  private static void assertInstalledCapacityCatalogGuards(
+      Fixture f,
+      String version,
+      long epoch,
+      String script,
+      Map<String, List<String>> guardFragmentsByRoutine,
+      String trigger,
+      String triggerRoutine,
+      String triggerEvent) {
+    f.populatePredecessor();
+    var installed =
+        f.dsl.fetchSingle(
+            "SELECT type,script,success FROM " + f.history + " WHERE version=?", version);
+    assertThat(installed.get("type", String.class)).isEqualTo("SQL");
+    assertThat(installed.get("script", String.class)).isEqualTo(script);
+    assertThat(installed.get("success", Boolean.class)).isTrue();
+    var routines = f.routines();
+    guardFragmentsByRoutine.forEach(
+        (routine, fragments) ->
+            fragments.forEach(fragment -> assertThat(routines.get(routine)).contains(fragment)));
+    assertThat(f.guards().get(trigger))
+        .contains(triggerEvent, "EXECUTE FUNCTION", triggerRoutine);
+    var current = f.owner().capture(request());
+    assertThat(current.catalog().catalogEpoch()).isEqualTo(epoch);
+    assertThat(f.owner().readExact(current.request())).isEqualTo(current);
+  }
+
+  private static void assertCapacityCatalogGuardUpgrade(
+      Fixture f,
+      String target,
+      long priorEpoch,
+      String script,
+      String guardRoutine,
+      String addedTrigger,
+      List<String> guardFragments) {
+    assertCapacityCatalogGuardUpgrade(
+        f,
+        target,
+        priorEpoch,
+        script,
+        Map.of(guardRoutine, guardFragments),
+        addedTrigger == null ? Map.of() : Map.of(addedTrigger, guardRoutine));
+  }
+
+  private static void assertCapacityCatalogGuardUpgrade(
+      Fixture f,
+      String target,
+      long priorEpoch,
+      String script,
+      Map<String, List<String>> guardFragmentsByRoutine,
+      String addedTrigger,
+      String addedTriggerRoutine) {
+    assertCapacityCatalogGuardUpgrade(
+        f,
+        target,
+        priorEpoch,
+        script,
+        guardFragmentsByRoutine,
+        addedTrigger == null ? Map.of() : Map.of(addedTrigger, addedTriggerRoutine));
+  }
+
+  private static void assertCapacityCatalogGuardUpgrade(
+      Fixture f,
+      String target,
+      long priorEpoch,
+      String script,
+      Map<String, List<String>> guardFragmentsByRoutine,
+      Map<String, String> addedTriggers) {
+    assertCapacityCatalogGuardUpgrade(
+        f, target, priorEpoch, script, guardFragmentsByRoutine, addedTriggers, Map.of(), Map.of());
+  }
+
+  private static void assertCapacityCatalogGuardUpgrade(
+      Fixture f,
+      String target,
+      long priorEpoch,
+      String script,
+      Map<String, List<String>> guardFragmentsByRoutine,
+      Map<String, String> changedTriggers,
+      Map<String, List<String>> addedConstraints,
+      Map<String, String> addedIndexes) {
+    f.populatePredecessor();
+    assertThat(f.count("game_instances")).isGreaterThan(0L);
+    assertThat(f.count("gameplay_command")).isGreaterThan(0L);
+    assertThat(f.count("saga_instance")).isGreaterThan(0L);
+    var original = f.owner().capture(request());
+    assertThat(original.catalog().catalogEpoch()).isEqualTo(priorEpoch);
+    Map<String, String> before = f.rows(f.tables());
+    before.remove(f.history);
+    before.remove(EPOCHS);
+    var classifications = f.classificationRows();
+    var epochs =
+        f.dsl
+            .fetch(
+                "SELECT to_jsonb(e)::text||':'||xmin::text FROM "
+                    + EPOCHS
+                    + " e ORDER BY catalog_epoch")
+            .getValues(0, String.class);
+    var snapshots =
+        f.dsl
+            .fetch(
+                "SELECT to_jsonb(s)::text||':'||xmin::text FROM "
+                    + SNAPSHOTS
+                    + " s ORDER BY read_request_id")
+            .getValues(0, String.class);
+    var history = f.historyRows(false);
+    var sequences = f.sequencePositions();
+    var guards = f.guards();
+    changedTriggers.keySet().forEach(guards::remove);
+    var constraints = f.constraints();
+    var indexes = f.indexes();
+    var routines = f.routines();
+    var routineIdentities = List.copyOf(routines.keySet());
+    routines.remove("gs_runtime_family_catalog_installed()");
+    routines.remove("gs_runtime_family_catalog_bytes(p_epoch bigint)");
+    guardFragmentsByRoutine.keySet().forEach(routines::remove);
+    long addedRoutineCount =
+        guardFragmentsByRoutine.keySet().stream()
+            .filter(name -> !routineIdentities.contains(name))
+            .count();
+    byte[] evidence = f.evidence(original.request());
+
+    migration(f.source, f.schema, f.history, target).migrate();
+
+    assertThat(f.rows(before.keySet())).isEqualTo(before);
+    assertThat(f.classificationRows()).isEqualTo(classifications);
+    assertThat(
+            f.dsl
+                .fetch(
+                    "SELECT to_jsonb(e)::text||':'||xmin::text FROM "
+                        + EPOCHS
+                        + " e WHERE catalog_epoch<=? ORDER BY catalog_epoch",
+                    priorEpoch)
+                .getValues(0, String.class))
+        .isEqualTo(epochs);
+    assertThat(
+            f.dsl
+                .fetch(
+                    "SELECT to_jsonb(s)::text||':'||xmin::text FROM "
+                        + SNAPSHOTS
+                        + " s ORDER BY read_request_id")
+                .getValues(0, String.class))
+        .isEqualTo(snapshots);
+    assertThat(f.historyRows(false)).hasSize(history.size() + 1);
+    assertThat(f.historyRows(false).subList(0, history.size())).isEqualTo(history);
+    var installed =
+        f.dsl.fetchSingle(
+            "SELECT type,script,success FROM " + f.history + " WHERE version=?", target);
+    assertThat(installed.get("type", String.class)).isEqualTo("SQL");
+    assertThat(installed.get("script", String.class)).isEqualTo(script);
+    assertThat(installed.get("success", Boolean.class)).isTrue();
+    assertThat(f.sequencePositions()).isEqualTo(sequences);
+    var installedGuards = f.guards();
+    assertThat(installedGuards).containsAllEntriesOf(guards);
+    assertThat(installedGuards.keySet())
+        .hasSize(guards.size() + changedTriggers.size())
+        .containsAll(changedTriggers.keySet());
+    var installedConstraints = f.constraints();
+    assertThat(installedConstraints).containsAllEntriesOf(constraints);
+    installedConstraints.keySet().removeAll(constraints.keySet());
+    int addedConstraintCount = addedConstraints.values().stream().mapToInt(List::size).sum();
+    assertThat(installedConstraints).hasSize(addedConstraintCount);
+    addedConstraints.forEach(
+        (table, definitions) ->
+            definitions.forEach(
+                definition ->
+                    assertThat(installedConstraints.entrySet())
+                        .filteredOn(
+                            entry ->
+                                entry.getKey().startsWith(table)
+                                    && entry.getValue().contains(definition))
+                        .hasSize(1)));
+    var installedIndexes = f.indexes();
+    assertThat(installedIndexes).containsAllEntriesOf(indexes);
+    assertThat(installedIndexes.keySet())
+        .hasSize(indexes.size() + addedIndexes.size())
+        .containsAll(addedIndexes.keySet());
+    addedIndexes.forEach(
+        (index, fragment) -> assertThat(installedIndexes.get(index)).contains(fragment));
+    var installedRoutines = f.routines();
+    assertThat(installedRoutines).containsAllEntriesOf(routines);
+    assertThat(installedRoutines.keySet())
+        .hasSize((int) (routineIdentities.size() + addedRoutineCount))
+        .containsAll(routineIdentities)
+        .containsAll(guardFragmentsByRoutine.keySet());
+    assertThat(f.count(EPOCHS)).isEqualTo(priorEpoch + 1);
+    assertThat(f.evidence(original.request())).isEqualTo(evidence);
+    assertThatThrownBy(() -> f.owner().readExact(original.request()))
+        .isInstanceOf(GameSessionRuntimeFamilyCatalogRepository.CatalogConflictException.class);
+    assertThatThrownBy(() -> f.owner().capture(original.request()))
+        .isInstanceOf(GameSessionRuntimeFamilyCatalogRepository.CatalogConflictException.class);
+
+    guardFragmentsByRoutine.forEach(
+        (routine, fragments) -> {
+          String installedGuard = f.routines().get(routine);
+          assertThat(installedGuard).isNotNull();
+          fragments.forEach(fragment -> assertThat(installedGuard).contains(fragment));
+        });
+    changedTriggers.forEach(
+        (trigger, routine) -> {
+          String event =
+              switch (routine) {
+                case "settle_gs_capacity_evidence_charge()" -> "BEFORE DELETE OR UPDATE";
+                case "preserve_gs_region_fence_dispatch()" -> "BEFORE INSERT OR UPDATE";
+                case "reject_gs_capacity_close_after_final_receipt()",
+                    "require_gs_region_fence_dispatch_completion()" ->
+                    "BEFORE UPDATE";
+                default -> "BEFORE INSERT";
+              };
+          assertThat(installedGuards.get(trigger))
+              .contains(event)
+              .contains("EXECUTE FUNCTION")
+              .contains(routine.substring(0, routine.indexOf('(')));
+        });
+    var current = f.owner().capture(request());
+    assertThat(current.catalog().catalogEpoch()).isEqualTo(priorEpoch + 1);
+    assertThat(f.owner().readExact(current.request())).isEqualTo(current);
+    assertThat(
+            f.dsl
+                .fetchSingle(
+                    "SELECT catalog_bytes=gs_runtime_family_catalog_bytes(?) FROM "
+                        + EPOCHS
+                        + " WHERE catalog_epoch=?",
+                    priorEpoch + 1,
+                    priorEpoch + 1)
+                .get(0, Boolean.class))
+        .isTrue();
+    String installedRoutine = f.routines().get("gs_runtime_family_catalog_installed()");
+    String bytesRoutine = f.routines().get("gs_runtime_family_catalog_bytes(p_epoch bigint)");
+    assertThat(installedRoutine).contains("version='" + target + "'").contains(script);
+    assertThat(bytesRoutine)
+        .contains("version IS DISTINCT FROM '" + target + "'")
+        .contains("catalog-installation:" + target)
+        .contains(script);
+    migration(f.source, f.schema, f.history, target).validate();
+  }
+
   private static Request request() {
     return new Request(UUID.randomUUID(), "test");
   }
 
   private static void assertPrivateRuntimeClassification(GameSessionRuntimeFamilyCatalog catalog) {
     assertThat(catalog.families())
-        .anySatisfy(family -> {
-          assertThat(family.familyId()).isEqualTo("game_session_private_fresh_runtime_allocations");
-          assertThat(family.role()).isEqualTo(Role.CONTROL);
-          assertThat(family.stateClass()).isEqualTo(StateClass.NOT_PAYLOAD);
-          assertThat(family.freshDisposition()).isEqualTo(FreshDisposition.CONTROL_ONLY);
-          assertThat(family.retentionDisposition())
-              .isEqualTo(RetentionDisposition.IMMUTABLE_RETAINED);
-          assertThat(family.ownerConsequence()).contains("provenance", "no running instance");
-        });
+        .anySatisfy(
+            family -> {
+              assertThat(family.familyId())
+                  .isEqualTo("game_session_private_fresh_runtime_allocations");
+              assertThat(family.role()).isEqualTo(Role.CONTROL);
+              assertThat(family.stateClass()).isEqualTo(StateClass.NOT_PAYLOAD);
+              assertThat(family.freshDisposition()).isEqualTo(FreshDisposition.CONTROL_ONLY);
+              assertThat(family.retentionDisposition())
+                  .isEqualTo(RetentionDisposition.IMMUTABLE_RETAINED);
+              assertThat(family.ownerConsequence()).contains("provenance", "no running instance");
+            });
   }
 
   private static void assertPrivateRevisionClassifications(
@@ -984,15 +1658,59 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                 "game_session_current_private_catalog_revisions",
                 RetentionDisposition.OWNER_POLICY_RETAINED))) {
       assertThat(catalog.families())
-          .anySatisfy(family -> {
-            assertThat(family.familyId()).isEqualTo(expected.getKey());
-            assertThat(family.role()).isEqualTo(Role.CONTROL);
-            assertThat(family.stateClass()).isEqualTo(StateClass.NOT_PAYLOAD);
-            assertThat(family.freshDisposition()).isEqualTo(FreshDisposition.CONTROL_ONLY);
-            assertThat(family.retentionDisposition()).isEqualTo(expected.getValue());
-            assertThat(family.ownerConsequence()).isNotBlank();
-          });
+          .anySatisfy(
+              family -> {
+                assertThat(family.familyId()).isEqualTo(expected.getKey());
+                assertThat(family.role()).isEqualTo(Role.CONTROL);
+                assertThat(family.stateClass()).isEqualTo(StateClass.NOT_PAYLOAD);
+                assertThat(family.freshDisposition()).isEqualTo(FreshDisposition.CONTROL_ONLY);
+                assertThat(family.retentionDisposition()).isEqualTo(expected.getValue());
+                assertThat(family.ownerConsequence()).isNotBlank();
+              });
     }
+  }
+
+  private static void assertV1060Classifications(
+      Fixture fixture, Map<String, String> classificationsBeforeV1060) {
+    Map<String, String> classificationsAfterV1060 = fixture.classificationRows();
+    assertThat(classificationsAfterV1060)
+        .hasSize(classificationsBeforeV1060.size() + 2)
+        .containsAllEntriesOf(classificationsBeforeV1060);
+    assertThat(
+            classificationsAfterV1060.keySet().stream()
+                .filter(familyId -> !classificationsBeforeV1060.containsKey(familyId))
+                .toList())
+        .containsExactlyInAnyOrder(
+            "game_session_private_catalog_revision_history",
+            "game_session_current_private_catalog_revisions");
+  }
+
+  private static void assertInitialPrivateCatalogRevisionHeads(Fixture fixture) {
+    long originalPrivateAllocations =
+        fixture
+            .dsl
+            .fetchSingle(
+                "SELECT count(*) FROM game_session_canonical_realm_catalog "
+                    + "WHERE private_preparation_request_id IS NOT NULL")
+            .get(0, Long.class);
+    assertThat(originalPrivateAllocations).isPositive();
+    assertThat(fixture.count("game_session_private_catalog_revision_history")).isZero();
+    assertThat(fixture.count("game_session_current_private_catalog_revisions"))
+        .isEqualTo(originalPrivateAllocations);
+    assertThat(
+            fixture
+                .dsl
+                .fetchSingle(
+                    "SELECT count(*) FROM game_session_current_private_catalog_revisions head "
+                        + "LEFT JOIN game_session_canonical_realm_catalog original USING (realm_id) "
+                        + "WHERE original.realm_id IS NULL "
+                        + "OR original.private_preparation_request_id IS NULL "
+                        + "OR head.catalog_revision IS DISTINCT FROM 1 "
+                        + "OR head.revision_request_id IS DISTINCT FROM original.creation_request_id "
+                        + "OR head.preparation_request_id IS DISTINCT FROM original.private_preparation_request_id "
+                        + "OR head.playtest_lifecycle_id IS DISTINCT FROM original.private_playtest_lifecycle_id")
+                .get(0, Long.class))
+        .isZero();
   }
 
   private static Fixture fixture(String target) {
@@ -1223,13 +1941,14 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       var intake =
           Objects.requireNonNull(
               transaction.execute(status -> sourceOwner.register(UUID.randomUUID(), evidence)));
-      transaction.executeWithoutResult(status ->
-          new GameSessionFreshTenantAssociationRepository(dsl)
-              .associateFresh(
-                  UUID.randomUUID(),
-                  "test",
-                  intake,
-                  CanonicalHumanPublicationOwnerTestFixtures.creationEvidence(evidence)));
+      transaction.executeWithoutResult(
+          status ->
+              new GameSessionFreshTenantAssociationRepository(dsl)
+                  .associateFresh(
+                      UUID.randomUUID(),
+                      "test",
+                      intake,
+                      CanonicalHumanPublicationOwnerTestFixtures.creationEvidence(evidence)));
       var catalogRequest =
           new CreateCanonicalRealmCatalogRequest(
               UUID.randomUUID(),
@@ -1291,21 +2010,23 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   .plusSeconds(3600));
       var preparation =
           Objects.requireNonNull(
-                  transaction.execute(status ->
-                      new GameSessionInitialPlaytestLifecycleRepository(dsl)
-                          .prepare(preparationRequest)))
+                  transaction.execute(
+                      status ->
+                          new GameSessionInitialPlaytestLifecycleRepository(dsl)
+                              .prepare(preparationRequest)))
               .preparation();
       var privateTargets = new GameSessionPrivateFreshTargetRepository(dsl);
       var serializable = new TransactionTemplate(manager);
       serializable.setIsolationLevel(TransactionDefinition.ISOLATION_SERIALIZABLE);
       var allocation =
           Objects.requireNonNull(
-              serializable.execute(status ->
-                  privateTargets.allocate(
-                      new GameSessionPrivateFreshTargetRepository.Request(
-                          UUID.randomUUID(),
-                          preparationRequest.requestId(),
-                          preparation.playtestLifecycleId()))));
+              serializable.execute(
+                  status ->
+                      privateTargets.allocate(
+                          new GameSessionPrivateFreshTargetRepository.Request(
+                              UUID.randomUUID(),
+                              preparationRequest.requestId(),
+                              preparation.playtestLifecycleId()))));
       assertThat(allocation.replayed()).isFalse();
       assertThat(
               privateTargets.readByPreparation(
@@ -1313,6 +2034,323 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           .contains(allocation.snapshot());
       assertThat(allocation.snapshot().catalogRevision()).isEqualTo(1);
       assertThat(allocation.snapshot().admissionAllowed()).isFalse();
+    }
+
+    CanonicalGameplayCapacityOrigin populateCapacityDispatchPredecessor() {
+      // Controlled source rows for the real PostgreSQL insert guards. No Redis ACK, Account
+      // commitment, or owner admission is claimed by this storage fixture.
+      var target =
+          CanonicalGameplayBindingRuntimeTestFixtures.seedRunningLaunch(
+                  source, UUID.randomUUID(), "test")
+              .playableTarget();
+      var binding =
+          new CanonicalGameplayBindingIdentity(
+              UUID.randomUUID(),
+              target.canonicalTenantId(),
+              target.playableStateNamespaceId(),
+              UUID.randomUUID(),
+              target.playableStateScope(),
+              target.canonicalGameInstanceId(),
+              target.gameInstanceId(),
+              UUID.randomUUID().toString(),
+              UUID.randomUUID(),
+              BigInteger.ONE,
+              GameSessionAccountDelegationProfile.ISSUER,
+              BigInteger.ONE,
+              BigInteger.ONE,
+              BigInteger.ONE,
+              BigInteger.ONE);
+      UUID transitionId = UUID.randomUUID();
+      UUID indexFence = UUID.randomUUID();
+      UUID issuerReservation = UUID.randomUUID();
+      UUID issuerReservationFence = UUID.randomUUID();
+      UUID requestId = UUID.randomUUID();
+      var ref = binding.bindingRef();
+      var candidate =
+          new CanonicalGameplayOriginalNewCandidate(
+              transitionId,
+              CanonicalGameplayIssuerTestFixtures.controlledLeaseEvidence(
+                  binding,
+                  BigInteger.ONE,
+                  target,
+                  new CanonicalGameplayIssuerTestFixtures.ControlledLeaseEvidenceIdentity(
+                      binding.issuerId(),
+                      requestId,
+                      UUID.randomUUID(),
+                      UUID.randomUUID(),
+                      UUID.randomUUID(),
+                      UUID.randomUUID())),
+              binding,
+              target,
+              new CanonicalGameplayOriginalNewCandidate.TransitionSource(
+                  transitionId,
+                  ref,
+                  BigInteger.ONE,
+                  issuerReservation,
+                  issuerReservationFence,
+                  indexFence),
+              new CanonicalGameplayOriginalNewCandidate.ReservationSource(
+                  issuerReservation,
+                  ref,
+                  BigInteger.ONE,
+                  transitionId,
+                  BigInteger.ZERO,
+                  issuerReservationFence,
+                  UUID.randomUUID(),
+                  BigInteger.ONE,
+                  BigInteger.ONE,
+                  BigInteger.ONE));
+      byte[] candidateBytes = candidate.canonicalBytes();
+      assertThat(CanonicalGameplayOriginalNewCandidate.parseCanonical(candidateBytes))
+          .isEqualTo(candidate);
+      String candidateDigest = "sha256:" + OriginalNewCapacityExecution.sha256(candidateBytes);
+      dsl.execute(
+          """
+          INSERT INTO game_session_canonical_gameplay_binding_inventory
+              (binding_ref,account_id,tenant_id,playable_state_namespace_id,character_id,
+               playable_state_scope,game_instance_id,runtime_game_instance_id,session_id,
+               binding_generation,region_id,region_epoch,issuer_id,issuer_auth_generation,
+               issuer_index_layout_version,issuer_index_partition_count,issuer_index_partition_capacity,
+               issuer_partition_id,account_index_fence,issuer_reservation_id,transition_id,lifecycle,
+               account_index_state,issuer_index_state,inventory_revision)
+          VALUES (?,?,?,?,?,'SHARED',?,?,?,1,?,1,?,1,1,1,1,0,?,?,?,
+                  'CANDIDATE_PREPARED','REPAIR_REQUIRED','REPAIR_REQUIRED',1)
+          """,
+          ref.bytes(),
+          binding.accountId(),
+          binding.tenantId(),
+          binding.playableStateNamespaceId(),
+          binding.characterId(),
+          binding.gameInstanceId(),
+          binding.runtimeGameInstanceId(),
+          binding.sessionId(),
+          binding.regionId(),
+          binding.issuerId(),
+          indexFence,
+          issuerReservation,
+          transitionId);
+      dsl.execute(
+          """
+          INSERT INTO game_session_canonical_binding_transition
+              (transition_id,tenant_id,playable_state_namespace_id,character_id,candidate_binding_ref,
+               candidate_binding_generation,candidate_account_index_fence,issuer_reservation_id,
+               status,inventory_revision)
+          VALUES (?,?,?,?,?,1,?,?,'PREPARED',1)
+          """,
+          transitionId,
+          binding.tenantId(),
+          binding.playableStateNamespaceId(),
+          binding.characterId(),
+          ref.bytes(),
+          indexFence,
+          issuerReservation);
+      dsl.execute(
+          """
+          INSERT INTO game_session_canonical_issuer_partition_reservation
+              (reservation_id,binding_ref,account_id,tenant_id,game_instance_id,
+               runtime_game_instance_id,session_id,binding_generation,transition_id,issuer_id,
+               issuer_auth_generation,playable_state_namespace_id,character_id,playable_state_scope,
+               region_id,region_epoch,partition_id,issuer_index_layout_version,
+               issuer_index_partition_count,issuer_index_partition_capacity,lifecycle,reservation_fence,
+               issuer_coverage_operation_id,issuer_coverage_operation_fence,coverage_fence,
+               inventory_snapshot_revision,inventory_revision)
+          SELECT issuer_reservation_id,binding_ref,account_id,tenant_id,game_instance_id,
+                 runtime_game_instance_id,session_id,binding_generation,transition_id,issuer_id,
+                 issuer_auth_generation,playable_state_namespace_id,character_id,playable_state_scope,
+                 region_id,region_epoch,issuer_partition_id,issuer_index_layout_version,
+                 issuer_index_partition_count,issuer_index_partition_capacity,'RESERVED',?,?,1,1,1,1
+          FROM game_session_canonical_gameplay_binding_inventory WHERE binding_ref=?
+          """,
+          issuerReservationFence,
+          candidate.reservation().issuerCoverageOperationId(),
+          ref.bytes());
+      CanonicalGameplayBindingRuntimeTestFixtures.markProvisional(
+          dsl, target, ref.bytes(), requestId);
+      dsl.execute(
+          """
+          UPDATE game_session_canonical_binding_transition
+          SET original_new_candidate_bytes=?,original_new_candidate_digest=?,
+              original_new_candidate_state='DISPATCH_POSSIBLE'
+          WHERE transition_id=?
+          """,
+          candidateBytes,
+          candidateDigest,
+          transitionId);
+      dsl.execute(
+          """
+          INSERT INTO game_session_canonical_binding_region_bridge_obligation
+              (transition_id,binding_ref,binding_generation,account_id,tenant_id,game_instance_id,
+               runtime_game_instance_id,session_id,region_id,region_epoch,status,inventory_revision)
+          SELECT transition_id,binding_ref,binding_generation,account_id,tenant_id,game_instance_id,
+                 runtime_game_instance_id,session_id,region_id,region_epoch,'REQUIRED',inventory_revision
+          FROM game_session_canonical_gameplay_binding_inventory WHERE binding_ref=?
+          """,
+          ref.bytes());
+      String owner = "retained-capacity-owner";
+      String hash = "a".repeat(64);
+      long ownerFence =
+          dsl.fetchSingle(
+                  """
+                  INSERT INTO game_session_region_runtime_status
+                      (tenant_id,game_instance_id,canonical_region_id,region_id,tenant_region_tag,
+                       lifecycle_epoch,lifecycle_row_version,lifecycle_request_bytes,capture_id,
+                       graph_sha256,preparation_input_digest,region_epoch,executor_fence,
+                       lease_token_correlation,owner_service,owner_instance_id,paused,
+                       last_committed_tick_id,updated_at)
+                  VALUES (?,?,?,?,?,1,0,?,?,?,?,1,nextval('game_session_region_executor_fence_seq'),
+                          ?,'game-session-service',?,false,-1,CURRENT_TIMESTAMP)
+                  RETURNING executor_fence
+                  """,
+                  binding.tenantId(),
+                  binding.gameInstanceId(),
+                  UUID.randomUUID(),
+                  binding.regionId(),
+                  CanonicalGameplayRegionRedisKeys.tenantRegionTag(
+                      binding.tenantId(), binding.gameInstanceId(), binding.regionId()),
+                  "controlled-region-source".getBytes(StandardCharsets.UTF_8),
+                  UUID.randomUUID(),
+                  hash,
+                  "sha256:" + hash,
+                  hash,
+                  owner)
+              .get(0, Long.class);
+      var tag =
+          new CanonicalGameplayTenantGameplayTagRepository(dsl, target.targetNamespace(), 1)
+              .assignmentForTransition(transitionId)
+              .tenantGameplayTag();
+      var player =
+          new TenantCapacityAdmission.PlayerContext(
+              binding.accountId(),
+              binding.tenantId(),
+              binding.playableStateNamespaceId(),
+              binding.gameInstanceId(),
+              binding.characterId(),
+              UUID.fromString(binding.sessionId()),
+              target.realmId(),
+              requestId,
+              binding.playableStateScope());
+      var now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+      var capacityRequest =
+          CapacityAdmissionTestFixture.playerRequestFor(
+              player,
+              transitionId,
+              UUID.randomUUID(),
+              target.targetNamespace(),
+              Map.ofEntries(
+                  Map.entry("targetClass", "PUBLIC_PRODUCTION"),
+                  Map.entry("characterCreationPolicy", target.characterCreationPolicy()),
+                  Map.entry("targetNamespace", target.targetNamespace()),
+                  Map.entry("tenantId", binding.tenantId().toString()),
+                  Map.entry("tenantSlug", target.tenantSlug()),
+                  Map.entry("worldSlug", target.worldSlug()),
+                  Map.entry("realmId", target.realmId().toString()),
+                  Map.entry("realmSlug", target.realmSlug()),
+                  Map.entry(
+                      "playableStateNamespaceId", binding.playableStateNamespaceId().toString()),
+                  Map.entry("playableStateScope", binding.playableStateScope()),
+                  Map.entry("gameInstanceId", binding.gameInstanceId().toString()),
+                  Map.entry("canonicalVersionId", target.canonicalVersionId().toString()),
+                  Map.entry("catalogRevision", Long.toString(target.catalogRevision())),
+                  Map.entry("pointerVersion", Long.toString(target.pointerVersion())),
+                  Map.entry("activeWorldEpoch", Long.toString(target.activeWorldEpoch())),
+                  Map.entry("evaluatedAt", now.minusSeconds(1).toString()),
+                  Map.entry("connectScopeExpiresAt", now.plusSeconds(120).toString())),
+              now);
+      var reservation =
+          new TenantCapacityAdmission.Result(
+              capacityRequest.identity(),
+              capacityRequest.admissionAttemptId(),
+              capacityRequest.capacityRearmFence(),
+              capacityRequest.mutationDigest(),
+              UUID.randomUUID(),
+              1,
+              capacityRequest.evidence().expiresAt(),
+              TenantCapacityAdmission.State.RESERVED,
+              capacityRequest.evidence().snapshotIdentity(),
+              capacityRequest.evidence().evaluationIdentity());
+      // At V1065 the original execution requires its exact, constraint-backed charge.
+      assertThat(
+              dsl.execute(
+                  """
+                  INSERT INTO game_session_capacity_evidence_budget
+                      (tenant_id,maximum_records,maximum_binding_bytes,maximum_retained_records)
+                  VALUES (?,1,1048576,3)
+                  """,
+                  binding.tenantId()))
+          .isOne();
+      assertThat(
+              dsl.execute(
+                  """
+                  INSERT INTO game_session_capacity_evidence_charge
+                      (admission_attempt_id,tenant_id,request_id,admission_id,capacity_rearm_fence,
+                       mutation_digest,candidate_digest,selected_owner_id,selected_owner_fence)
+                  VALUES (?,?,?,?,?,?,?,?,?)
+                  """,
+                  capacityRequest.admissionAttemptId(),
+                  binding.tenantId(),
+                  requestId,
+                  transitionId,
+                  capacityRequest.capacityRearmFence(),
+                  capacityRequest.mutationDigest(),
+                  candidateDigest,
+                  owner,
+                  ownerFence))
+          .isOne();
+      var execution =
+          new OriginalNewCapacityExecution(
+              capacityRequest, reservation, transitionId, candidateDigest, owner, ownerFence);
+      assertThat(
+              dsl.execute(
+                  """
+                  INSERT INTO game_session_original_new_capacity_execution
+                      (tenant_id,request_id,admission_id,admission_attempt_id,transition_id,
+                       capacity_rearm_fence,reservation_id,reservation_fence,mutation_digest,
+                       execution_digest,canonical_execution,selected_owner_id,selected_owner_fence,
+                       tenant_gameplay_tag,status)
+                  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'INSTALL_DISPATCHED')
+                  """,
+                  binding.tenantId(),
+                  requestId,
+                  transitionId,
+                  capacityRequest.admissionAttemptId(),
+                  transitionId,
+                  capacityRequest.capacityRearmFence(),
+                  reservation.reservationId(),
+                  reservation.reservationFence(),
+                  capacityRequest.mutationDigest(),
+                  execution.digest(),
+                  execution.canonicalBytes(),
+                  owner,
+                  ownerFence,
+                  tag))
+          .isOne();
+      return new CanonicalGameplayCapacityOrigin(
+          capacityRequest, candidate, tag, owner, ownerFence);
+    }
+
+    void tryBackfillCapacityOrigin(CanonicalGameplayCapacityOrigin origin) {
+      dsl.execute(
+          """
+          INSERT INTO game_session_original_new_capacity_origin
+              (tenant_id,request_id,admission_id,admission_attempt_id,capacity_rearm_fence,
+               transition_id,game_instance_id,region_id,mutation_digest,canonical_request,
+               canonical_candidate,canonical_origin,origin_digest,candidate_digest,tenant_gameplay_tag,
+               selected_owner_id,selected_owner_fence,custody_owner_id,custody_owner_fence,
+               recovery_deadline,recovery_max_observations,state)
+          SELECT e.tenant_id,e.request_id,e.admission_id,e.admission_attempt_id,e.capacity_rearm_fence,
+                 e.transition_id,b.game_instance_id,b.region_id,e.mutation_digest,?,
+                 t.original_new_candidate_bytes,?,?,t.original_new_candidate_digest,e.tenant_gameplay_tag,
+                 e.selected_owner_id,e.selected_owner_fence,e.selected_owner_id,e.selected_owner_fence,
+                 CURRENT_TIMESTAMP + interval '1 minute',1,'OPEN'
+          FROM game_session_original_new_capacity_execution e
+          JOIN game_session_canonical_binding_transition t ON t.transition_id=e.transition_id
+          JOIN game_session_canonical_binding_region_bridge_obligation b ON b.transition_id=e.transition_id
+          WHERE e.admission_attempt_id=?
+          """,
+          CapacityAdmissionDigest.preimage(origin.request()),
+          origin.canonicalBytes(),
+          origin.digest(),
+          origin.request().admissionAttemptId());
     }
 
     void populatePredecessor() {

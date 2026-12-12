@@ -545,7 +545,7 @@ final class CanonicalGameplayRegionLeaseOwner {
           transferId = ((QualifiedAdvance) pending.advance()).transferId();
           requirePreEnrollmentAdvance(transferTopologyCandidate, transferId);
         } catch (RuntimeException failure) {
-          throw new TransferCompletionUnconfirmed(pending, failure);
+          throw new FrozenTransferUnconfirmed(pending, failure);
         }
         // A frozen or terminal original can supply topology without bridge admission authority.
         try {
@@ -554,7 +554,7 @@ final class CanonicalGameplayRegionLeaseOwner {
           transferTopologyCandidate = observed.topologyCandidate();
           transferSource = observed.committedSource();
         } catch (RuntimeException failure) {
-          throw new TransferCompletionUnconfirmed(pending, failure);
+          throw new FrozenTransferUnconfirmed(pending, failure);
         }
       } else {
         requireReusableRegionGrant(
@@ -773,7 +773,7 @@ final class CanonicalGameplayRegionLeaseOwner {
     var pending = Objects.requireNonNull(interrupted, "interrupted").pending;
     if (pending == null || pending.owner() != this) throw unavailable();
     try {
-      return resumePendingTransfer(pending, absoluteDeadlineMillis);
+      return resumePendingTransfer(pending, absoluteDeadlineMillis, false);
     } catch (TransferCompletionUnconfirmed exactContinuation) {
       throw exactContinuation;
     } catch (RuntimeException retryFailure) {
@@ -781,7 +781,23 @@ final class CanonicalGameplayRegionLeaseOwner {
     }
   }
 
-  private Installation resumePendingTransfer(PendingTransfer pending, long absoluteDeadlineMillis) {
+  /** Resumes only the same current private grant and its exact still-frozen original. */
+  Installation resumeFrozenTransfer(
+      TransferCompletionUnconfirmed interrupted, long absoluteDeadlineMillis) {
+    requireNoAmbientTransaction();
+    var pending = Objects.requireNonNull(interrupted, "interrupted").pending;
+    if (pending == null || pending.owner() != this) throw unavailable();
+    try {
+      return resumePendingTransfer(pending, absoluteDeadlineMillis, true);
+    } catch (TransferCompletionUnconfirmed exactContinuation) {
+      throw exactContinuation;
+    } catch (RuntimeException retryFailure) {
+      throw new FrozenTransferUnconfirmed(pending, retryFailure);
+    }
+  }
+
+  private Installation resumePendingTransfer(
+      PendingTransfer pending, long absoluteDeadlineMillis, boolean frozenOnly) {
     var deadline = OperationDeadline.start(clock, absoluteDeadlineMillis);
     if (Context.current().isCancelled() || deadline.isExpired()) throw unavailable();
     CanonicalGameplayRegionLeaseRedisOwner handoffRedisOwner =
@@ -811,10 +827,16 @@ final class CanonicalGameplayRegionLeaseOwner {
             && current.ownerService().equals(grant.ownerService())
             && current.ownerInstanceId().equals(grant.ownerInstanceId());
     if (!installedForGrant) {
+      if (frozenOnly && !pending.prior().equals(current)) throw unavailable();
       requireCurrentSuccessorOwnerStatus(pending.source(), pending.prior(), current);
       handoffRedisOwner.verifyInitializedTimeline(
           grant, pending.preparation(), current.lastCommittedTickId());
       pending = pinPendingFrozenOriginal(pending.withPrior(current), deadline);
+    }
+    if (frozenOnly) {
+      var original = pending.frozenOriginal();
+      if (installedForGrant || original == null) throw unavailable();
+      transferOwner.requireFrozenOriginal(original, pending.source(), pending.prior(), deadline);
     }
     var observed = readPendingTransferOriginal(pending, deadline);
     var transferSource = observed.committedSource();
@@ -860,7 +882,8 @@ final class CanonicalGameplayRegionLeaseOwner {
         observed = readPendingTransferOriginal(continuation, deadline);
       }
       return finishResumedTransfer(
-          continuation, current, observed, handoffRedisOwner, installedForGrant, deadline);
+          continuation, current, observed, handoffRedisOwner, installedForGrant, frozenOnly,
+          deadline);
     } catch (RuntimeException failure) {
       if (continuation == pending) throw failure;
       // A later failure must retain the successful advance, including an exact empty result.
@@ -906,6 +929,7 @@ final class CanonicalGameplayRegionLeaseOwner {
       CanonicalGameplayBindingInventoryRepository.RegionTransferOriginalObservation observed,
       CanonicalGameplayRegionLeaseRedisOwner handoffRedisOwner,
       boolean installedForGrant,
+      boolean frozenOnly,
       OperationDeadline deadline) {
     var transferOwner = pending.transferOwner();
     var transferId = ((QualifiedAdvance) pending.advance()).transferId();
@@ -1002,7 +1026,7 @@ final class CanonicalGameplayRegionLeaseOwner {
           transferFreshness = successor.freshness();
         }
       } catch (RuntimeException installFailure) {
-        if (transferId == null) throw installFailure;
+        if (transferId == null || frozenOnly) throw installFailure;
         try {
           var recovered =
               transferOwner.recoverCompleted(
@@ -2163,10 +2187,7 @@ final class CanonicalGameplayRegionLeaseOwner {
         return inventory.readFrozenProvisionalRegionTransferCandidate(frozen).bindingIdentity();
       }
       var aborted = transferTopologyCandidate.candidate();
-      return inventory
-          .readRegionTransferAbortedCandidate(aborted.bindingDecisionId(), aborted)
-          .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable)
-          .bindingIdentity();
+      return inventory.readRegionTransferAbortedSource(aborted).candidate().bindingIdentity();
     }
     if (original == null) throw unavailable();
     return readCurrentProvisionalEvidence(inventory, original.transition().transitionId())
@@ -2498,13 +2519,28 @@ final class CanonicalGameplayRegionLeaseOwner {
     }
   }
 
-  static final class TransferCompletionUnconfirmed extends IllegalStateException {
+  static sealed class TransferCompletionUnconfirmed extends IllegalStateException
+      permits FrozenTransferUnconfirmed {
     private static final long serialVersionUID = 1L;
     private final transient PendingTransfer pending;
 
     private TransferCompletionUnconfirmed(PendingTransfer pending, RuntimeException cause) {
-      super("Normal region handoff completion requires current exact verification", cause);
+      this("Normal region handoff completion requires current exact verification", pending, cause);
+    }
+
+    private TransferCompletionUnconfirmed(
+        String message, PendingTransfer pending, RuntimeException cause) {
+      super(message, cause);
       this.pending = pending;
+    }
+  }
+
+  static final class FrozenTransferUnconfirmed extends TransferCompletionUnconfirmed {
+    private static final long serialVersionUID = 1L;
+
+    private FrozenTransferUnconfirmed(PendingTransfer pending, RuntimeException cause) {
+      super("Frozen region transfer continuation requires the same current owner grant",
+          pending, cause);
     }
   }
 

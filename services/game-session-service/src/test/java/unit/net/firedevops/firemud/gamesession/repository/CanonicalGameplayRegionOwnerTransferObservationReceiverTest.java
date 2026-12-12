@@ -1307,6 +1307,8 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
             case ACCOUNT_FENCE -> ACCOUNT_SCHEMA;
             case INITIAL_ACCOUNT_BARRIER -> INITIAL_SCHEMA;
             case REGION_OWNER_TRANSFER -> SCHEMA;
+            case ORIGIN_OWNER_TRANSFER ->
+                throw new AssertionError("Origin owner transfer is not supported by this fixture");
           });
       root.put("attestorBinding", request.attestorBinding());
       root.put("acceptedAttestationDigest", request.acceptedAttestationDigest());
@@ -1344,6 +1346,8 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
                     Map.entry("sourceControlDigest", context.sourceControlDigest()),
                     Map.entry("targetDigest", context.barrierTargetDigest()));
             case REGION_OWNER_TRANSFER -> transferOwner();
+            case ORIGIN_OWNER_TRANSFER ->
+                throw new AssertionError("Origin owner transfer is not supported by this fixture");
           });
       root.put("target", target);
       root.put("targetDeploymentEvidence", evidence);

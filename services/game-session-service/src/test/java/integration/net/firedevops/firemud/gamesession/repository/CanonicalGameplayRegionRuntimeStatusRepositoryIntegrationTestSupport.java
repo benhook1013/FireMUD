@@ -437,6 +437,10 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
           InitialCharge.IMMEDIATE);
     }
 
+    TransferSqlProof(int maximumRecords, long maximumBindingBytes) throws Exception {
+      this(maximumRecords, maximumBindingBytes, maximumRecords);
+    }
+
     TransferSqlProof(int maximumRecords, long maximumBindingBytes, int maximumRetainedRecords)
         throws Exception {
       this(
@@ -654,7 +658,7 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
         admission = inventory.readOriginalNewFinalAdmissionSource(decision);
         scope = region.installation().source;
         prior = new CanonicalGameplayRegionRuntimeStatusRepository(sql).find(scope).orElseThrow();
-        var assignment = tags.assignmentForTransition(decision.bindingDecisionId());
+        var assignment = tags.assignmentForTransition(admission.candidate().bindingDecisionId());
         sql.execute(
             "INSERT INTO game_session_capacity_evidence_budget"
                 + " (tenant_id,maximum_records,maximum_binding_bytes,maximum_retained_records) VALUES"

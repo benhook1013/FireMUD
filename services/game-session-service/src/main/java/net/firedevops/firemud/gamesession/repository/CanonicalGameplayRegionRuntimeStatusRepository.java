@@ -944,7 +944,12 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
       return dsl.transactionResult(configuration -> {
         DSLContext transaction = DSL.using(configuration);
         transaction.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
-        if (provisionalSource != null) provisionalSource.lock(transaction);
+        if (provisionalSource != null) {
+          // The provisional binding lock already acquires the inventory revision first.
+          provisionalSource.lock(transaction);
+        } else if (transferProof != null) {
+          CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
+        }
         lockRegionScope(transaction, expectedTag);
         Record currentRow =
             transaction.fetchOne(
@@ -1002,8 +1007,16 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
         }
 
         if (transferProof != null) transferProof.requireFresh();
-        Record fenceRow = transaction.fetchOne("SELECT nextval('" + FENCE_SEQUENCE + "') AS fence");
-        Long fence = fenceRow == null ? null : fenceRow.get("fence", Long.class);
+        // The physical origin proof is bound to the exact successor fence published here.
+        Long reservedFence = transferProof == null ? null : transferProof.reservedFence();
+        Record fenceRow =
+            reservedFence == null
+                ? transaction.fetchOne("SELECT nextval('" + FENCE_SEQUENCE + "') AS fence")
+                : null;
+        Long fence =
+            reservedFence == null
+                ? (fenceRow == null ? null : fenceRow.get("fence", Long.class))
+                : reservedFence;
         if (fence == null || fence <= 0L) throw unavailable();
         if (transferProof != null) {
           if (current == null) throw unavailable();

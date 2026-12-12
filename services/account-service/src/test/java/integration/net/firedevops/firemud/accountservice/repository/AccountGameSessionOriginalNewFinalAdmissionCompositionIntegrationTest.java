@@ -183,6 +183,389 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   }
 
   @Test
+  void actualTamperedOriginRefusesClosureWithoutNegativeProofOrCandidateMutation()
+      throws Exception {
+    try (Session session = session()) {
+      session.enableOriginReceiving();
+      session.gs.prepareReceivingOrigin(session.capacityRequest);
+      var permit = session.beginOriginObservation(CLOCK);
+      var reservation = session.capacityOwner.commit(session.capacityRequest, GS);
+      var resolution = session.capacityOwner.resolveOrigin(session.capacityRequest, GS, false);
+      byte[] candidate = session.gs.physicalSession();
+      session.gs.corruptOriginDigestForFault();
+      var physical = session.gs.originPhysicalImage();
+      assertThatThrownBy(() -> session.deliverOriginResolution(resolution, permit, CLOCK))
+          .isInstanceOf(StatusRuntimeException.class);
+      assertThat(session.gs.originPhysicalImage()).isEqualTo(physical);
+      assertThat(session.gs.physicalSession()).containsExactly(candidate);
+      assertThatThrownBy(
+              () ->
+                  session.capacityRead.readExact(
+                      session.capacityRequest, reservation, CLOCK.instant().plusSeconds(5)))
+          .isInstanceOf(StatusRuntimeException.class);
+      assertThat(
+              session
+                  .gs
+                  .dsl()
+                  .fetchSingle("SELECT status FROM game_session_original_new_capacity_execution")
+                  .get("status", String.class))
+          .isEqualTo("CLOSURE_CLAIMED");
+    }
+  }
+
+  @Test
+  void expiredRedisBudgetCannotInitializeOriginWithLongerCallerDeadline() throws Exception {
+    try (Session session = session()) {
+      session.enableOriginReceiving();
+      // The actual Redis clock has passed the locally admitted five-second deadline.
+      var clockBehindRedis = Clock.offset(CLOCK, java.time.Duration.ofSeconds(-10));
+      long callerDeadline = CLOCK.millis() + 30_000L;
+      String accountCapacity = session.capacityImage();
+      assertThatThrownBy(
+              () ->
+                  session.gs.prepareReceivingOrigin(
+                      session.capacityRequest, clockBehindRedis, callerDeadline))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Exact physical capacity origin custody unavailable");
+      String retainedOrigin = session.gs.originSqlImage();
+      assertThat(retainedOrigin).contains("\"state\": \"OPEN\"");
+      assertThat(session.gs.originPhysicalImage())
+          .containsOnlyKeys("pttl")
+          .containsEntry("pttl", "-2");
+      assertThatThrownBy(() -> session.gs.prepareReceivingOrigin(session.capacityRequest))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(session.gs.originPhysicalImage())
+          .containsOnlyKeys("pttl")
+          .containsEntry("pttl", "-2");
+      assertThat(session.gs.originSqlImage()).isEqualTo(retainedOrigin);
+      assertThat(session.capacityImage()).isEqualTo(accountCapacity);
+    }
+  }
+
+  @Test
+  void missingInstalledOriginMarkerRefusesRetryAndTransferWithoutRecreation() throws Exception {
+    try (Session session = session()) {
+      session.enableOriginReceiving();
+      session.gs.prepareReceivingOrigin(session.capacityRequest);
+      var reservation = session.capacityOwner.commit(session.capacityRequest, GS);
+      assertThat(reservation.state()).isEqualTo(TenantCapacityAdmission.State.RESERVED);
+
+      String originSql = session.gs.originSqlImage();
+      String accountCapacity = session.capacityImage();
+      byte[] candidate = session.gs.physicalSession();
+      assertThat(session.gs.originPhysicalImage())
+          .containsEntry("state", "OPEN")
+          .containsEntry("pttl", "-1");
+      session.gs.removeOriginMarkerForFault();
+      assertThat(session.gs.originPhysicalImage())
+          .containsOnlyKeys("pttl")
+          .containsEntry("pttl", "-2");
+
+      assertThatThrownBy(() -> session.gs.prepareReceivingOrigin(session.capacityRequest))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(session.gs.originPhysicalImage())
+          .containsOnlyKeys("pttl")
+          .containsEntry("pttl", "-2");
+      assertThat(session.gs.originSqlImage()).isEqualTo(originSql);
+      assertThat(session.capacityImage()).isEqualTo(accountCapacity);
+      assertThat(session.gs.physicalSession()).containsExactly(candidate);
+
+      assertThatThrownBy(() -> session.gs.handoffReceivingOrigin())
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(session.gs.originPhysicalImage())
+          .containsOnlyKeys("pttl")
+          .containsEntry("pttl", "-2");
+      assertThat(session.gs.originSqlImage()).isEqualTo(originSql);
+      assertThat(session.capacityImage()).isEqualTo(accountCapacity);
+      assertThat(session.gs.physicalSession()).containsExactly(candidate);
+    }
+  }
+
+  @Test
+  void actualOriginCallbackRacesOwnerMovementWithoutLosingDenialOrReplenishingBudget()
+      throws Exception {
+    try (Session session = session()) {
+      session.enableOriginReceiving();
+      var request = session.prepareReceivingOriginWithRetainedQuotaDenial();
+      var permit = session.beginOriginObservation(request, CLOCK);
+      var denied = session.capacityOwner.resolveOrigin(request, GS, true);
+      var start = new java.util.concurrent.CountDownLatch(1);
+      try (var executor = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+        var callback =
+            executor.submit(
+                () -> {
+                  start.await();
+                  try {
+                    session.deliverOriginResolution(denied, permit, CLOCK);
+                    return true;
+                  } catch (StatusRuntimeException refusal) {
+                    return false;
+                  }
+                });
+        var movement =
+            executor.submit(
+                () -> {
+                  start.await();
+                  session.gs.handoffReceivingOrigin();
+                  return true;
+                });
+        start.countDown();
+        assertThat(movement.get(10, TimeUnit.SECONDS)).isTrue();
+        boolean received = callback.get(10, TimeUnit.SECONDS);
+        var image = session.gs.originBudgetImage();
+        assertThat(image.get("recovery_observations")).isEqualTo(1);
+        assertThat((Long) image.get("custody_owner_fence")).isGreaterThan(permit.custodyFence());
+        if (received) assertThat(image.get("state")).isEqualTo("DENIED");
+        var successor = session.beginOriginObservation(request, CLOCK);
+        assertThat(successor.ordinal()).isEqualTo(2);
+        session.deliverOriginResolution(denied, successor, CLOCK);
+        assertThat(session.gs.originPhysicalImage())
+            .containsEntry("state", "DENIED")
+            .containsEntry("pttl", "-1");
+        assertThat(
+                session.dsl.fetchCount(
+                    org.jooq.impl.DSL.table("account_tenant_capacity_reservations")))
+            .isZero();
+      }
+    }
+  }
+
+  @Test
+  void actualExpiredOriginPolicyRetainsBudgetAndRejectsFurtherObservation() throws Exception {
+    try (Session session = session()) {
+      session.enableOriginReceiving();
+      session.gs.prepareReceivingOrigin(session.capacityRequest);
+      var permit = session.beginOriginObservation(CLOCK);
+      var image = session.gs.originBudgetImage();
+      var expired =
+          Clock.fixed(
+              ((java.time.OffsetDateTime) image.get("recovery_deadline"))
+                  .toInstant()
+                  .plusNanos(1000),
+              java.time.ZoneOffset.UTC);
+      assertThatThrownBy(() -> session.beginOriginObservation(expired))
+          .isInstanceOf(StatusRuntimeException.class);
+      var unknown = session.capacityOwner.resolveOrigin(session.capacityRequest, GS, false);
+      assertThatThrownBy(() -> session.deliverOriginResolution(unknown, permit, expired))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode())
+                      .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+      assertThat(session.gs.originBudgetImage()).isEqualTo(image);
+      assertThat(session.gs.originPhysicalImage()).containsEntry("state", "OPEN");
+    }
+  }
+
+  @Test
+  void actualOriginCallbackConstructsDualStoreClosedFromRetainedAccountReservation()
+      throws Exception {
+    try (Session session = session()) {
+      session.enableOriginReceiving();
+      session.gs.prepareReceivingOrigin(session.capacityRequest);
+      var permit = session.beginOriginObservation(CLOCK);
+      var reservation =
+          session.gs.commitWithReceivingOrigin(session.capacityClient, session.capacityRequest);
+      var resolution = session.capacityOwner.resolveOrigin(session.capacityRequest, GS, false);
+      assertThat(resolution.reservation()).isEqualTo(reservation);
+      session.deliverOriginResolution(resolution, permit, CLOCK);
+      var budget = session.gs.originBudgetImage();
+      assertThat(budget.get("recovery_observations")).isEqualTo(1);
+      assertThat(budget.get("reservation_policy_applied")).isEqualTo(true);
+      assertThat(((java.time.OffsetDateTime) budget.get("recovery_deadline")).toInstant())
+          .isEqualTo(resolution.continuationPolicy().deadline());
+      assertThat(
+              session
+                  .gs
+                  .dsl()
+                  .fetchSingle("SELECT status FROM game_session_original_new_capacity_execution")
+                  .get("status", String.class))
+          .isEqualTo("CLOSED");
+      var read =
+          session.capacityRead.readExact(
+              session.capacityRequest, reservation, CLOCK.instant().plusSeconds(5));
+      assertThat(read.disposition())
+          .isEqualTo(
+              net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker
+                  .Disposition.NOT_EXECUTED_AFTER_AUTHORIZATION);
+      assertThat(session.gs.originPhysicalImage())
+          .containsEntry("state", "CLOSURE_CLAIMED")
+          .containsEntry("pttl", "-1");
+      assertThat(session.gs.finalReadCalls()).isZero();
+      var physical = session.gs.originPhysicalImage();
+      assertThatThrownBy(
+              () ->
+                  session.gs.complete(
+                      session.client,
+                      session.jwks,
+                      session.jwt,
+                      CLOCK.millis() + 5000,
+                      session.capacityClient,
+                      session.capacityRequest))
+          .isInstanceOf(RuntimeException.class);
+      assertThat(session.gs.originPhysicalImage()).isEqualTo(physical);
+      assertThat(
+              session
+                  .gs
+                  .dsl()
+                  .fetchSingle("SELECT status FROM game_session_original_new_capacity_execution")
+                  .get("status", String.class))
+          .isEqualTo("CLOSED");
+    }
+  }
+
+  @Test
+  void actualUnknownOriginCallbackConsumesDurableBudgetWithoutInventingReservation()
+      throws Exception {
+    try (Session session = session()) {
+      session.enableOriginReceiving();
+      session.gs.prepareReceivingOrigin(session.capacityRequest);
+      var permit = session.beginOriginObservation(CLOCK);
+      var unknown = session.capacityOwner.resolveOrigin(session.capacityRequest, GS, false);
+      assertThat(unknown.status().name()).isEqualTo("UNKNOWN");
+      assertThatThrownBy(() -> session.deliverOriginResolution(unknown, permit, CLOCK))
+          .isInstanceOf(StatusRuntimeException.class);
+      assertThat(session.gs.originBudgetImage())
+          .containsEntry("recovery_observations", 1)
+          .containsEntry("state", "OPEN");
+      assertThat(
+              session
+                  .gs
+                  .dsl()
+                  .fetchCount(
+                      org.jooq.impl.DSL.table("game_session_original_new_capacity_execution")))
+          .isZero();
+      assertThat(
+              session.dsl.fetchCount(
+                  org.jooq.impl.DSL.table("account_tenant_capacity_reservations")))
+          .isZero();
+      var next = session.beginOriginObservation(CLOCK);
+      assertThat(next.ordinal()).isEqualTo(2);
+    }
+  }
+
+  @Test
+  void actualNoAcceptOriginCallbackRetiresOnlyExactCustodyAndExcludesDelayedCommit()
+      throws Exception {
+    try (Session session = session()) {
+      session.enableOriginReceiving();
+      var request = session.prepareReceivingOriginWithRetainedQuotaDenial();
+      var permit = session.beginOriginObservation(request, CLOCK);
+      var denied = session.capacityOwner.resolveOrigin(request, GS, true);
+      assertThat(denied.status().name()).isEqualTo("NO_ACCEPT_RETAINED");
+      session.deliverOriginResolution(denied, permit, CLOCK);
+      assertThat(session.gs.originPhysicalImage())
+          .containsEntry("state", "DENIED")
+          .containsEntry("pttl", "-1");
+      var replay =
+          assertThrows(CapacityRefusedException.class, () -> session.capacityOwner.commit(request, GS));
+      assertThat(assertExactAccountQuotaDenial(session, request, replay)).isEqualTo(denied.denialId());
+      assertThat(
+              session.dsl.fetchCount(
+                  org.jooq.impl.DSL.table("account_tenant_capacity_reservations")))
+          .isZero();
+      assertThat(
+              session
+                  .gs
+                  .dsl()
+                  .fetchCount(
+                      org.jooq.impl.DSL.table("game_session_original_new_capacity_execution")))
+          .isZero();
+    }
+  }
+
+  @Test
+  void actualOriginHandoffPreservesBudgetAndRefusesStillLiveOldCustodyCallback() throws Exception {
+    try (Session session = session()) {
+      session.enableOriginReceiving();
+      var request = session.prepareReceivingOriginWithRetainedQuotaDenial();
+      var permit = session.beginOriginObservation(request, CLOCK);
+      var denied = session.capacityOwner.resolveOrigin(request, GS, true);
+      var before = session.gs.originBudgetImage();
+      session.gs.handoffReceivingOrigin();
+      var moved = session.gs.originBudgetImage();
+      for (String field :
+          List.of(
+              "recovery_deadline",
+              "recovery_max_observations",
+              "recovery_observations",
+              "last_observation_deadline",
+              "reservation_policy_applied"))
+        assertThat(moved.get(field)).isEqualTo(before.get(field));
+      assertThat((Long) moved.get("custody_owner_fence"))
+          .isGreaterThan((Long) before.get("custody_owner_fence"));
+      assertThat(CLOCK.instant()).isBefore(permit.deadline());
+      var physical = session.gs.originPhysicalImage();
+      assertThatThrownBy(() -> session.deliverOriginResolution(denied, permit, CLOCK))
+          .isInstanceOf(StatusRuntimeException.class);
+      assertThat(session.gs.originBudgetImage()).isEqualTo(moved);
+      assertThat(session.gs.originPhysicalImage()).isEqualTo(physical);
+      var successor = session.beginOriginObservation(request, CLOCK);
+      assertThat(successor.ordinal()).isEqualTo(2);
+      session.deliverOriginResolution(denied, successor, CLOCK);
+      assertThat(session.gs.originPhysicalImage()).containsEntry("state", "DENIED");
+    }
+  }
+
+  @Test
+  void originOnlyCompletedHandoffRecoversWithTheSameLivePrivateGrant() throws Exception {
+    try (Session session = session()) {
+      session.enableOriginReceiving();
+      session.gs.prepareReceivingOriginOnly(session.capacityRequest);
+      var before = session.gs.originBudgetImage();
+      session.gs.handoffReceivingOriginAfterLostConfirmation();
+      var after = session.gs.originBudgetImage();
+      assertThat((Long) after.get("custody_owner_fence"))
+          .isGreaterThan((Long) before.get("custody_owner_fence"));
+      assertThat(after.get("recovery_observations")).isEqualTo(before.get("recovery_observations"));
+      assertThat(
+              session
+                  .gs
+                  .dsl()
+                  .fetchCount(
+                      org.jooq.impl.DSL.table("game_session_original_new_capacity_execution")))
+          .isZero();
+    }
+  }
+
+  @Test
+  void completedOriginHandoffRecoversAfterTheSuccessorClaimsAnOpenOrigin() throws Exception {
+    try (Session session = session()) {
+      session.enableOriginReceiving();
+      var request = session.prepareReceivingOriginWithRetainedQuotaDenial();
+      var denied = session.capacityOwner.resolveOrigin(request, GS, true);
+      session.gs.handoffReceivingOriginAfterLostConfirmation(
+          () -> {
+            var permit = session.beginOriginObservation(request, CLOCK);
+            session.deliverOriginResolution(denied, permit, CLOCK);
+            assertThat(session.gs.originPhysicalImage()).containsEntry("state", "DENIED");
+            return null;
+          });
+      assertThat(session.gs.originBudgetImage()).containsEntry("state", "DENIED");
+      assertThat(session.gs.originPhysicalImage()).containsEntry("state", "DENIED");
+    }
+  }
+
+  @Test
+  void actualOriginObservationExhaustionRetainsHoldAndCannotResetOnRecreatedReceiver()
+      throws Exception {
+    try (Session session = session()) {
+      session.enableOriginReceiving();
+      session.gs.prepareReceivingOrigin(session.capacityRequest);
+      for (int ordinal = 1; ordinal <= 12; ordinal++)
+        assertThat(session.beginOriginObservation(CLOCK).ordinal()).isEqualTo(ordinal);
+      var before = session.gs.originBudgetImage();
+      assertThatThrownBy(() -> session.beginOriginObservation(CLOCK))
+          .isInstanceOf(StatusRuntimeException.class);
+      assertThat(session.gs.originBudgetImage()).isEqualTo(before).containsEntry("state", "OPEN");
+      assertThat(
+              session.dsl.fetchCount(
+                  org.jooq.impl.DSL.table("account_tenant_capacity_reservations")))
+          .isZero();
+    }
+  }
+
+  @Test
   void actualCoordinatorConfirmsAndRecreatedOwnersRetryExactOriginalResult() throws Exception {
     try (Session session = session();
         OriginalNewCredential before = session.issue()) {
@@ -288,6 +671,114 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       }
     }
   }
+
+  @Test
+  void receivingOriginReplaysCommittedFinalWithoutAnotherDispatch() throws Exception {
+    try (Session session = session()) {
+      session.enableOriginReceiving();
+      var first = session.complete();
+      assertConfirmed(first, session.genesis());
+      var custody = session.gs.originPhysicalImage();
+      assertThat(custody).containsEntry("state", "DISPATCH_CLAIMED");
+      var budget = session.gs.originBudgetImage();
+      String accountCapacity = session.capacityImage();
+      String durable = session.durableImage();
+      byte[] physical = session.gs.physicalSession();
+      session.restartAccount();
+      int commitsBeforeReplay = session.capacityCommitRpcCalls.get();
+      assertThat(session.complete()).isEqualTo(first);
+      assertThat(session.capacityCommitRpcCalls).hasValue(commitsBeforeReplay);
+      int confirmedReads = session.gs.finalReadCalls();
+      session.gs.useOrdinaryFinalAdmission();
+      assertThatThrownBy(session::complete)
+          .isInstanceOf(IllegalStateException.class)
+          .hasRootCauseMessage("Exact capacity origin custody unavailable");
+      assertThat(session.gs.finalReadCalls()).isEqualTo(confirmedReads);
+      assertThat(session.gs.originPhysicalImage()).isEqualTo(custody);
+      assertThat(session.gs.originBudgetImage()).isEqualTo(budget);
+      assertThat(session.capacityImage()).isEqualTo(accountCapacity);
+      assertThat(session.durableImage()).isEqualTo(durable);
+      assertThat(session.gs.physicalSession()).containsExactly(physical);
+    }
+  }
+
+  @Test
+  void actualCapacityCommitAndAuthenticatedFinalReadFinalizeExactlyOneHold() throws Exception {
+    try (Session session = session()) {
+      var first = session.complete();
+      var recovery =
+          new net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker(
+              session.capacityOwner, session.dsl, session.capacityRead, CLOCK);
+      var result =
+          recovery.reconcile(
+              session.capacityRequest,
+              net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker
+                  .NoCommitAction.RELEASE);
+      assertThat(result.state())
+          .isEqualTo(
+              net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.State
+                  .FINALIZED);
+      assertThat(
+              recovery.reconcile(
+                  session.capacityRequest,
+                  net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker
+                      .NoCommitAction.RELEASE))
+          .isEqualTo(result);
+      assertThat(session.complete()).isEqualTo(first);
+      var usage =
+          session.dsl.fetchSingle(
+              "SELECT held_units, used_units FROM account_tenant_capacity_usage WHERE tenant_uuid = ? AND owner_service = 'game-session-service'",
+              result.identity().tenantId());
+      assertThat(usage.get("held_units", Long.class)).isZero();
+      assertThat(usage.get("used_units", Long.class)).isOne();
+      assertThat(
+              session.dsl.fetchCount(
+                  org.jooq.impl.DSL.table("account_tenant_capacity_reservations")))
+          .isOne();
+    }
+  }
+
+  @Test
+  void retainedActualCasEvidenceStillFinalizesCapacityAfterControlledServingRetirement()
+      throws Exception {
+    try (Session session = session()) {
+      var admitted = session.complete();
+      var reservation =
+          session.capacityClient.commit(session.capacityRequest, CLOCK.millis() + 5_000L);
+      var before =
+          session.capacityRead.readExact(
+              session.capacityRequest, reservation, CLOCK.instant().plusSeconds(5));
+      session.gs.removeServingIndexesAfterCapacityRetentionForFault();
+      assertThat(session.gs.physicalSession()).isNull();
+      var after =
+          session.capacityRead.readExact(
+              session.capacityRequest, reservation, CLOCK.instant().plusSeconds(5));
+      assertThat(after.disposition())
+          .isEqualTo(
+              net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker
+                  .Disposition.COMMITTED);
+      assertThat(after.authoritativeStateDigest())
+          .isEqualTo("sha256:" + admitted.finalSessionSha256());
+      assertThat(after.canonicalOwnerReadback()).containsExactly(before.canonicalOwnerReadback());
+      var recovery =
+          new net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker(
+              session.capacityOwner, session.dsl, session.capacityRead, CLOCK);
+      assertThat(
+              recovery
+                  .reconcile(
+                      session.capacityRequest,
+                      net.firedevops.firemud.accountservice.service
+                          .AccountTenantCapacityRecoveryWorker.NoCommitAction.RELEASE)
+                  .state())
+          .isEqualTo(
+              net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.State
+                  .FINALIZED);
+    }
+  }
+
+  // The obsolete combined handoff/quarantine fixture is retained in fe77ef9e.
+  // Restore its full proof before activation: FireController job_a89e60ec,
+  // checklist restore-3424-combined-handoff-proof.
 
   @Test
   void fixtureTargetResolverRefusesChangedSelectorsWithoutMutatingOwners() throws Exception {
@@ -692,7 +1183,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   @Test
   void zeroQuotaRetainsOnlyTheExactAccountDenialAndReplaysIt() throws Exception {
     try (Session session = session()) {
-      session.provisionCapacityRefusalBudget();
+      session.provisionOriginRefusalBudget(1);
       var request = session.retainControlledEvaluation(true, "0");
       assertThat(request.evidence().permitsCreation()).isTrue();
       assertThat(request.evidence().quota()).isZero();
@@ -770,7 +1261,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       throws Exception {
     try (Session session = session(CLOCK, 1, 2);
         OriginalNewCredential credential = session.issue()) {
-      session.provisionCapacityRefusalBudget();
+      session.provisionOriginRefusalBudget(1);
       var request = session.retainControlledEvaluation(true, "0");
       String capacityBefore = session.capacityImage();
       String transitionBefore = session.gsReceiptImage();
@@ -2155,6 +2646,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
 
   private Session session(Clock capacityClock, int maximumActiveRecords, int maximumRetainedRecords)
       throws Exception {
+    accountFixtures.temporaryDirectory = temporaryDirectory;
     return new Session(capacityClock, maximumActiveRecords, maximumRetainedRecords);
   }
 
@@ -2329,6 +2821,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     private final AtomicInteger capacityCommitRpcCalls = new AtomicInteger();
     private final AtomicInteger capacityOutcomeRpcCalls = new AtomicInteger();
     private final AtomicInteger capacityReservationRpcCalls = new AtomicInteger();
+    private net.firedevops.firemud.accountservice.client
+            .AccountOriginalNewCapacityExecutionReadClient
+        capacityRead;
+    private final int originRefusalBudget;
     private net.firedevops.firemud.accountservice.service.AccountTenantCapacityOwner capacityOwner;
     private net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request
         capacityRequest;
@@ -2344,6 +2840,66 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     private AccountGameplayAdmissionLeaseEvidence lease;
     private CanonicalGameplayAdmissionDecisionReadGrpcCodec.RetainedTargetSelector targetSelector;
 
+    private void enableOriginReceiving() throws Exception {
+      provisionOriginRefusalBudget(originRefusalBudget);
+      gs.enableOriginReceiving();
+    }
+
+    private void provisionOriginRefusalBudget(int maximumActiveRecords) {
+      serializable.executeWithoutResult(
+          status ->
+              new AccountCapacityRefusalBudgetRepository(dsl)
+                  .provision(capacityRequest.identity().tenantId(), maximumActiveRecords));
+    }
+
+    private net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation.Permit
+        beginOriginObservation(Clock clock) throws Exception {
+      return beginOriginObservation(capacityRequest, clock);
+    }
+
+    private TenantCapacityAdmission.Request prepareReceivingOriginWithRetainedQuotaDenial() {
+      var request = retainControlledEvaluation(true, "0");
+      gs.prepareReceivingOrigin(request);
+      var refusal =
+          assertThrows(
+              CapacityRefusedException.class,
+              () -> capacityClient.commit(request, CLOCK.millis() + 5_000L));
+      assertExactAccountQuotaDenial(this, request, refusal);
+      return request;
+    }
+
+    private net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation.Permit
+        beginOriginObservation(TenantCapacityAdmission.Request request, Clock clock)
+            throws Exception {
+      var receiver = gs.originReceiver(clock);
+      return OriginReceivingMtlsTestBridge.call(
+          pki.keyManagerFactory(pki.identity("gs")),
+          pki.trustManagerFactory(),
+          pki.keyManagerFactory(pki.identity("account-client")),
+          net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest.preimage(
+              request),
+          headers ->
+              receiver.beginObservation(request, clock.instant().plusSeconds(5), headers));
+    }
+
+    private void deliverOriginResolution(
+        net.firedevops.firemud.common.account.capacity.AccountCapacityOriginResolution resolution,
+        net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation.Permit
+            permit,
+        Clock clock)
+        throws Exception {
+      var receiver = gs.originReceiver(clock);
+      OriginReceivingMtlsTestBridge.call(
+          pki.keyManagerFactory(pki.identity("gs")),
+          pki.trustManagerFactory(),
+          pki.keyManagerFactory(pki.identity("account-client")),
+          resolution.canonicalBytes(),
+          headers -> {
+            receiver.receiveExact(resolution, permit, headers);
+            return null;
+          });
+    }
+
     private Session(Clock capacityClock, int maximumActiveRecords, int maximumRetainedRecords)
         throws Exception {
       this(capacityClock, maximumActiveRecords, maximumRetainedRecords, false);
@@ -2355,6 +2911,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         int maximumRetainedRecords,
         boolean allowSecondAdmission)
         throws Exception {
+      originRefusalBudget = maximumActiveRecords == 1 ? 1 : 128;
       try {
         database = AccountPostgresIntegrationFixture.checkoutForkCurrentDatabase();
         accountFixtures.temporaryDirectory = temporaryDirectory;
@@ -2460,6 +3017,11 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         var scope = account.capacityScope(gs.target());
         targetSelector = targetSelector(requestId, scope);
         capacityRequest = evaluateCapacity(scope, targetSelector, gs.candidate(), gs.decisionId());
+        capacityRead =
+            new net.firedevops.firemud.accountservice.client
+                .AccountOriginalNewCapacityExecutionReadClient(
+                    endpoints, accountTls, new GrpcChannelFactory(), "test", CLOCK);
+        capacityRead.init();
       } catch (Exception | Error failure) {
         try {
           close();
@@ -2821,6 +3383,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     @Override
     public void close() throws Exception {
       closeFixtureResources(
+          () -> {
+            if (capacityRead != null) capacityRead.close();
+          },
           () -> {
             if (capacityClient != null) capacityClient.close();
           },

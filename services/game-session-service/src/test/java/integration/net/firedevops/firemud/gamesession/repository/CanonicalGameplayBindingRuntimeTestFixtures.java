@@ -380,6 +380,11 @@ public final class CanonicalGameplayBindingRuntimeTestFixtures {
    */
   public static void markProvisional(
       DSLContext dsl, CanonicalPlayableTarget target, byte[] candidateRef) {
+    markProvisional(dsl, target, candidateRef, UUID.randomUUID());
+  }
+
+  static void markProvisional(
+      DSLContext dsl, CanonicalPlayableTarget target, byte[] candidateRef, UUID admissionRequestId) {
     dsl.execute(
         "UPDATE game_session_canonical_binding_transition SET"
             + " status = 'PROVISIONAL', admission_request_id = ?, admission_lease_id = ?,"
@@ -404,7 +409,7 @@ public final class CanonicalGameplayBindingRuntimeTestFixtures {
             + " admission_target_positive_durable_abort = FALSE, admission_target_terminal_at = ?,"
             + " admission_target_character_creation_policy = ?"
             + " WHERE candidate_binding_ref = ?",
-        UUID.randomUUID(),
+        admissionRequestId,
         UUID.randomUUID(),
         RAW_SHA256,
         target.targetNamespace(),

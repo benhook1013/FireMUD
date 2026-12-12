@@ -29,6 +29,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.Candidate;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.Target;
@@ -38,8 +39,10 @@ import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
+import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.security.CanonicalGameplayAdmissionDecisionReadWorkloadGuard;
@@ -76,9 +79,9 @@ import org.testcontainers.containers.GenericContainer;
 public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     implements AutoCloseable {
   private static final Clock CLOCK = Clock.systemUTC();
+  private static final String SECOND_ADMISSION_SEED = "after-quota-recovery";
   private static final int TEST_CAPACITY_EVIDENCE_MAXIMUM_RECORDS = 128;
   private static final long TEST_CAPACITY_EVIDENCE_BYTES_PER_RECORD = 1_048_576L;
-  private static final String SECOND_ADMISSION_SEED = "after-quota-recovery";
   private final GenericContainer<?> redis =
       new GenericContainer<>(TestContainerImages.redis()).withExposedPorts(6379);
   private final AtomicInteger finalReadCalls = new AtomicInteger();
@@ -92,7 +95,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
   private CanonicalGameplayAdmissionAbortCompositionFixture binding;
   private CanonicalGameplayOriginalNewFinalAdmissionTestFixture.ControlledRegionSources sources;
   private CanonicalGameplayTenantGameplayTagRepository tags;
-  private RedisScriptCatalog scripts;
+  private volatile RedisScriptCatalog scripts;
   private CanonicalGameplayControlledInitialObservationFixture attestor;
   private CanonicalGameplayAccountInitialBarrierInitializerRepository initialRepository;
   private CanonicalGameplayRegionBindingBridgeOwner region;
@@ -101,6 +104,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
   private CanonicalGameplayAdmissionDecision decision;
   private String initialBarrierKey;
   private Server server;
+  private volatile boolean originReceivingEnabled;
 
   public static CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture open(
       DriverManagerDataSource accountDataSource,
@@ -258,7 +262,10 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
             trust,
             TlsServerCredentials.ClientAuth.REQUIRE,
             GrpcRequestBytePolicy.ordinary(),
-            CanonicalGameplayAdmissionDecisionReadGrpcCodec.MAX_REQUEST_WIRE_BYTES);
+            Math.max(
+                CanonicalGameplayAdmissionDecisionReadGrpcCodec.MAX_REQUEST_WIRE_BYTES,
+                net.firedevops.firemud.common.account.capacity
+                    .OriginalNewCapacityExecutionReadGrpcCodec.MAX_REQUEST_BYTES));
     var decisionGuard = new CanonicalGameplayAdmissionDecisionReadWorkloadGuard("test");
     var actualDecisionReceiver =
         new CanonicalGameplayAdmissionDecisionReadGrpcService(
@@ -357,6 +364,19 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
             new GrpcPeerIdentityInterceptor(),
             finalGuard,
             new FinalReadCounter()));
+    var capacityGuard =
+        new net.firedevops.firemud.gamesession.security
+            .CanonicalGameplayOriginalNewCapacityExecutionReadWorkloadGuard("test");
+    factory.addService(
+        ServerInterceptors.interceptForward(
+            new net.firedevops.firemud.gamesession.service.impl
+                .CanonicalGameplayOriginalNewCapacityExecutionReadGrpcService(
+                new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+                    binding.dsl(), coordination, scripts, CLOCK, tags),
+                capacityGuard,
+                "test"),
+            new GrpcPeerIdentityInterceptor(),
+            capacityGuard));
     server = factory.createServer().start();
     return server;
   }
@@ -606,7 +626,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         .dsl()
         .execute(
             "INSERT INTO game_session_region_transfer_history_budget"
-                + " (tenant_id,maximum_transfers,maximum_items) VALUES (?,256,1024)",
+                + " (tenant_id,maximum_transfers,maximum_items) VALUES (?,256,1024)"
+                + " ON CONFLICT DO NOTHING",
             assignment.tenantId());
   }
 
@@ -868,7 +889,251 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         coordinatorClock,
         capacityClient,
         new CanonicalGameplayOriginalNewCapacityExecutionOwner(
-            binding.dsl(), coordination, scripts, CLOCK, tags));
+            binding.dsl(), coordination, scripts, CLOCK, tags),
+        originReceivingEnabled);
+  }
+
+  /** Compose the origin recovery scripts for the controlled receiver. */
+  public void enableOriginReceiving() {
+    scripts =
+        RedisScriptCatalog.fromContributions(
+            List.of(
+                new CanonicalGameplayAccountInitialBarrierRedisScriptContribution(),
+                new CanonicalGameplayAccountMemberRepairRedisScriptContribution(),
+                new CanonicalGameplayIssuerAdmissionBarrierRedisScriptContribution(),
+                new CanonicalGameplayOriginalNewCandidateRedisScriptContribution(),
+                new CanonicalGameplayOriginalNewFinalAdmissionRedisScriptContribution(),
+                new CanonicalGameplayRegionLeaseRedisScriptContribution(),
+                new CanonicalGameplayRegionBindingBridgeRedisScriptContribution(),
+                new net.firedevops.firemud.gamesession.service
+                    .CanonicalGameplayCapacityOriginCustodyRedisScriptContribution(),
+                new net.firedevops.firemud.gamesession.service
+                    .CanonicalGameplayOriginalNewOriginFinalAdmissionRedisScriptContribution()));
+    originReceivingEnabled = true;
+  }
+
+  public void useOrdinaryFinalAdmission() {
+    originReceivingEnabled = false;
+  }
+
+  public void prepareReceivingOrigin(
+      net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request request) {
+    prepareReceivingOrigin(request, CLOCK, CLOCK.millis() + 5000);
+  }
+
+  public void prepareReceivingOrigin(
+      net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request request,
+      Clock clock,
+      long deadline) {
+    var source =
+        new CanonicalGameplayBindingInventoryRepository(binding.dsl())
+            .readOriginalNewFinalAdmissionSource(decision);
+    var owner = originExecutionOwner(clock);
+    if (request.evidence().permitsCreation()) {
+      owner.precharge(
+          source, request, owner.requireRequestBinding(source, request, deadline), deadline);
+    }
+    owner.prepareOrigin(source, request, deadline);
+  }
+
+  public void prepareReceivingOriginOnly(TenantCapacityAdmission.Request request) {
+    var source =
+        new CanonicalGameplayBindingInventoryRepository(binding.dsl())
+            .readOriginalNewFinalAdmissionSource(decision);
+    originExecutionOwner(CLOCK).prepareOrigin(source, request, CLOCK.millis() + 5_000L);
+  }
+
+  public TenantCapacityAdmission.Result commitWithReceivingOrigin(
+      AccountTenantCapacityClient client, TenantCapacityAdmission.Request request) {
+    var source =
+        new CanonicalGameplayBindingInventoryRepository(binding.dsl())
+            .readOriginalNewFinalAdmissionSource(decision);
+    var owner = originExecutionOwner(CLOCK);
+    var deadline = OperationDeadline.start(CLOCK, CLOCK.millis() + 5_000L);
+    var origin = owner.prepareOrigin(source, request, deadline);
+    var selected = owner.requireRequestBinding(source, request, deadline);
+    return client.commitWithOwnedSendBoundary(
+        request,
+        deadline,
+        sendDeadline ->
+            owner.authorizeAccountSendOwned(source, request, selected, sendDeadline, origin));
+  }
+
+  private CanonicalGameplayOriginalNewCapacityExecutionOwner originExecutionOwner(Clock clock) {
+    return new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+        binding.dsl(), coordination, scripts, clock, tags);
+  }
+
+  public net.firedevops.firemud.gamesession.service.impl
+          .CanonicalGameplayCapacityOriginRecoveryReceiver
+      originReceiver(Clock clock) {
+    return new net.firedevops.firemud.gamesession.service.impl
+        .CanonicalGameplayCapacityOriginRecoveryReceiver(
+        originExecutionOwner(clock), "test", clock);
+  }
+
+  public java.util.Map<String, Object> originBudgetImage() {
+    var row =
+        binding
+            .dsl()
+            .fetchSingle(
+                "SELECT recovery_deadline,recovery_max_observations,recovery_observations,last_observation_deadline,reservation_policy_applied,custody_owner_id,custody_owner_fence,state FROM game_session_original_new_capacity_origin");
+    return new java.util.LinkedHashMap<>(row.intoMap());
+  }
+
+  public java.util.Map<String, String> originPhysicalImage() {
+    var row =
+        binding
+            .dsl()
+            .fetchSingle(
+                "SELECT tenant_gameplay_tag,admission_attempt_id FROM game_session_original_new_capacity_origin");
+    String key =
+        "session:game:capacity-origin:{"
+            + row.get("tenant_gameplay_tag", String.class)
+            + "}:"
+            + row.get("admission_attempt_id", java.util.UUID.class);
+    var result = new java.util.LinkedHashMap<String, String>();
+    administration
+        .sync()
+        .hgetall(ascii(key))
+        .forEach(
+            (k, v) ->
+                result.put(
+                    new String(k, StandardCharsets.UTF_8), new String(v, StandardCharsets.UTF_8)));
+    result.put("pttl", Long.toString(administration.sync().pttl(ascii(key))));
+    return result;
+  }
+
+  public String originSqlImage() {
+    return binding
+        .dsl()
+        .fetchSingle(
+            "SELECT (to_jsonb(t) || jsonb_build_object('_original_xmin', t.xmin::text))::text "
+                + "AS image FROM game_session_original_new_capacity_origin t")
+        .get("image", String.class);
+  }
+
+  public void removeOriginMarkerForFault() {
+    var row =
+        binding
+            .dsl()
+            .fetchSingle(
+                "SELECT tenant_gameplay_tag,admission_attempt_id FROM game_session_original_new_capacity_origin");
+    String key =
+        "session:game:capacity-origin:{"
+            + row.get("tenant_gameplay_tag", String.class)
+            + "}:"
+            + row.get("admission_attempt_id", java.util.UUID.class);
+    if (administration.sync().pttl(ascii(key)) != -1L
+        || administration.sync().del(ascii(key)) != 1L) {
+      throw new IllegalStateException("Expected one installed persistent origin marker");
+    }
+  }
+
+  public void corruptOriginDigestForFault() {
+    var row =
+        binding
+            .dsl()
+            .fetchSingle(
+                "SELECT tenant_gameplay_tag,admission_attempt_id FROM game_session_original_new_capacity_origin");
+    String key =
+        "session:game:capacity-origin:{"
+            + row.get("tenant_gameplay_tag", String.class)
+            + "}:"
+            + row.get("admission_attempt_id", java.util.UUID.class);
+    administration.sync().hset(ascii(key), ascii("origin"), ascii("sha256:" + "0".repeat(64)));
+  }
+
+  public void handoffReceivingOrigin() throws Exception {
+    handoffReceivingOrigin(false, null);
+  }
+
+  public void handoffReceivingOriginAfterLostConfirmation() throws Exception {
+    handoffReceivingOrigin(true, null);
+  }
+
+  public void handoffReceivingOriginAfterLostConfirmation(
+      java.util.concurrent.Callable<Void> beforeRecovery) throws Exception {
+    handoffReceivingOrigin(true, beforeRecovery);
+  }
+
+  private void handoffReceivingOrigin(
+      boolean loseConfirmation, java.util.concurrent.Callable<Void> beforeRecovery)
+      throws Exception {
+    var fail = new java.util.concurrent.atomic.AtomicBoolean(loseConfirmation);
+    var sql = binding.dsl();
+    var transferSql =
+        loseConfirmation
+            ? org.jooq.impl.DSL.using(
+                sql.configuration()
+                    .deriveAppending(
+                        new org.jooq.impl.DefaultExecuteListener() {
+                          @Override
+                          public void executeStart(org.jooq.ExecuteContext context) {
+                            var query = context.sql();
+                            if (fail.get()
+                                && query != null
+                                && query.contains("JOIN game_session_region_runtime_status r")
+                                && sql.fetchExists(
+                                    org.jooq
+                                        .impl
+                                        .DSL
+                                        .selectOne()
+                                        .from("game_session_region_owner_transfer")
+                                        .where("state='COMPLETED'"))
+                                && fail.compareAndSet(true, false)) {
+                              throw new IllegalStateException(
+                                  "Controlled loss of completed origin observation");
+                            }
+                          }
+                        }))
+            : sql;
+    var repository = new CanonicalGameplayRegionOwnerTransferRepository(transferSql, CLOCK, tags);
+    var receiver =
+        new CanonicalGameplayControlledRegionTransferObservationFixture()
+            .receiver(repository, tags);
+    var origins = new CanonicalGameplayCapacityOriginTransferRepository(repository);
+    var originReceiver =
+        new CanonicalGameplayControlledOriginTransferObservationFixture().receiver(origins, tags);
+    var transfer =
+        new CanonicalGameplayRegionOwnerTransferCoordinator(
+            transferSql, CLOCK, repository, originExecutionOwner(CLOCK), receiver, originReceiver);
+    var original = regionInstallation;
+    administration.sync().pexpire(ascii(original.grant.key()), 0);
+    var successor = composeRegionLeaseOwner("final-owner-handoff");
+    CanonicalGameplayRegionLeaseOwner.Installation installed;
+    if (loseConfirmation) {
+      var unconfirmed =
+          org.junit.jupiter.api.Assertions.assertThrows(
+              CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed.class,
+              () ->
+                  successor.installForTransition(
+                      null,
+                      original.transitionId,
+                      original.worldRequest,
+                      transfer,
+                      CLOCK.millis() + 5000));
+      org.assertj.core.api.Assertions.assertThat(fail).isFalse();
+      var before = sql.fetchSingle("SELECT * FROM game_session_region_owner_transfer");
+      var retainedItems = sql.fetch("SELECT * FROM game_session_capacity_origin_transfer_item");
+      org.assertj.core.api.Assertions.assertThat(before.get("state", String.class))
+          .isEqualTo("COMPLETED");
+      if (beforeRecovery != null) beforeRecovery.call();
+      installed = successor.resumeCompletedTransfer(unconfirmed, CLOCK.millis() + 5000);
+      org.assertj.core.api.Assertions.assertThat(
+              sql.fetchSingle("SELECT * FROM game_session_region_owner_transfer"))
+          .isEqualTo(before);
+      org.assertj.core.api.Assertions.assertThat(
+              sql.fetch("SELECT * FROM game_session_capacity_origin_transfer_item"))
+          .isEqualTo(retainedItems);
+    } else {
+      installed =
+          successor.installForTransition(
+              null, original.transitionId, original.worldRequest, transfer, CLOCK.millis() + 5000);
+    }
+    var successorRegion = new CanonicalGameplayRegionBindingBridgeOwner(successor, sources.entity);
+    regionInstallation = installed;
+    region = successorRegion;
   }
 
   public Candidate candidate() {

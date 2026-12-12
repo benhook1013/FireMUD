@@ -1555,6 +1555,63 @@ public final class CanonicalGameplayBindingInventoryRepository {
     return Optional.ofNullable(observed.committedSource());
   }
 
+  /** Reads an already-pinned terminal transfer strictly for topology. */
+  Optional<RegionTransferTerminalSource> readRegionTransferTerminalSource(
+      UUID transitionId, CanonicalGameplayOriginalNewCandidate expectedOriginal) {
+    Objects.requireNonNull(expectedOriginal, "pinned original transfer candidate");
+    var observed = readRegionTransferOriginal(transitionId, expectedOriginal);
+    if (observed.committedSource() != null) {
+      return Optional.of(observed.committedSource());
+    }
+    if (observed.abortedCandidate() != null) {
+      return Optional.of(readRegionTransferAbortedSource(observed.abortedCandidate()));
+    }
+    return Optional.empty();
+  }
+
+  AbortedRegionTransferSource readRegionTransferAbortedSource(
+      CanonicalGameplayOriginalNewCandidate expectedOriginal) {
+    requireNoAmbientTransaction();
+    UUID transitionId = expectedOriginal.bindingDecisionId();
+    return dsl.transactionResult(
+        configuration -> {
+          var transaction = DSL.using(configuration);
+          beginReadOnlySnapshot(transaction);
+          var abort =
+              readRetainedDefinitiveFirstNewAccountAbortSourceInTransaction(
+                  transaction, transitionId, false);
+          var row = readTransition(transaction, transitionId);
+          var retained = readRetainedRegionTransferCandidate(row, transitionId);
+          String readbackDigest = row.get("original_new_candidate_readback_digest", String.class);
+          var reservation =
+              CanonicalGameplayOriginalNewCandidateCodec.reservationSource(abort.reservation());
+          if (!expectedOriginal.matchesOriginalDecision(abort.originalDecision())
+              || !expectedOriginal
+                  .transition()
+                  .candidateAccountIndexFence()
+                  .equals(abort.transition().candidateAccountIndexFence())
+              || !expectedOriginal.reservation().equals(reservation)
+              || !"READBACK_CONFIRMED".equals(row.get("original_new_candidate_state", String.class))
+              || !expectedOriginal.equals(retained)
+              || row.get("original_new_capacity_execution_digest", String.class) != null
+              || readbackDigest == null
+              || !readbackDigest.matches("sha256:[0-9a-f]{64}")) {
+            throw conflict("Region transfer abort differs from the exact retained original");
+          }
+          requireNoOriginalNewFinalAdmissionReceipt(row);
+          var mapping =
+              transaction.fetchOne(
+                  "SELECT tenant_gameplay_tag FROM game_session_canonical_tenant_gameplay_tag WHERE tenant_id=?",
+                  expectedOriginal.bindingIdentity().tenantId());
+          if (mapping == null) throw conflict("Retained capacity execution mapping is unavailable");
+          return new AbortedRegionTransferSource(
+              expectedOriginal,
+              abort.orphanCleanupId(),
+              readbackDigest,
+              mapping.get("tenant_gameplay_tag", String.class));
+        });
+  }
+
   private static CanonicalGameplayOriginalNewCandidate readRetainedRegionTransferCandidate(
       Record row, UUID transitionId) {
     byte[] bytes = row.get("original_new_candidate_bytes", byte[].class);
@@ -7166,15 +7223,28 @@ public final class CanonicalGameplayBindingInventoryRepository {
     }
   }
 
+  sealed interface RegionTransferTerminalSource
+      permits OriginalNewRegionTopologyObservation, AbortedRegionTransferSource {
+    CanonicalGameplayOriginalNewCandidate candidate();
+  }
+
+  record AbortedRegionTransferSource(
+      CanonicalGameplayOriginalNewCandidate candidate,
+      UUID orphanCleanupId,
+      String candidateReadbackDigest,
+      String tenantGameplayTag)
+      implements RegionTransferTerminalSource {}
+
   /** Historical topology and terminal receipt. It grants no current admission authority. */
-  static final class OriginalNewRegionTopologyObservation {
+  static final class OriginalNewRegionTopologyObservation implements RegionTransferTerminalSource {
     private final OriginalNewFinalAdmissionSource source;
 
     private OriginalNewRegionTopologyObservation(OriginalNewFinalAdmissionSource source) {
       this.source = source;
     }
 
-    CanonicalGameplayOriginalNewCandidate candidate() {
+    @Override
+    public CanonicalGameplayOriginalNewCandidate candidate() {
       return source.candidate();
     }
 
