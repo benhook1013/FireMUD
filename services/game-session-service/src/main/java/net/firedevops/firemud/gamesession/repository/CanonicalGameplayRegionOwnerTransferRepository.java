@@ -1318,7 +1318,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     return readProtected(budget, tx -> readCurrent(tx, transferId, targetOrdinal));
   }
 
-  private <T> T readProtected(
+  <T> T readProtected(
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget, Function<DSLContext, T> read) {
     try {
       return budget
