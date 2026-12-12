@@ -62,15 +62,12 @@ import net.firedevops.firemud.gamesession.repository.GameSessionPrivateWorldPrep
 import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate;
 import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.ConnectionSettings;
 import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.Database;
-import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
-import net.firedevops.firemud.test.TestContainerImages;
 import org.awaitility.Awaitility;
 import org.jooq.DSLContext;
 import org.jooq.Field;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -78,8 +75,6 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
-import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -108,16 +103,7 @@ class GameSessionInitialPlaytestLifecyclePostgresIntegrationTest {
   private static final tools.jackson.databind.ObjectMapper POLICY_JSON =
       JsonMapper.builder().build();
 
-  @Container
-  static PostgreSQLContainer<?> postgres =
-      new PostgreSQLContainer<>(TestContainerImages.postgres());
-
   private final List<Database> currentDatabases = new ArrayList<>();
-
-  @BeforeAll
-  static void awaitPostgresReady() {
-    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(postgres);
-  }
 
   @AfterEach
   void closeCurrentDatabases() {
@@ -3015,28 +3001,10 @@ class GameSessionInitialPlaytestLifecyclePostgresIntegrationTest {
   }
 
   private Context context(boolean withSource, List<RealmEntryPolicy> privatePolicies) {
-    return context(withSource, privatePolicies, null);
-  }
-
-  private Context context(
-      boolean withSource, List<RealmEntryPolicy> privatePolicies, String targetVersion) {
-    String schema;
-    DriverManagerDataSource dataSource;
-    if (targetVersion == null) {
-      Database database = CURRENT_DATABASES.checkout();
-      currentDatabases.add(database);
-      schema = CURRENT_SCHEMA;
-      dataSource = dataSource(database.connectionSettings(), schema);
-    } else {
-      schema = "initial_playtest_" + UUID.randomUUID().toString().replace("-", "");
-      dataSource =
-          dataSource(
-              new ConnectionSettings(
-                  postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword()),
-              schema);
-      CanonicalGameplayIssuerTestFixtures.migrateSchema(
-          dataSource, schema, MIGRATIONS, targetVersion);
-    }
+    Database database = CURRENT_DATABASES.checkout();
+    currentDatabases.add(database);
+    String schema = CURRENT_SCHEMA;
+    DriverManagerDataSource dataSource = dataSource(database.connectionSettings(), schema);
     DSLContext dsl =
         DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
     var transactionManager = new DataSourceTransactionManager(dataSource);
