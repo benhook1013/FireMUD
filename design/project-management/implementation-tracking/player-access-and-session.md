@@ -28,7 +28,7 @@ The explicitly approved nonproduction canonical-cutover scope has a [bounded Smo
 
 ### Pre-v1 gate waivers
 
-Under ADR 0185 (no data carry-over before v1, proposed in #3459), Compose smoke and previews set `FIREMUD_PRE_V1_GATE_WAIVERS_ENABLED=true` (`PreV1GateWaivers`) to open gates whose production qualification is still owed. A service refuses to start with the switch on under the `prod` profile, and `dev-tools/tests/pre-v1-gate-waivers-contract.sh` fails if production charts, release tooling or prod profiles set it. Every row must be qualified and removed before v1.
+[ADR 0185](../../architecture/decisions/adr-0185-no-data-carry-over-before-v1.md) permits disposal of pre-v1 application data only. The rows below record implementation and qualification gaps in Compose smoke and previews, not waivers authorized by ADR 0185. The temporary `FIREMUD_PRE_V1_GATE_WAIVERS_ENABLED` switch (`PreV1GateWaivers`) does not confer approval; any exception to security, readiness, or admission requirements needs its own explicit scope and approval. A service refuses to start with the switch on under the `prod` profile, and `dev-tools/tests/pre-v1-gate-waivers-contract.sh` fails if production charts, release tooling or prod profiles set it. Every row must be qualified and removed before v1.
 
 | Waived gate | Owed before v1 |
 | --- | --- |
