@@ -29,6 +29,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.Candidate;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.Target;
@@ -38,8 +39,10 @@ import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
+import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.security.CanonicalGameplayAdmissionDecisionReadWorkloadGuard;
@@ -949,6 +952,29 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
           source, request, owner.requireRequestBinding(source, request, deadline), deadline);
     }
     owner.prepareOrigin(source, request, deadline);
+  }
+
+  public void prepareReceivingOriginOnly(TenantCapacityAdmission.Request request) {
+    var source =
+        new CanonicalGameplayBindingInventoryRepository(binding.dsl())
+            .readOriginalNewFinalAdmissionSource(decision);
+    originExecutionOwner(CLOCK).prepareOrigin(source, request, CLOCK.millis() + 5_000L);
+  }
+
+  public TenantCapacityAdmission.Result commitWithReceivingOrigin(
+      AccountTenantCapacityClient client, TenantCapacityAdmission.Request request) {
+    var source =
+        new CanonicalGameplayBindingInventoryRepository(binding.dsl())
+            .readOriginalNewFinalAdmissionSource(decision);
+    var owner = originExecutionOwner(CLOCK);
+    var deadline = OperationDeadline.start(CLOCK, CLOCK.millis() + 5_000L);
+    var origin = owner.prepareOrigin(source, request, deadline);
+    var selected = owner.requireRequestBinding(source, request, deadline);
+    return client.commitWithOwnedSendBoundary(
+        request,
+        deadline,
+        sendDeadline ->
+            owner.authorizeAccountSendOwned(source, request, selected, sendDeadline, origin));
   }
 
   private CanonicalGameplayOriginalNewCapacityExecutionOwner originExecutionOwner(Clock clock) {
