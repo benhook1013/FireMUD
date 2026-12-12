@@ -1,8 +1,11 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import java.time.Clock;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.UUID;
+import net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation;
 import net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import org.jooq.DSLContext;
@@ -203,8 +206,13 @@ final class CanonicalGameplayCapacityOriginRepository {
   net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation.Permit
       admitObservation(
           CanonicalGameplayCapacityOrigin origin,
-          java.time.Instant now,
-          java.time.Instant callerDeadline) {
+          Clock clock,
+          Instant startedAt,
+          Instant callerDeadline) {
+    // The lock wait consumes the original observation window rather than renewing it.
+    var observationCutoff =
+        startedAt.plusSeconds(AccountCapacityOriginContinuation.OBSERVATION_SECONDS);
+    var cutoff = callerDeadline.isBefore(observationCutoff) ? callerDeadline : observationCutoff;
     var current = read(origin);
     return sql.transactionResult(
         configuration -> {
@@ -221,9 +229,10 @@ final class CanonicalGameplayCapacityOriginRepository {
                   row.get("recovery_deadline", java.time.OffsetDateTime.class).toInstant(),
                   row.get("recovery_max_observations", Integer.class));
           int consumed = row.get("recovery_observations", Integer.class);
+          var now = clock.instant();
+          if (now.isBefore(startedAt)) now = startedAt;
           var admission =
-              net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation
-                  .admit(policy, consumed, now, callerDeadline)
+              AccountCapacityOriginContinuation.admit(policy, consumed, now, cutoff)
                   .orElseThrow(CanonicalGameplayCapacityOriginRepository::unavailable);
           if (tx.execute(
                   "UPDATE "

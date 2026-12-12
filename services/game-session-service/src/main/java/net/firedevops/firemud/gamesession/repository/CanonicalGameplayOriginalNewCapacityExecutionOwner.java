@@ -227,6 +227,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     var repository = new CanonicalGameplayCapacityOriginRepository(sql());
     return repository.admitObservation(
         repository.readOrigin(request),
+        clock,
         clock.instant(),
         java.time.Instant.ofEpochMilli(budget.absoluteDeadlineMillis()));
   }
