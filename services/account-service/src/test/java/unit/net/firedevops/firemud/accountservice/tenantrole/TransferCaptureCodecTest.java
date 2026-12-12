@@ -18,7 +18,6 @@ import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAut
 import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAuthorityRepository.TenantProvenanceKind;
 import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAuthorityRepository.VerifiedTenantProvenance;
 import net.firedevops.firemud.accountservice.repository.AccountTenantMembershipRoleSnapshotRepository.RoleSnapshot;
-import net.firedevops.firemud.accountservice.repository.AccountTenantRoleOperationRepository;
 import net.firedevops.firemud.accountservice.tenantrole.TransferCaptureCodec;
 import net.firedevops.firemud.accountservice.tenantrole.TransferCaptureCodec.Member;
 import net.firedevops.firemud.accountservice.tenantrole.TransferCaptureCodec.Pair;
@@ -175,8 +174,7 @@ class TransferCaptureCodecTest {
   }
 
   private static MembershipEvent event(UUID account) {
-    String request =
-        AccountTenantRoleOperationRepository.eventRequestId(UUID.randomUUID(), account);
+    String request = "tenant-role:" + UUID.randomUUID() + ":" + account;
     Map<String, Object> tuple = new LinkedHashMap<>();
     tuple.put("issuerAuthGeneration", "1");
     tuple.put("accountAuthorityGeneration", "1");
@@ -193,7 +191,7 @@ class TransferCaptureCodecTest {
                     .getBytes(StandardCharsets.UTF_8))
             .toString());
     p.put("requestId", request);
-    p.put("outboxStreamKey", AccountTenantRoleOperationRepository.eventStreamKey(account, TENANT));
+    p.put("outboxStreamKey", "account:auth-authority:v1:membership/" + account + "/" + TENANT);
     p.put("outboxSequence", "1");
     p.put("sourceScope", "membership/" + account + "/" + TENANT);
     p.put("accountId", account.toString());
