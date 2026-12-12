@@ -73,17 +73,15 @@ class OriginalNewCapacityExecutionReadGrpcCodecTest {
           .isInstanceOf(IllegalArgumentException.class);
     }
     var request = OriginalNewCapacityExecutionReadGrpcCodec.toRequest(selector);
-    assertThatThrownBy(
-            () ->
-                OriginalNewCapacityExecutionReadGrpcCodec.parseRequest(
-                    request.toBuilder().addReservation(request.getReservation(0)).build()))
+    assertThatThrownBy(() ->
+            OriginalNewCapacityExecutionReadGrpcCodec.parseRequest(
+                request.toBuilder().addReservation(request.getReservation(0)).build()))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                OriginalNewCapacityExecutionReadGrpcCodec.parseRequest(
-                    request.toBuilder()
-                        .setAttempt(0, request.getAttempt(0).toBuilder().setUnknownFields(unknown))
-                        .build()))
+    assertThatThrownBy(() ->
+            OriginalNewCapacityExecutionReadGrpcCodec.parseRequest(
+                request.toBuilder()
+                    .setAttempt(0, request.getAttempt(0).toBuilder().setUnknownFields(unknown))
+                    .build()))
         .isInstanceOf(IllegalArgumentException.class);
   }
 
