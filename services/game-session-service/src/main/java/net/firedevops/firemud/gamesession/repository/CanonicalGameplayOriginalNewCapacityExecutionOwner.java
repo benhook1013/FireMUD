@@ -455,7 +455,11 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       if (input == null) throw unavailable();
       byte[] script = input.readAllBytes();
       return new CanonicalGameplayCapacityOriginRedisOwner(
-          this::connectForRead, budget::remainingMillis, script, descriptor.sha256());
+          this::connectForRead,
+          budget::remainingMillis,
+          budget::awaitAsyncClose,
+          script,
+          descriptor.sha256());
     } catch (java.io.IOException invalid) {
       throw unavailable();
     }

@@ -777,6 +777,7 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSup
       new CanonicalGameplayCapacityOriginRedisOwner(
               () -> ownerClient.connect(ByteArrayCodec.INSTANCE),
               () -> TimeUnit.SECONDS.toMillis(5),
+              close -> close.orTimeout(5, TimeUnit.SECONDS).join(),
               input.readAllBytes(),
               descriptor.sha256())
           .apply(

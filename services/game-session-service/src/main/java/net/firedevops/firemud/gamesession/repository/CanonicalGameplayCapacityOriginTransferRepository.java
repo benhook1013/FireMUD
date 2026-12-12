@@ -351,14 +351,16 @@ final class CanonicalGameplayCapacityOriginTransferRepository {
   UUID beginVerification(UUID transferId) {
     requireComplete(transfers.sql(), transferId);
     UUID round = UUID.randomUUID();
-    transfers
-        .sql()
-        .execute(
-            "UPDATE "
-                + TRANSFER
-                + " SET origin_verification_round=? WHERE transfer_id=? AND state='FROZEN'",
-            round,
-            transferId);
+    int updated =
+        transfers
+            .sql()
+            .execute(
+                "UPDATE "
+                    + TRANSFER
+                    + " SET origin_verification_round=? WHERE transfer_id=? AND state='FROZEN'",
+                round,
+                transferId);
+    if (updated != 1) throw held();
     return round;
   }
 

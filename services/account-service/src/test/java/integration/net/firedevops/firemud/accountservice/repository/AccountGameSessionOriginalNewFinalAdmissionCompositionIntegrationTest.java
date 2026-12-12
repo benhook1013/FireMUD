@@ -21,6 +21,7 @@ import io.grpc.Server;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.protobuf.StatusProto;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -51,6 +52,7 @@ import net.firedevops.firemud.account.v1.GameplayLoginSourceContext;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
 import net.firedevops.firemud.accountservice.client.AccountOriginalNewFinalAdmissionGrpcReadClient;
 import net.firedevops.firemud.accountservice.client.CanonicalGameplayAdmissionDecisionReadClient;
+import net.firedevops.firemud.accountservice.dto.CanonicalJoinScopeV2;
 import net.firedevops.firemud.accountservice.dto.InitialGameplayLoginResult;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationResponseEnvelopeRepository.CallerIdentity;
 import net.firedevops.firemud.accountservice.repository.AccountOriginalNewBoundGameplayIssuanceRepository.Genesis;
@@ -1242,6 +1244,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   @Test
   void zeroQuotaRetainsOnlyTheExactAccountDenialAndReplaysIt() throws Exception {
     try (Session session = session()) {
+      session.provisionOriginRefusalBudget(1);
       var request = session.retainControlledEvaluation(true, "0");
       assertThat(request.evidence().permitsCreation()).isTrue();
       assertThat(request.evidence().quota()).isZero();
@@ -1319,6 +1322,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       throws Exception {
     try (Session session = session(CLOCK, 1, 2);
         OriginalNewCredential credential = session.issue()) {
+      session.provisionOriginRefusalBudget(1);
       var request = session.retainControlledEvaluation(true, "0");
       String capacityBefore = session.capacityImage();
       String transitionBefore = session.gsReceiptImage();
@@ -2898,11 +2902,15 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     private CanonicalGameplayAdmissionDecisionReadGrpcCodec.RetainedTargetSelector targetSelector;
 
     private void enableOriginReceiving() throws Exception {
+      provisionOriginRefusalBudget(originRefusalBudget);
+      gs.enableOriginReceiving();
+    }
+
+    private void provisionOriginRefusalBudget(int maximumActiveRecords) {
       serializable.executeWithoutResult(
           status ->
               new AccountCapacityRefusalBudgetRepository(dsl)
-                  .provision(capacityRequest.identity().tenantId(), originRefusalBudget));
-      gs.enableOriginReceiving();
+                  .provision(capacityRequest.identity().tenantId(), maximumActiveRecords));
     }
 
     private net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation.Permit

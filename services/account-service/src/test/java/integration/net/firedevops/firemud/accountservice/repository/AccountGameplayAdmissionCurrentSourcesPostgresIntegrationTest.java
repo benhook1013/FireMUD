@@ -3078,6 +3078,10 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
   }
 
   static Candidate admissionCandidate(Fixture fixture) {
+    return admissionCandidate(fixture, BigInteger.ONE);
+  }
+
+  static Candidate admissionCandidate(Fixture fixture, BigInteger issuerIndexPartitionCapacity) {
     var identity = fixture.committedCandidate.identity();
     var authority = fixture.committedCandidate.authoritySnapshot();
     return new Candidate(
@@ -3095,7 +3099,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
         BigInteger.valueOf(authority.issuerGeneration()),
         BigInteger.ONE,
         BigInteger.ONE,
-        BigInteger.ONE);
+        issuerIndexPartitionCapacity);
   }
 
   private static Candidate candidateWithAccount(Candidate candidate, UUID accountId) {

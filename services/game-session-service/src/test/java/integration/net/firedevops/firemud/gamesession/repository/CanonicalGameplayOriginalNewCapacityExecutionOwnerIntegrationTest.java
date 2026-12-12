@@ -1644,7 +1644,13 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
         var bound = template.bindCapacityExecution(controlledCapacity)) {
       capacityOwner()
           .authorizeWithOrigin(
-              source, bound, account, issuer, controlledCapacity, deadline(), origin);
+              source,
+              bound,
+              account,
+              issuer,
+              controlledCapacity,
+              OperationDeadline.start(CLOCK, deadline()),
+              origin);
       var assignment = tags.assignmentForTransition(fixture.transitionId());
       var executionKey = ascii(capacityKey(assignment));
       assertThat(admin.hget(executionKey, ascii("state"))).containsExactly(ascii("AUTHORIZED"));
@@ -1681,11 +1687,23 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
         assertThatThrownBy(
                 () ->
                     restarted.authorizeWithOrigin(
-                        source, bound, account, issuer, controlledCapacity, deadline(), origin))
+                        source,
+                        bound,
+                        account,
+                        issuer,
+                        controlledCapacity,
+                        OperationDeadline.start(CLOCK, deadline()),
+                        origin))
             .isInstanceOf(IllegalStateException.class);
         assertThat(admin.persist(originKey)).isTrue();
         restarted.authorizeWithOrigin(
-            source, bound, account, issuer, controlledCapacity, deadline(), origin);
+            source,
+            bound,
+            account,
+            issuer,
+            controlledCapacity,
+            OperationDeadline.start(CLOCK, deadline()),
+            origin);
       } finally {
         admin.aclSetuser(PRINCIPAL, new AclSetuserArgs().addCommand(CommandType.EVALSHA));
       }
@@ -1737,7 +1755,13 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
       assertThatThrownBy(
               () ->
                   skewedOwner.authorizeWithOrigin(
-                      source, bound, account, issuer, controlledCapacity, callerDeadline, origin))
+                      source,
+                      bound,
+                      account,
+                      issuer,
+                      controlledCapacity,
+                      OperationDeadline.start(skewedClock, callerDeadline),
+                      origin))
           .isInstanceOf(IllegalStateException.class);
     }
     assertThat(admin.hget(ascii(origin.redisKey()), ascii("state"))).containsExactly(ascii("OPEN"));
