@@ -261,9 +261,10 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
       // provisional origin in the same tenant and region, but never reached Redis.
       List<OriginalNewCapacityExecution> undelivered = new ArrayList<>();
       for (int index = 1; index < cohortSize; index++) {
-        undelivered.add(proof.newIndependentControlledOriginExecution());
+        var execution = proof.newIndependentControlledOriginExecution();
+        proof.seedUndeliveredDispatch(execution);
+        undelivered.add(execution);
       }
-      undelivered.forEach(proof::seedUndeliveredDispatch);
       UUID transferId;
       List<CanonicalGameplayRegionOwnerTransferRepository.Item> captured;
       try (var finalReadback =
