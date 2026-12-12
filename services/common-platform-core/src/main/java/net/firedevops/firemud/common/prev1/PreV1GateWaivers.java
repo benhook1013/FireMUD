@@ -21,10 +21,14 @@ public final class PreV1GateWaivers {
   /** Reads the switch and refuses it under the production profile. */
   public static PreV1GateWaivers from(Environment environment) {
     boolean enabled = environment.getProperty(PROPERTY, Boolean.class, false);
-    if (enabled
-        && Arrays.stream(environment.getActiveProfiles()).anyMatch("prod"::equalsIgnoreCase)) {
-      throw new IllegalStateException(
-          PROPERTY + " must not be enabled under the prod profile; clear the pre-v1 gate waivers");
+    if (enabled) {
+      String[] activeProfiles = environment.getActiveProfiles();
+      String[] effectiveProfiles =
+          activeProfiles.length == 0 ? environment.getDefaultProfiles() : activeProfiles;
+      if (Arrays.stream(effectiveProfiles).anyMatch("prod"::equalsIgnoreCase)) {
+        throw new IllegalStateException(
+            PROPERTY + " must not be enabled under the prod profile; clear the pre-v1 gate waivers");
+      }
     }
     return enabled ? new PreV1GateWaivers(true) : DISABLED;
   }
