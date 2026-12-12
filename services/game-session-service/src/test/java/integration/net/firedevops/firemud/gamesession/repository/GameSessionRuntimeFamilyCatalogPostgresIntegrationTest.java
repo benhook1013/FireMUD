@@ -1116,6 +1116,81 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
+  void compactOriginCustodyInstallPreservesPriorCatalogAndSealsEmptyOwnerFamilies() {
+    try (Fixture f = fixture("1065.0.13")) {
+      f.populatePredecessor();
+      var populated = List.of("game_instances", "gameplay_command", "saga_instance");
+      for (String table : populated) {
+        assertThat(f.count(table)).as(table).isPositive();
+      }
+      var prior = f.owner().capture(request());
+      assertThat(prior.catalog().catalogEpoch()).isEqualTo(9);
+      var rows = f.rows(populated);
+      var history = f.historyRows(false);
+      var epochNine =
+          f.dsl.fetchSingle(
+              "SELECT catalog_bytes,catalog_digest,xmin::text FROM "
+                  + EPOCHS
+                  + " WHERE catalog_epoch=9");
+      byte[] priorEvidence = f.evidence(prior.request());
+
+      migration(f.source, f.schema, f.history, "1065.1").migrate();
+
+      assertThat(f.rows(populated)).isEqualTo(rows);
+      assertThat(f.historyRows(false)).hasSize(history.size() + 1);
+      assertThat(f.historyRows(false).subList(0, history.size())).isEqualTo(history);
+      var retainedEpoch =
+          f.dsl.fetchSingle(
+              "SELECT catalog_bytes,catalog_digest,xmin::text FROM "
+                  + EPOCHS
+                  + " WHERE catalog_epoch=9");
+      assertThat(retainedEpoch.intoArray()).usingRecursiveComparison()
+          .isEqualTo(epochNine.intoArray());
+      assertThat(f.evidence(prior.request())).isEqualTo(priorEvidence);
+
+      var current = f.owner().capture(request());
+      var catalog = current.catalog();
+      assertThat(catalog.catalogEpoch()).isEqualTo(10);
+      assertThat(catalog.schemaFacts())
+          .anyMatch(
+              fact ->
+                  fact.kind() == FactKind.MIGRATION
+                      && fact.identity().equals("catalog-installation:1065.1"));
+      String origin = "game_session_original_new_capacity_origin";
+      String transfer = "game_session_capacity_origin_transfer_item";
+      for (String family : List.of(origin, transfer)) {
+        assertThat(f.count(family)).isZero();
+        assertThat(catalog.families())
+            .filteredOn(value -> value.familyId().equals(family))
+            .singleElement()
+            .satisfies(
+                value -> {
+                  assertThat(value.role()).isEqualTo(Role.CONTROL);
+                  assertThat(value.freshDisposition()).isEqualTo(FreshDisposition.CONTROL_ONLY);
+                });
+        assertSealedGuardMetadata(
+            f, catalog, "reject_gs_region_owner_transfer_truncate()",
+            family + (family.equals(origin)
+                ? ".gs_capacity_origin_no_truncate" : ".gs_origin_transfer_item_no_truncate"),
+            "BEFORE TRUNCATE",
+            List.of("Region owner transfer custody is retained"));
+      }
+      assertSealedGuardMetadata(
+          f, catalog,
+          "guard_gs_capacity_origin_custody()",
+          origin + ".gs_capacity_origin_guard",
+          "BEFORE INSERT",
+          List.of(
+              "e.admission_attempt_id=NEW.admission_attempt_id OR e.transition_id=NEW.transition_id",
+              "Historical execution cannot acquire fabricated pre-Account origin"));
+      assertThat(f.guards().get(origin + ".gs_capacity_origin_guard"))
+          .contains("UPDATE", "DELETE");
+      assertThat(f.owner().readExact(current.request())).isEqualTo(current);
+      migration(f.source, f.schema, f.history, "1065.1").validate();
+    }
+  }
+
+  @Test
   void originCustodyUpgradeSealsNewFamiliesWithoutInventingPriorOriginEvidence() {
     try (Fixture f = fixture("1065.0.4")) {
       f.populatePredecessor();
