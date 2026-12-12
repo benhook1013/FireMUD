@@ -2021,6 +2021,10 @@ telnet_steps = smoke_common.authenticated_telnet_login_steps(
 )
 assert [step[2] for step in telnet_steps] == ["LOGIN", "PLAY"]
 assert telnet_steps[1][:2] == ("PLAY demo", ["ERROR ADMISSION_UNAVAILABLE"])
+fixture_steps = smoke_common.canonical_fixture_play_steps(
+    "demo@example.com", "swordfish", "demo", "OK WORLDS", "OK LOGIN", "OK PLAY", "OK LOOK"
+)
+assert [step[2] for step in fixture_steps] == ["WORLDS", "LOGIN", "REALMS", "JOIN", "PLAY", "LOOK"]
 
 
 item_steps = smoke_common.gameplay_item_container_equipment_steps(
@@ -2075,11 +2079,10 @@ for script in \
   "$ROOT_DIR/services/game-session-service/websocket-login-look-smoke.sh" \
   "$ROOT_DIR/services/tcp-proxy-service/telnet-login-look-smoke.sh"; do
   if [[ "$script" == *"tcp-proxy-service/telnet-login-look-smoke.sh" ]]; then
-    # Authenticated Telnet WORLDS/PLAY/LOOK is deferred to the canonical admission chain.
     grep -Fq 'discovery_selector = world' "$script" ||
       { echo "$script must gate the mutation extension on the configured WORLDS selector" >&2; exit 1; }
-    grep -Fq 'authenticated_telnet_login_steps(login_email, password, world, login_expect)' "$script" ||
-      { echo "$script baseline must use the authenticated Telnet LOGIN plan" >&2; exit 1; }
+    grep -Fq 'steps = login_play_look_steps(' "$script" ||
+      { echo "$script baseline must require successful Telnet PLAY and LOOK" >&2; exit 1; }
   else
     grep -Fq 'discovery_selector=world' "$script" ||
       { echo "$script must gate LOGIN on the configured WORLDS selector" >&2; exit 1; }
