@@ -4,7 +4,6 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 RESOLVER="$ROOT_DIR/dev-tools/hosted/preview/resolve-preview-image-tag.sh"
-WAITER="$ROOT_DIR/dev-tools/hosted/shared/wait-for-runtime-images.sh"
 TEMP_DIR="$(mktemp -d)"
 trap 'rm -rf -- "$TEMP_DIR"' EXIT
 
@@ -65,34 +64,6 @@ case "${GH_FIXTURE:-}" in
   empty)
     printf '%s' '[[]]'
     ;;
-  branch_runs)
-    printf '[{"workflow_runs":[{"id":103,"status":"completed","conclusion":"success","event":"workflow_run","head_sha":"dddddddddddddddddddddddddddddddddddddd","html_url":"https://example.test/runtime/103","display_title":"Build Runtime Images trusted-branch branch-develop sha-%s","created_at":"2026-09-21T00:02:00Z"}]}]' "$head_sha"
-    ;;
-  branch_wrong)
-    printf '[{"workflow_runs":[{"id":104,"status":"completed","conclusion":"success","event":"workflow_run","head_sha":"dddddddddddddddddddddddddddddddddddddd","html_url":"https://example.test/runtime/104","display_title":"Build Runtime Images trusted-branch branch-main sha-%s","created_at":"2026-09-21T00:02:00Z"}]}]' "$head_sha"
-    ;;
-  success_runs)
-    if [[ "$*" == *publish-pr-runtime-images.yml* ]]; then
-      if [[ "$*" == *event=repository_dispatch* ]]; then
-        printf '%s' '{"total_count":0,"workflow_runs":[]}'
-        exit 0
-      fi
-      printf '{"total_count":1,"workflow_runs":[{"id":102,"event":"workflow_run","status":"completed","conclusion":"success","display_title":"Publish PR Runtime Images Build Runtime Images secure-pr-artifact pr-7 base-%s head-%s merge-%s mode-required","created_at":"2026-09-21T00:01:00Z"}]}' "$base_sha" "$head_sha" "$merge_sha"
-    else
-    printf '[{"workflow_runs":[{"id":101,"status":"completed","conclusion":"success","event":"pull_request","head_sha":"%s","html_url":"https://example.test/runtime/101","display_title":"Build Runtime Images secure-pr-artifact pr-7 base-%s head-%s merge-%s mode-required","created_at":"2026-09-21T00:00:00Z"}]}]' "$head_sha" "$base_sha" "$head_sha" "$merge_sha"
-    fi
-    ;;
-  wrong_runs)
-    if [[ "$*" == *publish-pr-runtime-images.yml* ]]; then
-      if [[ "$*" == *event=repository_dispatch* ]]; then
-        printf '%s' '{"total_count":0,"workflow_runs":[]}'
-        exit 0
-      fi
-      printf '{"total_count":1,"workflow_runs":[{"id":102,"event":"workflow_run","status":"completed","conclusion":"success","display_title":"Publish PR Runtime Images Build Runtime Images secure-pr-artifact pr-7 base-%s head-%s merge-dddddddddddddddddddddddddddddddddddddddd mode-required","created_at":"2026-09-21T00:01:00Z"}]}' "$base_sha" "$head_sha"
-    else
-      printf '[{"workflow_runs":[{"id":101,"status":"completed","conclusion":"success","event":"pull_request","head_sha":"%s","html_url":"https://example.test/runtime/101","display_title":"Build Runtime Images secure-pr-artifact pr-7 base-%s head-%s merge-%s mode-required","created_at":"2026-09-21T00:00:00Z"}]}]' "$head_sha" "$base_sha" "$head_sha" "$merge_sha"
-    fi
-    ;;
   *)
     echo "unknown GH_FIXTURE=${GH_FIXTURE:-}" >&2
     exit 2
@@ -138,44 +109,7 @@ if GH_FIXTURE=stale_head bash "$RESOLVER" "$merge_sha" 7 "$base_sha" >/dev/null 
   exit 1
 fi
 
-GH_FIXTURE=success_runs \
-  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=2 \
-  HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-  HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
-  bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha" >/dev/null
-
-# A publisher with a mismatched merge token must not satisfy the PR wait.
-if GH_FIXTURE=wrong_runs \
-  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=2 \
-  HOSTED_IMAGE_PUBLISHER_WAIT_TIMEOUT_SECONDS=1 \
-  HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-  HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
-  bash "$WAITER" "$merge_sha" "$base_sha" "$head_sha"; then
-  echo "waiter accepted a publisher for a different merge identity" >&2
-  exit 1
-fi
-
-GH_FIXTURE=branch_runs \
-  HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=2 \
-  HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-  HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
-  bash "$WAITER" "$head_sha" >/dev/null
-
-if branch_timeout_output="$(
-  GH_FIXTURE=branch_wrong \
-    HOSTED_IMAGE_WAIT_TIMEOUT_SECONDS=2 \
-    HOSTED_IMAGE_WAIT_SLEEP_SECONDS=0 \
-    HOSTED_IMAGE_WAIT_MISSING_WORKFLOW_TIMEOUT_SECONDS=0 \
-    bash "$WAITER" "$head_sha" 2>&1
-)"; then
-  echo "branch waiter accepted a non-develop runtime image run" >&2
-  exit 1
-fi
-grep -Fq "No trusted branch runtime-image publication appeared for branch develop and exact head SHA ${head_sha} after" <<<"$branch_timeout_output"
-if grep -Fq 'The PR image source or trusted current-base refresh did not appear for the exact merge SHA.' <<<"$branch_timeout_output"; then
-  echo "branch waiter emitted pull-request timeout wording" >&2
-  exit 1
-fi
+# The registry wait has its own behaviour test: wait-for-runtime-images-contract.sh.
 
 grep -Fq '"$MERGE_SHA" "$PR_NUMBER" "$BASE_SHA"' "$ROOT_DIR/.github/workflows/preview.yml"
 grep -Fq 'pr-merge-${MERGE_SHA}' "$ROOT_DIR/.github/workflows/preview.yml"

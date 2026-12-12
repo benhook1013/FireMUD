@@ -18,7 +18,7 @@
   ],
   "resetSensitivity": "REGION",
   "lossClass": "STAGED_EFFECT_OR_RETRY",
-  "tailLossBehavior": "Renewal compares the exact grant, scope, source, owner, and epoch. A missing, expired, or changed lease does not renew and ends the current owner attempt; renewal never advances the durable executor fence.",
+  "tailLossBehavior": "Renewal compares the exact grant, scope, source, owner, and epoch. A missing, expired, or changed lease does not renew and ends the current owner attempt. A renewal that reaches Redis after its absoluteDeadlineMillis also returns STALE_OR_EXPIRED while the live lease keeps its token and expiry unchanged, so that result does not prove the lease is gone. Renewal never advances the durable executor fence.",
   "compatibilityLevel": "COMPATIBLE",
   "supportedCoexistence": [{"callerVersion": "v2", "payloadVersion": "none"}],
   "legacyPayloadShape": null

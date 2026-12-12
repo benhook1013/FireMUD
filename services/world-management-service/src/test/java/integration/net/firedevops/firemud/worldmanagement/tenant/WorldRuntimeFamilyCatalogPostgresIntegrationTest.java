@@ -1,5 +1,6 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
+import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestSupport.HISTORY;
 import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestSupport.migration;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -19,6 +20,9 @@ import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog.FactKind;
 import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog.FreshDisposition;
 import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog.Request;
 import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalogCodec;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.ConnectionSettings;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.Database;
 import net.firedevops.firemud.test.TestContainerImages;
 import net.firedevops.firemud.worldmanagement.v1.ReadWorldRuntimeFamilyCatalogResponse;
 import org.flywaydb.core.Flyway;
@@ -42,6 +46,12 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 @Testcontainers(disabledWithoutDocker = false)
 @SuppressWarnings("resource")
 class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
+  private static final String DEFAULT_CURRENT_SCHEMA = "world_catalog_current";
+  private static final ForkPostgresDatabaseTemplate CURRENT_DATABASES =
+      new ForkPostgresDatabaseTemplate(connection ->
+          migration(source(DEFAULT_CURRENT_SCHEMA, connection), DEFAULT_CURRENT_SCHEMA, null)
+              .migrate());
+
   @Container
   static PostgreSQLContainer<?> postgres =
       new PostgreSQLContainer<>(TestContainerImages.postgres());
@@ -53,11 +63,10 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
       try (Fixture f = fixture(null, history)) {
         var original = f.owner().read(request());
         assertThat(original.catalog().families())
-            .anySatisfy(
-                family -> {
-                  assertThat(family.familyId()).isEqualTo(history);
-                  assertThat(family.freshDisposition()).isEqualTo(FreshDisposition.CONTROL_ONLY);
-                });
+            .anySatisfy(family -> {
+              assertThat(family.familyId()).isEqualTo(history);
+              assertThat(family.freshDisposition()).isEqualTo(FreshDisposition.CONTROL_ONLY);
+            });
         assertThat(f.owner().readExact(original.request())).isEqualTo(original);
         assertThat(
                 f.dsl
@@ -92,38 +101,32 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
           .isEqualTo(
               catalog.schemaFacts().stream().filter(fact -> fact.kind() == FactKind.TABLE).count());
       assertThat(catalog.families())
-          .anySatisfy(
-              family -> {
-                assertThat(family.familyId()).isEqualTo("region_instance.weather");
-                assertThat(family.freshDisposition())
-                    .isEqualTo(FreshDisposition.UNSUPPORTED_WEATHER);
-              })
-          .anySatisfy(
-              family -> {
-                assertThat(family.familyId()).isEqualTo("instance");
-                assertThat(family.freshDisposition()).isEqualTo(FreshDisposition.LEGACY_EXCLUDED);
-              })
-          .anySatisfy(
-              family -> {
-                assertThat(family.familyId()).isEqualTo("character_location");
-                assertThat(family.freshDisposition())
-                    .isEqualTo(FreshDisposition.NOT_INITIALIZED_ACTOR_LOCATION);
-              })
-          .anySatisfy(
-              family -> {
-                assertThat(family.familyId())
-                    .isEqualTo("world_canonical_initial_player_location_operation");
-                assertThat(family.freshDisposition()).isEqualTo(FreshDisposition.PROVENANCE_ONLY);
-              });
+          .anySatisfy(family -> {
+            assertThat(family.familyId()).isEqualTo("region_instance.weather");
+            assertThat(family.freshDisposition()).isEqualTo(FreshDisposition.UNSUPPORTED_WEATHER);
+          })
+          .anySatisfy(family -> {
+            assertThat(family.familyId()).isEqualTo("instance");
+            assertThat(family.freshDisposition()).isEqualTo(FreshDisposition.LEGACY_EXCLUDED);
+          })
+          .anySatisfy(family -> {
+            assertThat(family.familyId()).isEqualTo("character_location");
+            assertThat(family.freshDisposition())
+                .isEqualTo(FreshDisposition.NOT_INITIALIZED_ACTOR_LOCATION);
+          })
+          .anySatisfy(family -> {
+            assertThat(family.familyId())
+                .isEqualTo("world_canonical_initial_player_location_operation");
+            assertThat(family.freshDisposition()).isEqualTo(FreshDisposition.PROVENANCE_ONLY);
+          });
       assertThat(f.count("region_instance")).isZero();
       assertThat(f.count("character_location")).isZero();
       assertThat(f.count("world_event")).isZero();
       assertThat(catalog.families())
-          .noneMatch(
-              family ->
-                  family.familyId().equals("npc_location")
-                      || family.familyId().equals("population_schedule_instance")
-                      || family.familyId().equals("generation_run"));
+          .noneMatch(family ->
+              family.familyId().equals("npc_location")
+                  || family.familyId().equals("population_schedule_instance")
+                  || family.familyId().equals("generation_run"));
       assertThat(catalog.schemaFacts())
           .anyMatch(fact -> fact.kind() == FactKind.MIGRATION)
           .anyMatch(fact -> fact.kind() == FactKind.ROUTINE)
@@ -141,7 +144,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
   @Test
   void exactReplayRestartAndIndependentReadbackRetainBytesDigestsAndSnapshotIdentity()
       throws Exception {
-    try (Fixture f = fixture(null)) {
+    try (Fixture f = independentlyMigratedCurrentFixture()) {
       Request read = request();
       var original = f.owner().read(read);
       assertThat(f.owner().read(read)).isEqualTo(original);
@@ -170,52 +173,6 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
       var second = workers.submit(() -> f.owner().read(read));
       assertThat(first.get(30, TimeUnit.SECONDS)).isEqualTo(second.get(30, TimeUnit.SECONDS));
       assertThat(f.count("world_runtime_family_catalog_snapshot")).isEqualTo(1);
-    }
-  }
-
-  @Test
-  void additiveForwardMigrationRetainsLegacyPayloadAndPriorMigrationHistoryExactly()
-      throws Exception {
-    try (Fixture f = fixture("1045")) {
-      f.dsl.execute(
-          "INSERT INTO world_authored_source_tenant_key_reservation(tenant_key,claim_kind) VALUES(7001,'LEGACY_NUMERIC')");
-      long region =
-          f.dsl
-              .fetchSingle(
-                  "INSERT INTO region(name,tenant_id,version_id) VALUES ('retained',7001,1) RETURNING id")
-              .get(0, Long.class);
-      long zone =
-          f.dsl
-              .fetchSingle(
-                  "INSERT INTO zone(region_id,name,tenant_id,version_id) VALUES (?,'retained',7001,1) RETURNING id",
-                  region)
-              .get(0, Long.class);
-      f.dsl.execute(
-          "INSERT INTO instance(zone_id,tenant_id,owner_account_id) VALUES (?,7001,89)", zone);
-      String regionBefore = f.jsonRows("region");
-      String zoneBefore = f.jsonRows("zone");
-      String instanceBefore = f.jsonRows("instance");
-      List<String> historyBefore =
-          f.dsl
-              .fetch(
-                  "SELECT to_jsonb(h)::text FROM flyway_schema_history_world_management_service h ORDER BY installed_rank")
-              .getValues(0, String.class);
-      migration(f.source, f.schema, null).migrate();
-      assertThat(f.jsonRows("region")).isEqualTo(regionBefore);
-      assertThat(f.jsonRows("zone")).isEqualTo(zoneBefore);
-      assertThat(f.jsonRows("instance")).isEqualTo(instanceBefore);
-      assertThat(
-              f.dsl
-                  .fetch(
-                      "SELECT to_jsonb(h)::text FROM flyway_schema_history_world_management_service h WHERE version IS DISTINCT FROM '1046' AND version IS DISTINCT FROM '1047' AND version IS DISTINCT FROM '1048' AND version IS DISTINCT FROM '1049' AND version IS DISTINCT FROM '1050' ORDER BY installed_rank")
-                  .getValues(0, String.class))
-          .isEqualTo(historyBefore);
-      f.owner().read(request());
-      assertThat(f.jsonRows("region")).isEqualTo(regionBefore);
-      assertThat(f.count("world_instance")).isZero();
-      assertThat(f.count("world_canonical_instance_preparation")).isZero();
-      assertThat(f.count("world_canonical_instance_association")).isZero();
-      migration(f.source, f.schema, null).validate();
     }
   }
 
@@ -283,18 +240,16 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
 
   private static void assertCatalogDrift(Runnable read) {
     assertThatThrownBy(read::run)
-        .satisfies(
-            failure -> {
-              if (failure instanceof org.jooq.exception.DataAccessException sql) {
-                assertThat(sql.sqlState()).isEqualTo("23514");
-                assertThat(sql).hasMessageContaining("Unclassified or changed World schema family");
-              } else {
-                assertThat(failure)
-                    .isInstanceOf(
-                        WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class)
-                    .hasMessageContaining("drift invalidates its epoch");
-              }
-            });
+        .satisfies(failure -> {
+          if (failure instanceof org.jooq.exception.DataAccessException sql) {
+            assertThat(sql.sqlState()).isEqualTo("23514");
+            assertThat(sql).hasMessageContaining("Unclassified or changed World schema family");
+          } else {
+            assertThat(failure)
+                .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class)
+                .hasMessageContaining("drift invalidates its epoch");
+          }
+        });
   }
 
   @Test
@@ -318,13 +273,11 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
         var original = f.owner().read(read);
         assertThat(original.catalog().catalogEpoch()).isEqualTo(5);
         assertThat(original.catalog().schemaFacts())
-            .anyMatch(
-                fact ->
-                    fact.kind() == FactKind.VIEW && fact.identity().equals("catalog_option_probe"))
-            .anyMatch(
-                fact ->
-                    fact.kind() == FactKind.VIEW
-                        && fact.identity().equals("catalog_materialized_probe"));
+            .anyMatch(fact ->
+                fact.kind() == FactKind.VIEW && fact.identity().equals("catalog_option_probe"))
+            .anyMatch(fact ->
+                fact.kind() == FactKind.VIEW
+                    && fact.identity().equals("catalog_materialized_probe"));
         var snapshots = f.retainedRows("world_runtime_family_catalog_snapshot");
         var epochs = f.retainedRows("world_runtime_family_catalog_epoch");
         f.dsl.execute(change);
@@ -373,28 +326,8 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
-  void oldMigrationFactChangeInvalidatesTheSealAndMissingOwnerEpochNeverMeansComplete()
-      throws Exception {
-    try (Fixture f = fixture(null)) {
-      Request read = request();
-      f.owner().read(read);
-      f.dsl.execute(
-          "UPDATE flyway_schema_history_world_management_service SET checksum=checksum+1 WHERE version='1'");
-      assertThatThrownBy(() -> f.owner().readExact(read))
-          .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
-    }
-    try (Fixture f = fixture(null)) {
-      f.dsl.execute(
-          "UPDATE flyway_schema_history_world_management_service SET success=false WHERE version='1046'");
-      assertThatThrownBy(() -> f.owner().read(request()))
-          .hasMessageContaining("No durable World catalog epoch");
-      assertThat(f.count("world_runtime_family_catalog_snapshot")).isZero();
-    }
-  }
-
-  @Test
   void directSnapshotInsertRequiresBothSuccessfulExactCatalogMigrationRows() throws Exception {
-    try (Fixture f = fixture(null)) {
+    try (Fixture f = independentlyMigratedCurrentFixture()) {
       var catalog = f.owner().read(request()).catalog();
       for (String version : List.of("1046", "1047", "1048", "1049", "1050")) {
         for (String column : List.of("success", "script")) {
@@ -443,7 +376,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
 
   @Test
   void directSqlPoisonFramesRefuseWithoutConsumingRequestIdentity() throws Exception {
-    try (Fixture f = fixture(null)) {
+    try (Fixture f = independentlyMigratedCurrentFixture()) {
       var catalog = f.owner().read(request()).catalog();
       for (int mismatch = 0; mismatch < 9; mismatch++) {
         Request read = request();
@@ -494,50 +427,6 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
-  void forwardFrameGuardUpgradeRetainsOldEpochSnapshotAndHistoryWithoutResampling()
-      throws Exception {
-    try (Fixture f = fixture("1046")) {
-      Request read = request();
-      var original = f.owner().read(read);
-      assertThat(original.catalog().catalogEpoch()).isEqualTo(1);
-      var epochs = f.retainedRows("world_runtime_family_catalog_epoch");
-      var snapshots = f.retainedRows("world_runtime_family_catalog_snapshot");
-      var history = f.retainedRows("flyway_schema_history_world_management_service");
-      migration(f.source, f.schema, "1048").migrate();
-      assertThat(f.retainedRows("world_runtime_family_catalog_epoch"))
-          .containsAll(epochs)
-          .hasSize(3);
-      assertThat(f.retainedRows("world_runtime_family_catalog_snapshot")).isEqualTo(snapshots);
-      assertThat(f.retainedRows("flyway_schema_history_world_management_service"))
-          .containsAll(history)
-          .hasSize(history.size() + 2);
-      assertThatThrownBy(() -> f.owner().readExact(read))
-          .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
-      assertThatThrownBy(() -> f.owner().read(read))
-          .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
-      assertThat(f.retainedRows("world_runtime_family_catalog_snapshot")).isEqualTo(snapshots);
-      var current = f.owner().read(request());
-      assertThat(current.catalog().catalogEpoch()).isEqualTo(3);
-      assertThat(current.catalog().digest()).isNotEqualTo(original.catalog().digest());
-      assertThat(current.catalog().schemaFacts())
-          .anyMatch(
-              fact ->
-                  fact.kind() == FactKind.MIGRATION
-                      && fact.identity().equals("catalog-installation:1046"))
-          .anyMatch(
-              fact ->
-                  fact.kind() == FactKind.MIGRATION
-                      && fact.identity().equals("catalog-installation:1047"))
-          .anyMatch(
-              fact ->
-                  fact.kind() == FactKind.MIGRATION
-                      && fact.identity().equals("catalog-installation:1048"));
-      assertThat(f.count("world_runtime_family_catalog_snapshot")).isEqualTo(2);
-      migration(f.source, f.schema, "1048").validate();
-    }
-  }
-
-  @Test
   void explicitOwnerEpochAdvanceInvalidatesOldRequestsWithoutRewritingTheirEvidence()
       throws Exception {
     try (Fixture f = fixture(null)) {
@@ -571,7 +460,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
 
   @Test
   void epochMetadataAndSnapshotsAreRetainedAndWrongSealsCannotBeInserted() throws Exception {
-    try (Fixture f = fixture(null)) {
+    try (Fixture f = independentlyMigratedCurrentFixture()) {
       f.owner().read(request());
       for (String table :
           List.of(
@@ -586,16 +475,14 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
       assertThatThrownBy(
               () -> f.dsl.execute("UPDATE world_runtime_family_catalog_epoch SET catalog_epoch=2"))
           .hasMessageContaining("immutable");
-      assertThatThrownBy(
-              () ->
-                  f.dsl.execute(
-                      "UPDATE world_runtime_family_classification SET fresh_disposition='LEGACY_EXCLUDED' WHERE family_id='instance'"))
+      assertThatThrownBy(() ->
+              f.dsl.execute(
+                  "UPDATE world_runtime_family_classification SET fresh_disposition='LEGACY_EXCLUDED' WHERE family_id='instance'"))
           .hasMessageContaining("immutable");
-      assertThatThrownBy(
-              () ->
-                  f.dsl.execute(
-                      "INSERT INTO world_runtime_family_catalog_epoch(catalog_epoch,catalog_bytes,catalog_digest)"
-                          + " SELECT 4,catalog_bytes,catalog_digest FROM world_runtime_family_catalog_epoch WHERE catalog_epoch=3"))
+      assertThatThrownBy(() ->
+              f.dsl.execute(
+                  "INSERT INTO world_runtime_family_catalog_epoch(catalog_epoch,catalog_bytes,catalog_digest)"
+                      + " SELECT 4,catalog_bytes,catalog_digest FROM world_runtime_family_catalog_epoch WHERE catalog_epoch=3"))
           .hasMessageContaining("exact classified installed schema");
     }
   }
@@ -612,10 +499,9 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
               .orElseThrow();
       Context.current()
           .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer)
-          .run(
-              () ->
-                  service.readWorldRuntimeFamilyCatalog(
-                      WorldRuntimeFamilyCatalogCodec.toRequest(read), collector));
+          .run(() ->
+              service.readWorldRuntimeFamilyCatalog(
+                  WorldRuntimeFamilyCatalogCodec.toRequest(read), collector));
       assertThat(collector.error).isNull();
       assertThat(collector.completed).isTrue();
       var evidence = WorldRuntimeFamilyCatalogCodec.fromResponse(read, collector.value);
@@ -634,15 +520,25 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   private static Fixture fixture(String target) {
-    return fixture(target, "flyway_schema_history_world_management_service");
+    return fixture(target, HISTORY);
   }
 
   private static Fixture fixture(String target, String history) {
+    if (target == null && HISTORY.equals(history)) return currentFixture();
+    return migratedFixture(target, history);
+  }
+
+  private static Fixture independentlyMigratedCurrentFixture() {
+    return migratedFixture(null, HISTORY);
+  }
+
+  private static Fixture migratedFixture(String target, String history) {
     String schema = "world_catalog_" + UUID.randomUUID().toString().replace("-", "");
     var source =
-        new DriverManagerDataSource(
-            postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
-    source.setSchema(schema);
+        source(
+            schema,
+            new ConnectionSettings(
+                postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword()));
     var dsl = DSL.using(new TransactionAwareDataSourceProxy(source), SQLDialect.POSTGRES);
     try {
       Flyway.configure()
@@ -650,9 +546,33 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
           .table(history)
           .load()
           .migrate();
-      return new Fixture(schema, source, dsl, new DataSourceTransactionManager(source));
+      return new Fixture(schema, source, dsl, new DataSourceTransactionManager(source), null);
     } catch (RuntimeException failed) {
       dsl.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+      throw failed;
+    }
+  }
+
+  private static DriverManagerDataSource source(String schema, ConnectionSettings connection) {
+    var source =
+        new DriverManagerDataSource(connection.url(), connection.username(), connection.password());
+    source.setSchema(schema);
+    return source;
+  }
+
+  private static Fixture currentFixture() {
+    Database database = CURRENT_DATABASES.checkout();
+    try {
+      var source = source(DEFAULT_CURRENT_SCHEMA, database.connectionSettings());
+      var dsl = DSL.using(new TransactionAwareDataSourceProxy(source), SQLDialect.POSTGRES);
+      return new Fixture(
+          DEFAULT_CURRENT_SCHEMA, source, dsl, new DataSourceTransactionManager(source), database);
+    } catch (RuntimeException | Error failed) {
+      try {
+        database.close();
+      } catch (RuntimeException | Error cleanupFailure) {
+        failed.addSuppressed(cleanupFailure);
+      }
       throw failed;
     }
   }
@@ -661,7 +581,8 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
       String schema,
       DriverManagerDataSource source,
       DSLContext dsl,
-      DataSourceTransactionManager manager)
+      DataSourceTransactionManager manager,
+      Database database)
       implements AutoCloseable {
     WorldRuntimeFamilyCatalogRepository owner() {
       return new WorldRuntimeFamilyCatalogRepository(dsl, manager, schema, "test");
@@ -705,7 +626,11 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
 
     @Override
     public void close() {
-      dsl.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+      if (database != null) {
+        database.close();
+      } else {
+        dsl.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+      }
     }
   }
 

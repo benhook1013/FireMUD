@@ -51,14 +51,16 @@ if serverNow > 9007199254740991 or math.abs(serverNow - now) > skew or expiry <=
   return unavailable()
 end
 -- Preflight cleanup/write permissions before provisional state can exist.
-if not redis.acl_check_cmd('PEXPIRETIME', KEYS[1])
+if not redis.acl_check_cmd('GET', KEYS[1])
+    or not redis.acl_check_cmd('PEXPIRETIME', KEYS[1])
     or not redis.acl_check_cmd('DEL', KEYS[1])
     or not redis.acl_check_cmd('SET', KEYS[1], 'probe', 'PXAT', ARGV[2]) then return unavailable() end
 -- Capability is required on an empty database too, before any provisional mutation.
 local retainedExpiry = redis.call('PEXPIRETIME', KEYS[1])
 local measuredBefore = redis.call('MEMORY', 'USAGE', KEYS[1])
-local size = redis.call('STRLEN', KEYS[1])
-if size > 173 then return unavailable() end
+-- Wrong-type retained state refuses before this invocation changes any key.
+local size = redis.pcall('STRLEN', KEYS[1])
+if type(size) ~= 'number' or size > 173 then return unavailable() end
 local old = redis.call('GET', KEYS[1])
 -- A skewed caller cannot create an early future window or revive an old missing window.
 -- Existing failure accounting may consume its original retained window without extending it.

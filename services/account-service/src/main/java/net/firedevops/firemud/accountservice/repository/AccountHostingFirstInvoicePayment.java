@@ -40,7 +40,7 @@ public record AccountHostingFirstInvoicePayment(
     }
     requireId(providerSubscriptionId, "sub_");
     requireId(providerCustomerId, "cus_");
-    requireId(providerPaymentMethodId, "pm_");
+    AccountPaymentInstrumentRecord.requirePaymentMethod(providerPaymentMethodId);
     requireId(invoiceId, "in_");
     requireId(paymentIntentId, "pi_");
     requireId(providerPriceId, "price_");

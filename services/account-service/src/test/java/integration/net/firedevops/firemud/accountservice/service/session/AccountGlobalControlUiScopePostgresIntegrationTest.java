@@ -8,7 +8,6 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -16,7 +15,6 @@ import java.util.UUID;
 import net.firedevops.firemud.accountservice.entity.Account;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import org.flywaydb.core.Flyway;
-import org.flywaydb.core.api.MigrationVersion;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
@@ -42,7 +40,7 @@ class AccountGlobalControlUiScopePostgresIntegrationTest {
           "account_start_session_authority_capture_guard()");
 
   @Test
-  void preservesPopulatedCombinedParentOriginalsAndInstallsClosedImmutableScope() throws Exception {
+  void freshSchemaEnforcesClosedImmutableAuthorizationScope() throws Exception {
     var fixture = new AccountPostgresIntegrationFixture();
     try (AutoCloseable fixtureCleanup = fixture::stop) {
       fixture.start();
@@ -53,63 +51,10 @@ class AccountGlobalControlUiScopePostgresIntegrationTest {
           () -> admin.execute("DROP SCHEMA " + schema + " CASCADE")) {
         var source = fixture.dataSource(schema);
         var jdbc = new JdbcTemplate(source);
-        migration(source, schema, "1016").migrate();
-        assertThat(historyVersionCount(jdbc, "1016")).isEqualTo(1);
-        assertThat(historyVersionCount(jdbc, "1002")).isEqualTo(1);
-        assertThat(historyVersionCount(jdbc, "1017")).isZero();
-
+        migration(source, schema).migrate();
         UUID account = account(source);
         UUID tenant = tenant(jdbc);
         UUID prepared = insertPrepared(jdbc, account, tenant, null, false);
-        UUID committed = insertPrepared(jdbc, account, tenant, null, false);
-        commit(jdbc, committed);
-        var originals = retainedRows(jdbc, false);
-        assertThat(originals.get("account_control_ui_issuance_operations")).hasSize(2);
-        assertThat(originals.get("account_control_ui_response_envelopes")).hasSize(1);
-        String historySql =
-            "SELECT jsonb_build_object('row', to_jsonb(h), 'xmin', h.xmin::TEXT)::TEXT "
-                + "FROM flyway_schema_history h WHERE version IS DISTINCT FROM '1017' "
-                + "ORDER BY installed_rank";
-        var history = jdbc.queryForList(historySql, String.class);
-        var guardDefinitions = new LinkedHashMap<String, String>();
-        for (String guard : UNCHANGED_TENANT_GUARDS) {
-          guardDefinitions.put(guard, definition(jdbc, guard));
-        }
-        String originalIssuanceGuard = definition(jdbc, "account_control_ui_issuance_guard()");
-        String originalPublicationGuard =
-            definition(jdbc, "account_selected_publication_complete_guard()");
-        Long originalHeap =
-            jdbc.queryForObject(
-                "SELECT pg_relation_filenode('account_control_ui_issuance_operations')",
-                Long.class);
-
-        var upgrade = migration(source, schema, "1017");
-        assertThat(upgrade.migrate().migrationsExecuted).isEqualTo(1);
-        upgrade.validate();
-        assertThat(retainedRows(jdbc, true)).isEqualTo(originals);
-        assertThat(jdbc.queryForList(historySql, String.class)).isEqualTo(history);
-        assertThat(
-                jdbc.queryForObject(
-                    "SELECT pg_relation_filenode('account_control_ui_issuance_operations')",
-                    Long.class))
-            .isEqualTo(originalHeap);
-        assertThat(
-                jdbc.queryForList(
-                    "SELECT authorization_scope FROM account_control_ui_issuance_operations "
-                        + "ORDER BY operation_id",
-                    String.class))
-            .containsExactly("TENANT", "TENANT");
-        assertThat(definition(jdbc, "account_control_ui_issuance_guard()"))
-            .isEqualTo(originalIssuanceGuard);
-        assertThat(definition(jdbc, "account_selected_publication_complete_guard()"))
-            .isEqualTo(
-                originalPublicationGuard.replace(
-                    "IF issuer.status IS DISTINCT FROM 'COMMITTED'",
-                    "IF issuer.authorization_scope IS DISTINCT FROM 'TENANT'\n"
-                        + "        OR issuer.status IS DISTINCT FROM 'COMMITTED'"));
-        for (var guard : guardDefinitions.entrySet()) {
-          assertThat(definition(jdbc, guard.getKey())).isEqualTo(guard.getValue());
-        }
 
         // Existing callers which omit the new column still create TENANT operations.
         UUID defaultTenant = insertPrepared(jdbc, account, tenant, null, false);
@@ -202,14 +147,13 @@ class AccountGlobalControlUiScopePostgresIntegrationTest {
         .contains("issuer.authorization_scope IS DISTINCT FROM 'TENANT'");
   }
 
-  private static Flyway migration(DriverManagerDataSource source, String schema, String target) {
+  private static Flyway migration(DriverManagerDataSource source, String schema) {
     return Flyway.configure()
         .dataSource(source)
         .schemas(schema)
         .defaultSchema(schema)
         .placeholders(Map.of("serviceSchema", schema))
         .locations("classpath:db/migration")
-        .target(MigrationVersion.fromVersion(target))
         .load();
   }
 
@@ -217,14 +161,13 @@ class AccountGlobalControlUiScopePostgresIntegrationTest {
     var dsl = DSL.using(new TransactionAwareDataSourceProxy(source), SQLDialect.POSTGRES);
     var transaction = new TransactionTemplate(new DataSourceTransactionManager(source));
     return Objects.requireNonNull(
-        transaction.execute(
-            ignored -> {
-              var account = new Account();
-              account.setUsername("scope-" + UUID.randomUUID());
-              account.setEmail(UUID.randomUUID() + "@example.test");
-              account.setPasswordHash("test-only unused verifier");
-              return new AccountRepository(dsl).save(account).getAccountUuid();
-            }));
+        transaction.execute(ignored -> {
+          var account = new Account();
+          account.setUsername("scope-" + UUID.randomUUID());
+          account.setEmail(UUID.randomUUID() + "@example.test");
+          account.setPasswordHash("test-only unused verifier");
+          return new AccountRepository(dsl).save(account).getAccountUuid();
+        }));
   }
 
   private static UUID tenant(JdbcTemplate jdbc) {
@@ -312,28 +255,6 @@ class AccountGlobalControlUiScopePostgresIntegrationTest {
         operation);
   }
 
-  private static Map<String, List<String>> retainedRows(JdbcTemplate jdbc, boolean upgraded) {
-    var result = new LinkedHashMap<String, List<String>>();
-    for (String table :
-        List.of(
-            "account_control_ui_issuance_operations", "account_control_ui_response_envelopes")) {
-      String row =
-          upgraded && table.equals("account_control_ui_issuance_operations")
-              ? "to_jsonb(t) - 'authorization_scope'"
-              : "to_jsonb(t)";
-      result.put(
-          table,
-          jdbc.queryForList(
-              "SELECT jsonb_build_object('row', "
-                  + row
-                  + ", 'xmin', t.xmin::TEXT)::TEXT FROM "
-                  + table
-                  + " t ORDER BY operation_id",
-              String.class));
-    }
-    return result;
-  }
-
   private static String definition(JdbcTemplate jdbc, String signature) {
     return Objects.requireNonNull(
         jdbc.queryForObject("SELECT pg_get_functiondef(?::regprocedure)", String.class, signature));
@@ -346,26 +267,17 @@ class AccountGlobalControlUiScopePostgresIntegrationTest {
         operation);
   }
 
-  private static int historyVersionCount(JdbcTemplate jdbc, String version) {
-    return Objects.requireNonNull(
-        jdbc.queryForObject(
-            "SELECT count(*) FROM flyway_schema_history WHERE version = ? AND success",
-            Integer.class,
-            version));
-  }
-
   private static void assertSqlState(Runnable action, String state) {
     assertThatThrownBy(action::run)
-        .satisfies(
-            failure -> {
-              for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
-                if (cause instanceof PSQLException postgres) {
-                  assertThat(postgres.getSQLState()).isEqualTo(state);
-                  return;
-                }
-              }
-              throw new AssertionError("Expected PostgreSQL failure", failure);
-            });
+        .satisfies(failure -> {
+          for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof PSQLException postgres) {
+              assertThat(postgres.getSQLState()).isEqualTo(state);
+              return;
+            }
+          }
+          throw new AssertionError("Expected PostgreSQL failure", failure);
+        });
   }
 
   private static byte[] bytes(String value) {

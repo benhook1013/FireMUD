@@ -59,7 +59,7 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
   @ValueSource(booleans = {false, true})
   void transfersTwoIndependentOriginsWithOptionalCapturedExecution(boolean captureExecution)
       throws Exception {
-    try (var proof = new TransferSqlProof(true)) {
+    try (var proof = new TransferSqlProof(OtherCandidate.INCLUDE)) {
       var otherDecision = proof.otherDecision;
       assertThat(otherDecision.bindingDecisionId()).isNotEqualTo(proof.execution.transitionId());
       assertThat(otherDecision.candidate().characterId())

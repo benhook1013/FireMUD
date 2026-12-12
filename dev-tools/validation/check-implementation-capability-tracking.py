@@ -64,7 +64,6 @@ CANONICAL_PROOF_TOOLS = {
     "dev-tools/tests/secret-compliance-contract.sh",
     "dev-tools/tests/smoke-image-env-contract.sh",
     "dev-tools/tests/smoke-transport-contract.sh",
-    "dev-tools/tests/static-analysis-summary-contract.sh",
     "dev-tools/validation/check-flyway-versions.py",
     "dev-tools/validation/check-grpc-public-methods.py",
     "dev-tools/validation/check-grpc-transport-config.py",

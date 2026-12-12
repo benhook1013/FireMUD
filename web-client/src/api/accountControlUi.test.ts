@@ -4,6 +4,7 @@ import {
   accountControlUiLoginTimeoutMs,
   createAccountControlUiApi,
   maxControlUiSessionLifetimeMs,
+  validControlUiLoginCredentials,
   type AccountControlUiLoginRequest,
 } from './accountControlUi';
 
@@ -34,6 +35,42 @@ const loginRequest: AccountControlUiLoginRequest = {
   email: 'owner@example.com',
   secret: 'primary-secret',
 };
+
+describe('control-ui login draft validation', () => {
+  it('allows international email text inside the Gateway bounds', () => {
+    expect(
+      validControlUiLoginCredentials('jos\u00e9@example.com', 'fixture')
+    ).toBe(true);
+    expect(
+      validControlUiLoginCredentials('\u{1f642}@example.com', 'fixture')
+    ).toBe(true);
+  });
+
+  it('rejects malformed secrets without rejecting complete Unicode characters', () => {
+    for (const secret of ['code\u0000suffix', '\ud800', '\udfff']) {
+      expect(validControlUiLoginCredentials('owner@example.com', secret)).toBe(
+        false
+      );
+    }
+    expect(
+      validControlUiLoginCredentials('owner@example.com', 'code\u{1f642}')
+    ).toBe(true);
+  });
+
+  it.each([
+    'owner.example.com',
+    'owner@@example.com',
+    'owner name@example.com',
+    'owner@',
+    'owner\u2003name@example.com',
+    'owner\u00a0name@example.com',
+    'owner\u2007name@example.com',
+    'owner\u202fname@example.com',
+    '\u754c'.repeat(103) + '@example.com',
+  ])('refuses a draft the Gateway would reject: %s', (email) => {
+    expect(validControlUiLoginCredentials(email, 'fixture')).toBe(false);
+  });
+});
 
 const invalidResponses: Array<[string, () => unknown]> = [
   [
@@ -141,8 +178,37 @@ describe('account control-ui login transport', () => {
     }
     expect(fetchImpl).toHaveBeenCalledOnce();
     expect(error).toBeInstanceOf(AccountControlUiApiError);
-    expect(error).toMatchObject({ status: 0 });
+    expect(error).toMatchObject({ status: 0, uncertain: true });
     expect((error as Error).message).not.toContain('primary-secret');
+  });
+
+  it('classifies the Gateway upload timeout as pre-dispatch', async () => {
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(new Response(null, { status: 408 }));
+    const api = createAccountControlUiApi(origin, fetchImpl, () => now);
+    await expect(api.login(loginRequest)).rejects.toMatchObject({
+      status: 408,
+      uncertain: false,
+    });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it('keeps one login request open through the Gateway admission and reply budget', async () => {
+    vi.useFakeTimers();
+    let resolveFetch!: (value: Response) => void;
+    const fetchImpl = vi.fn<typeof fetch>().mockReturnValue(
+      new Promise<Response>((resolve) => {
+        resolveFetch = resolve;
+      })
+    );
+    const api = createAccountControlUiApi(origin, fetchImpl, () => now);
+    const result = api.login(loginRequest);
+    await vi.advanceTimersByTimeAsync(39_000);
+    expect(fetchImpl.mock.calls[0][1]?.signal?.aborted).toBe(false);
+    resolveFetch(successfulLogin());
+    await expect(result).resolves.toMatchObject({ accountId });
+    expect(fetchImpl).toHaveBeenCalledOnce();
   });
 
   it('times out stalled fetch and discards a late successful response', async () => {

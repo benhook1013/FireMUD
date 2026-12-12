@@ -91,21 +91,30 @@ public final class AccountControlUiRegistryReader {
       }
       RedisCommands<byte[], byte[]> commands = connection.sync();
       if (!REQUIRED_ACL_IDENTITY.equals(commands.aclWhoami())) {
-        throw denied();
+        throw new RegistryUnavailableException();
       }
       byte[] key = (TOKEN_KEY_PREFIX + tokenHash).getBytes(StandardCharsets.US_ASCII);
       byte[] exact = commands.get(key);
+      if (exact == null) {
+        throw new RegistryAbsentException();
+      }
       Map<String, Object> record = parseActiveRecord(exact, tokenHash);
       long expiresAtMillis =
           checkedCleanupDeadlineMillis(
               record.get("exp"), record.get("registryCleanupDeadlineEpochMillis"));
       Long physicalExpiry = commands.pexpiretime(key);
-      if (physicalExpiry == null || physicalExpiry.longValue() != expiresAtMillis) {
-        throw denied();
+      if (physicalExpiry == null) {
+        throw new RegistryUnavailableException();
+      }
+      if (physicalExpiry.longValue() == -2L) {
+        throw new RegistryAbsentException();
+      }
+      if (physicalExpiry.longValue() != expiresAtMillis) {
+        throw new RegistryExpiryRefusedException();
       }
       return exact.clone();
-    } catch (RegistryRefusedException refused) {
-      throw refused;
+    } catch (RegistryRefusedException | RegistryUnavailableException classified) {
+      throw classified;
     } catch (RuntimeException unavailable) {
       throw new RegistryUnavailableException();
     }
@@ -225,8 +234,14 @@ public final class AccountControlUiRegistryReader {
     }
   }
 
-  private static final class RegistryRefusedException extends IllegalStateException {
-    private RegistryRefusedException() {
+  /** The active record was absent, rather than present but unusable. */
+  public static final class RegistryAbsentException extends RegistryRefusedException {}
+
+  /** A readable record contradicted its physical expiry, not merely absent evidence. */
+  public static final class RegistryExpiryRefusedException extends RegistryRefusedException {}
+
+  public static class RegistryRefusedException extends IllegalStateException {
+    public RegistryRefusedException() {
       super("Exact Account active control-ui registry evidence unavailable");
     }
   }

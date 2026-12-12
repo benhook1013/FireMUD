@@ -971,7 +971,7 @@ class RuntimeBootJarTests(unittest.TestCase):
                     'game-design-service', 'game-logic-service', 'game-session-service',
                     'logging-admin-service', 'social-groups-service', 'spring-cloud-gateway',
                     'tcp-proxy-service', 'world-management-service']
-        self.assertEqual(['--no-configuration-cache', '--max-workers=1', '--no-parallel',
+        self.assertEqual(['--no-configuration-cache', '--max-workers=2', '--parallel',
                           '-Dorg.gradle.jvmargs=-Xmx2560m -Dfile.encoding=UTF-8',
                           '-PincludeLoadTesting=false',
                           *[f':{service}:bootJar' for service in services],

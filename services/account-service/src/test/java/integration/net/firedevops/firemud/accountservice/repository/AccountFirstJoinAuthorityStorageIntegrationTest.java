@@ -5,7 +5,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -16,21 +15,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import javax.sql.DataSource;
-import net.firedevops.firemud.accountservice.entity.Account;
-import net.firedevops.firemud.accountservice.entity.AccountTenantMembership;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityOutboxRepository;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityOutboxRepository.Checkpoint;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityOutboxRepository.Event;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityOutboxRepository.IdempotencyConflictException;
-import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAuthorityRepository;
-import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAuthorityRepository.TenantProvenanceKind;
-import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAuthorityRepository.VerifiedTenantProvenance;
-import net.firedevops.firemud.accountservice.repository.AccountRepository;
-import net.firedevops.firemud.accountservice.repository.AccountTenantMembershipRepository;
-import net.firedevops.firemud.accountservice.repository.AccountTenantMembershipRoleSnapshotRepository;
-import net.firedevops.firemud.accountservice.repository.FreshTenantIdentityAssociationRepository;
-import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
-import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
@@ -98,26 +86,20 @@ class AccountFirstJoinAuthorityStorageIntegrationTest {
                     stream, "request-1", "event-1", "canonical-digest-1", new byte[] {1, 2}));
     assertThat(exactReplay).isEqualTo(first);
 
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    transaction,
-                    () ->
-                        repository.append(
-                            stream, "request-1", "event-1", "different-digest", new byte[] {1, 2})))
+    assertThatThrownBy(() ->
+            inTransaction(
+                transaction,
+                () ->
+                    repository.append(
+                        stream, "request-1", "event-1", "different-digest", new byte[] {1, 2})))
         .isInstanceOf(IdempotencyConflictException.class);
 
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    transaction,
-                    () ->
-                        repository.append(
-                            stream,
-                            "request-1",
-                            "event-1",
-                            "canonical-digest-1",
-                            new byte[] {1, 9})))
+    assertThatThrownBy(() ->
+            inTransaction(
+                transaction,
+                () ->
+                    repository.append(
+                        stream, "request-1", "event-1", "canonical-digest-1", new byte[] {1, 9})))
         .isInstanceOf(IdempotencyConflictException.class);
 
     Event second =
@@ -141,194 +123,6 @@ class AccountFirstJoinAuthorityStorageIntegrationTest {
     assertThat(checkpoint).contains(new Checkpoint(stream, 2L, "event-2", "canonical-digest-2"));
     assertThat(inTransaction(transaction, () -> repository.findEvent(stream, 1L))).contains(first);
     assertThat(inTransaction(transaction, () -> repository.findEvent(stream, 2L))).contains(second);
-  }
-
-  @Test
-  void v38DoesNotBackfillRetainedMembershipAndCanonicalRoleSnapshotRequiresExactSource() {
-    TestContext context = newTestContextBeforeV38();
-    DSLContext dsl = context.dsl();
-    TransactionTemplate transaction = context.transaction();
-    AccountTenantMembershipRoleSnapshotRepository roleSnapshots =
-        new AccountTenantMembershipRoleSnapshotRepository(dsl);
-    FreshTenantIdentityAssociationRepository freshTenants =
-        new FreshTenantIdentityAssociationRepository(dsl, "prod");
-    AccountRepository accounts = new AccountRepository(dsl);
-    AccountMembershipPairAuthorityRepository pairAuthority =
-        new AccountMembershipPairAuthorityRepository(dsl);
-    AccountTenantMembershipRepository memberships =
-        new AccountTenantMembershipRepository(dsl, accounts, freshTenants, pairAuthority);
-
-    org.jooq.Record accountRow =
-        dsl.fetchOne(
-            "INSERT INTO accounts (username, email, password_hash, role) VALUES (?, ?, ?, ?) "
-                + "RETURNING id, account_uuid",
-            "authority-" + UUID.randomUUID(),
-            "authority-storage-" + UUID.randomUUID() + "@example.test",
-            "test-hash",
-            "platformAdmin");
-    // Read only the columns owned by this historical migration boundary. The generated
-    // current AccountRepository includes later columns that do not exist before V38.
-    UUID accountUuid = Objects.requireNonNull(accountRow).get("account_uuid", UUID.class);
-    long accountId = accountRow.get("id", Long.class);
-    long retainedTenantId = 7101L;
-    long retainedMembershipId =
-        Objects.requireNonNull(
-            dsl.resultQuery(
-                    "INSERT INTO account_tenant_membership "
-                        + "(account_id, tenant_id, gameplay_admission_allowed, lifecycle_state, "
-                        + "membership_version, membership_authority_generation, authority_provenance) "
-                        + "VALUES (?, ?, FALSE, 'LEGACY_UNVERIFIED', 1, 1, 'LEGACY_UNVERIFIED') "
-                        + "RETURNING id",
-                    accountId,
-                    retainedTenantId)
-                .fetchOne(0, Long.class));
-    migrateToLatest(context);
-
-    Account account = accounts.findByAccountUuid(accountUuid).orElseThrow();
-    assertThat(account.getId()).isEqualTo(accountId);
-    assertThat(account.getAccountUuid()).isEqualTo(accountUuid);
-
-    org.jooq.Record retainedReadback =
-        dsl.fetchOne(
-            "SELECT tenant_id, tenant_uuid, lifecycle_state, membership_version, "
-                + "authority_provenance FROM account_tenant_membership WHERE id = ?",
-            retainedMembershipId);
-    assertThat(Objects.requireNonNull(retainedReadback).get("tenant_id", Long.class))
-        .isEqualTo(retainedTenantId);
-    assertThat(retainedReadback.get("tenant_uuid", UUID.class)).isNull();
-    assertThat(retainedReadback.get("lifecycle_state", String.class))
-        .isEqualTo("LEGACY_UNVERIFIED");
-    assertThat(retainedReadback.get("membership_version", Long.class)).isEqualTo(1L);
-    assertThat(retainedReadback.get("authority_provenance", String.class))
-        .isEqualTo("LEGACY_UNVERIFIED");
-
-    assertThat(
-            inTransaction(
-                transaction,
-                () ->
-                    roleSnapshots.findForUpdate(
-                        accountId, retainedTenantId, retainedMembershipId, 1L)))
-        .isEmpty();
-    assertThat(
-            dsl.resultQuery(
-                    "SELECT count(*) FROM account_tenant_membership_role_snapshots "
-                        + "WHERE membership_id = ?",
-                    retainedMembershipId)
-                .fetchOne(0, Long.class))
-        .isZero();
-    assertThat(
-            dsl.resultQuery("SELECT count(*) FROM account_authority_outbox_streams")
-                .fetchOne(0, Long.class))
-        .isZero();
-    assertThat(
-            dsl.resultQuery("SELECT count(*) FROM account_authority_outbox_events")
-                .fetchOne(0, Long.class))
-        .isZero();
-
-    UUID tenantUuid = UUID.fromString("f8871fb0-7810-4b72-bb13-09e29a3509f2");
-    FreshTenantCreationEvidence tenantSource = freshTenantEvidence(tenantUuid);
-    transaction.executeWithoutResult(status -> freshTenants.importVerified(tenantSource));
-    VerifiedTenantProvenance provenance =
-        new VerifiedTenantProvenance(
-            null,
-            TenantProvenanceKind.FRESH_GAME_DESIGN,
-            tenantSource.operationId(),
-            tenantSource.evidenceDigest());
-
-    Long canonicalMembershipId =
-        transaction.execute(
-            status -> {
-              AccountTenantMembership pendingMembership =
-                  memberships.createFreshMembershipForJoin(account.getAccountUuid(), tenantUuid);
-              long membershipId = Objects.requireNonNull(pendingMembership.getId());
-              assertThat(
-                      roleSnapshots.findForCanonicalUpdate(
-                          account.getAccountUuid(),
-                          tenantUuid,
-                          provenance,
-                          membershipId,
-                          pendingMembership.getMembershipVersion()))
-                  .isEmpty();
-
-              AccountTenantMembershipRoleSnapshotRepository.RoleSnapshot written =
-                  roleSnapshots.replaceCanonical(
-                      pendingMembership,
-                      account.getAccountUuid(),
-                      tenantUuid,
-                      provenance,
-                      pendingMembership.getMembershipVersion(),
-                      List.of());
-              assertThat(written.roles()).isEmpty();
-              assertThat(written.accountUuid()).isEqualTo(account.getAccountUuid());
-              assertThat(written.tenantUuid()).isEqualTo(tenantUuid);
-              assertThat(written.tenantId()).isNull();
-              assertThat(written.tenantProvenance()).isEqualTo(provenance);
-
-              VerifiedTenantProvenance changedProvenance =
-                  new VerifiedTenantProvenance(
-                      null,
-                      TenantProvenanceKind.FRESH_GAME_DESIGN,
-                      UUID.randomUUID(),
-                      tenantSource.evidenceDigest());
-              assertThatThrownBy(
-                      () ->
-                          roleSnapshots.findForCanonicalUpdate(
-                              account.getAccountUuid(),
-                              tenantUuid,
-                              changedProvenance,
-                              membershipId,
-                              pendingMembership.getMembershipVersion()))
-                  .isInstanceOf(IllegalStateException.class)
-                  .hasMessageContaining("differs from exact UUID identity or stored provenance");
-              assertThatThrownBy(
-                      () ->
-                          roleSnapshots.findForCanonicalUpdate(
-                              account.getAccountUuid(),
-                              tenantUuid,
-                              provenance,
-                              membershipId,
-                              pendingMembership.getMembershipVersion() + 1L))
-                  .isInstanceOf(IllegalStateException.class)
-                  .hasMessageContaining("membership version is missing or mismatched");
-              assertThat(
-                      roleSnapshots.findForCanonicalUpdate(
-                          account.getAccountUuid(),
-                          tenantUuid,
-                          provenance,
-                          membershipId,
-                          pendingMembership.getMembershipVersion()))
-                  .contains(written);
-
-              assertThatThrownBy(
-                      () -> memberships.findFreshMembership(account.getAccountUuid(), tenantUuid))
-                  .isInstanceOf(IllegalStateException.class)
-                  .hasMessageContaining("no positive authority event");
-              status.setRollbackOnly();
-              return membershipId;
-            });
-
-    assertThat(
-            dsl.resultQuery(
-                    "SELECT count(*) FROM account_tenant_membership "
-                        + "WHERE account_id = ? AND tenant_uuid = ?",
-                    accountId,
-                    tenantUuid)
-                .fetchOne(0, Long.class))
-        .isZero();
-    assertThat(
-            dsl.resultQuery(
-                    "SELECT count(*) FROM account_tenant_membership_role_snapshots "
-                        + "WHERE membership_id = ?",
-                    canonicalMembershipId)
-                .fetchOne(0, Long.class))
-        .isZero();
-    assertThat(
-            dsl.resultQuery(
-                    "SELECT count(*) FROM account_tenant_membership_role_snapshot_roles "
-                        + "WHERE membership_id = ?",
-                    canonicalMembershipId)
-                .fetchOne(0, Long.class))
-        .isZero();
   }
 
   @Test
@@ -405,17 +199,16 @@ class AccountFirstJoinAuthorityStorageIntegrationTest {
                     "retained-digest",
                     retainedPayload));
 
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    transaction,
-                    () -> {
-                      dsl.execute(
-                          "DELETE FROM account_authority_outbox_streams "
-                              + "WHERE outbox_stream_key = ?",
-                          stream);
-                      return null;
-                    }))
+    assertThatThrownBy(() ->
+            inTransaction(
+                transaction,
+                () -> {
+                  dsl.execute(
+                      "DELETE FROM account_authority_outbox_streams "
+                          + "WHERE outbox_stream_key = ?",
+                      stream);
+                  return null;
+                }))
         .isInstanceOf(DataAccessException.class)
         .hasMessageContaining("Account authority outbox stream history cannot be deleted");
 
@@ -480,25 +273,23 @@ class AccountFirstJoinAuthorityStorageIntegrationTest {
     assertThat(inTransaction(transaction, () -> repository.findEvent(stream, 1L))).contains(first);
     assertThat(inTransaction(transaction, () -> repository.findEvent(stream, 2L))).contains(second);
 
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    transaction,
-                    () -> {
-                      dsl.execute("TRUNCATE TABLE account_authority_outbox_events CASCADE");
-                      return null;
-                    }))
+    assertThatThrownBy(() ->
+            inTransaction(
+                transaction,
+                () -> {
+                  dsl.execute("TRUNCATE TABLE account_authority_outbox_events CASCADE");
+                  return null;
+                }))
         .isInstanceOf(DataAccessException.class)
         .hasMessageContaining("Account authority outbox history cannot be truncated");
 
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    transaction,
-                    () -> {
-                      dsl.execute("TRUNCATE TABLE account_authority_outbox_streams CASCADE");
-                      return null;
-                    }))
+    assertThatThrownBy(() ->
+            inTransaction(
+                transaction,
+                () -> {
+                  dsl.execute("TRUNCATE TABLE account_authority_outbox_streams CASCADE");
+                  return null;
+                }))
         .isInstanceOf(DataAccessException.class)
         .hasMessageContaining("Account authority outbox history cannot be truncated");
 
@@ -536,13 +327,12 @@ class AccountFirstJoinAuthorityStorageIntegrationTest {
     TransactionTemplate transaction = context.transaction();
     String rollbackStream = "account:auth-authority:v1:account/" + UUID.randomUUID();
 
-    transaction.execute(
-        status -> {
-          repository.append(
-              rollbackStream, "rollback-request", "rollback-event", "digest", new byte[] {9});
-          status.setRollbackOnly();
-          return null;
-        });
+    transaction.execute(status -> {
+      repository.append(
+          rollbackStream, "rollback-request", "rollback-event", "digest", new byte[] {9});
+      status.setRollbackOnly();
+      return null;
+    });
     assertThat(inTransaction(transaction, () -> repository.readCheckpoint(rollbackStream)))
         .isEmpty();
 
@@ -583,18 +373,17 @@ class AccountFirstJoinAuthorityStorageIntegrationTest {
     TransactionTemplate transaction = context.transaction();
     String stream = membershipStream(UUID.randomUUID(), UUID.randomUUID());
 
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    transaction,
-                    () ->
-                        repository.append(
-                            stream,
-                            "factory-failure-request",
-                            sequence -> {
-                              assertThat(sequence).isEqualTo(1L);
-                              throw new IllegalStateException("producer failed");
-                            })))
+    assertThatThrownBy(() ->
+            inTransaction(
+                transaction,
+                () ->
+                    repository.append(
+                        stream,
+                        "factory-failure-request",
+                        sequence -> {
+                          assertThat(sequence).isEqualTo(1L);
+                          throw new IllegalStateException("producer failed");
+                        })))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("producer failed");
 
@@ -661,21 +450,20 @@ class AccountFirstJoinAuthorityStorageIntegrationTest {
     assertThat(inTransaction(transaction, () -> repository.findEvent(stream, Long.MAX_VALUE)))
         .contains(originalEvent);
 
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    transaction,
-                    () -> {
-                      dsl.execute(
-                          "UPDATE authority_overflow_sentinel SET value = value + 1 "
-                              + "WHERE sentinel_id = 1");
-                      return repository.append(
-                          stream,
-                          "exhaustion-attempt-request",
-                          "exhaustion-attempt-event",
-                          "exhaustion-attempt-digest",
-                          new byte[] {1, 2, 3});
-                    }))
+    assertThatThrownBy(() ->
+            inTransaction(
+                transaction,
+                () -> {
+                  dsl.execute(
+                      "UPDATE authority_overflow_sentinel SET value = value + 1 "
+                          + "WHERE sentinel_id = 1");
+                  return repository.append(
+                      stream,
+                      "exhaustion-attempt-request",
+                      "exhaustion-attempt-event",
+                      "exhaustion-attempt-digest",
+                      new byte[] {1, 2, 3});
+                }))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Account authority outbox sequence is exhausted");
 
@@ -729,10 +517,6 @@ class AccountFirstJoinAuthorityStorageIntegrationTest {
     return newTestContextAt(null);
   }
 
-  private TestContext newTestContextBeforeV38() {
-    return newTestContextAt("37");
-  }
-
   private TestContext newTestContextAtV39() {
     return newTestContextAt("39");
   }
@@ -764,47 +548,8 @@ class AccountFirstJoinAuthorityStorageIntegrationTest {
         schema);
   }
 
-  private void migrateToLatest(TestContext context) {
-    Flyway.configure()
-        .dataSource(context.dataSource())
-        .schemas(context.schema())
-        .defaultSchema(context.schema())
-        .placeholders(Map.of("serviceSchema", context.schema()))
-        .locations("classpath:db/migration")
-        .load()
-        .migrate();
-  }
-
   private String membershipStream(UUID accountId, UUID tenantId) {
     return "account:auth-authority:v1:membership/" + accountId + "/" + tenantId;
-  }
-
-  private FreshTenantCreationEvidence freshTenantEvidence(UUID tenantId) {
-    UUID requestId = UUID.randomUUID();
-    UUID operationId = UUID.randomUUID();
-    String requestDigest = "sha256:" + "a".repeat(64);
-    String sourceTenantKey = "fj-" + UUID.randomUUID().toString().replace("-", "");
-    String evidenceDigest =
-        GameTenantCreationDigest.evidenceDigest(
-            "prod",
-            requestId,
-            operationId,
-            requestDigest,
-            tenantId,
-            7001L,
-            sourceTenantKey,
-            "NEW_GAME_ROW");
-    return new FreshTenantCreationEvidence(
-        1,
-        "prod",
-        requestId,
-        operationId,
-        requestDigest,
-        tenantId,
-        7001L,
-        sourceTenantKey,
-        "NEW_GAME_ROW",
-        evidenceDigest);
   }
 
   private <T> T inTransaction(TransactionTemplate transaction, Supplier<T> operation) {

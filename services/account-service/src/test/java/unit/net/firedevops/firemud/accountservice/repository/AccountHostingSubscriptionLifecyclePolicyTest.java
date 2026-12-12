@@ -134,7 +134,7 @@ class AccountHostingSubscriptionLifecyclePolicyTest {
     var observation = observed(incompleteExpired, NOW);
     assertThat(observation).isInstanceOf(ObservedSubscription.class);
     var observed = (ObservedSubscription) observation;
-    var dedicated = policy().evaluateIncompleteExpiredFirstInvoiceCancellation(observed, NOW);
+    var dedicated = policy().evaluateIncompleteExpiredFirstInvoiceCancellation(observed, NOW, NOW);
 
     assertThat(observed.providerStatus()).isEqualTo("incomplete_expired");
     assertThat(dedicated.status()).isEqualTo(Status.CANCELED);
@@ -144,7 +144,8 @@ class AccountHostingSubscriptionLifecyclePolicyTest {
         .isEqualTo(Reason.UNMAPPED_PROVIDER_STATUS);
     assertThat(
             policy()
-                .evaluateIncompleteExpiredFirstInvoiceCancellation(observed, NOW.plusSeconds(15))
+                .evaluateIncompleteExpiredFirstInvoiceCancellation(
+                    observed, NOW.plusSeconds(15), NOW)
                 .reason())
         .isEqualTo(Reason.OBSERVATION_EXPIRED);
     var futureEndedObservation =
@@ -153,7 +154,7 @@ class AccountHostingSubscriptionLifecyclePolicyTest {
     assertThat(
             policy()
                 .evaluateIncompleteExpiredFirstInvoiceCancellation(
-                    (ObservedSubscription) futureEndedObservation, NOW)
+                    (ObservedSubscription) futureEndedObservation, NOW.plusSeconds(2), NOW)
                 .reason())
         .isEqualTo(Reason.CONTRADICTORY_PROVIDER_FACTS);
 
@@ -161,8 +162,9 @@ class AccountHostingSubscriptionLifecyclePolicyTest {
         RESPONSE
             .replace("\"active\"", "\"incomplete_expired\"")
             .replace("\"cancel_at\":null", "\"cancel_at\":1778000000");
-    assertThat(policy().evaluate(observed(scheduledButUnmapped, NOW), NOW, null).status())
-        .isNotEqualTo(Status.CANCELED);
+    var unmapped = policy().evaluate(observed(scheduledButUnmapped, NOW), NOW, null);
+    assertThat(unmapped.status()).isNull();
+    assertThat(unmapped.reason()).isEqualTo(Reason.UNMAPPED_PROVIDER_STATUS);
   }
 
   @Test

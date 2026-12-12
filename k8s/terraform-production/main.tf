@@ -41,7 +41,7 @@ resource "helm_release" "redis_coord" {
   name       = "redis-coord"
   repository = "https://charts.bitnami.com/bitnami"
   chart      = "redis"
-  version    = "28.3.12"
+  version    = "28.3.16"
   namespace  = var.namespace
   values     = [file("${path.module}/redis-coord-values.yaml")]
 }
@@ -50,7 +50,7 @@ resource "helm_release" "redis_cache" {
   name       = "redis-cache"
   repository = "https://charts.bitnami.com/bitnami"
   chart      = "redis"
-  version    = "28.3.12"
+  version    = "28.3.16"
   namespace  = var.namespace
   values     = [file("${path.module}/redis-cache-values.yaml")]
 }
@@ -59,7 +59,7 @@ resource "helm_release" "velero" {
   name       = "velero"
   repository = "https://vmware-tanzu.github.io/helm-charts"
   chart      = "velero"
-  version    = "12.2.3"
+  version    = "12.2.5"
   namespace  = var.namespace
   set {
     name  = "image.tag"

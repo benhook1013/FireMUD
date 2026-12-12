@@ -9,6 +9,7 @@ trap 'rm -rf "$TEMP_DIR"' EXIT
 RUN_SCRIPT="$TEMP_DIR/docker-run.sh"
 FAKE_BIN="$TEMP_DIR/bin"
 FIREMUD_APT_MIRROR_LIST_FILE="$TEMP_DIR/ubuntu-archive-mirrors.txt"
+FIREMUD_APT_SECURITY_MIRROR_LIST_FILE="$TEMP_DIR/ubuntu-security-mirrors.txt"
 mkdir -p "$FAKE_BIN"
 
 python3 - "$DOCKERFILE" "$RUN_SCRIPT" <<'PY'
@@ -59,21 +60,22 @@ if len(instructions) != 1:
 
 canonical_source_path = "/etc/apt/sources.list.d/ubuntu.sources"
 mirror_list_path = "/etc/apt/ubuntu-archive-mirrors.txt"
+security_mirror_list_path = "/etc/apt/ubuntu-security-mirrors.txt"
 instruction = instructions[0]
 if instruction.count(canonical_source_path) != 1:
     raise SystemExit("Dockerfile must use the canonical Ubuntu deb822 source path once")
-if instruction.count(mirror_list_path) != 1:
-    raise SystemExit("Dockerfile must use the canonical Ubuntu mirror-list path once")
 
 # The fixture redirects the source and local mirror-list paths; APT logic stays intact.
 instruction = instruction.replace(
     canonical_source_path, "$FIREMUD_APT_SOURCE_FILE", 1
 )
-instruction = instruction.replace(
-    mirror_list_path, "$FIREMUD_APT_MIRROR_LIST_FILE", 1
-)
-if canonical_source_path in instruction or mirror_list_path in instruction:
-    raise SystemExit("fixture scratch RUN still contains a production APT path")
+for mirror_path, fixture_path in (
+    (mirror_list_path, "$FIREMUD_APT_MIRROR_LIST_FILE"),
+    (security_mirror_list_path, "$FIREMUD_APT_SECURITY_MIRROR_LIST_FILE"),
+):
+    if instruction.count(mirror_path) != 1:
+        raise SystemExit(f"Dockerfile must use {mirror_path} exactly once")
+    instruction = instruction.replace(mirror_path, fixture_path)
 
 output.write_text("#!/bin/sh\n" + instruction + "\n", encoding="utf-8")
 PY
@@ -125,7 +127,7 @@ if [[ "$command" == update ]]; then
     archive)
       grep -Fqx "URIs: mirror+file:$FIREMUD_APT_MIRROR_LIST_FILE" "$FIREMUD_APT_SOURCE_FILE"
       [[ $(grep -Fc "URIs: mirror+file:$FIREMUD_APT_MIRROR_LIST_FILE" "$FIREMUD_APT_SOURCE_FILE") -eq 1 ]]
-      grep -Fqx 'URIs: https://security.ubuntu.com/ubuntu/' "$FIREMUD_APT_SOURCE_FILE"
+      grep -Fqx "URIs: mirror+file:$FIREMUD_APT_SECURITY_MIRROR_LIST_FILE" "$FIREMUD_APT_SOURCE_FILE"
       grep -Fqx 'Suites: resolute-security' "$FIREMUD_APT_SOURCE_FILE"
       grep -Fqx 'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' "$FIREMUD_APT_SOURCE_FILE"
       test -s "$FIREMUD_APT_MIRROR_LIST_FILE"
@@ -136,6 +138,7 @@ if [[ "$command" == update ]]; then
       grep -Eq '^URIs:[[:space:]]*https://ports\.ubuntu\.com/ubuntu-ports/?[[:space:]]*$' "$FIREMUD_APT_SOURCE_FILE"
       grep -Fqx 'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' "$FIREMUD_APT_SOURCE_FILE"
       test ! -e "$FIREMUD_APT_MIRROR_LIST_FILE"
+      test ! -e "$FIREMUD_APT_SECURITY_MIRROR_LIST_FILE"
       ;;
     *)
       echo "fixture has an unexpected APT source layout: $APT_EXPECTED_LAYOUT" >&2
@@ -186,7 +189,7 @@ Components: main restricted universe multiverse
 Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 
 Types: deb
-URIs: https://security.ubuntu.com/ubuntu/
+URIs: mirror+file:$FIREMUD_APT_SECURITY_MIRROR_LIST_FILE
 Suites: resolute-security
 Components: main restricted universe multiverse
 Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
@@ -235,6 +238,7 @@ run_dockerfile_instruction() {
     APT_CALL_LOG="$apt_call_log" \
     AUX_CALL_LOG="$aux_call_log" \
     FIREMUD_APT_MIRROR_LIST_FILE="$FIREMUD_APT_MIRROR_LIST_FILE" \
+    FIREMUD_APT_SECURITY_MIRROR_LIST_FILE="$FIREMUD_APT_SECURITY_MIRROR_LIST_FILE" \
     PATH="$FAKE_BIN:$PATH" \
     /bin/sh "$RUN_SCRIPT"
 }
@@ -249,6 +253,9 @@ cmp "$TEMP_DIR/sources.expected" "$TEMP_DIR/sources.success"
 printf 'https://archive.ubuntu.com/ubuntu/\tpriority:1\nhttps://mirror.math.princeton.edu/pub/ubuntu/\tpriority:2\n' \
   > "$TEMP_DIR/mirrorlist.expected"
 cmp "$TEMP_DIR/mirrorlist.expected" "$FIREMUD_APT_MIRROR_LIST_FILE"
+printf 'https://security.ubuntu.com/ubuntu/\tpriority:1\nhttps://archive.ubuntu.com/ubuntu/\tpriority:2\n' \
+  > "$TEMP_DIR/security-mirrorlist.expected"
+cmp "$TEMP_DIR/security-mirrorlist.expected" "$FIREMUD_APT_SECURITY_MIRROR_LIST_FILE"
 printf 'update\ninstall\n' > "$TEMP_DIR/calls.expected"
 printf 'rm\ngroupadd\nuseradd\n' > "$TEMP_DIR/aux-calls.expected"
 
@@ -279,7 +286,7 @@ cmp "$TEMP_DIR/calls.expected" "$TEMP_DIR/success-apt.log"
 cmp "$TEMP_DIR/aux-calls.expected" "$TEMP_DIR/success-aux.log"
 
 cp "$TEMP_DIR/sources.ports.input" "$TEMP_DIR/sources.ports.success"
-rm -f "$FIREMUD_APT_MIRROR_LIST_FILE"
+rm -f "$FIREMUD_APT_MIRROR_LIST_FILE" "$FIREMUD_APT_SECURITY_MIRROR_LIST_FILE"
 : > "$TEMP_DIR/ports-success-apt.log"
 : > "$TEMP_DIR/ports-success-aux.log"
 run_dockerfile_instruction \

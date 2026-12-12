@@ -89,6 +89,17 @@ public final class AccountCanonicalRuntimeMembershipSnapshotRepository {
     this.outbox = Objects.requireNonNull(outbox);
   }
 
+  // Reject locally ineligible paid acquisitions before provider I/O without requiring the
+  // retained membership publication to already contain the current tenant authority.
+  void requireLocallyAdmittingMembership(UUID accountUuid, UUID tenantUuid) {
+    var membership = memberships.findFreshMembership(accountUuid, tenantUuid).orElse(null);
+    if (membership == null
+        || !"ACTIVE".equals(membership.getLifecycleState())
+        || !membership.isGameplayAdmissionAllowed()) {
+      throw unavailable("An active admitting membership is required for paid acquisition");
+    }
+  }
+
   /** Builds and validates one snapshot from exact UUID-qualified Account owner reads. */
   public Snapshot readCurrent(UUID accountUuid, UUID tenantUuid) {
     return readCurrent(accountUuid, tenantUuid, null);
@@ -274,12 +285,11 @@ public final class AccountCanonicalRuntimeMembershipSnapshotRepository {
             currentSources
                 .account()
                 .accountSecurityCutoff()
-                .map(
-                    cutoff ->
-                        new AccountSecurityCutoff(
-                            cutoff.accountAuthorityGeneration(),
-                            cutoff.outboxStreamKey(),
-                            cutoff.outboxSequence())),
+                .map(cutoff ->
+                    new AccountSecurityCutoff(
+                        cutoff.accountAuthorityGeneration(),
+                        cutoff.outboxStreamKey(),
+                        cutoff.outboxSequence())),
             Optional.of(
                 Map.of(
                     tenantUuid.toString(),

@@ -6,9 +6,7 @@ Accepted
 
 ## Implementation Status
 
-This ADR records accepted target state. Implementation and focused proof remain incomplete. ADR 0069 continues to own at-least-once effect execution, persisted mutation identity, immutable request-digest replay, and evidence-qualified terminal outcomes; this ADR adds the accepted command-plan, root-allocation, exact scalar, and manifest-binding choices without weakening those rules.
-
-The move from the conflicting draft number ADR 0182 to ADR 0183 was mechanical preservation only. Acceptance is recorded separately below; independently authoritative effect and replay obligations continue to apply.
+Command-plan ordering, root allocation, the exact scalar, and manifest binding are not yet implemented or proven. Status and proof: [Game Session runtime and tick coordination tracker](../../project-management/implementation-tracking/game-session-runtime-and-tick-coordination.md).
 
 ## Decision Record
 
@@ -29,7 +27,7 @@ The move from the conflicting draft number ADR 0182 to ADR 0183 was mechanical p
 
 Generated chains and global fan-out need an identity that survives retries, crashes, replay, runtime replacement, and reconciliation without turning semantic fields into an ID. The accepted design uses a durable semantic command plan, stable `planOrdinal`, and command-root binding, as well as generated-child and fan-out allocation. Candidate suppression must remain auditable without inventing an ID for work that never entered execution.
 
-This decision establishes command-plan ordering and `planOrdinal`, command-root identity/allocation owner and key, the exact `EffectId` scalar format, versioned canonical serialization, additional allocator mechanics, command-plan/manifest binding, and atomic allocation. Separately, [ADR 0069](./adr-0069-at-least-once-effect-execution-with-one-logical-terminal-outcome.md), [ADR 0075](./adr-0075-depth-cost-and-count-bounds-for-generated-effect-chains.md), and [ADR 0077](./adr-0077-durable-global-effect-fanout-and-lightweight-idle-ticks.md) establish the accepted owner-defined child ordinal and durable owner-scope/root/parent/ordinal-to-child-`EffectId` mapping. Those child-identity requirements remain target contract independently of this ADR; ADR 0183 adds format, allocator, and manifest choices without replacing them. The independently accepted identity, replay, and terminal-outcome rules of ADR 0069 also continue to apply.
+This decision establishes command-plan ordering and `planOrdinal`, command-root identity/allocation owner and key, the exact `EffectId` scalar format, versioned canonical serialization, additional allocator mechanics, command-plan/manifest binding, and atomic allocation. Separately, [ADR 0069](./adr-0069-at-least-once-effect-execution-with-one-logical-terminal-outcome.md), [ADR 0075](./adr-0075-depth-cost-and-count-bounds-for-generated-effect-chains.md), and [ADR 0077](./adr-0077-durable-global-effect-fanout-and-lightweight-idle-ticks.md) establish the accepted owner-defined child ordinal and durable owner-scope/root/parent/ordinal-to-child-`EffectId` mapping. Those child-identity requirements remain target contract independently of this ADR; ADR 0183 adds format, allocator, and manifest choices without replacing them. The independently accepted identity, replay, and terminal-outcome rules of ADR 0069 also continue to apply. This ADR moved from the conflicting draft number ADR 0182 to ADR 0183 as mechanical preservation only; acceptance is recorded in the Decision Record above.
 
 ## Decision
 

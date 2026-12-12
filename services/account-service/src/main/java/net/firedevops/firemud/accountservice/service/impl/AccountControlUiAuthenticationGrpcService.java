@@ -1,6 +1,8 @@
 package net.firedevops.firemud.accountservice.service.impl;
 
+import com.google.protobuf.Any;
 import io.grpc.Status;
+import io.grpc.protobuf.StatusProto;
 import io.grpc.stub.StreamObserver;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -8,27 +10,28 @@ import java.util.Objects;
 import net.firedevops.firemud.account.v1.AccountControlUiAuthenticationServiceGrpc;
 import net.firedevops.firemud.account.v1.AuthLoginRequest;
 import net.firedevops.firemud.account.v1.AuthLoginResponse;
+import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountRestrictionRefused;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
-import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService.AccountBearerCurrentnessRefused;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService.OriginalAccountBearerTimeRefused;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiIssuanceService;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader.RegistryRefusedException;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiSignerOwner.SignerReceiptRefusedException;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.shared.v1.ErrorDetail;
 
 /** Exact Gateway workload receiving. Primary authentication and issuance remain Account-owned. */
 public final class AccountControlUiAuthenticationGrpcService
     extends AccountControlUiAuthenticationServiceGrpc
         .AccountControlUiAuthenticationServiceImplBase {
   private final AccountControlUiIssuanceService issuance;
-  private final AccountControlUiActorService actors;
   private final String namespace;
   private final String gatewayPeer;
 
   public AccountControlUiAuthenticationGrpcService(
-      AccountControlUiIssuanceService issuance,
-      AccountControlUiActorService actors,
-      String namespace) {
+      AccountControlUiIssuanceService issuance, String namespace) {
     this.issuance = Objects.requireNonNull(issuance);
-    this.actors = Objects.requireNonNull(actors);
     if (!GrpcPeerIdentity.isValidNamespace(namespace))
       throw new IllegalArgumentException("Exact Account namespace required");
     this.namespace = namespace;
@@ -39,10 +42,11 @@ public final class AccountControlUiAuthenticationGrpcService
   public void authLogin(AuthLoginRequest wire, StreamObserver<AuthLoginResponse> response) {
     var peer = GrpcPeerIdentity.current();
     if (peer == null || !gatewayPeer.equals(peer.uri())) {
-      response.onError(
-          Status.PERMISSION_DENIED
-              .withDescription("Authenticated Gateway workload required")
-              .asRuntimeException());
+      fail(
+          response,
+          Status.PERMISSION_DENIED,
+          "AUTH_WORKLOAD_REFUSED",
+          "Authenticated Gateway workload required");
       return;
     }
     AccountControlUiAuthenticationGrpcCodec.Request request;
@@ -58,22 +62,22 @@ public final class AccountControlUiAuthenticationGrpcService
               request.callerContextId(),
               request.sourceContext());
     } catch (IllegalArgumentException invalid) {
-      response.onError(
-          Status.INVALID_ARGUMENT
-              .withDescription("Invalid Account login request")
-              .asRuntimeException());
+      fail(
+          response,
+          Status.INVALID_ARGUMENT,
+          "AUTH_INVALID_REQUEST",
+          "Invalid Account login request");
       return;
     }
     try (var credential = issuance.issueAccount(signInRequest)) {
       byte[] compact = credential.compactBytes();
       try {
         String token = new String(compact, StandardCharsets.US_ASCII);
-        var actor = actors.authenticateAccount(token);
         response.onNext(
             AccountControlUiAuthenticationGrpcCodec.toResponse(
                 request,
                 new AccountControlUiAuthenticationGrpcCodec.Authenticated(
-                    actor.accountId(), token, credential.expiresAt().getEpochSecond())));
+                    credential.accountId(), token, credential.expiresAt().getEpochSecond())));
         response.onCompleted();
       } finally {
         Arrays.fill(compact, (byte) 0);
@@ -89,19 +93,35 @@ public final class AccountControlUiAuthenticationGrpcService
               refusal.retryAfterMillis()));
       response.onCompleted();
     } catch (AuthenticationException
-        | AccountControlUiIssuanceService.PermanentRecoveryDenialException denied) {
+        | AccountControlUiIssuanceService.PermanentRecoveryDenialException
+        | AccountBearerCurrentnessRefused
+        | RegistryRefusedException
+        | SignerReceiptRefusedException
+        | AccountRestrictionRefused
+        | OriginalAccountBearerTimeRefused denied) {
       response.onNext(AccountControlUiAuthenticationGrpcCodec.toResponse(request, null));
       response.onCompleted();
     } catch (AccountControlUiIssuanceService.IdempotencyConflictException conflict) {
-      response.onError(
-          Status.ALREADY_EXISTS
-              .withDescription("Account login request conflicts")
-              .asRuntimeException());
+      fail(
+          response,
+          Status.ALREADY_EXISTS,
+          "AUTH_REQUEST_CONFLICT",
+          "Account login request conflicts");
     } catch (RuntimeException unavailable) {
-      response.onError(
-          Status.UNAVAILABLE
-              .withDescription("Account login authority unavailable")
-              .asRuntimeException());
+      // Raw JWT verification here concerns Account-issued bytes, not caller credentials.
+      fail(response, Status.UNAVAILABLE, "AUTH_UNAVAILABLE", "Account login authority unavailable");
     }
+  }
+
+  private static void fail(
+      StreamObserver<AuthLoginResponse> response, Status status, String code, String message) {
+    response.onError(
+        StatusProto.toStatusRuntimeException(
+            com.google.rpc.Status.newBuilder()
+                .setCode(status.getCode().value())
+                .setMessage(message)
+                .addDetails(
+                    Any.pack(ErrorDetail.newBuilder().setCode(code).setMessage(message).build()))
+                .build()));
   }
 }

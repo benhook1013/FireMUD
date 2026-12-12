@@ -1,6 +1,7 @@
 package net.firedevops.firemud.accountservice.service;
 
 import com.stripe.exception.StripeException;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Function;
@@ -25,6 +26,8 @@ import org.springframework.transaction.support.TransactionTemplate;
  * supplied here.
  */
 public final class AccountHostingSubscriptionLifecycleService {
+  private static final Duration MAX_OBSERVATION_CLOCK_WAIT = Duration.ofSeconds(1);
+
   private final AccountHostingSubscriptionLifecycleRepository repository;
   private final StripeHostingSubscriptionObserver observer;
   private final StripeHostingFirstInvoicePaymentClient firstInvoice;
@@ -75,14 +78,13 @@ public final class AccountHostingSubscriptionLifecycleService {
     requireNoAmbientTransaction();
     var prepared =
         Objects.requireNonNull(
-            transaction.execute(
-                s ->
-                    repository.prepare(
-                        requestId,
-                        creationRequestId,
-                        expectedRowVersion,
-                        providerSubscriptionId,
-                        provisioningAttemptId)));
+            transaction.execute(s ->
+                repository.prepare(
+                    requestId,
+                    creationRequestId,
+                    expectedRowVersion,
+                    providerSubscriptionId,
+                    provisioningAttemptId)));
     if (prepared.outcome() != Outcome.READY) {
       return prepared.result();
     }
@@ -92,7 +94,7 @@ public final class AccountHostingSubscriptionLifecycleService {
         transaction.execute(s -> repository.apply(prepared, actualSdkResult)));
   }
 
-  /** Read-only Stripe reconciliation of an externally canceled or expired unpaid first invoice. */
+  /** Read-only Stripe reconciliation of an externally canceled or naturally expired checkout. */
   public TransitionResult reconcileUnpaidFirstInvoiceCancellation(
       UUID requestId,
       UUID creationRequestId,
@@ -101,35 +103,57 @@ public final class AccountHostingSubscriptionLifecycleService {
     requireNoAmbientTransaction();
     var captured =
         Objects.requireNonNull(
-            transaction.execute(
-                s ->
-                    repository.captureUnpaidFirstInvoiceCancellation(
-                        requestId, creationRequestId, expectedRowVersion, providerSubscriptionId)));
+            transaction.execute(s ->
+                repository.captureUnpaidFirstInvoiceCancellation(
+                    requestId, creationRequestId, expectedRowVersion, providerSubscriptionId)));
     if (captured.replayResult() != null) return captured.replayResult();
     var observed = observer.observe(captured.binding());
-    boolean incompleteExpired =
-        observed instanceof ObservedSubscription subscription
-            && subscription.providerStatusIsIncompleteExpired();
-    var invoice = captured.invoiceRequiringTerminalRead(incompleteExpired);
+    var invoice = captured.invoice();
     TerminalUnpaidObservation unpaid = null;
     if (invoice != null
         && firstInvoice != null
         && observed instanceof ObservedSubscription subscription
-        && (subscription.providerStatusIsCanceled()
-            || subscription.providerStatusIsIncompleteExpired())) {
+        && captured.canReadTerminalUnpaid(subscription)) {
       try {
-        unpaid = firstInvoice.observeTerminalUnpaid(invoice);
+        unpaid =
+            firstInvoice.observeTerminalUnpaid(
+                invoice, captured.allowsUnassignedIntent(subscription));
       } catch (StripeException | IllegalStateException unproven) {
-        return new TransitionResult(
-            requestId, Outcome.RECONCILING, 0, "UNPAID_CANCELLATION_UNCONFIRMED");
+        // The owner can still replay an exact cancellation committed by another invocation.
+        unpaid = null;
       }
     }
-    TerminalUnpaidObservation retainedObservation = unpaid;
+    TerminalUnpaidObservation retainedObservation =
+        unpaid != null && awaitTerminalUnpaidObservationTime(unpaid) ? unpaid : null;
     return Objects.requireNonNull(
-        unpaidCancellationTransaction.execute(
-            s ->
-                repository.applyUnpaidFirstInvoiceCancellation(
-                    captured, observed, retainedObservation)));
+        unpaidCancellationTransaction.execute(s ->
+            repository.applyUnpaidFirstInvoiceCancellation(
+                captured, observed, retainedObservation)));
+  }
+
+  private boolean awaitTerminalUnpaidObservationTime(TerminalUnpaidObservation unpaid) {
+    long startedAt = System.nanoTime();
+    Duration delay =
+        Objects.requireNonNull(
+            transaction.execute(status -> repository.terminalUnpaidObservationClockDelay(unpaid)));
+    Duration remaining = MAX_OBSERVATION_CLOCK_WAIT.minusNanos(System.nanoTime() - startedAt);
+    if (remaining.isPositive() && delay.compareTo(remaining) > 0) {
+      delay =
+          Objects.requireNonNull(
+              transaction.execute(
+                  status -> repository.terminalUnpaidObservationClockDelay(unpaid)));
+      remaining = MAX_OBSERVATION_CLOCK_WAIT.minusNanos(System.nanoTime() - startedAt);
+    }
+    if (!remaining.isPositive() || delay.compareTo(remaining) > 0) return false;
+    if (delay.isZero()) return true;
+    try {
+      // Preserve the original terminal observations and their cutoffs through the lock-free wait.
+      Thread.sleep(delay);
+      return System.nanoTime() - startedAt < MAX_OBSERVATION_CLOCK_WAIT.toNanos();
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      return false;
+    }
   }
 
   /**
@@ -155,10 +179,9 @@ public final class AccountHostingSubscriptionLifecycleService {
       requireNoAmbientTransaction();
       var actualSdkResult = observer.observe(fence.binding());
       return Objects.requireNonNull(
-          transaction.execute(
-              s ->
-                  Objects.requireNonNull(
-                      capture.apply(repository.readCurrent(fence, actualSdkResult)))));
+          transaction.execute(s ->
+              Objects.requireNonNull(
+                  capture.apply(repository.readCurrent(fence, actualSdkResult)))));
     } catch (RuntimeException unavailable) {
       throw new EntitlementUnavailableException(unavailable);
     }

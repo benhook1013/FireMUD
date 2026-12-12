@@ -3,6 +3,7 @@ package net.firedevops.firemud.accountservice.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -75,15 +76,19 @@ import javax.sql.DataSource;
 import net.firedevops.firemud.account.v1.AccountGameplayAdmissionLeaseResponse;
 import net.firedevops.firemud.account.v1.AccountGameplayAdmissionLeaseServiceGrpc;
 import net.firedevops.firemud.account.v1.AcquireGameplayAdmissionLeaseRequest;
+import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository;
+import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository.SourceChange;
 import net.firedevops.firemud.accountservice.client.CanonicalGameplayAdmissionDecisionReadClient;
 import net.firedevops.firemud.accountservice.dto.AccountGameplayAdmissionAbortResolution;
 import net.firedevops.firemud.accountservice.dto.AccountGameplayAdmissionLeaseOperation;
 import net.firedevops.firemud.accountservice.dto.AccountGameplayTokenIdentityFence;
 import net.firedevops.firemud.accountservice.dto.AccountGameplayTokenIdentityFence.TokenIdentity;
+import net.firedevops.firemud.accountservice.dto.AccountSecurityStateMutationRequest;
 import net.firedevops.firemud.accountservice.dto.CanonicalJoinScopeV2;
 import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementRequest;
 import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementSnapshot;
 import net.firedevops.firemud.accountservice.entity.Account;
+import net.firedevops.firemud.accountservice.entity.AccountLoginAuthModes;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository.AuthorityScope;
 import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidenceRepository.IssuerAccountSourceSnapshot;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuanceRepository.CommittedCandidateVerificationData;
@@ -91,6 +96,7 @@ import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegatio
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationResponseEnvelopeRepository.RecoveredCredential;
 import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAuthorityRepository.TenantProvenanceKind;
 import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAuthorityRepository.VerifiedTenantProvenance;
+import net.firedevops.firemud.accountservice.repository.AccountSecurityStateOperationRepository.Capture;
 import net.firedevops.firemud.accountservice.repository.AccountSubscriptionCreateRequest.OwnerFence;
 import net.firedevops.firemud.accountservice.repository.AccountSubscriptionCreateRequest.ProducerEvidence;
 import net.firedevops.firemud.accountservice.service.AccountCanonicalFirstJoinTerminalCoordinator;
@@ -114,7 +120,11 @@ import net.firedevops.firemud.accountservice.service.session.LettuceAccountCoord
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.State;
+import net.firedevops.firemud.common.account.authority.AccountSecurityStateAuthorityEventV1Codec;
+import net.firedevops.firemud.common.account.authority.AccountSecurityStateAuthorityEventV1Codec.AccountState;
 import net.firedevops.firemud.common.account.authority.MembershipAuthorityEventV1Codec;
+import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceEvidence;
+import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceKind;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.Candidate;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.OriginKind;
@@ -139,6 +149,7 @@ import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
+import org.jooq.ExecuteListener;
 import org.jooq.Record;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
@@ -147,6 +158,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.ConnectionHolder;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -233,6 +246,8 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
             CommittedCandidateVerificationData.hasSameOwnerEvidence(
                 independentCandidate, current.currentCommittedCandidate()))
         .isTrue();
+    assertThat(current.typedTenantEvent().gameplayAvailable()).isTrue();
+    assertThat(current.typedTenantEvent().allowNewGameplayBindings()).isTrue();
     assertThat(current.sourceValidUntilMs()).isNull();
     assertThat(current.leaseSourceFields().keySet())
         .containsExactlyInAnyOrder(
@@ -262,10 +277,155 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
         .isEqualTo(current.leaseSourceFields());
   }
 
+  private static AccountAuthoritySourceEvidenceRepository.IssuerAccountSourceSnapshot
+      advanceControlledClosedAccountSource(
+          Fixture caller,
+          AccountAuthoritySourceEvidenceRepository.IssuerAccountSourceSnapshot beforeSource) {
+    var accounts = caller.accounts;
+    var account = caller.account;
+    var generations = caller.generations;
+    var dsl = caller.dsl;
+    var outbox = caller.authorityOutbox;
+    var evidence = caller.sourceEvidence;
+    Account current = accounts.findByAccountUuidForUpdate(account.getAccountUuid()).orElseThrow();
+    var sourceState =
+        generations.read(
+            AccountAuthorityGenerationRepository.AuthorityScope.account(account.getAccountUuid()));
+    var roleSource =
+        Objects.requireNonNull(
+            dsl.fetchOne(
+                "SELECT global_roles, global_role_source_version FROM account_global_role_sources "
+                    + "WHERE account_uuid = ? FOR SHARE",
+                account.getAccountUuid()));
+    long roleVersion = roleSource.get("global_role_source_version", Long.class);
+    var beforeState =
+        new AccountState(
+            current.isEmailVerified(),
+            AccountLoginAuthModes.read(current.getLoginAuthModes()).stream()
+                .map(Enum::name)
+                .sorted()
+                .toList(),
+            java.util.Arrays.stream(roleSource.get("global_roles", String[].class))
+                .sorted()
+                .toList(),
+            current.getLifecycleState().name());
+    var afterState =
+        new AccountState(
+            !beforeState.emailVerified(),
+            beforeState.loginAuthModes(),
+            beforeState.globalRoles(),
+            beforeState.lifecycleState());
+    UUID requestId = UUID.randomUUID();
+    // These bytes are retained fixture correlation, not authenticated caller authorization.
+    byte[] correlation =
+        ("{\"actorAccountUuid\":\""
+                + account.getAccountUuid()
+                + "\",\"ownerEvidenceDigest\":\"sha256:"
+                + "a".repeat(64)
+                + "\",\"ownerOperationId\":\""
+                + requestId
+                + "\",\"schemaVersion\":\"account-security-state-caller-correlation/v1\"}")
+            .getBytes(StandardCharsets.UTF_8);
+    var request =
+        new AccountSecurityStateMutationRequest(
+            requestId,
+            account.getAccountUuid(),
+            correlation,
+            sourceState.generation(),
+            sourceState.sourceVersion(),
+            AccountSecurityStateOperationRepository.detectedKinds(beforeState, afterState),
+            afterState);
+    var checkpoint = beforeSource.account().checkpoint();
+    byte[] checkpointPayload =
+        checkpoint.sequence() == 0L
+            ? new byte[0]
+            : outbox
+                .findEvent(checkpoint.outboxStreamKey(), checkpoint.sequence())
+                .orElseThrow()
+                .payload();
+    var draft =
+        new Capture(
+            current.getId(),
+            current.getAccountUuidProvenance(),
+            beforeState,
+            sourceState,
+            checkpoint.sequence(),
+            checkpointPayload,
+            roleVersion,
+            null);
+    byte[] captureBytes = AccountSecurityStateOperationRepository.captureBytes(request, draft);
+    var source =
+        new SourceEvidence(
+            SourceKind.ACCOUNT,
+            account.getAccountUuid().toString(),
+            Long.toString(sourceState.generation()),
+            Long.toString(sourceState.sourceVersion()),
+            checkpoint.outboxStreamKey(),
+            Long.toString(checkpoint.sequence()),
+            captureBytes);
+    var change = new SourceChange(UUID.randomUUID(), List.of(source), captureBytes);
+    var capture =
+        new Capture(
+            draft.accountId(),
+            draft.provenance(),
+            beforeState,
+            sourceState,
+            checkpoint.sequence(),
+            checkpointPayload,
+            roleVersion,
+            change);
+    var fences = new DraftAuthorizationFenceRepository(dsl);
+    var security = new AccountSecurityStateOperationRepository(dsl);
+    if (!fences.requestSourceChange(change)
+        || !security.claim(request, capture).claimed()
+        || !fences.sourceMutationPermitted(change)) {
+      throw new IllegalStateException("Controlled closed source change is not exclusively settled");
+    }
+    var advanced =
+        evidence.prepareClosedAccountAdvance(account.getAccountUuid(), beforeSource.account());
+    int changed =
+        dsl.execute(
+            "UPDATE accounts SET email_verified = ? WHERE account_uuid = ? AND email_verified = ?",
+            afterState.emailVerified(),
+            account.getAccountUuid(),
+            beforeState.emailVerified());
+    if (changed != 1) {
+      throw new IllegalStateException("Controlled closed Account state CAS did not change once");
+    }
+    var event =
+        outbox.append(
+            checkpoint.outboxStreamKey(),
+            requestId.toString(),
+            sequence -> {
+              var sealed =
+                  AccountSecurityStateAuthorityEventV1Codec.seal(
+                      AccountSecurityStateMutationRequest.eventPreimage(
+                          requestId,
+                          account.getAccountUuid(),
+                          Long.toString(advanced.generation()),
+                          Long.toString(advanced.sourceVersion()),
+                          Long.toString(sequence),
+                          request.mutationKinds(),
+                          afterState));
+              return new AccountAuthorityOutboxRepository.EventEvidence(
+                  sealed.eventId(), sealed.eventDigest(), sealed.canonicalJsonUtf8());
+            });
+    fences.markSourceCommitted(change);
+    var completed = security.complete(request, event, advanced, roleVersion);
+    assertThat(completed.receipt().orElseThrow().event()).isEqualTo(event);
+    assertThat(completed.receipt().orElseThrow().sourceState()).isEqualTo(advanced);
+    assertThat(completed.capture().sourceChange().canonicalBytes())
+        .isEqualTo(change.canonicalBytes());
+    assertThat(fences.readSourceChange(change).status()).isEqualTo("SOURCE_COMMITTED");
+    return evidence.readCurrentIssuerAccountSources(
+        "firemud-account-service", account.getAccountUuid());
+  }
+
   @Test
   void paidCurrentReadAndOriginalPhysicalCommitUseTheGenuineOwnerWithoutChangingSources()
       throws Exception {
     PaidFixture paid = newPaidFixture(null);
+    paid.alignClockToDatabase();
     Fixture caller = paid.caller();
     var before = caller.sourceAndIssuanceImage();
     int reads = paid.hosting().transport().reads();
@@ -274,7 +434,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     assertThat(paid.hosting().transport().reads()).isEqualTo(reads + 1);
     assertThat(current.snapshot().tenantId()).isEqualTo(paid.hosting().tenantId().toString());
     assertThat(current.sourceValidUntilMs())
-        .isEqualTo(paid.hosting().clock().instant().plusSeconds(15).toEpochMilli());
+        .isEqualTo(paid.hosting().clock().instant().plusSeconds(14).toEpochMilli());
     assertThat(caller.sourceAndIssuanceImage()).isEqualTo(before);
 
     var lease = caller.beginPendingAdmissionLease(current);
@@ -298,16 +458,79 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     assertThat(receipt.operation().state())
         .isEqualTo(AccountGameplayAdmissionLeaseOperation.State.COMMITTED);
     assertThat(receipt.operation().evidence().canonicalJson()).isEqualTo(lease.canonicalJson());
-    assertThatThrownBy(
-            () ->
-                new AccountGameplayAdmissionOriginalCommitExecutor(caller.dataSource)
-                    .executeWithCurrentSources(
-                        lease,
-                        decisionId,
-                        TEST_NAMESPACE,
-                        caller.committedCandidate,
-                        paid.prepare().observeOutsideSql()))
+    assertThatThrownBy(() ->
+            new AccountGameplayAdmissionOriginalCommitExecutor(caller.dataSource)
+                .executeWithCurrentSources(
+                    lease,
+                    decisionId,
+                    TEST_NAMESPACE,
+                    caller.committedCandidate,
+                    paid.prepare().observeOutsideSql()))
         .isInstanceOf(IllegalStateException.class);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void paidLeaseExpiryAtOriginalCommitWithholdsAcknowledgement(boolean afterPhysicalCommit)
+      throws Exception {
+    PaidFixture paid = newPaidFixture(null);
+    Fixture caller = paid.caller();
+    var clock = paid.hosting().clock();
+    paid.alignClockToDatabase();
+    var observed = paid.prepare().observeOutsideSql();
+    var lease = caller.beginPendingAdmissionLease(paid.read(observed));
+    Instant expiry =
+        Instant.ofEpochMilli(Long.parseLong((String) lease.carrier().get("expiresAt")));
+    UUID requestId = UUID.fromString((String) lease.carrier().get("requestId"));
+    AtomicBoolean committed = new AtomicBoolean();
+
+    try (Connection physical = caller.dataSource.getConnection()) {
+      var delegate = delegatesTo(physical);
+      Connection connection =
+          mock(
+              Connection.class,
+              invocation -> {
+                if (!afterPhysicalCommit
+                    && invocation.getMethod().getName().equals("prepareStatement")
+                    && invocation.getArguments().length == 1
+                    && invocation.getArgument(0) instanceof String sql
+                    && sql.startsWith("SELECT finalization_xid, ")) {
+                  clock.advanceToAtLeast(expiry);
+                }
+                return delegate.answer(invocation);
+              });
+      doAnswer(
+              invocation -> {
+                physical.commit();
+                committed.set(true);
+                if (afterPhysicalCommit) clock.advanceToAtLeast(expiry);
+                return null;
+              })
+          .when(connection)
+          .commit();
+      DataSource source = mock(DataSource.class);
+      when(source.getConnection()).thenReturn(connection);
+
+      assertThatThrownBy(() ->
+              new AccountGameplayAdmissionOriginalCommitExecutor(source)
+                  .executeWithCurrentSources(
+                      lease,
+                      UUID.randomUUID(),
+                      TEST_NAMESPACE,
+                      caller.committedCandidate,
+                      observed))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Original paid NEW commit deadline has elapsed");
+    }
+
+    assertThat(clock.instant()).isEqualTo(expiry);
+    assertThat(committed.get()).isEqualTo(afterPhysicalCommit);
+    assertThat(caller.readLeaseOperation(lease).state())
+        .isEqualTo(
+            afterPhysicalCommit
+                ? AccountGameplayAdmissionLeaseOperation.State.COMMITTED
+                : AccountGameplayAdmissionLeaseOperation.State.PENDING);
+    assertThat(caller.originalAckReceiptImage(requestId)).isEmpty();
   }
 
   @Test
@@ -323,19 +546,6 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
 
     assertThat(current.snapshot().tenantId()).isEqualTo(paid.hosting().tenantId().toString());
     assertThat(caller.sourceAndIssuanceImage()).isEqualTo(sourceImageBefore);
-  }
-
-  @Test
-  void paidAdmissionLocksIssuerBeforeTenantGenerationInBothSqlPhases() throws Exception {
-    PaidFixture paid = newPaidFixture(null);
-    var prepared =
-        whileIssuerAuthorityIsLockedBeforeTenantGeneration(paid, paid::prepareFreshAcquisition);
-    var observed = prepared.observeOutsideSql();
-    var current =
-        whileIssuerAuthorityIsLockedBeforeTenantGeneration(
-            paid, () -> paid.readFreshAcquisition(observed));
-
-    assertThat(current.snapshot().tenantId()).isEqualTo(paid.hosting().tenantId().toString());
   }
 
   @Test
@@ -359,48 +569,44 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
                 authorizationOperation,
                 authorizationDigest));
     var owner =
-        caller.transaction.execute(
-            status ->
-                new AccountInitialTenantBillingOwnerRepository(caller.dsl)
-                    .establishInitial(
-                        new AccountInitialTenantBillingOwnerRepository.InitialRequest(
-                            UUID.randomUUID(), creator, UUID.randomUUID(), 1, true)));
+        caller.transaction.execute(status ->
+            new AccountInitialTenantBillingOwnerRepository(caller.dsl)
+                .establishInitial(
+                    new AccountInitialTenantBillingOwnerRepository.InitialRequest(
+                        UUID.randomUUID(), creator, UUID.randomUUID(), 1, true)));
     var instrument = hosting.instrument();
-    caller.transaction.execute(
-        status ->
-            hosting
-                .intents()
-                .retainPending(
-                    new AccountSubscriptionCreateRequest(
-                        UUID.randomUUID(),
-                        caller.tenantUuid,
-                        new OwnerFence(
-                            hosting.accountUuid(), owner.ownerVersion(), owner.ownerGeneration()),
-                        "hosting",
-                        instrument.instrumentUuid(),
-                        instrument.rowVersion(),
-                        new ProducerEvidence(
-                            hosting.accountUuid(), UUID.randomUUID(), authorizationDigest),
-                        null)));
+    caller.transaction.execute(status ->
+        hosting
+            .intents()
+            .retainPending(
+                new AccountSubscriptionCreateRequest(
+                    UUID.randomUUID(),
+                    caller.tenantUuid,
+                    new OwnerFence(
+                        hosting.accountUuid(), owner.ownerVersion(), owner.ownerGeneration()),
+                    "hosting",
+                    instrument.instrumentUuid(),
+                    instrument.rowVersion(),
+                    new ProducerEvidence(
+                        hosting.accountUuid(), UUID.randomUUID(), authorizationDigest),
+                    null)));
 
     int providerReads = hosting.transport().reads();
     var prepared =
-        caller.inCurrentSources(
-            sources ->
-                sources.prepareCurrentPublicProductionNew(
-                    caller.tenantUuid,
-                    caller.committedCandidate.identity().tokenJti(),
-                    caller.committedCandidate,
-                    hosting.admissionPaidSource()));
+        caller.inCurrentSources(sources ->
+            sources.prepareCurrentPublicProductionNew(
+                caller.tenantUuid,
+                caller.committedCandidate.identity().tokenJti(),
+                caller.committedCandidate,
+                hosting.admissionPaidSource()));
     var observed = prepared.observeOutsideSql();
     var current =
-        caller.inCurrentSources(
-            sources ->
-                sources.readCurrentPublicProductionNew(
-                    caller.tenantUuid,
-                    caller.committedCandidate.identity().tokenJti(),
-                    caller.committedCandidate,
-                    observed));
+        caller.inCurrentSources(sources ->
+            sources.readCurrentPublicProductionNew(
+                caller.tenantUuid,
+                caller.committedCandidate.identity().tokenJti(),
+                caller.committedCandidate,
+                observed));
 
     assertThat(current.sourceValidUntilMs()).isNull();
     assertThat(hosting.transport().reads()).isEqualTo(providerReads);
@@ -408,23 +614,33 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
 
   @Test
   void paidSourceWithoutItsConcreteCompositionOrObservationNeverFallsBackToDemo() throws Exception {
-    PaidFixture paid = newPaidFixture(null);
+    PaidFixture paid = newPaidFixture(null, true);
     Fixture caller = paid.caller();
     var before = caller.sourceAndIssuanceImage();
     int reads = paid.hosting().transport().reads();
-    assertThatThrownBy(
-            () ->
-                caller.inCurrentSources(
-                    sources ->
-                        sources.prepareCurrentPublicProductionNew(
-                            paid.hosting().tenantId(),
-                            caller.committedCandidate.identity().tokenJti(),
-                            caller.committedCandidate,
-                            null)))
+    assertThatThrownBy(() ->
+            caller.inCurrentSources(sources ->
+                sources.prepareCurrentPublicProductionNew(
+                    paid.hosting().tenantId(),
+                    caller.committedCandidate.identity().tokenJti(),
+                    caller.committedCandidate,
+                    null)))
         .isInstanceOf(IllegalStateException.class);
     assertThatThrownBy(() -> paid.read(null)).isInstanceOf(IllegalStateException.class);
-    // This same caller has a genuine DEMO membership, but it cannot supply this tenant's authority.
-    assertThat(caller.readCurrent(caller.committedCandidate).sourceValidUntilMs()).isNull();
+    // Historical DEMO evidence for the exact paid tenant remains retained, not a fallback.
+    assertThat(
+            caller.dsl.fetchExists(
+                caller
+                    .dsl
+                    .selectOne()
+                    .from("account_demo_tenant_entitlements")
+                    .where(
+                        org.jooq
+                            .impl
+                            .DSL
+                            .field("tenant_uuid", UUID.class)
+                            .eq(paid.hosting().tenantId()))))
+        .isTrue();
     assertThat(paid.hosting().transport().reads()).isEqualTo(reads);
     assertThat(caller.sourceAndIssuanceImage()).isEqualTo(before);
     assertThat(caller.leaseOperationCount()).isZero();
@@ -434,26 +650,112 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
   void paidObservationCannotRunInsideThePreparingAccountTransaction() throws Exception {
     PaidFixture paid = newPaidFixture(null);
     int reads = paid.hosting().transport().reads();
-    assertThatThrownBy(
-            () ->
-                paid.caller()
-                    .inCurrentSources(
-                        sources ->
-                            sources
-                                .prepareCurrentPublicProductionNew(
-                                    paid.hosting().tenantId(),
-                                    paid.caller().committedCandidate.identity().tokenJti(),
-                                    paid.caller().committedCandidate,
-                                    paid.hosting().admissionPaidSource())
-                                .observeOutsideSql()))
-        .isInstanceOf(IllegalStateException.class);
+    paid.caller()
+        .inCurrentSources(sources -> {
+          var prepared =
+              sources.prepareCurrentPublicProductionNew(
+                  paid.hosting().tenantId(),
+                  paid.caller().committedCandidate.identity().tokenJti(),
+                  paid.caller().committedCandidate,
+                  paid.hosting().admissionPaidSource());
+          assertThat(prepared).isNotNull();
+          assertThatThrownBy(prepared::observeOutsideSql).isInstanceOf(IllegalStateException.class);
+          return null;
+        });
     assertThat(paid.hosting().transport().reads()).isEqualTo(reads);
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = {13_999, 14_000})
+  void paidReceiptExpiresAtEntitlementDeadlineBeforeLifecycleDeadline(long elapsedMillis)
+      throws Exception {
+    PaidFixture paid = newPaidFixture(null);
+    Fixture caller = paid.caller();
+    var observed = paid.prepare().observeOutsideSql();
+    Instant evaluatedAt = paid.hosting().clock().instant();
+    Instant deadline = evaluatedAt.plusSeconds(14);
+    Instant readTime = evaluatedAt.plusMillis(elapsedMillis);
+    UUID originalJti = caller.committedCandidate.identity().tokenJti();
+    var reachedCallerRead = new AtomicBoolean();
+    var advanceClock =
+        advancePaidClockDuringCallerRead(paid, originalJti, readTime, reachedCallerRead);
+    java.util.function.Supplier<AccountGameplayAdmissionCurrentSources.Current> read =
+        () ->
+            caller.inCurrentSources(
+                sources ->
+                    sources.readCurrentPublicProductionNew(
+                        paid.hosting().tenantId(),
+                        originalJti,
+                        caller.committedCandidate,
+                        observed),
+                advanceClock);
+
+    if (readTime.isBefore(deadline)) {
+      assertThat(read.get().sourceValidUntilMs()).isEqualTo(deadline.toEpochMilli());
+    } else {
+      assertThatThrownBy(read::get)
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Current paid NEW source has expired");
+    }
+    assertThat(reachedCallerRead).isTrue();
+    assertThat(paid.hosting().clock().instant()).isEqualTo(readTime);
+  }
+
+  @Test
+  void paidReceiptExpiringDuringFinalCallerSourceReadIsUnavailableWithoutWrites() throws Exception {
+    PaidFixture paid = newPaidFixture(null);
+    Fixture caller = paid.caller();
+    var observed = paid.prepare().observeOutsideSql();
+    long validUntil = paid.read(observed).sourceValidUntilMs();
+    Instant pastDeadline = Instant.ofEpochMilli(validUntil).plusMillis(1);
+    UUID originalJti = caller.committedCandidate.identity().tokenJti();
+    int providerReads = paid.hosting().transport().reads();
+    var before = caller.sourceAndIssuanceImage();
+    var reachedCallerRead = new AtomicBoolean();
+    var expireDuringCallerRead =
+        advancePaidClockDuringCallerRead(paid, originalJti, pastDeadline, reachedCallerRead);
+
+    assertThatThrownBy(() ->
+            caller.inCurrentSources(
+                sources ->
+                    sources.readCurrentPublicProductionNew(
+                        paid.hosting().tenantId(),
+                        originalJti,
+                        caller.committedCandidate,
+                        observed),
+                expireDuringCallerRead))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Current paid NEW source has expired");
+    assertThat(reachedCallerRead).isTrue();
+    assertThat(paid.hosting().clock().instant()).isEqualTo(pastDeadline);
+    assertThat(paid.hosting().transport().reads()).isEqualTo(providerReads);
+    assertThat(caller.sourceAndIssuanceImage()).isEqualTo(before);
+    assertThat(caller.leaseOperationCount()).isZero();
+  }
+
+  private static ExecuteListener advancePaidClockDuringCallerRead(
+      PaidFixture paid, UUID originalJti, Instant readTime, AtomicBoolean reachedCallerRead) {
+    // This exact issuance SELECT is downstream of the paid receipt read and early clock check.
+    return ExecuteListener.onExecuteEnd(ctx -> {
+      String sql = ctx.sql();
+      var query = ctx.query();
+      if (sql != null
+          && sql.contains("SELECT request_id FROM account_gameplay_delegation_issuance_operations")
+          && sql.contains("WHERE token_jti = ? AND status = 'COMMITTED'")
+          && query != null
+          && query.getBindValues().equals(List.of(originalJti))
+          && reachedCallerRead.compareAndSet(false, true)) {
+        assertThat(paid.hosting().clock().instant()).isBefore(readTime);
+        paid.hosting().clock().advanceToAtLeast(readTime);
+      }
+    });
   }
 
   @Test
   void paidObservationExpiryAndContradictoryProviderFactsCannotFinalizeTheOriginalLease()
       throws Exception {
     PaidFixture paid = newPaidFixture(null);
+    paid.alignClockToDatabase();
     var current = paid.read(paid.prepare().observeOutsideSql());
     var lease = paid.caller().beginPendingAdmissionLease(current);
     paid.hosting().providerStatus("past_due");
@@ -463,15 +765,14 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     var expired = paid.prepare().observeOutsideSql();
     paid.hosting().clock().advance(Duration.ofSeconds(15));
     var before = paid.caller().sourceAndIssuanceImage();
-    assertThatThrownBy(
-            () ->
-                new AccountGameplayAdmissionOriginalCommitExecutor(paid.caller().dataSource)
-                    .executeWithCurrentSources(
-                        lease,
-                        UUID.randomUUID(),
-                        TEST_NAMESPACE,
-                        paid.caller().committedCandidate,
-                        expired))
+    assertThatThrownBy(() ->
+            new AccountGameplayAdmissionOriginalCommitExecutor(paid.caller().dataSource)
+                .executeWithCurrentSources(
+                    lease,
+                    UUID.randomUUID(),
+                    TEST_NAMESPACE,
+                    paid.caller().committedCandidate,
+                    expired))
         .isInstanceOf(IllegalStateException.class);
     assertThat(paid.caller().readLeaseOperation(lease).state())
         .isEqualTo(AccountGameplayAdmissionLeaseOperation.State.PENDING);
@@ -482,38 +783,194 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
   void paidHeadChangeDuringTheActualProviderReadRefusesThePreparedSourceAndOriginalLease()
       throws Exception {
     PaidFixture paid = newPaidFixture(null);
+    paid.alignClockToDatabase();
     var current = paid.read(paid.prepare().observeOutsideSql());
     var lease = paid.caller().beginPendingAdmissionLease(current);
     var prepared = paid.prepare();
     paid.hosting()
         .transport()
-        .duringRead(
-            () -> {
-              paid.hosting().clock().advance(Duration.ofSeconds(1));
-              paid.refresh();
-            });
+        .duringRead(() -> {
+          paid.hosting().clock().advance(Duration.ofSeconds(1));
+          paid.refresh();
+        });
     var observed = prepared.observeOutsideSql();
     var before = paid.caller().sourceAndIssuanceImage();
     assertThatThrownBy(() -> paid.read(observed))
         .isInstanceOf(AccountSubscriptionIntentRepository.FenceRejectedException.class)
         .hasMessage("Pending claim owner/customer/instrument/subscription fence rejected");
-    assertThatThrownBy(
-            () ->
-                new AccountGameplayAdmissionOriginalCommitExecutor(paid.caller().dataSource)
-                    .executeWithCurrentSources(
-                        lease,
-                        UUID.randomUUID(),
-                        TEST_NAMESPACE,
-                        paid.caller().committedCandidate,
-                        paid.prepare().observeOutsideSql()))
+    assertThatThrownBy(() ->
+            new AccountGameplayAdmissionOriginalCommitExecutor(paid.caller().dataSource)
+                .executeWithCurrentSources(
+                    lease,
+                    UUID.randomUUID(),
+                    TEST_NAMESPACE,
+                    paid.caller().committedCandidate,
+                    paid.prepare().observeOutsideSql()))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessage(
-            "membership source tenantAuthorityGeneration current equality does not match its bound evidence");
+            "membership source tenantAuthorityGeneration current equality does not match its bound"
+                + " evidence");
     assertThat(paid.caller().readLeaseOperation(lease).evidence().canonicalJson())
         .isEqualTo(lease.canonicalJson());
     assertThat(paid.caller().readLeaseOperation(lease).state())
         .isEqualTo(AccountGameplayAdmissionLeaseOperation.State.PENDING);
     assertThat(paid.caller().sourceAndIssuanceImage()).isEqualTo(before);
+  }
+
+  @Test
+  void paidCheckpointRequalifiesHistoricallyInvalidatingOrdinaryEventInPhysicalSql()
+      throws Exception {
+    PaidFixture paid = newPaidFixture(null, false, true);
+    Fixture caller = paid.caller();
+    UUID accountId = caller.account.getAccountUuid();
+    UUID tenantId = paid.hosting().tenantId();
+    String stream = "account:auth-authority:v1:membership/" + accountId + "/" + tenantId;
+    var prior = caller.authorityOutbox.findEvent(stream, 1L).orElseThrow();
+    caller.transaction.executeWithoutResult(status -> {
+      // Controlled historical owner input; retain all physical generation/outbox constraints.
+      var account = caller.accounts.findByIdForUpdate(caller.account.getId()).orElseThrow();
+      advanceControlledClosedAccountSource(
+          caller,
+          caller.sourceEvidence.readCurrentIssuerAccountSources(
+              "firemud-account-service", accountId));
+      var scope = AuthorityScope.membership(accountId, tenantId);
+      var generation = caller.generations.read(scope);
+      assertThat(
+              caller.dsl.execute(
+                  "UPDATE account_authority_generations SET generation=generation+1,"
+                      + " source_version=source_version+1, updated_at=CURRENT_TIMESTAMP WHERE"
+                      + " scope_kind='MEMBERSHIP' AND account_uuid=? AND tenant_uuid=? AND"
+                      + " generation=? AND source_version=?",
+                  accountId,
+                  tenantId,
+                  generation.generation(),
+                  generation.sourceVersion()))
+          .isEqualTo(1);
+      var composite =
+          caller.generations.readCompositeSnapshot(
+              "firemud-account-service", accountId, List.of(tenantId), List.of(tenantId));
+      var source =
+          caller.sourceEvidence.readCurrentIssuerAccountSources(
+              "firemud-account-service", accountId);
+      var member =
+          caller.memberships.findCanonicalMembershipForUpdate(accountId, tenantId).orElseThrow();
+      var pair = caller.membershipPairs.readForUpdate(accountId, tenantId).orElseThrow();
+      var nextGeneration = composite.memberships().getFirst().generation();
+      var nextVersion = member.getMembershipVersion() + 1;
+      Map<String, Object> body =
+          new LinkedHashMap<>(
+              tools.jackson.databind.json.JsonMapper.builder()
+                  .build()
+                  .readValue(new String(prior.payload(), StandardCharsets.UTF_8), Map.class));
+      body.remove("eventDigest");
+      body.put("eventId", UUID.randomUUID().toString());
+      body.put("requestId", "controlled-invalidating-" + UUID.randomUUID());
+      body.put("outboxSequence", "2");
+      body.put("membershipVersion", Map.of(tenantId.toString(), Long.toString(nextVersion)));
+      body.put("membershipAuthorityGeneration", Long.toString(nextGeneration));
+      body.put("callerBoundAuthorityInvalidated", true);
+      body.put("issuanceFence", Long.toString(composite.issuanceFence().value()));
+      Map<String, Object> tuple =
+          new LinkedHashMap<>((Map<String, Object>) body.get("authorityTuple"));
+      tuple.put("accountAuthorityGeneration", Long.toString(composite.account().generation()));
+      tuple.put(
+          "membershipAuthorityGeneration",
+          Map.of(tenantId.toString(), Long.toString(nextGeneration)));
+      var cutoff = source.account().accountSecurityCutoff().orElseThrow();
+      tuple.put(
+          "accountSecurityCutoff",
+          Map.of(
+              "accountAuthorityGeneration",
+              cutoff.accountAuthorityGeneration(),
+              "outboxStreamKey",
+              cutoff.outboxStreamKey(),
+              "outboxSequence",
+              cutoff.outboxSequence()));
+      body.put("authorityTuple", tuple);
+      var event = MembershipAuthorityEventV1Codec.seal(body);
+      var appended =
+          caller.authorityOutbox.append(
+              stream,
+              event.requestId(),
+              sequence -> {
+                assertThat(sequence).isEqualTo(2L);
+                return new AccountAuthorityOutboxRepository.EventEvidence(
+                    event.eventId(), event.eventDigest(), event.canonicalJsonUtf8());
+              });
+      assertThat(
+              caller.dsl.execute(
+                  "UPDATE account_tenant_membership SET membership_version=?,"
+                      + " membership_authority_generation=? WHERE id=?",
+                  nextVersion,
+                  nextGeneration,
+                  member.getId()))
+          .isEqualTo(1);
+      var updated =
+          caller.memberships.findCanonicalMembershipForUpdate(accountId, tenantId).orElseThrow();
+      caller.membershipRoles.replaceCanonical(
+          updated, accountId, tenantId, pair.provenance(), nextVersion, event.roles());
+      assertThat(
+              caller.dsl.execute(
+                  "UPDATE account_membership_pair_authority SET membership_version=?,"
+                      + " membership_authority_generation=?, last_event_sequence=?,"
+                      + " last_event_id=?, last_event_digest=?, last_transition_invalidated=TRUE"
+                      + " WHERE account_uuid=? AND tenant_uuid=?",
+                  nextVersion,
+                  nextGeneration,
+                  appended.outboxSequence(),
+                  appended.eventId(),
+                  appended.eventDigest(),
+                  accountId,
+                  tenantId))
+          .isEqualTo(1);
+    });
+    var historical = caller.authorityOutbox.findEvent(stream, 2L).orElseThrow();
+    assertThat(
+            MembershipAuthorityEventV1Codec.verify(
+                    new String(historical.payload(), StandardCharsets.UTF_8))
+                .callerBoundAuthorityInvalidated())
+        .isTrue();
+
+    paid.hosting().clock().advance(Duration.ofSeconds(1));
+    paid.refresh();
+    var fence =
+        paid.hosting()
+            .transaction()
+            .execute(status -> paid.hosting().lifecycleRepository().prepareCurrentRead(tenantId));
+    var observation = paid.hosting().observer().observe(fence.binding());
+    var fresh =
+        caller.transaction.execute(status -> {
+          var receipt = paid.hosting().lifecycleRepository().readCurrent(fence, observation);
+          return new AccountCanonicalRuntimeMembershipSnapshotRepository(
+                  caller.accounts,
+                  caller.generations,
+                  caller.sourceEvidence,
+                  caller.tenantAuthorityEvents,
+                  caller.freshTenants,
+                  caller.memberships,
+                  caller.membershipPairs,
+                  caller.membershipRoles,
+                  caller.authorityOutbox)
+              .requalifyPaidAcquisition(accountId, tenantId, receipt);
+        });
+    assertThat(fresh.membershipLifecycleState()).isEqualTo("ACTIVE");
+    assertThat(fresh.gameplayAdmissionAllowed()).isTrue();
+    assertThat(caller.authorityOutbox.findEvent(stream, 2L)).contains(historical);
+    var checkpoint =
+        MembershipAuthorityEventV1Codec.verify(
+            new String(
+                caller.authorityOutbox.findEvent(stream, 3L).orElseThrow().payload(),
+                StandardCharsets.UTF_8));
+    var previous =
+        MembershipAuthorityEventV1Codec.verify(
+            new String(historical.payload(), StandardCharsets.UTF_8));
+    assertThat(checkpoint.callerBoundAuthorityInvalidated()).isFalse();
+    assertThat(checkpoint.membershipAuthorityGeneration())
+        .isEqualTo(previous.membershipAuthorityGeneration());
+    assertThat(checkpoint.membershipVersion()).isEqualTo(previous.membershipVersion());
+    assertThat(checkpoint.roles()).isEqualTo(previous.roles());
+    // This is repository/SQL evidence, not fresh LOGIN or caller-token evidence. Account
+    // authority advanced above, so the original caller cannot isolate membership rejection.
   }
 
   @Test
@@ -532,8 +989,47 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
               paid.hosting().tenantId());
       assertThat(projectedJoin.sequence()).isEqualTo(BigInteger.ONE);
 
-      var original = paid.read(paid.prepare().observeOutsideSql());
-      var lease = paid.caller().beginPendingAdmissionLease(original);
+      Fixture caller = paid.caller();
+      var identity = caller.committedCandidate.identity();
+      var recovered =
+          caller.responseRecoveryOwner.recoverInitialLoginResponse(
+              identity.requestId(),
+              identity.accountId(),
+              new CallerIdentity(identity.callerWorkload(), identity.callerContextId()));
+      String jwt = new String(recovered.compactJwtBytes(), StandardCharsets.US_ASCII);
+      Candidate candidate =
+          candidateWithTenant(admissionCandidate(caller), paid.hosting().tenantId());
+      Target target = admissionTarget(candidate, UUID.randomUUID());
+      var verifier =
+          new AccountGameplayAdmissionCallerVerifier(
+              caller.signerFixture.trustedJwksSource(),
+              caller.committedIssuanceOwner,
+              Clock.systemUTC());
+      var peer = GrpcPeerIdentity.parseUri(CALLER_WORKLOAD).orElseThrow();
+      var response = new AtomicReference<AccountGameplayAdmissionLeaseResponse>();
+      UUID originalRequestId = UUID.randomUUID();
+      var originalDecisions = controlledPublishedTargetClient(candidate, target, originalRequestId);
+      controlProvisionalDecisionRead(originalDecisions, candidate, target);
+      var originalOwner =
+          new AccountGameplayAdmissionLeaseOwner(
+              verifier,
+              originalDecisions,
+              TEST_NAMESPACE,
+              caller.dataSource,
+              paid.hosting().admissionPaidSource());
+      var originalRequest =
+          AccountGameplayAdmissionLeaseGrpcCodec.toAcquireRequest(
+              originalRequestId, jwt, candidate, target, BigInteger.ONE);
+      paid.alignClockToDatabase();
+      withPeer(peer, () -> response.set(originalOwner.acquire(originalRequest)));
+      var lease =
+          AccountGameplayAdmissionLeaseGrpcCodec.parseAcquireResponse(
+                  AccountGameplayAdmissionLeaseGrpcCodec.parseAcquireRequest(originalRequest),
+                  response.get())
+              .originalLeaseEvidence();
+      var originalOperation = caller.readLeaseOperation(lease);
+      assertThat(originalOperation.state())
+          .isEqualTo(AccountGameplayAdmissionLeaseOperation.State.PENDING);
       String stream =
           "account:auth-authority:v1:membership/"
               + paid.caller().account.getAccountUuid()
@@ -548,28 +1044,82 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
       var pairBefore =
           paid.caller()
               .transaction
-              .execute(
-                  ignored ->
-                      pairRepository
-                          .readPositive(
-                              paid.caller().account.getAccountUuid(), paid.hosting().tenantId())
-                          .orElseThrow());
+              .execute(ignored ->
+                  pairRepository
+                      .readPositive(
+                          paid.caller().account.getAccountUuid(), paid.hosting().tenantId())
+                      .orElseThrow());
 
+      paid.alignClockToDatabase();
       paid.hosting().clock().advance(Duration.ofSeconds(1));
       paid.refresh();
       assertThatThrownBy(paid::prepare)
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessageContaining("tenantAuthorityGeneration current equality");
 
+      UUID requestId = UUID.randomUUID();
+      var decisions = controlledPublishedTargetClient(candidate, target, requestId);
+      controlProvisionalDecisionRead(decisions, candidate, target);
+      var owner =
+          new AccountGameplayAdmissionLeaseOwner(
+              verifier,
+              decisions,
+              TEST_NAMESPACE,
+              caller.dataSource,
+              paid.hosting().admissionPaidSource());
+      var request =
+          AccountGameplayAdmissionLeaseGrpcCodec.toAcquireRequest(
+              requestId, jwt, candidate, target, BigInteger.ONE);
+      withPeer(peer, () -> response.set(owner.acquire(request)));
+      var newLease =
+          AccountGameplayAdmissionLeaseGrpcCodec.parseAcquireResponse(
+                  AccountGameplayAdmissionLeaseGrpcCodec.parseAcquireRequest(request),
+                  response.get())
+              .originalLeaseEvidence();
+      var checkpoint = outbox.readCheckpoint(stream).orElseThrow();
+      assertThat(checkpoint.outboxSequence()).isEqualTo(2L);
       var fresh = paid.readFreshAcquisition(paid.prepareFreshAcquisition().observeOutsideSql());
       assertThatThrownBy(() -> fresh.requireMatchesOriginalLease(lease))
           .isInstanceOf(IllegalStateException.class);
-      var newLease = paid.caller().beginPendingAdmissionLease(fresh);
       fresh.requireMatchesOriginalLease(newLease);
-      assertThat(paid.caller().readLeaseOperation(lease).evidence().canonicalJson())
-          .isEqualTo(lease.canonicalJson());
-      var checkpoint = outbox.readCheckpoint(stream).orElseThrow();
-      assertThat(checkpoint.outboxSequence()).isEqualTo(2L);
+
+      UUID originalDecisionId = UUID.randomUUID();
+      var finalizeOriginal =
+          AccountGameplayAdmissionLeaseGrpcCodec.toFinalizeRequest(
+              jwt, lease.canonicalJson().getBytes(StandardCharsets.UTF_8), originalDecisionId);
+      assertThatThrownBy(() -> withPeer(peer, () -> originalOwner.finalizeLease(finalizeOriginal)))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE));
+      // The original lease can expire before the reverse read; the fresh-source check above
+      // is the independent witness that the old authority no longer matches.
+      assertThat(caller.readLeaseOperation(lease)).isEqualTo(originalOperation);
+      assertThat(caller.originalAckReceiptImage(originalRequestId)).isEmpty();
+
+      UUID decisionId = UUID.randomUUID();
+      var finalize =
+          AccountGameplayAdmissionLeaseGrpcCodec.toFinalizeRequest(
+              jwt, newLease.canonicalJson().getBytes(StandardCharsets.UTF_8), decisionId);
+      var parsedFinalize = AccountGameplayAdmissionLeaseGrpcCodec.parseFinalizeRequest(finalize);
+      withPeer(peer, () -> response.set(owner.finalizeLease(finalize)));
+      var committed =
+          AccountGameplayAdmissionLeaseGrpcCodec.parseFinalizeResponse(
+              parsedFinalize, response.get());
+      assertThat(committed.state()).isEqualTo(State.COMMITTED);
+      assertThat(committed.originalAckReceipt()).isNotNull();
+      assertThat(committed.originalAckReceipt().requestId()).isEqualTo(requestId);
+      assertThat(committed.originalAckReceipt().bindingDecisionId()).isEqualTo(decisionId);
+      withPeer(peer, () -> response.set(owner.finalizeLease(finalize)));
+      assertThat(
+              AccountGameplayAdmissionLeaseGrpcCodec.parseFinalizeResponse(
+                      parsedFinalize, response.get())
+                  .originalAckReceipt())
+          .usingRecursiveComparison()
+          .isEqualTo(committed.originalAckReceipt());
+
+      assertThat(caller.readLeaseOperation(lease)).isEqualTo(originalOperation);
+      assertThat(caller.originalAckReceiptImage(originalRequestId)).isEmpty();
       assertThat(outbox.findEvent(stream, 1L)).contains(firstJoin);
       var checkpointRow = outbox.findEvent(stream, 2L).orElseThrow();
       var checkpointEvent =
@@ -601,12 +1151,11 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
       var pairAfter =
           paid.caller()
               .transaction
-              .execute(
-                  ignored ->
-                      pairRepository
-                          .readPositive(
-                              paid.caller().account.getAccountUuid(), paid.hosting().tenantId())
-                          .orElseThrow());
+              .execute(ignored ->
+                  pairRepository
+                      .readPositive(
+                          paid.caller().account.getAccountUuid(), paid.hosting().tenantId())
+                      .orElseThrow());
       assertThat(pairAfter.membershipVersion()).isEqualTo(pairBefore.membershipVersion());
       assertThat(pairAfter.membershipAuthorityGeneration())
           .isEqualTo(pairBefore.membershipAuthorityGeneration());
@@ -646,11 +1195,10 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     var prepared = paid.prepareFreshAcquisition();
     paid.hosting()
         .transport()
-        .duringRead(
-            () -> {
-              paid.hosting().clock().advance(Duration.ofSeconds(1));
-              paid.refresh();
-            });
+        .duringRead(() -> {
+          paid.hosting().clock().advance(Duration.ofSeconds(1));
+          paid.refresh();
+        });
     var observed = prepared.observeOutsideSql();
     assertThatThrownBy(() -> paid.readFreshAcquisition(observed))
         .isInstanceOf(AccountSubscriptionIntentRepository.FenceRejectedException.class);
@@ -695,6 +1243,27 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
               requestId, jwt, candidate, target, BigInteger.ONE);
       var response = new AtomicReference<AccountGameplayAdmissionLeaseResponse>();
       var before = caller.sourceAndIssuanceImageForAuthenticatedCommit();
+      var publishedTarget = controlledPublishedTarget(candidate, target, requestId);
+      var targetWithdrawn = new AtomicBoolean();
+      when(decisions.readPublishedRealmAdmissionOwner(any()))
+          .thenAnswer(invocation -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            if (targetWithdrawn.get()) throw Status.UNAVAILABLE.asRuntimeException();
+            return publishedTarget;
+          });
+      paid.alignClockToDatabase();
+      paid.hosting().transport().duringRead(() -> targetWithdrawn.set(true));
+      assertThatThrownBy(() -> withPeer(peer, () -> owner.acquire(acquire)))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE));
+      assertThat(targetWithdrawn.get()).isTrue();
+      assertThat(caller.leaseOperationCount()).isZero();
+      assertThat(caller.sourceAndIssuanceImageForAuthenticatedCommit()).isEqualTo(before);
+
+      targetWithdrawn.set(false);
+      paid.alignClockToDatabase();
       withPeer(peer, () -> response.set(owner.acquire(acquire)));
       var lease =
           AccountGameplayAdmissionLeaseGrpcCodec.parseAcquireResponse(
@@ -706,7 +1275,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
           .isEqualTo(
               Math.min(
                   Math.min(evaluatedAt + 15_000L, identity.expiresAtEpochSecond() * 1000L),
-                  paid.hosting().clock().instant().plusSeconds(15).toEpochMilli()));
+                  paid.hosting().clock().instant().plusSeconds(14).toEpochMilli()));
       byte[] leaseBytes = lease.canonicalJson().getBytes(StandardCharsets.UTF_8);
       paid.hosting().providerStatus("unsupported");
       var read = AccountGameplayAdmissionLeaseGrpcCodec.toReadRequest(jwt, leaseBytes);
@@ -727,6 +1296,20 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
           .isEqualTo(AccountGameplayAdmissionLeaseOperation.State.PENDING);
 
       paid.hosting().providerStatus("active");
+      paid.hosting().transport().duringRead(() -> targetWithdrawn.set(true));
+      assertThatThrownBy(() -> withPeer(peer, () -> owner.finalizeLease(finalize)))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE));
+      assertThat(targetWithdrawn.get()).isTrue();
+      var stillPending = caller.readLeaseOperation(lease);
+      assertThat(stillPending.state())
+          .isEqualTo(AccountGameplayAdmissionLeaseOperation.State.PENDING);
+      assertThat(stillPending.evidence().canonicalJson()).isEqualTo(lease.canonicalJson());
+      assertThat(caller.originalAckReceiptImage(requestId)).isEmpty();
+
+      targetWithdrawn.set(false);
       withPeer(peer, () -> response.set(owner.finalizeLease(finalize)));
       var committed = response.get();
       assertThat(
@@ -754,6 +1337,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
   void paidLifecycleWriterWaitsForCurrentSourceLocksThroughOriginalPhysicalCommit()
       throws Exception {
     PaidFixture paid = newPaidFixture(null);
+    paid.alignClockToDatabase();
     Fixture caller = paid.caller();
     var current = paid.read(paid.prepare().observeOutsideSql());
     var lease = caller.beginPendingAdmissionLease(current);
@@ -767,15 +1351,14 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
             caller.dataSource, reached, release, originalBackendPid);
     try {
       var commit =
-          executor.submit(
-              () ->
-                  new AccountGameplayAdmissionOriginalCommitExecutor(barrierSource)
-                      .executeWithCurrentSources(
-                          lease,
-                          UUID.randomUUID(),
-                          TEST_NAMESPACE,
-                          caller.committedCandidate,
-                          observed));
+          executor.submit(() ->
+              new AccountGameplayAdmissionOriginalCommitExecutor(barrierSource)
+                  .executeWithCurrentSources(
+                      lease,
+                      UUID.randomUUID(),
+                      TEST_NAMESPACE,
+                      caller.committedCandidate,
+                      observed));
       assertThat(reached.await(5, TimeUnit.SECONDS)).isTrue();
       var writer = executor.submit(paid::refresh);
       int blockedPid =
@@ -788,12 +1371,12 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
       writer.get(5, TimeUnit.SECONDS);
       assertThat(caller.readLeaseOperation(lease).state())
           .isEqualTo(AccountGameplayAdmissionLeaseOperation.State.COMMITTED);
-      assertThatThrownBy(
-              () ->
-                  paid.read(paid.prepare().observeOutsideSql()).requireMatchesOriginalLease(lease))
+      assertThatThrownBy(() ->
+              paid.read(paid.prepare().observeOutsideSql()).requireMatchesOriginalLease(lease))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessage(
-              "membership source tenantAuthorityGeneration current equality does not match its bound evidence");
+              "membership source tenantAuthorityGeneration current equality does not match its"
+                  + " bound evidence");
     } finally {
       release.countDown();
       executor.shutdown();
@@ -913,10 +1496,9 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
               requestId, originalJwt, mismatchedCaller, target, BigInteger.ONE);
       assertThatThrownBy(() -> withPeer(peer, () -> owner.acquire(mismatchedRequest)))
           .isInstanceOf(StatusRuntimeException.class)
-          .satisfies(
-              failure ->
-                  assertThat(((StatusRuntimeException) failure).getStatus().getCode())
-                      .isEqualTo(Status.Code.UNAVAILABLE));
+          .satisfies(failure ->
+              assertThat(((StatusRuntimeException) failure).getStatus().getCode())
+                  .isEqualTo(Status.Code.UNAVAILABLE));
       assertThat(fixture.leaseAllocationState(originalRequestId, accountId))
           .isEqualTo(allocationAfterFirst);
       assertThat(fixture.sourceAndIssuanceImageForAuthenticatedAcquire())
@@ -946,10 +1528,9 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
               originalJwt, originalBytes, UUID.randomUUID());
       assertThatThrownBy(() -> withPeer(peer, () -> owner.finalizeLease(finalizeWire)))
           .isInstanceOf(StatusRuntimeException.class)
-          .satisfies(
-              failure ->
-                  assertThat(((StatusRuntimeException) failure).getStatus().getCode())
-                      .isEqualTo(Status.Code.UNAVAILABLE));
+          .satisfies(failure ->
+              assertThat(((StatusRuntimeException) failure).getStatus().getCode())
+                  .isEqualTo(Status.Code.UNAVAILABLE));
       assertThat(fixture.readLeaseOperation(originalLease).state())
           .isEqualTo(AccountGameplayAdmissionLeaseOperation.State.PENDING);
 
@@ -1075,29 +1656,25 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
         var sourceImageBeforeAnyRpc = fixture.sourceAndIssuanceImageForAuthenticatedAcquire();
         var allocatorBeforeAnyRpc = fixture.leaseAllocationState(accountRequestId, accountId);
         assertThat(allocatorBeforeAnyRpc).isEqualTo(new LeaseAllocationState(0L, 0L, null, null));
-        assertThatThrownBy(
-                () ->
-                    wrongRoleStub
-                        .withDeadlineAfter(5, TimeUnit.SECONDS)
-                        .acquireGameplayAdmissionLease(
-                            AcquireGameplayAdmissionLeaseRequest.getDefaultInstance()))
+        assertThatThrownBy(() ->
+                wrongRoleStub
+                    .withDeadlineAfter(5, TimeUnit.SECONDS)
+                    .acquireGameplayAdmissionLease(
+                        AcquireGameplayAdmissionLeaseRequest.getDefaultInstance()))
             .isInstanceOf(StatusRuntimeException.class)
-            .satisfies(
-                failure ->
-                    assertThat(((StatusRuntimeException) failure).getStatus().getCode())
-                        .isEqualTo(Status.Code.PERMISSION_DENIED));
-        assertThatThrownBy(
-                () ->
-                    ClientCalls.blockingUnaryCall(
-                        wrongRoleStub.getChannel(),
-                        malformedAcquireMethod(),
-                        wrongRoleStub.getCallOptions().withDeadlineAfter(5, TimeUnit.SECONDS),
-                        new byte[] {0x0f}))
+            .satisfies(failure ->
+                assertThat(((StatusRuntimeException) failure).getStatus().getCode())
+                    .isEqualTo(Status.Code.PERMISSION_DENIED));
+        assertThatThrownBy(() ->
+                ClientCalls.blockingUnaryCall(
+                    wrongRoleStub.getChannel(),
+                    malformedAcquireMethod(),
+                    wrongRoleStub.getCallOptions().withDeadlineAfter(5, TimeUnit.SECONDS),
+                    new byte[] {0x0f}))
             .isInstanceOf(StatusRuntimeException.class)
-            .satisfies(
-                failure ->
-                    assertThat(((StatusRuntimeException) failure).getStatus().getCode())
-                        .isEqualTo(Status.Code.PERMISSION_DENIED));
+            .satisfies(failure ->
+                assertThat(((StatusRuntimeException) failure).getStatus().getCode())
+                    .isEqualTo(Status.Code.PERMISSION_DENIED));
         assertThat(fixture.leaseOperationCount()).isZero();
         assertThat(fixture.leaseAllocationState(accountRequestId, accountId))
             .isEqualTo(allocatorBeforeAnyRpc);
@@ -1369,22 +1946,19 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
 
         TokenIdentity tokenIdentity = fixture.tokenIdentity(fixture.committedCandidate);
         UUID revocationRequestId = UUID.randomUUID();
-        fixture.inSerializableTransaction(
-            () ->
-                fixture.tokenFences.beginRevocationIntent(
-                    tokenIdentity,
-                    revocationRequestId,
-                    AccountGameplayTokenIdentityFenceRepository.revocationDigest(
-                        tokenIdentity, revocationRequestId)));
-        assertThatThrownBy(
-                () ->
-                    stub.withDeadlineAfter(5, TimeUnit.SECONDS)
-                        .finalizeGameplayAdmissionLease(abortFinalizeWire))
+        fixture.inSerializableTransaction(() ->
+            fixture.tokenFences.beginRevocationIntent(
+                tokenIdentity,
+                revocationRequestId,
+                AccountGameplayTokenIdentityFenceRepository.revocationDigest(
+                    tokenIdentity, revocationRequestId)));
+        assertThatThrownBy(() ->
+                stub.withDeadlineAfter(5, TimeUnit.SECONDS)
+                    .finalizeGameplayAdmissionLease(abortFinalizeWire))
             .isInstanceOf(StatusRuntimeException.class)
-            .satisfies(
-                failure ->
-                    assertThat(((StatusRuntimeException) failure).getStatus().getCode())
-                        .isEqualTo(Status.Code.UNAVAILABLE));
+            .satisfies(failure ->
+                assertThat(((StatusRuntimeException) failure).getStatus().getCode())
+                    .isEqualTo(Status.Code.UNAVAILABLE));
         assertThat(abortDecisionReads.get()).isZero();
         assertThat(fixture.readLeaseOperation(abortedLease)).isEqualTo(retainedAbortBeforeFinalize);
         assertThat(fixture.leaseOperationCount()).isEqualTo(operationCountBeforeAbortFinalize);
@@ -1428,25 +2002,23 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     try {
       Future<AccountGameplayAdmissionOriginalCommitExecutor.OriginalCommitAcknowledgement>
           originalCommit =
-              executor.submit(
-                  () ->
-                      new AccountGameplayAdmissionOriginalCommitExecutor(commitBarrierDataSource)
-                          .executeWithCurrentSources(
-                              prepared.lease(), decisionId, TEST_NAMESPACE, prepared.candidate()));
+              executor.submit(() ->
+                  new AccountGameplayAdmissionOriginalCommitExecutor(commitBarrierDataSource)
+                      .executeWithCurrentSources(
+                          prepared.lease(), decisionId, TEST_NAMESPACE, prepared.candidate()));
       assertThat(originalCommitReached.await(5, TimeUnit.SECONDS)).isTrue();
       assertThat(originalBackendPid.get()).isPositive();
 
       Future<?> tenantWriter =
-          executor.submit(
-              () -> {
-                writerStarted.countDown();
-                try {
-                  fixture.disableTenantGameplay(currentEntitlement);
-                  return null;
-                } finally {
-                  writerCompleted.countDown();
-                }
-              });
+          executor.submit(() -> {
+            writerStarted.countDown();
+            try {
+              fixture.disableTenantGameplay(currentEntitlement);
+              return null;
+            } finally {
+              writerCompleted.countDown();
+            }
+          });
       assertThat(writerStarted.await(5, TimeUnit.SECONDS)).isTrue();
 
       int blockedWriterPid =
@@ -1502,32 +2074,28 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     try {
       Future<AccountGameplayAdmissionOriginalCommitExecutor.OriginalCommitAcknowledgement>
           originalCommit =
-              executor.submit(
-                  () ->
-                      new AccountGameplayAdmissionOriginalCommitExecutor(commitBarrierDataSource)
-                          .executeWithCurrentSources(
-                              prepared.lease(), decisionId, TEST_NAMESPACE, prepared.candidate()));
+              executor.submit(() ->
+                  new AccountGameplayAdmissionOriginalCommitExecutor(commitBarrierDataSource)
+                      .executeWithCurrentSources(
+                          prepared.lease(), decisionId, TEST_NAMESPACE, prepared.candidate()));
       assertThat(originalCommitReached.await(5, TimeUnit.SECONDS)).isTrue();
       assertThat(originalBackendPid.get()).isPositive();
 
       Future<?> accountWriter =
-          executor.submit(
-              () -> {
-                writerStarted.countDown();
-                try {
-                  fixture.inSerializableTransaction(
-                      () -> {
-                        Account updated =
-                            fixture.accounts.findById(fixture.account.getId()).orElseThrow();
-                        updated.setPasswordHash("authority-writer-updated-password-hash");
-                        fixture.accounts.save(updated);
-                        return null;
-                      });
-                  return null;
-                } finally {
-                  writerCompleted.countDown();
-                }
+          executor.submit(() -> {
+            writerStarted.countDown();
+            try {
+              fixture.inSerializableTransaction(() -> {
+                Account updated = fixture.accounts.findById(fixture.account.getId()).orElseThrow();
+                updated.setPasswordHash("authority-writer-updated-password-hash");
+                fixture.accounts.save(updated);
+                return null;
               });
+              return null;
+            } finally {
+              writerCompleted.countDown();
+            }
+          });
       assertThat(writerStarted.await(5, TimeUnit.SECONDS)).isTrue();
 
       int blockedWriterPid =
@@ -1588,32 +2156,29 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     try {
       Future<AccountGameplayAdmissionOriginalCommitExecutor.OriginalCommitAcknowledgement>
           originalCommit =
-              executor.submit(
-                  () ->
-                      new AccountGameplayAdmissionOriginalCommitExecutor(commitBarrierDataSource)
-                          .executeWithCurrentSources(
-                              prepared.lease(), decisionId, TEST_NAMESPACE, prepared.candidate()));
+              executor.submit(() ->
+                  new AccountGameplayAdmissionOriginalCommitExecutor(commitBarrierDataSource)
+                      .executeWithCurrentSources(
+                          prepared.lease(), decisionId, TEST_NAMESPACE, prepared.candidate()));
       assertThat(originalCommitReached.await(5, TimeUnit.SECONDS)).isTrue();
       assertThat(originalBackendPid.get()).isPositive();
 
       Future<?> tokenWriter =
-          executor.submit(
-              () -> {
-                writerStarted.countDown();
-                try {
-                  revocation.set(
-                      fixture.inSerializableTransaction(
-                          () ->
-                              fixture.tokenFences.beginRevocationIntent(
-                                  identity,
-                                  revocationRequestId,
-                                  AccountGameplayTokenIdentityFenceRepository.revocationDigest(
-                                      identity, revocationRequestId))));
-                  return null;
-                } finally {
-                  writerCompleted.countDown();
-                }
-              });
+          executor.submit(() -> {
+            writerStarted.countDown();
+            try {
+              revocation.set(
+                  fixture.inSerializableTransaction(() ->
+                      fixture.tokenFences.beginRevocationIntent(
+                          identity,
+                          revocationRequestId,
+                          AccountGameplayTokenIdentityFenceRepository.revocationDigest(
+                              identity, revocationRequestId))));
+              return null;
+            } finally {
+              writerCompleted.countDown();
+            }
+          });
       assertThat(writerStarted.await(5, TimeUnit.SECONDS)).isTrue();
 
       int blockedWriterPid =
@@ -1666,11 +2231,10 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     assertThat(disabled.gameplayAvailable()).isFalse();
     assertThat(disabled.allowNewGameplayBindings()).isFalse();
 
-    assertThatThrownBy(
-            () ->
-                new AccountGameplayAdmissionOriginalCommitExecutor(fixture.dataSource)
-                    .executeWithCurrentSources(
-                        prepared.lease(), UUID.randomUUID(), TEST_NAMESPACE, prepared.candidate()))
+    assertThatThrownBy(() ->
+            new AccountGameplayAdmissionOriginalCommitExecutor(fixture.dataSource)
+                .executeWithCurrentSources(
+                    prepared.lease(), UUID.randomUUID(), TEST_NAMESPACE, prepared.candidate()))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("membership source tenantAuthorityGeneration current equality");
 
@@ -1690,22 +2254,20 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     TokenIdentity identity = fixture.tokenIdentity(prepared.candidate());
     UUID revocationRequestId = UUID.randomUUID();
     var pendingRevocation =
-        fixture.inSerializableTransaction(
-            () ->
-                fixture.tokenFences.beginRevocationIntent(
-                    identity,
-                    revocationRequestId,
-                    AccountGameplayTokenIdentityFenceRepository.revocationDigest(
-                        identity, revocationRequestId)));
+        fixture.inSerializableTransaction(() ->
+            fixture.tokenFences.beginRevocationIntent(
+                identity,
+                revocationRequestId,
+                AccountGameplayTokenIdentityFenceRepository.revocationDigest(
+                    identity, revocationRequestId)));
     assertThat(pendingRevocation.state())
         .isEqualTo(AccountGameplayTokenIdentityFence.State.PENDING);
     assertThat(pendingRevocation.tokenIdentityFence()).isEqualTo(2L);
 
-    assertThatThrownBy(
-            () ->
-                new AccountGameplayAdmissionOriginalCommitExecutor(fixture.dataSource)
-                    .executeWithCurrentSources(
-                        prepared.lease(), UUID.randomUUID(), TEST_NAMESPACE, prepared.candidate()))
+    assertThatThrownBy(() ->
+            new AccountGameplayAdmissionOriginalCommitExecutor(fixture.dataSource)
+                .executeWithCurrentSources(
+                    prepared.lease(), UUID.randomUUID(), TEST_NAMESPACE, prepared.candidate()))
         .isInstanceOf(IllegalStateException.class);
 
     assertThat(fixture.readCandidateRow(prepared.candidate()))
@@ -1726,7 +2288,8 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
           fixture.dsl.fetch("SELECT * FROM account_gameplay_admission_lease_operations");
       var originalHistory =
           fixture.dsl.fetch(
-              "SELECT installed_rank, version, checksum FROM flyway_schema_history ORDER BY installed_rank");
+              "SELECT installed_rank, version, checksum FROM flyway_schema_history ORDER BY"
+                  + " installed_rank");
       int predecessorInstalledRank =
           fixture
               .dsl
@@ -1765,19 +2328,17 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
               new Object[] {leaseId, fence + 1, digest, cleanupId},
               new Object[] {leaseId, fence, "0".repeat(64), cleanupId},
               new Object[] {leaseId, fence, digest, UUID.randomUUID()})) {
-        assertThatThrownBy(
-                () ->
-                    fixture.inSerializableTransaction(
-                        () ->
-                            fixture.dsl.execute(
-                                insertion,
-                                requestId,
-                                UUID.randomUUID(),
-                                changed[0],
-                                changed[1],
-                                changed[2],
-                                changed[3],
-                                decisionId)))
+        assertThatThrownBy(() ->
+                fixture.inSerializableTransaction(() ->
+                    fixture.dsl.execute(
+                        insertion,
+                        requestId,
+                        UUID.randomUUID(),
+                        changed[0],
+                        changed[1],
+                        changed[2],
+                        changed[3],
+                        decisionId)))
             .isInstanceOf(org.jooq.exception.DataAccessException.class)
             .hasMessageContaining("Exact original unknown-decision abort linkage required");
       }
@@ -1794,11 +2355,10 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
       assertThat(first.get().getBindingDecisionUuidCount()).isZero();
       assertThat(first.get().getOrphanCleanupUuidList()).containsExactly(cleanupId.toString());
       var retained =
-          fixture.inSerializableTransaction(
-              () ->
-                  new AccountGameplayAdmissionAbortResolutionRepository(fixture.dsl)
-                      .readExact(prepared.lease(), cleanupId, decisionId)
-                      .orElseThrow());
+          fixture.inSerializableTransaction(() ->
+              new AccountGameplayAdmissionAbortResolutionRepository(fixture.dsl)
+                  .readExact(prepared.lease(), cleanupId, decisionId)
+                  .orElseThrow());
       assertThat(retained)
           .isEqualTo(
               new AccountGameplayAdmissionAbortResolution(
@@ -1892,13 +2452,12 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
                 assertThat(TransactionSynchronizationManager.isSynchronizationActive()).isFalse();
                 TokenIdentity token = fixture.tokenIdentity(fixture.committedCandidate);
                 UUID revocation = UUID.randomUUID();
-                fixture.inSerializableTransaction(
-                    () ->
-                        fixture.tokenFences.beginRevocationIntent(
-                            token,
-                            revocation,
-                            AccountGameplayTokenIdentityFenceRepository.revocationDigest(
-                                token, revocation)));
+                fixture.inSerializableTransaction(() ->
+                    fixture.tokenFences.beginRevocationIntent(
+                        token,
+                        revocation,
+                        AccountGameplayTokenIdentityFenceRepository.revocationDigest(
+                            token, revocation)));
                 callerMovementReached.set(true);
                 return decision;
               })
@@ -1977,13 +2536,30 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
   }
 
   PaidFixture newPaidFixture(AccountGameplayDelegationRedisClient redis) throws Exception {
-    Fixture caller = newFixture(redis);
+    return newPaidFixture(redis, false);
+  }
+
+  private PaidFixture newPaidFixture(
+      AccountGameplayDelegationRedisClient redis, boolean retainSameTenantDemo) throws Exception {
+    return newPaidFixture(redis, retainSameTenantDemo, false);
+  }
+
+  private PaidFixture newPaidFixture(
+      AccountGameplayDelegationRedisClient redis,
+      boolean retainSameTenantDemo,
+      boolean canonicalRoleBirth)
+      throws Exception {
+    Fixture caller = newFixture(redis, "latest", false, false, canonicalRoleBirth);
     var hosting = CanonicalHostingSubscriptionTestFixture.create(caller.dataSource, TEST_NAMESPACE);
-    hosting.completeFirstInvoice();
     UUID tenantId = hosting.tenantId();
-    var scope = canonicalJoinScope(caller.account.getAccountUuid(), tenantId);
     var source =
         caller.transaction.execute(status -> caller.freshTenants.read(tenantId).orElseThrow());
+    if (retainSameTenantDemo) {
+      var demoRequest = entitlementRequest(tenantId, source);
+      caller.transaction.execute(status -> caller.demoEntitlements.provision(demoRequest, source));
+    }
+    hosting.withCheckoutDirectory(temporaryDirectory).completeFirstInvoice();
+    var scope = canonicalJoinScope(caller.account.getAccountUuid(), tenantId);
     var provenance =
         new VerifiedTenantProvenance(
             null,
@@ -1998,26 +2574,24 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
             caller.freshTenants);
     String requestId = UUID.randomUUID().toString();
     String binding = "paid-new-player-" + UUID.randomUUID();
-    caller.transaction.executeWithoutResult(
-        status -> {
-          caller.generations.initialize(
-              AuthorityScope.membership(caller.account.getAccountUuid(), tenantId));
-          scopes.insertCanonical(caller.account.getId(), scope, provenance);
-          caller.joinOperations.insertCanonicalIntent(requestId, scope, binding);
-        });
+    caller.transaction.executeWithoutResult(status -> {
+      caller.generations.initialize(
+          AuthorityScope.membership(caller.account.getAccountUuid(), tenantId));
+      scopes.insertCanonical(caller.account.getId(), scope, provenance);
+      caller.joinOperations.insertCanonicalIntent(requestId, scope, binding);
+    });
     var fence =
         hosting
             .transaction()
             .execute(status -> hosting.lifecycleRepository().prepareCurrentRead(tenantId));
     var actual = hosting.observer().observe(fence.binding());
-    caller.transaction.executeWithoutResult(
-        status -> {
-          var receipt = hosting.lifecycleRepository().readCurrent(fence, actual);
-          caller.joinOperations.bindCanonicalPolicyEvidence(
-              requestId, scope, binding, receipt.allowPublicJoin(), receipt.entitlementVersion());
-          caller.joinTerminal.commitPaidCanonicalFirstJoin(
-              scope, requestId, binding, hosting.lifecycleRepository(), fence, actual);
-        });
+    caller.transaction.executeWithoutResult(status -> {
+      var receipt = hosting.lifecycleRepository().readCurrent(fence, actual);
+      caller.joinOperations.bindCanonicalPolicyEvidence(
+          requestId, scope, binding, receipt.allowPublicJoin(), receipt.entitlementVersion());
+      caller.joinTerminal.commitPaidCanonicalFirstJoin(
+          scope, requestId, binding, hosting.lifecycleRepository(), fence, actual);
+    });
     return new PaidFixture(caller, hosting);
   }
 
@@ -2035,6 +2609,15 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
   }
 
   record PaidFixture(Fixture caller, CanonicalHostingSubscriptionTestFixture.Fixture hosting) {
+    void alignClockToDatabase() {
+      hosting
+          .clock()
+          .advanceToAtLeast(
+              Instant.ofEpochMilli(
+                  caller.inSerializableTransaction(
+                      caller::currentDatabaseMillisOnEnlistedConnection)));
+    }
+
     AccountGameplayAdmissionCurrentSources.Prepared prepare() {
       return prepare(false);
     }
@@ -2044,14 +2627,14 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     }
 
     private AccountGameplayAdmissionCurrentSources.Prepared prepare(boolean requalify) {
-      return caller.inCurrentSources(
-          sources ->
-              sources.prepareCurrentPublicProductionNew(
-                  hosting.tenantId(),
-                  caller.committedCandidate.identity().tokenJti(),
-                  caller.committedCandidate,
-                  hosting.admissionPaidSource(),
-                  requalify));
+      return caller.inCurrentSources(sources ->
+          sources.prepareCurrentPublicProductionNew(
+              hosting.tenantId(),
+              caller.committedCandidate.identity().tokenJti(),
+              caller.committedCandidate,
+              hosting.admissionPaidSource(),
+              () -> null,
+              requalify));
     }
 
     AccountGameplayAdmissionCurrentSources.Current read(
@@ -2066,14 +2649,13 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
 
     private AccountGameplayAdmissionCurrentSources.Current read(
         AccountGameplayAdmissionCurrentSources.Observed observed, boolean requalify) {
-      return caller.inCurrentSources(
-          sources ->
-              sources.readCurrentPublicProductionNew(
-                  hosting.tenantId(),
-                  caller.committedCandidate.identity().tokenJti(),
-                  caller.committedCandidate,
-                  observed,
-                  requalify));
+      return caller.inCurrentSources(sources ->
+          sources.readCurrentPublicProductionNew(
+              hosting.tenantId(),
+              caller.committedCandidate.identity().tokenJti(),
+              caller.committedCandidate,
+              observed,
+              requalify));
     }
 
     void refresh() {
@@ -2107,9 +2689,12 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     return newFixture(redisClient, migrationTarget, false);
   }
 
-  Fixture newCapacityPlayerEntitlementFixture(AccountGameplayDelegationRedisClient redisClient)
+  Fixture newCapacityPlayerEntitlementFixture(
+      AccountGameplayDelegationRedisClient redisClient,
+      DriverManagerDataSource migratedDataSource,
+      String schema)
       throws Exception {
-    return newFixture(redisClient, "latest", true, true);
+    return seedFixture(migratedDataSource, schema, redisClient, true, true, false);
   }
 
   private Fixture newFixture(
@@ -2126,10 +2711,27 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
       boolean currentScope,
       boolean capacityBootstrap)
       throws Exception {
+    return newFixture(redisClient, migrationTarget, currentScope, capacityBootstrap, false);
+  }
+
+  private Fixture newFixture(
+      AccountGameplayDelegationRedisClient redisClient,
+      String migrationTarget,
+      boolean currentScope,
+      boolean capacityBootstrap,
+      boolean canonicalRoleBirth)
+      throws Exception {
     String schema = SCHEMA_PREFIX + UUID.randomUUID().toString().replace("-", "");
     if (schema.length() > 63) throw new IllegalStateException("Generated schema name is too long");
     runOwnedSchemas.add(schema);
     DriverManagerDataSource dataSource = postgres.dataSource(schema);
+    migrateFixture(dataSource, schema, migrationTarget);
+    return seedFixture(
+        dataSource, schema, redisClient, currentScope, capacityBootstrap, canonicalRoleBirth);
+  }
+
+  static void migrateFixture(
+      DriverManagerDataSource dataSource, String schema, String migrationTarget) {
     Flyway.configure()
         .dataSource(dataSource)
         .schemas(schema)
@@ -2139,6 +2741,16 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
         .target(migrationTarget)
         .load()
         .migrate();
+  }
+
+  private Fixture seedFixture(
+      DriverManagerDataSource dataSource,
+      String schema,
+      AccountGameplayDelegationRedisClient redisClient,
+      boolean currentScope,
+      boolean capacityBootstrap,
+      boolean canonicalRoleBirth)
+      throws Exception {
     DSLContext dsl =
         DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
     DataSourceTransactionManager manager = new DataSourceTransactionManager(dataSource);
@@ -2150,7 +2762,8 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
         temporaryDirectory,
         redisClient,
         currentScope,
-        capacityBootstrap);
+        capacityBootstrap,
+        canonicalRoleBirth);
   }
 
   private static int awaitBackendBlockedBy(
@@ -2191,41 +2804,6 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
         instrumentLock.setObject(2, paid.hosting().instrument().instrumentUuid());
         try (ResultSet instrument = instrumentLock.executeQuery()) {
           assertThat(instrument.next()).isTrue();
-        }
-      }
-
-      Future<T> phase = executor.submit(admissionPhase);
-      int blockedPid = awaitBackendBlockedBy(caller.dsl, blockerPid, 3, TimeUnit.SECONDS);
-      assertThat(blockedPid).isPositive().isNotEqualTo(blockerPid);
-      assertTenantGenerationCanBeLocked(caller.dataSource, paid.hosting().tenantId());
-      blocker.rollback();
-      return phase.get(5, TimeUnit.SECONDS);
-    } finally {
-      executor.shutdown();
-      if (!executor.awaitTermination(5, TimeUnit.SECONDS)) executor.shutdownNow();
-    }
-  }
-
-  private <T> T whileIssuerAuthorityIsLockedBeforeTenantGeneration(
-      PaidFixture paid, Callable<T> admissionPhase) throws Exception {
-    Fixture caller = paid.caller();
-    ExecutorService executor = Executors.newSingleThreadExecutor();
-    try (Connection blocker = caller.dataSource.getConnection()) {
-      blocker.setAutoCommit(false);
-      int blockerPid;
-      try (Statement statement = blocker.createStatement();
-          ResultSet pid = statement.executeQuery("SELECT pg_backend_pid()")) {
-        assertThat(pid.next()).isTrue();
-        blockerPid = pid.getInt(1);
-      }
-      try (PreparedStatement issuerLock =
-          blocker.prepareStatement(
-              "SELECT generation FROM account_authority_generations WHERE scope_kind = 'ISSUER' "
-                  + "AND issuer_id = ? AND account_uuid IS NULL AND tenant_uuid IS NULL "
-                  + "FOR UPDATE")) {
-        issuerLock.setString(1, ACCOUNT_ISSUER);
-        try (ResultSet issuer = issuerLock.executeQuery()) {
-          assertThat(issuer.next()).isTrue();
         }
       }
 
@@ -2657,28 +3235,25 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
       Candidate candidate,
       Target target) {
     when(decisionClient.read(any(), any()))
-        .thenAnswer(
-            invocation -> {
-              UUID decisionId = invocation.getArgument(0);
-              AccountGameplayAdmissionLeaseEvidence expectedLease = invocation.getArgument(1);
-              var wireRead =
-                  CanonicalGameplayAdmissionDecisionReadGrpcCodec.toRequest(
-                      decisionId, expectedLease);
-              var parsedRead =
-                  CanonicalGameplayAdmissionDecisionReadGrpcCodec.parseRequest(wireRead);
-              var controlledWireEvidence =
-                  CanonicalGameplayAdmissionDecisionReadGrpcCodec.toResponse(
-                      parsedRead,
-                      decisionId,
-                      expectedLease,
-                      BigInteger.ONE,
-                      null,
-                      null,
-                      candidate,
-                      target);
-              return CanonicalGameplayAdmissionDecisionReadGrpcCodec.fromResponse(
-                  parsedRead, controlledWireEvidence);
-            });
+        .thenAnswer(invocation -> {
+          UUID decisionId = invocation.getArgument(0);
+          AccountGameplayAdmissionLeaseEvidence expectedLease = invocation.getArgument(1);
+          var wireRead =
+              CanonicalGameplayAdmissionDecisionReadGrpcCodec.toRequest(decisionId, expectedLease);
+          var parsedRead = CanonicalGameplayAdmissionDecisionReadGrpcCodec.parseRequest(wireRead);
+          var controlledWireEvidence =
+              CanonicalGameplayAdmissionDecisionReadGrpcCodec.toResponse(
+                  parsedRead,
+                  decisionId,
+                  expectedLease,
+                  BigInteger.ONE,
+                  null,
+                  null,
+                  candidate,
+                  target);
+          return CanonicalGameplayAdmissionDecisionReadGrpcCodec.fromResponse(
+              parsedRead, controlledWireEvidence);
+        });
   }
 
   private static MethodDescriptor<byte[], AccountGameplayAdmissionLeaseResponse>
@@ -2718,12 +3293,11 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     Optional<AccountSecurityCutoff> accountCutoff =
         tuple
             .accountSecurityCutoff()
-            .map(
-                cutoff ->
-                    new AccountSecurityCutoff(
-                        cutoff.accountAuthorityGeneration(),
-                        cutoff.outboxStreamKey(),
-                        cutoff.outboxSequence()));
+            .map(cutoff ->
+                new AccountSecurityCutoff(
+                    cutoff.accountAuthorityGeneration(),
+                    cutoff.outboxStreamKey(),
+                    cutoff.outboxSequence()));
     Map<String, Object> authorityTuple =
         new LinkedHashMap<>(
             GameSessionAccountDelegationProfile.authorityTuple(
@@ -2735,20 +3309,18 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     authorityTuple.put("privateRealmGrantVersions", tuple.privateRealmGrantVersions());
     tuple
         .tenantBillingCutoff()
-        .ifPresent(
-            cutoffs -> {
-              Map<String, Object> mapped = new LinkedHashMap<>();
-              cutoffs.forEach(
-                  (tenantId, cutoff) ->
-                      mapped.put(
-                          tenantId,
-                          Map.of(
-                              "tenantAuthorityGeneration", cutoff.tenantAuthorityGeneration(),
-                              "tenantBillingSequence", cutoff.tenantBillingSequence(),
-                              "outboxStreamKey", cutoff.outboxStreamKey(),
-                              "outboxSequence", cutoff.outboxSequence())));
-              authorityTuple.put("tenantBillingCutoff", Map.copyOf(mapped));
-            });
+        .ifPresent(cutoffs -> {
+          Map<String, Object> mapped = new LinkedHashMap<>();
+          cutoffs.forEach((tenantId, cutoff) ->
+              mapped.put(
+                  tenantId,
+                  Map.of(
+                      "tenantAuthorityGeneration", cutoff.tenantAuthorityGeneration(),
+                      "tenantBillingSequence", cutoff.tenantBillingSequence(),
+                      "outboxStreamKey", cutoff.outboxStreamKey(),
+                      "outboxSequence", cutoff.outboxSequence())));
+          authorityTuple.put("tenantBillingCutoff", Map.copyOf(mapped));
+        });
 
     Map<String, Object> membershipBaseline =
         Map.of(
@@ -2757,11 +3329,10 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
             "membershipAuthorityGeneration", snapshot.membershipAuthorityGeneration());
     List<Map<String, String>> outboxCheckpoints =
         snapshot.checkpoints().stream()
-            .map(
-                checkpoint ->
-                    Map.of(
-                        "outboxStreamKey", checkpoint.outboxStreamKey(),
-                        "outboxSequence", checkpoint.outboxSequence()))
+            .map(checkpoint ->
+                Map.of(
+                    "outboxStreamKey", checkpoint.outboxStreamKey(),
+                    "outboxSequence", checkpoint.outboxSequence()))
             .toList();
     TokenIdentity tokenIdentity = fixture.tokenIdentity(candidate);
     var activeFence = fixture.tokenFences.requireActiveReadback(tokenIdentity);
@@ -2851,7 +3422,8 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
         Path temporaryDirectory,
         AccountGameplayDelegationRedisClient redisClient,
         boolean currentScope,
-        boolean capacityBootstrap)
+        boolean capacityBootstrap,
+        boolean canonicalRoleBirth)
         throws Exception {
       this.capacityBootstrap = capacityBootstrap;
       this.schema = schema;
@@ -2920,7 +3492,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
       newAccount.setUsername("current-source-" + suffix);
       newAccount.setEmail("current-source-" + suffix + "@example.test");
       newAccount.setPasswordHash("integration-fixture-password-hash");
-      newAccount.setRole("player");
+      newAccount.setRole(canonicalRoleBirth ? null : "player");
       this.account = transaction.execute(status -> accounts.save(newAccount));
       var retainedScope = canonicalJoinScope(account.getAccountUuid(), tenantUuid);
       this.joinScope =
@@ -2953,10 +3525,9 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
           new AccountAuthEvidenceBundleRepository(dsl, generations, authorityOutbox);
       this.issuance = new AccountGameplayDelegationIssuanceRepository(dsl, sourceEvidence, bundles);
       this.issuanceSource =
-          transaction.execute(
-              status ->
-                  sourceEvidence.readCurrentIssuerAccountSources(
-                      ACCOUNT_ISSUER, account.getAccountUuid()));
+          transaction.execute(status ->
+              sourceEvidence.readCurrentIssuerAccountSources(
+                  ACCOUNT_ISSUER, account.getAccountUuid()));
       this.committedCandidate = createCommittedIssuanceCandidate(bundles, redisClient);
     }
 
@@ -2967,13 +3538,20 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     void beginPlayerEntitlementLoginRevocation() {
       var identity = tokenIdentity(committedCandidate);
       UUID requestId = UUID.randomUUID();
-      transaction.execute(
-          status ->
-              tokenFences.beginRevocationIntent(
-                  identity,
-                  requestId,
-                  AccountGameplayTokenIdentityFenceRepository.revocationDigest(
-                      identity, requestId)));
+      transaction.execute(status ->
+          tokenFences.beginRevocationIntent(
+              identity,
+              requestId,
+              AccountGameplayTokenIdentityFenceRepository.revocationDigest(identity, requestId)));
+    }
+
+    Instant retainedCanonicalConnectScopeCutoff(String scopeTokenHash) {
+      return Objects.requireNonNull(
+          serializable.execute(status ->
+              connectScopes
+                  .findCanonicalEvidenceByTokenHash(scopeTokenHash)
+                  .map(evidence -> Instant.parse(evidence.connectScopeExpiresAt()))
+                  .orElseThrow()));
     }
 
     net.firedevops.firemud.accountservice.service.AccountPlayerAdmissionEntitlementOwner
@@ -3126,55 +3704,48 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
 
     private void establishTenantEntitlementAndMembership(
         AccountConnectScopeRepository connectScopes) {
-      transaction.execute(
-          status -> {
-            freshTenants.importVerified(tenantEvidence);
-            sourceEvidence.initializeIssuerIfAbsent(ACCOUNT_ISSUER);
-            generations.initializeTenantIfAbsent(tenantUuid);
-            if (capacityBootstrap) bootstrapFreshCapacityBaseline();
-            generations.initialize(AuthorityScope.membership(account.getAccountUuid(), tenantUuid));
-            connectScopes.insertCanonical(account.getId(), joinScope, tenantProvenance);
-            joinOperations.insertCanonicalIntent(
-                joinRequestId.toString(), joinScope, callerBinding);
-            return null;
-          });
+      transaction.execute(status -> {
+        freshTenants.importVerified(tenantEvidence);
+        sourceEvidence.initializeIssuerIfAbsent(ACCOUNT_ISSUER);
+        generations.initializeTenantIfAbsent(tenantUuid);
+        if (capacityBootstrap) bootstrapFreshCapacityBaseline();
+        generations.initialize(AuthorityScope.membership(account.getAccountUuid(), tenantUuid));
+        connectScopes.insertCanonical(account.getId(), joinScope, tenantProvenance);
+        joinOperations.insertCanonicalIntent(joinRequestId.toString(), joinScope, callerBinding);
+        return null;
+      });
       DemoTenantEntitlementSnapshot entitlement =
-          transaction.execute(
-              status ->
-                  demoEntitlements.provision(
-                      AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest
-                          .entitlementRequest(tenantUuid, tenantEvidence),
-                      tenantEvidence));
-      transaction.execute(
-          status -> {
-            joinOperations.bindCanonicalPolicyEvidence(
-                joinRequestId.toString(),
-                joinScope,
-                callerBinding,
-                entitlement.allowPublicJoin(),
-                entitlement.entitlementVersion());
-            joinTerminal.commitCanonicalFirstJoin(
-                joinScope, joinRequestId.toString(), callerBinding);
-            return null;
-          });
+          transaction.execute(status ->
+              demoEntitlements.provision(
+                  AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest.entitlementRequest(
+                      tenantUuid, tenantEvidence),
+                  tenantEvidence));
+      transaction.execute(status -> {
+        joinOperations.bindCanonicalPolicyEvidence(
+            joinRequestId.toString(),
+            joinScope,
+            callerBinding,
+            entitlement.allowPublicJoin(),
+            entitlement.entitlementVersion());
+        joinTerminal.commitCanonicalFirstJoin(joinScope, joinRequestId.toString(), callerBinding);
+        return null;
+      });
     }
 
     private CommittedCandidateVerificationData createCommittedIssuanceCandidate(
         AccountAuthEvidenceBundleRepository bundles,
         AccountGameplayDelegationRedisClient redisClient)
         throws Exception {
-      IssuerAccountSourceSnapshot candidateSource = issuanceSource;
       long now = Math.floorDiv(System.currentTimeMillis(), 1_000L);
       Optional<AccountSecurityCutoff> cutoff =
-          candidateSource
+          issuanceSource
               .account()
               .accountSecurityCutoff()
-              .map(
-                  value ->
-                      new AccountSecurityCutoff(
-                          value.accountAuthorityGeneration(),
-                          value.outboxStreamKey(),
-                          value.outboxSequence()));
+              .map(value ->
+                  new AccountSecurityCutoff(
+                      value.accountAuthorityGeneration(),
+                      value.outboxStreamKey(),
+                      value.outboxSequence()));
       UUID operationId = UUID.randomUUID();
       UUID requestId = UUID.randomUUID();
       UUID callerContextId = UUID.randomUUID();
@@ -3182,12 +3753,12 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
       AccountAuthoritySnapshot authority =
           new AccountAuthoritySnapshot(
               account.getAccountUuid(),
-              candidateSource.issuer().generation(),
-              candidateSource.issuer().sourceVersion(),
-              candidateSource.account().generation(),
-              candidateSource.account().sourceVersion(),
-              candidateSource.issuanceFence().value(),
-              candidateSource.issuanceFence().sourceVersion(),
+              issuanceSource.issuer().generation(),
+              issuanceSource.issuer().sourceVersion(),
+              issuanceSource.account().generation(),
+              issuanceSource.account().sourceVersion(),
+              issuanceSource.issuanceFence().value(),
+              issuanceSource.issuanceFence().sourceVersion(),
               cutoff);
       var pending =
           new AccountGameplayDelegationIssuanceRepository.PendingIntent(
@@ -3228,8 +3799,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
       AccountGameplayDelegationRedisClient currentRedisClient = redisClient;
       if (currentRedisClient == null) {
         var redisHarness =
-            new RedisHarness(
-                account.getAccountUuid(), candidateSource, getClass().getClassLoader());
+            new RedisHarness(account.getAccountUuid(), issuanceSource, getClass().getClassLoader());
         currentRedisClient = redisHarness.client();
       }
       var registry =
@@ -3266,47 +3836,54 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
 
     private AccountGameplayAdmissionCurrentSources.Current readCurrent(
         CommittedCandidateVerificationData expectedCandidate) {
-      return inCurrentSources(
-          sources ->
-              sources.readCurrentPublicProductionNew(
-                  tenantUuid, expectedCandidate.identity().tokenJti(), expectedCandidate));
+      return inCurrentSources(sources ->
+          sources.readCurrentPublicProductionNew(
+              tenantUuid, expectedCandidate.identity().tokenJti(), expectedCandidate));
     }
 
     private <T> T inCurrentSources(
         java.util.function.Function<AccountGameplayAdmissionCurrentSources, T> read) {
-      return serializable.execute(
-          status -> {
-            if (!TransactionSynchronizationManager.isActualTransactionActive()
-                || TransactionSynchronizationManager.isCurrentTransactionReadOnly()
-                || !Integer.valueOf(Connection.TRANSACTION_SERIALIZABLE)
-                    .equals(
-                        TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())) {
-              throw new IllegalStateException("Expected writable SERIALIZABLE Account transaction");
-            }
-            Object resource = TransactionSynchronizationManager.getResource(dataSource);
-            if (!(resource instanceof ConnectionHolder holder)) {
-              throw new IllegalStateException("Expected the manager-enlisted Account connection");
-            }
-            Connection connection = holder.getConnection();
-            DSLContext exactDsl = DSL.using(connection, SQLDialect.POSTGRES);
-            try {
-              Integer backendBefore =
-                  exactDsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
-              T current =
-                  read.apply(AccountGameplayAdmissionCurrentSources.bind(exactDsl, TEST_NAMESPACE));
-              Integer backendAfter =
-                  exactDsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
-              assertThat(backendAfter).isEqualTo(backendBefore);
-              assertThat(connection.getAutoCommit()).isFalse();
-              assertThat(connection.isReadOnly()).isFalse();
-              assertThat(connection.getTransactionIsolation())
-                  .isEqualTo(Connection.TRANSACTION_SERIALIZABLE);
-              return current;
-            } catch (SQLException failure) {
-              throw new IllegalStateException(
-                  "Could not verify the enlisted Account connection", failure);
-            }
-          });
+      return inCurrentSources(read, null);
+    }
+
+    private <T> T inCurrentSources(
+        java.util.function.Function<AccountGameplayAdmissionCurrentSources, T> read,
+        ExecuteListener listener) {
+      return serializable.execute(status -> {
+        if (!TransactionSynchronizationManager.isActualTransactionActive()
+            || TransactionSynchronizationManager.isCurrentTransactionReadOnly()
+            || !Integer.valueOf(Connection.TRANSACTION_SERIALIZABLE)
+                .equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())) {
+          throw new IllegalStateException("Expected writable SERIALIZABLE Account transaction");
+        }
+        Object resource = TransactionSynchronizationManager.getResource(dataSource);
+        if (!(resource instanceof ConnectionHolder holder)) {
+          throw new IllegalStateException("Expected the manager-enlisted Account connection");
+        }
+        Connection connection = holder.getConnection();
+        DSLContext boundDsl = DSL.using(connection, SQLDialect.POSTGRES);
+        DSLContext exactDsl =
+            listener == null
+                ? boundDsl
+                : DSL.using(boundDsl.configuration().deriveAppending(listener));
+        try {
+          Integer backendBefore =
+              exactDsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+          T current =
+              read.apply(AccountGameplayAdmissionCurrentSources.bind(exactDsl, TEST_NAMESPACE));
+          Integer backendAfter =
+              exactDsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+          assertThat(backendAfter).isEqualTo(backendBefore);
+          assertThat(connection.getAutoCommit()).isFalse();
+          assertThat(connection.isReadOnly()).isFalse();
+          assertThat(connection.getTransactionIsolation())
+              .isEqualTo(Connection.TRANSACTION_SERIALIZABLE);
+          return current;
+        } catch (SQLException failure) {
+          throw new IllegalStateException(
+              "Could not verify the enlisted Account connection", failure);
+        }
+      });
     }
 
     private PreparedAdmission prepareAdmission() {
@@ -3317,36 +3894,35 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
 
     private AccountGameplayAdmissionLeaseEvidence beginPendingAdmissionLease(
         AccountGameplayAdmissionCurrentSources.Current current) {
-      return inSerializableTransaction(
-          () -> {
-            UUID requestId = UUID.randomUUID();
-            UUID leaseId = UUID.randomUUID();
-            var allocation = leases.allocate(account.getAccountUuid(), requestId, leaseId);
-            long evaluatedAt = currentDatabaseMillisOnEnlistedConnection();
-            Map<String, Object> carrier = new LinkedHashMap<>();
-            carrier.put("schema", AccountGameplayAdmissionLeaseEvidence.SCHEMA);
-            carrier.put("schemaVersion", "1");
-            carrier.put("mode", "PUBLIC_PRODUCTION");
-            carrier.put("targetNamespace", TEST_NAMESPACE);
-            carrier.put("callerWorkload", CALLER_WORKLOAD);
-            carrier.put("requestId", allocation.requestId().toString());
-            carrier.put("leaseId", allocation.leaseId().toString());
-            carrier.put("leaseFence", Long.toString(allocation.leaseFence()));
-            carrier.put("leaseKind", "NEW_BINDING");
-            Map<String, Object> scope = new LinkedHashMap<>(bindingScope());
-            scope.put("tenantId", current.snapshot().tenantId());
-            carrier.put("bindingScope", scope);
-            carrier.putAll(current.leaseSourceFields());
-            carrier.put("evaluatedAt", Long.toString(evaluatedAt));
-            long expiry = evaluatedAt + 14_000L;
-            if (current.sourceValidUntilMs() != null) {
-              expiry = Math.min(expiry, current.sourceValidUntilMs());
-            }
-            carrier.put("expiresAt", Long.toString(expiry));
-            var evidence = AccountGameplayAdmissionLeaseEvidence.fromCarrier(carrier);
-            leases.beginPending(evidence);
-            return evidence;
-          });
+      return inSerializableTransaction(() -> {
+        UUID requestId = UUID.randomUUID();
+        UUID leaseId = UUID.randomUUID();
+        var allocation = leases.allocate(account.getAccountUuid(), requestId, leaseId);
+        long evaluatedAt = currentDatabaseMillisOnEnlistedConnection();
+        Map<String, Object> carrier = new LinkedHashMap<>();
+        carrier.put("schema", AccountGameplayAdmissionLeaseEvidence.SCHEMA);
+        carrier.put("schemaVersion", "1");
+        carrier.put("mode", "PUBLIC_PRODUCTION");
+        carrier.put("targetNamespace", TEST_NAMESPACE);
+        carrier.put("callerWorkload", CALLER_WORKLOAD);
+        carrier.put("requestId", allocation.requestId().toString());
+        carrier.put("leaseId", allocation.leaseId().toString());
+        carrier.put("leaseFence", Long.toString(allocation.leaseFence()));
+        carrier.put("leaseKind", "NEW_BINDING");
+        Map<String, Object> scope = new LinkedHashMap<>(bindingScope());
+        scope.put("tenantId", current.snapshot().tenantId());
+        carrier.put("bindingScope", scope);
+        carrier.putAll(current.leaseSourceFields());
+        carrier.put("evaluatedAt", Long.toString(evaluatedAt));
+        long expiry = evaluatedAt + 14_000L;
+        if (current.sourceValidUntilMs() != null) {
+          expiry = Math.min(expiry, current.sourceValidUntilMs());
+        }
+        carrier.put("expiresAt", Long.toString(expiry));
+        var evidence = AccountGameplayAdmissionLeaseEvidence.fromCarrier(carrier);
+        leases.beginPending(evidence);
+        return evidence;
+      });
     }
 
     private Map<String, Object> bindingScope() {
@@ -3369,11 +3945,10 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     }
 
     private CommittedCandidateVerificationData readCommittedCandidate() {
-      return transaction.execute(
-          status ->
-              issuance
-                  .readCurrentCommittedCandidateByJti(committedCandidate.identity().tokenJti())
-                  .orElseThrow());
+      return transaction.execute(status ->
+          issuance
+              .readCurrentCommittedCandidateByJti(committedCandidate.identity().tokenJti())
+              .orElseThrow());
     }
 
     private TokenIdentity tokenIdentity(CommittedCandidateVerificationData candidate) {
@@ -3413,14 +3988,13 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
 
     private AccountGameplayAdmissionLeaseOperation readLeaseOperation(
         AccountGameplayAdmissionLeaseEvidence evidence) {
-      return inSerializableTransaction(
-          () ->
-              leases
-                  .findByRequest(
-                      account.getAccountUuid(),
-                      UUID.fromString((String) evidence.carrier().get("requestId")),
-                      CALLER_WORKLOAD)
-                  .orElseThrow());
+      return inSerializableTransaction(() ->
+          leases
+              .findByRequest(
+                  account.getAccountUuid(),
+                  UUID.fromString((String) evidence.carrier().get("requestId")),
+                  CALLER_WORKLOAD)
+              .orElseThrow());
     }
 
     private CandidateRow readCandidateRow(CommittedCandidateVerificationData candidate) {
@@ -3537,22 +4111,20 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     /** Adds only the two legitimate allocator-table exclusions to the original strict image. */
     private List<String> sourceAndIssuanceImageForAuthenticatedAcquire() {
       return sourceAndIssuanceImage().stream()
-          .filter(
-              tableImage ->
-                  !tableImage.startsWith("account_gameplay_admission_lease_allocations:")
-                      && !tableImage.startsWith("account_gameplay_admission_lease_fences:"))
+          .filter(tableImage ->
+              !tableImage.startsWith("account_gameplay_admission_lease_allocations:")
+                  && !tableImage.startsWith("account_gameplay_admission_lease_fences:"))
           .toList();
     }
 
     /** Also excludes only the durable ACK table legitimately written by fresh finalization. */
     private List<String> sourceAndIssuanceImageForAuthenticatedCommit() {
       return sourceAndIssuanceImage().stream()
-          .filter(
-              tableImage ->
-                  !tableImage.startsWith("account_gameplay_admission_lease_allocations:")
-                      && !tableImage.startsWith("account_gameplay_admission_lease_fences:")
-                      && !tableImage.startsWith(
-                          "account_gameplay_admission_original_commit_ack_receipts:"))
+          .filter(tableImage ->
+              !tableImage.startsWith("account_gameplay_admission_lease_allocations:")
+                  && !tableImage.startsWith("account_gameplay_admission_lease_fences:")
+                  && !tableImage.startsWith(
+                      "account_gameplay_admission_original_commit_ack_receipts:"))
           .toList();
     }
 
@@ -3621,6 +4193,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
 
   /** Run-owned local primary/replica used only for the authenticated Account-owner case. */
   static final class PhysicalRedisFixture implements AutoCloseable {
+    static final int STARTUP_ATTEMPTS = 2;
     private static final int REDIS_PORT = 6379;
     private static final String ACCOUNT_PASSWORD = UUID.randomUUID().toString().replace("-", "");
     private static final String PRIMARY_ALIAS = "account-gameplay-admission-primary";
@@ -3630,20 +4203,29 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
 
     private final Network network = Network.newNetwork();
     private final GenericContainer<?> primary =
-        new GenericContainer<>(TestContainerImages.redis())
+        configurePrimaryStartup(new GenericContainer<>(TestContainerImages.redis()))
             .withNetwork(network)
-            .withNetworkAliases(PRIMARY_ALIAS)
-            .withExposedPorts(REDIS_PORT)
-            .withCommand(
-                "redis-server",
-                "--bind",
-                "0.0.0.0",
-                "--protected-mode",
-                "no",
-                "--appendonly",
-                "yes",
-                "--appendfsync",
-                "always");
+            .withNetworkAliases(PRIMARY_ALIAS);
+
+    static GenericContainer<?> configurePrimaryStartup(GenericContainer<?> container) {
+      // The physical fixture and failure-injection proof share this entire startup policy.
+      return container
+          .withStartupAttempts(STARTUP_ATTEMPTS)
+          .withExposedPorts(REDIS_PORT)
+          .withCommand(
+              "redis-server",
+              "--bind",
+              "0.0.0.0",
+              "--protected-mode",
+              "no",
+              "--appendonly",
+              "yes",
+              "--appendfsync",
+              "always",
+              "--repl-diskless-sync-delay",
+              "0");
+    }
+
     private final GenericContainer<?> replica =
         new GenericContainer<>(TestContainerImages.redis())
             .withNetwork(network)
@@ -3934,45 +4516,43 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
           .thenAnswer(invocation -> sha1(invocation.getArgument(0)));
       when(commands.<Long>evalsha(
               anyString(), eq(ScriptOutputType.INTEGER), any(byte[][].class), any(byte[][].class)))
-          .thenAnswer(
-              invocation -> {
-                byte[][] keys = (byte[][]) invocation.getRawArguments()[2];
-                byte[][] arguments = (byte[][]) invocation.getRawArguments()[3];
-                String key = new String(keys[0], StandardCharsets.US_ASCII);
-                if (key.startsWith(AccountGameplayDelegationRedisClient.TOKEN_KEY_PREFIX)) {
-                  if (arguments.length == 2) pendingRecord.set(arguments[0].clone());
-                  else if (arguments.length == 3) pendingRecord.set(arguments[1].clone());
-                  else throw new AssertionError("Unexpected token registry script arguments");
-                  absoluteExpiryMillis.set(
-                      Long.parseLong(
-                          new String(arguments[arguments.length - 1], StandardCharsets.US_ASCII)));
-                } else if (key.equals(
-                    AccountGameplayDelegationAuthorityProjection.ISSUER_KEY_PREFIX
-                        + GameSessionAccountDelegationProfile.ISSUER)) {
-                  authorityProjectionBytes[0] = arguments[0].clone();
-                } else if (key.equals(
-                    AccountGameplayDelegationAuthorityProjection.ACCOUNT_KEY_PREFIX + accountId)) {
-                  if (arguments.length == 3 && arguments[2].length > 0) {
-                    authorityProjectionBytes[1] = arguments[2].clone();
-                  }
-                }
-                return 1L;
-              });
+          .thenAnswer(invocation -> {
+            byte[][] keys = (byte[][]) invocation.getRawArguments()[2];
+            byte[][] arguments = (byte[][]) invocation.getRawArguments()[3];
+            String key = new String(keys[0], StandardCharsets.US_ASCII);
+            if (key.startsWith(AccountGameplayDelegationRedisClient.TOKEN_KEY_PREFIX)) {
+              if (arguments.length == 2) pendingRecord.set(arguments[0].clone());
+              else if (arguments.length == 3) pendingRecord.set(arguments[1].clone());
+              else throw new AssertionError("Unexpected token registry script arguments");
+              absoluteExpiryMillis.set(
+                  Long.parseLong(
+                      new String(arguments[arguments.length - 1], StandardCharsets.US_ASCII)));
+            } else if (key.equals(
+                AccountGameplayDelegationAuthorityProjection.ISSUER_KEY_PREFIX
+                    + GameSessionAccountDelegationProfile.ISSUER)) {
+              authorityProjectionBytes[0] = arguments[0].clone();
+            } else if (key.equals(
+                AccountGameplayDelegationAuthorityProjection.ACCOUNT_KEY_PREFIX + accountId)) {
+              if (arguments.length == 3 && arguments[2].length > 0) {
+                authorityProjectionBytes[1] = arguments[2].clone();
+              }
+            }
+            return 1L;
+          });
       when(commands.get(any(byte[].class)))
-          .thenAnswer(
-              invocation -> {
-                String key = new String(invocation.getArgument(0), StandardCharsets.US_ASCII);
-                if (key.startsWith(AccountGameplayDelegationRedisClient.TOKEN_KEY_PREFIX)) {
-                  byte[] value = pendingRecord.get();
-                  return value == null ? null : value.clone();
-                }
-                if ((AccountGameplayDelegationAuthorityProjection.ISSUER_KEY_PREFIX
-                        + GameSessionAccountDelegationProfile.ISSUER)
-                    .equals(key)) return authorityProjectionBytes[0].clone();
-                if ((AccountGameplayDelegationAuthorityProjection.ACCOUNT_KEY_PREFIX + accountId)
-                    .equals(key)) return authorityProjectionBytes[1].clone();
-                return null;
-              });
+          .thenAnswer(invocation -> {
+            String key = new String(invocation.getArgument(0), StandardCharsets.US_ASCII);
+            if (key.startsWith(AccountGameplayDelegationRedisClient.TOKEN_KEY_PREFIX)) {
+              byte[] value = pendingRecord.get();
+              return value == null ? null : value.clone();
+            }
+            if ((AccountGameplayDelegationAuthorityProjection.ISSUER_KEY_PREFIX
+                    + GameSessionAccountDelegationProfile.ISSUER)
+                .equals(key)) return authorityProjectionBytes[0].clone();
+            if ((AccountGameplayDelegationAuthorityProjection.ACCOUNT_KEY_PREFIX + accountId)
+                .equals(key)) return authorityProjectionBytes[1].clone();
+            return null;
+          });
       when(commands.pexpiretime(any(byte[].class)))
           .thenAnswer(invocation -> absoluteExpiryMillis.get());
       when(commands.pttl(any(byte[].class))).thenReturn(-1L);

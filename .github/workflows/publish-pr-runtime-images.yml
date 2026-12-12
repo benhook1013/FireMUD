@@ -25,7 +25,7 @@ jobs:
       artifact_name: ${{ steps.resolve.outputs.artifact_name }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -68,12 +68,17 @@ jobs:
               return ref.split("/").every(part => part && part !== "." && part !== ".." &&
                 !part.startsWith(".") && !part.endsWith(".lock"));
             }
-            const titlePattern = /^Build Runtime Images secure-pr-artifact pr-([1-9][0-9]*) base-([0-9a-f]{40}) head-([0-9a-f]{40}) merge-([0-9a-f]{40}) mode-required$/;
+            const titlePattern = /^Build Runtime Images pr-([1-9][0-9]*) base-([0-9a-f]{40}) head-([0-9a-f]{40}) merge-([0-9a-f]{40}) mode-required$/;
             const deadline = Date.now() + 120000;
             for (;;) {
               const { data: run } = await github.rest.actions.getWorkflowRun({
                 ...context.repo, run_id: sourceId,
               });
+              // A metadata-only edit completes its own run with no images to publish.
+              if (callback && typeof run.display_title === "string" && run.display_title.endsWith(" mode-metadata")) {
+                core.notice("Metadata-only source run; no runtime images to publish.");
+                return;
+              }
               const title = typeof run.display_title === "string" && run.display_title.match(titlePattern);
               if (run.id !== sourceId || run.workflow_id !== workflow.id ||
                   !isTrustedWorkflowPath(run.path) || !title ||
@@ -107,9 +112,29 @@ jobs:
                   core.notice("CI passed under the canonical PLAY transition exception; no runtime images are eligible for publication.");
                   return;
                 }
+                // Publish only the archive this run exported for its titled merge.
+                // Docs-only PRs, skipped refreshes and runs that built a recomputed
+                // merge export none; a failed lookup throws rather than skipping.
+                const artifactName = `pr-runtime-images-pr-merge-${title[4]}`;
+                const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+                  ...context.repo, run_id: sourceId, name: artifactName, per_page: 100,
+                });
+                const exact = artifacts.filter(artifact => artifact.name === artifactName);
+                if (exact.length > 0 && exact.every(artifact => artifact.expired)) {
+                  throw new Error(`${artifactName} has expired; publish from a fresh source run (or follow the partial-set manual hold if tags exist).`);
+                }
+                if (exact.length === 0) {
+                  // An upload that succeeded but left no archive means it was deleted.
+                  if (jobs.some(job => (job.steps ?? []).some(step => step.name === "Upload preview image artifact" &&
+                      step.conclusion === "success"))) {
+                    throw new Error(`${artifactName} was uploaded but is gone; publish from a fresh source run (or follow the partial-set manual hold if tags exist).`);
+                  }
+                  core.notice(`Source run exported no ${artifactName} archive; nothing to publish.`);
+                  return;
+                }
                 core.setOutput("source", JSON.stringify(run));
                 core.setOutput("title", run.display_title);
-                core.setOutput("artifact_name", `pr-runtime-images-pr-merge-${title[4]}`);
+                core.setOutput("artifact_name", artifactName);
                 break;
               }
               if (callback || !["queued", "in_progress", "waiting", "pending", "requested"].includes(run.status) ||
@@ -134,7 +159,7 @@ jobs:
       packages: write
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -215,7 +240,7 @@ jobs:
           SHA_PATTERN = r"[0-9a-f]{40}"
           SOURCE_WORKFLOW_PATH = ".github/workflows/runtime-images.yml"
           TITLE_PATTERN = re.compile(
-              rf"^Build Runtime Images secure-pr-artifact "
+              rf"^Build Runtime Images "
               rf"pr-([1-9][0-9]*) base-({SHA_PATTERN}) head-({SHA_PATTERN}) "
               rf"merge-({SHA_PATTERN}) mode-required$"
           )
@@ -491,7 +516,7 @@ jobs:
           gzip -dc "$PR_RUNTIME_ARTIFACT_DIR/pr-runtime-images.tar.gz" | docker load
 
       - name: Login to GHCR
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -621,6 +646,12 @@ jobs:
               missing_services+=("$service")
             fi
           done
+          # Tags are write-once and provenance is tag-level: a set another build of
+          # this merge already completed is final, even with different image IDs.
+          if ((${#missing_services[@]} == 0)); then
+            echo "Every ${IMAGE_TAG} tag is already published; nothing to do."
+            exit 0
+          fi
           for service in "${existing_services[@]}"; do
             verify_existing_target "$service"
           done
@@ -675,6 +706,8 @@ jobs:
                     # shellcheck disable=SC2016 # Backticks are literal Markdown delimiters.
                     printf -- '- `%s`\n' "${unpublished_services[@]}"
                   fi
+                  echo
+                  echo "Manual hold: re-run this publisher while the source artifact exists, or delete the partial pr-merge tags or push a new PR head. A rebuild cannot match the published image IDs."
                 } >> "$GITHUB_STEP_SUMMARY"
                 exit 1
               fi

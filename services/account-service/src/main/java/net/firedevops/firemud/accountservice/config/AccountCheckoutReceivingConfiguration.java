@@ -15,6 +15,7 @@ import net.firedevops.firemud.accountservice.controller.AccountHostingFirstInvoi
 import net.firedevops.firemud.accountservice.controller.AccountHostingFirstInvoiceWebhookController;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidenceRepository;
+import net.firedevops.firemud.accountservice.repository.AccountCredentialAdmissionReservationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingPlanCatalog;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecyclePolicy;
@@ -26,6 +27,7 @@ import net.firedevops.firemud.accountservice.repository.AccountSubscriptionInten
 import net.firedevops.firemud.accountservice.repository.StripeEventInboxRepository;
 import net.firedevops.firemud.accountservice.security.AccountCheckoutHttpAuthInterceptor;
 import net.firedevops.firemud.accountservice.service.AccountHostingSubscriptionLifecycleService;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAdmissionCoordinator;
 import net.firedevops.firemud.accountservice.service.impl.AccountControlUiAuthenticationGrpcService;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService;
@@ -61,6 +63,8 @@ import org.springframework.core.env.Environment;
 import org.springframework.core.env.Profiles;
 import org.springframework.grpc.server.GlobalServerInterceptor;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
+import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
 /**
  * Real registered receiving under explicitly isolated inputs only. No provider, policy, key,
@@ -87,18 +91,25 @@ public class AccountCheckoutReceivingConfiguration {
     if (environment.acceptsProfiles(Profiles.of("prod", "production"))) {
       throw new IllegalArgumentException("Checkout receiving is restricted to isolated inputs");
     }
-    return new AccountCheckoutReceivingProperties(
-        environment.getRequiredProperty("firemud.grpc.workload-namespace"),
-        Path.of(
-            environment.getRequiredProperty(
-                "firemud.account.checkout-receiving.private-signer-root")),
-        Path.of(
-            environment.getRequiredProperty(
-                "firemud.account.checkout-receiving.public-signer-root")),
-        Path.of(
-            environment.getRequiredProperty(
-                "firemud.account.checkout-receiving.control-ui-keyring-root")),
-        environment.getProperty("firemud.auth.session-safety-margin-ms", Long.class, 300_000L));
+    var properties =
+        new AccountCheckoutReceivingProperties(
+            environment.getRequiredProperty("firemud.grpc.workload-namespace"),
+            Path.of(
+                environment.getRequiredProperty(
+                    "firemud.account.checkout-receiving.private-signer-root")),
+            Path.of(
+                environment.getRequiredProperty(
+                    "firemud.account.checkout-receiving.public-signer-root")),
+            Path.of(
+                environment.getRequiredProperty(
+                    "firemud.account.checkout-receiving.control-ui-keyring-root")),
+            environment.getProperty("firemud.auth.session-safety-margin-ms", Long.class, 300_000L));
+    String gameplayKeyring =
+        environment.getProperty("firemud.account.response-envelope.keyring-path", "");
+    if (!gameplayKeyring.isBlank()) {
+      properties.requireSeparateGameplayKeyring(Path.of(gameplayKeyring));
+    }
+    return properties;
   }
 
   @Bean
@@ -200,12 +211,25 @@ public class AccountCheckoutReceivingConfiguration {
       AccountControlUiActorService actors,
       @Qualifier("transactionManager") PlatformTransactionManager transactions,
       AccountCheckoutReceivingProperties properties,
+      DSLContext dsl,
       org.springframework.beans.factory.ObjectProvider<
               net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService>
           credentialAbuse) {
+    var abuseControl = credentialAbuse.getIfAvailable();
+    if (abuseControl != null) {
+      primary.warmGuardedPrimaryCredentialVerification();
+    }
+    var custody =
+        abuseControl == null
+            ? null
+            : new AccountCredentialAdmissionCoordinator(
+                abuseControl,
+                new AccountCredentialAdmissionReservationRepository(dsl),
+                abuseControl::settleRetainedFailure,
+                transactions);
     return new AccountControlUiIssuanceService(
         primary,
-        credentialAbuse.getIfAvailable(),
+        abuseControl,
         operations,
         authority,
         fences,
@@ -216,7 +240,8 @@ public class AccountCheckoutReceivingConfiguration {
         transactions,
         Clock.systemUTC(),
         properties.sessionSafetyMarginMillis(),
-        properties.gatewayPeerUri());
+        properties.gatewayPeerUri(),
+        custody);
   }
 
   @Bean
@@ -291,10 +316,8 @@ public class AccountCheckoutReceivingConfiguration {
 
   @Bean
   AccountControlUiAuthenticationGrpcService accountCheckoutAuthenticationGrpcService(
-      AccountControlUiIssuanceService issuance,
-      AccountControlUiActorService actors,
-      AccountCheckoutReceivingProperties properties) {
-    return new AccountControlUiAuthenticationGrpcService(issuance, actors, properties.namespace());
+      AccountControlUiIssuanceService issuance, AccountCheckoutReceivingProperties properties) {
+    return new AccountControlUiAuthenticationGrpcService(issuance, properties.namespace());
   }
 
   @Bean
@@ -305,8 +328,38 @@ public class AccountCheckoutReceivingConfiguration {
     return new AccountCheckoutHttpAuthInterceptor(jwt, properties, actors);
   }
 
+  /** Keep the isolated checkout guard independent of shared HTTP auth path selection. */
+  @Bean
+  WebMvcConfigurer firemudHttpAuthWebMvcConfigurer(
+      @Qualifier("accountCheckoutHttpAuthentication") HttpJwtAuthInterceptor interceptor,
+      HttpAuthProperties properties) {
+    return new WebMvcConfigurer() {
+      @Override
+      public void addInterceptors(InterceptorRegistry registry) {
+        var registration = registry.addInterceptor(interceptor);
+        var sharedPaths = properties.getIncludePathPatterns();
+        if (!sharedPaths.isEmpty()) {
+          registration
+              .addPathPatterns(sharedPaths)
+              .addPathPatterns(
+                  "/auth/login",
+                  "/billing/hosting/subscriptions/{subscriptionId}/first-invoice",
+                  "/billing/hosting/subscriptions/{subscriptionId}/first-invoice/reauthenticate",
+                  "/billing/hosting/subscriptions/{subscriptionId}/first-invoice/confirm",
+                  "/billing/hosting/subscriptions/{subscriptionId}/first-invoice/renew",
+                  "/billing/hosting/webhook");
+        }
+      }
+    };
+  }
+
   @Bean
   @GlobalServerInterceptor
+  @ConditionalOnProperty(
+      prefix = "firemud.auth.grpc",
+      name = "interceptor-enabled",
+      havingValue = "true",
+      matchIfMissing = true)
   AuthTokenInterceptor accountCheckoutGrpcAuthentication(
       @Qualifier("jwtUtil") JwtUtil jwt, GrpcAuthProperties properties) {
     var methods = new HashSet<>(properties.getPublicMethods());

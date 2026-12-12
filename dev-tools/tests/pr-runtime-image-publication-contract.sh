@@ -53,9 +53,10 @@ if grep -Fq -- 'IMAGE_TAG: ${{ github.event.workflow_run.head_sha }}' "$WORKFLOW
   exit 1
 fi
 
+RUNTIME_REGISTRY="$ROOT_DIR/dev-tools/hosted/shared/protected-runtime-image-registry.sh"
 runtime_require_contains() {
   local expected="$1"
-  grep -Fq -- "$expected" "$RUNTIME_WORKFLOW" || {
+  grep -Fq -- "$expected" "$RUNTIME_WORKFLOW" "$RUNTIME_REGISTRY" || {
     echo "runtime publisher workflow must contain: $expected" >&2
     exit 1
   }
@@ -64,7 +65,7 @@ runtime_require_contains() {
 runtime_require_contains 'registry_manifest_state()'
 runtime_require_contains '--head'
 runtime_require_contains '--connect-timeout 10 --max-time 30'
-if grep -Fq -- '--request HEAD' "$RUNTIME_WORKFLOW"; then
+if grep -Fq -- '--request HEAD' "$RUNTIME_WORKFLOW" "$RUNTIME_REGISTRY"; then
   echo "runtime manifest probe must use curl --head" >&2
   exit 1
 fi
@@ -144,7 +145,7 @@ refresh_script = next(step["with"]["script"] for step in refresh_job["steps"] if
 selector_start = refresh_script.index("const runtimePrefixes = [")
 selector_end = refresh_script.index("const dependencyBotAuthors = new Set([", selector_start)
 Path(sys.argv[9]).write_text(refresh_script[selector_start:selector_end], encoding="utf-8")
-handoff = runtime_workflow.split("  dispatch-pr-runtime-publication:\n", 1)[1].split("  smoke-full:\n", 1)[0]
+handoff = runtime_workflow.split("  dispatch-pr-runtime-publication:\n", 1)[1].split("  pin-protected-runtime-digests:\n", 1)[0]
 for required in ["needs: [image-meta, pr-local-smoke, pr-controller-smoke]", "github.event_name == 'repository_dispatch'", "github.event.action == 'pr-runtime-base-refresh'", "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)", "needs.image-meta.result == 'success'", "needs.pr-local-smoke.result == 'success'", "needs.pr-controller-smoke.result == 'success'", "needs.image-meta.outputs.controller_smoke_required == 'false'", "needs.pr-controller-smoke.result == 'skipped'", "contents: write"]:
     if required not in handoff:
         raise SystemExit("trusted handoff prerequisite missing: " + required)
@@ -159,13 +160,9 @@ for job in ["pr-local-smoke", "pr-controller-smoke"]:
     section = re.split(r"\n  [a-z][a-z-]*:", runtime_workflow.split("  " + job + ":\n", 1)[1], maxsplit=1)[0]
     if "contents: read" not in section or "contents: write" in section or "packages: write" in section:
         raise SystemExit("PR source jobs must remain read-only")
-runtime_start = runtime_workflow.index("- name: Promote smoke-tested service digests")
-runtime_run = runtime_workflow.index("        run: |\n", runtime_start) + len("        run: |\n")
-runtime_script = runtime_workflow[runtime_run:]
-runtime_path.write_text(
-    "\n".join(line[10:] if line.startswith("          ") else line for line in runtime_script.splitlines()) + "\n",
-    encoding="utf-8",
-)
+runtime_script, = (step["run"] for step in runtime_definition["jobs"]["publish-runtime-images"]["steps"]
+                   if step["name"] == "Promote smoke-tested service digests")
+runtime_path.write_text(runtime_script, encoding="utf-8")
 PY
 
 node - "$resolver_script" "$dispatch_script" "$RUNTIME_WORKFLOW" "$WORKFLOW" "$fixture_dir/download-inputs.json" "$smoke_scope_script" "$refresh_selector_script" <<'JS'
@@ -177,22 +174,29 @@ const dispatch = new AsyncFunction("github", "context", fs.readFileSync(process.
 const smokeScope = new AsyncFunction("github", "context", "core", fs.readFileSync(process.argv[7], "utf8"));
 const refreshSelector = new AsyncFunction("github", "context", "core", `${fs.readFileSync(process.argv[8], "utf8")}\nreturn hasRuntimeChange;`);
 const sha = character => character.repeat(40);
-const title = `Build Runtime Images secure-pr-artifact pr-42 base-${sha("b")} head-${sha("a")} merge-${sha("c")} mode-required`;
+const title = `Build Runtime Images pr-42 base-${sha("b")} head-${sha("a")} merge-${sha("c")} mode-required`;
 const repository = { full_name: "benhook1013/FireMUD", default_branch: "develop" };
 const source = { id: 4242, workflow_id: 777, path: ".github/workflows/runtime-images.yml", name: title, display_title: title, event: "repository_dispatch", repository, head_repository: repository, head_branch: "develop", head_sha: sha("b"), status: "completed", conclusion: "success" };
 const baseContext = { eventName: "repository_dispatch", ref: "refs/heads/develop", repo: {owner: "benhook1013", repo: "FireMUD"}, runId: 4242, payload: { repository, action: "pr-runtime-image-publication", client_payload: { source_run_id: "4242" } } };
-async function resolve({ context = baseContext, runs = [source], workflow = { id: 777, name: "Build Runtime Images", path: source.path }, error = false, jobs = [] } = {}) {
+const archive = {name: `pr-runtime-images-pr-merge-${sha("c")}`, expired: false};
+async function resolve({ context = baseContext, runs = [source], workflow = { id: 777, name: "Build Runtime Images", path: source.path }, error = false, jobs, artifacts = [archive], artifactError = false } = {}) {
   let reads = 0, clock = 0;
   const output = {};
-  const github = { paginate: async () => jobs, rest: { actions: {
+  const github = { paginate: async (method, request) => {
+    assert.equal(request.run_id, 4242, "lookups must use the admitted source run");
+    if (method === "jobs") return jobs ?? [];
+    assert.equal(method, "artifacts");
+    assert.equal(request.name, archive.name);
+    if (artifactError) throw Error("artifact lookup unavailable");
+    return artifacts;
+  }, rest: { actions: {
+    listWorkflowRunArtifacts: "artifacts",
+    listJobsForWorkflowRun: "jobs",
     getWorkflow: async () => ({data: workflow}),
     getWorkflowRun: async request => { assert.equal(request.run_id, 4242); reads++; if (error) throw Error("API unavailable"); return {data: runs[Math.min(reads - 1, runs.length - 1)]}; },
   } } };
   await resolver(github, context, {notice: () => {}, setOutput: (key, value) => {output[key] = value;}}, {now: () => {clock += 60000; return clock;}}, fn => fn());
-  if (jobs.some(job => (job.steps ?? []).some(step => step.conclusion === "success"))) {
-    assert.deepEqual(output, {}, "exception attempts must expose no publication source");
-    return {reads, output};
-  }
+  if (jobs || artifacts[0] !== archive) return {reads, output};
   assert.equal(output.title, title);
   assert.equal(output.artifact_name, `pr-runtime-images-pr-merge-${sha("c")}`);
   assert.equal(JSON.parse(output.source).status, "completed");
@@ -206,9 +210,15 @@ const diagnosticPaths = [
 async function smokeDecision(paths) {
   const entries = paths.map(filename => ({filename}));
   const outputs = {};
+  const base = "a".repeat(40);
+  process.env.VERIFIED_BASE_SHA = base;
+  process.env.VERIFIED_MERGE_SHA = "c".repeat(40);
   await smokeScope(
-    {rest: {pulls: {listFiles: "listFiles"}}, paginate: async () => entries},
-    {eventName: "pull_request", repo: {}, payload: {pull_request: {number: 42, changed_files: entries.length}}},
+    {request: async (route, args) => {
+      assert.ok(route.includes("/compare/{basehead}") && args.basehead === `${base}...${"c".repeat(40)}`, "scope must compare the verified base and merge");
+      return {data: {base_commit: {sha: base}, merge_base_commit: {sha: base}, status: "ahead", files: entries}};
+    }},
+    {eventName: "pull_request", repo: {}, payload: {pull_request: {number: 42}}},
     {warning: () => {}, setOutput: (key, value) => {outputs[key] = value;}},
   );
   return outputs.runtime_smoke_required;
@@ -219,10 +229,10 @@ const runtimeSelector = refreshSelector(
   {repo: {}, payload: {}},
   {warning: () => {}},
 );
-async function refreshDecision(paths) {
+async function refreshDecision(paths, baseRef = "develop") {
   refreshEntries.splice(0, refreshEntries.length, ...paths.map(filename => ({filename})));
   const hasRuntimeChange = await runtimeSelector;
-  return hasRuntimeChange({number: 42, changed_files: refreshEntries.length});
+  return hasRuntimeChange({number: 42, changed_files: refreshEntries.length, base: {ref: baseRef}});
 }
 const handoffCondition = runtimeWorkflow.split("  dispatch-pr-runtime-publication:\n")[1].match(/^    if: \$\{\{ (.*) \}\}$/m)[1]
   .replace(/needs\.([a-z-]+)/g, (_, key) => `needs[${JSON.stringify(key)}]`);
@@ -251,6 +261,10 @@ for (const publishable of ["false", "", undefined]) {
   }
   assert.equal(await smokeDecision(diagnosticPaths), "false", "diagnostics-only changes must not require runtime smoke");
   assert.equal(await refreshDecision(diagnosticPaths), false, "diagnostics-only changes must not select a runtime refresh");
+  // Unpackaged Markdown on main/develop deploys base images; stacked PRs still refresh.
+  assert.equal(await refreshDecision(["services/account-service/README.md"]), false);
+  assert.equal(await refreshDecision(["services/account-service/README.md"], "feature/stack"), true);
+  assert.equal(await refreshDecision(["services/account-service/src/main/resources/runtime.md"]), true);
   for (const path of ["services/game-session-service/Dockerfile", "dev-tools/build-local-smoke-images.sh"]) {
     assert.equal(await smokeDecision([path]), "true", `${path} must continue to require runtime smoke`);
     assert.equal(await refreshDecision([path]), true, `${path} must continue to select a runtime refresh`);
@@ -259,6 +273,11 @@ for (const publishable of ["false", "", undefined]) {
   await dispatch({rest: {repos: {createDispatchEvent: async payload => {dispatched = payload;}}}}, baseContext);
   assert.deepEqual(dispatched, {...baseContext.repo, event_type: "pr-runtime-image-publication", client_payload: {source_run_id: "4242"}});
   const direct = await resolve();
+  assert.deepEqual((await resolve({artifacts: []})).output, {}, "a run without the titled archive has nothing to publish");
+  await assert.rejects(resolve({artifacts: [{...archive, expired: true}]}), /has expired/);
+  await assert.rejects(resolve({artifacts: [], jobs: [{name: "PR Full-Stack Smoke (runtime-required=true)", steps: [
+    {name: "Upload preview image artifact", status: "completed", conclusion: "success"}]}]}), /uploaded but is gone/);
+  await assert.rejects(resolve({artifactError: true}), /artifact lookup unavailable/);
   const exceptionJob = {name: "PR Full-Stack Smoke (runtime-required=true)", steps: [{
     name: "Known canonical transition PLAY failure with successful authenticated cleanup",
     status: "completed", conclusion: "success"}]};
@@ -270,6 +289,9 @@ for (const publishable of ["false", "", undefined]) {
   const callback = await resolve({context: callbackContext});
   assert.equal(callback.output.title, direct.output.title);
   assert.equal(callback.output.artifact_name, direct.output.artifact_name);
+  const metadataSource = {...source, display_title: title.replace(/ mode-required$/, " mode-metadata")};
+  assert.deepEqual((await resolve({runs: [metadataSource], context: {...callbackContext, payload: {repository, workflow_run: metadataSource}}, jobs: []})).output, {},
+    "a metadata-only callback publishes nothing");
   const prSource = {...source, event: "pull_request", head_sha: sha("a"), head_branch: "feature/ci"};
   const prCallback = {...callbackContext, payload: {repository, workflow_run: prSource}};
   assert.equal((await resolve({runs: [prSource]})).output.artifact_name, direct.output.artifact_name);
@@ -328,7 +350,7 @@ pr_number='42'
 base_sha='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
 head_sha='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
 merge_sha='cccccccccccccccccccccccccccccccccccccccc'
-source_title="Build Runtime Images secure-pr-artifact pr-${pr_number} base-${base_sha} head-${head_sha} merge-${merge_sha} mode-required"
+source_title="Build Runtime Images pr-${pr_number} base-${base_sha} head-${head_sha} merge-${merge_sha} mode-required"
 artifact_dir="$(python3 - "$fixture_dir/download-inputs.json" "$artifact_root" <<'PY'
 import json
 import sys
@@ -434,7 +456,7 @@ from urllib.parse import quote
 
 fixture = Path(os.environ["FIXTURE_DIR"])
 workflow = Path(sys.argv[1]).read_text()
-section = workflow.split("      - name: Derive image tags\n", 1)[1].split("      - name: Verify successful CI push for manual publication\n", 1)[0]
+section = workflow.split("      - name: Derive image tags\n", 1)[1].split("      - name: Log in to GHCR for the publication check\n", 1)[0]
 script = section.split("        run: |\n", 1)[1]
 script = "\n".join(line[10:] if line.startswith("          ") else line for line in script.splitlines())
 script_template = script
@@ -484,19 +506,13 @@ try:
     assert f"base_ref={request['base']['ref']}\n" in output
     assert f"image_tag=pr-merge-{merge['sha']}\n" in output
     assert f"base_image=ghcr.io/benhook1013/firemud-base:{merge['sha']}\n" in output
-    assert "canonical_play_transition=false\n" in output
+    # The PLAY waiver reads live labels in the smoke terminal guard, not here.
+    assert "canonical_play_transition" not in output
     labeled_request = json.loads(json.dumps(request))
     labeled_request["labels"] = [{"name": "canonical-play-transition"}]
-    assert admit(labeled_request, merge, branch).returncode == 0
-    assert "canonical_play_transition=true\n" in Path(env["GITHUB_OUTPUT"]).read_text()
-    # Event labels are a separate marker path; only typed-refresh admission may
-    # export verified live-label authority through this metadata output.
-    assert admit(labeled_request, merge, branch, event_name="pull_request").returncode == 0
-    assert "canonical_play_transition=false\n" in Path(env["GITHUB_OUTPUT"]).read_text()
-    for labels in (None, [], [{"name": "other"}], "canonical-play-transition"):
-        unlabeled_request = {**request, "labels": labels}
-        assert admit(unlabeled_request, merge, branch).returncode == 0
-        assert "canonical_play_transition=false\n" in Path(env["GITHUB_OUTPUT"]).read_text()
+    labeled = admit(labeled_request, merge, branch)
+    assert labeled.returncode == 0, labeled.stderr
+    assert "canonical_play_transition" not in Path(env["GITHUB_OUTPUT"]).read_text()
     assert admit(labeled_request, merge, branch, {"EVENT_ACTION": "other"}).returncode != 0
     assert branch["object"]["sha"] not in dict(line.split("=", 1) for line in output.splitlines())["base_image"]
     literal_marker = fixture / "must-not-execute"
@@ -543,7 +559,6 @@ try:
             overrides["GITHUB_REF"] = "refs/heads/feature/untrusted"
         rejected = admit(mutated_request, mutated_merge, mutated_branch, overrides)
         assert rejected.returncode != 0, f"runtime metadata admitted {mutation}"
-        assert "canonical_play_transition=true\n" not in Path(env["GITHUB_OUTPUT"]).read_text()
 finally:
     for path, original in zip(paths, originals):
         path.write_text(original)
@@ -566,7 +581,7 @@ root, fixture = map(Path, sys.argv[1:3])
 merge_sha, feature_base_sha = sys.argv[3:5]
 workflow = yaml.load((root / ".github/workflows/runtime-images.yml").read_text(), Loader=yaml.BaseLoader)
 job = workflow["jobs"]["pr-local-smoke"]
-assert job["permissions"] == {"contents": "read"}
+assert job["permissions"] == {"contents": "read", "pull-requests": "read"}
 assert job["env"]["SMOKE_IMAGE_LOCAL_ONLY"] == "true"
 assert job["env"]["SMOKE_MINIO_LOCAL_ONLY"] == "true"
 gradle_setup = [step for step in job["steps"] if step.get("uses", "").startswith("gradle/actions/setup-gradle@")]
@@ -583,11 +598,8 @@ assert evidence["with"]["name"] == "runtime-bootjar-compile-failure-${{ github.r
 assert "steps.runtime-images-build.outputs.runtime_compile_failure_path" in evidence["with"]["path"]
 assert evidence["with"]["if-no-files-found"] == "warn"
 assert evidence["with"]["retention-days"] == "3"
-for dependency in ("collect-gradle-compile-failure.py", "compile-failure-facts.init.gradle"):
-    path = "dev-tools/validation/" + dependency
-    assert path not in workflow["on"]["pull_request"]["paths"]
-for source_path in ("services/**", "dev-tools/build-local-smoke-images.sh", "dev-tools/build-compose-service-jars.sh"):
-    assert source_path in workflow["on"]["pull_request"]["paths"]
+# Every PR runs the workflow; the changes job selects whether images build.
+assert not {"paths", "paths-ignore"} & set(workflow["on"]["pull_request"]), "the native run must start for every PR"
 
 source_tree = fixture / "stacked-source"
 (source_tree / "dev-tools/validation").mkdir(parents=True)
@@ -625,7 +637,7 @@ log = root / "commands.jsonl"
 if kind == "gradle":
     assert not log.exists(), "current bootJar tasks must precede every image build"
     assert args == [
-        "--no-configuration-cache", "--max-workers=1", "--no-parallel",
+        "--no-configuration-cache", "--max-workers=2", "--parallel",
         "-Dorg.gradle.jvmargs=-Xmx2560m -Dfile.encoding=UTF-8", "-PincludeLoadTesting=false",
         *[f":{service}:bootJar" for service in services],
         "--info", "--console=plain",
@@ -1139,24 +1151,83 @@ PY
 cat > "$fixture_dir/gh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "${1:-}" == api ]] || exit 2
-printf '%s\n' "$HEAD_SHA"
+[[ "$*" == "api repos/benhook1013/FireMUD/git/ref/heads/$HEAD_BRANCH --jq .object.sha" ]] || exit 2
+current_sha="$HEAD_SHA"
+prior_reads="$(wc -l < "$RUNTIME_HEAD_READ_LOG")"
+if [[ "$RUNTIME_HEAD_MODE" == advance && "$prior_reads" -ge 1 ]] ||
+   [[ "$RUNTIME_HEAD_MODE" == advance-before-latest && "$prior_reads" -ge 2 ]]; then
+  alias_name=develop
+  [[ "$RUNTIME_HEAD_MODE" != advance-before-latest ]] || alias_name=latest
+  grep -Fxq "benhook1013/account-service/manifests/$alias_name" "$RUNTIME_MANIFEST_LOG"
+  if [[ "$RUNTIME_TARGET_MODE" == alias-different ]]; then
+    grep -Fxq "ghcr.io/benhook1013/account-service:$alias_name" "$RUNTIME_INSPECT_LOG"
+  fi
+  current_sha='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+  : > "$RUNTIME_HEAD_MOVED_MARKER"
+fi
+printf '%s\n' "$current_sha" >> "$RUNTIME_HEAD_READ_LOG"
+printf '%s\n' "$current_sha"
 EOF
 chmod +x "$fixture_dir/gh"
 cat > "$fixture_dir/curl" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ "$*" == *"https://ghcr.io/token"* ]]; then
+  for arg in "$@"; do
+    if [[ "$arg" == scope=repository:*:pull ]]; then
+      printf '%s\n' "$arg" >> "$RUNTIME_TOKEN_LOG"
+    fi
+  done
   printf '{"token":"mock-registry-token"}\n'
   exit 0
 fi
+if [[ "${*: -1}" == https://ghcr.io/v2/*/tags/list?n=1 ]]; then
+  [[ "${RUNTIME_TARGET_MODE:-}" != denied-package ]] || exit 22
+  repository="${*: -1}"
+  repository="${repository#https://ghcr.io/v2/}"
+  repository="${repository%/tags/list?n=1}"
+  jq -n --arg name "$repository" '{name:$name,tags:[]}'
+  exit 0
+fi
+[[ "$*" == *" --head "* ]]
+image_url="${*: -1}"
+printf '%s\n' "${image_url#https://ghcr.io/v2/}" >> "$RUNTIME_MANIFEST_LOG"
 if [[ -n "${RUNTIME_CURL_STATUS:-}" ]]; then
   printf '%s\n' "$RUNTIME_CURL_STATUS"
   exit 0
 fi
 case "${RUNTIME_TARGET_MODE:-}" in
-  missing) printf '404\n' ;;
-  matching|different) printf '200\n' ;;
+  missing|denied-package|candidate-moved|source-digest-mismatch|target-digest-mismatch|partial-retained-missing) printf '404\n' ;;
+  matching|different|fixed-reuse|inspect-failure) printf '200\n' ;;
+  alias-different)
+    if [[ "$image_url" == */manifests/develop ]]; then
+      printf '200\n'
+    else
+      printf '404\n'
+    fi
+    ;;
+  preflight-retained-lost)
+    target="benhook1013/account-service/manifests/$HEAD_SHA"
+    if [[ "$image_url" == */"$target" && "$(grep -Fxc -- "$target" "$RUNTIME_MANIFEST_LOG")" == 1 ]]; then
+      printf '200\n'
+    else
+      printf '404\n'
+    fi
+    ;;
+  late-fixed-conflict)
+    if [[ "$*" == *world-management-service/manifests/"$HEAD_SHA" ]]; then
+      printf '200\n'
+    else
+      printf '404\n'
+    fi
+    ;;
+  partial|partial-retained-drift)
+    if [[ "$image_url" == */account-service/manifests/"$HEAD_SHA" ]]; then
+      printf '200\n'
+    else
+      printf '404\n'
+    fi
+    ;;
   non404) printf '503\n' ;;
   *) echo "unexpected runtime target mode" >&2; exit 2 ;;
 esac
@@ -1168,24 +1239,60 @@ set -euo pipefail
 if [[ "${1:-}" == buildx && "${2:-}" == imagetools && "${3:-}" == inspect ]]; then
   image="${4:-}"
   service="${image##*/}"
-  tag="${service##*:}"
-  service="${service%%:*}"
-  digest='sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
-  if [[ "${RUNTIME_TARGET_MODE:-}" == different && "$tag" == "$HEAD_SHA" ]]; then
-    digest='sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+  service="${service%%[@:]*}"
+  tag="${image##*:}"
+  printf '%s\n' "$image" >> "$RUNTIME_INSPECT_LOG"
+  candidate="$(jq -er --arg service "$service" '.[$service]' "$RUNTIME_CANDIDATE_DIGESTS")"
+  fixed="$(jq -er --arg service "$service" '.[$service]' "$RUNTIME_FIXED_DIGESTS")"
+  mode="${RUNTIME_TARGET_MODE:-}"
+  digest="$candidate"
+  if [[ "$image" == *@sha256:* ]]; then
+    digest="${image##*@}"
+    [[ "$digest" == "$candidate" || "$digest" == "$fixed" ]] || exit 90
+    if [[ "$mode" == source-digest-mismatch ]]; then digest="$fixed"; fi
+  elif [[ "$tag" == candidate-* ]]; then
+    if [[ "$mode" == fixed-reuse || "$mode" == partial && "$service" == account-service ]]; then
+      echo "unexpected staged lookup for retained $service" >&2
+      exit 91
+    fi
+    if [[ "$mode" == candidate-moved ]]; then digest="$fixed"; fi
+  else
+    if [[ "$mode" == alias-different && "$tag" == develop ]]; then digest="$fixed"; fi
+    if [[ -f "$RUNTIME_REGISTRY_MARKER" ]]; then
+      written="$(awk -v target="$image" '$6 == target { print $7 }' "$RUNTIME_REGISTRY_MARKER" | tail -n 1)"
+      if [[ -n "$written" ]]; then digest="${written##*@}"; fi
+    fi
+    if [[ "$tag" == "$HEAD_SHA" ]]; then
+      case "$mode" in
+        different|late-fixed-conflict|target-digest-mismatch|fixed-reuse) digest="$fixed" ;;
+        partial)
+          if [[ "$service" == account-service ]]; then digest="$fixed"; fi
+          ;;
+      esac
+    fi
   fi
-  python3 - "$digest" <<'PY'
+  python3 - "$digest" "$mode" <<'PY_DIGEST'
 import sys
 
-print(f"Digest: {sys.argv[1]}")
+digest, mode = sys.argv[1:]
+print(f"Digest: {digest[:-1] if mode == 'inspect-short' else digest}")
+if mode == "inspect-ambiguous":
+    print(f"Digest: {digest}")
+if mode == "inspect-nested":
+    print(f"  Digest: {digest}")
 print("manifest detail " * 8192)
-PY
-  if [[ "${RUNTIME_TARGET_MODE:-}" == inspect-failure ]]; then
+PY_DIGEST
+  if [[ "$mode" == inspect-failure ]]; then
     exit 42
   fi
   exit 0
 fi
 if [[ "${1:-}" == buildx && "${2:-}" == imagetools && "${3:-}" == create ]]; then
+  [[ $# -eq 7 && "$4" == --prefer-index=false && "$5" == --tag && "$7" == *@sha256:* ]] || exit 2
+  if [[ -f "$RUNTIME_HEAD_MOVED_MARKER" && ( "$6" == *:develop || "$6" == *:latest ) ]]; then
+    echo "runtime fixture refused a mutable alias write after observed branch movement" >&2
+    exit 99
+  fi
   printf '%s\n' "$*" >> "$RUNTIME_REGISTRY_MARKER"
   exit 0
 fi
@@ -1194,27 +1301,184 @@ exit 2
 EOF
 chmod +x "$fixture_dir/docker"
 
+python3 - "$artifact_dir/pr-runtime-services.txt" "$fixture_dir" <<'PY_RUNTIME_DIGESTS'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+# The PR publication manifest also carries the independently published backup verifier.
+services = [service for service in Path(sys.argv[1]).read_text().splitlines() if service != "backup-verifier"]
+root = Path(sys.argv[2])
+for mode in ("candidate", "fixed"):
+    inventory = {service: "sha256:" + hashlib.sha256(f"{mode}:{service}".encode()).hexdigest() for service in services}
+    if not len(set(inventory.values())) == len(services) == 11:
+        raise SystemExit("runtime digest fixture must cover 11 distinct services")
+    (root / f"{mode}-digests.json").write_text(json.dumps(inventory, separators=(",", ":"), sort_keys=True))
+PY_RUNTIME_DIGESTS
+
 runtime_common_env=(
   HEAD_SHA='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
   HEAD_BRANCH='develop'
-  CANDIDATE_TAG='candidate'
+  CANDIDATE_TAG="candidate-${head_sha}-101-1"
   GITHUB_REPOSITORY='benhook1013/FireMUD'
   GH_TOKEN='test-token'
   GHCR_USERNAME='test-user'
   GHCR_TOKEN='test-token'
   RUNTIME_REGISTRY_MARKER="$fixture_dir/runtime-registry-marker"
+  RUNTIME_HEAD_READ_LOG="$fixture_dir/runtime-head-reads"
+  RUNTIME_HEAD_MOVED_MARKER="$fixture_dir/runtime-head-moved"
+  RUNTIME_CANDIDATE_DIGESTS="$fixture_dir/candidate-digests.json"
+  RUNTIME_FIXED_DIGESTS="$fixture_dir/fixed-digests.json"
+  RUNTIME_TOKEN_LOG="$fixture_dir/runtime-token-log"
+  RUNTIME_MANIFEST_LOG="$fixture_dir/runtime-manifest-log"
+  RUNTIME_INSPECT_LOG="$fixture_dir/runtime-inspect-log"
   PATH="$fixture_dir:$PATH"
 )
+empty_fixed_map='{}'
 run_runtime() {
-  env "${runtime_common_env[@]}" RUNTIME_TARGET_MODE="$1" bash "$runtime_script"
+  : > "$fixture_dir/runtime-head-reads"
+  : > "$fixture_dir/runtime-token-log"
+  : > "$fixture_dir/runtime-manifest-log"
+  : > "$fixture_dir/runtime-inspect-log"
+  rm -f "$fixture_dir/runtime-head-moved"
+  (cd "$ROOT_DIR" && env "${runtime_common_env[@]}" RUNTIME_TARGET_MODE="$1" \
+    RUNTIME_HEAD_MODE="${2:-unchanged}" RUNTIME_DIGESTS="${3:-$candidate_map}" \
+    FIXED_RUNTIME_DIGESTS="${4-$empty_fixed_map}" HEAD_BRANCH="${5:-develop}" bash "$runtime_script")
 }
+pin_runtime() {
+  : > "$fixture_dir/runtime-pin"
+  : > "$fixture_dir/runtime-inspect-log"
+  env "${runtime_common_env[@]}" RUNTIME_TARGET_MODE="$1" GITHUB_OUTPUT="$fixture_dir/runtime-pin" \
+    FIXED_RUNTIME_DIGESTS="${2-$empty_fixed_map}" bash -euo pipefail -c 'source "$1"; pin_runtime_digests' bash "$RUNTIME_REGISTRY"
+}
+pin_runtime missing
+candidate_map=$(sed -n 's/^runtime_digests=//p' "$fixture_dir/runtime-pin")
+[[ "$candidate_map" == "$(<"$fixture_dir/candidate-digests.json")" ]]
+candidate_digest="$(jq -er '."account-service"' <<<"$candidate_map")"
 
+assert_runtime_aliases() {
+  local digest_map="$1" retained="$2" branch="${3:-develop}"
+  python3 - "$fixture_dir/runtime-registry-marker" "$head_sha" "$digest_map" "$retained" "$branch" <<'PY_ALIASES'
+import json
+from pathlib import Path
+import sys
+
+writes, head, digests, retained, branch = sys.argv[1:]
+expected = []
+retained = json.loads(retained)
+for service, digest in json.loads(digests).items():
+    repository = f"ghcr.io/benhook1013/{service}"
+    tags = [] if service in retained else [head]
+    tags.append(branch)
+    if branch == "develop":
+        tags.append("latest")
+    expected += [f"buildx imagetools create --prefer-index=false --tag {repository}:{tag} {repository}@{digest}" for tag in tags]
+if Path(writes).read_text().splitlines() != expected:
+    raise SystemExit("promotion write trace differs from the expected alias writes")
+PY_ALIASES
+}
+expected_account='ghcr.io/benhook1013/account-service'
+expected_create='buildx imagetools create --prefer-index=false --tag'
+
+# A manifest 404 with no positive package read must leave immutable tags untouched.
 rm -f "$fixture_dir/runtime-registry-marker"
-run_runtime missing
-if [[ "$(wc -l < "$fixture_dir/runtime-registry-marker")" -ne 33 ]]; then
-  echo "runtime publisher did not create every explicitly absent alias" >&2
+if run_runtime denied-package; then
+  echo "Protected publication treated unreadable package evidence as tag absence." >&2
   exit 1
 fi
+[[ ! -e "$fixture_dir/runtime-registry-marker" ]]
+
+# A promotion-only retry can first discover a matching fixed tag during
+# preflight even though the previous selection did not retain that service.
+# A disappearance after that proof never authorizes reconstructing the tag.
+if run_runtime preflight-retained-lost >"$fixture_dir/preflight-retained-lost.log" 2>&1; then
+  echo "Protected promotion recreated a fixed tag first observed in preflight." >&2
+  exit 1
+fi
+grep -Fq 'disappeared after smoke qualification' "$fixture_dir/preflight-retained-lost.log"
+[[ "$(grep -Fxc -- "benhook1013/account-service/manifests/$head_sha" "$fixture_dir/runtime-manifest-log")" == 2 ]]
+[[ ! -e "$fixture_dir/runtime-registry-marker" ]]
+
+# Unchanged A remains eligible for immutable A, develop and latest publication.
+rm -f "$fixture_dir/runtime-registry-marker"
+run_runtime missing
+assert_runtime_aliases "$candidate_map" '{}'
+python3 - "$fixture_dir" "$head_sha" "$candidate_map" <<'PY_TOKEN_CACHE'
+from collections import Counter
+import json
+from pathlib import Path
+import sys
+
+root, head, digest_map = sys.argv[1:]
+paths = [f"benhook1013/{service}" for service in json.loads(digest_map)]
+root = Path(root)
+if Counter((root / "runtime-token-log").read_text().splitlines()) != Counter(
+    f"scope=repository:{path}:pull" for path in paths
+):
+    raise SystemExit("registry token exchange must happen once per repository")
+if Counter((root / "runtime-manifest-log").read_text().splitlines()) != Counter(
+    f"{path}/manifests/{tag}" for path in paths for tag in [head, head, "develop", "latest"]
+):
+    raise SystemExit("registry manifest reads differ from the expected trace")
+PY_TOKEN_CACHE
+if grep -Fvxq "$head_sha" "$fixture_dir/runtime-head-reads"; then
+  echo "unchanged-A publication observed an unexpected branch head" >&2
+  exit 1
+fi
+
+# A staging tag that moves after pinning cannot change the tested or promoted bytes.
+rm -f "$fixture_dir/runtime-registry-marker"
+run_runtime candidate-moved
+assert_runtime_aliases "$candidate_map" '{}'
+if grep -Fq ':candidate-' "$fixture_dir/runtime-registry-marker"; then
+  echo "runtime publisher wrote aliases from a mutable staging tag" >&2
+  exit 1
+fi
+
+# Admit A at the first promotion read, allow its immutable tag, then observe B
+# at the fence immediately before develop/latest. The sink logs even refused
+# alias attempts, so its safety guard cannot hide a missing production fence.
+rm -f "$fixture_dir/runtime-registry-marker"
+movement_status=0
+run_runtime missing advance >"$fixture_dir/runtime-head-movement.output" \
+  2>"$fixture_dir/runtime-head-movement.error" || movement_status=$?
+if [[ "$movement_status" -ne 1 || ! -f "$fixture_dir/runtime-head-moved" ]]; then
+  echo "runtime publisher did not reject observed A-to-B branch movement at its publication fence" >&2
+  exit 1
+fi
+grep -Fq "Refusing canonical runtime publication: develop moved from ${head_sha} to ${base_sha}." \
+  "$fixture_dir/runtime-head-movement.error"
+if [[ "$(cat "$fixture_dir/runtime-head-reads")" != "${head_sha}"$'\n'"${base_sha}" ]]; then
+  echo "runtime branch movement fixture must expose A first and B before mutable alias promotion" >&2
+  exit 1
+fi
+if [[ ! -f "$fixture_dir/runtime-registry-marker" || \
+      "$(cat "$fixture_dir/runtime-registry-marker")" != "$expected_create ${expected_account}:${head_sha} ${expected_account}@${candidate_digest}" ]]; then
+  echo "runtime publisher must permit only the immutable A tag before rejecting movement, never develop/latest after it" >&2
+  exit 1
+fi
+
+# An existing alias with a different digest requires the same post-read branch check.
+rm -f "$fixture_dir/runtime-registry-marker"
+movement_status=0
+run_runtime alias-different advance >"$fixture_dir/runtime-head-movement.output" \
+  2>"$fixture_dir/runtime-head-movement.error" || movement_status=$?
+[[ "$movement_status" -eq 1 && -f "$fixture_dir/runtime-head-moved" ]]
+grep -Fq "Refusing canonical runtime publication: develop moved from ${head_sha} to ${base_sha}." \
+  "$fixture_dir/runtime-head-movement.error"
+[[ "$(cat "$fixture_dir/runtime-registry-marker")" == "$expected_create ${expected_account}:${head_sha} ${expected_account}@${candidate_digest}" ]]
+
+# A third-read movement must independently fence the latest alias.
+rm -f "$fixture_dir/runtime-registry-marker"
+movement_status=0
+run_runtime missing advance-before-latest >"$fixture_dir/runtime-head-movement.output" \
+  2>"$fixture_dir/runtime-head-movement.error" || movement_status=$?
+[[ "$movement_status" -eq 1 && -f "$fixture_dir/runtime-head-moved" ]]
+grep -Fq "Refusing canonical runtime publication: develop moved from ${head_sha} to ${base_sha}." \
+  "$fixture_dir/runtime-head-movement.error"
+[[ "$(cat "$fixture_dir/runtime-head-reads")" == "${head_sha}"$'\n'"${head_sha}"$'\n'"${base_sha}" ]]
+[[ "$(cat "$fixture_dir/runtime-registry-marker")" == "$expected_create ${expected_account}:${head_sha} ${expected_account}@${candidate_digest}"$'\n'"$expected_create ${expected_account}:develop ${expected_account}@${candidate_digest}" ]]
 
 rm -f "$fixture_dir/runtime-registry-marker"
 run_runtime matching
@@ -1230,6 +1494,131 @@ if run_runtime different; then
 fi
 if [[ -e "$fixture_dir/runtime-registry-marker" ]]; then
   echo "runtime publisher overwrote a differing immutable SHA tag" >&2
+  exit 1
+fi
+
+rm -f "$fixture_dir/runtime-registry-marker"
+if run_runtime late-fixed-conflict; then
+  echo "runtime publisher accepted a differing fixed tag on the last service" >&2
+  exit 1
+fi
+[[ ! -e "$fixture_dir/runtime-registry-marker" ]]
+
+# The branch must smoke a complete fixed digest set and keep using exactly those
+# bytes even when the branch's own staging tag points to a different candidate.
+select_runtime() {
+  : > "$fixture_dir/runtime-selection"
+  env "${runtime_common_env[@]}" RUNTIME_TARGET_MODE="$1" GITHUB_OUTPUT="$fixture_dir/runtime-selection" \
+    bash -euo pipefail -c 'source "$1"; select_existing_fixed_digests' bash "$RUNTIME_REGISTRY"
+}
+select_runtime late-fixed-conflict
+expected_late_fixed="$(jq -cS 'with_entries(select(.key == "world-management-service"))' "$fixture_dir/fixed-digests.json")"
+[[ "$(sed -n 's/^fixed_digests=//p' "$fixture_dir/runtime-selection")" == "$expected_late_fixed" ]]
+
+# A main failed-jobs rerun retains its original selection/pin outputs,
+# even if develop published the fixed SHA in the meantime.
+select_runtime missing
+[[ "$(sed -n 's/^fixed_digests=//p' "$fixture_dir/runtime-selection")" == "$empty_fixed_map" ]]
+rm -f "$fixture_dir/runtime-registry-marker"
+if run_runtime fixed-reuse unchanged "$candidate_map" "$empty_fixed_map" main 2>"$fixture_dir/stale-fixed.error"; then
+  echo "Protected main promotion accepted a fixed set different from the smoke-tested set." >&2
+  exit 1
+fi
+grep -Fq 'existing digest' "$fixture_dir/stale-fixed.error"
+grep -Fq 'use Re-run all jobs to reselect and smoke-test the entire set before promotion' "$fixture_dir/stale-fixed.error"
+[[ ! -e "$fixture_dir/runtime-registry-marker" ]]
+
+# A fresh full rerun reselects and qualifies the retained digest set.
+select_runtime fixed-reuse
+fixed_map="$(sed -n 's/^fixed_digests=//p' "$fixture_dir/runtime-selection")"
+[[ "$fixed_map" == "$(<"$fixture_dir/fixed-digests.json")" ]]
+[[ "$(sed -n 's/^missing_services=//p' "$fixture_dir/runtime-selection")" == '[]' ]]
+pin_runtime fixed-reuse "$fixed_map"
+[[ $(< "$fixture_dir/runtime-pin") == "runtime_digests=$fixed_map" ]]
+[[ ! -s "$fixture_dir/runtime-inspect-log" ]]
+run_runtime fixed-reuse unchanged "$fixed_map" "$fixed_map"
+assert_runtime_aliases "$fixed_map" "$fixed_map"
+rm -f "$fixture_dir/runtime-registry-marker"
+run_runtime fixed-reuse unchanged "$fixed_map" "$fixed_map" main
+assert_runtime_aliases "$fixed_map" "$fixed_map" main
+rm -f "$fixture_dir/runtime-registry-marker"
+if run_runtime fixed-reuse unchanged "$(jq -c --arg digest "$candidate_digest" '."account-service" = $digest' <<<"$fixed_map")" "$fixed_map"; then
+  echo "runtime publisher accepted a smoke set differing from a retained fixed digest" >&2
+  exit 1
+fi
+[[ ! -e "$fixture_dir/runtime-registry-marker" ]]
+
+# Continue a partial set with one fixed member and only its missing staged members.
+select_runtime partial
+partial_map="$(sed -n 's/^fixed_digests=//p' "$fixture_dir/runtime-selection")"
+[[ "$partial_map" == "$(jq -cS 'with_entries(select(.key == "account-service"))' <<<"$fixed_map")" ]]
+missing_services="$(sed -n 's/^missing_services=//p' "$fixture_dir/runtime-selection")"
+[[ "$missing_services" == "$(jq -c 'keys - ["account-service"]' <<<"$candidate_map")" ]]
+pin_runtime partial "$partial_map"
+mixed_map="$(sed -n 's/^runtime_digests=//p' "$fixture_dir/runtime-pin")"
+[[ "$mixed_map" == "$(jq -cS --argjson fixed "$partial_map" '. + $fixed' <<<"$candidate_map")" ]]
+mapfile -t staged_lookups < "$fixture_dir/runtime-inspect-log"
+mapfile -t expected_lookups < <(jq -r --arg tag "candidate-${head_sha}-101-1" '.[] | "ghcr.io/benhook1013/\(.):\($tag)"' <<<"$missing_services")
+diff -u <(printf '%s\n' "${expected_lookups[@]}") <(printf '%s\n' "${staged_lookups[@]}")
+run_runtime partial unchanged "$mixed_map" "$partial_map"
+assert_runtime_aliases "$mixed_map" "$partial_map"
+rm -f "$fixture_dir/runtime-registry-marker"
+for mode in partial-retained-missing partial-retained-drift; do
+  if run_runtime "$mode" unchanged "$mixed_map" "$partial_map" 2>"$fixture_dir/runtime-retained-error"; then
+    echo "runtime publisher accepted missing or changed retained fixed evidence ($mode)" >&2
+    exit 1
+  fi
+  [[ ! -e "$fixture_dir/runtime-registry-marker" ]]
+  if [[ "$mode" == partial-retained-missing ]]; then
+    grep -Fq 'disappeared after smoke qualification' "$fixture_dir/runtime-retained-error"
+  else
+    grep -Fq 'Refusing to overwrite fixed runtime tag' "$fixture_dir/runtime-retained-error"
+  fi
+done
+
+for mode in inspect-short inspect-ambiguous; do
+  if pin_runtime "$mode" '{}' 2>"$fixture_dir/runtime-digest-error"; then
+    echo "runtime digest reader accepted malformed top-level digest metadata ($mode)" >&2
+    exit 1
+  fi
+  [[ ! -s "$fixture_dir/runtime-pin" ]]
+  grep -Fq 'malformed or ambiguous digest metadata' "$fixture_dir/runtime-digest-error"
+done
+pin_runtime inspect-nested '{}'
+[[ $(< "$fixture_dir/runtime-pin") == "runtime_digests=$candidate_map" ]]
+
+if run_runtime source-digest-mismatch; then
+  echo "runtime publisher accepted a source digest mismatch before writing tags" >&2
+  exit 1
+fi
+[[ ! -e "$fixture_dir/runtime-registry-marker" ]]
+
+if run_runtime target-digest-mismatch 2>"$fixture_dir/runtime-target-digest-error"; then
+  echo "runtime publisher accepted a stored digest mismatch after the alias write" >&2
+  exit 1
+fi
+fixed_account_digest="$(jq -er '."account-service"' "$fixture_dir/fixed-digests.json")"
+expected_mismatch="Promoted runtime tag ${expected_account}:${head_sha} does not match candidate digest ${candidate_digest} (got ${fixed_account_digest})."
+if ! grep -Fxq "$expected_mismatch" "$fixture_dir/runtime-target-digest-error"; then
+  echo "runtime post-write mismatch diagnostic did not match: $expected_mismatch" >&2
+  cat "$fixture_dir/runtime-target-digest-error" >&2
+  exit 1
+fi
+expected_fixed_write="buildx imagetools create --prefer-index=false --tag ${expected_account}:${head_sha} ${expected_account}@${candidate_digest}"
+if [[ "$(<"$fixture_dir/runtime-registry-marker")" != "$expected_fixed_write" ]]; then
+  echo "runtime fixture did not record the exact validated fixed-tag write: $expected_fixed_write" >&2
+  cat "$fixture_dir/runtime-registry-marker" >&2
+  exit 1
+fi
+fixed_target="${expected_account}:${head_sha}"
+if ! grep -Fxq "benhook1013/account-service/manifests/${head_sha}" "$fixture_dir/runtime-manifest-log"; then
+  echo "runtime publisher did not preflight the fixed target: $fixed_target" >&2
+  cat "$fixture_dir/runtime-manifest-log" >&2
+  exit 1
+fi
+if [[ "$(tail -n 1 "$fixture_dir/runtime-inspect-log")" != "$fixed_target" ]]; then
+  echo "runtime publisher did not reread the exact fixed target after writing: $fixed_target" >&2
+  cat "$fixture_dir/runtime-inspect-log" >&2
   exit 1
 fi
 
@@ -1260,5 +1649,43 @@ if [[ -e "$fixture_dir/runtime-registry-marker" ]]; then
   echo "runtime publisher published after an unknown registry preflight failure" >&2
   exit 1
 fi
+
+# Docs-only scope may skip smoke only for a merge whose ordered parents are the
+# event base and head, read from the exact base...merge comparison.
+python3 -c 'import json, sys, yaml
+steps = yaml.safe_load(open(sys.argv[1]))["jobs"]["changes"]["steps"]
+print(json.dumps(next(s for s in steps if s.get("id") == "compute")["with"]["script"]))' \
+  "$RUNTIME_WORKFLOW" >"$fixture_dir/changes-compute.json"
+node - "$fixture_dir/changes-compute.json" <<'NODE'
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+const compute = new AsyncFunction("github", "context", "core", JSON.parse(fs.readFileSync(process.argv[2], "utf8")));
+const [base, head, merge] = ["b", "c", "d"].map(c => c.repeat(40));
+async function smokeFull(parents) {
+  const outputs = {};
+  const github = {request: async (route, args) => {
+    if (route.includes("/compare/")) {
+      assert.equal(args.basehead, `${base}...${merge}`);
+      return {data: {status: "ahead", base_commit: {sha: base}, merge_base_commit: {sha: base}, files: [{filename: "docs/notes.md"}]}};
+    }
+    assert.equal(args.ref, merge);
+    return {data: {parents: parents.map(sha => ({sha}))}};
+  }};
+  await compute(github, {eventName: "pull_request", repo: {owner: "o", repo: "r"}, sha: merge,
+    payload: {pull_request: {number: 7, base: {sha: base}, head: {sha: head}}}},
+    {setOutput: (k, v) => { outputs[k] = v; }, warning() {}});
+  return outputs.run_smoke_full;
+}
+(async () => {
+  assert.equal(await smokeFull([base, head]), "false", "an exact docs-only merge skips smoke");
+  assert.equal(await smokeFull(["e".repeat(40), head]), "true", "a stale event merge runs smoke");
+  // Non-PR events report full scope so later jobs are never skipped by a skipped detector.
+  const pushOutputs = {};
+  await compute({}, {eventName: "workflow_run", repo: {owner: "o", repo: "r"}, payload: {}},
+    {setOutput: (k, v) => { pushOutputs[k] = v; }, warning() {}});
+  assert.equal(pushOutputs.run_smoke_full, "true");
+})().catch(error => { console.error(error); process.exitCode = 1; });
+NODE
 
 echo 'PR runtime image publication contract checks passed (live GitHub and registry operations are not run)'

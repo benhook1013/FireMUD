@@ -339,15 +339,14 @@ class TextCommandInterpreterTest {
     when(pointerAuthorityService.listByRuntimeTarget(22L, 2L))
         .thenReturn(List.of(pointer("sandbox", "production", 22L, 2L, 1L, false)));
     when(gameInstanceRepository.findById(Mockito.anyLong()))
-        .thenAnswer(
-            invocation -> {
-              long sessionId = invocation.getArgument(0);
-              GameInstance instance = new GameInstance();
-              instance.setId(sessionId);
-              instance.setTenantId(22L);
-              instance.setOwnerAccountId(123L);
-              return Optional.of(instance);
-            });
+        .thenAnswer(invocation -> {
+          long sessionId = invocation.getArgument(0);
+          GameInstance instance = new GameInstance();
+          instance.setId(sessionId);
+          instance.setTenantId(22L);
+          instance.setOwnerAccountId(123L);
+          return Optional.of(instance);
+        });
 
     sessionAuthenticationService =
         new SessionAuthenticationService(

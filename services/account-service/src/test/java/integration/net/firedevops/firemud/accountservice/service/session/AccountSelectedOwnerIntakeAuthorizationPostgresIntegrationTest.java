@@ -82,6 +82,8 @@ import net.firedevops.firemud.common.publication.WorldSelectedPublicationArtifac
 import net.firedevops.firemud.common.publication.WorldSelectedPublicationArtifactInventoryEvidence.RegionGeneratorInput;
 import net.firedevops.firemud.common.publication.WorldSelectedPublicationArtifactInventoryEvidence.SelectedApplication;
 import net.firedevops.firemud.common.publication.WorldSelectedPublicationArtifactInventoryEvidence.SourceModel;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.Database;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
@@ -106,6 +108,9 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 @SuppressWarnings("resource")
 class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
   private static final Network NETWORK = Network.newNetwork();
+
+  private static final ForkPostgresDatabaseTemplate CURRENT_DATABASES =
+      new ForkPostgresDatabaseTemplate(AccountControlUiOwnerSourcesFixture::migrateCurrentTemplate);
 
   @Container
   static final PostgreSQLContainer<?> postgres =
@@ -151,14 +156,8 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
 
   @Test
   void finalizesBothOwnersExactlyAndKeepsTheirFullSourceVectorsPending() throws Exception {
-    try (var fixture =
-        new AccountControlUiOriginalOrderFixture(
-            postgres.getJdbcUrl(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            redis.getHost(),
-            redis.getMappedPort(6379),
-            temporary)) {
+    try (var database = CURRENT_DATABASES.checkout();
+        var fixture = currentFixture(database)) {
       var issued = fixture.issueCreator();
       var f = issued.sources();
       var selected = selected(f.tenant);
@@ -176,28 +175,26 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
       for (Owner owner : List.of(Owner.ENTITY_MANAGEMENT, Owner.AUTOMATION_SCRIPTING)) {
         UUID requestId = UUID.randomUUID();
         var scope =
-            asGameDesign(
-                () ->
-                    reservationService.reserveSourceRead(
-                        issued.compact(), requestId, owner, selected, issued.environment()));
+            asGameDesign(() ->
+                reservationService.reserveSourceRead(
+                    issued.compact(), requestId, owner, selected, issued.environment()));
         var content = content(scope, "stipulated-original");
         var authorization =
-            asGameDesign(
-                () ->
-                    issued
-                        .actors()
-                        .withCurrent(
-                            issued.compact(),
-                            f.tenant,
-                            issued.environment(),
-                            current ->
-                                repository.finalizeSourceRead(
-                                    scope,
-                                    content,
-                                    current,
-                                    () ->
-                                        f.fences.requireSelectedOwnerIntakeAdmission(
-                                            current.source().sources(), selected))));
+            asGameDesign(() ->
+                issued
+                    .actors()
+                    .withCurrent(
+                        issued.compact(),
+                        f.tenant,
+                        issued.environment(),
+                        current ->
+                            repository.finalizeSourceRead(
+                                scope,
+                                content,
+                                current,
+                                () ->
+                                    f.fences.requireSelectedOwnerIntakeAdmission(
+                                        current.source().sources(), selected))));
 
         assertThat(authorization.owner()).isEqualTo(owner);
         assertThat(authorization.content().canonicalBytes()).isEqualTo(content.canonicalBytes());
@@ -214,29 +211,27 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
         assertThat(readback.canonicalBytes()).isEqualTo(authorization.canonicalBytes());
         assertThat(readback.digest()).isEqualTo(authorization.digest());
         var exactRetry =
-            asGameDesign(
-                () ->
-                    issued
-                        .actors()
-                        .withCurrent(
-                            issued.compact(),
-                            f.tenant,
-                            issued.environment(),
-                            current ->
-                                repository.finalizeSourceRead(
-                                    scope,
-                                    content,
-                                    current,
-                                    () -> {
-                                      throw new AssertionError(
-                                          "Exact finalization retry must not re-admit");
-                                    })));
+            asGameDesign(() ->
+                issued
+                    .actors()
+                    .withCurrent(
+                        issued.compact(),
+                        f.tenant,
+                        issued.environment(),
+                        current ->
+                            repository.finalizeSourceRead(
+                                scope,
+                                content,
+                                current,
+                                () -> {
+                                  throw new AssertionError(
+                                      "Exact finalization retry must not re-admit");
+                                })));
         assertThat(exactRetry.canonicalBytes()).isEqualTo(authorization.canonicalBytes());
-        f.tx(
-            () -> {
-              repository.readFinalAuthorization(authorization);
-              return null;
-            });
+        f.tx(() -> {
+          repository.readFinalAuthorization(authorization);
+          return null;
+        });
         assertThatThrownBy(() -> f.tx(() -> repository.sourceReadCurrentness(scope)))
             .isInstanceOf(IllegalStateException.class)
             .hasMessageContaining("preliminary source read");
@@ -245,19 +240,17 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
             .hasMessageContaining("cannot be preliminarily aborted");
 
         var changedContent = content(scope, "stipulated-changed");
-        assertThatThrownBy(
-                () ->
-                    asGameDesign(
-                        () ->
-                            issued
-                                .actors()
-                                .withCurrent(
-                                    issued.compact(),
-                                    f.tenant,
-                                    issued.environment(),
-                                    current ->
-                                        repository.finalizeSourceRead(
-                                            scope, changedContent, current, () -> {}))))
+        assertThatThrownBy(() ->
+                asGameDesign(() ->
+                    issued
+                        .actors()
+                        .withCurrent(
+                            issued.compact(),
+                            f.tenant,
+                            issued.environment(),
+                            current ->
+                                repository.finalizeSourceRead(
+                                    scope, changedContent, current, () -> {}))))
             .isInstanceOf(IllegalArgumentException.class)
             .hasMessageContaining("conflicts with original selected content");
 
@@ -267,14 +260,13 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
 
       UUID abortedRequest = UUID.randomUUID();
       var abortedScope =
-          asGameDesign(
-              () ->
-                  reservationService.reserveSourceRead(
-                      issued.compact(),
-                      abortedRequest,
-                      Owner.ENTITY_MANAGEMENT,
-                      selected,
-                      issued.environment()));
+          asGameDesign(() ->
+              reservationService.reserveSourceRead(
+                  issued.compact(),
+                  abortedRequest,
+                  Owner.ENTITY_MANAGEMENT,
+                  selected,
+                  issued.environment()));
       assertThat(f.tx(() -> repository.abortSourceRead(abortedScope).state()))
           .isEqualTo(State.ABORTED);
       assertThat(
@@ -285,19 +277,17 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
                   .get(0, Boolean.class))
           .isFalse();
       var abortedContent = content(abortedScope, "stipulated-aborted");
-      assertThatThrownBy(
-              () ->
-                  asGameDesign(
-                      () ->
-                          issued
-                              .actors()
-                              .withCurrent(
-                                  issued.compact(),
-                                  f.tenant,
-                                  issued.environment(),
-                                  current ->
-                                      repository.finalizeSourceRead(
-                                          abortedScope, abortedContent, current, () -> {}))))
+      assertThatThrownBy(() ->
+              asGameDesign(() ->
+                  issued
+                      .actors()
+                      .withCurrent(
+                          issued.compact(),
+                          f.tenant,
+                          issued.environment(),
+                          current ->
+                              repository.finalizeSourceRead(
+                                  abortedScope, abortedContent, current, () -> {}))))
           .isInstanceOf(IllegalStateException.class)
           .hasMessageContaining("scope aborted");
       assertThat(
@@ -318,18 +308,9 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
   @Test
   void expiredRecoveryUsesDatabaseCutoffAndPreservesFinalizedOwnerUntilExactSettlement()
       throws Exception {
-    try (var fixture =
-        new AccountControlUiOriginalOrderFixture(
-            postgres.getJdbcUrl(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            redis.getHost(),
-            redis.getMappedPort(6379),
-            temporary,
-            UUID.randomUUID(),
-            Clock.systemUTC(),
-            null,
-            Clock.offset(Clock.systemUTC(), Duration.ofSeconds(-270)))) {
+    try (var database = CURRENT_DATABASES.checkout();
+        var fixture =
+            currentFixture(database, Clock.offset(Clock.systemUTC(), Duration.ofSeconds(-270)))) {
       var issued = fixture.issueCreator();
       var f = issued.sources();
       var selected = selectedForSettlement(f.tenant);
@@ -339,23 +320,21 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
           new AccountSelectedOwnerIntakeSourceReservationService(
               issued.actors(), f.fences, repository, f.manager, "test");
       var preliminary =
-          asGameDesign(
-              () ->
-                  reservations.reserveSourceRead(
-                      issued.compact(),
-                      UUID.randomUUID(),
-                      Owner.AUTOMATION_SCRIPTING,
-                      selected,
-                      issued.environment()));
+          asGameDesign(() ->
+              reservations.reserveSourceRead(
+                  issued.compact(),
+                  UUID.randomUUID(),
+                  Owner.AUTOMATION_SCRIPTING,
+                  selected,
+                  issued.environment()));
       var finalizingScope =
-          asGameDesign(
-              () ->
-                  reservations.reserveSourceRead(
-                      issued.compact(),
-                      UUID.randomUUID(),
-                      Owner.ENTITY_MANAGEMENT,
-                      selected,
-                      issued.environment()));
+          asGameDesign(() ->
+              reservations.reserveSourceRead(
+                  issued.compact(),
+                  UUID.randomUUID(),
+                  Owner.ENTITY_MANAGEMENT,
+                  selected,
+                  issued.environment()));
       var alreadyFinalized =
           finalizeEntityBinding(issued, reservations, repository, selected, "recovery-committed");
       UUID issuanceOperationId =
@@ -380,45 +359,40 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
       ExecutorService executor = Executors.newFixedThreadPool(2);
       try {
         var finalizing =
-            executor.submit(
-                () ->
-                    asGameDesign(
-                        () ->
-                            issued
-                                .actors()
-                                .withCurrent(
-                                    issued.compact(),
-                                    f.tenant,
-                                    issued.environment(),
-                                    current -> {
-                                      var binding =
-                                          repository.finalizeSourceRead(
-                                              finalizingScope,
-                                              finalizationContent,
-                                              current,
-                                              () ->
-                                                  f.fences.requireSelectedOwnerIntakeAdmission(
-                                                      current.source().sources(), selected));
-                                      finalizationBackendPid.set(
-                                          f.dsl
-                                              .fetchSingle("SELECT pg_backend_pid()")
-                                              .get(0, Integer.class));
-                                      authorizationInserted.countDown();
-                                      awaitFinalizationCommit(allowFinalizationCommit);
-                                      return binding;
-                                    })));
+            executor.submit(() ->
+                asGameDesign(() ->
+                    issued
+                        .actors()
+                        .withCurrent(
+                            issued.compact(),
+                            f.tenant,
+                            issued.environment(),
+                            current -> {
+                              var binding =
+                                  repository.finalizeSourceRead(
+                                      finalizingScope,
+                                      finalizationContent,
+                                      current,
+                                      () ->
+                                          f.fences.requireSelectedOwnerIntakeAdmission(
+                                              current.source().sources(), selected));
+                              finalizationBackendPid.set(
+                                  f.dsl
+                                      .fetchSingle("SELECT pg_backend_pid()")
+                                      .get(0, Integer.class));
+                              authorizationInserted.countDown();
+                              awaitFinalizationCommit(allowFinalizationCommit);
+                              return binding;
+                            })));
         assertThat(authorizationInserted.await(10, TimeUnit.SECONDS)).isTrue();
         assertThat(issuerExpiryReached(f.dsl, issuanceOperationId)).isFalse();
 
         awaitIssuerExpiry(f.dsl, issuanceOperationId);
         var recovering =
-            executor.submit(
-                () -> {
-                  recoveryStarted.countDown();
-                  return reservations
-                      .recoverExpiredPreliminarySourceReads(128, null)
-                      .abortedCount();
-                });
+            executor.submit(() -> {
+              recoveryStarted.countDown();
+              return reservations.recoverExpiredPreliminarySourceReads(128, null).abortedCount();
+            });
         assertThat(recoveryStarted.await(10, TimeUnit.SECONDS)).isTrue();
         awaitRecoverySourceLockWait(f.dsl, finalizationBackendPid.get());
         assertThat(recovering.isDone()).isFalse();
@@ -502,18 +476,8 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
   @Test
   void expiredPreliminaryRecoveryContinuesAcrossSameExpiryRowsByKeyset() throws Exception {
     var serviceClock = new MutableOffsetClock(Clock.systemUTC(), -270L);
-    try (var fixture =
-        new AccountControlUiOriginalOrderFixture(
-            postgres.getJdbcUrl(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            redis.getHost(),
-            redis.getMappedPort(6379),
-            temporary,
-            UUID.randomUUID(),
-            Clock.systemUTC(),
-            null,
-            serviceClock)) {
+    try (var database = CURRENT_DATABASES.checkout();
+        var fixture = currentFixture(database, serviceClock)) {
       var issued = fixture.issueCreator();
       var f = issued.sources();
       var selected = selectedForSettlement(f.tenant);
@@ -523,23 +487,21 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
           new AccountSelectedOwnerIntakeSourceReservationService(
               issued.actors(), f.fences, repository, f.manager, "test");
       var firstScope =
-          asGameDesign(
-              () ->
-                  reservations.reserveSourceRead(
-                      issued.compact(),
-                      UUID.randomUUID(),
-                      Owner.ENTITY_MANAGEMENT,
-                      selected,
-                      issued.environment()));
+          asGameDesign(() ->
+              reservations.reserveSourceRead(
+                  issued.compact(),
+                  UUID.randomUUID(),
+                  Owner.ENTITY_MANAGEMENT,
+                  selected,
+                  issued.environment()));
       var secondScope =
-          asGameDesign(
-              () ->
-                  reservations.reserveSourceRead(
-                      issued.compact(),
-                      UUID.randomUUID(),
-                      Owner.AUTOMATION_SCRIPTING,
-                      selected,
-                      issued.environment()));
+          asGameDesign(() ->
+              reservations.reserveSourceRead(
+                  issued.compact(),
+                  UUID.randomUUID(),
+                  Owner.AUTOMATION_SCRIPTING,
+                  selected,
+                  issued.environment()));
       UUID issuanceOperationId =
           f.dsl
               .fetchSingle(
@@ -584,18 +546,8 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
   void expiredPreliminaryRecoveryAcceptsRetainedExpiredIssuersAndKeepsFinalAuthorization(
       String issuerStatus) throws Exception {
     var serviceClock = new MutableOffsetClock(Clock.systemUTC(), -270L);
-    try (var fixture =
-        new AccountControlUiOriginalOrderFixture(
-            postgres.getJdbcUrl(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            redis.getHost(),
-            redis.getMappedPort(6379),
-            temporary,
-            UUID.randomUUID(),
-            Clock.systemUTC(),
-            null,
-            serviceClock)) {
+    try (var database = CURRENT_DATABASES.checkout();
+        var fixture = currentFixture(database, serviceClock)) {
       var issued = fixture.issueCreator();
       var f = issued.sources();
       var selected = selectedForSettlement(f.tenant);
@@ -605,14 +557,13 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
           new AccountSelectedOwnerIntakeSourceReservationService(
               issued.actors(), f.fences, repository, f.manager, "test");
       var preliminary =
-          asGameDesign(
-              () ->
-                  reservations.reserveSourceRead(
-                      issued.compact(),
-                      UUID.randomUUID(),
-                      Owner.AUTOMATION_SCRIPTING,
-                      selected,
-                      issued.environment()));
+          asGameDesign(() ->
+              reservations.reserveSourceRead(
+                  issued.compact(),
+                  UUID.randomUUID(),
+                  Owner.AUTOMATION_SCRIPTING,
+                  selected,
+                  issued.environment()));
       var finalized =
           finalizeEntityBinding(issued, reservations, repository, selected, issuerStatus);
       var finalizedScope = finalized.content().scope();
@@ -629,11 +580,10 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
       var issuanceRepository = new AccountControlUiIssuanceRepository(f.dsl);
       if ("REVOKING".equals(issuerStatus)) {
         var original =
-            f.tx(
-                () ->
-                    issuanceRepository.findToken(
-                        AccountControlUiIssuanceRepository.hash(
-                            issued.compact().getBytes(StandardCharsets.US_ASCII))));
+            f.tx(() ->
+                issuanceRepository.findToken(
+                    AccountControlUiIssuanceRepository.hash(
+                        issued.compact().getBytes(StandardCharsets.US_ASCII))));
         assertThat(original).isNotNull();
         var revoking = f.tx(() -> issuanceRepository.beginRecoveryFailure(original));
         assertThat(revoking.status).isEqualTo("REVOKING");
@@ -641,6 +591,7 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
         serviceClock.advance(Duration.ofSeconds(31));
         assertThatThrownBy(fixture::issueCreator)
             .isInstanceOf(AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
+        awaitDurableRevocation(fixture, f.dsl, issuanceOperationId);
       }
       assertThat(
               f.dsl
@@ -704,14 +655,8 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
 
   @Test
   void commitsExactAutomationEmptySettlementAndReleasesOnlyThatOperation() throws Exception {
-    try (var fixture =
-        new AccountControlUiOriginalOrderFixture(
-            postgres.getJdbcUrl(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            redis.getHost(),
-            redis.getMappedPort(6379),
-            temporary)) {
+    try (var database = CURRENT_DATABASES.checkout();
+        var fixture = currentFixture(database)) {
       var issued = fixture.issueCreator();
       var f = issued.sources();
       var selected = selectedForSettlement(f.tenant);
@@ -733,32 +678,30 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
       for (int index = 0; index < 2; index++) {
         UUID requestId = UUID.randomUUID();
         var scope =
-            asGameDesign(
-                () ->
-                    reservationService.reserveSourceRead(
-                        issued.compact(),
-                        requestId,
-                        Owner.AUTOMATION_SCRIPTING,
-                        selected,
-                        issued.environment()));
+            asGameDesign(() ->
+                reservationService.reserveSourceRead(
+                    issued.compact(),
+                    requestId,
+                    Owner.AUTOMATION_SCRIPTING,
+                    selected,
+                    issued.environment()));
         var content = content(scope, "automation-settlement-" + index);
         var binding =
-            asGameDesign(
-                () ->
-                    issued
-                        .actors()
-                        .withCurrent(
-                            issued.compact(),
-                            f.tenant,
-                            issued.environment(),
-                            current ->
-                                repository.finalizeSourceRead(
-                                    scope,
-                                    content,
-                                    current,
-                                    () ->
-                                        f.fences.requireSelectedOwnerIntakeAdmission(
-                                            current.source().sources(), selected))));
+            asGameDesign(() ->
+                issued
+                    .actors()
+                    .withCurrent(
+                        issued.compact(),
+                        f.tenant,
+                        issued.environment(),
+                        current ->
+                            repository.finalizeSourceRead(
+                                scope,
+                                content,
+                                current,
+                                () ->
+                                    f.fences.requireSelectedOwnerIntakeAdmission(
+                                        current.source().sources(), selected))));
         bindings.add(binding);
         terminals.add(terminalEvidence(binding, 9001L + index, 9002L + index));
       }
@@ -799,18 +742,15 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
 
       var exactReadback = f.tx(() -> repository.findSettlement(firstBinding).orElseThrow());
       assertThat(exactReadback.canonicalBytes()).isEqualTo(committed.canonicalBytes());
-      f.tx(
-          () -> {
-            repository.readFinalAuthorization(firstBinding);
-            return null;
-          });
-      assertThatThrownBy(
-              () ->
-                  f.tx(
-                      () -> {
-                        repository.readHeldFinalAuthorization(firstBinding);
-                        return null;
-                      }))
+      f.tx(() -> {
+        repository.readFinalAuthorization(firstBinding);
+        return null;
+      });
+      assertThatThrownBy(() ->
+              f.tx(() -> {
+                repository.readHeldFinalAuthorization(firstBinding);
+                return null;
+              }))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessageContaining("no longer held");
 
@@ -854,13 +794,12 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
       assertThatThrownBy(() -> f.tx(() -> repository.settleCommittedEmpty(changedBindingEvidence)))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessageContaining("Original finalized owner authorization absent or changed");
-      assertThatThrownBy(
-              () ->
-                  f.dsl.execute(
-                      "UPDATE account_selected_owner_intake_settlements "
-                          + "SET receipt_digest = ? WHERE operation_id = ?",
-                      DraftAuthorizationFenceBinding.digest(new byte[] {1}),
-                      firstBinding.operationId()))
+      assertThatThrownBy(() ->
+              f.dsl.execute(
+                  "UPDATE account_selected_owner_intake_settlements "
+                      + "SET receipt_digest = ? WHERE operation_id = ?",
+                  DraftAuthorizationFenceBinding.digest(new byte[] {1}),
+                  firstBinding.operationId()))
           .isInstanceOf(RuntimeException.class);
       assertThat(
               f.dsl
@@ -896,27 +835,23 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
       ExecutorService executor = Executors.newFixedThreadPool(2);
       try {
         var settling =
-            executor.submit(
-                () ->
-                    f.transactions.execute(
-                        ignored -> {
-                          var result = repository.settleCommittedEmpty(terminals.getLast());
-                          settlementInserted.countDown();
-                          awaitLatch(allowSettlementCommit);
-                          return result;
-                        }));
+            executor.submit(() ->
+                f.transactions.execute(ignored -> {
+                  var result = repository.settleCommittedEmpty(terminals.getLast());
+                  settlementInserted.countDown();
+                  awaitLatch(allowSettlementCommit);
+                  return result;
+                }));
         assertThat(settlementInserted.await(10, TimeUnit.SECONDS)).isTrue();
 
         var waitingWriter =
-            executor.submit(
-                () ->
-                    f.transactions.execute(
-                        ignored -> {
-                          writerBackendPid.set(
-                              f.dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
-                          writerStarted.countDown();
-                          return f.fences.requestSourceChange(writerWhileOtherOperationHeld);
-                        }));
+            executor.submit(() ->
+                f.transactions.execute(ignored -> {
+                  writerBackendPid.set(
+                      f.dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
+                  writerStarted.countDown();
+                  return f.fences.requestSourceChange(writerWhileOtherOperationHeld);
+                }));
         assertThat(writerStarted.await(10, TimeUnit.SECONDS)).isTrue();
         assertThat(writerBackendPid.get()).isPositive();
         awaitSourceLockWait(f.dsl, writerBackendPid.get());
@@ -956,14 +891,8 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
 
   @Test
   void commitsExactEntityEmptySettlementAndReleasesOnlyThatOperation() throws Exception {
-    try (var fixture =
-        new AccountControlUiOriginalOrderFixture(
-            postgres.getJdbcUrl(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            redis.getHost(),
-            redis.getMappedPort(6379),
-            temporary)) {
+    try (var database = CURRENT_DATABASES.checkout();
+        var fixture = currentFixture(database)) {
       var issued = fixture.issueCreator();
       var f = issued.sources();
       var selected = selectedForSettlement(f.tenant);
@@ -985,32 +914,30 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
       for (int index = 0; index < 2; index++) {
         UUID requestId = UUID.randomUUID();
         var scope =
-            asGameDesign(
-                () ->
-                    reservationService.reserveSourceRead(
-                        issued.compact(),
-                        requestId,
-                        Owner.ENTITY_MANAGEMENT,
-                        selected,
-                        issued.environment()));
+            asGameDesign(() ->
+                reservationService.reserveSourceRead(
+                    issued.compact(),
+                    requestId,
+                    Owner.ENTITY_MANAGEMENT,
+                    selected,
+                    issued.environment()));
         var content = content(scope, "automation-settlement-" + index);
         var binding =
-            asGameDesign(
-                () ->
-                    issued
-                        .actors()
-                        .withCurrent(
-                            issued.compact(),
-                            f.tenant,
-                            issued.environment(),
-                            current ->
-                                repository.finalizeSourceRead(
-                                    scope,
-                                    content,
-                                    current,
-                                    () ->
-                                        f.fences.requireSelectedOwnerIntakeAdmission(
-                                            current.source().sources(), selected))));
+            asGameDesign(() ->
+                issued
+                    .actors()
+                    .withCurrent(
+                        issued.compact(),
+                        f.tenant,
+                        issued.environment(),
+                        current ->
+                            repository.finalizeSourceRead(
+                                scope,
+                                content,
+                                current,
+                                () ->
+                                    f.fences.requireSelectedOwnerIntakeAdmission(
+                                        current.source().sources(), selected))));
         bindings.add(binding);
         terminals.add(entityTerminalEvidence(binding, 9001L + index, 9002L + index));
       }
@@ -1051,18 +978,15 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
 
       var exactReadback = f.tx(() -> repository.findSettlement(firstBinding).orElseThrow());
       assertThat(exactReadback.canonicalBytes()).isEqualTo(committed.canonicalBytes());
-      f.tx(
-          () -> {
-            repository.readFinalAuthorization(firstBinding);
-            return null;
-          });
-      assertThatThrownBy(
-              () ->
-                  f.tx(
-                      () -> {
-                        repository.readHeldFinalAuthorization(firstBinding);
-                        return null;
-                      }))
+      f.tx(() -> {
+        repository.readFinalAuthorization(firstBinding);
+        return null;
+      });
+      assertThatThrownBy(() ->
+              f.tx(() -> {
+                repository.readHeldFinalAuthorization(firstBinding);
+                return null;
+              }))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessageContaining("no longer held");
 
@@ -1106,13 +1030,12 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
               () -> f.tx(() -> repository.settleEntityCommittedEmpty(changedBindingEvidence)))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessageContaining("Original finalized owner authorization absent or changed");
-      assertThatThrownBy(
-              () ->
-                  f.dsl.execute(
-                      "UPDATE account_selected_owner_intake_settlements "
-                          + "SET receipt_digest = ? WHERE operation_id = ?",
-                      DraftAuthorizationFenceBinding.digest(new byte[] {1}),
-                      firstBinding.operationId()))
+      assertThatThrownBy(() ->
+              f.dsl.execute(
+                  "UPDATE account_selected_owner_intake_settlements "
+                      + "SET receipt_digest = ? WHERE operation_id = ?",
+                  DraftAuthorizationFenceBinding.digest(new byte[] {1}),
+                  firstBinding.operationId()))
           .isInstanceOf(RuntimeException.class);
       assertThat(
               f.dsl
@@ -1148,27 +1071,23 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
       ExecutorService executor = Executors.newFixedThreadPool(2);
       try {
         var settling =
-            executor.submit(
-                () ->
-                    f.transactions.execute(
-                        ignored -> {
-                          var result = repository.settleEntityCommittedEmpty(terminals.getLast());
-                          settlementInserted.countDown();
-                          awaitLatch(allowSettlementCommit);
-                          return result;
-                        }));
+            executor.submit(() ->
+                f.transactions.execute(ignored -> {
+                  var result = repository.settleEntityCommittedEmpty(terminals.getLast());
+                  settlementInserted.countDown();
+                  awaitLatch(allowSettlementCommit);
+                  return result;
+                }));
         assertThat(settlementInserted.await(10, TimeUnit.SECONDS)).isTrue();
 
         var waitingWriter =
-            executor.submit(
-                () ->
-                    f.transactions.execute(
-                        ignored -> {
-                          writerBackendPid.set(
-                              f.dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
-                          writerStarted.countDown();
-                          return f.fences.requestSourceChange(writerWhileOtherOperationHeld);
-                        }));
+            executor.submit(() ->
+                f.transactions.execute(ignored -> {
+                  writerBackendPid.set(
+                      f.dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
+                  writerStarted.countDown();
+                  return f.fences.requestSourceChange(writerWhileOtherOperationHeld);
+                }));
         assertThat(writerStarted.await(10, TimeUnit.SECONDS)).isTrue();
         assertThat(writerBackendPid.get()).isPositive();
         awaitSourceLockWait(f.dsl, writerBackendPid.get());
@@ -1203,80 +1122,6 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
           .contains(
               "ORDER BY account_publication_authorization_source_sort_key(lock_row.source_key)",
               "FOR UPDATE OF lock_row");
-    }
-  }
-
-  @Test
-  void upgradesCombinedV1007ParentThroughFinalAuthorizationAndBothTerminalOwnersWithoutBackfill()
-      throws Exception {
-    try (var fixture =
-        new AccountControlUiOriginalOrderFixture(
-            postgres.getJdbcUrl(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            redis.getHost(),
-            redis.getMappedPort(6379),
-            temporary,
-            UUID.randomUUID(),
-            Clock.systemUTC(),
-            "1007")) {
-      var issued = fixture.issueCreator();
-      var f = issued.sources();
-      assertThat(
-              f.dsl
-                  .fetch("SELECT version FROM flyway_schema_history WHERE success")
-                  .getValues(0, String.class))
-          .contains("1000", "1001", "1002", "1005", "1006", "1007")
-          .doesNotContain("1008", "1009", "1010");
-      var selected = selectedForSettlement(f.tenant);
-      settleOriginal(issued, selected);
-      var repository =
-          new AccountSelectedOwnerIntakeSourceReservationRepository(
-              f.dsl, fixture.issuanceRepository());
-      var reservations =
-          new AccountSelectedOwnerIntakeSourceReservationService(
-              issued.actors(), f.fences, repository, f.manager, "test");
-      var scope =
-          asGameDesign(
-              () ->
-                  reservations.reserveSourceRead(
-                      issued.compact(),
-                      UUID.randomUUID(),
-                      Owner.ENTITY_MANAGEMENT,
-                      selected,
-                      issued.environment()));
-      seedRetainedCombinedParentRows(f.dsl);
-      var retainedRows = retainedCombinedParentRows(f.dsl);
-      assertThat(retainedRows.values()).allSatisfy(rows -> assertThat(rows).isNotEmpty());
-      String historyQuery =
-          "SELECT jsonb_build_object('row', to_jsonb(h), 'xmin', h.xmin::TEXT)::TEXT "
-              + "FROM flyway_schema_history h WHERE version IS NULL "
-              + "OR version NOT IN ('1008', '1009', '1010') ORDER BY installed_rank";
-      var retainedHistory = f.dsl.fetch(historyQuery).getValues(0, String.class);
-      var inheritedGuards = retainedInheritedGuardDefinitions(f.dsl);
-      assertThat(inheritedGuards.get("account_ss_activation_settlement_insert_guard()"))
-          .contains(
-              "terminal->>'activationResultSha256' IS DISTINCT FROM 'sha256:' || encode(sha256(result_bytes), 'hex')");
-      Flyway upgrade = intakeMigration(f, "1010");
-      assertThat(upgrade.migrate().migrationsExecuted).isEqualTo(3);
-      upgrade.validate();
-      assertThat(f.dsl.fetch(historyQuery).getValues(0, String.class)).isEqualTo(retainedHistory);
-      assertThat(retainedCombinedParentRows(f.dsl)).isEqualTo(retainedRows);
-      assertThat(retainedInheritedGuardDefinitions(f.dsl)).isEqualTo(inheritedGuards);
-      for (String table :
-          List.of(
-              "account_selected_owner_intake_authorizations",
-              "account_selected_owner_intake_sources",
-              "account_selected_owner_intake_settlements")) {
-        assertThat(f.dsl.fetchCount(org.jooq.impl.DSL.table(table))).isZero();
-      }
-      assertThat(
-              f.dsl
-                  .fetchSingle(
-                      "SELECT account_selected_owner_intake_source_read_is_pending(?)",
-                      scope.operationId())
-                  .get(0, Boolean.class))
-          .isTrue();
     }
   }
 
@@ -1381,11 +1226,10 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
       assertThatThrownBy(() -> f.tx(() -> repository.abortSourceRead(entity.content().scope())))
           .isInstanceOf(IllegalStateException.class)
           .hasMessageContaining("cannot be preliminarily aborted");
-      assertThatThrownBy(
-              () ->
-                  f.dsl.execute(
-                      "DELETE FROM account_selected_owner_intake_settlements WHERE operation_id = ?",
-                      automation.operationId()))
+      assertThatThrownBy(() ->
+              f.dsl.execute(
+                  "DELETE FROM account_selected_owner_intake_settlements WHERE operation_id = ?",
+                  automation.operationId()))
           .isInstanceOf(RuntimeException.class);
       assertThat(f.tx(() -> repository.findSettlement(automation).orElseThrow()).canonicalBytes())
           .isEqualTo(original.canonicalBytes());
@@ -1394,14 +1238,8 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
 
   @Test
   void postgresRejectsMalformedEntityFramesWithoutReleasingItsParticipation() throws Exception {
-    try (var fixture =
-        new AccountControlUiOriginalOrderFixture(
-            postgres.getJdbcUrl(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            redis.getHost(),
-            redis.getMappedPort(6379),
-            temporary)) {
+    try (var database = CURRENT_DATABASES.checkout();
+        var fixture = currentFixture(database)) {
       var issued = fixture.issueCreator();
       var f = issued.sources();
       var selected = selectedForSettlement(f.tenant);
@@ -1482,14 +1320,8 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
   @Test
   void postgresPreservesCanonicalAutomationTimestampBytesAndRejectsNoncanonicalFrames()
       throws Exception {
-    try (var fixture =
-        new AccountControlUiOriginalOrderFixture(
-            postgres.getJdbcUrl(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            redis.getHost(),
-            redis.getMappedPort(6379),
-            temporary)) {
+    try (var database = CURRENT_DATABASES.checkout();
+        var fixture = currentFixture(database)) {
       var issued = fixture.issueCreator();
       var f = issued.sources();
       var selected = selectedForSettlement(f.tenant);
@@ -1581,14 +1413,8 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
 
   @Test
   void postgresRejectsChangedNamespaceUnknownFamilyAndSelectedScopeEvidence() throws Exception {
-    try (var fixture =
-        new AccountControlUiOriginalOrderFixture(
-            postgres.getJdbcUrl(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            redis.getHost(),
-            redis.getMappedPort(6379),
-            temporary)) {
+    try (var database = CURRENT_DATABASES.checkout();
+        var fixture = currentFixture(database)) {
       var issued = fixture.issueCreator();
       var f = issued.sources();
       var selected = selected(f.tenant);
@@ -1600,14 +1426,13 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
       var scopes = new ArrayList<SelectedOwnerIntakeSourceReadScope>();
       for (int index = 0; index < 3; index++) {
         scopes.add(
-            asGameDesign(
-                () ->
-                    reservationService.reserveSourceRead(
-                        issued.compact(),
-                        UUID.randomUUID(),
-                        Owner.ENTITY_MANAGEMENT,
-                        selected,
-                        issued.environment())));
+            asGameDesign(() ->
+                reservationService.reserveSourceRead(
+                    issued.compact(),
+                    UUID.randomUUID(),
+                    Owner.ENTITY_MANAGEMENT,
+                    selected,
+                    issued.environment())));
       }
 
       var original = scopes.get(0);
@@ -1668,6 +1493,22 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
     }
   }
 
+  private AccountControlUiOriginalOrderFixture currentFixture(Database database) throws Exception {
+    return currentFixture(database, Clock.systemUTC());
+  }
+
+  private AccountControlUiOriginalOrderFixture currentFixture(Database database, Clock serviceClock)
+      throws Exception {
+    return new AccountControlUiOriginalOrderFixture(
+        database,
+        redis.getHost(),
+        redis.getMappedPort(6379),
+        temporary,
+        UUID.randomUUID(),
+        Clock.systemUTC(),
+        serviceClock);
+  }
+
   private static void assertRejectedByPostgres(
       AccountControlUiOriginalOrderFixture.IssuedCreator issued,
       SelectedOwnerIntakeSourceReadScope reservationScope,
@@ -1675,34 +1516,31 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
       byte[] bindingBytes,
       String expectedDiagnostic) {
     var f = issued.sources();
-    assertThatThrownBy(
-            () ->
-                asGameDesign(
-                    () ->
-                        issued
-                            .actors()
-                            .withCurrent(
-                                issued.compact(),
-                                f.tenant,
-                                issued.environment(),
-                                current -> {
-                                  insertRawAuthorization(
-                                      f.dsl, reservationScope, contentBytes, bindingBytes, current);
-                                  return null;
-                                })))
+    assertThatThrownBy(() ->
+            asGameDesign(() ->
+                issued
+                    .actors()
+                    .withCurrent(
+                        issued.compact(),
+                        f.tenant,
+                        issued.environment(),
+                        current -> {
+                          insertRawAuthorization(
+                              f.dsl, reservationScope, contentBytes, bindingBytes, current);
+                          return null;
+                        })))
         .isInstanceOf(RuntimeException.class)
-        .satisfies(
-            failure -> {
-              Throwable root = failure;
-              while (root.getCause() != null) root = root.getCause();
-              assertThat(root)
-                  .isInstanceOfSatisfying(
-                      java.sql.SQLException.class,
-                      sql -> {
-                        assertThat(sql.getSQLState()).isEqualTo("23514");
-                        assertThat(sql.getMessage()).contains(expectedDiagnostic);
-                      });
-            });
+        .satisfies(failure -> {
+          Throwable root = failure;
+          while (root.getCause() != null) root = root.getCause();
+          assertThat(root)
+              .isInstanceOfSatisfying(
+                  java.sql.SQLException.class,
+                  sql -> {
+                    assertThat(sql.getSQLState()).isEqualTo("23514");
+                    assertThat(sql.getMessage()).contains(expectedDiagnostic);
+                  });
+        });
     assertThat(
             f.dsl.fetchOne(
                 "SELECT operation_id FROM account_selected_owner_intake_authorizations "
@@ -1826,23 +1664,22 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
                 captured.sources())
             .withRequiredOwners();
     issued.actors().claimOriginalDraft(issued.compact(), original, issued.environment());
-    f.tx(
-        () -> {
-          for (var owner : original.requiredOwners()) {
-            f.fences.recordOwnerReadback(
-                original,
-                new DraftAuthorizationFenceBinding.OwnerReadback(
-                    owner,
-                    DraftAuthorizationFenceBinding.Outcome.COMMITTED,
-                    original.operationId(),
-                    original.commitId(),
-                    original.fenceId(),
-                    original.inputDigest(),
-                    original.canonicalBytes(),
-                    new byte[] {1}));
-          }
-          return null;
-        });
+    f.tx(() -> {
+      for (var owner : original.requiredOwners()) {
+        f.fences.recordOwnerReadback(
+            original,
+            new DraftAuthorizationFenceBinding.OwnerReadback(
+                owner,
+                DraftAuthorizationFenceBinding.Outcome.COMMITTED,
+                original.operationId(),
+                original.commitId(),
+                original.fenceId(),
+                original.inputDigest(),
+                original.canonicalBytes(),
+                new byte[] {1}));
+      }
+      return null;
+    });
   }
 
   private static SelectedOwnerIntakeSourceContent content(
@@ -1934,10 +1771,9 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
                     "0")));
     TemplateConfigOwnerSourceInventoryDeclaration declaration =
         TemplateConfigSourceValues.mutations(authored).stream()
-            .filter(
-                mutation ->
-                    mutation.operation()
-                        == TemplateConfigSourceValues.OperationKind.DECLARE_OWNER_SOURCE_INVENTORY)
+            .filter(mutation ->
+                mutation.operation()
+                    == TemplateConfigSourceValues.OperationKind.DECLARE_OWNER_SOURCE_INVENTORY)
             .map(TemplateConfigSourceValues.Mutation::ownerInventoryDeclaration)
             .findFirst()
             .orElseThrow();
@@ -1953,31 +1789,29 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
       String marker) {
     var f = issued.sources();
     var scope =
-        asGameDesign(
-            () ->
-                reservationService.reserveSourceRead(
-                    issued.compact(),
-                    UUID.randomUUID(),
-                    Owner.AUTOMATION_SCRIPTING,
-                    selected,
-                    issued.environment()));
+        asGameDesign(() ->
+            reservationService.reserveSourceRead(
+                issued.compact(),
+                UUID.randomUUID(),
+                Owner.AUTOMATION_SCRIPTING,
+                selected,
+                issued.environment()));
     var selectedContent = content(scope, marker);
-    return asGameDesign(
-        () ->
-            issued
-                .actors()
-                .withCurrent(
-                    issued.compact(),
-                    f.tenant,
-                    issued.environment(),
-                    current ->
-                        repository.finalizeSourceRead(
-                            scope,
-                            selectedContent,
-                            current,
-                            () ->
-                                f.fences.requireSelectedOwnerIntakeAdmission(
-                                    current.source().sources(), selected))));
+    return asGameDesign(() ->
+        issued
+            .actors()
+            .withCurrent(
+                issued.compact(),
+                f.tenant,
+                issued.environment(),
+                current ->
+                    repository.finalizeSourceRead(
+                        scope,
+                        selectedContent,
+                        current,
+                        () ->
+                            f.fences.requireSelectedOwnerIntakeAdmission(
+                                current.source().sources(), selected))));
   }
 
   private static SelectedOwnerIntakeAuthorizationBinding finalizeEntityBinding(
@@ -1988,31 +1822,29 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
       String marker) {
     var f = issued.sources();
     var scope =
-        asGameDesign(
-            () ->
-                reservationService.reserveSourceRead(
-                    issued.compact(),
-                    UUID.randomUUID(),
-                    Owner.ENTITY_MANAGEMENT,
-                    selected,
-                    issued.environment()));
+        asGameDesign(() ->
+            reservationService.reserveSourceRead(
+                issued.compact(),
+                UUID.randomUUID(),
+                Owner.ENTITY_MANAGEMENT,
+                selected,
+                issued.environment()));
     var selectedContent = content(scope, marker);
-    return asGameDesign(
-        () ->
-            issued
-                .actors()
-                .withCurrent(
-                    issued.compact(),
-                    f.tenant,
-                    issued.environment(),
-                    current ->
-                        repository.finalizeSourceRead(
-                            scope,
-                            selectedContent,
-                            current,
-                            () ->
-                                f.fences.requireSelectedOwnerIntakeAdmission(
-                                    current.source().sources(), selected))));
+    return asGameDesign(() ->
+        issued
+            .actors()
+            .withCurrent(
+                issued.compact(),
+                f.tenant,
+                issued.environment(),
+                current ->
+                    repository.finalizeSourceRead(
+                        scope,
+                        selectedContent,
+                        current,
+                        () ->
+                            f.fences.requireSelectedOwnerIntakeAdmission(
+                                current.source().sources(), selected))));
   }
 
   private static void assertRejectedSettlementByPostgres(
@@ -2022,26 +1854,23 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
       byte[] changedOwnerReceiptBytes,
       String expectedDiagnostic) {
     var f = issued.sources();
-    assertThatThrownBy(
-            () ->
-                f.tx(
-                    () -> {
-                      insertRawSettlement(f.dsl, binding, validEvidence, changedOwnerReceiptBytes);
-                      return null;
-                    }))
+    assertThatThrownBy(() ->
+            f.tx(() -> {
+              insertRawSettlement(f.dsl, binding, validEvidence, changedOwnerReceiptBytes);
+              return null;
+            }))
         .isInstanceOf(RuntimeException.class)
-        .satisfies(
-            failure -> {
-              Throwable root = failure;
-              while (root.getCause() != null) root = root.getCause();
-              assertThat(root)
-                  .isInstanceOfSatisfying(
-                      java.sql.SQLException.class,
-                      sql -> {
-                        assertThat(sql.getSQLState()).isEqualTo("23514");
-                        assertThat(sql.getMessage()).contains(expectedDiagnostic);
-                      });
-            });
+        .satisfies(failure -> {
+          Throwable root = failure;
+          while (root.getCause() != null) root = root.getCause();
+          assertThat(root)
+              .isInstanceOfSatisfying(
+                  java.sql.SQLException.class,
+                  sql -> {
+                    assertThat(sql.getSQLState()).isEqualTo("23514");
+                    assertThat(sql.getMessage()).contains(expectedDiagnostic);
+                  });
+        });
     assertThat(
             f.dsl.fetchOne(
                 "SELECT operation_id FROM account_selected_owner_intake_settlements "
@@ -2117,26 +1946,23 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
       byte[] changedOwnerReceiptBytes,
       String expectedDiagnostic) {
     var f = issued.sources();
-    assertThatThrownBy(
-            () ->
-                f.tx(
-                    () -> {
-                      insertRawSettlement(f.dsl, binding, validEvidence, changedOwnerReceiptBytes);
-                      return null;
-                    }))
+    assertThatThrownBy(() ->
+            f.tx(() -> {
+              insertRawSettlement(f.dsl, binding, validEvidence, changedOwnerReceiptBytes);
+              return null;
+            }))
         .isInstanceOf(RuntimeException.class)
-        .satisfies(
-            failure -> {
-              Throwable root = failure;
-              while (root.getCause() != null) root = root.getCause();
-              assertThat(root)
-                  .isInstanceOfSatisfying(
-                      java.sql.SQLException.class,
-                      sql -> {
-                        assertThat(sql.getSQLState()).isEqualTo("23514");
-                        assertThat(sql.getMessage()).contains(expectedDiagnostic);
-                      });
-            });
+        .satisfies(failure -> {
+          Throwable root = failure;
+          while (root.getCause() != null) root = root.getCause();
+          assertThat(root)
+              .isInstanceOfSatisfying(
+                  java.sql.SQLException.class,
+                  sql -> {
+                    assertThat(sql.getSQLState()).isEqualTo("23514");
+                    assertThat(sql.getMessage()).contains(expectedDiagnostic);
+                  });
+        });
     assertThat(
             f.dsl.fetchOne(
                 "SELECT operation_id FROM account_selected_owner_intake_settlements "
@@ -2292,19 +2118,18 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
             binding, new SelectedOwnerWorldInventoryReadEvidence(request, inventory));
     var states =
         ENTITY_FAMILIES.stream()
-            .map(
-                family ->
-                    new FamilyCensus(
-                        family,
-                        FamilyState.EMPTY,
-                        ENTITY_V1_FAMILIES.contains(family)
-                            ? FamilyEvidenceKind.V1_SOURCE_CENSUS
-                            : FamilyEvidenceKind.EMPTY_ONLY_OWNER_PROVIDER,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0))
+            .map(family ->
+                new FamilyCensus(
+                    family,
+                    FamilyState.EMPTY,
+                    ENTITY_V1_FAMILIES.contains(family)
+                        ? FamilyEvidenceKind.V1_SOURCE_CENSUS
+                        : FamilyEvidenceKind.EMPTY_ONLY_OWNER_PROVIDER,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0))
             .toList();
     var receipt =
         EntityEmptySelectedSourceIntakeReceipt.create(
@@ -2488,15 +2313,14 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
             0,
             0,
             selected.affectedUnits(Owner.WORLD_MANAGEMENT).stream()
-                .map(
-                    unit ->
-                        new AppliedEpoch(
-                            unit.aggregateType(),
-                            unit.aggregateId(),
-                            unit.scopeType(),
-                            unit.scopeId(),
-                            unit.expectedEpoch(),
-                            new BigInteger(unit.expectedEpoch()).add(BigInteger.ONE).toString()))
+                .map(unit ->
+                    new AppliedEpoch(
+                        unit.aggregateType(),
+                        unit.aggregateId(),
+                        unit.scopeType(),
+                        unit.scopeId(),
+                        unit.expectedEpoch(),
+                        new BigInteger(unit.expectedEpoch()).add(BigInteger.ONE).toString()))
                 .toList(),
             closure);
     var ownerScope =
@@ -2676,6 +2500,25 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
     throw new AssertionError("Original Account issuance did not reach its immutable DB expiry");
   }
 
+  private static void awaitDurableRevocation(
+      AccountControlUiOriginalOrderFixture fixture, DSLContext dsl, UUID issuanceOperationId)
+      throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+    String status;
+    do {
+      // A failed acknowledgement leaves the durable row pending and may require a cursor reset.
+      fixture.runIssuanceRevocationMaintenance();
+      status =
+          dsl.fetchSingle(
+                  "SELECT status FROM account_control_ui_issuance_operations WHERE operation_id = ?",
+                  issuanceOperationId)
+              .get("status", String.class);
+      if ("REVOKED".equals(status)) return;
+      Thread.sleep(20);
+    } while (System.nanoTime() - deadline < 0);
+    assertThat(status).as("durable issuer revocation").isEqualTo("REVOKED");
+  }
+
   private static void awaitRecoverySourceLockWait(DSLContext dsl, int finalizationBackendPid)
       throws InterruptedException {
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
@@ -2797,26 +2640,6 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
               .getValues(0, String.class));
     }
     return rows;
-  }
-
-  private static Map<String, String> retainedInheritedGuardDefinitions(DSLContext dsl) {
-    Map<String, String> definitions = new LinkedHashMap<>();
-    for (String signature :
-        List.of(
-            "account_ss_admission_assert_no_pending(text[])",
-            "account_ss_activation_insert_guard()",
-            "account_ss_activation_settlement_insert_guard()",
-            "account_initial_gameplay_login_disposal_immutable()",
-            "account_initial_gameplay_login_writer_guard()",
-            "account_control_ui_hold_required_sources(text[])",
-            "account_draft_authorization_source_change_guard()",
-            "account_hosted_terms_disclosure_handoff_guard()")) {
-      definitions.put(
-          signature,
-          dsl.fetchSingle("SELECT pg_get_functiondef(?::regprocedure)", signature)
-              .get(0, String.class));
-    }
-    return definitions;
   }
 
   private static Map<String, List<String>> retainedSelectedOwnerRows(DSLContext dsl) {

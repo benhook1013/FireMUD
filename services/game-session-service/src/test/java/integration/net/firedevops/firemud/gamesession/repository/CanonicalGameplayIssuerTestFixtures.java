@@ -161,7 +161,7 @@ public final class CanonicalGameplayIssuerTestFixtures {
     if (username != null) builder.withAuthentication(username, password);
     RedisURI uri = builder.build();
     uri.setTimeout(Duration.ofSeconds(5));
-    RedisClient client = RedisClient.create(uri);
+    RedisClient client = PinnedRedisClient.create(uri);
     client.setOptions(
         ClientOptions.builder()
             .autoReconnect(false)

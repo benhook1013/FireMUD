@@ -60,7 +60,9 @@ if [[ "$trusted" != true ]]; then
   staging="$(mktemp -d "$CACHE_DIR/install.XXXXXX")"
   trap 'rm -rf "$staging"' EXIT
   staged_archive="$staging/lychee.tar.gz"
-  curl -fsSL --retry 3 --retry-delay 2 --retry-max-time 30 \
+  # GitHub release downloads intermittently return non-standard statuses
+  # (such as 618) that plain --retry does not cover.
+  curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --retry-max-time 120 \
     --connect-timeout 10 --max-time 60 \
     "$URL" -o "$staged_archive"
   if ! echo "${LYCHEE_LINUX_X86_64_MUSL_SHA256}  ${staged_archive}" | sha256sum --check --status; then
