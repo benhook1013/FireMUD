@@ -97,7 +97,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       Map<String, String> before = f.rows(f.tables());
       var evidence = f.owner().capture(request());
       var catalog = evidence.catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(29);
+      assertThat(catalog.catalogEpoch()).isEqualTo(30);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -130,6 +130,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           List.of(
               "tick_batch",
               "tick_effect",
+              "game_session_movement_root",
               "remote_followup_result",
               "script_pin_operation",
               "game_session_region_runtime_status",
@@ -230,7 +231,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "catalog-installation:1072",
               "catalog-installation:1073",
               "catalog-installation:1074",
-              "catalog-installation:1074.1")
+              "catalog-installation:1074.1",
+              "catalog-installation:1075")
           .noneMatch(
               identity ->
                   identity.contains(":1057:")
@@ -261,7 +263,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                       || identity.contains(":1072:")
                       || identity.contains(":1073:")
                       || identity.contains(":1074:")
-                      || identity.contains(":1074.1:"));
+                      || identity.contains(":1074.1:")
+                      || identity.contains(":1075:"));
       assertThat(
               f.dsl
                   .fetchSingle(
@@ -282,7 +285,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "game_session_current_private_playtests",
               "gameplay_command",
               "tick_batch",
-              "tick_effect")) {
+              "tick_effect",
+              "game_session_movement_root")) {
         assertThat(f.count(table)).as(table).isZero();
       }
     }
@@ -804,7 +808,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
             "CREATE MATERIALIZED VIEW catalog_probe_materialized AS SELECT id,description FROM game_manifest WITH NO DATA");
         migration(f.source, f.schema, f.history, null).migrate();
         var original = f.owner().capture(request());
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(29);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(30);
         assertThat(original.catalog().schemaFacts())
             .anyMatch(
                 fact ->
@@ -968,7 +972,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
             "1072",
             "1073",
             "1074",
-            "1074.1")) {
+            "1074.1",
+            "1075")) {
       for (String change :
           List.of("success=false", "script='wrong_installation.sql'", "type='JDBC'")) {
         try (Fixture f = fixture(null)) {
@@ -991,7 +996,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           "INSERT INTO "
               + f.history
               + "(installed_rank,version,description,type,script,checksum,installed_by,execution_time,success)"
-              + " VALUES(10000,'1075','controlled later migration','SQL','V1075__probe.sql',1,current_user,0,true)");
+              + " VALUES(10000,'1076','controlled later migration','SQL','V1076__probe.sql',1,current_user,0,true)");
       assertThatThrownBy(() -> f.owner().readExact(original.request()))
           .isInstanceOf(GameSessionRuntimeFamilyCatalogRepository.CatalogConflictException.class);
     }
@@ -1025,7 +1030,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
             "1072",
             "1073",
             "1074",
-            "1074.1")) {
+            "1074.1",
+            "1075")) {
       try (Fixture f = fixture(null)) {
         f.dsl.execute(
             "INSERT INTO "

@@ -4087,6 +4087,19 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               assertThat(regionProofs.regionLeaseStillLive()).isTrue();
               assertThat(regionProofs.foreignOwnerCapabilityRejectedWithoutStateChange()).isTrue();
               assertThat(regionProofs.expiredGrantRejectedWithoutStateChange()).isTrue();
+
+              exerciseWorldLocalMovement(
+                  gs,
+                  world,
+                  placementRequest,
+                  regionProof.operationalRegionId(),
+                  regionProof.regionEpoch(),
+                  regionProof.executorFence().longValueExact());
+              assertThat(
+                      initialLocationClient
+                          .readInitialPlayerLocation(placementRequest)
+                          .toByteArray())
+                  .containsExactly(placed.toByteArray());
             }
             // Run the genuine second-player DEMO mutation after original placement assertions.
             WorldPublishedAdmissionSourceComposition.exercise(
@@ -4112,6 +4125,123 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         shutdown(entityServer);
       }
     }
+  }
+
+  private static void exerciseWorldLocalMovement(
+      Database gs,
+      Database world,
+      CanonicalInitialPlayerLocationRequest placement,
+      UUID regionId,
+      long regionEpoch,
+      long executorFence) {
+    var target = placement.getExpectedTarget();
+    var scope =
+        new WorldPlayerMovementRepository.Scope(
+            UUID.fromString(target.getCanonicalTenantUuid()),
+            UUID.fromString(target.getGameInstanceId()),
+            UUID.fromString(target.getPlayableStateNamespaceUuid()),
+            "SHARED");
+    var characterId = UUID.fromString(placement.getCharacterUuid());
+    var actor = new WorldPlayerMovementRepository.Actor(scope, characterId);
+    var movement = new WorldPlayerMovementRepository(world.dsl(), world.manager());
+    var from = movement.read(actor).orElseThrow();
+    long destination =
+        world
+            .dsl()
+            .fetchSingle(
+                """
+            SELECT dst.room_instance_row_id
+            FROM room_instance src
+            JOIN room_instance_exit edge ON edge.from_room_instance_record_id = src.id
+            JOIN room_instance dst ON dst.id = edge.to_room_instance_record_id
+            JOIN world_instance w ON w.tenant_id = src.tenant_id
+                AND w.game_instance_id = src.game_instance_id
+            WHERE w.canonical_game_instance_id = ? AND src.room_instance_row_id = ?
+            """,
+                scope.gameInstanceId(),
+                from.roomInstanceId())
+            .get("room_instance_row_id", Long.class);
+    var root =
+        CanonicalGameplayRegionOwnerCompositionFixture.reserveMovementRoot(
+            gs.dsl(),
+            scope.tenantId(),
+            scope.gameInstanceId(),
+            scope.namespaceId(),
+            scope.playableStateScope(),
+            characterId,
+            regionId,
+            regionEpoch,
+            executorFence,
+            UUID.randomUUID().toString(),
+            from.roomInstanceId(),
+            from.version(),
+            destination);
+    assertThat(root.applied()).isFalse();
+    var move =
+        new WorldPlayerMovementRepository.Move(
+            actor,
+            root.effectId(),
+            root.requestDigest(),
+            regionId,
+            regionEpoch,
+            executorFence,
+            from,
+            destination);
+
+    assertThat(movement.listOccupants(scope, from.roomInstanceId(), null, 10))
+        .contains(characterId);
+    var committed = movement.commit(move);
+    var current = new WorldPlayerMovementRepository.Location(destination, from.version() + 1);
+    assertThat(committed.destination()).isEqualTo(current);
+    var worldReadback =
+        new WorldPlayerMovementRepository(world.dsl(), world.manager())
+            .readReceipt(move)
+            .orElseThrow();
+    assertThat(worldReadback).isEqualTo(committed);
+    CanonicalGameplayRegionOwnerCompositionFixture.completeMovementRoot(
+        gs.dsl(),
+        root,
+        worldReadback.effectId(),
+        worldReadback.requestDigest(),
+        worldReadback.destination().roomInstanceId(),
+        worldReadback.destination().version());
+    var replayedRoot =
+        CanonicalGameplayRegionOwnerCompositionFixture.readMovementRoot(gs.dsl(), root);
+    assertThat(replayedRoot.effectId()).isEqualTo(root.effectId());
+    assertThat(replayedRoot.requestDigest()).isEqualTo(root.requestDigest());
+    assertThat(replayedRoot.applied()).isTrue();
+    assertThat(movement.read(actor)).contains(current);
+    assertThat(movement.listOccupants(scope, from.roomInstanceId(), null, 10))
+        .doesNotContain(characterId);
+    assertThat(movement.listOccupants(scope, destination, null, 10)).contains(characterId);
+    assertThat(movement.commit(move)).isEqualTo(committed);
+    assertThat(
+            world
+                .dsl()
+                .fetchSingle(
+                    "SELECT count(*) FROM world_player_movement_receipt"
+                        + " WHERE canonical_tenant_id = ? AND canonical_game_instance_id = ?"
+                        + " AND effect_id = ?",
+                    scope.tenantId(),
+                    scope.gameInstanceId(),
+                    root.effectId())
+                .get(0, Long.class))
+        .isEqualTo(1L);
+
+    var conflictingReplay =
+        new WorldPlayerMovementRepository.Move(
+            actor,
+            root.effectId(),
+            "sha256:" + "b".repeat(64),
+            regionId,
+            regionEpoch,
+            executorFence,
+            from,
+            destination);
+    assertThatThrownBy(() -> movement.commit(conflictingReplay))
+        .isInstanceOf(DataAccessException.class)
+        .hasMessageContaining("World movement effect differs");
+    assertThat(movement.read(actor)).contains(current);
   }
 
   /**

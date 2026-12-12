@@ -1927,8 +1927,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                   .fetch(
                       "SELECT catalog_epoch FROM world_runtime_family_catalog_epoch ORDER BY catalog_epoch")
                   .getValues(0, Long.class))
-          .as("V1046 through V1050 and V1070 through V1077 install thirteen catalog epochs")
-          .containsExactly(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L, 11L, 12L, 13L);
+          .as("V1046 through V1050 and V1070 through V1078 install fourteen catalog epochs")
+          .containsExactly(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L, 11L, 12L, 13L, 14L);
       assertThat(
               connection
                   .fetchSingle("SELECT count(*) FROM world_runtime_family_catalog_snapshot")
@@ -1964,6 +1964,11 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
       assertThat(
               retainedRowsAtDefaultFrontierOriginalColumns.remove(
                   "world_run_owned_fixture_activation_manifest"))
+          .isNotNull()
+          .isEmpty();
+      assertThat(
+              retainedRowsAtDefaultFrontierOriginalColumns.remove("world_player_movement_receipt"))
+          .as("V1078 installs an empty movement receipt table")
           .isNotNull()
           .isEmpty();
       for (String extendedTable :
@@ -3729,6 +3734,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     versions.add("1075");
     versions.add("1076");
     versions.add("1077");
+    versions.add("1078");
     return List.copyOf(versions);
   }
 

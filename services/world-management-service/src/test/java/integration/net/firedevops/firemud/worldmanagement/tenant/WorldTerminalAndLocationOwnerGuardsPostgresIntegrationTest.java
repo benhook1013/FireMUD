@@ -251,27 +251,9 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
                   "world_canonical_initial_player_location_operation",
                   OPERATION_TRUNCATE_TRIGGER))
           .isEqualTo(operationTruncateBefore);
-      assertSqlState(
-          upgradeSource,
-          "TRUNCATE TABLE \""
-              + upgradeSchema
-              + "\".world_canonical_initial_player_location_operation, \""
-              + upgradeSchema
-              + "\".character_location",
-          "55000");
-      assertSqlState(
-          upgradeSource, "TRUNCATE TABLE \"" + upgradeSchema + "\".character_location", "55000");
+      assertLocationTruncateRefusals(upgradeSource);
       exerciseCharacterLocationDeleteProbe(upgradeSource, upgradeSchema);
-      assertSqlState(
-          freshSource,
-          "TRUNCATE TABLE \""
-              + freshSchema
-              + "\".world_canonical_initial_player_location_operation, \""
-              + freshSchema
-              + "\".character_location",
-          "55000");
-      assertSqlState(
-          freshSource, "TRUNCATE TABLE \"" + freshSchema + "\".character_location", "55000");
+      assertLocationTruncateRefusals(freshSource);
       exerciseCharacterLocationDeleteProbe(freshSource, freshSchema);
     }
   }
@@ -1109,6 +1091,21 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
         assertThat(failure.getSQLState()).isEqualTo(expectedSqlState);
       }
     }
+  }
+
+  private static void assertLocationTruncateRefusals(DriverManagerDataSource source)
+      throws SQLException {
+    // Each test data source selects its own temporary schema when opening a connection.
+    // With the referencing table omitted, PostgreSQL rejects the FK before firing triggers.
+    assertSqlState(source, "TRUNCATE TABLE character_location", "0A000");
+    assertSqlState(
+        source,
+        "TRUNCATE TABLE world_canonical_initial_player_location_operation,"
+            + " character_location, world_player_movement_receipt",
+        "55000");
+    assertSqlState(
+        source, "TRUNCATE TABLE character_location, world_player_movement_receipt", "55000");
+    assertSqlState(source, "TRUNCATE TABLE world_player_movement_receipt", "23514");
   }
 
   private static void exerciseCharacterLocationDeleteProbe(

@@ -921,8 +921,9 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
             .equals(expectedStartLocation.roomTemplateId())
         || required(location, "initial_runtime_room_instance_id", Long.class)
             != expectedRuntimeRoomInstanceId
-        || required(location, "runtime_room_instance_id", Long.class)
-            != expectedRuntimeRoomInstanceId
+        || (required(location, "row_version", Long.class) == 0
+            && required(location, "runtime_room_instance_id", Long.class)
+                != expectedRuntimeRoomInstanceId)
         || !required(location, "initial_admission_hold_id", UUID.class)
             .equals(parsed.initialAdmissionHoldId())
         || !required(location, "initial_admission_hold_fence", UUID.class)

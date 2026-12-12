@@ -103,19 +103,23 @@ public class ItemInstanceRepository {
     return fetchMany(condition, ITEM_INSTANCES.ID.asc());
   }
 
-  public List<ItemInstance>
-      findByTenantIdAndGameInstanceIdAndRoomInstanceIdAndItem_IdAndCharacterIsNullAndEquipmentSlotIsNullOrderByIdAsc(
-          Long tenantId, String gameInstanceId, String roomInstanceId, Long itemId) {
+  public List<ItemInstance> lockGroundPickupSources(
+      Long tenantId, String gameInstanceId, String roomInstanceId, Long itemId) {
     Condition condition =
         ITEM_INSTANCES
             .TENANT_ID
             .eq(tenantId)
             .and(ITEM_INSTANCES.GAME_INSTANCE_ID.eq(gameInstanceId))
             .and(ITEM_INSTANCES.ROOM_INSTANCE_ID.eq(roomInstanceId))
-            .and(ITEM_INSTANCES.ITEM_ID.eq(itemId))
             .and(ITEM_INSTANCES.CHARACTER_ID.isNull())
-            .and(ITEM_INSTANCES.EQUIPMENT_SLOT.isNull());
-    return fetchMany(condition, ITEM_INSTANCES.ID.asc());
+            .and(ITEM_INSTANCES.EQUIPMENT_SLOT.isNull())
+            .and(ITEM_INSTANCES.CONTAINER_INSTANCE_ID.isNull())
+            .and(ITEM_INSTANCES.ITEM_ID.eq(itemId));
+    return baseSelect(condition)
+        .orderBy(ITEM_INSTANCES.ID.asc())
+        .forUpdate()
+        .of(ITEM_INSTANCES)
+        .fetch(this::toEntity);
   }
 
   public Optional<ItemInstance>

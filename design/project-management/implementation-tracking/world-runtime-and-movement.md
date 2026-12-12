@@ -6,6 +6,12 @@ This is a non-normative implementation tracker for world runtime and movement. C
 
 ## Current Status
 
+### World-local player movement
+
+The prepared World owner transaction updates the existing `character_location` row along a canonical same-region exit and commits an immutable movement receipt with it. The player's current location and room occupancy use the same location row. Initial placement retains its original room and operation evidence through later moves. World can read an exact retained movement receipt independently of dispatch.
+
+Game Session has prepared a same-region MOVE root repository. It allocates the UUIDv7 once for the frozen command plan, serializes an actor's open moves, and retains the barrier until the exact World receipt is recorded under current Game Session authority. The current tick executor still needs canonical admission and World transport wiring. The Entity pickup transaction serializes competing claims on the same ground item. Move-then-pickup still requires the shared actor gate plus World targeting evidence validated at Entity commit.
+
 ### Canonical initial player location preparation
 
 The selected initial-room region read is now local source preparation in the existing World service, with the matching Game Session client and independent lifecycle resolver. It preserves immutable placement storage/results, checks the actual room-to-zone-to-region mappings and current initial room, and keeps every owner manually composed and unregistered. The production query uses the current `room_instance_row_id` column. R584 freshly passes 44 focused unit, controlled mTLS and PostgreSQL cases with zero failures, errors or skips; the native case executes `EXPLAIN` on the exact production query after actual migrations and verifies refusal. That is schema/refusal proof, not a positive authorized region selection. Its aggregate failed solely on the Game Session immutable-protobuf getter exposure warning. R587 applies a narrow suppression justified by generated protobuf immutability and passes the affected enabled main Checkstyle, SpotBugs and formatting checks; it does not repeat or relabel the 44 passing R584 cases. Independent inspection confirms both exact R584 PostgreSQL/Ryuk containers absent. Positive multi-region placement/replay still requires genuine authorized `ACTIVE`, hold, pointer and Entity receipt sources, and the player-binding gate consumer remains unfinished. No original end-to-end Gate testing or admission completion is claimed.

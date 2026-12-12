@@ -465,9 +465,8 @@ public class InventoryServiceImpl implements InventoryService {
       String stackFamilyKey,
       String notFoundMessage) {
     List<ItemStack> stacks =
-        itemStackRepository
-            .findByTenantIdAndGameInstanceIdAndRoomInstanceIdAndCharacterIsNullAndEquipmentSlotIsNullAndContainerInstanceIsNullAndItem_IdOrderByIdAsc(
-                tenantId, gameInstanceId, roomInstanceId, item.getId());
+        itemStackRepository.lockGroundPickupSources(
+            tenantId, gameInstanceId, roomInstanceId, item.getId());
     return requireSingleStackSource(stacks, item, stackFamilyKey, notFoundMessage);
   }
 
@@ -517,9 +516,8 @@ public class InventoryServiceImpl implements InventoryService {
       String containerInstanceId,
       int quantity) {
     List<ItemInstance> matches =
-        itemInstanceRepository
-            .findByTenantIdAndGameInstanceIdAndRoomInstanceIdAndItem_IdAndCharacterIsNullAndEquipmentSlotIsNullOrderByIdAsc(
-                tenantId, gameInstanceId, roomInstanceId, item.getId());
+        itemInstanceRepository.lockGroundPickupSources(
+            tenantId, gameInstanceId, roomInstanceId, item.getId());
     return selectMatchingInstances(
         matches, item, itemInstanceId, containerInstanceId, quantity, "Room ground item not found");
   }

@@ -1,0 +1,253 @@
+package net.firedevops.firemud.gamesession.repository;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.UUID;
+import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
+import net.firedevops.firemud.test.TestContainerImages;
+import org.jooq.DSLContext;
+import org.jooq.SQLDialect;
+import org.jooq.impl.DSL;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+
+/** PostgreSQL proof of durable same-region MOVE root reservation and actor serialization. */
+@Testcontainers(disabledWithoutDocker = true)
+@SuppressWarnings("resource")
+class CanonicalMovementRootRepositoryPostgresIntegrationTest {
+  private static final String MIGRATION_LOCATION =
+      "filesystem:" + Path.of("src/main/resources/db/migration").toAbsolutePath().normalize();
+  private static final UUID TENANT_ID = UUID.fromString("22222222-2222-4222-8222-222222222222");
+  private static final UUID GAME_INSTANCE_ID =
+      UUID.fromString("55555555-5555-4555-8555-555555555555");
+  private static final UUID NAMESPACE_ID = UUID.fromString("33333333-3333-4333-8333-333333333333");
+  private static final UUID CHARACTER_ID = UUID.fromString("77777777-7777-4777-8777-777777777777");
+  private static final UUID REGION_ID = UUID.fromString("66666666-6666-4666-8666-666666666666");
+  private static final UUID CANONICAL_REGION_ID =
+      UUID.fromString("88888888-8888-4888-8888-888888888888");
+  private static final UUID CAPTURE_ID = UUID.fromString("99999999-9999-4999-8999-999999999999");
+  private static final long REGION_EPOCH = 7;
+  private static final long EXECUTOR_FENCE = 11;
+
+  @Container
+  static final PostgreSQLContainer<?> POSTGRES =
+      new PostgreSQLContainer<>(TestContainerImages.postgres());
+
+  private String schema;
+  private DriverManagerDataSource dataSource;
+  private DSLContext dsl;
+  private CanonicalMovementRootRepository repository;
+
+  @BeforeEach
+  void allocateIsolatedOwnerSchema() {
+    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
+    schema = "gs_move_root_" + UUID.randomUUID().toString().replace("-", "");
+    dataSource =
+        CanonicalGameplayIssuerTestFixtures.dataSource(
+            POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword(), schema);
+  }
+
+  @AfterEach
+  void dropOwnedSchema() {
+    if (schema != null) {
+      CanonicalGameplayIssuerTestFixtures.dropSchema(
+          dataSource, schema, "Could not drop isolated MOVE root test schema");
+    }
+  }
+
+  @Test
+  void sameActorMoveWaitsForWorldReceiptThenReceivesANewUuidV7Root() {
+    migrateCurrentSchema();
+    CanonicalMovementPlan firstPlan = plan("command-first", 101, 4, 102);
+
+    var firstRoot = repository.reserve(firstPlan).orElseThrow();
+    assertThat(firstRoot.effectId().version()).isEqualTo(7);
+    assertThat(firstRoot.requestDigest()).isEqualTo(firstPlan.digest());
+    assertThat(firstRoot.applied()).isFalse();
+
+    var exactReplay = repository.reserve(firstPlan).orElseThrow();
+    assertThat(exactReplay).isEqualTo(firstRoot);
+
+    CanonicalMovementPlan reboundCommand =
+        new CanonicalMovementPlan(
+            firstPlan.tenantId(),
+            firstPlan.gameInstanceId(),
+            firstPlan.namespaceId(),
+            firstPlan.playableStateScope(),
+            firstPlan.characterId(),
+            firstPlan.regionId(),
+            firstPlan.regionEpoch(),
+            firstPlan.executorFence(),
+            firstPlan.commandId(),
+            firstPlan.fromRoomId(),
+            firstPlan.fromLocationVersion(),
+            103);
+    assertThatThrownBy(() -> repository.reserve(reboundCommand))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(rootCount()).isEqualTo(1L);
+    assertThat(repository.reserve(firstPlan)).contains(firstRoot);
+
+    CanonicalMovementPlan nextPlan = plan("command-next", 102, 5, 103);
+    assertThat(repository.reserve(nextPlan)).isEmpty();
+    assertThat(rootCount()).isEqualTo(1L);
+
+    var receipt =
+        new CanonicalMovementRootRepository.WorldReceipt(
+            firstRoot.effectId(), firstRoot.requestDigest(), nextPlan.fromRoomId(), 5);
+    assertThat(repository.complete(firstPlan, receipt)).isTrue();
+    assertThat(repository.complete(firstPlan, receipt)).isTrue();
+    var completedReplay = repository.reserve(firstPlan).orElseThrow();
+    assertThat(completedReplay.effectId()).isEqualTo(firstRoot.effectId());
+    assertThat(completedReplay.requestDigest()).isEqualTo(firstRoot.requestDigest());
+    assertThat(completedReplay.applied()).isTrue();
+
+    var nextRoot = repository.reserve(nextPlan).orElseThrow();
+    assertThat(nextRoot.effectId().version()).isEqualTo(7);
+    assertThat(nextRoot.effectId()).isNotEqualTo(firstRoot.effectId());
+    assertThat(nextRoot.requestDigest()).isEqualTo(nextPlan.digest());
+    assertThat(nextRoot.applied()).isFalse();
+    assertThat(rootCount()).isEqualTo(2L);
+  }
+
+  @Test
+  void staleFenceAndPausedRegionDoNotAllocateMovementRoots() {
+    migrateCurrentSchema();
+    CanonicalMovementPlan staleFence =
+        new CanonicalMovementPlan(
+            TENANT_ID,
+            GAME_INSTANCE_ID,
+            NAMESPACE_ID,
+            "SHARED",
+            CHARACTER_ID,
+            REGION_ID,
+            REGION_EPOCH,
+            EXECUTOR_FENCE - 1,
+            "stale-fence-command",
+            101,
+            4,
+            102);
+    assertThat(repository.reserve(staleFence)).isEmpty();
+
+    dsl.execute(
+        "UPDATE game_session_region_runtime_status SET paused = true"
+            + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
+        TENANT_ID,
+        GAME_INSTANCE_ID,
+        REGION_ID);
+    assertThat(repository.reserve(plan("paused-command", 101, 4, 102))).isEmpty();
+    assertThat(rootCount()).isZero();
+  }
+
+  @Test
+  void migrationRetainsPreexistingRegionAndCatalogEvidenceThenAllowsFirstMoveRoot() {
+    CanonicalGameplayIssuerTestFixtures.migrateSchema(
+        dataSource, schema, MIGRATION_LOCATION, "1074.1");
+    dsl = DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
+    insertCurrentRegion(dsl, false);
+    var originalRegion =
+        dsl.fetchOne(
+            "SELECT * FROM game_session_region_runtime_status"
+                + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
+            TENANT_ID,
+            GAME_INSTANCE_ID,
+            REGION_ID);
+    List<org.jooq.Record> originalCatalogEpochs =
+        dsl.fetch(
+            "SELECT catalog_epoch, catalog_bytes, catalog_digest"
+                + " FROM game_session_runtime_family_catalog_epoch ORDER BY catalog_epoch");
+    assertThat(originalRegion).isNotNull();
+    assertThat(originalCatalogEpochs).isNotEmpty();
+
+    CanonicalGameplayIssuerTestFixtures.migrateSchema(dataSource, schema, MIGRATION_LOCATION, null);
+    var retainedRegion =
+        dsl.fetchOne(
+            "SELECT * FROM game_session_region_runtime_status"
+                + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
+            TENANT_ID,
+            GAME_INSTANCE_ID,
+            REGION_ID);
+    assertThat(retainedRegion).isEqualTo(originalRegion);
+    List<org.jooq.Record> retainedCatalogEpochs =
+        dsl.fetch(
+            "SELECT catalog_epoch, catalog_bytes, catalog_digest"
+                + " FROM game_session_runtime_family_catalog_epoch"
+                + " WHERE catalog_epoch <= ? ORDER BY catalog_epoch",
+            originalCatalogEpochs.getLast().get("catalog_epoch", Long.class));
+    assertThat(retainedCatalogEpochs).containsExactlyElementsOf(originalCatalogEpochs);
+
+    repository = new CanonicalMovementRootRepository(dsl);
+    assertThat(rootCount()).isZero();
+    var plan = plan("post-migration-command", 101, 4, 102);
+    var root = repository.reserve(plan).orElseThrow();
+    assertThat(root.effectId().version()).isEqualTo(7);
+    assertThat(root.requestDigest()).isEqualTo(plan.digest());
+    assertThat(root.applied()).isFalse();
+    assertThat(rootCount()).isEqualTo(1L);
+  }
+
+  private void migrateCurrentSchema() {
+    CanonicalGameplayIssuerTestFixtures.migrateSchema(dataSource, schema, MIGRATION_LOCATION, null);
+    dsl = DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
+    insertCurrentRegion(dsl, false);
+    repository = new CanonicalMovementRootRepository(dsl);
+  }
+
+  private CanonicalMovementPlan plan(
+      String commandId, long fromRoomId, long fromLocationVersion, long toRoomId) {
+    return new CanonicalMovementPlan(
+        TENANT_ID,
+        GAME_INSTANCE_ID,
+        NAMESPACE_ID,
+        "SHARED",
+        CHARACTER_ID,
+        REGION_ID,
+        REGION_EPOCH,
+        EXECUTOR_FENCE,
+        commandId,
+        fromRoomId,
+        fromLocationVersion,
+        toRoomId);
+  }
+
+  private long rootCount() {
+    return dsl.fetchSingle("SELECT count(*) FROM game_session_movement_root").get(0, Long.class);
+  }
+
+  private static void insertCurrentRegion(DSLContext dsl, boolean paused) {
+    String digest = "a".repeat(64);
+    dsl.execute(
+        """
+        INSERT INTO game_session_region_runtime_status
+            (tenant_id, game_instance_id, canonical_region_id, region_id, tenant_region_tag,
+             lifecycle_epoch, lifecycle_row_version, lifecycle_request_bytes, capture_id,
+             graph_sha256, preparation_input_digest, region_epoch, executor_fence,
+             lease_token_correlation, owner_service, owner_instance_id, paused,
+             last_committed_tick_id, updated_at)
+        VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?,
+                'game-session-service', 'movement-root-test-owner', ?, -1, CURRENT_TIMESTAMP)
+        """,
+        TENANT_ID,
+        GAME_INSTANCE_ID,
+        CANONICAL_REGION_ID,
+        REGION_ID,
+        CanonicalGameplayRegionRedisKeys.tenantRegionTag(TENANT_ID, GAME_INSTANCE_ID, REGION_ID),
+        "synthetic-movement-test-region".getBytes(StandardCharsets.UTF_8),
+        CAPTURE_ID,
+        digest,
+        "sha256:" + digest,
+        REGION_EPOCH,
+        EXECUTOR_FENCE,
+        digest,
+        paused);
+  }
+}
