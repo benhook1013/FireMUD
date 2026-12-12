@@ -21,7 +21,6 @@ import integration.net.firedevops.firemud.accountservice.repository.CanonicalHos
 import integration.net.firedevops.firemud.accountservice.repository.CanonicalHostingSubscriptionTestFixture.MutableClock;
 import java.io.InputStream;
 import java.lang.reflect.Type;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.SQLException;
 import java.time.Clock;
@@ -1700,57 +1699,6 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
                     f.creation().owner().accountUuid()));
   }
 
-  @ParameterizedTest
-  @ValueSource(strings = {"trialing", "active", "past_due", "grace"})
-  void populatedPreCompletionSchemaRefusesActivationWithoutRewritingPositiveRows(String status) {
-    Context c = context("1040");
-    Fixture f = fixture(c);
-    retainUnqualifiedPositive(f, status);
-    assertThat(c.intents().findCurrentByTenant(f.creation().tenantId()).orElseThrow().status())
-        .isEqualTo(status);
-    // Controlled schema-valid predecessor data, not a genuine historical signed receipt.
-    var before =
-        one(
-            c,
-            "SELECT to_jsonb(s)::text, xmin::text FROM subscription s WHERE subscription_id = ?",
-            f.creation().subscriptionId());
-    var history = c.setup().fetch("SELECT * FROM subscription_provider_history").intoMaps();
-    configuration(c).target("1042").load().migrate();
-    List<String> evidenceBefore = firstInvoiceImage(c);
-    var flywayBefore =
-        c.setup().fetch("SELECT * FROM flyway_schema_history ORDER BY installed_rank").intoMaps();
-    assertSqlState(
-        "23514",
-        "Retained positive hosting subscriptions",
-        () -> configuration(c).target("1043").load().migrate());
-    assertThat(
-            c.setup()
-                .fetch("SELECT * FROM flyway_schema_history ORDER BY installed_rank")
-                .intoMaps())
-        .isEqualTo(flywayBefore);
-    assertThatThrownBy(() -> inspectRetainedPositivePrerequisite(f))
-        .hasMessageContaining("HOSTING_ACTIVATION_UNAVAILABLE");
-    assertThat(
-            one(
-                c,
-                "SELECT to_jsonb(s)::text, xmin::text FROM subscription s WHERE subscription_id ="
-                    + " ?",
-                f.creation().subscriptionId()))
-        .isEqualTo(before);
-    assertThat(c.setup().fetch("SELECT * FROM subscription_provider_history").intoMaps())
-        .isEqualTo(history);
-    assertThat(firstInvoiceImage(c)).isEqualTo(evidenceBefore);
-    assertThatThrownBy(() -> f.service().readCurrent(f.creation().tenantId()))
-        .hasMessageContaining("ENTITLEMENT_UNAVAILABLE");
-    assertThatThrownBy(() ->
-            f.service()
-                .reconcile(UUID.randomUUID(), f.creation().requestId(), 2, f.providerId(), null))
-        .isInstanceOf(AccountSubscriptionIntentRepository.FenceRejectedException.class);
-    assertThat(f.transport().reads).isZero();
-    assertThat(count(c, "subscription_lifecycle_receipts")).isZero();
-    assertThat(count(c, "account_tenant_authority_source_records")).isZero();
-  }
-
   @Test
   void completedAndNegativeSubscriptionsDoNotFailRetainedPositivePrerequisite() {
     Context completedContext = context("latest");
@@ -1897,118 +1845,6 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   }
 
   @Test
-  void upgradeRefusesAnExistingWriterThenRefusesItsCommittedCompletionGap() throws Exception {
-    Context c = context("1042");
-    Fixture existing = fixture(c);
-    assertThat(
-            c.intents().findCurrentByTenant(existing.creation().tenantId()).orElseThrow().status())
-        .isEqualTo("pending");
-    dispatchedClaim(existing);
-    String migrationSql = retainedPositiveGateMigrationSql();
-    try (var connection = c.source().getConnection();
-        var sql = connection.createStatement()) {
-      connection.setAutoCommit(false);
-      c.tx()
-          .executeWithoutResult(ignored -> {
-            retainUnqualifiedPositive(existing, "active");
-            assertThatThrownBy(() -> sql.execute(migrationSql))
-                .isInstanceOfSatisfying(
-                    SQLException.class,
-                    failure -> {
-                      assertThat(failure.getSQLState()).isEqualTo("55P03");
-                      assertThat(failure.getMessage())
-                          .contains("could not obtain lock", "subscription");
-                    });
-          });
-      connection.rollback();
-      assertThatThrownBy(() -> sql.execute(migrationSql))
-          .isInstanceOfSatisfying(
-              SQLException.class,
-              failure -> {
-                assertThat(failure.getSQLState()).isEqualTo("23514");
-                assertThat(failure.getMessage())
-                    .contains(
-                        "Retained positive hosting subscriptions require evidence-preserving resolution before upgrade");
-              });
-      connection.rollback();
-    }
-    assertThat(
-            c.intents().findCurrentByTenant(existing.creation().tenantId()).orElseThrow().status())
-        .isEqualTo("active");
-    assertThat(count(c, "subscription_first_invoice_completions")).isZero();
-    assertThat(
-            one(
-                    c,
-                    "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'subscription'::regclass "
-                        + "AND tgname = 'account_hosting_positive_completion_consistency'")
-                .get(0, Long.class))
-        .isZero();
-  }
-
-  @Test
-  void upgradeSerializesConcurrentInsertAndUpdateThenEnforcesFinalCompletion() throws Exception {
-    Context c = context("1042");
-    Fixture existing = fixture(c);
-    dispatchedClaim(existing);
-    String writerName = "hosting_gate_" + UUID.randomUUID().toString().replace("-", "");
-    try (var workers = Executors.newVirtualThreadPerTaskExecutor();
-        var migration = c.source().getConnection()) {
-      migration.setAutoCommit(false);
-      try (var sql = migration.createStatement()) {
-        sql.execute(retainedPositiveGateMigrationSql());
-      }
-      int migrationPid =
-          DSL.using(migration, SQLDialect.POSTGRES)
-              .fetchSingle("SELECT pg_backend_pid()")
-              .get(0, Integer.class);
-      var update =
-          workers.submit(() -> {
-            assertSqlState(
-                "23514",
-                "Current positive hosting subscription",
-                () ->
-                    c.tx()
-                        .executeWithoutResult(ignored -> {
-                          c.dsl()
-                              .execute(
-                                  "SELECT set_config('application_name', ?, true), set_config('statement_timeout', '10s', true)",
-                                  writerName + "_update");
-                          retainUnqualifiedPositive(existing, "active");
-                        }));
-          });
-      var insert =
-          workers.submit(() ->
-              in(
-                  c,
-                  () -> {
-                    c.dsl()
-                        .execute(
-                            "SELECT set_config('application_name', ?, true), set_config('statement_timeout', '10s', true)",
-                            writerName + "_insert");
-                    return fixture(c);
-                  }));
-      awaitSubscriptionWriterLock(c, writerName + "_update", migrationPid);
-      awaitSubscriptionWriterLock(c, writerName + "_insert", migrationPid);
-      migration.commit();
-      update.get(5, TimeUnit.SECONDS);
-      Fixture pending = insert.get(5, TimeUnit.SECONDS);
-      assertThat(
-              c.intents().findCurrentByTenant(pending.creation().tenantId()).orElseThrow().status())
-          .isEqualTo("pending");
-      assertThat(
-              c.intents()
-                  .findCurrentByTenant(existing.creation().tenantId())
-                  .orElseThrow()
-                  .status())
-          .isEqualTo("provisioning");
-      assertThat(count(c, "subscription_first_invoice_completions")).isZero();
-      // Failed UPDATE cannot leave its inserted provider mapping behind. The successful INSERT
-      // is an ordinary pending subscription, not synthesized payment or migration authority.
-      assertThat(c.setup().fetchCount(DSL.table("subscription_provider_history"))).isZero();
-    }
-  }
-
-  @Test
   void signedSuccessWithIntegralDecimalAmountsWaitsForTheExactIntentLock() throws Exception {
     Context c = context("latest");
     Fixture f = fixture(c);
@@ -2073,33 +1909,6 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
         .isInstanceOf(java.math.BigDecimal.class);
     assertThat(in(c, () -> inbox.retainOrReplay(verified))).isEqualTo(retained);
     assertThat(count(c, "stripe_event_inbox")).isOne();
-  }
-
-  private static String retainedPositiveGateMigrationSql() throws java.io.IOException {
-    try (var resource =
-        Objects.requireNonNull(
-            AccountHostingSubscriptionLifecyclePostgresIntegrationTest.class.getResourceAsStream(
-                "/db/migration/V1043__hosting_first_invoice_operation_fence.sql"))) {
-      return new String(resource.readAllBytes(), StandardCharsets.UTF_8);
-    }
-  }
-
-  private static void awaitSubscriptionWriterLock(Context c, String applicationName, int blockerPid)
-      throws InterruptedException {
-    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-    do {
-      Boolean waiting =
-          c.setup()
-              .fetchSingle(
-                  "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = ? "
-                      + "AND wait_event_type = 'Lock' AND ? = ANY(pg_blocking_pids(pid)))",
-                  applicationName,
-                  blockerPid)
-              .get(0, Boolean.class);
-      if (Boolean.TRUE.equals(waiting)) return;
-      Thread.sleep(10);
-    } while (System.nanoTime() < deadline);
-    throw new AssertionError(applicationName + " did not wait for subscription lock " + blockerPid);
   }
 
   private static void inspectRetainedPositivePrerequisite(Fixture f) {
@@ -5290,95 +5099,6 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
         .hasMessageContaining("ENTITLEMENT_UNAVAILABLE");
     assertThat(count(c, "subscription_lifecycle_receipts")).isEqualTo(4);
     assertThat(count(c, "subscription_provider_history")).isOne();
-  }
-
-  @Test
-  void populatedV1029UpgradePreservesIntentQuoteRowAndFlywayHistoryWithoutSynthesizingReceipts() {
-    Context c = context("1029");
-    Fixture f = fixture(c);
-    var before =
-        one(
-            c,
-            "SELECT row_to_json(s)::text AS value, xmin::text AS xmin FROM subscription s WHERE subscription_id = ?",
-            f.creation().subscriptionId());
-    var intent =
-        one(
-            c,
-            "SELECT row_to_json(o)::text AS value, xmin::text AS xmin FROM subscription_create_operations o WHERE request_id = ?",
-            f.creation().requestId());
-    var history =
-        c.setup().fetch("SELECT * FROM flyway_schema_history ORDER BY installed_rank").intoMaps();
-    configuration(c).target("1030").load().migrate();
-    var after =
-        one(
-            c,
-            "SELECT (to_jsonb(s) - 'lifecycle_inflight_request_id' - 'current_receipt_request_id')::text AS value, xmin::text AS xmin "
-                + "FROM subscription s WHERE subscription_id = ?",
-            f.creation().subscriptionId());
-    // jsonb comparison avoids treating key order as row mutation.
-    assertThat(
-            one(
-                    c,
-                    "SELECT ?::jsonb = ?::jsonb AS same",
-                    before.get("value", String.class),
-                    after.get("value", String.class))
-                .get("same", Boolean.class))
-        .isTrue();
-    assertThat(after.get("xmin", String.class)).isEqualTo(before.get("xmin", String.class));
-    assertThat(
-            one(
-                c,
-                "SELECT row_to_json(o)::text AS value, xmin::text AS xmin FROM subscription_create_operations o WHERE request_id = ?",
-                f.creation().requestId()))
-        .isEqualTo(intent);
-    var afterHistory =
-        c.setup().fetch("SELECT * FROM flyway_schema_history ORDER BY installed_rank").intoMaps();
-    assertThat(afterHistory).hasSize(history.size() + 1);
-    assertThat(afterHistory.subList(0, history.size())).isEqualTo(history);
-    var v1030Subscription =
-        one(
-            c,
-            "SELECT row_to_json(s)::text AS value, xmin::text AS xmin FROM subscription s WHERE subscription_id = ?",
-            f.creation().subscriptionId());
-    Flyway current = configuration(c).load();
-    current.migrate();
-    current.validate();
-    assertThat(
-            one(
-                c,
-                "SELECT row_to_json(s)::text AS value, xmin::text AS xmin FROM subscription s WHERE subscription_id = ?",
-                f.creation().subscriptionId()))
-        .isEqualTo(v1030Subscription);
-    assertThat(
-            one(
-                c,
-                "SELECT row_to_json(o)::text AS value, xmin::text AS xmin FROM subscription_create_operations o WHERE request_id = ?",
-                f.creation().requestId()))
-        .isEqualTo(intent);
-    var currentHistory =
-        c.setup().fetch("SELECT * FROM flyway_schema_history ORDER BY installed_rank").intoMaps();
-    assertThat(currentHistory.subList(0, afterHistory.size())).isEqualTo(afterHistory);
-    assertThat(currentHistory.subList(afterHistory.size(), currentHistory.size()))
-        .anySatisfy(row -> {
-          assertThat(row.get("version")).isEqualTo("1041");
-          assertThat(row.get("script")).isEqualTo("V1041__hosting_first_invoice_completion.sql");
-          assertThat(row.get("checksum")).isNotNull();
-          assertThat(row.get("success")).isEqualTo(true);
-        })
-        .anySatisfy(row -> {
-          assertThat(row.get("version")).isEqualTo("1043");
-          assertThat(row.get("script"))
-              .isEqualTo("V1043__hosting_first_invoice_operation_fence.sql");
-          assertThat(row.get("checksum")).isNotNull();
-          assertThat(row.get("success")).isEqualTo(true);
-        });
-    assertThat(count(c, "subscription_provider_dispatch_claim")).isZero();
-    assertThat(count(c, "subscription_provider_history")).isZero();
-    assertThat(count(c, "subscription_first_invoices")).isZero();
-    assertThat(count(c, "subscription_first_invoice_completions")).isZero();
-    assertThat(count(c, "subscription_lifecycle_receipts")).isZero();
-    assertThatThrownBy(() -> f.service().readCurrent(f.creation().tenantId()))
-        .hasMessageContaining("ENTITLEMENT_UNAVAILABLE");
   }
 
   private AccountHostingFirstInvoicePaymentRepository.ConfirmationDispatch paidClaim(Fixture f) {

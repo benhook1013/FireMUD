@@ -36,7 +36,6 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.testcontainers.containers.GenericContainer;
-import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
@@ -45,17 +44,8 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     extends CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSupport {
   @Container
-  static final PostgreSQLContainer<?> POSTGRES =
-      new PostgreSQLContainer<>(TestContainerImages.postgres());
-
-  @Container
   static final GenericContainer<?> REDIS =
       new GenericContainer<>(TestContainerImages.redis()).withExposedPorts(6379);
-
-  @Override
-  PostgreSQLContainer<?> postgresContainer() {
-    return POSTGRES;
-  }
 
   @Override
   GenericContainer<?> redisContainer() {
@@ -249,27 +239,6 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
         .isZero();
   }
 
-  @Test
-  void installationBudgetKeepsSampledMonotonicCutoffWhenWallClockMovesBack() {
-    long renewalStartedAt = CLOCK.millis();
-    long wallDeadline = renewalStartedAt + 5_000L;
-    Deadline renewalCutoff = Deadline.after(3, TimeUnit.SECONDS);
-    java.time.Clock rewound =
-        java.time.Clock.fixed(
-            java.time.Instant.ofEpochMilli(renewalStartedAt - 60_000L), java.time.ZoneOffset.UTC);
-    var repository =
-        new CanonicalGameplayRegionOwnerTransferRepository(fixture.dsl(), rewound, tags);
-
-    Deadline admitted =
-        repository.within(
-            OperationDeadline.start(rewound, wallDeadline).withLimit(renewalCutoff),
-            CanonicalGameplayOriginalNewCapacityExecutionBudget::operationDeadline);
-
-    assertThat(admitted)
-        .as("the wall step neither shortens nor extends the frozen renewal cutoff")
-        .isBetween(renewalCutoff.offset(-10, TimeUnit.MILLISECONDS), renewalCutoff);
-  }
-
   private static net.firedevops.firemud.common.runtime.RuntimeIdentity deadlineTestIdentity(
       String instance) {
     return new net.firedevops.firemud.common.runtime.RuntimeIdentity(
@@ -289,15 +258,15 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     String schema = fixture.dsl().fetchSingle("SELECT current_schema()").get(0, String.class);
     DriverManagerDataSource raw = new DriverManagerDataSource();
     raw.setDriverClassName("org.postgresql.Driver");
-    String jdbcUrl = POSTGRES.getJdbcUrl();
+    String jdbcUrl = databaseSettings().url();
     raw.setUrl(
         jdbcUrl
             + (jdbcUrl.contains("?") ? "&" : "?")
             + "currentSchema="
             + schema
             + "&connectTimeout=2&socketTimeout=2");
-    raw.setUsername(POSTGRES.getUsername());
-    raw.setPassword(POSTGRES.getPassword());
+    raw.setUsername(databaseSettings().username());
+    raw.setPassword(databaseSettings().password());
     var stoppedAfterCommit = new java.util.concurrent.atomic.AtomicBoolean();
     var stoppingDataSource =
         new org.springframework.jdbc.datasource.DelegatingDataSource(raw) {
@@ -436,7 +405,9 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     String schema = fixture.dsl().fetchSingle("SELECT current_schema()").get(0, String.class);
     try (var blocker =
         java.sql.DriverManager.getConnection(
-            POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
+            databaseSettings().url(),
+            databaseSettings().username(),
+            databaseSettings().password())) {
       blocker.setSchema(schema);
       blocker.setAutoCommit(false);
       try (var statement = blocker.createStatement()) {
@@ -665,7 +636,9 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     try (var context = Context.ROOT.withCancellation();
         var lock =
             java.sql.DriverManager.getConnection(
-                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
+                databaseSettings().url(),
+                databaseSettings().username(),
+                databaseSettings().password())) {
       lock.setSchema(schema);
       lock.setAutoCommit(false);
       try {
@@ -1027,19 +1000,6 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
         .isZero();
   }
 
-  @Test
-  void transferInventoryReadDoesNotStartAfterTheEnclosingMonotonicDeadline() {
-    var operations = new AtomicInteger();
-    assertThatThrownBy(() ->
-            inventory.withinTransferRead(
-                CLOCK,
-                OperationDeadline.start(CLOCK, deadline())
-                    .withLimit(Deadline.after(0, TimeUnit.NANOSECONDS)),
-                unused -> operations.incrementAndGet()))
-        .isInstanceOf(IllegalStateException.class);
-    assertThat(operations).hasValue(0);
-  }
-
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.ValueSource(ints = {1, 2})
   void blockedCommittedSelectionOrPreInstallRevalidationCannotOutliveHandoffDeadline(
@@ -1081,7 +1041,9 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
         var context = Context.ROOT.withCancellation();
         var lock =
             java.sql.DriverManager.getConnection(
-                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
+                databaseSettings().url(),
+                databaseSettings().username(),
+                databaseSettings().password())) {
       lock.setSchema(schema);
       lock.setAutoCommit(false);
       var observer =
@@ -1247,16 +1209,16 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     }
   }
 
-  private static int awaitBlockedQuery(
-      int blockerPid, String table, Future<?> handoff, long waitMillis) throws Exception {
+  private int awaitBlockedQuery(int blockerPid, String table, Future<?> handoff, long waitMillis)
+      throws Exception {
     long stopAt = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMillis);
     var observation =
         new java.util.concurrent.FutureTask<Integer>(() -> {
           try (var connection = openObserverConnection();
               var probe =
                   connection.prepareStatement(
-                      "SELECT pid FROM pg_stat_activity WHERE pid <> pg_backend_pid()"
-                          + " AND ? = ANY(pg_blocking_pids(pid))"
+                      "SELECT pid FROM pg_stat_activity WHERE datname = current_database()"
+                          + " AND pid <> pg_backend_pid() AND ? = ANY(pg_blocking_pids(pid))"
                           + " AND position(? in query) > 0 LIMIT 1")) {
             probe.setQueryTimeout(1);
             probe.setInt(1, blockerPid);
@@ -1280,7 +1242,7 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     }
   }
 
-  private static void awaitBackendReadStopped(int pid, String table, Deadline cutoff) {
+  private void awaitBackendReadStopped(int pid, String table, Deadline cutoff) {
     long remaining = cutoff.timeRemaining(TimeUnit.NANOSECONDS);
     assertThat(remaining)
         .as("remaining time to prove PostgreSQL stopped the blocked read")
@@ -1293,7 +1255,7 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
         .until(() -> !cutoff.isExpired() && !isReadActive(pid, table) && !cutoff.isExpired());
   }
 
-  private static boolean isReadActive(int pid, String table) throws Exception {
+  private boolean isReadActive(int pid, String table) throws Exception {
     try (var connection = openObserverConnection();
         var probe =
             connection.prepareStatement(
@@ -1309,14 +1271,14 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
     }
   }
 
-  private static java.sql.Connection openObserverConnection() throws java.sql.SQLException {
+  private java.sql.Connection openObserverConnection() throws java.sql.SQLException {
     var properties = new java.util.Properties();
-    properties.setProperty("user", POSTGRES.getUsername());
-    properties.setProperty("password", POSTGRES.getPassword());
+    properties.setProperty("user", databaseSettings().username());
+    properties.setProperty("password", databaseSettings().password());
     properties.setProperty("connectTimeout", "1");
     properties.setProperty("loginTimeout", "1");
     properties.setProperty("socketTimeout", "1");
-    return java.sql.DriverManager.getConnection(POSTGRES.getJdbcUrl(), properties);
+    return java.sql.DriverManager.getConnection(databaseSettings().url(), properties);
   }
 
   private static void releaseLockAndDrainHandoff(

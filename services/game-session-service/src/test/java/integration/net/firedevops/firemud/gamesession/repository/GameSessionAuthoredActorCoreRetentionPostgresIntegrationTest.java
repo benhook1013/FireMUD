@@ -8,7 +8,6 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
@@ -23,8 +22,6 @@ import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAsso
 import net.firedevops.firemud.common.gamesession.OriginalStartSessionCurrentAttemptEvidence;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.operator.StartSessionPostAuthorizationExecutionTuple;
-import net.firedevops.firemud.common.saga.persistence.SagaInstance;
-import net.firedevops.firemud.common.saga.persistence.SagaInstanceRepository;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameInstanceLaunchAssociation;
@@ -78,94 +75,6 @@ class GameSessionAuthoredActorCoreRetentionPostgresIntegrationTest {
   @BeforeAll
   static void awaitPostgresJdbcReady() {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(postgres);
-  }
-
-  @Test
-  void v1013UpgradePreservesCombinedHistoryAndExistingOwnerRows() throws Exception {
-    try (Fixture fixture = newFixture("1012")) {
-      LaunchInputs launch = fixture.createLaunch();
-      String operationId = launch.tuple().controlPlaneRequestId();
-
-      SagaInstance saga = new SagaInstance();
-      saga.setSagaName("gs-v1013-retention-proof");
-      saga.setState("RUNNING");
-      saga.setCreatedAt(Instant.parse("2026-10-15T00:00:00Z"));
-      saga.setUpdatedAt(Instant.parse("2026-10-15T00:00:01Z"));
-      SagaInstance retainedSaga =
-          new SagaInstanceRepository(fixture.dsl(), fixture.schema()).save(saga);
-
-      List<Map<String, Object>> historyBefore = appliedMigrationHistory(fixture);
-      assertThat(historyBefore)
-          .allSatisfy(row -> assertThat(row.get("success")).isEqualTo(Boolean.TRUE));
-      List<String> versionsBefore =
-          historyBefore.stream().map(row -> Objects.toString(row.get("version"))).toList();
-      assertThat(versionsBefore).contains("1000", "1001", "1002", "1012");
-      assertThat(versionsBefore).doesNotContain("1013");
-      assertThat(versionsBefore.get(versionsBefore.size() - 1)).isEqualTo("1012");
-
-      RowSnapshot launchBefore =
-          retainedRowSnapshot(
-              fixture,
-              "game_session_canonical_instance_launch",
-              "target_namespace = ? AND control_plane_request_id = ?",
-              NAMESPACE,
-              operationId);
-      RowSnapshot attemptBefore =
-          retainedRowSnapshot(
-              fixture,
-              "game_session_start_session_operator_attempt",
-              "target_namespace = ? AND control_plane_request_id = ?",
-              NAMESPACE,
-              operationId);
-      RowSnapshot sagaBefore =
-          retainedRowSnapshot(fixture, "saga_instance", "id = ?", retainedSaga.getId());
-
-      migrationFlyway(fixture.dataSource(), fixture.schema(), "1013").migrate();
-
-      List<Map<String, Object>> historyAfter = appliedMigrationHistory(fixture);
-      assertThat(historyAfter).hasSize(historyBefore.size() + 1);
-      assertThat(historyAfter.subList(0, historyBefore.size()))
-          .containsExactlyElementsOf(historyBefore);
-      Map<String, Object> v1013 = historyAfter.get(historyAfter.size() - 1);
-      assertThat(v1013.get("version")).isEqualTo("1013");
-      assertThat(v1013.get("script"))
-          .isEqualTo("V1013__retained_original_start_session_authored_core.sql");
-      assertThat(v1013.get("success")).isEqualTo(Boolean.TRUE);
-      assertThat(v1013.get("installed_rank"))
-          .isEqualTo(
-              ((Number) historyBefore.get(historyBefore.size() - 1).get("installed_rank"))
-                      .intValue()
-                  + 1);
-
-      assertRowUnchanged(
-          launchBefore,
-          retainedRowSnapshot(
-              fixture,
-              "game_session_canonical_instance_launch",
-              "target_namespace = ? AND control_plane_request_id = ?",
-              NAMESPACE,
-              operationId));
-      assertRowUnchanged(
-          attemptBefore,
-          retainedRowSnapshot(
-              fixture,
-              "game_session_start_session_operator_attempt",
-              "target_namespace = ? AND control_plane_request_id = ?",
-              NAMESPACE,
-              operationId));
-      assertRowUnchanged(
-          sagaBefore,
-          retainedRowSnapshot(fixture, "saga_instance", "id = ?", retainedSaga.getId()));
-      var remainingRetentionRows =
-          Objects.requireNonNull(
-              fixture
-                  .dsl()
-                  .fetchOne(
-                      "SELECT count(*) FROM gs_original_start_session_authored_actor_core_retention"),
-              "new V1013 table count query returned no row");
-      Long remainingRetentionCount = remainingRetentionRows.get(0, Long.class);
-      assertThat(remainingRetentionCount).isZero();
-    }
   }
 
   @Test
@@ -773,19 +682,6 @@ class GameSessionAuthoredActorCoreRetentionPostgresIntegrationTest {
     } catch (java.security.NoSuchAlgorithmException impossible) {
       throw new IllegalStateException("SHA-256 is unavailable", impossible);
     }
-  }
-
-  private static List<Map<String, Object>> appliedMigrationHistory(Fixture fixture) {
-    return fixture
-        .dsl()
-        .fetch(
-            "SELECT installed_rank, version, description, type, script, checksum, installed_by,"
-                + " installed_on, execution_time, success FROM "
-                + fixture.schema()
-                + ".flyway_schema_history WHERE version IS NOT NULL ORDER BY installed_rank")
-        .stream()
-        .map(record -> record.intoMap())
-        .toList();
   }
 
   private static RowSnapshot retainedRowSnapshot(

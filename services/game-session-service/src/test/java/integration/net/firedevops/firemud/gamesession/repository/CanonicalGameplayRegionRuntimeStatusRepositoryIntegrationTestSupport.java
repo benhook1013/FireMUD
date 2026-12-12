@@ -51,7 +51,13 @@ import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
 
 abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupport {
-  abstract PostgreSQLContainer<?> postgresContainer();
+  PostgreSQLContainer<?> postgresContainer() {
+    throw new IllegalStateException("This suite uses the fork PostgreSQL template");
+  }
+
+  boolean usesForkDatabaseForTransfers() {
+    return false;
+  }
 
   abstract GenericContainer<?> redisContainer();
 
@@ -78,7 +84,11 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
 
   @BeforeAll
   void awaitRuntimeStatusPostgres() {
-    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(postgresContainer());
+    if (usesForkDatabaseForTransfers()) {
+      CanonicalGameplayAdmissionAbortCompositionFixture.prepareForkDatabase();
+    } else {
+      PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(postgresContainer());
+    }
   }
 
   void migratePublicRuntimeStatusSchema() {
@@ -97,6 +107,22 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
 
     dsl = DSL.using(dataSource, SQLDialect.POSTGRES);
     repository = new CanonicalGameplayRegionRuntimeStatusRepository(dsl);
+  }
+
+  private CanonicalGameplayAdmissionAbortCompositionFixture createTransferFixture(
+      Candidate candidate, RedisClient redis) {
+    if (usesForkDatabaseForTransfers()) {
+      return CanonicalGameplayAdmissionAbortCompositionFixture.usingForkCurrentDatabase(
+          candidate, redis);
+    }
+    var postgres = postgresContainer();
+    var dataSource = new DriverManagerDataSource();
+    dataSource.setDriverClassName(postgres.getDriverClassName());
+    String url = postgres.getJdbcUrl();
+    dataSource.setUrl(url + (url.contains("?") ? "&" : "?") + "currentSchema=public");
+    dataSource.setUsername(postgres.getUsername());
+    dataSource.setPassword(postgres.getPassword());
+    return new CanonicalGameplayAdmissionAbortCompositionFixture(dataSource, candidate, redis);
   }
 
   @BeforeEach
@@ -547,12 +573,6 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
           acquiredUpstream = null;
       try {
         redis.setOptions(ClientOptions.builder().autoReconnect(false).build());
-        var dataSource = new DriverManagerDataSource();
-        dataSource.setDriverClassName(postgresContainer().getDriverClassName());
-        String url = postgresContainer().getJdbcUrl();
-        dataSource.setUrl(url + (url.contains("?") ? "&" : "?") + "currentSchema=public");
-        dataSource.setUsername(postgresContainer().getUsername());
-        dataSource.setPassword(postgresContainer().getPassword());
         var candidate =
             new Candidate(
                 UUID.randomUUID(),
@@ -570,8 +590,7 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
                 BigInteger.ONE,
                 BigInteger.ONE,
                 BigInteger.valueOf(128));
-        fixture =
-            new CanonicalGameplayAdmissionAbortCompositionFixture(dataSource, candidate, redis);
+        fixture = createTransferFixture(candidate, redis);
         acquiredFixture = fixture;
         sql =
             DSL.using(
@@ -1347,13 +1366,10 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
 
     CanonicalGameplayRegionRuntimeStatus rawCompleteAndInstall(
         UUID transferId, String owner, String correlation, boolean claimCompleteVerification) {
-      String schema = sql.fetchSingle("SELECT current_schema()").get(0, String.class);
+      var settings = fixture.databaseSettings();
       try (var connection =
           java.sql.DriverManager.getConnection(
-              postgresContainer().getJdbcUrl(),
-              postgresContainer().getUsername(),
-              postgresContainer().getPassword())) {
-        connection.setSchema(schema);
+              settings.url(), settings.username(), settings.password())) {
         connection.setAutoCommit(false);
         DSLContext transaction = DSL.using(connection, SQLDialect.POSTGRES);
         transaction.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");

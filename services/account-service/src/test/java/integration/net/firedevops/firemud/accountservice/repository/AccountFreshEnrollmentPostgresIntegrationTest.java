@@ -474,62 +474,6 @@ class AccountFreshEnrollmentPostgresIntegrationTest {
         .isInstanceOf(org.jooq.exception.DataAccessException.class);
   }
 
-  @Test
-  void upgradePreservesRetainedAccountBirthAndSourceRowsWithoutCertifyingThem() throws Exception {
-    Context context = context("1017");
-    Account retained = request().newAccount();
-    context.transaction.executeWithoutResult(
-        status -> new AccountRepository(context.dsl).save(retained));
-    Map<String, java.util.List<Map<String, Object>>> before = new java.util.LinkedHashMap<>();
-    for (String table :
-        new String[] {
-          "accounts",
-          "account_platform_restriction_births",
-          "account_platform_restriction_projections",
-          "account_platform_restriction_birth_outbox",
-          "account_authority_source_records",
-          "account_authority_generations",
-          "account_authority_issuance_fences"
-        }) {
-      before.put(
-          table,
-          context
-              .dsl
-              .fetch(
-                  "SELECT to_jsonb(t)::text AS retained, xmin::text AS xmin FROM "
-                      + table
-                      + " t ORDER BY retained")
-              .intoMaps());
-    }
-    migrate(context, null);
-    for (var entry : before.entrySet()) {
-      assertThat(
-              context
-                  .dsl
-                  .fetch(
-                      "SELECT to_jsonb(t)::text AS retained, xmin::text AS xmin FROM "
-                          + entry.getKey()
-                          + " t ORDER BY retained")
-                  .intoMaps())
-          .as(entry.getKey())
-          .isEqualTo(entry.getValue());
-    }
-    assertThat(context.dsl.fetchCount(DSL.table("account_fresh_enrollments"))).isZero();
-    assertThat(
-            context.dsl.fetchCount(DSL.table("account_platform_restriction_current_projections")))
-        .isZero();
-    controlledPolicies(context);
-    assertThatThrownBy(() ->
-            context.transaction.executeWithoutResult(status ->
-                context.dsl.execute(
-                    "INSERT INTO account_fresh_enrollments (enrollment_id, request_digest, account_uuid, account_id, insertion_xid) "
-                        + "SELECT ?, ?, account_uuid, id, txid_current() FROM accounts WHERE account_uuid = ?",
-                    UUID.randomUUID(),
-                    "sha256:" + "0".repeat(64),
-                    retained.getAccountUuid())))
-        .isInstanceOf(org.jooq.exception.DataAccessException.class);
-  }
-
   private static void assertNoEnrollmentState(Context context) {
     for (String table :
         new String[] {

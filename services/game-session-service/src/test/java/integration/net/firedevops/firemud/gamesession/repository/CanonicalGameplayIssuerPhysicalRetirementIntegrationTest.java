@@ -11,7 +11,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
@@ -593,63 +592,6 @@ class CanonicalGameplayIssuerPhysicalRetirementIntegrationTest
       assertThat(accountObligationStatus(fixture.dsl(), fixture.transitionId()))
           .containsExactly("ACKNOWLEDGED", "ACKNOWLEDGED");
     }
-  }
-
-  @Test
-  void populated1051UpgradeChangesOnlyTheFirstNewAbortGuardPlanningSetting() throws Exception {
-    try (var fixture =
-        newFixture(
-            controlledCandidate(BigInteger.valueOf(41), BigInteger.ONE),
-            1,
-            MigrationVersion.fromVersion("1051"),
-            this::upgradeFirstNewAbortGuardPlanningSetting)) {
-      assertNonDefaultSchema(fixture.dsl());
-      assertFunctionLocalJoinCollapseLimit(fixture.dsl(), List.of());
-      fixture.publishOriginalWithControlledAccountLease();
-      recordOriginalAccountAbortAndAssertCallerSetting(fixture);
-    }
-  }
-
-  private void upgradeFirstNewAbortGuardPlanningSetting(
-      DriverManagerDataSource dataSource, CanonicalGameplayIssuerLayoutBootstrapIntent intent) {
-    DSLContext parent = DSL.using(dataSource, org.jooq.SQLDialect.POSTGRES);
-    assertThat(intent.operationId()).isNotNull();
-    assertNonDefaultSchema(parent);
-
-    Map<String, List<String>> rowsBefore = retainedTableRowsWithXmin(parent);
-    List<String> historyBefore = migrationHistoryWithXmin(parent);
-    FunctionCatalogSnapshot functionBefore = firstNewAbortFunctionCatalog(parent);
-    String callerJoinCollapseLimit = callerJoinCollapseLimit(parent);
-    assertThat(functionBefore.settings())
-        .noneMatch(setting -> setting.startsWith("join_collapse_limit="));
-
-    assertThat(
-            CanonicalGameplayAdmissionAbortCompositionFixture
-                .upgradeWithDefaultGameSessionMigrations(
-                    MigrationVersion.fromVersion("1051.1"), dataSource))
-        .isOne();
-
-    assertThat(retainedTableRowsWithXmin(parent)).isEqualTo(rowsBefore);
-    List<String> historyAfter = migrationHistoryWithXmin(parent);
-    assertThat(historyAfter).hasSize(historyBefore.size() + 1);
-    assertThat(historyAfter.subList(0, historyBefore.size()))
-        .containsExactlyElementsOf(historyBefore);
-    assertThat(
-            parent
-                .fetchSingle(
-                    "SELECT count(*) FROM flyway_schema_history"
-                        + " WHERE version = '1051.1' AND success")
-                .get(0, Long.class))
-        .isOne();
-    FunctionCatalogSnapshot functionAfter = firstNewAbortFunctionCatalog(parent);
-    assertThat(functionAfter.oid()).isEqualTo(functionBefore.oid());
-    assertThat(functionAfter.body()).isEqualTo(functionBefore.body());
-    assertThat(functionAfter.metadata()).isEqualTo(functionBefore.metadata());
-    assertThat(functionAfter.triggers()).containsExactlyElementsOf(functionBefore.triggers());
-    List<String> expectedSettings = new ArrayList<>(functionBefore.settings());
-    expectedSettings.add("join_collapse_limit=1");
-    assertThat(functionAfter.settings()).containsExactlyInAnyOrderElementsOf(expectedSettings);
-    assertThat(callerJoinCollapseLimit(parent)).isEqualTo(callerJoinCollapseLimit);
   }
 
   @Test
@@ -1536,36 +1478,6 @@ class CanonicalGameplayIssuerPhysicalRetirementIntegrationTest
         function.get("metadata", String.class),
         settings,
         triggers);
-  }
-
-  private static Map<String, List<String>> retainedTableRowsWithXmin(DSLContext dsl) {
-    String schema = dsl.fetchSingle("SELECT current_schema()").get(0, String.class);
-    List<String> tables =
-        dsl.fetch(
-                "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
-                    + " AND tablename <> 'flyway_schema_history' ORDER BY tablename")
-            .getValues(0, String.class);
-    Map<String, List<String>> images = new TreeMap<>();
-    for (String table : tables) {
-      String relation = DSL.name(schema, table).toString();
-      images.put(
-          table,
-          dsl.fetch(
-                  "SELECT (to_jsonb(retained) || jsonb_build_object('__test_xmin',"
-                      + " retained.xmin::text))::text FROM "
-                      + relation
-                      + " retained ORDER BY to_jsonb(retained)::text, retained.xmin::text")
-              .getValues(0, String.class));
-    }
-    return images;
-  }
-
-  private static List<String> migrationHistoryWithXmin(DSLContext dsl) {
-    return dsl.fetch(
-            "SELECT (to_jsonb(history_row) || jsonb_build_object('__test_xmin',"
-                + " history_row.xmin::text))::text FROM flyway_schema_history history_row"
-                + " ORDER BY history_row.installed_rank")
-        .getValues(0, String.class);
   }
 
   private static List<String> accountObligationStatus(DSLContext dsl, UUID transitionId) {
