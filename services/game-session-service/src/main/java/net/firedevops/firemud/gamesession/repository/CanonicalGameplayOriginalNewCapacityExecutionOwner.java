@@ -235,8 +235,13 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
   public net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation.Permit
       beginOriginObservation(Request request, long deadline) {
     noSql();
-    if (budget == null)
-      return withinBackground(deadline, owner -> owner.beginOriginObservation(request, deadline));
+    if (budget == null) {
+      var permit =
+          withinBackground(deadline, owner -> owner.beginOriginObservation(request, deadline));
+      // Cleanup and result delivery can outlast the permit; its ordinal remains consumed.
+      if (!clock.instant().isBefore(permit.deadline())) throw unavailable();
+      return permit;
+    }
     var repository = new CanonicalGameplayCapacityOriginRepository(sql());
     var admittedCutoff = new AtomicReference<java.time.Instant>();
     Runnable requireLiveAdmission =
