@@ -219,13 +219,15 @@ final class CanonicalGameplayCapacityOriginRepository {
           CanonicalGameplayCapacityOrigin origin,
           Clock clock,
           Instant startedAt,
-          Instant callerDeadline) {
+          Instant callerDeadline,
+          DSLContext admissionSql,
+          java.util.function.Consumer<Instant> retainCommitCutoff) {
     // The lock wait consumes the original observation window rather than renewing it.
     var observationCutoff =
         startedAt.plusSeconds(AccountCapacityOriginContinuation.OBSERVATION_SECONDS);
     var cutoff = callerDeadline.isBefore(observationCutoff) ? callerDeadline : observationCutoff;
     var current = read(origin);
-    return sql.transactionResult(configuration -> {
+    return admissionSql.transactionResult(configuration -> {
       var tx = DSL.using(configuration);
       lockCurrent(tx, origin, current.ownerId(), current.ownerFence());
       refuseFrozen(tx, origin);
@@ -260,6 +262,7 @@ final class CanonicalGameplayCapacityOriginRepository {
               origin.request().admissionAttemptId(),
               consumed)
           != 1) throw unavailable();
+      retainCommitCutoff.accept(admission.deadline());
       return new net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation
           .Permit(
           origin.request().mutationDigest(),
