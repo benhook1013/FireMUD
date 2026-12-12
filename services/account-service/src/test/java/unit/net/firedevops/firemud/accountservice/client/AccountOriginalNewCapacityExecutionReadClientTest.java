@@ -36,9 +36,14 @@ import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki.IdentitySpec;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
 class AccountOriginalNewCapacityExecutionReadClientTest {
+  private static final String TLS_RELOAD_PROPERTY = "firemud.grpc.tls-reload.enabled";
+
   @Test
+  @ResourceLock(Resources.SYSTEM_PROPERTIES)
   void readReachesItsTransportDeadlineWhileTlsReloadIsBlocked(@TempDir Path directory)
       throws Exception {
     var pki =
@@ -88,7 +93,8 @@ class AccountOriginalNewCapacityExecutionReadClientTest {
             request.evidence().snapshotIdentity(),
             request.evidence().evaluationIdentity());
 
-    try (var client =
+    try (var reloadPolicy = enableTlsReload();
+        var client =
             new AccountOriginalNewCapacityExecutionReadClient(
                 endpoints, tls, factory, request.targetNamespace(), Clock.systemUTC());
         var executor = Executors.newSingleThreadExecutor()) {
@@ -116,6 +122,18 @@ class AccountOriginalNewCapacityExecutionReadClientTest {
     } finally {
       server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
     }
+  }
+
+  private static AutoCloseable enableTlsReload() {
+    String previous = System.getProperty(TLS_RELOAD_PROPERTY);
+    System.setProperty(TLS_RELOAD_PROPERTY, "true");
+    return () -> {
+      if (previous == null) {
+        System.clearProperty(TLS_RELOAD_PROPERTY);
+      } else {
+        System.setProperty(TLS_RELOAD_PROPERTY, previous);
+      }
+    };
   }
 
   private static final class BlockingReloadChannelFactory extends GrpcChannelFactory {

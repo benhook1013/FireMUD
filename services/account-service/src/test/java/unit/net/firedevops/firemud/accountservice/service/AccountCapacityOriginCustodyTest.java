@@ -1,6 +1,6 @@
 package unit.net.firedevops.firemud.accountservice.service;
 
-import static net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Failure.CAPACITY_QUOTA_EXCEEDED;
+import static net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure.CAPACITY_QUOTA_EXCEEDED;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -125,7 +125,9 @@ class AccountCapacityOriginCustodyTest {
     assertThat(
             recovery.attempt(request, CapacityAdmissionTestFixture.PEER, false, now.plusSeconds(5)))
         .isEqualTo(AccountCapacityOriginRecovery.Outcome.HELD_UNAVAILABLE);
-    verify(receiver).beginObservation(request, now.plusSeconds(5));
+    var admissionOrder = inOrder(receiver, owner);
+    admissionOrder.verify(receiver).beginObservation(request, now.plusSeconds(5));
+    admissionOrder.verify(owner).resolveOrigin(request, CapacityAdmissionTestFixture.PEER, false);
     verify(receiver, never()).receiveExact(any(), any());
     verify(owner, never()).commit(any(), anyString());
   }
