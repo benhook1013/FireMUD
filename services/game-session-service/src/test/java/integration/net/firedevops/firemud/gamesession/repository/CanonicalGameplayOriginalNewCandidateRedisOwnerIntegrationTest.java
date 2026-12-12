@@ -941,7 +941,7 @@ class CanonicalGameplayOriginalNewCandidateRedisOwnerIntegrationTest {
         RedisURI.Builder.redis(REDIS.getHost(), REDIS.getMappedPort(PORT))
             .withTimeout(Duration.ofSeconds(3));
     if (username != null) builder.withAuthentication(username, password);
-    RedisClient client = RedisClient.create(builder.build());
+    RedisClient client = PinnedRedisClient.create(builder.build());
     client.setOptions(ClientOptions.builder().autoReconnect(false).build());
     return client;
   }

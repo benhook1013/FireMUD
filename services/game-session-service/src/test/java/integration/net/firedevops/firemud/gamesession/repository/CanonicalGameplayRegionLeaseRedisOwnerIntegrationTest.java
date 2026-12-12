@@ -49,6 +49,33 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
       new GenericContainer<>(TestContainerImages.redis()).withExposedPorts(PORT);
 
   @Test
+  void physicalImageRetainsAbsoluteExpiryRatherThanOnlyItsPresence() {
+    try (var redis = RedisFixture.open()) {
+      var admin = redis.admin();
+      byte[] key = ascii("physical-image-expiry");
+      admin.set(key, ascii("unchanged"));
+      byte[] persistent =
+          CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, key);
+      long expiresAt = System.currentTimeMillis() + 60_000L;
+      admin.pexpireat(key, expiresAt);
+      byte[] expiring =
+          CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, key);
+      assertThat(expiring).isNotEqualTo(persistent);
+      assertThat(CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, key))
+          .isEqualTo(expiring);
+      admin.pexpireat(key, expiresAt + 600_000L);
+      assertThat(CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, key))
+          .isNotEqualTo(expiring);
+      admin.persist(key);
+      assertThat(CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, key))
+          .isEqualTo(persistent);
+      admin.del(key);
+      assertThat(CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, key))
+          .isNotEqualTo(persistent);
+    }
+  }
+
+  @Test
   void expiredTimelineProbeAndInitializeRefuseBeforeAnyWrite() throws Exception {
     try (RedisFixture redis = RedisFixture.open();
         var connection = redis.ownerClient().connect(ByteArrayCodec.INSTANCE);
@@ -672,7 +699,7 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
     }
 
     private static RedisClient createClient(String username, String password) {
-      RedisClient client = RedisClient.create(redisUri(username, password));
+      RedisClient client = PinnedRedisClient.create(redisUri(username, password));
       client.setOptions(ClientOptions.builder().autoReconnect(false).build());
       return client;
     }

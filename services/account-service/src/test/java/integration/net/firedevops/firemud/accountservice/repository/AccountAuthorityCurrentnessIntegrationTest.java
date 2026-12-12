@@ -7,7 +7,6 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -23,12 +22,12 @@ import net.firedevops.firemud.accountservice.repository.AccountAuthorityOutboxRe
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionCurrentReceipt;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.Outcome;
 import net.firedevops.firemud.accountservice.repository.AccountRealmAccessGrantRepository;
-import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
-import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -40,31 +39,26 @@ import org.springframework.transaction.support.TransactionTemplate;
 class AccountAuthorityCurrentnessIntegrationTest {
   @TempDir Path invoiceCheckoutDirectory;
 
-  private static final AccountPostgresIntegrationFixture postgres =
-      new AccountPostgresIntegrationFixture();
+  private AccountPostgresIntegrationFixture.OwnedDatabase database;
 
   @BeforeAll
-  static void startPostgres() {
-    postgres.start();
+  static void preparePostgres() {
+    AccountPostgresIntegrationFixture.prepareForkCurrentTemplate();
   }
 
-  @AfterAll
-  static void stopPostgres() {
-    postgres.stop();
+  @BeforeEach
+  void checkoutDatabase() {
+    database = AccountPostgresIntegrationFixture.checkoutForkCurrentDatabase();
+  }
+
+  @AfterEach
+  void dropDatabase() {
+    if (database != null) database.close();
   }
 
   @Test
   void subscriptionAndRealmGrantMutationsAdvanceCurrentnessAndKeepRevocationTombstone() {
-    String schema = "account_currentness_" + UUID.randomUUID().toString().replace("-", "");
-    var dataSource = postgres.dataSource(schema);
-    Flyway.configure()
-        .dataSource(dataSource)
-        .schemas(schema)
-        .defaultSchema(schema)
-        .placeholders(Map.of("serviceSchema", schema))
-        .locations("classpath:db/migration")
-        .load()
-        .migrate();
+    var dataSource = database.dataSource(AccountPostgresIntegrationFixture.FORK_CURRENT_SCHEMA);
     JdbcTemplate jdbc = new JdbcTemplate(dataSource);
     DSLContext dsl =
         DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
@@ -285,16 +279,7 @@ class AccountAuthorityCurrentnessIntegrationTest {
 
   @Test
   void concurrentRealmGrantWritersCannotOverwriteAnObservedGeneration() throws Exception {
-    String schema = "account_grant_cas_" + UUID.randomUUID().toString().replace("-", "");
-    var dataSource = postgres.dataSource(schema);
-    Flyway.configure()
-        .dataSource(dataSource)
-        .schemas(schema)
-        .defaultSchema(schema)
-        .placeholders(Map.of("serviceSchema", schema))
-        .locations("classpath:db/migration")
-        .load()
-        .migrate();
+    var dataSource = database.dataSource(AccountPostgresIntegrationFixture.FORK_CURRENT_SCHEMA);
     JdbcTemplate jdbc = new JdbcTemplate(dataSource);
     DSLContext dsl =
         DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
@@ -348,8 +333,17 @@ class AccountAuthorityCurrentnessIntegrationTest {
         new TransactionTemplate(new DataSourceTransactionManager(dataSource));
     CountDownLatch ready = new CountDownLatch(2);
     CountDownLatch release = new CountDownLatch(1);
-    ExecutorService executor = Executors.newFixedThreadPool(2);
-    try {
+    Objects.requireNonNull(dataSource.getConnectionProperties()).setProperty("socketTimeout", "8");
+    ExecutorService executor =
+        Executors.newFixedThreadPool(2, Thread.ofPlatform().daemon().factory());
+    try (AutoCloseable stopWorkers =
+        () -> {
+          release.countDown();
+          executor.shutdownNow();
+          assertThat(executor.awaitTermination(20, TimeUnit.SECONDS))
+              .as("realm grant test workers terminated before database cleanup")
+              .isTrue();
+        }) {
       Future<String> first =
           executor.submit(() -> updateGrant(transaction, grants, firstWriter, ready, release));
       Future<String> second =
@@ -358,9 +352,6 @@ class AccountAuthorityCurrentnessIntegrationTest {
       release.countDown();
       assertThat(List.of(first.get(5, TimeUnit.SECONDS), second.get(5, TimeUnit.SECONDS)))
           .containsExactlyInAnyOrder("committed", "stale");
-    } finally {
-      release.countDown();
-      executor.shutdownNow();
     }
 
     AccountRealmAccessGrant persisted =

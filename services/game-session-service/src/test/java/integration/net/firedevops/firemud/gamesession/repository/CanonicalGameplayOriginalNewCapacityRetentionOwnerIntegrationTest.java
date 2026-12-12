@@ -13,7 +13,6 @@ import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingTransi
 import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.GenericContainer;
-import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
@@ -29,17 +28,8 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
     extends CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSupport {
   @Container
-  static final PostgreSQLContainer<?> POSTGRES =
-      new PostgreSQLContainer<>(TestContainerImages.postgres());
-
-  @Container
   static final GenericContainer<?> REDIS =
       new GenericContainer<>(TestContainerImages.redis()).withExposedPorts(6379);
-
-  @Override
-  PostgreSQLContainer<?> postgresContainer() {
-    return POSTGRES;
-  }
 
   @Override
   GenericContainer<?> redisContainer() {
@@ -504,10 +494,9 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
     var assignment = tags.assignmentForTransition(fixture.transitionId());
     var account = controlledAccountOpen();
     var issuer = issuerOpen();
-    capacityOwner()
-        .closeOriginalAttempt(controlledCapacity.request(), controlledCapacity.reservation());
-    var retained =
-        capacityOwner().readExact(controlledCapacity.request(), controlledCapacity.reservation());
+    var owner = capacityOwner();
+    owner.closeOriginalAttempt(controlledCapacity.request(), controlledCapacity.reservation());
+    var retained = owner.readExact(controlledCapacity.request(), controlledCapacity.reservation());
     byte[] candidateBefore = admin.dump(ascii(installation.sessionKey()));
     assertThat(candidateBefore).isNotNull();
     try (var credential =
@@ -525,8 +514,15 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
     // Controlled physical retirement only. The existing genuine never-admitted owner accepts
     // untouched PREPARED attempts, not this already-acknowledged PROVISIONAL candidate.
     controlledRemoveServingKeys(source, assignment);
-    var replay =
-        capacityOwner().readExact(controlledCapacity.request(), controlledCapacity.reservation());
+    String rows = sqlImage();
+    var physical = physicalImage();
+
+    owner.closeOriginalAttempt(controlledCapacity.request(), controlledCapacity.reservation());
+
+    assertThat(sqlImage()).isEqualTo(rows);
+    assertThat(physicalImage()).isEqualTo(physical);
+    var replay = owner.readExact(controlledCapacity.request(), controlledCapacity.reservation());
+    assertThat(replay.disposition()).isEqualTo("NOT_EXECUTED_AFTER_AUTHORIZATION");
     assertThat(replay.canonicalReadback()).containsExactly(retained.canonicalReadback());
     assertThat(replay.currentOwnerId()).isEqualTo(retained.currentOwnerId());
     assertThat(replay.currentOwnerFence()).isEqualTo(retained.currentOwnerFence());
@@ -584,28 +580,6 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
     assertThat(row.get("status", String.class)).isEqualTo("CLOSED");
     assertThat(row.get("terminal_readback", byte[].class))
         .containsExactly(retained.canonicalReadback());
-  }
-
-  @Test
-  void closeReplayAfterServingRetirementUsesRetainedClosedProof() throws Exception {
-    repairAccountMember();
-    bridge();
-    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
-    var assignment = tags.assignmentForTransition(fixture.transitionId());
-    var owner = capacityOwner();
-    owner.closeOriginalAttempt(controlledCapacity.request(), controlledCapacity.reservation());
-    var retained = owner.readExact(controlledCapacity.request(), controlledCapacity.reservation());
-    controlledRemoveServingKeys(source, assignment);
-    String rows = sqlImage();
-    var physical = physicalImage();
-
-    owner.closeOriginalAttempt(controlledCapacity.request(), controlledCapacity.reservation());
-
-    assertThat(sqlImage()).isEqualTo(rows);
-    assertThat(physicalImage()).isEqualTo(physical);
-    var replay = owner.readExact(controlledCapacity.request(), controlledCapacity.reservation());
-    assertThat(replay.disposition()).isEqualTo("NOT_EXECUTED_AFTER_AUTHORIZATION");
-    assertThat(replay.canonicalReadback()).containsExactly(retained.canonicalReadback());
   }
 
   @Test
