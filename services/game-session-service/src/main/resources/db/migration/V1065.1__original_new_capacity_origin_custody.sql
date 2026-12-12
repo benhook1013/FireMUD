@@ -380,6 +380,64 @@ RETURNS BOOLEAN LANGUAGE sql VOLATILE AS $$
               AND o.physical_marker_installed));
 $$;
 
+-- Whole-definition replacement of the V1065.0.13 owner-replacement guard: a possible Account
+-- send whose origin custody moved with this exact verified transfer no longer blocks install.
+CREATE OR REPLACE FUNCTION require_gs_region_owner_transfer_custody() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF ROW(NEW.executor_fence,NEW.owner_instance_id,NEW.lease_token_correlation,NEW.owner_service)
+       IS NOT DISTINCT FROM ROW(OLD.executor_fence,OLD.owner_instance_id,OLD.lease_token_correlation,OLD.owner_service) THEN RETURN NEW; END IF;
+    IF NEW.executor_fence <= OLD.executor_fence THEN
+        RAISE EXCEPTION 'Region owner replacement requires an advancing executor fence' USING ERRCODE='23514';
+    END IF;
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'Region owner replacement requires READ COMMITTED owner fencing' USING ERRCODE='23514';
+    END IF;
+    IF EXISTS (SELECT 1 FROM game_session_region_owner_transfer t WHERE t.tenant_id=OLD.tenant_id
+        AND t.game_instance_id=OLD.game_instance_id AND t.region_id=OLD.region_id AND t.state='FROZEN') THEN
+        RAISE EXCEPTION 'Region transfer must complete with owner installation' USING ERRCODE='23514';
+    END IF;
+    -- Ordinary replacement may move a provably unsent charge. A possible send without an
+    -- execution is not in the transfer inventory and needs the original owner to settle it.
+    IF EXISTS (SELECT 1 FROM game_session_capacity_evidence_charge c
+        JOIN game_session_canonical_binding_region_bridge_obligation b ON b.transition_id=c.admission_id
+        WHERE b.tenant_id=OLD.tenant_id AND b.game_instance_id=OLD.game_instance_id AND b.region_id=OLD.region_id
+          AND c.account_denial_id IS NULL
+          AND (c.account_send_state IS NULL OR c.account_send_state='MAY_HAVE_SENT')
+          AND NOT EXISTS (SELECT 1 FROM game_session_original_new_capacity_execution e
+              WHERE e.admission_attempt_id=c.admission_attempt_id)
+          -- A possible send whose physical origin custody this exact verified transfer moved to
+          -- the new owner is carried by that custody, not left with the original owner.
+          AND NOT EXISTS (SELECT 1 FROM game_session_original_new_capacity_origin o
+              JOIN game_session_region_owner_transfer t ON t.transfer_id=o.custody_transfer_id
+              WHERE o.admission_attempt_id=c.admission_attempt_id
+                AND o.tenant_id=OLD.tenant_id AND o.game_instance_id=OLD.game_instance_id
+                AND o.region_id=OLD.region_id AND o.physical_marker_installed
+                AND o.custody_owner_id=NEW.owner_instance_id AND o.custody_owner_fence=NEW.executor_fence
+                AND t.state='COMPLETED' AND t.verification_complete AND t.region_epoch=OLD.region_epoch
+                AND t.old_owner_id=OLD.owner_instance_id AND t.old_owner_fence=OLD.executor_fence
+                AND t.old_lease_correlation=OLD.lease_token_correlation
+                AND t.new_owner_id=NEW.owner_instance_id AND t.new_owner_fence=NEW.executor_fence
+                AND t.new_lease_correlation=NEW.lease_token_correlation
+                AND OLD.owner_service='game-session-service' AND NEW.owner_service='game-session-service')) THEN
+        RAISE EXCEPTION 'Unsettled Account send prevents region owner replacement' USING ERRCODE='23514';
+    END IF;
+    IF EXISTS (SELECT 1 FROM game_session_original_new_capacity_execution e
+        JOIN game_session_canonical_binding_region_bridge_obligation b ON b.transition_id=e.transition_id
+        WHERE b.tenant_id=OLD.tenant_id AND b.game_instance_id=OLD.game_instance_id AND b.region_id=OLD.region_id
+          AND e.status IN ('INSTALL_DISPATCHED','AUTHORIZED')) AND NOT EXISTS (
+        SELECT 1 FROM game_session_region_owner_transfer t WHERE t.tenant_id=OLD.tenant_id
+          AND t.game_instance_id=OLD.game_instance_id AND t.region_id=OLD.region_id
+          AND t.region_epoch=OLD.region_epoch AND t.old_owner_id=OLD.owner_instance_id AND t.old_owner_fence=OLD.executor_fence
+          AND t.old_lease_correlation=OLD.lease_token_correlation AND t.state='COMPLETED'
+          AND t.new_owner_id=NEW.owner_instance_id AND t.new_owner_fence=NEW.executor_fence
+          AND t.new_lease_correlation=NEW.lease_token_correlation AND t.verification_complete
+          AND OLD.owner_service='game-session-service' AND NEW.owner_service='game-session-service') THEN
+        RAISE EXCEPTION 'Region owner replacement lacks exact transfer custody' USING ERRCODE='23514';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
 -- Include the origin receiver's immutable evidence in the same tenant history envelope.
 CREATE OR REPLACE FUNCTION count_gs_region_transfer_pending_origins(
     tenant UUID, game UUID, region UUID, remaining BIGINT

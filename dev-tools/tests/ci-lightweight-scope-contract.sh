@@ -1691,14 +1691,14 @@ linux_integration_fork_policy = re.search(
     r'tasks\.named<Test>\("integrationTest"\)\s*\{\s*'
     r'if \(System\.getProperty\("os\.name"\)\.lowercase\(\)\.startsWith\("linux"\)\)\s*\{\s*'
     r'maxParallelForks = minOf\(2,\s*gradle\.startParameter\.maxWorkerCount\)\s*'
-    r'\}\s*\}',
+    r'\}\s*maxHeapSize = "1g"\s*\}',
     re.sub(r"//[^\n]*", "", game_session_build_text),
     re.DOTALL,
 )
 if linux_integration_fork_policy is None:
     raise SystemExit(
         "game-session-service/build.gradle.kts: integration forks must be Linux-only, "
-        "capped at two and Gradle workers, with serial methods"
+        "capped at two and Gradle workers, with serial methods and a 1g heap"
     )
 if re.findall(r"JavaLanguageVersion\.of\((\d+)\)", gradle_build) != ["25", "25", "25"]:
     raise SystemExit("build.gradle.kts: root, Buf, and subproject toolchains must all select Java 25")

@@ -340,6 +340,19 @@ final class CanonicalGameplayCapacityOriginRepository {
         || fence != runtime.get("executor_fence", Long.class)) throw unavailable();
   }
 
+  /**
+   * Proves, inside the caller's write transaction, that the retained custody still names the
+   * current unfrozen region owner. Locks in the same order as every other origin custody write.
+   */
+  static void requireCurrentCustody(
+      DSLContext tx, CanonicalGameplayCapacityOrigin origin, Retained custody) {
+    lockCurrent(tx, origin, custody.ownerId(), custody.ownerFence());
+    refuseFrozen(tx, origin);
+    Retained current = exact(find(tx, origin, false), origin);
+    if (!custody.ownerId().equals(current.ownerId())
+        || custody.ownerFence() != current.ownerFence()) throw unavailable();
+  }
+
   private static void refuseFrozen(DSLContext tx, CanonicalGameplayCapacityOrigin origin) {
     var b = origin.candidate().bindingIdentity();
     if (tx.fetchExists(
