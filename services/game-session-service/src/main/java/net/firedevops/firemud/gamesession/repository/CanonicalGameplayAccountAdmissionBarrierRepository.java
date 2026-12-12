@@ -293,6 +293,13 @@ final class CanonicalGameplayAccountAdmissionBarrierRepository {
    * current account control, admission, serving, or physical owner state.
    */
   Optional<HistoricalFinalReceipt> readHistoricalFinalReceipt(Request request, Result reservation) {
+    return readHistoricalFinalReceipt(request, reservation, ignored -> {});
+  }
+
+  Optional<HistoricalFinalReceipt> readHistoricalFinalReceipt(
+      Request request,
+      Result reservation,
+      java.util.function.Consumer<DSLContext> bindReadBudget) {
     if (!validHistoricalSelector(request, reservation)) return Optional.empty();
     requireNoAmbientTransaction();
 
@@ -301,6 +308,7 @@ final class CanonicalGameplayAccountAdmissionBarrierRepository {
         configuration -> {
           DSLContext transaction = DSL.using(configuration);
           transaction.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+          bindReadBudget.accept(transaction);
 
           List<Record> retainedRows =
               transaction.fetch(

@@ -1682,7 +1682,8 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
         owner -> {
           var receipt =
               new CanonicalGameplayAccountAdmissionBarrierRepository(owner.sql(), clock)
-                  .readHistoricalFinalReceipt(request, reservation)
+                  .readHistoricalFinalReceipt(
+                      request, reservation, owner.budget::boundPostgresReadTransaction)
                   .orElseThrow(CanonicalGameplayOriginalNewCapacityExecutionOwner::unavailable);
           var observation = receipt.observation();
           return new OriginalNewCapacityExecutionReadGrpcCodec.HistoricalFinalReadback(

@@ -270,10 +270,12 @@ class AccountCapacityEvaluationRetentionInspectionPostgresIntegrationTest {
                   row[2].toString());
             }
           });
-      var beforeMigration = rowImages(dsl);
+      var beforeMigration = rowImages(dsl, false);
       var guards = guardImages(dsl);
       configure(data, schema).load().migrate();
-      assertThat(rowImages(dsl)).isEqualTo(beforeMigration);
+      assertThat(rowImages(dsl, false)).isEqualTo(beforeMigration);
+      assertOriginalPaidCutoffsAreUnset(dsl);
+      var afterMigration = rowImages(dsl);
       assertThat(guardImages(dsl)).isEqualTo(guards);
       var conservation =
           dsl.fetch(
@@ -340,7 +342,7 @@ class AccountCapacityEvaluationRetentionInspectionPostgresIntegrationTest {
         assertThat(unqualified.blockers().get(Blocker.LIVE_EVALUATION).rows()).isOne();
         assertThat(unqualified.blockers().get(Blocker.POLICY_AND_HOLD_AUTHORITY_UNAVAILABLE).rows())
             .isEqualTo(5);
-        assertThat(rowImages(dsl)).isEqualTo(beforeMigration);
+        assertThat(rowImages(dsl)).isEqualTo(afterMigration);
         assertThat(guardImages(dsl)).isEqualTo(guards);
         assertThat(
                 dsl.fetch(
@@ -367,7 +369,7 @@ class AccountCapacityEvaluationRetentionInspectionPostgresIntegrationTest {
       var transactions = new DataSourceTransactionManager(data);
       var write = new TransactionTemplate(transactions);
       if (populated) populate(dsl, write);
-      var beforeRows = rowImages(dsl);
+      var beforeRows = rowImages(dsl, false);
       if (populated) {
         assertThat(dsl.fetchCount(DSL.table("account_tenant_capacity_reservations"))).isOne();
         assertThat(dsl.fetchCount(DSL.table("account_tenant_capacity_attempt_history"))).isOne();
@@ -382,7 +384,9 @@ class AccountCapacityEvaluationRetentionInspectionPostgresIntegrationTest {
 
       configure(data, schema).load().migrate();
 
-      assertThat(rowImages(dsl)).isEqualTo(beforeRows);
+      assertThat(rowImages(dsl, false)).isEqualTo(beforeRows);
+      assertOriginalPaidCutoffsAreUnset(dsl);
+      var afterMigration = rowImages(dsl);
       assertThat(guardImages(dsl)).isEqualTo(beforeGuards);
       assertThat(
               dsl.fetch("SELECT * FROM flyway_schema_history ORDER BY installed_rank")
@@ -448,7 +452,7 @@ class AccountCapacityEvaluationRetentionInspectionPostgresIntegrationTest {
               .satisfies(failure -> assertThat(sqlState(failure)).isEqualTo("23514"));
         }
       }
-      assertThat(rowImages(dsl)).isEqualTo(beforeRows);
+      assertThat(rowImages(dsl)).isEqualTo(afterMigration);
       assertThat(guardImages(dsl)).isEqualTo(beforeGuards);
       assertThat(
               dsl.fetch(
@@ -471,10 +475,27 @@ class AccountCapacityEvaluationRetentionInspectionPostgresIntegrationTest {
         .locations("classpath:db/migration");
   }
 
+  private static void assertOriginalPaidCutoffsAreUnset(DSLContext dsl) {
+    assertThat(
+            dsl.fetchSingle(
+                    "SELECT count(*) FROM account_tenant_capacity_evaluations "
+                        + "WHERE original_paid_cutoff IS NOT NULL")
+                .get(0, Long.class))
+        .isZero();
+  }
+
   private static List<String> rowImages(DSLContext dsl) {
+    return rowImages(dsl, true);
+  }
+
+  private static List<String> rowImages(DSLContext dsl, boolean includeOriginalPaidCutoff) {
+    String evaluationImage =
+        includeOriginalPaidCutoff ? "to_jsonb(e)" : "(to_jsonb(e) - 'original_paid_cutoff')";
     return dsl.fetch(
             "SELECT family || ':' || image AS image FROM ("
-                + "SELECT 'evaluation' AS family, (to_jsonb(e) || jsonb_build_object('xmin', e.xmin::text))::text AS image "
+                + "SELECT 'evaluation' AS family, ("
+                + evaluationImage
+                + " || jsonb_build_object('xmin', e.xmin::text))::text AS image "
                 + "FROM account_tenant_capacity_evaluations e UNION ALL "
                 + "SELECT 'history', (to_jsonb(h) || jsonb_build_object('xmin', h.xmin::text))::text "
                 + "FROM account_tenant_capacity_attempt_history h UNION ALL "
@@ -574,15 +595,16 @@ class AccountCapacityEvaluationRetentionInspectionPostgresIntegrationTest {
           dsl.execute(
               "INSERT INTO account_capacity_origin_decisions "
                   + "(tenant_uuid, request_id, admission_id, capacity_rearm_fence, admission_attempt_id, "
-                  + "mutation_digest, canonical_payload, decision, decision_id) "
-                  + "VALUES (?, ?, ?, 1, ?, ?, ?, 'ACCEPTED', ?)",
+                  + "mutation_digest, canonical_payload, decision, decision_id, evaluation_identity) "
+                  + "VALUES (?, ?, ?, 1, ?, ?, ?, 'ACCEPTED', ?, ?)",
               tenant.canonicalTenantId(),
               request,
               admission,
               attempt,
               mutationDigest,
               capacityPayload,
-              UUID.randomUUID());
+              UUID.randomUUID(),
+              digest('b'));
           dsl.execute(
               "INSERT INTO account_tenant_capacity_reservations (tenant_uuid, request_id, admission_id, reservation_id, "
                   + "owner_service, caller_workload, admission_attempt_id, capacity_rearm_fence, reservation_fence, mutation_digest, "
