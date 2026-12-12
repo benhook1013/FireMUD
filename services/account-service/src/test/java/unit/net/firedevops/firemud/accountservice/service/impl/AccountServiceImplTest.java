@@ -155,6 +155,48 @@ class AccountServiceImplTest {
   private AccountServiceImpl service;
   private JwtUtil jwtUtil;
 
+  @Test
+  void guardedControlUiLookupUsesCanonicalEmailAndRechecksAdmissionOnAnOrdinaryMiss() {
+    var admission = org.mockito.Mockito.mock(Runnable.class);
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    try {
+      var failure =
+          assertThrows(
+              AuthenticationException.class,
+              () ->
+                  service.authenticateControlUiPrimaryIdentity(
+                      "  Owner@Example.Test  ", "unused-fixture-secret", admission));
+      assertEquals(AuthenticationErrorCodes.INVALID_CREDENTIALS, failure.getCode());
+      var ordered = org.mockito.Mockito.inOrder(accountRepository, admission);
+      ordered.verify(accountRepository).findByEmail("owner@example.test");
+      ordered.verify(admission).run();
+      verify(accountRepository, never()).findByUsername(org.mockito.ArgumentMatchers.anyString());
+      verifyNoInteractions(accountEmailLoginChallengeRepository);
+    } finally {
+      TransactionSynchronizationManager.clear();
+    }
+  }
+
+  @Test
+  void legacyControlUiLookupStillUsesTheOrdinaryUsernameFallback() {
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    try {
+      var failure =
+          assertThrows(
+              AuthenticationException.class,
+              () ->
+                  service.authenticateControlUiPrimaryIdentity(
+                      "OrdinaryOwner", "unused-fixture-secret"));
+      assertEquals(AuthenticationErrorCodes.INVALID_CREDENTIALS, failure.getCode());
+      var ordered = org.mockito.Mockito.inOrder(accountRepository);
+      ordered.verify(accountRepository).findByEmail("ordinaryowner");
+      ordered.verify(accountRepository).findByUsername("OrdinaryOwner");
+      verifyNoInteractions(accountEmailLoginChallengeRepository);
+    } finally {
+      TransactionSynchronizationManager.clear();
+    }
+  }
+
   @BeforeEach
   void setup() {
     MockitoAnnotations.openMocks(this);

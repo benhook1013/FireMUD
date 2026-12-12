@@ -9,10 +9,13 @@ import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.Map;
 import java.util.UUID;
 import net.firedevops.firemud.account.v1.AccountControlUiAuthLoginStatus;
 import net.firedevops.firemud.account.v1.AuthLoginRequest;
 import net.firedevops.firemud.account.v1.AuthLoginResponse;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseRefusal;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiIssuanceService;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec;
@@ -21,6 +24,45 @@ import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import org.junit.jupiter.api.Test;
 
 class AccountControlUiAuthenticationGrpcServiceTest {
+  @Test
+  void sharedPolicyRefusalsRemainClosedWireOutcomesRatherThanCredentialDenials() {
+    var issuer = mock(AccountControlUiIssuanceService.class);
+    var receiver = new AccountControlUiAuthenticationGrpcService(issuer, "test");
+    var request = request("test");
+    for (var outcome :
+        Map.of(
+                AccountCredentialAbuseService.Outcome.RETRY_LATER,
+                AccountControlUiAuthenticationGrpcCodec.Outcome.RETRY_LATER,
+                AccountCredentialAbuseService.Outcome.UNAVAILABLE,
+                AccountControlUiAuthenticationGrpcCodec.Outcome.ABUSE_UNAVAILABLE)
+            .entrySet()) {
+      var refusal =
+          AccountCredentialAbuseRefusal.from(
+              new AccountCredentialAbuseService.Decision(
+                  outcome.getKey(), java.time.Duration.ofMillis(1501), null));
+      org.mockito.Mockito.doThrow(refusal).when(issuer).issueAccount(any());
+      var response = new Result();
+      gateway()
+          .run(() ->
+              receiver.authLogin(
+                  AccountControlUiAuthenticationGrpcCodec.toRequest(request), response));
+      assertThat(response.completed).isTrue();
+      assertThat(response.failureCode).isNull();
+      assertThat(response.emissions).isEqualTo(1);
+      assertThat(response.value.getStatusList())
+          .containsExactly(
+              outcome.getKey() == AccountCredentialAbuseService.Outcome.RETRY_LATER
+                  ? AccountControlUiAuthLoginStatus.ACCOUNT_CONTROL_UI_AUTH_LOGIN_STATUS_RETRY_LATER
+                  : AccountControlUiAuthLoginStatus
+                      .ACCOUNT_CONTROL_UI_AUTH_LOGIN_STATUS_ABUSE_UNAVAILABLE);
+      var parsed = AccountControlUiAuthenticationGrpcCodec.requireResponse(request, response.value);
+      assertThat(parsed.outcome()).isEqualTo(outcome.getValue());
+      assertThat(parsed.retryAfterMillis()).isEqualTo(1501L);
+      assertThat(parsed.authenticated()).isNull();
+    }
+    verify(issuer, times(2)).issueAccount(any());
+  }
+
   @Test
   void missingAndWrongPeerAreDeniedBeforeDecodeOrPrimaryAuthentication() {
     var issuer = mock(AccountControlUiIssuanceService.class);

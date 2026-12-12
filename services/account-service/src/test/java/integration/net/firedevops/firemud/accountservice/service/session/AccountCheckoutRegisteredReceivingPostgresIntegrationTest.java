@@ -54,6 +54,8 @@ import net.firedevops.firemud.accountservice.repository.AccountJwtJwksPublicatio
 import net.firedevops.firemud.accountservice.repository.AccountJwtSignerDesiredStateRepository;
 import net.firedevops.firemud.accountservice.repository.AccountPlatformRestrictionOperationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseCacheFixture;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
 import net.firedevops.firemud.accountservice.service.impl.AccountControlUiAuthenticationGrpcService;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import net.firedevops.firemud.common.config.CommonSecurityServletAutoConfiguration;
@@ -160,6 +162,10 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
               "checkout-receiving-primary",
               "6379");
 
+  @Container
+  static final AccountCredentialAbuseCacheFixture.CacheContainer credentialCache =
+      AccountCredentialAbuseCacheFixture.container();
+
   @TempDir Path temporary;
 
   @ParameterizedTest
@@ -192,7 +198,9 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
                       account.getAccountUuid())
                   .get(0, Long.class))
           .isZero();
-      try (var receiving = new RegisteredChain(temporary, upstream, hosting)) {
+      try (var abuse = new AccountCredentialAbuseCacheFixture(credentialCache);
+          var receiving =
+              new RegisteredChain(temporary, upstream, hosting, abuse.pinAndService(source.dsl))) {
         var login =
             Map.of(
                 "requestId",
@@ -205,10 +213,15 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
                 PASSWORD);
         var denied = new HashMap<String, Object>(login);
         denied.put("requestId", UUID.randomUUID());
+        // Keep this early wrong-credential observation out of the later account-candidate
+        // throttle phase. The shared source bucket is still exercised by both phases.
+        denied.put("email", otherAccount.getEmail());
         denied.put("secret", "wrong-secret");
+        abuse.awaitAdmissionWindowHeadroom();
         assertThat(receiving.request("POST", "/api/account/auth/login", null, denied).statusCode())
             .isEqualTo(401);
         receiving.resetIngressObservations();
+        abuse.awaitAdmissionWindowHeadroom();
         var signedIn =
             receiving.request(
                 "POST",
@@ -265,20 +278,19 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         assertThat(tuple.path("amount").asText()).isEqualTo("2400");
         assertThat(tuple.path("confirmationRequestId").isNull()).isTrue();
         assertThat(tuple.path("preRowOriginalRequestId").isNull()).isTrue();
+        abuse.awaitAdmissionWindowHeadroom();
+        var otherLoginRequest =
+            Map.of(
+                "requestId",
+                UUID.randomUUID(),
+                "callerContextId",
+                UUID.randomUUID(),
+                "email",
+                otherAccount.getEmail(),
+                "secret",
+                PASSWORD);
         var otherLogin =
-            receiving.request(
-                "POST",
-                "/api/account/auth/login",
-                null,
-                Map.of(
-                    "requestId",
-                    UUID.randomUUID(),
-                    "callerContextId",
-                    UUID.randomUUID(),
-                    "email",
-                    otherAccount.getEmail(),
-                    "secret",
-                    PASSWORD));
+            receiving.request("POST", "/api/account/auth/login", null, otherLoginRequest);
         assertThat(otherLogin.statusCode()).isEqualTo(200);
         String otherBearer =
             JSON.readTree(otherLogin.body()).path("data").path("authToken").asText();
@@ -286,6 +298,74 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         assertThat(wrongOwner.statusCode()).isEqualTo(409);
         assertThat(wrongOwner.body())
             .doesNotContain(tuple.path("invoiceId").asText(), "clientSecret", PASSWORD);
+
+        // Prove one throttle phase in a single Redis window. A single observed rollover
+        // can restart the fixture phase, never an unexplained unavailable response.
+        denied.put("email", account.getEmail());
+        HttpResponse<String> throttled = null;
+        for (int phase = 0; phase < 2 && throttled == null; phase++) {
+          long window = abuse.awaitAdmissionWindowHeadroom();
+          boolean rolledOver = false;
+          for (int attempt = 0; attempt < 8; attempt++) {
+            if (abuse.admissionWindow() != window) {
+              rolledOver = true;
+              break;
+            }
+            denied.put("requestId", UUID.randomUUID());
+            var response = receiving.request("POST", "/api/account/auth/login", null, denied);
+            rolledOver = abuse.admissionWindow() != window;
+            if (!(rolledOver && response.statusCode() == 503)) {
+              assertThat(response.statusCode())
+                  .as("unexpected abuse admission response after sending the request")
+                  .isIn(401, 429);
+            }
+            if (rolledOver) break;
+            if (response.statusCode() == 429) {
+              throttled = response;
+              break;
+            }
+          }
+          if (!rolledOver) break;
+        }
+        assertThat(throttled)
+            .as("Shared Cache throttles within the bounded retry phase")
+            .isNotNull();
+        assertThat(throttled.headers().firstValue("retry-after")).contains("1");
+        assertThat(throttled.body()).contains("AUTH_RETRY_LATER");
+
+        // Retain a fresh original just before the outage; checkout's original replay is above.
+        // This other candidate did not participate in the throttle phase.
+        abuse.awaitAdmissionWindowHeadroom();
+        var outageOriginal = new HashMap<String, Object>(otherLoginRequest);
+        outageOriginal.put("requestId", UUID.randomUUID());
+        var outageLogin =
+            receiving.request("POST", "/api/account/auth/login", null, outageOriginal);
+        assertThat(outageLogin.statusCode()).isEqualTo(200);
+        String outageBearer =
+            JSON.readTree(outageLogin.body()).path("data").path("authToken").asText();
+        abuse.makeApplicationUnavailable();
+        var replay = receiving.request("POST", "/api/account/auth/login", null, outageOriginal);
+        assertThat(replay.statusCode()).isEqualTo(200);
+        assertThat(JSON.readTree(replay.body()).path("data").path("authToken").asText())
+            .isEqualTo(outageBearer);
+        assertThat(abuse.admissionWindow()).isPositive();
+        var freshRequestId = UUID.randomUUID();
+        var fresh = new HashMap<String, Object>(login);
+        fresh.put("requestId", freshRequestId);
+        var unavailable = receiving.request("POST", "/api/account/auth/login", null, fresh);
+        assertThat(unavailable.statusCode()).isEqualTo(503);
+        assertThat(unavailable.body()).contains("AUTH_ABUSE_CONTROL_UNAVAILABLE");
+        assertThat(
+                source
+                    .dsl
+                    .fetchSingle(
+                        "SELECT count(*) FROM account_control_ui_issuance_operations WHERE"
+                            + " request_id = ?",
+                        freshRequestId)
+                    .get(0, Long.class))
+            .isZero();
+        assertThat(receiving.request("GET", path, bearer, null).statusCode()).isEqualTo(200);
+
         assertThat(hosting.firstInvoiceConfirmations()).isZero();
         UUID confirmation = UUID.randomUUID();
         var proof =
@@ -521,7 +601,8 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
     RegisteredChain(
         Path directory,
         AccountControlUiOriginalOrderFixture upstream,
-        CanonicalHostingSubscriptionTestFixture.Fixture hosting)
+        CanonicalHostingSubscriptionTestFixture.Fixture hosting,
+        AccountCredentialAbuseService credentialAbuse)
         throws Exception {
       var f = upstream.receivingSources();
       var signer = upstream.signerFixture;
@@ -602,6 +683,7 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         account.registerBean(
             AccountPlatformRestrictionOperationRepository.class, () -> f.restrictionOperations);
         account.registerBean(AccountServiceImpl.class, () -> f.primary);
+        account.registerBean(AccountCredentialAbuseService.class, () -> credentialAbuse);
         account.registerBean(AccountJwtSignerDesiredStateRepository.class, () -> signer.desired);
         account.registerBean(AccountJwtJwksPublicationRepository.class, () -> signer.publication);
         account.registerBean(AccountJwtSignerMaterializerTrustBinding.class, () -> signer.trust);

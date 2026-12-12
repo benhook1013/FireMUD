@@ -15,6 +15,7 @@ import net.firedevops.firemud.accountservice.controller.AccountHostingFirstInvoi
 import net.firedevops.firemud.accountservice.controller.AccountHostingFirstInvoiceWebhookController;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidenceRepository;
+import net.firedevops.firemud.accountservice.repository.AccountCredentialAdmissionReservationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingPlanCatalog;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecyclePolicy;
@@ -26,6 +27,7 @@ import net.firedevops.firemud.accountservice.repository.AccountSubscriptionInten
 import net.firedevops.firemud.accountservice.repository.StripeEventInboxRepository;
 import net.firedevops.firemud.accountservice.security.AccountCheckoutHttpAuthInterceptor;
 import net.firedevops.firemud.accountservice.service.AccountHostingSubscriptionLifecycleService;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAdmissionCoordinator;
 import net.firedevops.firemud.accountservice.service.impl.AccountControlUiAuthenticationGrpcService;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService;
@@ -208,9 +210,26 @@ public class AccountCheckoutReceivingConfiguration {
       AccountControlUiCoordination coordination,
       AccountControlUiActorService actors,
       @Qualifier("transactionManager") PlatformTransactionManager transactions,
-      AccountCheckoutReceivingProperties properties) {
+      AccountCheckoutReceivingProperties properties,
+      DSLContext dsl,
+      org.springframework.beans.factory.ObjectProvider<
+              net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService>
+          credentialAbuse) {
+    var abuseControl = credentialAbuse.getIfAvailable();
+    if (abuseControl != null) {
+      primary.warmGuardedPrimaryCredentialVerification();
+    }
+    var custody =
+        abuseControl == null
+            ? null
+            : new AccountCredentialAdmissionCoordinator(
+                abuseControl,
+                new AccountCredentialAdmissionReservationRepository(dsl),
+                abuseControl::settleRetainedFailure,
+                transactions);
     return new AccountControlUiIssuanceService(
         primary,
+        abuseControl,
         operations,
         authority,
         fences,
@@ -221,7 +240,8 @@ public class AccountCheckoutReceivingConfiguration {
         transactions,
         Clock.systemUTC(),
         properties.sessionSafetyMarginMillis(),
-        properties.gatewayPeerUri());
+        properties.gatewayPeerUri(),
+        custody);
   }
 
   @Bean

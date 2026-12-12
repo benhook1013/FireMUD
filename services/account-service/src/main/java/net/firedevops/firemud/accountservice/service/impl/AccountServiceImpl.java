@@ -1414,7 +1414,7 @@ public class AccountServiceImpl implements AccountService {
       noRollbackFor = AuthenticationException.class)
   public ControlUiPrimaryIdentity authenticateControlUiPrimaryIdentity(
       String email, String secret) {
-    return authenticateControlUiPrimaryIdentity(email, secret, false);
+    return authenticateControlUiPrimaryIdentity(email, secret, () -> {}, false);
   }
 
   /** Authenticates a checkout Account using only the canonical email selector. */
@@ -1423,21 +1423,60 @@ public class AccountServiceImpl implements AccountService {
       noRollbackFor = AuthenticationException.class)
   public ControlUiPrimaryIdentity authenticateControlUiPrimaryIdentityByEmail(
       String email, String secret) {
-    return authenticateControlUiPrimaryIdentity(email, secret, true);
+    return authenticateControlUiPrimaryIdentity(email, secret, () -> {}, true);
+  }
+
+  /** Uses the canonical email namespace of Account-global admission and rechecks under locks. */
+  @Transactional(
+      propagation = org.springframework.transaction.annotation.Propagation.MANDATORY,
+      noRollbackFor = AuthenticationException.class)
+  public ControlUiPrimaryIdentity authenticateControlUiPrimaryIdentity(
+      String email, String secret, Runnable beforePrimaryCredentialVerification) {
+    return authenticateControlUiPrimaryIdentity(
+        email, secret, beforePrimaryCredentialVerification, true);
   }
 
   private ControlUiPrimaryIdentity authenticateControlUiPrimaryIdentity(
-      String selector, String secret, boolean emailOnly) {
+      String selector,
+      String secret,
+      Runnable beforePrimaryCredentialVerification,
+      boolean emailOnly) {
     if (!TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
       throw new IllegalStateException("Writable Account issuance transaction required");
     }
+    Objects.requireNonNull(beforePrimaryCredentialVerification);
     GameplayCredentialVerificationWork work =
         emailOnly ? new GameplayCredentialVerificationWork(secret) : null;
+    var admitted = new java.util.concurrent.atomic.AtomicBoolean();
+    Runnable admit =
+        () -> {
+          beforePrimaryCredentialVerification.run();
+          admitted.set(true);
+        };
     PrimaryAuthentication result;
     try {
-      Account account = lockSelectedAccountForPrimaryAuthentication(selector, emailOnly);
-      result = authenticateAccountIdentity(account, secret, true, work);
+      String normalizedSelector = EmailCanonicalization.normalize(selector);
+      var selected =
+          emailOnly
+              ? accountRepository.findByEmail(normalizedSelector)
+              : findAccountForAuthentication(selector);
+      if (selected.isEmpty()) {
+        admit.run();
+        throw invalidCredentials();
+      }
+      Account account;
+      try {
+        account =
+            lockSelectedAccountForPrimaryAuthentication(
+                selector, normalizedSelector, selected.orElseThrow(), emailOnly);
+      } catch (AuthenticationException denial) {
+        if (AuthenticationErrorCodes.INVALID_CREDENTIALS.equals(denial.getCode())) {
+          admit.run();
+        }
+        throw denial;
+      }
+      result = authenticateAccountIdentity(account, secret, true, work, admit);
       var challenge = result.emailLoginChallenge();
       if (challenge.isPresent()
           && !accountEmailLoginChallengeRepository.consumeUnexpired(challenge.orElseThrow())
@@ -1450,9 +1489,8 @@ public class AccountServiceImpl implements AccountService {
         throw invalidCredentials();
       }
     } finally {
-      // Checkout uses the same bounded verification budget even when selection
-      // or a real credential check refuses the request.
-      if (work != null) work.complete();
+      // Rate/shield admission must precede both real and fallback work.
+      if (work != null && admitted.get()) work.complete();
     }
     UUID accountUuid = UUID.fromString(accountMapper.toDto(result.account()).id());
     return new ControlUiPrimaryIdentity(accountUuid);
@@ -1590,13 +1628,8 @@ public class AccountServiceImpl implements AccountService {
     }
   }
 
-  private Account lockSelectedAccountForPrimaryAuthentication(String selector, boolean emailOnly) {
-    String normalizedSelector = EmailCanonicalization.normalize(selector);
-    Account selectedAccount =
-        (emailOnly
-                ? accountRepository.findByEmail(normalizedSelector)
-                : findAccountForAuthentication(selector))
-            .orElseThrow(this::invalidCredentials);
+  private Account lockSelectedAccountForPrimaryAuthentication(
+      String selector, String normalizedSelector, Account selectedAccount, boolean emailOnly) {
     if (selectedAccount.getId() == null || selectedAccount.getId() <= 0L) {
       throw invalidCredentials();
     }
@@ -1682,6 +1715,11 @@ public class AccountServiceImpl implements AccountService {
     new GameplayCredentialVerificationWork(secret).complete();
   }
 
+  /** Prepares the non-authorizing KDF decoy before the guarded receiver accepts requests. */
+  public void warmGuardedPrimaryCredentialVerification() {
+    gameplayDecoyPasswordVerifier();
+  }
+
   private synchronized String gameplayDecoyPasswordVerifier() {
     if (gameplayDecoyPasswordVerifier == null) {
       char[] material = new char[64];
@@ -1703,15 +1741,20 @@ public class AccountServiceImpl implements AccountService {
           "Each instance is confined to one synchronous credential-verification call; this counter is not shared")
   private final class GameplayCredentialVerificationWork {
     private final String secret;
-    private final String decoyVerifier;
+    private String decoyVerifier;
     private int completedVerifications;
 
     private GameplayCredentialVerificationWork(String secret) {
       this.secret = secret == null ? "" : secret;
-      this.decoyVerifier = gameplayDecoyPasswordVerifier();
+    }
+
+    private String decoyVerifier() {
+      if (decoyVerifier == null) decoyVerifier = gameplayDecoyPasswordVerifier();
+      return decoyVerifier;
     }
 
     private boolean verify(String verifier) {
+      decoyVerifier();
       try {
         return verifyPassword(secret, verifier);
       } finally {
@@ -1721,7 +1764,7 @@ public class AccountServiceImpl implements AccountService {
 
     private void complete() {
       while (completedVerifications < 2) {
-        verify(decoyVerifier);
+        verify(decoyVerifier());
       }
     }
   }
@@ -1778,11 +1821,27 @@ public class AccountServiceImpl implements AccountService {
       String password,
       boolean allowEmailLoginOtp,
       GameplayCredentialVerificationWork work) {
-    Optional<AccountEmailLoginChallenge> emailLoginChallenge = Optional.empty();
-    if (allowEmailLoginOtp && allowsEmailLoginOtp(account)) {
+    return authenticateAccountIdentity(account, password, allowEmailLoginOtp, work, () -> {});
+  }
+
+  private PrimaryAuthentication authenticateAccountIdentity(
+      Account account,
+      String password,
+      boolean allowEmailLoginOtp,
+      GameplayCredentialVerificationWork work,
+      Runnable beforePrimaryCredentialVerification) {
+    boolean canCheckEmailLoginOtp = allowEmailLoginOtp && allowsEmailLoginOtp(account);
+    Optional<AccountEmailLoginChallenge> observedEmailLoginChallenge = Optional.empty();
+    if (canCheckEmailLoginOtp) {
       accountEmailLoginChallengeRepository.lockAccountChallenge(account.getId());
-      emailLoginChallenge = activeEmailLoginChallenge(account);
+      observedEmailLoginChallenge =
+          accountEmailLoginChallengeRepository.findByAccountId(account.getId());
     }
+    beforePrimaryCredentialVerification.run();
+    Optional<AccountEmailLoginChallenge> emailLoginChallenge =
+        canCheckEmailLoginOtp
+            ? activeEmailLoginChallenge(account, observedEmailLoginChallenge)
+            : Optional.empty();
     if (emailLoginChallenge
         .filter(challenge ->
             work == null
@@ -1817,9 +1876,8 @@ public class AccountServiceImpl implements AccountService {
     throw invalidCredentials();
   }
 
-  private Optional<AccountEmailLoginChallenge> activeEmailLoginChallenge(Account account) {
-    Optional<AccountEmailLoginChallenge> challenge =
-        accountEmailLoginChallengeRepository.findByAccountId(account.getId());
+  private Optional<AccountEmailLoginChallenge> activeEmailLoginChallenge(
+      Account account, Optional<AccountEmailLoginChallenge> challenge) {
     if (challenge.isEmpty()) {
       return Optional.empty();
     }

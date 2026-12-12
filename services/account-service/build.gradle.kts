@@ -67,10 +67,13 @@ dependencies {
     compileOnly("com.google.code.gson:gson")
 
     testFixturesImplementation(platform(libs.spring.boot.dependencies))
+    testFixturesCompileOnly(libs.spotbugs.annotations)
     testFixturesImplementation(project(":common-platform-core"))
     testFixturesImplementation(project(":common-security"))
     testFixturesImplementation(project(":common-data-runtime"))
     testFixturesApi(testFixtures(project(":common-test-support")))
+    // Public credential-abuse fixture signatures expose Testcontainers container types.
+    testFixturesApi(libs.testcontainers)
     testFixturesImplementation(libs.spring.boot.starter.test)
     testFixturesImplementation(libs.spring.boot.starter.jdbc)
     testFixturesImplementation(libs.spring.boot.starter.data.redis)
