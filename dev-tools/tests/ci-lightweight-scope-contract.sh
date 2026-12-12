@@ -434,11 +434,12 @@ def evaluate_module_check_matrix(step, modules, output="module_check_matrix"):
     )
     if partition_set is None:
         raise SystemExit("ci workflow: slow-service partition allowlist is missing")
+    block_end = script.index("for (const [name, value] of Object.entries(outputs))", match.end())
     node_script = """
 const fs = require("node:fs");
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
 const outputs = { affected_modules: input.modules };
-const rows = new Function("outputs", `${input.partition_set}\n${input.assignment}\n${input.groups}\nreturn outputs[${JSON.stringify(input.output)}];`)(outputs);
+const rows = new Function("outputs", `${input.matrix_builder}\nreturn outputs[${JSON.stringify(input.output)}];`)(outputs);
 process.stdout.write(JSON.stringify(rows));
 """
     try:
@@ -449,9 +450,7 @@ process.stdout.write(JSON.stringify(rows));
             text=True,
             input=json.dumps({
                 "modules": modules,
-                "assignment": match.group(0).strip(),
-                "partition_set": partition_set.group(0).strip(),
-                "groups": "\n".join(re.findall(r"(?m)^.*outputs\.(?:other|account|game_session|world)_module_check_matrix = .*;$", script)),
+                "matrix_builder": script[partition_set.start():block_end],
                 "output": output,
             }),
         )
@@ -791,7 +790,7 @@ zap = load_workflow(sys.argv[4])
 ci_compute_step = find_step(ci, "changes", "Compute affected jobs", "ci workflow")
 module_action = load_workflow(str(Path(sys.argv[1]).parents[1] / "actions/check-gradle-module/action.yml"))
 require_equal(module_action, ("runs", "using"), "composite", "module action")
-if set(module_action["inputs"]) != {"module", "partition", "java-version", "bootable-modules"}:
+if set(module_action["inputs"]) != {"module", "partition", "java-version", "bootable-modules", "prepare-environment"}:
     raise SystemExit("Module recipe must declare its complete explicit input boundary")
 recipe_text = json.dumps(module_action["runs"]["steps"])
 if "matrix." in recipe_text or "needs." in recipe_text:
@@ -803,6 +802,11 @@ for step in module_action["runs"]["steps"]:
 # after substituting only its explicit caller-input boundary.
 normalized_recipe = recipe_text.replace("inputs.java-version", "matrix.java-version").replace("inputs.module", "matrix.module").replace("inputs.partition", "matrix.partition").replace("inputs.bootable-modules", "needs.changes.outputs.bootable_modules")
 module_ci = {"jobs": {"build-and-test": {"steps": json.loads(normalized_recipe)}}}
+prepare_action_path = Path(sys.argv[1]).parents[1] / "actions/prepare-gradle-module/action.yml"
+prepare_action = load_workflow(str(prepare_action_path))
+require_equal(prepare_action, ("runs", "using"), "composite", "shared Gradle environment")
+prepare_steps = json.dumps(prepare_action["runs"]["steps"]).replace("inputs.java-version", "matrix.java-version")
+module_ci["jobs"]["build-and-test"]["steps"].extend(json.loads(prepare_steps))
 codec_step = find_step(ci, "build-and-test", "Upload Coverage to Codecov", "ci workflow")
 require_equal(codec_step, ("continue-on-error",), "true", "native Codecov")
 require_equal(codec_step, ("timeout-minutes",), "2", "native Codecov")
@@ -828,16 +832,41 @@ for job_id, (output, module) in groups.items():
     require_equal(call, ("uses",), "./.github/actions/check-gradle-module", job_id)
     # Enter after failures for proof retention, but never start Gradle after cancellation.
     # The composite's upload guards below retain their independent failure/cancellation policy.
-    require_equal(call, ("if",), "${{ !cancelled() }}", job_id)
-    require_equal(call, ("with",), {
+    condition = "${{ !cancelled() }}"
+    inputs = {
         "module": "${{ matrix.module }}", "partition": "${{ matrix.partition }}",
         "java-version": "${{ matrix.java-version }}",
         "bootable-modules": "${{ needs.changes.outputs.bootable_modules }}",
-    }, job_id)
+    }
+    if module is None:
+        condition = "${{ !cancelled() && (matrix.second == '' || steps.shared-gradle-environment.outcome == 'success') }}"
+        inputs["prepare-environment"] = "${{ matrix.second == '' && 'true' || 'false' }}"
+    require_equal(call, ("if",), condition, job_id)
+    require_equal(call, ("with",), inputs, job_id)
     if find_step(ci, job_id, "Upload Coverage to Codecov", job_id) != codec_step:
         raise SystemExit("All callers must share the same bounded optional Codecov upload")
     checkout = find_step(ci, job_id, "Checkout Code", job_id)
     require_equal(checkout, ("with",), {"fetch-depth": "2", "persist-credentials": "false"}, job_id)
+
+shared_prepare = find_step(ci, "build-and-test", "Prepare shared Gradle module environment", "ci workflow")
+require_equal(shared_prepare, ("uses",), "./.github/actions/prepare-gradle-module", "shared Gradle environment")
+require_equal(shared_prepare, ("if",), "${{ matrix.second != '' }}", "shared Gradle environment")
+for member in ("second", "third"):
+    selector = "${{ matrix." + member + " }}"
+    companion = find_step(ci, "build-and-test", f"Validate {selector} and retain proof", "ci workflow")
+    require_equal(companion, ("uses",), "./.github/actions/check-gradle-module", member)
+    require_equal(companion, ("if",),
+                  "${{ !cancelled() && matrix." + member + " != '' && steps.shared-gradle-environment.outcome == 'success' }}",
+                  member)
+    require_equal(companion, ("with",), {
+        "module": selector, "partition": "full", "java-version": "${{ matrix.java-version }}",
+        "bootable-modules": "${{ needs.changes.outputs.bootable_modules }}", "prepare-environment": "false",
+    }, member)
+    upload = find_step(ci, "build-and-test", f"Upload {selector} coverage to Codecov", "ci workflow")
+    require_equal(upload, ("if",), "${{ matrix." + member + " != '' }}", member)
+    require_equal(upload, ("timeout-minutes",), "2", member)
+    require_equal(upload, ("continue-on-error",), "true", member)
+    require_equal(upload, ("with", "flags"), selector, member)
 
 
 module_checks_step = find_step(
@@ -915,29 +944,37 @@ for expected in (
 ):
     require_contains(ci_compute_step, ("with", "script"), expected, "ci workflow")
 all_modules = [
-    "common-data-runtime", "common-platform-core", "common-saga", "common-temporal", "common-security",
+    "common-data-runtime", "common-platform-core", "common-redis-contracts", "common-saga", "common-temporal", "common-security",
     "common-test-support", "common-web-support", "account-service", "automation-scripting-service",
     "entity-management-service", "game-design-service", "game-logic-service", "game-session-service",
     "logging-admin-service", "social-groups-service", "spring-cloud-gateway", "tcp-proxy-service",
-    "world-management-service", "hosted-environment-identity-controller", "load-testing",
+    "world-management-service", "hosted-environment-identity-controller", "recovery-controller-service", "load-testing",
 ]
 for selected in ([], ["account-service"], ["game-session-service"], ["world-management-service"],
-                 ["account-service", "game-session-service", "common-security"], all_modules):
+                 ["account-service", "game-session-service", "common-security"],
+                 ["common-web-support", "common-test-support"], ["common-test-support"], all_modules):
     complete = evaluate_module_check_matrix(ci_compute_step, selected)
     split = []
+    jobs = 0
     for _, (output, module) in groups.items():
         require_equal(ci, ("jobs", "changes", "outputs", output),
                       "${{ steps.compute.outputs." + output + " }}", "ci workflow")
         rows = evaluate_module_check_matrix(ci_compute_step, selected, output)
+        jobs += len(rows)
+        if module is None:
+            rows = [
+                {"module": name, "partition": row["partition"], "java-version": row["java-version"]}
+                for row in rows for name in (row["module"], row["second"], row["third"]) if name
+            ]
         expected = [row for row in complete if (row["module"] == module if module else row["module"] not in {"account-service", "game-session-service", "world-management-service"})]
-        if rows != expected:
+        if sorted(rows, key=lambda row: (row["module"], row["partition"])) != sorted(expected, key=lambda row: (row["module"], row["partition"])):
             raise SystemExit(f"Matrix group {output} changed existing partition identities")
         split.extend(rows)
     key = lambda row: (row["module"], row["partition"], row["java-version"])
     if sorted(map(key, split)) != sorted(map(key, complete)) or len(set(map(key, split))) != len(complete):
         raise SystemExit("Split matrices must preserve exactly the original disjoint work")
-    if selected == all_modules and len(split) != 27:
-        raise SystemExit("Complete selection must retain 4 Account + 4 GS + 2 World + 17 other jobs")
+    if selected == all_modules and jobs != len(complete) - 3:
+        raise SystemExit("Full selection must consolidate exactly three runner admissions")
 
 java_setup_step = find_step(module_ci, "build-and-test", "Set Up Java", "ci workflow")
 require_equal(

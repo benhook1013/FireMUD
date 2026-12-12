@@ -13,37 +13,27 @@ inputs:
   bootable-modules:
     description: JSON array of selected bootable modules.
     required: true
+  prepare-environment:
+    description: Prepare the toolchain here unless the caller already prepared this runner.
+    required: false
+    default: 'true'
 runs:
   using: composite
   steps:
-    - name: Set up Python for Gradle recovery and coverage verification
-      if: ${{ inputs.module != 'game-design-service' }}
-      uses: ./.github/actions/setup-python
+    - name: Prepare Gradle module validation
+      if: ${{ inputs.prepare-environment == 'true' }}
+      uses: ./.github/actions/prepare-gradle-module
       with:
-        requirements: none
-
-    - name: Set up Python for installation inventory composition
-      if: ${{ inputs.module == 'game-design-service' }}
-      uses: ./.github/actions/setup-python
-      with:
-        requirements: yaml
-
-    - name: ⚙️ Set Up Java
-      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
-      with:
-        distribution: 'temurin'
         java-version: ${{ inputs.java-version }}
+        python-requirements: ${{ inputs.module == 'game-design-service' && 'yaml' || 'none' }}
 
-    - name: Restore Gradle dependencies
-      uses: ./.github/actions/gradle-dependency-cache
-
-    - name: ⚙️ Set Up Gradle
-      uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
-      with:
-        cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/develop' }}
-        build-scan-publish: true
-        build-scan-terms-of-use-url: 'https://gradle.com/help/legal-terms-of-use'
-        build-scan-terms-of-use-agree: 'yes'
+    - name: Start a fresh module profile on the shared runner
+      if: ${{ inputs.prepare-environment == 'false' }}
+      shell: bash
+      run: |
+        if [[ -d build/reports/profile ]]; then
+          find build/reports/profile -maxdepth 1 -type f -name 'profile-*.html' -delete
+        fi
 
     # Cached negative Spring Boot 4.1.1 resolution requires metadata revalidation (CI 37847761035).
     - name: 🧪 Run Gradle Checks

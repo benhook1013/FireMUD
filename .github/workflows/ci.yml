@@ -242,7 +242,24 @@ jobs:
                     ({ module, partition: String(index + 1), "java-version": 25 }))
                 : [{ module, partition: "full", "java-version": 25 }]
             );
-            outputs.other_module_check_matrix = outputs.module_check_matrix.filter(row => !slowServicePartitionCounts[row.module]);
+            // These libraries spend more time preparing the runner than executing tests.
+            // Keep each selected module's checks and proof, with one setup per group.
+            const sharedRunnerGroups = [
+              ["common-data-runtime", "common-web-support", "common-test-support"],
+              ["common-redis-contracts", "common-temporal"],
+            ];
+            const otherRows = new Map(outputs.module_check_matrix
+              .filter(row => !slowServicePartitionCounts[row.module])
+              .map(row => [row.module, { ...row, second: "", third: "" }]));
+            for (const group of sharedRunnerGroups) {
+              const [first, second, third] = group.filter(module => otherRows.has(module));
+              if (second) {
+                Object.assign(otherRows.get(first), { second, third: third || "" });
+                otherRows.delete(second);
+                if (third) otherRows.delete(third);
+              }
+            }
+            outputs.other_module_check_matrix = [...otherRows.values()];
             outputs.account_module_check_matrix = outputs.module_check_matrix.filter(row => row.module === "account-service");
             outputs.game_session_module_check_matrix = outputs.module_check_matrix.filter(row => row.module === "game-session-service");
             outputs.world_module_check_matrix = outputs.module_check_matrix.filter(row => row.module === "world-management-service");
@@ -1217,14 +1234,42 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
+      - name: Prepare shared Gradle module environment
+        id: shared-gradle-environment
+        if: ${{ matrix.second != '' }}
+        uses: ./.github/actions/prepare-gradle-module
+        with:
+          java-version: ${{ matrix.java-version }}
+
       - name: Validate module and retain proof
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (matrix.second == '' || steps.shared-gradle-environment.outcome == 'success') }}
         uses: ./.github/actions/check-gradle-module
         with:
           module: ${{ matrix.module }}
           partition: ${{ matrix.partition }}
           java-version: ${{ matrix.java-version }}
           bootable-modules: ${{ needs.changes.outputs.bootable_modules }}
+          prepare-environment: ${{ matrix.second == '' && 'true' || 'false' }}
+
+      - name: Validate ${{ matrix.second }} and retain proof
+        if: ${{ !cancelled() && matrix.second != '' && steps.shared-gradle-environment.outcome == 'success' }}
+        uses: ./.github/actions/check-gradle-module
+        with:
+          module: ${{ matrix.second }}
+          partition: full
+          java-version: ${{ matrix.java-version }}
+          bootable-modules: ${{ needs.changes.outputs.bootable_modules }}
+          prepare-environment: 'false'
+
+      - name: Validate ${{ matrix.third }} and retain proof
+        if: ${{ !cancelled() && matrix.third != '' && steps.shared-gradle-environment.outcome == 'success' }}
+        uses: ./.github/actions/check-gradle-module
+        with:
+          module: ${{ matrix.third }}
+          partition: full
+          java-version: ${{ matrix.java-version }}
+          bootable-modules: ${{ needs.changes.outputs.bootable_modules }}
+          prepare-environment: 'false'
 
       - &module-codecov
         name: ☂️ Upload Coverage to Codecov
@@ -1240,6 +1285,36 @@ jobs:
           files: ${{ matrix.module == 'load-testing' && 'dev-tools/load-testing/build/reports/jacoco/test/jacocoTestReport.xml' || format('services/{0}/build/reports/jacoco/test/jacocoTestReport.xml', matrix.module) }}
           flags: ${{ matrix.module }}
           name: ${{ matrix.module }}-${{ matrix.partition }}-jacoco
+          verbose: true
+
+      - name: Upload ${{ matrix.second }} coverage to Codecov
+        if: ${{ matrix.second != '' }}
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          use_oidc: true
+          fail_ci_if_error: false
+          handle_no_reports_found: true
+          disable_search: true
+          files: services/${{ matrix.second }}/build/reports/jacoco/test/jacocoTestReport.xml
+          flags: ${{ matrix.second }}
+          name: ${{ matrix.second }}-full-jacoco
+          verbose: true
+
+      - name: Upload ${{ matrix.third }} coverage to Codecov
+        if: ${{ matrix.third != '' }}
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          use_oidc: true
+          fail_ci_if_error: false
+          handle_no_reports_found: true
+          disable_search: true
+          files: services/${{ matrix.third }}/build/reports/jacoco/test/jacocoTestReport.xml
+          flags: ${{ matrix.third }}
+          name: ${{ matrix.third }}-full-jacoco
           verbose: true
 
   build-and-test-account:
