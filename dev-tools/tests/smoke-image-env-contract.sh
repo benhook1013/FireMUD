@@ -103,6 +103,18 @@ docker() {
       elif [[ "$operation" == -* ]]; then
         return 97
       fi
+      if [[ -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" && "${compose_options[0]:-}" == -f &&
+        "${SMOKE_MINIO_LOCAL_ONLY:-false}" != true ]]; then
+        # Tag-only smoke adds the pre-v1 LOGIN fixtures after the mTLS profile.
+        local -a tag_files=() option
+        for option in "${compose_options[@]}"; do
+          [[ "$option" == -f ]] || tag_files+=("${option##*/}")
+        done
+        [[ ${#compose_options[@]} -eq 10 && "${tag_files[*]}" == "docker-compose.yml docker-compose.override.yml docker-compose.smoke-images.override.yml docker-compose.grpc-mtls.override.yml docker-compose.pre-v1-login.override.yml" ]] || {
+          printf '%q ' compose "${compose_options[@]}" "$@" >>"$TEST_OWNERSHIP_DIR/disallowed-compose-operations"
+          return 98
+        }
+      fi
       local protected_options_match=false
       if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
         local compose_root="$FIREMUD_SMOKE_SOURCE_ROOT/docker"
