@@ -121,6 +121,10 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     return budget().sql(dsl);
   }
 
+  DSLContext sqlWithObservationCommitGuard(OperationDeadline freshness) {
+    return budget().sqlWithCommitGuard(dsl, () -> requireLiveObservation(freshness));
+  }
+
   private CanonicalGameplayOriginalNewCapacityExecutionBudget budget() {
     var budget = admitted.get();
     if (budget == null) throw unavailable();

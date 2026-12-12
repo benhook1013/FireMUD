@@ -347,7 +347,11 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           .isInstanceOf(StatusRuntimeException.class);
       var unknown = session.capacityOwner.resolveOrigin(session.capacityRequest, GS, false);
       assertThatThrownBy(() -> session.deliverOriginResolution(unknown, permit, expired))
-          .isInstanceOf(StatusRuntimeException.class);
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode())
+                      .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
       assertThat(session.gs.originBudgetImage()).isEqualTo(image);
       assertThat(session.gs.originPhysicalImage()).containsEntry("state", "OPEN");
     }

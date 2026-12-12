@@ -1034,14 +1034,20 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
           owner
               .sql()
               .transaction(
-                  configuration ->
-                      CanonicalGameplayCapacityEvidenceBudget.settleDenied(
-                          DSL.using(configuration),
-                          origin.request(),
-                          origin.candidateDigest(),
-                          new CurrentOwner(origin.selectedOwnerId(), origin.selectedOwnerFence()),
-                          origin.tenantGameplayTag(),
-                          denial));
+                  configuration -> {
+                    var tx = DSL.using(configuration);
+                    tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+                    var selected =
+                        new CurrentOwner(origin.selectedOwnerId(), origin.selectedOwnerFence());
+                    requireSelectedOwner(tx, origin.candidate(), selected);
+                    CanonicalGameplayCapacityEvidenceBudget.settleDenied(
+                        tx,
+                        origin.request(),
+                        origin.candidateDigest(),
+                        selected,
+                        origin.tenantGameplayTag(),
+                        denial);
+                  });
           return null;
         });
   }

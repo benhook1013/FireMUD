@@ -384,6 +384,8 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
             .PLACEMENT;
     long started = System.nanoTime();
     assertThatThrownBy(() -> successor.resumeCompletedTransfer(failure, CLOCK.millis() + 1500))
+        .isInstanceOf(CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed.class)
+        .cause()
         .isInstanceOfSatisfying(
             io.grpc.StatusRuntimeException.class,
             timeout ->
