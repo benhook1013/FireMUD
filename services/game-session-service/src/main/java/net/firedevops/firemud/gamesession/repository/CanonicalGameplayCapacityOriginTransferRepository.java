@@ -161,6 +161,11 @@ final class CanonicalGameplayCapacityOriginTransferRepository {
   }
 
   private Item load(DSLContext transaction, Record transfer, Record row) {
+    return load(transaction, transfer, row, true);
+  }
+
+  private Item load(
+      DSLContext transaction, Record transfer, Record row, boolean lockInventory) {
     var origin = decodeOrigin(row);
     boolean completed = "COMPLETED".equals(transfer.get("state", String.class));
     var capturedState =
@@ -186,7 +191,10 @@ final class CanonicalGameplayCapacityOriginTransferRepository {
     if (!Arrays.equals(origin.canonicalBytes(), row.get("captured_origin", byte[].class))
         || !origin.tenantGameplayTag().equals(row.get("captured_tag", String.class))
         || (!unchangedClaim && !successorClaim)) throw held();
-    var assignment = transfers.assignmentForOrigin(transaction, origin.transitionId());
+    var assignment =
+        lockInventory
+            ? transfers.assignmentForOrigin(transaction, origin.transitionId())
+            : transfers.readAssignmentForOrigin(transaction, origin.transitionId());
     if (!assignment.tenantGameplayTag().equals(row.get("tenant_gameplay_tag", String.class))
         || !assignment.workloadNamespace().equals(row.get("workload_namespace", String.class))
         || assignment.allocationVersion() != row.get("allocation_version", Integer.class))
@@ -245,7 +253,7 @@ final class CanonicalGameplayCapacityOriginTransferRepository {
                   transferId,
                   targetOrdinal);
           if (row == null) throw held();
-          var item = load(transaction, transfer, row);
+          var item = load(transaction, transfer, row, false);
           var binding = item.origin().candidate().bindingIdentity();
           String completion =
               "COMPLETED".equals(transfer.get("state", String.class))

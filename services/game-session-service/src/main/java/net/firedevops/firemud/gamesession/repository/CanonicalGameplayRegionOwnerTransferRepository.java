@@ -140,6 +140,12 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     return tags.withCapacityExecutionDsl(tx).assignmentForRetainedCapacityExecution(transitionId);
   }
 
+  /** Reads retained origin topology inside a protected read-only observation transaction. */
+  CanonicalGameplayTenantGameplayTagRepository.Assignment readAssignmentForOrigin(
+      DSLContext tx, UUID transitionId) {
+    return tags.readAssignmentForRetainedCapacityExecution(tx, transitionId);
+  }
+
   /** Reserve the actual successor once. An uncertain Redis CAS cannot be retargeted on retry. */
   void prepareSuccessor(UUID transferId, String owner, String lease) {
     if (owner == null
