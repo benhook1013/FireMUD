@@ -354,7 +354,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
             "CREATE MATERIALIZED VIEW catalog_probe_materialized AS SELECT id,description FROM game_manifest WITH NO DATA");
         migration(f.source, f.schema, f.history, null).migrate();
         var original = f.owner().capture(request());
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(26);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(13);
         assertThat(original.catalog().schemaFacts())
             .anyMatch(
                 fact ->
@@ -491,20 +491,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "1061",
               "1062",
               "1063",
-              "1064",
               "1065",
-              "1065.0.1",
-              "1065.0.2",
-              "1065.0.3",
-              "1065.0.4",
-              "1065.0.5",
-              "1065.0.6",
-              "1065.0.7",
-              "1065.0.8",
-              "1065.0.9",
-              "1065.0.10",
-              "1065.0.11",
-              "1065.0.12",
               "1065.0.13",
               "1065.1",
               "1065.2",
@@ -554,7 +541,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           f.dsl.execute("DELETE FROM " + f.history + " WHERE installed_rank=10000");
         }
       }
-      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(26);
+      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(13);
     }
   }
 
@@ -1395,6 +1382,152 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   .get(0, Boolean.class))
           .isTrue();
       migration(f.source, f.schema, f.history, "1065.2").validate();
+    }
+  }
+
+  // ADR 0185 keeps the actual compact V1065 baseline. Read back the same
+  // contracts here without pretending that its branch-only installers exist.
+  @Test
+  void compactCapacityBaselineSealsFrozenInsertInitialDispatchAndTransferGuards() {
+    try (Fixture f = fixture("1065")) {
+      var catalog = f.owner().capture(request()).catalog();
+      assertThat(catalog.catalogEpoch()).isEqualTo(8);
+      assertThat(catalog.schemaFacts())
+          .anyMatch(
+              fact -> fact.kind() == FactKind.MIGRATION
+                  && fact.identity().equals("catalog-installation:1065"));
+      assertSealedGuardMetadata(
+          f, catalog,
+          "require_gs_frozen_region_owner_transfer_insert()",
+          "game_session_region_owner_transfer.gs_region_owner_transfer_frozen_insert",
+          "BEFORE INSERT",
+          List.of(
+              "NEW.state IS DISTINCT FROM 'FROZEN'",
+              "NEW.incarnation_digest IS NOT NULL",
+              "NEW.verification_round IS NOT NULL",
+              "NEW.verification_cursor IS DISTINCT FROM -1",
+              "NEW.verification_complete IS DISTINCT FROM false",
+              "NEW.new_owner_id IS NOT NULL",
+              "NEW.new_owner_fence IS NOT NULL",
+              "NEW.new_lease_correlation IS NOT NULL",
+              "Region transfer must start as a clean frozen intent"));
+      assertSealedGuardMetadata(
+          f, catalog,
+          "require_gs_initial_capacity_execution_dispatch()",
+          "game_session_original_new_capacity_execution.gs_capacity_execution_initial_dispatch",
+          "BEFORE INSERT",
+          List.of(
+              "NEW.status IN ('AUTHORIZED','COMMITTED','CLOSED')",
+              "NEW.terminal_readback IS NOT NULL",
+              "Original NEW capacity execution cannot start with an authorization or terminal proof"));
+      Map<String, List<String>> retainedTransferContracts =
+          Map.of(
+              "reject_gs_capacity_close_after_final_receipt()",
+              List.of(
+                  "OLD.status='AUTHORIZED' AND NEW.status='CLOSED'",
+                  "t.original_new_capacity_execution_digest=OLD.execution_digest",
+                  "Original NEW execution cannot close after retained final receipt"),
+              "guard_gs_original_new_capacity_receipt()",
+              List.of(
+                  "SET status=e.status",
+                  "e.request_id=NEW.admission_request_id",
+                  "e.admission_id=NEW.transition_id",
+                  "exact authorized capacity execution"),
+              "fence_gs_capacity_dispatch_during_transfer()",
+              List.of(
+                  "transaction_isolation",
+                  "Region dispatch requires READ COMMITTED owner fencing",
+                  "FOR UPDATE",
+                  "Region dispatch is frozen for normal owner transfer"),
+              "require_gs_frozen_region_owner_transfer_insert()",
+              List.of(
+                  "Region transfer freeze requires READ COMMITTED owner fencing",
+                  "FOR UPDATE",
+                  "current_owner.owner_instance_id IS DISTINCT FROM NEW.old_owner_id",
+                  "Region transfer freeze requires the exact current owner"),
+              "guard_gs_region_owner_transfer_item()",
+              List.of(
+                  "FOR UPDATE",
+                  "UPDATE game_session_region_owner_transfer SET state=state",
+                  "FOR SHARE OF e",
+                  "e.status IN ('INSTALL_DISPATCHED','AUTHORIZED')",
+                  "Transfer item differs from unresolved original region execution"),
+              "guard_gs_region_owner_transfer()",
+              List.of(
+                  "NEW.state='COMPLETED' AND OLD.state='FROZEN'",
+                  "NEW.verification_complete IS DISTINCT FROM true",
+                  "i.before_payload_digest IS NULL",
+                  "i.after_payload_digest IS NULL",
+                  "i.verified_round IS DISTINCT FROM NEW.verification_round",
+                  "Captured region transfer item lacks its full exact current receipt"));
+      retainedTransferContracts.forEach((routine, fragments) -> {
+        String definition = f.routines().get(routine);
+        assertThat(definition).as(routine).isNotNull();
+        assertThat(definition).contains(fragments.toArray(String[]::new));
+      });
+      assertSealedGuardMetadata(
+          f, catalog,
+          "reject_gs_capacity_close_after_final_receipt()",
+          "game_session_original_new_capacity_execution.gs_capacity_close_after_final_receipt",
+          "BEFORE UPDATE",
+          retainedTransferContracts.get("reject_gs_capacity_close_after_final_receipt()"));
+    }
+  }
+
+  private static void assertSealedGuardMetadata(
+      Fixture fixture,
+      GameSessionRuntimeFamilyCatalog catalog,
+      String routine,
+      String trigger,
+      String event,
+      List<String> fragments) {
+    assertThat(fixture.routines().get(routine))
+        .isNotNull()
+        .contains(fragments.toArray(String[]::new));
+    assertThat(fixture.guards().get(trigger))
+        .isNotNull()
+        .contains(event, "EXECUTE FUNCTION", routine.substring(0, routine.indexOf('(')))
+        .endsWith(":O");
+    assertThat(catalog.schemaFacts())
+        .filteredOn(fact -> fact.kind() == FactKind.TRIGGER && fact.identity().equals(trigger))
+        .hasSize(1);
+  }
+
+  @Test
+  void compactCapacityUpgradeRetainsOrdinaryRowsAndPriorCatalogSeal() {
+    try (Fixture f = fixture("1065")) {
+      f.populatePredecessor();
+      var populated = List.of("game_instances", "gameplay_command", "saga_instance");
+      for (String table : populated) {
+        assertThat(f.count(table)).as(table).isPositive();
+      }
+      var prior = f.owner().capture(request());
+      assertThat(prior.catalog().catalogEpoch()).isEqualTo(8);
+      var rows = f.rows(populated);
+      var history = f.historyRows(false);
+      var epochEight = f.dsl.fetchSingle(
+          "SELECT catalog_bytes,catalog_digest,xmin::text FROM " + EPOCHS
+              + " WHERE catalog_epoch=8");
+      byte[] priorEvidence = f.evidence(prior.request());
+
+      migration(f.source, f.schema, f.history, "1065.0.13").migrate();
+
+      assertThat(f.rows(populated)).isEqualTo(rows);
+      assertThat(f.historyRows(false)).hasSize(history.size() + 1);
+      assertThat(f.historyRows(false).subList(0, history.size())).isEqualTo(history);
+      var retainedEpoch = f.dsl.fetchSingle(
+          "SELECT catalog_bytes,catalog_digest,xmin::text FROM " + EPOCHS
+              + " WHERE catalog_epoch=8");
+      assertThat(retainedEpoch.intoArray()).usingRecursiveComparison()
+          .isEqualTo(epochEight.intoArray());
+      assertThat(f.evidence(prior.request())).isEqualTo(priorEvidence);
+      var installed = f.owner().capture(request());
+      assertThat(installed.catalog().catalogEpoch()).isEqualTo(9);
+      assertThat(installed.catalog().schemaFacts())
+          .anyMatch(
+              fact -> fact.kind() == FactKind.MIGRATION
+                  && fact.identity().equals("catalog-installation:1065.0.13"));
+      assertThat(f.owner().readExact(installed.request())).isEqualTo(installed);
     }
   }
 
