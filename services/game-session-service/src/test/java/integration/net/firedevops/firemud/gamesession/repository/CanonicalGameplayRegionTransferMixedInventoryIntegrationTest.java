@@ -232,7 +232,7 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
   }
 
   private static final Logger LOGGER =
-      LoggerFactory.getLogger(CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest.class);
+      LoggerFactory.getLogger(CanonicalGameplayRegionTransferMixedInventoryIntegrationTest.class);
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})

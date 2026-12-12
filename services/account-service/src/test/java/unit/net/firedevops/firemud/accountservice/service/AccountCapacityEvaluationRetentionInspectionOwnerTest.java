@@ -289,7 +289,8 @@ class AccountCapacityEvaluationRetentionInspectionOwnerTest {
     Result<Record> samples = result();
     Result<Record> reservations = result();
     Result<Record> historyKeys = result();
-    int scopeCount = 4;
+    int[] historyCounts = {8, 8, 8, 8, 1};
+    int scopeCount = historyCounts.length;
     when(samples.size()).thenReturn(scopeCount);
     when(reservations.size()).thenReturn(scopeCount);
     when(reservations.iterator())
@@ -301,6 +302,7 @@ class AccountCapacityEvaluationRetentionInspectionOwnerTest {
     when(historyKeys.size()).thenReturn(33);
     Instant evaluated = NOW.minusSeconds(10 * 86400L);
     List<String> identities = new java.util.ArrayList<>();
+    int historyIndex = 0;
     for (int scopeIndex = 0; scopeIndex < scopeCount; scopeIndex++) {
       UUID tenantId = UUID.randomUUID();
       UUID requestId = UUID.randomUUID();
@@ -309,19 +311,15 @@ class AccountCapacityEvaluationRetentionInspectionOwnerTest {
       String identity = "sha256:" + evaluationId.toString().replace("-", "");
       identities.add(identity);
       doReturn(sample(identity, tenantId, true, false, evaluated)).when(samples).get(scopeIndex);
-      doReturn(reservation(tenantId, requestId, admissionId)).when(reservations).get(scopeIndex);
-    }
-    for (int index = 0; index < 33; index++) {
-      int scopeIndex = index % scopeCount;
-      Record reservation = reservations.get(scopeIndex);
-      doReturn(
-              historyKey(
-                  reservation.get("tenant_uuid", UUID.class),
-                  reservation.get("request_id", UUID.class),
-                  reservation.get("admission_id", UUID.class),
-                  UUID.randomUUID()))
-          .when(historyKeys)
-          .get(index);
+      Record reservation = reservation(tenantId, requestId, admissionId);
+      when(reservation.get("capacity_rearm_fence", Long.class))
+          .thenReturn(historyCounts[scopeIndex] + 1L);
+      doReturn(reservation).when(reservations).get(scopeIndex);
+      for (long fence = 1; fence <= historyCounts[scopeIndex]; fence++) {
+        Record history = historyKey(tenantId, requestId, admissionId, UUID.randomUUID());
+        when(history.get("capacity_rearm_fence", Long.class)).thenReturn(fence);
+        doReturn(history).when(historyKeys).get(historyIndex++);
+      }
     }
     when(dsl.fetch(anyString(), any(Object[].class)))
         .thenAnswer(
@@ -333,7 +331,8 @@ class AccountCapacityEvaluationRetentionInspectionOwnerTest {
               throw new AssertionError("Aggregate over-limit lineage must not fetch payload bytes");
             });
 
-    var observation = owner(dsl).observe(4, schedule(), safety(identities.toArray(String[]::new)));
+    var observation =
+        owner(dsl).observe(scopeCount, schedule(), safety(identities.toArray(String[]::new)));
 
     assertThat(observation.candidates().rows()).isZero();
     assertThat(observation.blockers().get(Blocker.RETAINED_RESERVATION_SCOPE).rows())

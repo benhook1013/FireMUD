@@ -25,11 +25,11 @@ import org.springframework.transaction.support.TransactionTemplate;
 /**
  * Unregistered read-only Account-local retention inspection, with no scheduler or endpoint.
  *
- * <p>Evaluation expiry ends admission freshness, not retention. Every retained reservation scope
- * remains protected, including terminal reservations and earlier rearmed evaluations whose only
- * historical reference is inside immutable attempt payloads. Expired evaluations outside those
- * scopes still require the approved environment schedule, replay/restore compatibility and current
- * governance/hold authority. None of those authorities is implemented by this component. There is
+ * <p>Evaluation expiry ends admission freshness, not retention. Without current policy and hold
+ * inputs, or if retained history cannot be fully qualified, inspection protects the whole affected
+ * reservation scope. Where inputs and history are qualified, inspection protects exact current and
+ * immutable historical evaluation references, including terminal reservations. An unreferenced
+ * candidate is not authorization to delete. There is
  * no cleanup operation or policy-approval API here. Existing database UPDATE/DELETE/TRUNCATE guards
  * remain unchanged and reject physical cleanup.
  */
