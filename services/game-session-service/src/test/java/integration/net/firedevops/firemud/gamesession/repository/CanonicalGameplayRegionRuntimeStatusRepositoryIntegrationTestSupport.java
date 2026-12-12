@@ -33,8 +33,8 @@ import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecis
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
-import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.OperationDeadline;
+import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
@@ -914,6 +914,14 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
               prepared, clock));
     }
 
+    record CalibrationSelection(OriginalNewCapacityExecution execution, UUID issuerOperationId) {}
+
+    CalibrationSelection newCalibrationSelection() {
+      String seed = "capacity-calibration-selected-" + UUID.randomUUID();
+      var execution = newIndependentControlledOriginExecution(seed);
+      return new CalibrationSelection(execution, fixture.otherOperation(seed).operationId());
+    }
+
     OriginalNewCapacityExecution newMismatchedRequestExecution() {
       return withSelectedOwner(
           CanonicalGameplayOriginalNewFinalAdmissionTestFixture.controlledCapacityForOrigin(
@@ -1340,17 +1348,26 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
     }
 
     CanonicalGameplayIssuerAdmissionBarrierRedisOwner.Readback issuerOpen() {
+      return issuerOpen(fixture.originalOperationId());
+    }
+
+    CanonicalGameplayIssuerAdmissionBarrierRedisOwner.Readback issuerOpen(UUID operationId) {
       var repository =
           new CanonicalGameplayIssuerAdmissionBarrierRepository(
               sql, tags, fixture.currentIssuerSource());
       return new CanonicalGameplayIssuerAdmissionBarrierRedisOwner(
               redis, scripts, repository, fixture.currentIssuerSource())
-          .initializeAndRead(fixture.originalOperationId());
+          .initializeAndRead(operationId);
     }
 
     CanonicalGameplayAccountInitialOpenProof.CurrentOpen controlledAccountOpen() {
-      var binding = admission.candidate().bindingIdentity();
-      var assignment = tags.assignmentForTransition(fixture.transitionId());
+      return controlledAccountOpen(admission);
+    }
+
+    CanonicalGameplayAccountInitialOpenProof.CurrentOpen controlledAccountOpen(
+        CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source) {
+      var binding = source.candidate().bindingIdentity();
+      var assignment = tags.assignmentForTransition(source.candidate().bindingDecisionId());
       UUID initializer = UUID.randomUUID();
       String incarnation = "sha256:" + "a".repeat(64);
       String key =
