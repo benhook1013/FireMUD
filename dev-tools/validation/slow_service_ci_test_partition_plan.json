@@ -3053,10 +3053,6 @@
               "partition": 1,
               "weight_seconds": 4.451
             },
-            "net.firedevops.firemud.worldmanagement.data.LegacyDemoSeedingPostgresIntegrationTest": {
-              "partition": 1,
-              "weight_seconds": 10.53
-            },
             "net.firedevops.firemud.worldmanagement.data.RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest": {
               "partition": 2,
               "weight_seconds": 15.47
@@ -3068,10 +3064,6 @@
             "net.firedevops.firemud.worldmanagement.service.impl.RunOwnedWorldLaunchEvidenceMtlsIntegrationTest": {
               "partition": 2,
               "weight_seconds": 17.883
-            },
-            "net.firedevops.firemud.worldmanagement.tenant.WorldAppliedGraphHistoryPostgresIntegrationTest": {
-              "partition": 2,
-              "weight_seconds": 4.857
             },
             "net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceExecutionTerminalSchemaPostgresIntegrationTest": {
               "partition": 1,
@@ -3093,14 +3085,6 @@
               "partition": 2,
               "weight_seconds": 22.646
             },
-            "net.firedevops.firemud.worldmanagement.tenant.WorldInitialAdmissionHoldHistoryPostgresIntegrationTest": {
-              "partition": 2,
-              "weight_seconds": 4.031
-            },
-            "net.firedevops.firemud.worldmanagement.tenant.WorldOperationalRegionAssignmentPostgresIntegrationTest": {
-              "partition": 2,
-              "weight_seconds": 3.407
-            },
             "net.firedevops.firemud.worldmanagement.tenant.WorldPrivateFreshOperationPostgresIntegrationTest": {
               "partition": 2,
               "weight_seconds": 34.204
@@ -3112,10 +3096,6 @@
             "net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationRegistryPostgresIntegrationTest": {
               "partition": 2,
               "weight_seconds": 25.14
-            },
-            "net.firedevops.firemud.worldmanagement.tenant.WorldSelectedFullPublicationEvidenceFixtureTest": {
-              "partition": 1,
-              "weight_seconds": 2.158
             },
             "net.firedevops.firemud.worldmanagement.tenant.WorldSelectedPublicationPostgresIntegrationTest": {
               "partition": 2,

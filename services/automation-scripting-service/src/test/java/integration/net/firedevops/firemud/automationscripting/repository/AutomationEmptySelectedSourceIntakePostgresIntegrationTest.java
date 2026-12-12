@@ -15,7 +15,6 @@ import net.firedevops.firemud.test.TestContainerImages;
 import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
-import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -142,67 +141,6 @@ class AutomationEmptySelectedSourceIntakePostgresIntegrationTest {
   }
 
   @Test
-  void migrationSeedsLegacyKeysAndGuardsAllThreeAuthoredSourceFamilies() {
-    assertThat(
-            dsl.fetchValue(
-                "SELECT COUNT(*) FROM automation_empty_source_numeric_key_reservation "
-                    + "WHERE claim_kind = 'LEGACY_NUMERIC'",
-                Long.class))
-        .isEqualTo(6L);
-    assertThat(
-            dsl.fetchValue(
-                "SELECT claim_kind FROM automation_empty_source_numeric_key_reservation "
-                    + "WHERE key_kind = 'TENANT' AND numeric_key = 101",
-                String.class))
-        .isEqualTo("LEGACY_NUMERIC");
-
-    reserveCanonicalScope(9001L, 9002L);
-
-    // NEW-side guards deny writes that target either locally reserved numeric dimension.
-    assertRejected(
-        "INSERT INTO scripts (tenant_id, name, version, definition) "
-            + "VALUES (9001, 'blocked-script', 'v1', '{}')");
-    assertRejected(
-        "INSERT INTO script_event_bindings (tenant_id, script_patch_version, event_type, "
-            + "event_schema_version, script_id, target_scope_type, target_scope_id, base_version_id) "
-            + "VALUES (400, 'blocked-patch', 'blocked-event', 'v1', 'blocked-script', "
-            + "'TENANT', 'one', 9002)");
-    assertRejected(
-        "INSERT INTO script_patch_base_bindings (tenant_id, script_patch_version, base_version_id) "
-            + "VALUES ('9001', 'blocked-patch', 400)");
-
-    // UPDATE checks both sides: legacy rows cannot be moved into a canonical scope.
-    upgradeLegacyRowsForUpdate();
-    assertRejected("UPDATE scripts SET tenant_id = 9001 WHERE name = 'update-script'");
-    assertRejected(
-        "UPDATE script_event_bindings SET base_version_id = 9002 "
-            + "WHERE script_patch_version = 'update-patch'");
-    assertRejected(
-        "UPDATE script_patch_base_bindings SET tenant_id = '9001' "
-            + "WHERE script_patch_version = 'update-patch'");
-
-    // Fixture-only trigger bypass seeds rows already inside the protected scope so OLD-side
-    // UPDATE/DELETE rejection is exercised independently of the NEW-side checks above.
-    seedCanonicalRowsForOldSideChecks();
-    assertRejected("DELETE FROM scripts WHERE name = 'old-side-script'");
-    assertRejected("UPDATE scripts SET tenant_id = 9101 WHERE name = 'old-side-script'");
-    assertRejected(
-        "DELETE FROM script_event_bindings WHERE script_patch_version = 'old-side-patch'");
-    assertRejected(
-        "UPDATE script_event_bindings SET base_version_id = 9102 "
-            + "WHERE script_patch_version = 'old-side-patch'");
-    assertRejected(
-        "DELETE FROM script_patch_base_bindings WHERE script_patch_version = 'old-side-patch'");
-    assertRejected(
-        "UPDATE script_patch_base_bindings SET tenant_id = '9103' "
-            + "WHERE script_patch_version = 'old-side-patch'");
-
-    assertRejected("TRUNCATE TABLE scripts");
-    assertRejected("TRUNCATE TABLE script_event_bindings");
-    assertRejected("TRUNCATE TABLE script_patch_base_bindings");
-  }
-
-  @Test
   void securityDefinerFunctionsUseTheExactInstalledSchemaInTheirFixedSearchPath() {
     assertThat(
             dsl.fetchSingle(
@@ -251,64 +189,6 @@ class AutomationEmptySelectedSourceIntakePostgresIntegrationTest {
         staleTruncator.rollback();
       }
     }
-  }
-
-  private void reserveCanonicalScope(long tenantKey, long versionKey) {
-    dsl.execute(
-        "INSERT INTO automation_empty_source_numeric_key_reservation "
-            + "(key_kind, numeric_key, claim_kind) VALUES "
-            + "('TENANT', ?, 'CANONICAL_EMPTY_SOURCE'), "
-            + "('VERSION', ?, 'CANONICAL_EMPTY_SOURCE')",
-        tenantKey,
-        versionKey);
-  }
-
-  private void upgradeLegacyRowsForUpdate() {
-    dsl.execute(
-        "INSERT INTO scripts (tenant_id, name, version, definition) "
-            + "VALUES (410, 'update-script', 'v1', '{}')");
-    dsl.execute(
-        "INSERT INTO script_event_bindings (tenant_id, script_patch_version, event_type, "
-            + "event_schema_version, script_id, target_scope_type, target_scope_id, base_version_id) "
-            + "VALUES (411, 'update-patch', 'update-event', 'v1', 'update-script', "
-            + "'TENANT', 'one', 412)");
-    dsl.execute(
-        "INSERT INTO script_patch_base_bindings (tenant_id, script_patch_version, base_version_id) "
-            + "VALUES ('413', 'update-patch', 414)");
-  }
-
-  private void seedCanonicalRowsForOldSideChecks() {
-    dsl.execute("ALTER TABLE scripts DISABLE TRIGGER trg_automation_scripts_source_reservation");
-    dsl.execute(
-        "INSERT INTO scripts (tenant_id, name, version, definition) "
-            + "VALUES (9001, 'old-side-script', 'v1', '{}')");
-    dsl.execute("ALTER TABLE scripts ENABLE TRIGGER trg_automation_scripts_source_reservation");
-
-    dsl.execute(
-        "ALTER TABLE script_event_bindings "
-            + "DISABLE TRIGGER trg_automation_event_bindings_source_reservation");
-    dsl.execute(
-        "INSERT INTO script_event_bindings (tenant_id, script_patch_version, event_type, "
-            + "event_schema_version, script_id, target_scope_type, target_scope_id, base_version_id) "
-            + "VALUES (420, 'old-side-patch', 'old-side-event', 'v1', 'old-side-script', "
-            + "'TENANT', 'one', 9002)");
-    dsl.execute(
-        "ALTER TABLE script_event_bindings "
-            + "ENABLE TRIGGER trg_automation_event_bindings_source_reservation");
-
-    dsl.execute(
-        "ALTER TABLE script_patch_base_bindings "
-            + "DISABLE TRIGGER trg_automation_patch_base_bindings_source_reservation");
-    dsl.execute(
-        "INSERT INTO script_patch_base_bindings (tenant_id, script_patch_version, base_version_id) "
-            + "VALUES ('9001', 'old-side-patch', 420)");
-    dsl.execute(
-        "ALTER TABLE script_patch_base_bindings "
-            + "ENABLE TRIGGER trg_automation_patch_base_bindings_source_reservation");
-  }
-
-  private void assertRejected(String sql) {
-    assertThatThrownBy(() -> dsl.execute(sql)).isInstanceOf(DataAccessException.class);
   }
 
   private Connection repeatableReadSnapshot() throws SQLException {

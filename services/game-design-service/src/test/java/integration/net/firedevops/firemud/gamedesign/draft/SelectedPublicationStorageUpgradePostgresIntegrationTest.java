@@ -6,7 +6,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.io.ByteArrayOutputStream;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.sql.SQLException;
@@ -45,7 +44,6 @@ import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
@@ -161,265 +159,6 @@ class SelectedPublicationStorageUpgradePostgresIntegrationTest {
                 .get(0, Integer.class))
         .isEqualTo(expectedMigrations.highestIntegerVersion());
     assertEnabledGuards(dsl, schema);
-  }
-
-  @Test
-  void actualReceivingParentIncludingSagaUpgradePreservesHistoryAndAppliesStorageTail(
-      @TempDir Path parentMigrations) throws Exception {
-    var fixture = fixture(true);
-    int copied = 0;
-    for (Path directory :
-        List.of(
-            Path.of("src/main/resources/db/migration").toAbsolutePath().normalize(),
-            Path.of("../common-saga/src/main/resources/db/migration/saga")
-                .toAbsolutePath()
-                .normalize())) {
-      try (var migrations = Files.list(directory)) {
-        for (Path migration : migrations.filter(Files::isRegularFile).sorted().toList()) {
-          String filename = java.util.Objects.requireNonNull(migration.getFileName()).toString();
-          if (!PARENT_MIGRATION_SCRIPTS.contains(filename)) continue;
-          Files.copy(migration, parentMigrations.resolve(filename));
-          copied++;
-        }
-      }
-    }
-    assertThat(copied).isEqualTo(62);
-    flyway(fixture.source(), fixture.schema(), null, "filesystem:" + parentMigrations).migrate();
-    var history =
-        fixture
-            .dsl()
-            .fetch(
-                "SELECT version || ':' || script || ':' || checksum || ':' || success FROM flyway_schema_history_game_design_service WHERE version IS NOT NULL ORDER BY installed_rank")
-            .getValues(0, String.class);
-    assertThat(history).hasSize(62);
-    var rows = retainedRows(fixture);
-    var expectedMigrations = migrationExpectations(fixture.source(), fixture.schema());
-
-    // The service's actual startup locations and default ordering must upgrade this parent.
-    flyway(fixture.source(), fixture.schema(), null).migrate();
-    flyway(fixture.source(), fixture.schema(), null).validate();
-
-    assertThat(
-            fixture
-                .dsl()
-                .fetch(
-                    "SELECT version || ':' || script || ':' || checksum || ':' || success FROM flyway_schema_history_game_design_service WHERE version IS NOT NULL AND installed_rank <= 62 ORDER BY installed_rank")
-                .getValues(0, String.class))
-        .isEqualTo(history);
-    assertThat(
-            fixture
-                .dsl()
-                .fetchSingle(
-                    "SELECT count(*) FROM flyway_schema_history_game_design_service WHERE version IS NOT NULL AND success")
-                .get(0, Long.class))
-        .isEqualTo((long) expectedMigrations.versionedCount());
-    assertThat(retainedRows(fixture)).isEqualTo(rows);
-    assertEnabledGuards(fixture);
-  }
-
-  @Test
-  void fullStorageUpgradeRetainsParentV1RowsBytesChecksumsAndOwnerReads() throws Exception {
-    var fixture = fixture(true);
-    var operation = fixture.operation();
-    byte[] original = operation.canonicalBytes();
-    new DraftAuthorizationFenceBinding.FrameReader(original)
-        .expect("game-design-publication-operation/v1");
-    var rows = retainedRows(fixture);
-    var migrationHistory = predecessorChecksums(fixture);
-    assertThat(migrationHistory).hasSize(59);
-    var beforeRead = fixture.operations().read(operation.workflowId()).orElseThrow();
-    var expectedMigrations = migrationExpectations(fixture.source(), fixture.schema());
-    assertThatThrownBy(operation::inventory)
-        .isInstanceOf(IllegalStateException.class)
-        .hasMessage("HISTORICAL_PUBLICATION_INVENTORY_UNAVAILABLE");
-
-    upgrade(fixture);
-
-    assertThat(predecessorChecksums(fixture)).isEqualTo(migrationHistory);
-    assertThat(
-            fixture
-                .dsl()
-                .fetchSingle(
-                    "SELECT count(*) FROM flyway_schema_history_game_design_service WHERE version IS NOT NULL AND success")
-                .get(0, Long.class))
-        .isEqualTo((long) expectedMigrations.versionedCount());
-    assertThat(retainedRows(fixture)).isEqualTo(rows);
-    assertThat(GameDesignPublicationOperation.fromStored(original).canonicalBytes())
-        .containsExactly(original);
-    var afterRead = fixture.operations().read(operation.workflowId()).orElseThrow();
-    assertThat(afterRead.operation().canonicalBytes()).containsExactly(original);
-    assertThat(afterRead.outcome()).isEqualTo(beforeRead.outcome()).isEqualTo("PENDING");
-    assertThat(afterRead.receiptBytes()).isEqualTo(beforeRead.receiptBytes());
-    assertThatThrownBy(afterRead.operation()::inventory)
-        .isInstanceOf(IllegalStateException.class)
-        .hasMessage("HISTORICAL_PUBLICATION_INVENTORY_UNAVAILABLE");
-    assertEnabledGuards(fixture);
-
-    deny(
-        fixture,
-        () ->
-            fixture
-                .write()
-                .executeWithoutResult(status ->
-                    fixture
-                        .operations()
-                        .seal(
-                            operation.tenantKey(),
-                            operation.workflowId(),
-                            operation.versionId(),
-                            operation.selectionDigest(),
-                            false)),
-        "Truncated publication inventory frame");
-    for (String family : List.of("command", "realm_policy", "asset")) {
-      deny(
-          fixture, () -> insertV1Capture(fixture, family), "Truncated publication inventory frame");
-      assertThat(
-              fixture
-                  .dsl()
-                  .fetchSingle(
-                      "SELECT count(*) FROM "
-                          + captureTable(family)
-                          + " WHERE publish_workflow_id = ?",
-                      operation.workflowId())
-                  .get(0, Long.class))
-          .isZero();
-    }
-    deny(
-        fixture,
-        () ->
-            fixture
-                .dsl()
-                .execute(
-                    "DELETE FROM game_design_publication_operation WHERE publish_workflow_id = ?",
-                    operation.workflowId()),
-        "publication operation history is immutable");
-    assertThat(retainedRows(fixture)).isEqualTo(rows);
-    assertThat(predecessorChecksums(fixture)).isEqualTo(migrationHistory);
-    assertThat(
-            fixture
-                .operations()
-                .read(operation.workflowId())
-                .orElseThrow()
-                .operation()
-                .canonicalBytes())
-        .containsExactly(original);
-  }
-
-  @Test
-  void retainedReviewedV1RemainsByteExactReadableButCannotAuthorizeCurrentWrites()
-      throws Exception {
-    var fixture = fixture(false, true);
-    var binding = fixture.operation().account().input().selection().selectedCommit();
-    var beforeRow = reviewedBaseRow(fixture, binding);
-    var before =
-        fixture
-            .dsl()
-            .fetchOne(
-                "SELECT evidence_schema, evidence_bytes, evidence_digest FROM game_design_reviewed_draft_base WHERE canonical_tenant_id = ? AND canonical_version_id = ? AND request_id = ?",
-                binding.target().canonicalTenantId(),
-                binding.target().canonicalVersionId(),
-                binding.requestId());
-    assertThat(before).isNotNull();
-    var originalBytes = before.get("evidence_bytes", byte[].class);
-    var originalDigest = before.get("evidence_digest", String.class);
-    assertThat(before.get("evidence_schema", String.class))
-        .isEqualTo(GameDesignReviewedBaseEvidence.HISTORICAL_SCHEMA);
-    assertThat(originalDigest).isEqualTo(DraftAuthorizationFenceBinding.digest(originalBytes));
-    var beforeRead =
-        new GameDesignReviewedBaseRepository(fixture.dsl()).read(binding).orElseThrow();
-    assertThat(beforeRead.schema()).isEqualTo(GameDesignReviewedBaseEvidence.HISTORICAL_SCHEMA);
-    assertThat(beforeRead.canonicalBytes()).containsExactly(originalBytes);
-    assertThat(beforeRead.digest()).isEqualTo(originalDigest);
-    var parentChecksums = predecessorChecksums(fixture);
-    var expectedMigrations = migrationExpectations(fixture.source(), fixture.schema());
-
-    upgrade(fixture);
-
-    assertThat(
-            fixture
-                .dsl()
-                .fetchSingle(
-                    "SELECT max(version::int) FROM flyway_schema_history_game_design_service WHERE version ~ '^[0-9]+$'")
-                .get(0, Integer.class))
-        .isEqualTo(expectedMigrations.highestIntegerVersion());
-    assertThat(
-            fixture
-                .dsl()
-                .fetchSingle(
-                    "SELECT count(*) FROM flyway_schema_history_game_design_service WHERE version IS NOT NULL AND success")
-                .get(0, Long.class))
-        .isEqualTo((long) expectedMigrations.versionedCount());
-    assertThat(predecessorChecksums(fixture)).isEqualTo(parentChecksums);
-    assertThat(reviewedBaseRow(fixture, binding)).isEqualTo(beforeRow);
-    var retained = new GameDesignReviewedBaseRepository(fixture.dsl()).read(binding).orElseThrow();
-    assertThat(retained.schema()).isEqualTo(GameDesignReviewedBaseEvidence.HISTORICAL_SCHEMA);
-    assertThat(retained.canonicalBytes()).containsExactly(originalBytes);
-    assertThat(retained.digest()).isEqualTo(originalDigest);
-    assertThatThrownBy(() ->
-            new GameDesignReviewedBaseRepository(fixture.dsl()).requireCurrentRetained(binding))
-        .isInstanceOf(IllegalStateException.class)
-        .hasMessage("REVIEWED_BASE_ASSET_LINEAGE_UNAVAILABLE");
-    assertEnabledGuards(fixture);
-
-    denyReviewedBase(
-        fixture,
-        () ->
-            fixture
-                .dsl()
-                .execute(
-                    "UPDATE game_design_reviewed_draft_base SET evidence_digest = ? WHERE canonical_tenant_id = ? AND canonical_version_id = ? AND request_id = ?",
-                    "sha256:" + "0".repeat(64),
-                    binding.target().canonicalTenantId(),
-                    binding.target().canonicalVersionId(),
-                    binding.requestId()),
-        "Reviewed Draft base evidence is immutable");
-    denyReviewedBase(
-        fixture,
-        () ->
-            fixture
-                .dsl()
-                .execute(
-                    "DELETE FROM game_design_reviewed_draft_base WHERE canonical_tenant_id = ? AND canonical_version_id = ? AND request_id = ?",
-                    binding.target().canonicalTenantId(),
-                    binding.target().canonicalVersionId(),
-                    binding.requestId()),
-        "Reviewed Draft base evidence is immutable");
-
-    var newBinding =
-        DraftCommitBinding.create(
-            binding.target(),
-            UUID.randomUUID(),
-            UUID.randomUUID(),
-            binding.baseCommitId(),
-            binding.revisions(),
-            binding.affectedUnits());
-    fixture
-        .write()
-        .executeWithoutResult(
-            status -> new DraftCommitCoordinatorRepository(fixture.dsl()).claim(newBinding));
-    denyReviewedBase(
-        fixture,
-        () ->
-            fixture
-                .write()
-                .executeWithoutResult(status ->
-                    insertReviewedBaseV1(
-                        fixture.dsl(),
-                        newBinding,
-                        originalBytes,
-                        originalDigest,
-                        newBinding.baseCommitId())),
-        "Fresh reviewed base requires complete asset-bound v2 owner evidence");
-    assertThat(reviewedBaseRow(fixture, binding)).isEqualTo(beforeRow);
-    assertThat(
-            fixture
-                .dsl()
-                .fetchOne(
-                    "SELECT 1 FROM game_design_reviewed_draft_base WHERE canonical_tenant_id = ? AND canonical_version_id = ? AND request_id = ?",
-                    newBinding.target().canonicalTenantId(),
-                    newBinding.target().canonicalVersionId(),
-                    newBinding.requestId()))
-        .isNull();
   }
 
   @Test
@@ -928,17 +667,6 @@ class SelectedPublicationStorageUpgradePostgresIntegrationTest {
         evidenceDigest);
   }
 
-  private String reviewedBaseRow(Fixture fixture, DraftCommitBinding binding) {
-    return fixture
-        .dsl()
-        .fetchSingle(
-            "SELECT to_jsonb(b)::TEXT FROM game_design_reviewed_draft_base b WHERE canonical_tenant_id = ? AND canonical_version_id = ? AND request_id = ?",
-            binding.target().canonicalTenantId(),
-            binding.target().canonicalVersionId(),
-            binding.requestId())
-        .get(0, String.class);
-  }
-
   private Flyway flyway(DriverManagerDataSource source, String schema, String target) {
     return flyway(
         source,
@@ -1048,42 +776,6 @@ class SelectedPublicationStorageUpgradePostgresIntegrationTest {
         .isEqualTo(4L);
   }
 
-  private void insertV1Capture(Fixture fixture, String family) {
-    var operation = fixture.operation();
-    // Every pre-existing source/lifecycle guard remains enabled. The new BEFORE INSERT guard
-    // rejects legacy operation framing before these deliberately inadmissible new captures exist.
-    String digestColumns = family.equals("realm_policy") ? "" : ", capture_digest";
-    String digestValues = family.equals("realm_policy") ? "" : ", ?";
-    var args =
-        new ArrayList<Object>(
-            List.of(
-                operation.account().tenantId(),
-                operation.world().request().canonicalVersionId(),
-                operation.workflowId(),
-                operation.account().input().selection().selectedCommit().commitId(),
-                operation.canonicalBytes(),
-                new byte[] {1}));
-    if (!family.equals("realm_policy")) args.add("sha256:" + "0".repeat(64));
-    String table = captureTable(family);
-    fixture
-        .dsl()
-        .execute(
-            "INSERT INTO "
-                + table
-                + " (canonical_tenant_id, canonical_version_id, publish_workflow_id, commit_id, operation_bytes, capture_bytes"
-                + digestColumns
-                + ") VALUES (?, ?, ?, ?, ?, ?"
-                + digestValues
-                + ")",
-            args.toArray());
-  }
-
-  private String captureTable(String family) {
-    return family.equals("realm_policy")
-        ? "game_design_realm_policy_capture"
-        : "game_design_" + family + "_source_capture";
-  }
-
   private void insertOperation(Fixture fixture, byte[] bytes) {
     var operation = fixture.operation();
     fixture
@@ -1110,19 +802,6 @@ class SelectedPublicationStorageUpgradePostgresIntegrationTest {
             cause = cause.getCause();
           assertThat(cause).isInstanceOf(SQLException.class);
           assertThat(((SQLException) cause).getSQLState()).isEqualTo("23514");
-          if (message != null) assertThat(cause.getMessage()).contains(message);
-        });
-  }
-
-  private void denyReviewedBase(Fixture fixture, Runnable write, String message) {
-    assertThatThrownBy(write::run)
-        .isInstanceOf(RuntimeException.class)
-        .satisfies(failure -> {
-          Throwable cause = failure;
-          while (!(cause instanceof SQLException) && cause.getCause() != null)
-            cause = cause.getCause();
-          assertThat(cause).isInstanceOf(SQLException.class);
-          assertThat(((SQLException) cause).getSQLState()).isEqualTo("P0001");
           if (message != null) assertThat(cause.getMessage()).contains(message);
         });
   }

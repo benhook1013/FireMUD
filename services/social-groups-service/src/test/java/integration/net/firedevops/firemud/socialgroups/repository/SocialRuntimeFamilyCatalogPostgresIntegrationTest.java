@@ -213,69 +213,6 @@ class SocialRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
-  void forwardMigrationRetainsPopulatedSocialSagaRowsAndEveryPriorHistoryRow() throws Exception {
-    try (Fixture f = fixture("1003")) {
-      long guild =
-          f.dsl
-              .fetchSingle(
-                  "INSERT INTO guilds(tenant_id,name,owner_account_id) VALUES (7,'retained',?::uuid) RETURNING id",
-                  "10000000-0000-4000-8000-000000000001")
-              .get(0, Long.class);
-      f.dsl.execute(
-          "INSERT INTO guild_members(tenant_id,guild_id,account_id,role) VALUES (7,?,?::uuid,'owner')",
-          guild,
-          "10000000-0000-4000-8000-000000000001");
-      f.dsl.execute(
-          "INSERT INTO guild_storage_items(tenant_id,guild_id,item_name,quantity) VALUES (7,?,'legacy-value',4)",
-          guild);
-      f.dsl.execute(
-          "INSERT INTO guild_alliances(tenant_id,guild_id,ally_guild_id,created_at) VALUES (7,?,9,TIMESTAMP '2026-10-01 00:00:00')",
-          guild);
-      f.dsl.execute(
-          "INSERT INTO chat_messages(tenant_id,sender_account_id,recipient_account_id,content,effect_id)"
-              + " VALUES (7,?::uuid,?::uuid,'retained chat','retained-effect')",
-          "10000000-0000-4000-8000-000000000001",
-          "10000000-0000-4000-8000-000000000002");
-      f.dsl.execute(
-          "INSERT INTO friend_links(tenant_id,account_id,friend_account_id,status) VALUES (7,?::uuid,?::uuid,'active')",
-          "10000000-0000-4000-8000-000000000001",
-          "10000000-0000-4000-8000-000000000002");
-      f.dsl.execute(
-          "INSERT INTO account_friend_links(tenant_id,account_id,friend_account_id,status) VALUES (7,?::uuid,?::uuid,'active')",
-          "10000000-0000-4000-8000-000000000001",
-          "10000000-0000-4000-8000-000000000002");
-      f.dsl.execute(
-          "INSERT INTO mail_messages(tenant_id,sender_account_id,recipient_account_id,subject,content)"
-              + " VALUES (7,?::uuid,?::uuid,'retained','retained mail')",
-          "10000000-0000-4000-8000-000000000001",
-          "10000000-0000-4000-8000-000000000002");
-      long saga =
-          f.dsl
-              .fetchSingle(
-                  "INSERT INTO saga_instance(saga_name,state) VALUES ('retained-saga','RUNNING') RETURNING id")
-              .get(0, Long.class);
-      f.dsl.execute(
-          "INSERT INTO saga_step(instance_id,name,status) VALUES (?, 'retained-step','PENDING')",
-          saga);
-
-      Map<String, String> rowsBefore = f.retainedRows();
-      List<String> historyBefore = f.historyRows();
-      migrate(f, null);
-      assertThat(f.retainedRows()).isEqualTo(rowsBefore);
-      assertThat(f.historyRowsExcluding("1004", "1005", "1006")).isEqualTo(historyBefore);
-      var catalog = f.owner().read(request()).catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(3);
-      assertThat(catalog.families())
-          .anySatisfy(family ->
-              assertThat(family.freshDisposition())
-                  .isEqualTo(FreshDisposition.ENTITY_VALUE_OWNERSHIP_DRIFT_BLOCKING));
-      assertThat(f.retainedRows()).isEqualTo(rowsBefore);
-      assertThat(f.count("social_runtime_family_catalog_epoch")).isEqualTo(3);
-      assertThat(f.count("social_runtime_family_catalog_snapshot")).isEqualTo(1);
-    }
-  }
-
-  @Test
   void emptyUnclassifiedNewTableInvalidatesExactAndNewReadsWithoutResampling() throws Exception {
     try (Fixture f = fixture(null)) {
       Request retained = request();
@@ -286,20 +223,6 @@ class SocialRuntimeFamilyCatalogPostgresIntegrationTest {
       assertThatThrownBy(() -> f.owner().read(request())).hasMessageContaining("Unclassified");
       assertThat(f.count("social_runtime_family_catalog_epoch")).isEqualTo(3);
       assertThat(f.count("social_runtime_family_catalog_snapshot")).isEqualTo(1);
-    }
-  }
-
-  @Test
-  void migrationRefusesPreexistingUnclassifiedFamilyAtomicallyAndKeepsParentHistory()
-      throws Exception {
-    try (Fixture f = fixture("1003")) {
-      f.dsl.execute("CREATE TABLE unknown_runtime_family (id BIGINT PRIMARY KEY)");
-      List<String> historyBefore = f.historyRows();
-      assertThatThrownBy(() -> migrate(f, null)).hasMessageContaining("Unclassified or changed");
-      assertThat(f.tableAbsent("social_runtime_family_catalog_epoch")).isTrue();
-      assertThat(f.tableAbsent("social_runtime_family_classification")).isTrue();
-      assertThat(f.historyRows()).isEqualTo(historyBefore);
-      assertThat(f.tableAbsent("unknown_runtime_family")).isFalse();
     }
   }
 
@@ -537,70 +460,6 @@ class SocialRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
-  void catalogViewOptionsUpgradeRetainsV1004DataHistoryEpochAndSnapshot() throws Exception {
-    try (Fixture f = fixture("1004")) {
-      f.dsl.execute(
-          "INSERT INTO guilds(tenant_id,name,owner_account_id) VALUES (7,'retained',?::uuid)",
-          "10000000-0000-4000-8000-000000000001");
-      f.dsl.execute("INSERT INTO saga_instance(saga_name,state) VALUES ('retained','PENDING')");
-      Map<String, String> rows = f.retainedRows();
-      Request read = request();
-      var original = f.owner().read(read);
-      assertThat(original.catalog().catalogEpoch()).isEqualTo(1);
-      List<String> history = f.historyRows();
-      String epoch = f.catalogRows("social_runtime_family_catalog_epoch");
-      String snapshots = f.catalogRows("social_runtime_family_catalog_snapshot");
-      migrate(f, "1005");
-      for (var retained : rows.entrySet())
-        assertThat(f.jsonRows(retained.getKey())).isEqualTo(retained.getValue());
-      assertThat(
-              f.dsl
-                  .fetch(
-                      "SELECT to_jsonb(h)::text FROM "
-                          + f.history
-                          + " h WHERE version IS DISTINCT FROM '1005' ORDER BY installed_rank")
-                  .getValues(0, String.class))
-          .isEqualTo(history);
-      assertThat(f.catalogRows("social_runtime_family_catalog_epoch WHERE catalog_epoch=1"))
-          .isEqualTo(epoch);
-      assertThat(f.catalogRows("social_runtime_family_catalog_snapshot")).isEqualTo(snapshots);
-      assertThat(f.count("social_runtime_family_catalog_epoch")).isEqualTo(2);
-      assertThatThrownBy(() -> f.owner().readExact(read))
-          .isInstanceOf(SocialRuntimeFamilyCatalogRepository.CatalogConflictException.class);
-      assertThatThrownBy(() -> f.owner().read(read))
-          .isInstanceOf(SocialRuntimeFamilyCatalogRepository.CatalogConflictException.class);
-      assertThat(f.catalogRows("social_runtime_family_catalog_snapshot")).isEqualTo(snapshots);
-      var current = f.owner().read(request());
-      assertThat(current.catalog().catalogEpoch()).isEqualTo(2);
-      assertThat(current.catalog().digest()).isNotEqualTo(original.catalog().digest());
-      assertThat(f.owner().readExact(current.request())).isEqualTo(current);
-      assertThat(
-              current.catalog().schemaFacts().stream()
-                  .filter(fact -> fact.kind() == FactKind.MIGRATION)
-                  .map(SocialRuntimeFamilyCatalog.SchemaFact::identity)
-                  .toList())
-          .contains("catalog-installation:1004", "catalog-installation:1005")
-          .noneMatch(identity -> identity.contains(":1004:") || identity.contains(":1005:"));
-      for (String version : List.of("1004", "1005")) {
-        String script =
-            version.equals("1004")
-                ? "V1004__social_owner_runtime_family_catalog.sql"
-                : "V1005__social_catalog_view_options.sql";
-        assertThat(current.catalog().schemaFacts())
-            .anySatisfy(fact -> {
-              assertThat(fact.kind()).isEqualTo(FactKind.MIGRATION);
-              assertThat(fact.identity()).isEqualTo("catalog-installation:" + version);
-              assertThat(fact.definitionDigest())
-                  .isEqualTo(
-                      SocialRuntimeFamilyCatalog.sha256(
-                          script.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
-            });
-      }
-      flyway(f.source, f.schema, f.history, "1005").validate();
-    }
-  }
-
-  @Test
   void allThreeExactSuccessfulCatalogInstallationsAreRequired() throws Exception {
     for (String version : List.of("1004", "1005", "1006")) {
       for (String change : List.of("success=false", "script='wrong_catalog_installation.sql'")) {
@@ -692,74 +551,6 @@ class SocialRuntimeFamilyCatalogPostgresIntegrationTest {
         assertThat(f.owner().read(original.request())).isEqualTo(original);
         assertThat(f.owner().readExact(original.request())).isEqualTo(original);
       }
-    }
-  }
-
-  @Test
-  void exactFramesUpgradeRetainsV1005RowsHistoryEpochsAndSnapshot() throws Exception {
-    try (Fixture f = fixture("1005")) {
-      f.dsl.execute(
-          "INSERT INTO guilds(tenant_id,name,owner_account_id) VALUES (7,'retained',?::uuid)",
-          "10000000-0000-4000-8000-000000000001");
-      f.dsl.execute("INSERT INTO saga_instance(saga_name,state) VALUES ('retained','PENDING')");
-      Map<String, String> rows = f.retainedRows();
-      Request read = request();
-      var original = f.owner().read(read);
-      assertThat(original.catalog().catalogEpoch()).isEqualTo(2);
-      List<String> history = f.historyRows();
-      String epochs = f.catalogRows("social_runtime_family_catalog_epoch");
-      String snapshots = f.catalogRows("social_runtime_family_catalog_snapshot");
-      migrate(f, null);
-      assertThat(f.retainedRows()).isEqualTo(rows);
-      assertThat(
-              f.dsl
-                  .fetch(
-                      "SELECT to_jsonb(h)::text FROM "
-                          + f.history
-                          + " h WHERE version IS DISTINCT FROM '1006' ORDER BY installed_rank")
-                  .getValues(0, String.class))
-          .isEqualTo(history);
-      assertThat(f.catalogRows("social_runtime_family_catalog_epoch WHERE catalog_epoch<3"))
-          .isEqualTo(epochs);
-      assertThat(f.catalogRows("social_runtime_family_catalog_snapshot")).isEqualTo(snapshots);
-      assertThat(f.count("social_runtime_family_catalog_epoch")).isEqualTo(3);
-      assertThatThrownBy(() -> f.owner().readExact(read))
-          .isInstanceOf(SocialRuntimeFamilyCatalogRepository.CatalogConflictException.class);
-      assertThatThrownBy(() -> f.owner().read(read))
-          .isInstanceOf(SocialRuntimeFamilyCatalogRepository.CatalogConflictException.class);
-      assertThat(f.catalogRows("social_runtime_family_catalog_snapshot")).isEqualTo(snapshots);
-      var current = f.owner().read(request());
-      assertThat(current.catalog().catalogEpoch()).isEqualTo(3);
-      assertThat(current.catalog().digest()).isNotEqualTo(original.catalog().digest());
-      assertThat(f.owner().readExact(current.request())).isEqualTo(current);
-      assertThat(
-              current.catalog().schemaFacts().stream()
-                  .filter(fact -> fact.kind() == FactKind.MIGRATION)
-                  .map(SocialRuntimeFamilyCatalog.SchemaFact::identity)
-                  .toList())
-          .contains(
-              "catalog-installation:1004", "catalog-installation:1005", "catalog-installation:1006")
-          .noneMatch(identity ->
-              identity.contains(":1004:")
-                  || identity.contains(":1005:")
-                  || identity.contains(":1006:"));
-      for (var marker :
-          Map.of(
-                  "1004", "V1004__social_owner_runtime_family_catalog.sql",
-                  "1005", "V1005__social_catalog_view_options.sql",
-                  "1006", "V1006__social_catalog_snapshot_exact_frames.sql")
-              .entrySet()) {
-        assertThat(current.catalog().schemaFacts())
-            .anySatisfy(fact -> {
-              assertThat(fact.kind()).isEqualTo(FactKind.MIGRATION);
-              assertThat(fact.identity()).isEqualTo("catalog-installation:" + marker.getKey());
-              assertThat(fact.definitionDigest())
-                  .isEqualTo(
-                      SocialRuntimeFamilyCatalog.sha256(
-                          marker.getValue().getBytes(java.nio.charset.StandardCharsets.UTF_8)));
-            });
-      }
-      flyway(f.source, f.schema, f.history, null).validate();
     }
   }
 

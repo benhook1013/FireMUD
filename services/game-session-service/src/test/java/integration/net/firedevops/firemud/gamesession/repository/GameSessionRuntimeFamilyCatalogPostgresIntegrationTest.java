@@ -29,6 +29,8 @@ import net.firedevops.firemud.common.publication.RealmEntryPolicy;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
 import net.firedevops.firemud.gamesession.dto.CreateCanonicalRealmCatalogRequest;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.ConnectionSettings;
 import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.flywaydb.core.Flyway;
@@ -68,6 +70,10 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               .toAbsolutePath()
               .normalize();
   private static final String HISTORY = "flyway_schema_history_game_session_service";
+  private static final String CURRENT_SCHEMA = "gs_catalog_current";
+  private static final ForkPostgresDatabaseTemplate CURRENT_DATABASES =
+      new ForkPostgresDatabaseTemplate(connection ->
+          migration(source(CURRENT_SCHEMA, connection), CURRENT_SCHEMA, HISTORY, null).migrate());
   private static final String SNAPSHOTS = "game_session_runtime_family_catalog_snapshot";
   private static final String EPOCHS = "game_session_runtime_family_catalog_epoch";
   private static final String CLASSIFICATIONS = "game_session_runtime_family_classification";
@@ -639,7 +645,11 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
     try (Fixture f = fixture(null)) {
       var evidence = f.owner().capture(request());
       // A new data source/manager/repository has no capture transaction or Java snapshot to reuse.
-      var independent = source(f.schema);
+      var independent =
+          source(
+              f.schema,
+              new ConnectionSettings(
+                  f.source.getUrl(), f.source.getUsername(), f.source.getPassword()));
       var independentDsl =
           DSL.using(new TransactionAwareDataSourceProxy(independent), SQLDialect.POSTGRES);
       var restarted =
@@ -1003,23 +1013,47 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
     return configuration.load();
   }
 
-  private static DriverManagerDataSource source(String schema) {
+  private static DriverManagerDataSource source(String schema, ConnectionSettings connection) {
     var source =
-        new DriverManagerDataSource(
-            postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+        new DriverManagerDataSource(connection.url(), connection.username(), connection.password());
     source.setSchema(schema);
     return source;
   }
 
   private static Fixture fixture(String target, String history) {
+    if (target == null && HISTORY.equals(history)) {
+      return currentFixture();
+    }
     String schema = "gs_catalog_" + UUID.randomUUID().toString().replace("-", "");
-    var source = source(schema);
+    var source =
+        source(
+            schema,
+            new ConnectionSettings(
+                postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword()));
     var dsl = DSL.using(new TransactionAwareDataSourceProxy(source), SQLDialect.POSTGRES);
     try {
       migration(source, schema, history, target).migrate();
-      return new Fixture(schema, history, source, dsl, new DataSourceTransactionManager(source));
+      return new Fixture(
+          schema, history, source, dsl, new DataSourceTransactionManager(source), null);
     } catch (RuntimeException failed) {
       dsl.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+      throw failed;
+    }
+  }
+
+  private static Fixture currentFixture() {
+    var database = CURRENT_DATABASES.checkout();
+    try {
+      var source = source(CURRENT_SCHEMA, database.connectionSettings());
+      var dsl = DSL.using(new TransactionAwareDataSourceProxy(source), SQLDialect.POSTGRES);
+      return new Fixture(
+          CURRENT_SCHEMA, HISTORY, source, dsl, new DataSourceTransactionManager(source), database);
+    } catch (RuntimeException | Error failed) {
+      try {
+        database.close();
+      } catch (RuntimeException | Error cleanup) {
+        failed.addSuppressed(cleanup);
+      }
       throw failed;
     }
   }
@@ -1029,7 +1063,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       String history,
       DriverManagerDataSource source,
       DSLContext dsl,
-      DataSourceTransactionManager manager)
+      DataSourceTransactionManager manager,
+      ForkPostgresDatabaseTemplate.Database database)
       implements AutoCloseable {
     GameSessionRuntimeFamilyCatalogRepository owner() {
       return new GameSessionRuntimeFamilyCatalogRepository(dsl, manager, schema, "test");
@@ -1346,7 +1381,11 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
 
     @Override
     public void close() {
-      dsl.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+      if (database != null) {
+        database.close();
+      } else {
+        dsl.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+      }
     }
   }
 }

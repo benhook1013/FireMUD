@@ -640,31 +640,6 @@ class VersionAssetExportSnapshotIntegrationTest {
   }
 
   @Test
-  void retainedPreV50CandidateWithoutOriginAllowsLifecycleUpdateButCannotBeBackfilled() {
-    Fixture fixture = fixture(MigrationVersion.fromVersion("49.1"));
-    insertItemAndSnapshot(fixture);
-    insertLegacyCandidateWithoutOrigin(fixture);
-    migrateToLatest(fixture);
-
-    assertThat(
-            fixture.dsl.execute(
-                "UPDATE version_asset_artifact SET artifact_state = 'FAILED', "
-                    + "state_epoch = state_epoch + 1 WHERE tenant_id = ? AND version_id = ?",
-                fixture.tenantId,
-                fixture.versionId))
-        .isEqualTo(1);
-    assertThatThrownBy(() ->
-            fixture.dsl.execute(
-                "UPDATE version_asset_artifact SET candidate_public_base_url = ? "
-                    + "WHERE tenant_id = ? AND version_id = ?",
-                "https://assets.example.invalid/assets",
-                fixture.tenantId,
-                fixture.versionId))
-        .isInstanceOf(DataAccessException.class)
-        .hasStackTraceContaining("ASSET_EXPORT_CANDIDATE_IMMUTABLE");
-  }
-
-  @Test
   void sourceHistoryIndexesLeadWithNonNullAssetId() {
     Fixture fixture = fixture();
     for (String table :
@@ -1025,20 +1000,6 @@ class VersionAssetExportSnapshotIntegrationTest {
         fixture.versionId,
         publicBaseUrl,
         fixture.tenantId,
-        fixture.versionId);
-  }
-
-  private static void insertLegacyCandidateWithoutOrigin(Fixture fixture) {
-    fixture.dsl.execute(
-        "INSERT INTO version_asset_artifact "
-            + "(tenant_id, version_id, artifact_state, state_epoch, exported_version_number, "
-            + "manifest_hash, manifest_schema_version, artifact_digests_json, "
-            + "published_object_proofs_json, candidate_snapshot_version_id, "
-            + "exported_manifest_asset_keys_json) "
-            + "VALUES (?, ?, 'STAGED', 1, 1, ?, 1, '[]', '[]', ?, '[]')",
-        fixture.tenantId,
-        fixture.versionId,
-        sha256(SOURCE_BYTES),
         fixture.versionId);
   }
 

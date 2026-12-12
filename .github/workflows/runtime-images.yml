@@ -190,6 +190,7 @@ jobs:
       runtime_smoke_required: ${{ steps.smoke_scope.outputs.runtime_smoke_required }}
       controller_smoke_required: ${{ steps.smoke_scope.outputs.controller_smoke_required }}
       skip_build: ${{ steps.published.outputs.skip_build }}
+      smoke_owner: ${{ steps.smoke_admission.outputs.owner }}
     permissions:
       actions: read
       contents: read
@@ -613,6 +614,111 @@ jobs:
             }
             core.setOutput("runtime_smoke_required", String(runtimeSmokeRequired));
             core.setOutput("controller_smoke_required", String(controllerSmokeRequired));
+
+      - name: Elect native Smoke proof owner
+        id: smoke_admission
+        if: ${{ github.event_name == 'pull_request' && steps.meta.outputs.head_current == 'true' }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          VERIFIED_MERGE_SHA: ${{ steps.meta.outputs.merge_sha }}
+          RUNTIME_SMOKE_REQUIRED: ${{ steps.smoke_scope.outputs.runtime_smoke_required }}
+          CONTROLLER_SMOKE_REQUIRED: ${{ steps.smoke_scope.outputs.controller_smoke_required }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        with:
+          script: |
+            const {createHash} = require("node:crypto");
+            const {repository, pull_request: pr, action} = context.payload;
+            const {VERIFIED_MERGE_SHA: merge, WORKFLOW_SHA: workflowSha, WORKFLOW_REF: workflowRef,
+              RUNTIME_SMOKE_REQUIRED: runtime, CONTROLLER_SMOKE_REQUIRED: controller} = process.env;
+            const path = ".github/workflows/runtime-images.yml";
+            const workflowName = "Build Runtime Images";
+            const repo = `${context.repo.owner}/${context.repo.repo}`;
+            const ref = `refs/pull/${pr?.number}/merge`;
+            const sha = value => typeof value === "string" && /^[0-9a-f]{40}$/.test(value);
+            if (context.eventName !== "pull_request" || repository?.full_name !== repo ||
+                pr?.base?.repo?.full_name !== repo || pr?.head?.repo?.full_name !== repo ||
+                !Number.isSafeInteger(pr.number) || pr.number <= 0 ||
+                !["opened", "reopened", "synchronize", "edited"].includes(action) ||
+                !pr.base.ref || !pr.head.ref || context.ref !== ref ||
+                ![pr.base.sha, pr.head.sha, merge].every(sha) || context.sha !== merge ||
+                workflowSha !== merge || workflowRef !== `${repo}/${path}@${ref}` ||
+                ![runtime, controller].every(value => value === "true" || value === "false")) return;
+
+            // Only attempt one participates. A manual rerun always supplies fresh proof.
+            if (process.env.GITHUB_RUN_ATTEMPT !== "1") return;
+
+            const title = `${workflowName} pr-${pr.number} base-${pr.base.sha} head-${pr.head.sha} merge-${merge} mode-required`;
+            const lookup = { ...context.repo, request: {signal: AbortSignal.timeout(10000)} };
+            const validTime = time => typeof time === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(time);
+            try {
+              const live = (await github.rest.pulls.get({...lookup, pull_number: pr.number})).data;
+              if (live.state !== "open" || live.base?.ref !== pr.base.ref || live.base?.sha !== pr.base.sha ||
+                  live.head?.ref !== pr.head.ref || live.head?.sha !== pr.head.sha ||
+                  live.base?.repo?.full_name !== repo || live.head?.repo?.full_name !== repo ||
+                  live.merge_commit_sha !== merge || !Array.isArray(live.labels) ||
+                  live.labels.some(label => typeof label?.name !== "string")) return;
+              // Admission is keyed to the live waiver state. The proof owner
+              // still checks the label at the terminal Smoke guard.
+              const playTransition = live.labels.some(label => label.name === "canonical-play-transition");
+              const digest = createHash("sha256").update(JSON.stringify([
+                repo, pr.number, pr.base.ref, pr.head.ref, context.eventName, action,
+                pr.base.sha, pr.head.sha, merge, runtime, controller, playTransition, workflowRef, workflowSha,
+              ])).digest("hex");
+              core.setOutput("identity", digest);
+
+              const listing = (await github.rest.actions.listWorkflowRuns({
+                ...lookup, workflow_id: "runtime-images.yml", event: "pull_request", head_sha: pr.head.sha, per_page: 100,
+              })).data;
+              const runs = listing.workflow_runs;
+              if (!Array.isArray(runs) || runs.length !== listing.total_count ||
+                  new Set(runs.map(run => run.id)).size !== runs.length) return;
+              const current = runs.find(run => run.id === context.runId);
+              const exact = run => run.workflow_id === current?.workflow_id && run.path === path &&
+                run.display_title === title && run.event === "pull_request" && run.run_attempt === 1 &&
+                run.repository?.full_name === repo && run.head_repository?.full_name === repo &&
+                run.head_branch === pr.head.ref && run.head_sha === pr.head.sha &&
+                Number.isSafeInteger(run.id) && run.id > 0 && validTime(run.created_at);
+              if (!Number.isSafeInteger(current?.workflow_id) || !exact(current)) return;
+
+              // Consider in-flight proof only. A terminal owner cannot suppress a new run.
+              const earlier = runs.filter(run => exact(run) && run.status === "in_progress" && run.conclusion === null &&
+                (run.created_at < current.created_at || (run.created_at === current.created_at && run.id < current.id)))
+                .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id - b.id);
+              if (earlier.length > 5) return;
+              for (const candidate of earlier) {
+                const snapshot = (await github.rest.actions.listJobsForWorkflowRunAttempt({
+                  ...lookup, run_id: candidate.id, attempt_number: 1, per_page: 100,
+                })).data;
+                if (!Array.isArray(snapshot.jobs) || snapshot.jobs.length !== snapshot.total_count) return;
+                const metadata = snapshot.jobs.filter(job => job.name === "Derive Runtime Image Metadata");
+                if (metadata.length !== 1 || metadata[0].status !== "completed") return;
+                if (metadata[0].conclusion !== "success") continue;
+                if (metadata[0].run_id !== candidate.id || metadata[0].run_attempt !== 1 ||
+                    metadata[0].head_sha !== pr.head.sha || !Array.isArray(metadata[0].steps)) return;
+                const receipt = metadata[0].steps.filter(step => step.name === `Admit native Smoke ${digest}`);
+                if (receipt.length !== 1 || receipt[0].status !== "completed" || receipt[0].conclusion !== "success") return;
+                if (snapshot.jobs.some(job => {
+                  if (job.name === "Smoke Gate") return job.status === "completed" && job.conclusion !== "success";
+                  if (!/^PR (Full-Stack Smoke|Hosted Identity Controller Smoke)/.test(job.name)) return false;
+                  return (job.status === "completed" && !["success", "skipped"].includes(job.conclusion)) ||
+                    (!playTransition && (job.steps ?? []).some(step =>
+                      step.name === "Known canonical transition PLAY failure with successful authenticated cleanup" &&
+                      step.conclusion === "success"));
+                })) continue;
+                const owner = (await github.rest.actions.getWorkflowRun({...lookup, run_id: candidate.id})).data;
+                if (!exact(owner) || owner.id !== candidate.id || owner.created_at !== candidate.created_at ||
+                    owner.status !== "in_progress" || owner.conclusion !== null) continue;
+                core.setOutput("owner", String(candidate.id));
+                return;
+              }
+            } catch (error) {
+              core.warning(`Could not verify an exact native Smoke owner; running full proof: ${error.message}`);
+            }
+
+      - name: Admit native Smoke ${{ steps.smoke_admission.outputs.identity }}
+        if: ${{ steps.smoke_admission.outputs.identity != '' && steps.smoke_admission.outputs.owner == '' }}
+        run: echo "Admit this run's native Smoke proof."
 
   dispatch-pr-base-refreshes:
     name: Dispatch PR Base Refreshes
@@ -1530,7 +1636,7 @@ jobs:
       publishable: ${{ steps.runtime-artifact.outcome == 'success' }}
     name: PR Full-Stack Smoke (runtime-required=${{ needs.image-meta.outputs.runtime_smoke_required }})
     needs: [image-meta]
-    if: ${{ (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.image-meta.outputs.head_current == 'true') || (github.event_name == 'repository_dispatch' && needs.image-meta.outputs.skip_build == 'false') }}
+    if: ${{ (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.image-meta.outputs.head_current == 'true' && (github.run_attempt != '1' || needs.image-meta.outputs.smoke_owner == '')) || (github.event_name == 'repository_dispatch' && needs.image-meta.outputs.skip_build == 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # No cancelling group: GitHub orders cancellation by arrival, so a delayed
@@ -1865,7 +1971,7 @@ jobs:
   pr-controller-smoke:
     name: PR Hosted Identity Controller Smoke
     needs: [image-meta]
-    if: ${{ ((github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.image-meta.outputs.head_current == 'true') || (github.event_name == 'repository_dispatch' && needs.image-meta.outputs.skip_build == 'false')) && needs.image-meta.outputs.controller_smoke_required == 'true' }}
+    if: ${{ ((github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.image-meta.outputs.head_current == 'true' && (github.run_attempt != '1' || needs.image-meta.outputs.smoke_owner == '')) || (github.event_name == 'repository_dispatch' && needs.image-meta.outputs.skip_build == 'false')) && needs.image-meta.outputs.controller_smoke_required == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # No cancelling group: GitHub orders cancellation by arrival, so a delayed
@@ -1939,7 +2045,7 @@ jobs:
           bash ./dev-tools/hosted/controller/smoke-paused-controller-image.sh "$CONTROLLER_IMAGE" >/dev/null
 
   smoke-gate:
-    name: Smoke Gate
+    name: ${{ github.run_attempt == '1' && needs.changes.result == 'success' && needs.image-meta.result == 'success' && needs.image-meta.outputs.smoke_owner != '' && 'Smoke duplicate follower' || 'Smoke Gate' }}
     runs-on: ubuntu-latest
     permissions:
       checks: read # Preserve a prior successful required context on metadata-only edits.
@@ -1956,8 +2062,16 @@ jobs:
         with:
           egress-policy: audit
 
+      - name: Report duplicate Smoke owner
+        id: smoke_follower
+        if: ${{ github.run_attempt == '1' && needs.changes.result == 'success' && needs.image-meta.result == 'success' && needs.image-meta.outputs.smoke_owner != '' }}
+        env:
+          SMOKE_OWNER: ${{ needs.image-meta.outputs.smoke_owner }}
+        run: echo "Exact native Smoke proof is owned by run $SMOKE_OWNER."
+
       - name: Classify smoke gate execution
         id: smoke_gate_context
+        if: ${{ steps.smoke_follower.outcome == 'skipped' }}
         env:
           SMOKE_GATE_REQUIRED: ${{ github.event.action != 'edited' || github.event.changes.base.ref != null }}
           CHANGES_RESULT: ${{ needs.changes.result }}
@@ -1970,7 +2084,7 @@ jobs:
           fi
 
       - name: Check out required-gate action
-        if: ${{ steps.smoke_gate_context.outputs.required != 'true' }}
+        if: ${{ steps.smoke_gate_context.outputs.required == 'false' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event.pull_request.base.sha }}
@@ -1978,7 +2092,7 @@ jobs:
 
       - name: Preserve successful required gate on metadata-only edit
         id: preserved_gate
-        if: ${{ steps.smoke_gate_context.outputs.required != 'true' }}
+        if: ${{ steps.smoke_gate_context.outputs.required == 'false' }}
         uses: ./.github/actions/preserve-required-gate
         with:
           gate-name: Smoke Gate
@@ -1988,7 +2102,7 @@ jobs:
 
       - name: Publish pending required gate status
         id: publish-pending-status
-        if: ${{ steps.smoke_gate_context.outputs.required != 'true' }}
+        if: ${{ steps.smoke_gate_context.outputs.required == 'false' }}
         uses: ./.github/actions/publish-required-gate-status
         with:
           assessment: ${{ steps.preserved_gate.outputs.assessment }}
@@ -1998,7 +2112,7 @@ jobs:
           workflow-path: .github/workflows/runtime-images.yml
 
       - name: Report dependency-deferred required gate
-        if: ${{ !cancelled() && steps.smoke_gate_context.outputs.required != 'true' }}
+        if: ${{ !cancelled() && steps.smoke_gate_context.outputs.required == 'false' }}
         env:
           PUBLISHER_OUTCOME: ${{ steps.publish-pending-status.outcome }}
           ASSESSMENT: ${{ steps.preserved_gate.outputs.assessment }}

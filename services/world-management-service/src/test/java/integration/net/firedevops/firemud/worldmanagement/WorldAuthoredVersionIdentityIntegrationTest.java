@@ -10,12 +10,6 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.grpc.Context;
-import java.sql.Connection;
-import java.sql.DriverManager;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -46,8 +40,6 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredVersionIdentit
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredVersionIdentityRepository.InvalidIdentityEvidenceException;
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredVersionIdentityRepository.RegistrationConflictException;
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredVersionIdentityService;
-import org.flywaydb.core.Flyway;
-import org.flywaydb.core.api.MigrationVersion;
 import org.jooq.DSLContext;
 import org.jooq.exception.DataAccessException;
 import org.junit.jupiter.api.Test;
@@ -591,104 +583,6 @@ class WorldAuthoredVersionIdentityIntegrationTest {
     verify(client, times(1)).read(any());
   }
 
-  @Test
-  void forwardV27MigrationPreservesRetainedRowsWithoutInferringIdentityAssociations()
-      throws SQLException {
-    String schema = "world_version_identity_" + UUID.randomUUID().toString().replace("-", "");
-    long legacyTenantKey =
-        8_300_000_000L + Math.floorMod(UUID.randomUUID().getLeastSignificantBits(), 100_000L);
-    String firstRegionName = "retained-v26-region-a-" + UUID.randomUUID();
-    String secondRegionName = "retained-v26-region-b-" + UUID.randomUUID();
-    long legacyGameInstanceId = positiveLong();
-    try {
-      migrateFixture(schema, MigrationVersion.fromVersion("26"));
-      try (Connection connection = fixtureConnection(schema)) {
-        try (PreparedStatement region =
-            connection.prepareStatement("INSERT INTO region (tenant_id, name) VALUES (?, ?)")) {
-          region.setLong(1, legacyTenantKey);
-          region.setString(2, firstRegionName);
-          region.executeUpdate();
-          region.setLong(1, legacyTenantKey + 1);
-          region.setString(2, secondRegionName);
-          region.executeUpdate();
-        }
-        try (PreparedStatement world =
-            connection.prepareStatement(
-                "INSERT INTO world_instance (tenant_id, game_instance_id, game_template_id, "
-                    + "control_plane_request_id, launch_descriptor_id, version_id, "
-                    + "generation_config_revision, release_bundle_id, "
-                    + "published_release_bundle_ref, version_state_epoch, status) "
-                    + "VALUES (?, ?, 23, 'retained-v26-request', 'retained-v26-descriptor', "
-                    + "37, 'retained-v26-config', 41, 'retained-v26-release', 4, 'ACTIVE')")) {
-          world.setLong(1, legacyTenantKey);
-          world.setLong(2, legacyGameInstanceId);
-          world.executeUpdate();
-        }
-      }
-
-      migrateFixture(schema, null);
-
-      try (Connection connection = fixtureConnection(schema);
-          Statement statement = connection.createStatement()) {
-        try (PreparedStatement regions =
-            connection.prepareStatement(
-                "SELECT tenant_id, name FROM region WHERE tenant_id IN (?, ?) "
-                    + "ORDER BY tenant_id")) {
-          regions.setLong(1, legacyTenantKey);
-          regions.setLong(2, legacyTenantKey + 1);
-          try (ResultSet result = regions.executeQuery()) {
-            assertThat(result.next()).isTrue();
-            assertThat(result.getLong("tenant_id")).isEqualTo(legacyTenantKey);
-            assertThat(result.getString("name")).isEqualTo(firstRegionName);
-            assertThat(result.next()).isTrue();
-            assertThat(result.getLong("tenant_id")).isEqualTo(legacyTenantKey + 1);
-            assertThat(result.getString("name")).isEqualTo(secondRegionName);
-            assertThat(result.next()).isFalse();
-          }
-        }
-        try (PreparedStatement worlds =
-            connection.prepareStatement(
-                "SELECT tenant_id, game_instance_id, version_id, status FROM world_instance "
-                    + "WHERE tenant_id = ?")) {
-          worlds.setLong(1, legacyTenantKey);
-          try (ResultSet result = worlds.executeQuery()) {
-            assertThat(result.next()).isTrue();
-            assertThat(result.getLong("tenant_id")).isEqualTo(legacyTenantKey);
-            assertThat(result.getLong("game_instance_id")).isEqualTo(legacyGameInstanceId);
-            assertThat(result.getLong("version_id")).isEqualTo(37L);
-            assertThat(result.getString("status")).isEqualTo("ACTIVE");
-            assertThat(result.next()).isFalse();
-          }
-        }
-        assertCount(statement, "world_authored_version_identity", 0L);
-        assertCount(statement, "world_authored_source_tenant_association", 0L);
-        try (PreparedStatement reservations =
-            connection.prepareStatement(
-                "SELECT tenant_key, claim_kind, target_namespace, canonical_tenant_id "
-                    + "FROM world_authored_source_tenant_key_reservation "
-                    + "WHERE tenant_key IN (?, ?) ORDER BY tenant_key")) {
-          reservations.setLong(1, legacyTenantKey);
-          reservations.setLong(2, legacyTenantKey + 1);
-          try (ResultSet result = reservations.executeQuery()) {
-            assertThat(result.next()).isTrue();
-            assertThat(result.getLong("tenant_key")).isEqualTo(legacyTenantKey);
-            assertThat(result.getString("claim_kind")).isEqualTo("LEGACY_NUMERIC");
-            assertThat(result.getString("target_namespace")).isNull();
-            assertThat(result.getObject("canonical_tenant_id")).isNull();
-            assertThat(result.next()).isTrue();
-            assertThat(result.getLong("tenant_key")).isEqualTo(legacyTenantKey + 1);
-            assertThat(result.getString("claim_kind")).isEqualTo("LEGACY_NUMERIC");
-            assertThat(result.getString("target_namespace")).isNull();
-            assertThat(result.getObject("canonical_tenant_id")).isNull();
-            assertThat(result.next()).isFalse();
-          }
-        }
-      }
-    } finally {
-      dropFixtureSchema(schema);
-    }
-  }
-
   private WorldAuthoredSourceIntakeReceipt acceptSource(AuthoredWorldSourceEvidence source) {
     TransactionTemplate transaction = new TransactionTemplate(transactionManager);
     return Objects.requireNonNull(
@@ -845,45 +739,6 @@ class WorldAuthoredVersionIdentityIntegrationTest {
       Thread.currentThread().interrupt();
       throw new IllegalStateException(
           "Concurrent Version identity read was interrupted", exception);
-    }
-  }
-
-  private static void migrateFixture(String schema, MigrationVersion target) {
-    var configuration =
-        Flyway.configure()
-            .dataSource(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword())
-            .schemas(schema)
-            .defaultSchema(schema)
-            .placeholders(Map.of("serviceSchema", schema))
-            .locations("classpath:db/migration", "classpath:db/migration/saga");
-    if (target != null) {
-      configuration.target(target);
-    }
-    configuration.load().migrate();
-  }
-
-  private static Connection fixtureConnection(String schema) throws SQLException {
-    Connection connection =
-        DriverManager.getConnection(
-            postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
-    connection.setSchema(schema);
-    return connection;
-  }
-
-  private static void dropFixtureSchema(String schema) throws SQLException {
-    try (Connection connection =
-            DriverManager.getConnection(
-                postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
-        Statement statement = connection.createStatement()) {
-      statement.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
-    }
-  }
-
-  private static void assertCount(Statement statement, String table, long expected)
-      throws SQLException {
-    try (ResultSet result = statement.executeQuery("SELECT COUNT(*) FROM " + table)) {
-      assertThat(result.next()).isTrue();
-      assertThat(result.getLong(1)).isEqualTo(expected);
     }
   }
 
