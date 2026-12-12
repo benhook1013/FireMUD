@@ -1045,14 +1045,20 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
           owner
               .sql()
               .transaction(
-                  configuration ->
-                      CanonicalGameplayCapacityEvidenceBudget.settleDenied(
-                          DSL.using(configuration),
-                          origin.request(),
-                          origin.candidateDigest(),
-                          new CurrentOwner(origin.selectedOwnerId(), origin.selectedOwnerFence()),
-                          origin.tenantGameplayTag(),
-                          denial));
+                  configuration -> {
+                    var tx = DSL.using(configuration);
+                    tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+                    var selected =
+                        new CurrentOwner(origin.selectedOwnerId(), origin.selectedOwnerFence());
+                    requireSelectedOwner(tx, origin.candidate(), selected);
+                    CanonicalGameplayCapacityEvidenceBudget.settleDenied(
+                        tx,
+                        origin.request(),
+                        origin.candidateDigest(),
+                        selected,
+                        origin.tenantGameplayTag(),
+                        denial);
+                  });
           return null;
         });
   }
@@ -2431,10 +2437,8 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       bytes(CanonicalGameplaySessionRedisKeys.accountTenantIndex(assignment, ref)),
       bytes(CanonicalGameplaySessionRedisKeys.tenantIndex(assignment, ref)),
       bytes(
-          "session:game:capacity-execution:{"
-              + tag
-              + "}:"
-              + execution.request().admissionAttemptId())
+          CanonicalGameplaySessionRedisKeys.capacityExecution(
+              tag, execution.request().admissionAttemptId()))
     };
     byte[][] arguments = {
       bytes(binding.tenantId().toString()),

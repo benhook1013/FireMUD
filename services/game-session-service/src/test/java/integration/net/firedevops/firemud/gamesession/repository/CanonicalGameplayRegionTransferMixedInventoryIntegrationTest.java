@@ -257,11 +257,11 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
           .capacity(proof.sql)
           .authorize(
               proof.admission, template, account, issuer, proof.execution, transferDeadline());
-      // Only the real authorization above can FINAL. The extra envelopes deliberately reuse the
-      // fixture's original transition and model SQL dispatches that never reached Redis.
+      // Only the real authorization above can FINAL. Each additional dispatch has its own
+      // provisional origin in the same tenant and region, but never reached Redis.
       List<OriginalNewCapacityExecution> undelivered = new ArrayList<>();
       for (int index = 1; index < cohortSize; index++) {
-        undelivered.add(proof.newControlledExecution());
+        undelivered.add(proof.newIndependentControlledOriginExecution());
       }
       undelivered.forEach(proof::seedUndeliveredDispatch);
       UUID transferId;
@@ -448,7 +448,9 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
   @Test
   void refusesExecutionBeyondActualConfiguredEvidenceBoundWithoutChangingRetainedCustody()
       throws Exception {
-    try (var proof = new TransferSqlProof()) {
+    // Leave issuer partition space for one more origin after the evidence budget is full.
+    int maximumRecords = 96;
+    try (var proof = new TransferSqlProof(maximumRecords, maximumRecords * 1_048_576L)) {
       var limits =
           proof.sql.fetchSingle(
               "SELECT maximum_records, maximum_binding_bytes, maximum_retained_records"
@@ -462,10 +464,10 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
       assertThat(bound).isGreaterThan(CanonicalGameplayRegionOwnerTransferRepository.PAGE_SIZE);
       proof.seedUndeliveredDispatch(proof.execution);
       for (int index = 1; index < bound; index++) {
-        proof.seedUndeliveredDispatch(proof.newControlledExecution());
+        proof.seedUndeliveredDispatch(proof.newIndependentControlledOriginExecution());
       }
       String originalReceipts = proof.originalImage();
-      var overflow = proof.newControlledExecution();
+      var overflow = proof.newIndependentControlledOriginExecution();
       assertThatThrownBy(() -> proof.seedUndeliveredDispatch(overflow))
           .isInstanceOf(IllegalStateException.class)
           .hasMessage("Original NEW capacity evidence budget is unavailable");

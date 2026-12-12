@@ -10,6 +10,8 @@ import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -81,7 +83,7 @@ class AccountCapacityEvaluationRetentionInspectionPostgresIntegrationTest {
       var write = new TransactionTemplate(transactions);
       FreshTenantCreationEvidence tenant = bootstrapFreshTenant(dsl, write);
 
-      Instant priorAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
+      Instant priorAt = postgresNow(dsl).truncatedTo(ChronoUnit.MICROS);
       var prior =
           playerRequest(
               tenant.canonicalTenantId(),
@@ -134,8 +136,9 @@ class AccountCapacityEvaluationRetentionInspectionPostgresIntegrationTest {
                 tenant.canonicalTenantId());
           });
 
-      waitUntil(prior.evidence().expiresAt().plusMillis(100));
-      Instant nextAt = Instant.now().truncatedTo(ChronoUnit.SECONDS);
+      Instant nextAt =
+          awaitPostgresTime(dsl, prior.evidence().expiresAt())
+              .truncatedTo(ChronoUnit.SECONDS);
       var nextSeed =
           playerRequest(
               tenant.canonicalTenantId(),
@@ -181,7 +184,7 @@ class AccountCapacityEvaluationRetentionInspectionPostgresIntegrationTest {
 
       List<String> beforeObservation = rowImages(dsl);
       var owner = new AccountCapacityEvaluationRetentionInspectionOwner(dsl, transactions);
-      Instant policyObservedAt = Instant.now().minusSeconds(1);
+      Instant policyObservedAt = postgresNow(dsl).minusSeconds(1);
       var schedule =
           new AccountCapacityEvaluationRetentionPolicy.Schedule(
               "physical-fixture/v1",
@@ -211,6 +214,8 @@ class AccountCapacityEvaluationRetentionInspectionPostgresIntegrationTest {
       assertThat(observation.blockers().get(Blocker.RETAINED_RESERVATION_SCOPE).rows())
           .isEqualTo(2);
       assertThat(observation.candidates().rows()).isEqualTo(1);
+      assertThat(observation.candidates().oldestEvaluatedAt())
+          .contains(unrelated.evidence().evaluatedAt());
       assertThat(rowImages(dsl)).isEqualTo(beforeObservation);
     } finally {
       new JdbcTemplate(POSTGRES.dataSource()).execute("DROP SCHEMA " + schema + " CASCADE");
@@ -782,7 +787,14 @@ class AccountCapacityEvaluationRetentionInspectionPostgresIntegrationTest {
         .thenReturn(Optional.of(scope));
 
     return new AccountTenantCapacityOwner(
-        dsl, accounts, memberships, issuances, scopes, transactions, Clock.systemUTC(), "prod");
+        dsl,
+        accounts,
+        memberships,
+        issuances,
+        scopes,
+        transactions,
+        Clock.fixed(request.evidence().evaluatedAt(), ZoneOffset.UTC),
+        "prod");
   }
 
   @SuppressWarnings("unchecked")
@@ -835,9 +847,22 @@ class AccountCapacityEvaluationRetentionInspectionPostgresIntegrationTest {
         expiresAt.toString());
   }
 
-  private static void waitUntil(Instant deadline) throws InterruptedException {
-    long remainingMillis = Duration.between(Instant.now(), deadline).toMillis();
-    if (remainingMillis > 0) Thread.sleep(remainingMillis);
+  private static Instant postgresNow(DSLContext dsl) {
+    return dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
+  }
+
+  private static Instant awaitPostgresTime(DSLContext dsl, Instant target)
+      throws InterruptedException {
+    long started = System.nanoTime();
+    long waitLimit = Duration.ofSeconds(12).toNanos();
+    while (true) {
+      var observed = postgresNow(dsl);
+      if (!observed.isBefore(target)) return observed;
+      if (System.nanoTime() - started >= waitLimit) {
+        throw new AssertionError("PostgreSQL did not reach the fixture expiry: " + target);
+      }
+      Thread.sleep(50);
+    }
   }
 
   private static FreshTenantCreationEvidence source() {
