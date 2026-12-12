@@ -8,6 +8,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import de.mkammerer.argon2.Argon2Factory;
+import integration.net.firedevops.firemud.accountservice.repository.AccountPostgresIntegrationFixture;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -61,6 +62,7 @@ import org.jooq.SQLDialect;
 import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
 import org.mapstruct.factory.Mappers;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -77,6 +79,10 @@ import org.testcontainers.junit.jupiter.Testcontainers;
  */
 @Testcontainers(disabledWithoutDocker = true)
 class AccountRecentReauthenticationPostgresIntegrationTest {
+  @RegisterExtension
+  final AccountPostgresIntegrationFixture.ForkDatabaseCases databases =
+      new AccountPostgresIntegrationFixture.ForkDatabaseCases();
+
   @TempDir static Path keyRoot;
 
   @Container
@@ -2039,37 +2045,44 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
     throw new IllegalStateException("Concurrent consume did not wait on the exact evidence row");
   }
 
-  private static Context context() {
+  private Context context() {
     return context(true);
   }
 
-  private static Context context(boolean installApprovedPolicySources) {
+  private Context context(boolean installApprovedPolicySources) {
     return contextAtVersion(installApprovedPolicySources, MigrationVersion.LATEST);
   }
 
-  private static Context contextAtVersion(
+  private Context contextAtVersion(
       boolean installApprovedPolicySources, MigrationVersion migrationTarget) {
     return contextAtVersion(installApprovedPolicySources, migrationTarget, false);
   }
 
-  private static Context contextAtVersion(
+  private Context contextAtVersion(
       boolean installApprovedPolicySources,
       MigrationVersion migrationTarget,
       boolean spyPolicyResolver) {
-    String schema = "recent_reauth_" + UUID.randomUUID().toString().replace("-", "");
-    var source =
-        new DriverManagerDataSource(
-            postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
-    source.setSchema(schema);
-    Flyway.configure()
-        .dataSource(source)
-        .schemas(schema)
-        .defaultSchema(schema)
-        .placeholders(Map.of("serviceSchema", schema))
-        .locations("classpath:db/migration")
-        .target(migrationTarget)
-        .load()
-        .migrate();
+    String schema;
+    DriverManagerDataSource source;
+    if (MigrationVersion.LATEST.equals(migrationTarget)) {
+      schema = AccountPostgresIntegrationFixture.FORK_CURRENT_SCHEMA;
+      source = databases.checkout();
+    } else {
+      schema = "recent_reauth_" + UUID.randomUUID().toString().replace("-", "");
+      source =
+          new DriverManagerDataSource(
+              postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+      source.setSchema(schema);
+      Flyway.configure()
+          .dataSource(source)
+          .schemas(schema)
+          .defaultSchema(schema)
+          .placeholders(Map.of("serviceSchema", schema))
+          .locations("classpath:db/migration")
+          .target(migrationTarget)
+          .load()
+          .migrate();
+    }
     DSLContext dsl = DSL.using(new TransactionAwareDataSourceProxy(source), SQLDialect.POSTGRES);
     var manager = new DataSourceTransactionManager(source);
     var transaction = new TransactionTemplate(manager);
