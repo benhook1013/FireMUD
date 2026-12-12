@@ -335,8 +335,13 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
           } catch (CapacityRefusedException refusal) {
             if (refusal.code().supportsDurableDenial() && refusal.durableDenialId() != null) {
               if (origin != null) {
-                capacityExecution.retireQuotaDeniedOrigin(
-                    origin, new Refusal(refusal.code(), refusal.durableDenialId()), operation);
+                try {
+                  capacityExecution.retireQuotaDeniedOrigin(
+                      origin, new Refusal(refusal.code(), refusal.durableDenialId()), operation);
+                } catch (RuntimeException retirementFailure) {
+                  // Keep the authenticated Account outcome; uncertain local custody stays held.
+                  LOG.warn("Original NEW Account denial received; origin retirement unconfirmed");
+                }
                 throw refusal;
               }
               if (precharge) {

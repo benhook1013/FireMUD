@@ -385,14 +385,13 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     if (ordinal < 0)
       throw new ObservationUnavailableException("Origin transfer observation unavailable");
     requireAvailable(OwnerKind.ORIGIN_OWNER_TRANSFER);
-    long deadline = budget.absoluteDeadlineMillis();
-    CurrentContext before = loadOriginOwnerTransferCurrentContext(transferId, ordinal, deadline);
+    CurrentContext before = loadOriginOwnerTransferCurrentContext(transferId, ordinal, budget);
     budget.check();
     return observeCurrentContext(
         before,
         () -> {
           budget.check();
-          return loadOriginOwnerTransferCurrentContext(transferId, ordinal, deadline);
+          return loadOriginOwnerTransferCurrentContext(transferId, ordinal, budget);
         },
         budget);
   }
@@ -685,10 +684,12 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
   }
 
   private CurrentContext loadOriginOwnerTransferCurrentContext(
-      UUID transferId, long targetOrdinal, long deadline) {
+      UUID transferId,
+      long targetOrdinal,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     requireNoAmbientTransaction();
     CanonicalGameplayCapacityOriginTransferRepository.Context context =
-        originOwnerTransferSource.readCurrent(transferId, targetOrdinal, deadline);
+        originOwnerTransferSource.readCurrent(transferId, targetOrdinal, budget);
     if (context == null
         || !transferId.equals(context.transferId())
         || targetOrdinal != context.targetOrdinal()) {
@@ -696,7 +697,7 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     }
     CanonicalGameplayTenantGameplayTagRepository.Assignment assignment =
         originOwnerTransferSource.readAssignment(
-            context.transitionId(), tenantTagRepository, deadline);
+            context.transitionId(), tenantTagRepository, budget);
     if (assignment == null
         || !assignment.isBindingTransition()
         || !context.transitionId().equals(assignment.transitionId())

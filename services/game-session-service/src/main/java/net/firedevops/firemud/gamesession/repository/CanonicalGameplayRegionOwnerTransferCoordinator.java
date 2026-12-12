@@ -448,7 +448,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
               var actual = owner.transferOriginCustody(item, absoluteDeadline);
               var after = observeOrigin(item, budget);
               requireCurrentGrant.accept(budget);
-              origins.retainFence(item, actual, before, after, absoluteDeadline);
+              origins.retainFence(item, actual, before, after, budget);
             }
             originRound = origins.beginVerification(transferId);
             firstOrigins = origins.page(transferId, -1);
@@ -737,7 +737,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
         if (verificationRound == null) {
           origins.requireRetainedPhysical(item, actual, incarnationDigest);
         } else {
-          origins.retainVerification(item, verificationRound, actual, before, after, absoluteDeadline);
+          origins.retainVerification(item, verificationRound, actual, before, after, budget);
         }
         if (primaryAfter == null) primaryAfter = after;
       }
@@ -754,7 +754,7 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
     var value =
         originObservations.observeForOriginTransfer(item.transferId(), item.ordinal(), budget);
     if (!origins
-            .requireCurrent(item, budget.absoluteDeadlineMillis())
+            .requireCurrent(item, budget)
             .equals(value.originTransferContext())
         || value.ownerKind()
             != CanonicalGameplayProtectedIncarnationReceiver.OwnerKind.ORIGIN_OWNER_TRANSFER)

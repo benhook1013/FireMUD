@@ -19,9 +19,10 @@ public final class OriginalNewCapacityExecutionReadGrpcCodec {
   public record Selector(
       TenantCapacityAdmission.Request request, TenantCapacityAdmission.Result reservation) {
     public Selector {
-      request.requireCommittable();
+      OriginalNewCapacityExecution.requireOriginalNewRequest(request);
       reservation.requireBinding(request);
-      if (!(request.context() instanceof TenantCapacityAdmission.PlayerContext)) throw invalid();
+      if (reservation.state() != TenantCapacityAdmission.State.RESERVED
+          && reservation.state() != TenantCapacityAdmission.State.FINALIZED) throw invalid();
     }
   }
 
