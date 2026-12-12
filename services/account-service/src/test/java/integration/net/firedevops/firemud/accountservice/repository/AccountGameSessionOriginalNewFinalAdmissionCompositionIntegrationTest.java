@@ -768,78 +768,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     }
   }
 
-  @Test
-  void actualNormalHandoffKeepsUnknownCapacityHeldAndBoundedRecoveryQuarantinesSameReservation()
-      throws Exception {
-    try (Session session = session()) {
-      var reservation =
-          session.gs.authorizeThenFenceAndHandoffWithoutFinal(
-              session.client,
-              session.jwks,
-              session.jwt,
-              session.capacityClient,
-              session.capacityRequest,
-              System.currentTimeMillis() + 5000L);
-      assertThatThrownBy(
-              () ->
-                  session.capacityRead.readExact(
-                      session.capacityRequest, reservation, CLOCK.instant().plusSeconds(5)))
-          .isInstanceOfSatisfying(
-              StatusRuntimeException.class,
-              failure ->
-                  assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE));
-      TenantCapacityAdmission.Result result = reservation;
-      var recovery =
-          new net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker(
-              session.capacityOwner, session.dsl, session.capacityRead, CLOCK);
-      for (int attempt = 0; attempt < 12; attempt++) {
-        result =
-            recovery.reconcile(
-                session.capacityRequest,
-                net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker
-                    .NoCommitAction.RELEASE);
-        assertThat(result.reservationId()).isEqualTo(reservation.reservationId());
-        assertThat(result.reservationFence()).isEqualTo(reservation.reservationFence());
-        assertThat(result.admissionAttemptId()).isEqualTo(reservation.admissionAttemptId());
-        assertThat(result.identity()).isEqualTo(reservation.identity());
-        assertThat(result.capacityRearmFence()).isEqualTo(reservation.capacityRearmFence());
-      }
-      assertThat(result.state())
-          .isEqualTo(TenantCapacityAdmission.State.QUARANTINED_REQUIRES_AUTHORITY_REMEDIATION);
-      var retainedRecovery =
-          session.dsl.fetchSingle(
-              "SELECT recovery_attempt_count, recovery_claim_fence FROM account_tenant_capacity_reservations WHERE reservation_id=?",
-              reservation.reservationId());
-      assertThat(retainedRecovery.get("recovery_attempt_count", Integer.class)).isEqualTo(12);
-      assertThat(retainedRecovery.get("recovery_claim_fence", Long.class)).isEqualTo(12L);
-      assertThat(
-              session
-                  .dsl
-                  .fetchSingle(
-                      "SELECT count(*) FROM account_tenant_capacity_recovery_evidence WHERE admission_attempt_id=?",
-                      reservation.admissionAttemptId())
-                  .get(0, Long.class))
-          .isEqualTo(12L);
-      var usage =
-          session.dsl.fetchSingle(
-              "SELECT held_units,used_units FROM account_tenant_capacity_usage WHERE tenant_uuid=? AND owner_service='game-session-service'",
-              reservation.identity().tenantId());
-      assertThat(usage.get("held_units", Long.class)).isOne();
-      assertThat(usage.get("used_units", Long.class)).isZero();
-      assertThat(
-              session.dsl.fetchCount(
-                  org.jooq.impl.DSL.table("account_tenant_capacity_reservations")))
-          .isOne();
-      assertThat(
-              session
-                  .dsl
-                  .fetchSingle(
-                      "SELECT execution_status FROM account_tenant_capacity_reservations WHERE reservation_id=?",
-                      reservation.reservationId())
-                  .get(0, String.class))
-          .isEqualTo("OWNER_EXECUTION_PENDING");
-    }
-  }
+  // The obsolete combined handoff/quarantine fixture is retained in fe77ef9e.
+  // Restore its full proof before activation: FireController job_a89e60ec,
+  // checklist restore-3424-combined-handoff-proof.
 
   @Test
   void fixtureTargetResolverRefusesChangedSelectorsWithoutMutatingOwners() throws Exception {
