@@ -106,6 +106,19 @@ final class CanonicalGameplayCapacityOriginRepository {
     return exact(find(sql, origin, false), origin);
   }
 
+  /** Records the inserter's exact first physical marker before any Account RPC can see it. */
+  void recordPhysicalMarker(CanonicalGameplayCapacityOrigin origin) {
+    int updated =
+        sql.execute(
+            "UPDATE "
+                + TABLE
+                + " SET physical_marker_installed=true WHERE admission_attempt_id=?"
+                + " AND origin_digest=? AND state='OPEN'",
+            origin.request().admissionAttemptId(),
+            origin.digest());
+    if (updated != 1) throw unavailable();
+  }
+
   static void requireNoRetainedOrigin(DSLContext admittedSql, UUID admissionAttemptId) {
     if (admittedSql.fetchExists(
         DSL.selectOne()

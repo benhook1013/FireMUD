@@ -27,6 +27,8 @@ CREATE TABLE game_session_original_new_capacity_origin (
     recovery_observations INTEGER NOT NULL DEFAULT 0 CHECK (recovery_observations>=0),
     last_observation_deadline TIMESTAMPTZ,
     reservation_policy_applied BOOLEAN NOT NULL DEFAULT false,
+    -- Set only after the inserter's first physical INIT and exact readback, before any Account RPC.
+    physical_marker_installed BOOLEAN NOT NULL DEFAULT false,
     state TEXT NOT NULL CHECK (state IN ('OPEN','DISPATCH_CLAIMED','CLOSURE_CLAIMED','DENIED')),
     account_resolution_bytes BYTEA,
     account_resolution_digest TEXT,
@@ -80,6 +82,9 @@ CREATE INDEX gs_origin_transfer_pending_scope
 CREATE FUNCTION guard_gs_capacity_origin_custody() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_OP='DELETE' THEN RAISE EXCEPTION 'Capacity origin custody is retained' USING ERRCODE='23514'; END IF;
+    IF TG_OP='INSERT' AND NEW.physical_marker_installed THEN
+        RAISE EXCEPTION 'Origin physical marker evidence follows its first INIT' USING ERRCODE='23514';
+    END IF;
     IF TG_OP='INSERT' AND EXISTS (SELECT 1 FROM game_session_original_new_capacity_execution e
         WHERE e.admission_attempt_id=NEW.admission_attempt_id OR e.transition_id=NEW.transition_id) THEN
         RAISE EXCEPTION 'Historical execution cannot acquire fabricated pre-Account origin' USING ERRCODE='23514';
@@ -102,6 +107,9 @@ BEGIN
             OR (NEW.recovery_observations=OLD.recovery_observations AND NEW.last_observation_deadline IS DISTINCT FROM OLD.last_observation_deadline)
             OR (NEW.recovery_observations>OLD.recovery_observations AND (NEW.recovery_observations>NEW.recovery_max_observations OR NEW.last_observation_deadline IS NULL OR NEW.last_observation_deadline>NEW.recovery_deadline)) THEN
             RAISE EXCEPTION 'Origin observation budget cannot reset or replenish' USING ERRCODE='23514';
+        END IF;
+        IF OLD.physical_marker_installed AND NOT NEW.physical_marker_installed THEN
+            RAISE EXCEPTION 'Origin physical marker evidence cannot be withdrawn' USING ERRCODE='23514';
         END IF;
         IF NEW.state IS DISTINCT FROM OLD.state AND OLD.state<>'OPEN' THEN
             RAISE EXCEPTION 'Capacity origin claims cannot change or reopen' USING ERRCODE='23514';
@@ -346,6 +354,31 @@ VALUES ('game_session_original_new_capacity_origin','game_session_original_new_c
     'Retain the exact original pre-Account custody, immutable outcome and bounded observation budget. Missing evidence does not authorize release, rearm or admission.'),
     ('game_session_capacity_origin_transfer_item','game_session_capacity_origin_transfer_item','CONTROL','NOT_PAYLOAD','CONTROL_ONLY','OWNER_POLICY_RETAINED',
     'Retain the exact original origin bytes and protected successor custody. Do not reconstruct or discard the evidence during owner movement.');
+
+-- A charge whose origin custody has an installed physical marker travels with the owner
+-- transfer: the transfer captures, fences and promotes that origin, and COMPLETED requires it.
+-- An origin without that evidence could never be fenced, so its charge still blocks freeze.
+CREATE OR REPLACE FUNCTION gs_region_has_unsettled_capacity_charge(
+    p_tenant UUID, p_game UUID, p_region UUID)
+RETURNS BOOLEAN LANGUAGE sql VOLATILE AS $$
+    SELECT EXISTS (
+        SELECT 1 FROM game_session_capacity_evidence_charge c
+        JOIN game_session_canonical_binding_region_bridge_obligation b ON b.transition_id=c.admission_id
+        WHERE b.tenant_id=p_tenant AND b.game_instance_id=p_game AND b.region_id=p_region
+          AND c.account_denial_id IS NULL
+          AND NOT COALESCE(c.account_send_state='RELEASED_UNSENT'
+              AND (c.account_unsent_released_at >= c.account_send_evidence_expires_at
+                  OR c.account_send_skipped_at IS NOT NULL
+                  OR c.account_send_expiry_confirmed_at IS NOT NULL), false)
+          AND NOT EXISTS (
+            SELECT 1 FROM game_session_original_new_capacity_execution e
+            WHERE e.admission_attempt_id=c.admission_attempt_id)
+          AND NOT EXISTS (
+            SELECT 1 FROM game_session_original_new_capacity_origin o
+            WHERE o.admission_attempt_id=c.admission_attempt_id
+              AND o.tenant_id=p_tenant AND o.game_instance_id=p_game AND o.region_id=p_region
+              AND o.physical_marker_installed));
+$$;
 
 -- Include the origin receiver's immutable evidence in the same tenant history envelope.
 CREATE OR REPLACE FUNCTION count_gs_region_transfer_pending_origins(

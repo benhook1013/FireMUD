@@ -170,6 +170,8 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
         originRedis()
             .readExact(origin, retained.ownerId(), retained.ownerFence(), retained.state());
       }
+      // Only proven physical custody may later travel with an owner transfer.
+      repository.recordPhysicalMarker(origin);
     } else if (retained.state() == CanonicalGameplayCapacityOrigin.State.DISPATCH_CLAIMED) {
       requireResumableOriginReplay(source, origin, retained);
     } else if (retained.state() != CanonicalGameplayCapacityOrigin.State.DENIED) {
