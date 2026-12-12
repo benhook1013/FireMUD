@@ -6,6 +6,24 @@
       "partition_count": 4,
       "tasks": {
         "integrationTest": {
+          "fork_weight_source": "FireMUD Actions run 48928704852 attempt 1",
+          "fork_weight_overrides_seconds": {
+            "integration.net.firedevops.firemud.accountservice.repository.AccountCanonicalJoinScopePersistenceIntegrationTest": 65.2,
+            "integration.net.firedevops.firemud.accountservice.repository.AccountFirstInvoiceCheckoutCustodyPostgresIntegrationTest": 64.7,
+            "integration.net.firedevops.firemud.accountservice.repository.AccountStartSessionActivationProtectionPostgresIntegrationTest": 68.0,
+            "net.firedevops.firemud.accountservice.repository.AccountGameSessionDefinitiveAbortCompositionIntegrationTest": 299.2,
+            "net.firedevops.firemud.accountservice.repository.AccountGameSessionNeverAdmittedAbortCompositionIntegrationTest": 511.3,
+            "net.firedevops.firemud.accountservice.repository.AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest": 524.1,
+            "net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest": 261.9,
+            "net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionDispatchPostgresIntegrationTest": 253.3,
+            "net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecyclePostgresIntegrationTest": 590.6,
+            "net.firedevops.firemud.accountservice.repository.AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest": 156.4,
+            "net.firedevops.firemud.accountservice.service.AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest": 112.0,
+            "net.firedevops.firemud.accountservice.service.session.AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest": 70.0,
+            "net.firedevops.firemud.accountservice.service.session.AccountOriginalDraftOrderPostgresIntegrationTest": 143.4,
+            "net.firedevops.firemud.accountservice.service.session.AccountPublicationAuthorizationMtlsPostgresIntegrationTest": 90.4,
+            "net.firedevops.firemud.accountservice.service.session.AccountTenantCreationCompletionPostgresIntegrationTest": 137.9
+          },
           "classes": {
             "integration.net.firedevops.firemud.accountservice.AccountLoggingTestClasspathIntegrationTest": {
               "partition": 2,

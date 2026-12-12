@@ -200,6 +200,20 @@ tasks.named<Test>("integrationTest") {
     if (System.getProperty("os.name").lowercase().startsWith("linux")) {
         maxParallelForks = minOf(2, gradle.startParameter.maxWorkerCount)
     }
+    if (maxParallelForks == 2 && providers.gradleProperty("slowServiceCiPartitionModule").orNull == "account-service") {
+        val partition = providers.gradleProperty("slowServiceCiPartition").get()
+        val partitionPath = "slow-service-ci-partition/account-service/partition-$partition"
+        val scanDirectory = layout.buildDirectory.dir("$partitionPath-integration-scan").get().asFile
+        val forkOrder = layout.buildDirectory.file("$partitionPath/integrationTest-fork-order.txt").get().asFile
+        val scanRoots = scanDirectory.listFiles()?.filter { it.isDirectory }?.sortedBy { it.name }
+        require(forkOrder.isFile && !scanRoots.isNullOrEmpty()) {
+            "Account CI integration fork scan is missing for partition $partition"
+        }
+        // Gradle 9.9.2 visits these roots in order and dispatches matching classes round-robin.
+        // Leave the test runtime classpath and normal report and JaCoCo outputs on this same task.
+        testClassesDirs = files(scanRoots)
+        inputs.file(forkOrder).withPathSensitivity(PathSensitivity.NONE)
+    }
     // Composition fixtures load Game Session and Common Saga migrations directly from the filesystem.
     inputs.dir(project(":game-session-service").file("src/main/resources/db/migration"))
         .withPathSensitivity(PathSensitivity.RELATIVE)

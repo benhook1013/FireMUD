@@ -300,6 +300,49 @@ def write_compiled_class(directory, class_name, access_flags):
 
 
 class SlowServiceCiPartitionTests(unittest.TestCase):
+    def test_account_fork_order_uses_overrides_without_changing_shard_membership(self):
+        selected = ["AlphaTest", "HeavyTest", "OtherHeavyTest", "SmallTest", "UnmeasuredTest"]
+        history = {
+            "classes": {
+                "AlphaTest": {"weight_seconds": 7},
+                "HeavyTest": {"weight_seconds": 1},
+                "OtherHeavyTest": {"weight_seconds": 90},
+                "SmallTest": {"weight_seconds": 3},
+            },
+            "fork_weight_overrides_seconds": {"HeavyTest": 100},
+            "unknown_class_estimated_weight_seconds": 4,
+        }
+        order = PARTITION.account_integration_fork_order(selected, history)
+        self.assertEqual(order, [
+            "HeavyTest", "OtherHeavyTest", "UnmeasuredTest", "AlphaTest", "SmallTest"
+        ])
+        self.assertCountEqual(order, selected)
+
+    def test_account_scan_roots_keep_selected_outer_and_nested_classes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            classes = root / "compiled"
+            classes.mkdir()
+            for filename in ("HeavyTest.class", "HeavyTest$Nested.class", "LightTest.class",
+                             "Fixture.class", "OtherPartitionTest.class"):
+                (classes / filename).write_bytes(filename.encode())
+            shard = root / "partition-2"
+            shard.mkdir()
+            plan = {
+                "selected_classes": ["Fixture", "LightTest", "HeavyTest"],
+                "expected_test_classes": ["HeavyTest", "LightTest", "OtherPartitionTest"],
+            }
+            history = {"fork_weight_overrides_seconds": {"HeavyTest": 100}}
+            PARTITION.write_account_integration_scan_roots(shard, plan, [classes], history)
+            scan = root / "partition-2-integration-scan"
+            self.assertEqual(
+                sorted(str(p.relative_to(scan)) for p in scan.rglob("*.class")),
+                ["000000/HeavyTest.class", "000001/LightTest.class",
+                 "000002/Fixture.class", "000002/HeavyTest$Nested.class"],
+            )
+            self.assertEqual((shard / "integrationTest-fork-order.txt").read_text(),
+                             "HeavyTest\nLightTest\n")
+
     def test_world_all_tasks_compiled_nested_groups_and_new_classes_are_complete(self):
         module = "world-management-service"
         historical = PARTITION.load_historical_plan(module)
