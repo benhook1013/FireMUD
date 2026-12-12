@@ -290,7 +290,11 @@ final class CanonicalGameplayCapacityOriginTransferRepository {
 
   CanonicalGameplayTenantGameplayTagRepository.Assignment readAssignment(
       UUID transitionId, CanonicalGameplayTenantGameplayTagRepository tags, long deadline) {
-    return transfers.readAssignment(transitionId, tags, deadline);
+    return transfers.within(
+        deadline,
+        budget ->
+            tags.withCapacityExecutionDsl(transfers.sql())
+                .readAssignmentForRetainedCapacityExecution(transitionId));
   }
 
   void retainFence(
