@@ -888,7 +888,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   }
 
   @Test
-  void historicalFinalReceiptSettlesTheSameHoldAfterPhysicalFinalLosesOriginalSqlCommit()
+  void historicalFinalReceiptSettlesTheSameHoldAfterPhysicalFinalAndPreCommitSqlFailure()
       throws Exception {
     try (Session session = session()) {
       byte[] candidate = session.gs.physicalSession();

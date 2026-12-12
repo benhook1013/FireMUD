@@ -273,8 +273,20 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
         denied
             ? CanonicalGameplayCapacityOrigin.State.DENIED
             : CanonicalGameplayCapacityOrigin.State.CLOSURE_CLAIMED;
+    if (permit == null) throw unavailable();
+    var permitDeadline = budget.deadline().withWallLimit(clock, permit.deadline().toEpochMilli());
+    var claimDeadline =
+        permitDeadline.withWallLimit(
+            clock, resolution.continuationPolicy().deadline().toEpochMilli());
+    var claimedOrigin = new AtomicBoolean();
     var retained =
-        sql()
+        budget
+            .sqlWithCommitGuard(
+                dsl,
+                () -> {
+                  if (claimedOrigin.get() && claimDeadline.isExpiredIncludingWallCutoff(clock))
+                    throw unavailable();
+                })
             .transactionResult(configuration -> {
               var tx = DSL.using(configuration);
               tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
@@ -283,6 +295,13 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
               if (resolution.status()
                   == net.firedevops.firemud.common.account.capacity.AccountCapacityOriginResolution
                       .Status.UNKNOWN) return null;
+              // The observation helper has acquired the custody locks. Retain any
+              // policy-only adoption without starting an out-of-window claim.
+              var lockedOrigin = new CanonicalGameplayCapacityOriginRepository(tx).read(origin);
+              if (lockedOrigin.state() != target) {
+                if (claimDeadline.isExpiredIncludingWallCutoff(clock)) return null;
+                claimedOrigin.set(true);
+              }
               var claimed =
                   CanonicalGameplayCapacityOriginRepository.claimInTransaction(
                       tx, origin, before.ownerId(), before.ownerFence(), target, resolution);
@@ -298,6 +317,13 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
                 CanonicalGameplayCapacityEvidenceBudget.requireCharge(
                     tx, execution, origin.tenantGameplayTag());
                 Record existing = find(tx, execution);
+                if (existing == null) {
+                  if (claimDeadline.isExpiredIncludingWallCutoff(clock)) {
+                    if (claimedOrigin.get()) throw unavailable();
+                    return null;
+                  }
+                  claimedOrigin.set(true);
+                }
                 if (existing != null) {
                   exact(existing, execution);
                   if (!"CLOSURE_CLAIMED".equals(existing.get("status", String.class))
@@ -306,7 +332,8 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
                 } else if (tx.execute(
                         "INSERT INTO "
                             + TABLE
-                            + " (tenant_id,request_id,admission_id,admission_attempt_id,transition_id,capacity_rearm_fence,reservation_id,reservation_fence,mutation_digest,execution_digest,canonical_execution,selected_owner_id,selected_owner_fence,tenant_gameplay_tag,status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'CLOSURE_CLAIMED')",
+                            + " (tenant_id,request_id,admission_id,admission_attempt_id,transition_id,capacity_rearm_fence,reservation_id,reservation_fence,mutation_digest,execution_digest,canonical_execution,selected_owner_id,selected_owner_fence,tenant_gameplay_tag,status)"
+                            + " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'CLOSURE_CLAIMED')",
                         resolution.request().identity().tenantId(),
                         resolution.request().identity().requestId(),
                         resolution.request().identity().admissionId(),

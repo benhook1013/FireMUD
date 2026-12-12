@@ -169,23 +169,37 @@ class AccountCapacityEvaluationRetentionInspectionOwnerTest {
   void historyAbovePerScopeBoundFailsClosedWithoutReadingPayloads() {
     DSLContext dsl = mock(DSLContext.class);
     metadata(dsl);
-    TenantCapacityAdmission.Request request = CapacityAdmissionTestFixture.playerRequest();
+    UUID tenantId = UUID.randomUUID();
     Result<Record> samples = result();
     when(samples.size()).thenReturn(1);
-    doReturn(sample("sha256:" + "c".repeat(64), true, false, NOW.minusSeconds(10 * 86400L)))
+    doReturn(
+            sample(
+                "sha256:" + "c".repeat(64), tenantId, true, false, NOW.minusSeconds(10 * 86400L)))
         .when(samples)
         .get(0);
     Result<Record> reservations = result();
-    when(reservations.size()).thenReturn(1);
-    when(reservations.iterator()).thenAnswer(ignored -> List.of(reservations.get(0)).iterator());
-    doReturn(reservation(request)).when(reservations).get(0);
+    when(reservations.size()).thenReturn(2);
+    when(reservations.iterator())
+        .thenAnswer(ignored -> List.of(reservations.get(0), reservations.get(1)).iterator());
     Result<Record> historyKeys = result();
     when(historyKeys.size()).thenReturn(9);
     when(historyKeys.iterator())
         .thenAnswer(ignored ->
             java.util.stream.IntStream.range(0, 9).mapToObj(historyKeys::get).iterator());
-    for (int index = 0; index < 9; index++) {
-      doReturn(historyKey(request, UUID.randomUUID())).when(historyKeys).get(index);
+    // Both reservation histories are complete on their own; only their combined scope is over cap.
+    int historyIndex = 0;
+    int[] priorAttempts = {5, 4};
+    for (int index = 0; index < priorAttempts.length; index++) {
+      UUID requestId = UUID.randomUUID();
+      UUID admissionId = UUID.randomUUID();
+      Record current = reservation(tenantId, requestId, admissionId);
+      when(current.get("capacity_rearm_fence", Long.class)).thenReturn(priorAttempts[index] + 1L);
+      doReturn(current).when(reservations).get(index);
+      for (long fence = 1; fence <= priorAttempts[index]; fence++) {
+        Record history = historyKey(tenantId, requestId, admissionId, UUID.randomUUID());
+        when(history.get("capacity_rearm_fence", Long.class)).thenReturn(fence);
+        doReturn(history).when(historyKeys).get(historyIndex++);
+      }
     }
     when(dsl.fetch(anyString(), any(Object[].class)))
         .thenAnswer(invocation -> {
