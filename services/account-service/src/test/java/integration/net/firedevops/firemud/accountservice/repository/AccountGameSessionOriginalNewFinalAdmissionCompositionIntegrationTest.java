@@ -366,7 +366,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       session.enableOriginReceiving();
       session.gs.prepareReceivingOrigin(session.capacityRequest);
       var permit = session.beginOriginObservation(CLOCK);
-      var reservation = session.capacityOwner.commit(session.capacityRequest, GS);
+      var reservation =
+          session.gs.commitWithReceivingOrigin(session.capacityClient, session.capacityRequest);
       var resolution = session.capacityOwner.resolveOrigin(session.capacityRequest, GS, false);
       assertThat(resolution.reservation()).isEqualTo(reservation);
       session.deliverOriginResolution(resolution, permit, CLOCK);
@@ -633,7 +634,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   void originOnlyCompletedHandoffRecoversWithTheSameLivePrivateGrant() throws Exception {
     try (Session session = session()) {
       session.enableOriginReceiving();
-      session.gs.prepareReceivingOrigin(session.capacityRequest);
+      session.gs.prepareReceivingOriginOnly(session.capacityRequest);
       var before = session.gs.originBudgetImage();
       session.gs.handoffReceivingOriginAfterLostConfirmation();
       var after = session.gs.originBudgetImage();
@@ -814,7 +815,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       String durable = session.durableImage();
       byte[] physical = session.gs.physicalSession();
       session.restartAccount();
+      int commitsBeforeReplay = session.capacityCommitRpcCalls.get();
       assertThat(session.complete()).isEqualTo(first);
+      assertThat(session.capacityCommitRpcCalls).hasValue(commitsBeforeReplay);
       int confirmedReads = session.gs.finalReadCalls();
       session.gs.useOrdinaryFinalAdmission();
       assertThatThrownBy(session::complete)
