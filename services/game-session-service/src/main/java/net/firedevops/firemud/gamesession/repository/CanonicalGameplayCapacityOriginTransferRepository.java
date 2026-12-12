@@ -6,7 +6,9 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.jooq.impl.DSL;
@@ -561,9 +563,14 @@ final class CanonicalGameplayCapacityOriginTransferRepository {
   }
 
   static CanonicalGameplayCapacityOrigin decodeOrigin(Record row) {
-    var request =
-        CanonicalGameplayRegionOwnerTransferRepository.decodeRequest(
-            row.get("canonical_request", byte[].class), row.get("mutation_digest", String.class));
+    Request request;
+    try {
+      request =
+          CapacityAdmissionDigest.decodeCommittable(
+              row.get("canonical_request", byte[].class), row.get("mutation_digest", String.class));
+    } catch (IllegalArgumentException invalidRetainedRequest) {
+      throw held();
+    }
     var candidate =
         CanonicalGameplayOriginalNewCandidate.parseCanonical(
             row.get("canonical_candidate", byte[].class));

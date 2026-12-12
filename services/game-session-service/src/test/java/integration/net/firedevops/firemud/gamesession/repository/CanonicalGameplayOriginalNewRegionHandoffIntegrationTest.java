@@ -1329,7 +1329,7 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void frozenTransferResumesExactTerminalOriginalThatCommittedBeforeCapture(
-      boolean commitAfterCensusSelection) throws Exception {
+      boolean attemptCommitBehindCensusLock) throws Exception {
     repairAccountMember();
     bridge();
     var source = inventory.readOriginalNewFinalAdmissionSource(decision);
@@ -1360,7 +1360,7 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
               deadline(), ignored -> repository.begin(original.source, original.status));
       assertThat(transferId).isNotNull();
       finalSessionSha256 = readback.finalSessionSha256();
-      if (commitAfterCensusSelection) {
+      if (attemptCommitBehindCensusLock) {
         var inserted = new AtomicBoolean();
         var beforeInsert =
             new DefaultExecuteListener() {
@@ -1370,12 +1370,12 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
                 if (sql != null
                     && sql.startsWith("INSERT INTO game_session_region_owner_transfer_item ")
                     && inserted.compareAndSet(false, true)) {
-                  // Census selection has finished; the insert has not locked the execution yet.
+                  // Capture already holds the inventory revision lock while inserting items.
                   fixture
                       .dsl()
                       .transaction(configuration -> {
                         var finalSql = DSL.using(configuration);
-                        // Fail promptly if the two transactions ever start sharing a lock.
+                        // Bound the independent transaction while capture holds the lock.
                         finalSql.execute("SET LOCAL lock_timeout = '1s'");
                         new CanonicalGameplayBindingInventoryRepository(finalSql)
                             .commitOriginalNewFinalAdmission(readback);
@@ -1392,10 +1392,8 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
             .isInstanceOfSatisfying(
                 DataAccessException.class,
                 failure -> {
-                  assertThat(failure.sqlState()).isEqualTo("23514");
-                  assertThat(failure)
-                      .hasMessageContaining(
-                          "Transfer item differs from unresolved original region execution");
+                  assertThat(failure.sqlState()).isEqualTo("55P03");
+                  assertThat(failure).hasMessageContaining("lock timeout");
                 });
         assertThat(inserted).isTrue();
         assertThat(
@@ -1406,9 +1404,16 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
                         transferId)
                     .get(0, String.class))
             .isEqualTo("FROZEN");
-      } else {
-        inventory.commitOriginalNewFinalAdmission(readback);
+        assertThat(
+                fixture
+                    .dsl()
+                    .fetchSingle(
+                        "SELECT count(*) FROM game_session_region_owner_transfer_item WHERE transfer_id=?",
+                        transferId)
+                    .get(0, long.class))
+            .isZero();
       }
+      inventory.commitOriginalNewFinalAdmission(readback);
     }
     var captured = repository.within(deadline(), ignored -> repository.capture(transferId));
     assertThat(captured).isEmpty();

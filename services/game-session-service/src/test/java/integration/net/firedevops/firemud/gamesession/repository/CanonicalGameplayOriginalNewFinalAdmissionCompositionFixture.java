@@ -25,6 +25,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
@@ -61,6 +62,7 @@ import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationR
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
+import org.jooq.impl.DefaultExecuteListener;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
@@ -868,6 +870,32 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       AccountPublicJwksCache jwks,
       net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
       Clock coordinatorClock) {
+    return coordinator(binding.dsl(), account, jwks, capacityClient, coordinatorClock);
+  }
+
+  private Receipt complete(
+      DSLContext inventoryDsl,
+      AccountGameplayAdmissionLeaseClient account,
+      AccountPublicJwksCache jwks,
+      String originalLoginJwt,
+      long deadline,
+      net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
+      net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request
+          capacityRequest) {
+    var result = coordinator(inventoryDsl, account, jwks, capacityClient, CLOCK)
+        .completeOriginalNew(
+            decision, originalLoginJwt, regionInstallation, 120_000L, deadline, capacityRequest);
+    return new Receipt(
+        result.transitionId(), result.admissionAtMillis(), result.continuityExpiresAtMillis(),
+        result.canonicalSessionDurationMillis(), result.finalSessionSha256());
+  }
+
+  private CanonicalGameplayOriginalNewFinalAdmissionCoordinator coordinator(
+      DSLContext inventoryDsl,
+      AccountGameplayAdmissionLeaseClient account,
+      AccountPublicJwksCache jwks,
+      net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
+      Clock coordinatorClock) {
     // Recreate the coordinator and its SQL/INITIAL/issuer/final owners on every invocation.
     var issuerSource = binding.currentIssuerSource();
     var issuer =
@@ -878,7 +906,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
                 binding.dsl(), tags, issuerSource),
             issuerSource);
     return new CanonicalGameplayOriginalNewFinalAdmissionCoordinator(
-        new CanonicalGameplayBindingInventoryRepository(binding.dsl()),
+        new CanonicalGameplayBindingInventoryRepository(inventoryDsl),
         account,
         initialOwner(),
         issuer,
@@ -891,6 +919,63 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         new CanonicalGameplayOriginalNewCapacityExecutionOwner(
             binding.dsl(), coordination, scripts, CLOCK, tags),
         originReceivingEnabled);
+  }
+
+  public void completeWithLostOriginalAdmissionCommit(
+      AccountGameplayAdmissionLeaseClient account,
+      AccountPublicJwksCache jwks,
+      String originalLoginJwt,
+      long deadline,
+      net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
+      net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request
+          capacityRequest) {
+    var injected = new AtomicBoolean();
+    DSLContext faultDsl =
+        DSL.using(
+            binding
+                .dsl()
+                .configuration()
+                .deriveAppending(
+                    new DefaultExecuteListener() {
+                      @Override
+                      public void executeEnd(org.jooq.ExecuteContext context) {
+                        String query = context.sql();
+                        if (query != null
+                            && query
+                                .toLowerCase(java.util.Locale.ROOT)
+                                .replaceAll("\\s+", " ")
+                                .contains(
+                                    "update game_session_canonical_binding_transition set status = 'committed'")) {
+                          if (!injected.compareAndSet(false, true)) return;
+                          throw new IllegalStateException(
+                              "Controlled loss of original admission SQL commit reply");
+                        }
+                      }
+                    }));
+    complete(faultDsl, account, jwks, originalLoginJwt, deadline, capacityClient, capacityRequest);
+    throw new IllegalStateException(
+        injected.get()
+            ? "Controlled loss of original admission SQL commit reply"
+            : "Original admission SQL commit fault was not reached");
+  }
+
+  /** Performs the real Account fence acquisition, retaining any exact physical pre-intent FINAL. */
+  public UUID acquireAccountFenceAndCaptureFinal(
+      net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request request,
+      net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Result reservation,
+      long deadline) {
+    if (!(request.context()
+        instanceof
+        net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.PlayerContext
+            player))
+      throw new IllegalArgumentException("Original NEW player capacity request is required");
+    var owner =
+        new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+            binding.dsl(), coordination, scripts, CLOCK, tags);
+    return new CanonicalGameplayAccountAdmissionBarrierRepository(binding.dsl(), CLOCK)
+        .beginFenceIntentWithFinalObservation(
+            player.accountId(), UUID.randomUUID(), owner, request, reservation, deadline)
+        .operationId();
   }
 
   /** Compose the origin recovery scripts for the controlled receiver. */
@@ -977,7 +1062,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         binding
             .dsl()
             .fetchSingle(
-                "SELECT recovery_deadline,recovery_max_observations,recovery_observations,last_observation_deadline,reservation_policy_applied,custody_owner_id,custody_owner_fence,state FROM game_session_original_new_capacity_origin");
+                "SELECT recovery_deadline,recovery_max_observations,recovery_observations,last_observation_deadline,last_observation_custody_fence,reservation_policy_applied,custody_owner_id,custody_owner_fence,state FROM game_session_original_new_capacity_origin");
     return new java.util.LinkedHashMap<>(row.intoMap());
   }
 
@@ -987,11 +1072,22 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
             .dsl()
             .fetchSingle(
                 "SELECT tenant_gameplay_tag,admission_attempt_id FROM game_session_original_new_capacity_origin");
-    String key =
+    return redisHashImage(
         "session:game:capacity-origin:{"
             + row.get("tenant_gameplay_tag", String.class)
             + "}:"
-            + row.get("admission_attempt_id", java.util.UUID.class);
+            + row.get("admission_attempt_id", UUID.class));
+  }
+
+  public java.util.Map<String, String> capacityExecutionPhysicalImage(UUID attemptId) {
+    return redisHashImage(
+        "session:game:capacity-execution:{"
+            + tags.assignmentForTransition(decisionId()).tenantGameplayTag()
+            + "}:"
+            + attemptId);
+  }
+
+  private java.util.Map<String, String> redisHashImage(String key) {
     var result = new java.util.LinkedHashMap<String, String>();
     administration
         .sync()
@@ -1322,6 +1418,32 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
   }
 
   /** Exact owner tokens for this isolated fixture's region lease keys, excluding renewal TTL. */
+  public java.util.Map<String, String> accountAdmissionFenceImage() {
+    var result = new java.util.TreeMap<String, String>();
+    for (String table :
+        java.util.List.of(
+            "game_session_canonical_account_coverage_control",
+            "game_session_canonical_account_admission_fence_intent",
+            "game_session_canonical_account_admission_fence_intent_cohort_row",
+            "game_session_canonical_account_admission_fence_intent_barrier_target",
+            "game_session_account_fence_final_observation")) {
+      String rows =
+          binding
+              .dsl()
+              .fetch(
+                  "SELECT (to_jsonb(t) || jsonb_build_object('_xmin', t.xmin::text))::text AS image FROM "
+                      + table
+                      + " t ORDER BY 1")
+              .getValues("image", String.class)
+              .toString();
+      result.put(
+          "sql:" + table,
+          net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution.sha256(
+              rows.getBytes(StandardCharsets.UTF_8)));
+    }
+    return java.util.Map.copyOf(result);
+  }
+
   public java.util.Map<String, String> capacityLeaseOwnerImage() {
     var result = new java.util.TreeMap<String, String>();
     var commands = administration.sync();
