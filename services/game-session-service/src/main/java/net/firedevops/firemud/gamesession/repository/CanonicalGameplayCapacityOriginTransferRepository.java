@@ -307,14 +307,17 @@ final class CanonicalGameplayCapacityOriginTransferRepository {
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     requireObservation(item, before, after, budget);
     byte[] readback = exactReadback(item, actual);
+    var freshness =
+        transfers.limitToObservation(transfers.limitToObservation(budget.deadline(), before), after);
     transfers
-        .sql()
+        .sqlWithObservationCommitGuard(freshness)
         .transaction(
             configuration -> {
               var tx = DSL.using(configuration);
               Record transfer =
                   CanonicalGameplayRegionOwnerTransferRepository.current(
                       tx, item.transferId(), true);
+              transfers.requireLiveObservation(freshness);
               String incarnation = transfer.get("incarnation_digest", String.class);
               if (incarnation != null && !incarnation.equals(after.incarnationDigest()))
                 throw held();
@@ -375,14 +378,17 @@ final class CanonicalGameplayCapacityOriginTransferRepository {
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     requireObservation(item, before, after, budget);
     byte[] readback = exactReadback(item, actual);
+    var freshness =
+        transfers.limitToObservation(transfers.limitToObservation(budget.deadline(), before), after);
     transfers
-        .sql()
+        .sqlWithObservationCommitGuard(freshness)
         .transaction(
             configuration -> {
               var tx = DSL.using(configuration);
               Record transfer =
                   CanonicalGameplayRegionOwnerTransferRepository.current(
                       tx, item.transferId(), true);
+              transfers.requireLiveObservation(freshness);
               if (!round.equals(transfer.get("origin_verification_round", UUID.class))
                   || !after
                       .incarnationDigest()

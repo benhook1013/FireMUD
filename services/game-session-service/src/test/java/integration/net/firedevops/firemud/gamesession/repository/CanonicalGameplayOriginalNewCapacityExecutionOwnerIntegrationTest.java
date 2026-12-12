@@ -1630,12 +1630,32 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     assertThat(physicalImage()).isEqualTo(physicalBefore);
   }
 
+  private void retainExactOriginSendWitness(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      CanonicalGameplayCapacityOrigin origin) {
+    var claim =
+        capacityOwner()
+            .authorizeAccountSendOwned(
+                source,
+                origin.request(),
+                new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
+                    origin.selectedOwnerId(), origin.selectedOwnerFence()),
+                OperationDeadline.start(CLOCK, deadline()),
+                origin);
+    assertThat(claim.disposition())
+        .isEqualTo(
+            net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition
+                .AUTHORIZE_NEW);
+    claim.finish().accept(true);
+  }
+
   @Test
   void acknowledgedOriginInstallResumesExactFinalWithoutRedisInstallReplay() throws Exception {
     repairAccountMember();
     bridge(false);
     var source = inventory.readOriginalNewFinalAdmissionSource(decision);
     var origin = prepareControlledOrigin(source);
+    retainExactOriginSendWitness(source, origin);
     var account = controlledAccountOpen();
     var issuer = issuerOpen();
     try (var credential =
@@ -1740,6 +1760,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     bridge(false);
     var source = inventory.readOriginalNewFinalAdmissionSource(decision);
     var origin = prepareControlledOrigin(source);
+    retainExactOriginSendWitness(source, origin);
     var assignment = tags.assignmentForTransition(fixture.transitionId());
     Clock skewedClock = Clock.offset(CLOCK, Duration.ofSeconds(-10));
     var account = controlledAccountOpen(skewedClock);
