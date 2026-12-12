@@ -27,7 +27,8 @@ public final class PreV1GateWaivers {
           activeProfiles.length == 0 ? environment.getDefaultProfiles() : activeProfiles;
       if (Arrays.stream(effectiveProfiles).anyMatch("prod"::equalsIgnoreCase)) {
         throw new IllegalStateException(
-            PROPERTY + " must not be enabled under the prod profile; clear the pre-v1 gate waivers");
+            PROPERTY
+                + " must not be enabled under the prod profile; clear the pre-v1 gate waivers");
       }
     }
     return enabled ? new PreV1GateWaivers(true) : DISABLED;
