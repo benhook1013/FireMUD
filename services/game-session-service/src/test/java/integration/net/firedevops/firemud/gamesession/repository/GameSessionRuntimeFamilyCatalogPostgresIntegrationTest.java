@@ -1128,9 +1128,16 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "SELECT catalog_bytes,catalog_digest,xmin::text FROM "
                   + EPOCHS
                   + " WHERE catalog_epoch=9");
-      assertThat(retainedEpoch.intoArray())
-          .usingRecursiveComparison()
-          .isEqualTo(epochNine.intoArray());
+      byte[] originalBytes = epochNine.get(0, byte[].class);
+      byte[] retainedBytes = retainedEpoch.get(0, byte[].class);
+      assertThat(java.util.Arrays.equals(retainedBytes, originalBytes))
+          .as(
+              "epoch 9 catalog bytes remain identical (original length %d, retained length %d)",
+              originalBytes == null ? -1 : originalBytes.length,
+              retainedBytes == null ? -1 : retainedBytes.length)
+          .isTrue();
+      assertThat(retainedEpoch.get(1)).as("epoch 9 catalog digest").isEqualTo(epochNine.get(1));
+      assertThat(retainedEpoch.get(2)).as("epoch 9 row xmin").isEqualTo(epochNine.get(2));
       assertThat(f.evidence(prior.request())).isEqualTo(priorEvidence);
 
       var current = f.owner().capture(request());
