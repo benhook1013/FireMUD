@@ -261,6 +261,9 @@ tasks.named<Test>("integrationTest") {
     if (System.getProperty("os.name").lowercase().startsWith("linux")) {
         maxParallelForks = minOf(2, gradle.startParameter.maxWorkerCount)
     }
+    // Each fork runs a whole shard's suites in one JVM. The 512m default ran out on CI
+    // (Validation run 48971346062), and two 1g forks fit the 16 GB hosted runner.
+    maxHeapSize = "1g"
 }
 
 val migrationDriverMainClass =
