@@ -54,6 +54,10 @@ split_markers = [step for step in ci['jobs']['validation-gate']['steps']
                  if step.get('name') == 'Declare dev tool contract split']
 if split_markers != [{'name': 'Declare dev tool contract split', 'run': ':'}]:
     raise SystemExit('Split contract inventory must retain its unconditional native source marker')
+helm_markers = [step for step in ci['jobs']['validation-gate']['steps']
+                if step.get('name') == 'Declare combined Helm validation']
+if helm_markers != [{'name': 'Declare combined Helm validation', 'run': ':'}]:
+    raise SystemExit('Combined Helm validation must declare its native source marker')
 names = [job['name'] for job in ci['jobs'].values()]
 for name in names:
     if '${{' not in name and json.dumps(name, ensure_ascii=False) not in script:
@@ -83,6 +87,8 @@ const row = (name, id) => ({ id, name, run_id: 70, run_attempt: 1, head_sha: hea
 const jobs = payload.names.filter(name => !name.includes('${{') && name !== 'World Coverage Aggregate').map((name, i) => row(name, i + 1));
 jobs.find(job => job.name === 'Validation Gate').steps.push({
   name: 'Declare dev tool contract split', status: 'completed', conclusion: 'success',
+}, {
+  name: 'Declare combined Helm validation', status: 'completed', conclusion: 'success',
 });
 jobs.push(
   row('Build and Test (account-service / 1)', 90),
@@ -154,7 +160,19 @@ async function noWrites(config, reject = false) {
   assert.match(successful.calls.creates[0].body, /<!-- firemud-validation-summary -->/);
   assert.match(successful.calls.creates[0].body, /Dev Tools README contract: `success`/);
   assert.match(successful.calls.creates[0].body, /Dev tool validation contracts: `success`/);
-  const historicalContracts = clone(jobs).filter(job => job.name !== 'Dev Tool Validation Contracts');
+  assert.match(successful.calls.creates[0].body, /Helm chart and render validation: `success`/);
+  const olderHelm = clone(jobs).filter(job => job.name !== 'Helm Chart and Render Validation');
+  olderHelm.find(job => job.name === 'Validation Gate').steps.pop();
+  olderHelm.push(row('Helm Chart Lint', 701), row('Helm Render Validation', 702));
+  const olderHelmRun = harness({ jobs: olderHelm }); await olderHelmRun.run();
+  assert.match(olderHelmRun.calls.creates[0].body, /Helm chart lint: `success`/);
+  assert.match(olderHelmRun.calls.creates[0].body, /Helm render validation: `success`/);
+  await noWrites({ jobs: clone(jobs).filter(job => job.name !== 'Helm Chart and Render Validation') }, true);
+  await noWrites({ jobs: [...clone(jobs), row('Helm Chart Lint', 703)] }, true);
+  const missingHelmMarker = clone(jobs);
+  missingHelmMarker.find(job => job.name === 'Validation Gate').steps.pop();
+  await noWrites({ jobs: missingHelmMarker }, true);
+  const historicalContracts = clone(olderHelm).filter(job => job.name !== 'Dev Tool Validation Contracts');
   historicalContracts.find(job => job.name === 'Validation Gate').steps.pop();
   const historicalContractsRun = harness({ jobs: historicalContracts }); await historicalContractsRun.run();
   assert.equal(historicalContractsRun.calls.creates.length, 1);

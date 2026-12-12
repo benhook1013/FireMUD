@@ -144,8 +144,6 @@ jobs:
               ["Flyway migration sanity checks", "Flyway Migration Sanity Checks"],
               ["gRPC transport configuration sanity checks", "gRPC Transport Configuration Sanity Checks"],
               ["GitHub workflow lint", "GitHub Workflow Lint"],
-              ["Helm chart lint", "Helm Chart Lint"],
-              ["Helm render validation", "Helm Render Validation"],
               ["Helm transaction proof", "Helm Transaction Proof"],
               ["Validate Documentation", "Validate Documentation"],
               ["Frontend checks", "Frontend Checks"],
@@ -166,6 +164,14 @@ jobs:
             // An unmarked historical gate retains its original single-lane shape.
             const devToolMode = splitDevToolJobs.length === 1 ? "split" : "historical";
             if (devToolMode === "split") fixedChecks.push(["Dev tool validation contracts", splitDevToolName]);
+            const helmMarkers = (Array.isArray(gateJob.steps) ? gateJob.steps : [])
+              .filter(step => step.name === "Declare combined Helm validation");
+            if (helmMarkers.length > 1) throw new Error("Ambiguous combined Helm validation marker");
+            if (helmMarkers.length === 1) {
+              fixedChecks.push(["Helm chart and render validation", "Helm Chart and Render Validation"]);
+            } else {
+              fixedChecks.push(["Helm chart lint", "Helm Chart Lint"], ["Helm render validation", "Helm Render Validation"]);
+            }
             const modules = new Set([
               "common-data-runtime", "common-platform-core", "common-saga", "common-temporal", "common-security",
               "common-test-support", "common-web-support", "account-service", "automation-scripting-service",

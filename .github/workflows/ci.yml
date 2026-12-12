@@ -933,33 +933,8 @@ jobs:
           go install "github.com/rhysd/actionlint/cmd/actionlint@v${ACTIONLINT_VERSION}"
           "$(go env GOPATH)/bin/actionlint" -config-file .github/actionlint.yaml
 
-  helm-lint:
-    name: Helm Chart Lint
-    needs: [changes]
-    runs-on: ubuntu-latest
-    if: ${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.lightweight_only != 'true' }}
-    steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
-        with:
-          egress-policy: audit
-
-      - name: ⬇️ Checkout Code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Set up Helm
-        uses: ./.github/actions/setup-helm
-
-      - name: Set up canonical Python dependencies
-        uses: ./.github/actions/setup-python
-        with:
-          requirements: yaml
-
-      - name: 🧪 Lint tracked Helm charts
-        run: bash ./dev-tools/validation/validate-helm.sh lint
-
   helm-render-validation:
-    name: Helm Render Validation
+    name: Helm Chart and Render Validation
     needs: [changes]
     runs-on: ubuntu-latest
     if: ${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.lightweight_only != 'true' }}
@@ -976,6 +951,7 @@ jobs:
         uses: ./.github/actions/setup-helm
 
       - name: Set up canonical Python dependencies
+        id: helm-python
         uses: ./.github/actions/setup-python
         with:
           requirements: yaml
@@ -1001,6 +977,10 @@ jobs:
 
       - name: 🧪 Validate hosted Telnet TLS contract
         run: bash ./dev-tools/tests/hosted-telnet-tls-contract.sh
+
+      - name: 🧪 Lint tracked Helm charts
+        if: ${{ !cancelled() && steps.helm-python.outcome == 'success' }}
+        run: bash ./dev-tools/validation/validate-helm.sh lint
 
   helm-transaction-proof:
     name: Helm Transaction Proof
@@ -1519,7 +1499,7 @@ jobs:
       WORLD_MODULE_AFFECTED: ${{ contains(fromJSON(needs.changes.outputs.affected_modules || '[]'), 'world-management-service') }}
       GAME_SESSION_COVERAGE_AGGREGATE: ${{ needs.game-session-coverage-aggregate.result }}
       WORLD_COVERAGE_AGGREGATE: ${{ needs.world-coverage-aggregate.result }}
-    needs: [changes, postgres-runtime-upgrade-proof, buf-check, docker-lint, shellcheck, python-script-validation, dev-tool-contract-checks, dev-tool-validation-contracts, dev-tools-readme-contract, yaml-lint, metrics-cardinality-check, flyway-migration-sanity-checks, grpc-transport-config-sanity-checks, workflow-lint, helm-lint, helm-render-validation, helm-transaction-proof, docs-check, frontend-checks, build-and-test, build-and-test-account, build-and-test-game-session, build-and-test-world, account-coverage-aggregate, game-session-coverage-aggregate, world-coverage-aggregate]
+    needs: [changes, postgres-runtime-upgrade-proof, buf-check, docker-lint, shellcheck, python-script-validation, dev-tool-contract-checks, dev-tool-validation-contracts, dev-tools-readme-contract, yaml-lint, metrics-cardinality-check, flyway-migration-sanity-checks, grpc-transport-config-sanity-checks, workflow-lint, helm-render-validation, helm-transaction-proof, docs-check, frontend-checks, build-and-test, build-and-test-account, build-and-test-game-session, build-and-test-world, account-coverage-aggregate, game-session-coverage-aggregate, world-coverage-aggregate]
     if: ${{ always() }}
     steps:
       - name: Harden runner
@@ -1528,6 +1508,9 @@ jobs:
           egress-policy: audit
 
       - name: Declare dev tool contract split
+        run: ':'
+
+      - name: Declare combined Helm validation
         run: ':'
 
       - name: Check out required-gate action
@@ -1615,7 +1598,6 @@ jobs:
           FLYWAY_MIGRATION_SANITY_CHECKS: ${{ needs.flyway-migration-sanity-checks.result }}
           GRPC_TRANSPORT_CONFIG_SANITY_CHECKS: ${{ needs.grpc-transport-config-sanity-checks.result }}
           WORKFLOW_LINT: ${{ needs.workflow-lint.result }}
-          HELM_LINT: ${{ needs.helm-lint.result }}
           HELM_RENDER_VALIDATION: ${{ needs.helm-render-validation.result }}
           HELM_TRANSACTION_PROOF: ${{ needs.helm-transaction-proof.result }}
           DOCS_CHECK: ${{ needs.docs-check.result }}
@@ -1657,8 +1639,7 @@ jobs:
             "Flyway Migration Sanity Checks:$FLYWAY_MIGRATION_SANITY_CHECKS" \
             "gRPC Transport Configuration Sanity Checks:$GRPC_TRANSPORT_CONFIG_SANITY_CHECKS" \
             "GitHub Workflow Lint:$WORKFLOW_LINT" \
-            "Helm Chart Lint:$HELM_LINT" \
-            "Helm Render Validation:$HELM_RENDER_VALIDATION" \
+            "Helm Chart and Render Validation:$HELM_RENDER_VALIDATION" \
             "Helm Transaction Proof:$HELM_TRANSACTION_PROOF"
           do
             name="${check%%:*}"

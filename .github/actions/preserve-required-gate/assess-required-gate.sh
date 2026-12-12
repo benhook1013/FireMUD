@@ -134,12 +134,15 @@ validation_cancelled_before_checks() {
      "ShellCheck", "Frontend Checks", "Dev Tool Contract Checks", "Helm Transaction Proof", "Account Coverage Aggregate",
      "Game Session Coverage Aggregate", "World Coverage Aggregate", "Validation Gate"] as $historical_names
     | [$gate.steps[] | select(.name == "Declare dev tool contract split")] as $split_markers
-    | (if ($split_markers | length) == 1
-       then [($historical_names + ["Dev Tool Validation Contracts"])]
-       else [$historical_names, ($historical_names + ["Dev Tool Validation Contracts"])] end) as $inventories
+    | [$gate.steps[] | select(.name == "Declare combined Helm validation")] as $helm_markers
+    | ($historical_names + ["Dev Tool Validation Contracts"]) as $split_names
+    | ($split_names - ["Helm Chart Lint", "Helm Render Validation"] + ["Helm Chart and Render Validation"]) as $combined_helm_names
+    | (if ($helm_markers | length) == 1 then [$combined_helm_names]
+       elif ($split_markers | length) == 1 then [$split_names, $combined_helm_names]
+       else [$historical_names, $split_names, $combined_helm_names] end) as $inventories
     | .[0] as $snapshot
     | type == "array" and length == 1 and ($snapshot.jobs | type) == "array" and
-      ($split_markers | length) <= 1 and
+      ($split_markers | length) <= 1 and ($helm_markers | length) <= 1 and
       any($inventories[]; . as $names |
         $snapshot.total_count == ($names | length) and
         ($snapshot.jobs | length) == ($names | length) and
