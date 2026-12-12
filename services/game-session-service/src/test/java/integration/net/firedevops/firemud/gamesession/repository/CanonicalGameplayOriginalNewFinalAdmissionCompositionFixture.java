@@ -981,6 +981,17 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     return new java.util.LinkedHashMap<>(row.intoMap());
   }
 
+  /** Observes the original marker without requiring a retained origin row. */
+  public long originMarkerTtl(TenantCapacityAdmission.Request request) {
+    var assignment = tags.assignmentForTransition(binding.transitionId());
+    String key =
+        "session:game:capacity-origin:{"
+            + assignment.tenantGameplayTag()
+            + "}:"
+            + request.admissionAttemptId();
+    return administration.sync().pttl(ascii(key));
+  }
+
   public java.util.Map<String, String> originPhysicalImage() {
     var row =
         binding

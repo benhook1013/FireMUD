@@ -232,9 +232,14 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                   .dsl()
                   .fetchCount(org.jooq.impl.DSL.table("game_session_original_new_capacity_origin")))
           .isZero();
-      assertThat(session.gs.originPhysicalImage())
-          .containsOnlyKeys("pttl")
-          .containsEntry("pttl", "-2");
+      assertThat(session.gs.originMarkerTtl(session.capacityRequest)).isEqualTo(-2L);
+      assertThat(
+              session
+                  .gs
+                  .dsl()
+                  .fetchCount(
+                      org.jooq.impl.DSL.table("game_session_original_new_capacity_execution")))
+          .isZero();
       assertThat(
               session.dsl.fetchCount(
                   org.jooq.impl.DSL.table("account_tenant_capacity_reservations")))
