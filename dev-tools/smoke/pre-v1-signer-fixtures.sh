@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sourceable helper: prepares the pre-v1 (ADR 0185 gate waiver) Account JWT signer stand-in
+# Sourceable helper: prepares the pre-v1 Compose-only Account JWT signer stand-in
 # fixtures beside a run-owned Compose mTLS root and exports what
 # docker/docker-compose.pre-v1-login.override.yml needs.
 

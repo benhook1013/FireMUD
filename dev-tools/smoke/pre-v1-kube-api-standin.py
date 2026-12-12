@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pre-v1 stand-in for the Kubernetes API that Account's JWT signer lifecycle reads.
 
-Compose smoke only, under the pre-v1 gate waiver (ADR 0185). It serves the fixed endpoints in
+Compose smoke only; production trust and readiness are not qualified. It serves the fixed endpoints in
 AccountJwtJwksApiBinding.ApiCall over TLS with one bearer token: SelfSubjectReview, the
 kube-system and target namespaces, and the jwt-jwks ConfigMap with resourceVersion CAS. A real
 cluster API and its RBAC are owed before v1.

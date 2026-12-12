@@ -1,8 +1,8 @@
-# Pre-v1 gate waivers (ADR 0185): Compose stand-ins for the authenticated Telnet LOGIN.
-# Listed in the player access tracker's "Pre-v1 gate waivers" section; owed before v1.
+# Compose-only stand-ins for authenticated Telnet LOGIN, not production qualification.
+# The player-access tracker records the outstanding qualification; ADR 0185 covers data only.
 # Requires FIREMUD_PRE_V1_SIGNER_FIXTURES (from dev-tools/smoke/pre-v1-signer-fixtures.py).
 
-# Coordination is plaintext with fixed ACL passwords here: a pre-v1 waiver; TLS is owed.
+# Coordination uses a local smoke stand-in here; production TLS qualification is still owed.
 
 networks:
   default:
