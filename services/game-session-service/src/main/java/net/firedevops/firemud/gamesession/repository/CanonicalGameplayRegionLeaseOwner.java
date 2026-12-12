@@ -882,7 +882,12 @@ final class CanonicalGameplayRegionLeaseOwner {
         observed = readPendingTransferOriginal(continuation, deadline);
       }
       return finishResumedTransfer(
-          continuation, current, observed, handoffRedisOwner, installedForGrant, frozenOnly,
+          continuation,
+          current,
+          observed,
+          handoffRedisOwner,
+          installedForGrant,
+          frozenOnly,
           deadline);
     } catch (RuntimeException failure) {
       if (continuation == pending) throw failure;
@@ -2539,8 +2544,10 @@ final class CanonicalGameplayRegionLeaseOwner {
     private static final long serialVersionUID = 1L;
 
     private FrozenTransferUnconfirmed(PendingTransfer pending, RuntimeException cause) {
-      super("Frozen region transfer continuation requires the same current owner grant",
-          pending, cause);
+      super(
+          "Frozen region transfer continuation requires the same current owner grant",
+          pending,
+          cause);
     }
   }
 

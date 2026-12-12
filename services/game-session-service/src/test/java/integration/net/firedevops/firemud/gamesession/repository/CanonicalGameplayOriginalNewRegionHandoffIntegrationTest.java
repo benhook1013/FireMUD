@@ -675,14 +675,12 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
     assertThat(sqlImage()).isEqualTo(retainedSql);
     assertThat(physicalImage()).isEqualTo(retainedRedis);
     assertThat(inventory.readRegionTransferTerminalSource(original.transitionId, pinnedCandidate))
-        .hasValueSatisfying(
-            terminal -> {
-              assertThat(terminal)
-                  .isInstanceOf(
-                      CanonicalGameplayBindingInventoryRepository.AbortedRegionTransferSource
-                          .class);
-              assertThat(terminal.candidate()).isEqualTo(pinnedCandidate);
-            });
+        .hasValueSatisfying(terminal -> {
+          assertThat(terminal)
+              .isInstanceOf(
+                  CanonicalGameplayBindingInventoryRepository.AbortedRegionTransferSource.class);
+          assertThat(terminal.candidate()).isEqualTo(pinnedCandidate);
+        });
     assertThatThrownBy(() -> inventory.readProvisionalCasEvidence(original.transitionId))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("not a retryable provisional operation");

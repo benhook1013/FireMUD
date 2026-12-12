@@ -1692,10 +1692,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
       assertThatThrownBy(() -> restarted.requireOrdinaryAdmission(origin.request(), deadline()))
           .isInstanceOf(IllegalStateException.class)
           .hasMessage("Exact capacity origin custody unavailable");
-      assertThatThrownBy(
-              () ->
-                  restarted.authorize(
-                      source, bound, account, issuer, controlledCapacity, deadline()))
+      assertThatThrownBy(() ->
+              restarted.authorize(source, bound, account, issuer, controlledCapacity, deadline()))
           .isInstanceOf(IllegalStateException.class)
           .hasMessage("Exact capacity origin custody unavailable");
       assertThat(sqlImage()).isEqualTo(retainedBeforeOrdinary);
@@ -1704,16 +1702,15 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
       try {
         byte[] originKey = ascii(origin.redisKey());
         admin.pexpire(originKey, 60_000);
-        assertThatThrownBy(
-                () ->
-                    restarted.authorizeWithOrigin(
-                        source,
-                        bound,
-                        account,
-                        issuer,
-                        controlledCapacity,
-                        OperationDeadline.start(CLOCK, deadline()),
-                        origin))
+        assertThatThrownBy(() ->
+                restarted.authorizeWithOrigin(
+                    source,
+                    bound,
+                    account,
+                    issuer,
+                    controlledCapacity,
+                    OperationDeadline.start(CLOCK, deadline()),
+                    origin))
             .isInstanceOf(IllegalStateException.class);
         assertThat(admin.persist(originKey)).isTrue();
         restarted.authorizeWithOrigin(
@@ -1773,16 +1770,15 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
             new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
         var template = credential.template();
         var bound = template.bindCapacityExecution(controlledCapacity)) {
-      assertThatThrownBy(
-              () ->
-                  skewedOwner.authorizeWithOrigin(
-                      source,
-                      bound,
-                      account,
-                      issuer,
-                      controlledCapacity,
-                      OperationDeadline.start(skewedClock, callerDeadline),
-                      origin))
+      assertThatThrownBy(() ->
+              skewedOwner.authorizeWithOrigin(
+                  source,
+                  bound,
+                  account,
+                  issuer,
+                  controlledCapacity,
+                  OperationDeadline.start(skewedClock, callerDeadline),
+                  origin))
           .isInstanceOf(IllegalStateException.class);
     }
     assertThat(admin.hget(ascii(origin.redisKey()), ascii("state"))).containsExactly(ascii("OPEN"));
@@ -1834,15 +1830,13 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                 return true;
               };
       var firstBackground =
-          callers.submit(
-              () ->
-                  CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
-                      CLOCK, deadline(), background));
+          callers.submit(() ->
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
+                  CLOCK, deadline(), background));
       var secondBackground =
-          callers.submit(
-              () ->
-                  CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
-                      CLOCK, deadline(), background));
+          callers.submit(() ->
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
+                  CLOCK, deadline(), background));
       try {
         assertThat(backgroundEntered.await(2, TimeUnit.SECONDS)).isTrue();
         assertThatThrownBy(() -> owner.beginOriginObservation(origin.request(), deadline()))
@@ -1850,20 +1844,17 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
         assertThatThrownBy(() -> owner.receiveOriginResolution(refusal, permit, deadline()))
             .isInstanceOf(IllegalStateException.class);
         var firstForeground =
-            callers.submit(
-                () ->
-                    CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
-                        CLOCK, deadline(), foreground));
+            callers.submit(() ->
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+                    CLOCK, deadline(), foreground));
         var secondForeground =
-            callers.submit(
-                () ->
-                    CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
-                        CLOCK, deadline(), foreground));
+            callers.submit(() ->
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+                    CLOCK, deadline(), foreground));
         assertThat(foregroundEntered.await(2, TimeUnit.SECONDS)).isTrue();
-        assertThatThrownBy(
-                () ->
-                    CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
-                        CLOCK, deadline(), budget -> true))
+        assertThatThrownBy(() ->
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
+                    CLOCK, deadline(), budget -> true))
             .isInstanceOf(IllegalStateException.class);
         release.complete(null);
         assertThat(firstForeground.get(2, TimeUnit.SECONDS)).isTrue();

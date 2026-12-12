@@ -161,11 +161,10 @@ class CanonicalGameplayOriginalNewRegionHandoffOriginRecoveryIntegrationTest
             fixture
                 .dsl()
                 .fetchSingle("SELECT state,transfer_id FROM game_session_region_owner_transfer"))
-        .satisfies(
-            row -> {
-              assertThat(row.get("state", String.class)).isEqualTo("FROZEN");
-              assertThat(row.get("transfer_id", UUID.class)).isEqualTo(transferId);
-            });
+        .satisfies(row -> {
+          assertThat(row.get("state", String.class)).isEqualTo("FROZEN");
+          assertThat(row.get("transfer_id", UUID.class)).isEqualTo(transferId);
+        });
     long reservedFence =
         fixture
             .dsl()
@@ -362,22 +361,15 @@ class CanonicalGameplayOriginalNewRegionHandoffOriginRecoveryIntegrationTest
     try (var credential =
             new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
         var template = credential.template()) {
-      assertThatThrownBy(
-              () ->
-                  finalOwner()
-                      .finalizeOriginalNewOnce(
-                          source,
-                          template,
-                          accountOpen,
-                          issuerOpen,
-                          controlledCapacity,
-                          deadline()))
+      assertThatThrownBy(() ->
+              finalOwner()
+                  .finalizeOriginalNewOnce(
+                      source, template, accountOpen, issuerOpen, controlledCapacity, deadline()))
           .isInstanceOf(IllegalStateException.class);
     }
-    assertThatThrownBy(
-            () ->
-                capacityOwner()
-                    .readExact(controlledCapacity.request(), controlledCapacity.reservation()))
+    assertThatThrownBy(() ->
+            capacityOwner()
+                .readExact(controlledCapacity.request(), controlledCapacity.reservation()))
         .isInstanceOf(IllegalStateException.class);
     var transition =
         fixture
@@ -399,7 +391,8 @@ class CanonicalGameplayOriginalNewRegionHandoffOriginRecoveryIntegrationTest
                 controlledCapacity.digest());
     assertThat(execution.get("status", String.class)).isEqualTo("AUTHORIZED");
     assertThat(execution.get("terminal_readback", byte[].class)).isNull();
-    assertThat(candidateAndIndexesImage(assignment, binding)).isEqualTo(originalCandidateAndIndexes);
+    assertThat(candidateAndIndexesImage(assignment, binding))
+        .isEqualTo(originalCandidateAndIndexes);
   }
 
   private Map<String, String> candidateAndIndexesImage(

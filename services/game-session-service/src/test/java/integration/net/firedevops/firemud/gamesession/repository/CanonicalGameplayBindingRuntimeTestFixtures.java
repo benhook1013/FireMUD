@@ -384,7 +384,10 @@ public final class CanonicalGameplayBindingRuntimeTestFixtures {
   }
 
   static void markProvisional(
-      DSLContext dsl, CanonicalPlayableTarget target, byte[] candidateRef, UUID admissionRequestId) {
+      DSLContext dsl,
+      CanonicalPlayableTarget target,
+      byte[] candidateRef,
+      UUID admissionRequestId) {
     dsl.execute(
         "UPDATE game_session_canonical_binding_transition SET"
             + " status = 'PROVISIONAL', admission_request_id = ?, admission_lease_id = ?,"

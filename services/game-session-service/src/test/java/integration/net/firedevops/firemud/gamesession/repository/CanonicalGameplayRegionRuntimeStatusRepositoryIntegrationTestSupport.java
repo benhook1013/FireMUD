@@ -563,10 +563,19 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
         int maximumItems,
         boolean useTypedCapacityLease,
         Duration accountEvidenceRemainingWindow,
-        InitialCharge initialCharge) throws Exception {
-      this(listener, maximumRecords, maximumBindingBytes, maximumRetainedRecords,
-          maximumTransfers, maximumItems, useTypedCapacityLease, accountEvidenceRemainingWindow,
-          initialCharge, false);
+        InitialCharge initialCharge)
+        throws Exception {
+      this(
+          listener,
+          maximumRecords,
+          maximumBindingBytes,
+          maximumRetainedRecords,
+          maximumTransfers,
+          maximumItems,
+          useTypedCapacityLease,
+          accountEvidenceRemainingWindow,
+          initialCharge,
+          false);
     }
 
     private TransferSqlProof(
@@ -806,15 +815,19 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
         var issuer = issuerOpen();
         var deadline = OperationDeadline.start(clock, transferDeadline());
         var owner = capacity(sql);
-        var claim = owner.authorizeAccountSendOwned(
-            admission, execution.request(),
-            new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
-                execution.selectedOwnerId(), execution.selectedOwnerFence()),
-            deadline, origin);
+        var claim =
+            owner.authorizeAccountSendOwned(
+                admission,
+                execution.request(),
+                new CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner(
+                    execution.selectedOwnerId(), execution.selectedOwnerFence()),
+                deadline,
+                origin);
         assertThat(claim.disposition()).isEqualTo(SendDisposition.AUTHORIZE_NEW);
         claim.finish().accept(true);
         requireExactSendWitness(sql, execution);
-        owner.authorizeWithOrigin(admission, template, account, issuer, execution, deadline, origin);
+        owner.authorizeWithOrigin(
+            admission, template, account, issuer, execution, deadline, origin);
         var custody = new CanonicalGameplayCapacityOriginRepository(sql).read(origin);
         var finalOwner =
             new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(redis, scripts, clock, tags)
@@ -1310,18 +1323,19 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
         CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant grant,
         long deadline) {
       var preparation = region.installation().preparation;
-      return transfer.install(
-          transferId,
-          scope,
-          prior,
-          grant.tokenCorrelation(),
-          grant.ownerService(),
-          grant.ownerInstanceId(),
-          OperationDeadline.start(clock, deadline),
-          preparation,
-          null,
-          budget -> budget::check,
-          budget -> requireCalibrationGrant(leases, grant, budget))
+      return transfer
+          .install(
+              transferId,
+              scope,
+              prior,
+              grant.tokenCorrelation(),
+              grant.ownerService(),
+              grant.ownerInstanceId(),
+              OperationDeadline.start(clock, deadline),
+              preparation,
+              null,
+              budget -> budget::check,
+              budget -> requireCalibrationGrant(leases, grant, budget))
           .status();
     }
 

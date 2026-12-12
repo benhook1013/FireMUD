@@ -409,44 +409,43 @@ public final class AccountTenantCapacityOwner {
   /**
    * Bounded private lookup of an exact retained outcome, not registered as an RPC. This does not
    * retire an attempt or create a refusal: without a retained reservation or refusal, the result is
-   * UNKNOWN. The retirement flag only requires the initial rearm fence on that missing-outcome path.
-   * Caller-owned Game Session custody is separate; this result never grants dispatch permission,
-   * capacity release, rearm, or negative execution evidence.
+   * UNKNOWN. The retirement flag only requires the initial rearm fence on that missing-outcome
+   * path. Caller-owned Game Session custody is separate; this result never grants dispatch
+   * permission, capacity release, rearm, or negative execution evidence.
    */
   public AccountCapacityOriginResolution resolveOrigin(
       Request request, String authenticatedCaller, boolean retireIfUnaccepted) {
     requireCaller(request, authenticatedCaller);
     request.requireStructurallyValid();
     requireSupportedShape(request);
-    return inTransaction(
-        () -> {
-          lockPlayerAccount(request);
-          Record reservation = capacity.find(request.identity());
-          if (reservation != null) {
-            Result exact = capacity.exact(request, reservation);
-            return new AccountCapacityOriginResolution(
+    return inTransaction(() -> {
+      lockPlayerAccount(request);
+      Record reservation = capacity.find(request.identity());
+      if (reservation != null) {
+        Result exact = capacity.exact(request, reservation);
+        return new AccountCapacityOriginResolution(
+            request,
+            Status.RESERVATION_RETAINED,
+            exact,
+            null,
+            AccountCapacityOriginContinuation.retained(
                 request,
-                Status.RESERVATION_RETAINED,
                 exact,
-                null,
-                AccountCapacityOriginContinuation.retained(
-                    request,
-                    exact,
-                    AccountTenantCapacityRepository.time(reservation, "reconcile_deadline")));
-          }
-          Record decision = originDecisions.find(request);
-          if (decision != null) {
-            if (!"NO_ACCEPT".equals(decision.get("decision", String.class))) throw unavailable();
-            return new AccountCapacityOriginResolution(
-                request, Status.NO_ACCEPT_RETAINED, null, decision.get("decision_id", UUID.class));
-          }
-          if (!retireIfUnaccepted)
-            return new AccountCapacityOriginResolution(request, Status.UNKNOWN, null, null);
-          // A missing initial reservation cannot authorize a made-up later rearm attempt.
-          if (request.capacityRearmFence() != 1) throw conflict();
-          // No exact denial was retained. Independent origin retirement is not authorized here.
-          return new AccountCapacityOriginResolution(request, Status.UNKNOWN, null, null);
-        });
+                AccountTenantCapacityRepository.time(reservation, "reconcile_deadline")));
+      }
+      Record decision = originDecisions.find(request);
+      if (decision != null) {
+        if (!"NO_ACCEPT".equals(decision.get("decision", String.class))) throw unavailable();
+        return new AccountCapacityOriginResolution(
+            request, Status.NO_ACCEPT_RETAINED, null, decision.get("decision_id", UUID.class));
+      }
+      if (!retireIfUnaccepted)
+        return new AccountCapacityOriginResolution(request, Status.UNKNOWN, null, null);
+      // A missing initial reservation cannot authorize a made-up later rearm attempt.
+      if (request.capacityRearmFence() != 1) throw conflict();
+      // No exact denial was retained. Independent origin retirement is not authorized here.
+      return new AccountCapacityOriginResolution(request, Status.UNKNOWN, null, null);
+    });
   }
 
   /** Only the Account-owned recovery worker calls this after storing terminal no-commit proof. */

@@ -3325,23 +3325,21 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                       transferDeadline()))
               .isEqualTo(installed);
         }
-        assertThatThrownBy(
-                () ->
-                    proof.coordinator.recoverCompleted(
-                        id, installed.ownerInstanceId(), "f".repeat(64), transferDeadline()))
+        assertThatThrownBy(() ->
+                proof.coordinator.recoverCompleted(
+                    id, installed.ownerInstanceId(), "f".repeat(64), transferDeadline()))
             .isInstanceOf(IllegalStateException.class);
         String tag = item.assignment().tenantGameplayTag();
         try (var connection = proof.redis.connect(ByteArrayCodec.INSTANCE)) {
           assertThat(connection.sync().del(proof.physicalExecutionKey(proof.execution, tag)))
               .isEqualTo(1L);
         }
-        assertThatThrownBy(
-                () ->
-                    proof.coordinator.recoverCompleted(
-                        id,
-                        installed.ownerInstanceId(),
-                        installed.leaseTokenCorrelation(),
-                        transferDeadline()))
+        assertThatThrownBy(() ->
+                proof.coordinator.recoverCompleted(
+                    id,
+                    installed.ownerInstanceId(),
+                    installed.leaseTokenCorrelation(),
+                    transferDeadline()))
             .isInstanceOf(IllegalStateException.class);
         assertThat(proof.physicalExecutionExists(proof.execution, tag)).isFalse();
         assertThat(proof.currentOwner()).isEqualTo(installed);

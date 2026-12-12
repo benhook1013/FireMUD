@@ -212,95 +212,93 @@ public final class AccountTenantCapacityRecoveryWorker {
     }
     final RecoveryEvidence observed = candidate;
     final byte[] exactProof = observed == null ? null : observed.proof();
-    return owner.inTransaction(
-        () -> {
-          Record row = capacity.find(request.identity());
-          if (row == null) throw conflict();
-          Result current = capacity.exact(request, row);
-          AccountTenantCapacityOwner.requireClaim(row, workerId, claim.fence(), clock.instant());
-          if (!current.equals(claim.reservation())) throw conflict();
-          int attempt = Math.incrementExact(Math.toIntExact(number(row, "recovery_attempt_count")));
-          if (attempt > AccountCapacityOriginContinuation.MAX_OBSERVATIONS) throw unavailable();
-          Instant now = clock.instant();
-          boolean indeterminate =
-              observed == null || observed.disposition() == Disposition.INDETERMINATE;
-          boolean quarantine =
-              indeterminate
-                  && (attempt == AccountCapacityOriginContinuation.MAX_OBSERVATIONS
-                      || !now.isBefore(claim.reconcileDeadline()));
-          String outcome =
-              quarantine
-                  ? State.QUARANTINED_REQUIRES_AUTHORITY_REMEDIATION.name()
-                  : observed == null ? "SOURCE_UNAVAILABLE" : observed.disposition().name();
-          int retained =
-              dsl.execute(
-                  "INSERT INTO account_tenant_capacity_recovery_evidence (tenant_uuid, request_id, admission_id, admission_attempt_id, recovery_claim_fence, recovery_policy_version, recovery_attempt_number, observed_at, outcome, canonical_readback, readback_digest) VALUES (?, ?, ?, ?, ?, 'capacity-recovery/1', ?, ?::timestamptz, ?, ?, ?)",
-                  request.identity().tenantId(),
-                  request.identity().requestId(),
-                  request.identity().admissionId(),
-                  request.admissionAttemptId(),
-                  claim.fence(),
-                  attempt,
-                  at(now),
-                  outcome,
-                  exactProof,
-                  exactProof == null ? null : sha256(exactProof));
-          if (retained != 1) throw unavailable();
-          if (indeterminate) {
-            int updated =
-                dsl.execute(
-                    "UPDATE account_tenant_capacity_reservations SET recovery_attempt_count = ?, state = ?, recovery_escalated_at = ?::timestamptz, next_reconcile_at = ?::timestamptz WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ? AND recovery_owner = ? AND recovery_claim_fence = ? AND state = 'RESERVED' AND execution_status = 'OWNER_EXECUTION_PENDING'",
-                    attempt,
-                    quarantine
-                        ? State.QUARANTINED_REQUIRES_AUTHORITY_REMEDIATION.name()
-                        : State.RESERVED.name(),
-                    quarantine ? at(now) : null,
-                    quarantine
-                        ? null
-                        : at(
-                            now.plusSeconds(5).isBefore(claim.reconcileDeadline())
-                                ? now.plusSeconds(5)
-                                : claim.reconcileDeadline()),
-                    request.identity().tenantId(),
-                    request.identity().requestId(),
-                    request.identity().admissionId(),
-                    workerId,
-                    claim.fence());
-            if (updated != 1) throw conflict();
-            return capacity.exact(
-                request, Objects.requireNonNull(capacity.find(request.identity())));
-          }
-          boolean committed = observed.disposition() == Disposition.COMMITTED;
-          State next =
-              committed
-                  ? State.FINALIZED
-                  : noCommitAction == NoCommitAction.RELEASE ? State.RELEASED : State.RESERVED;
-          if (committed || next == State.RELEASED) moveUsage(request, committed);
-          long reservationFence =
-              next == State.RELEASED
-                  ? Math.incrementExact(current.reservationFence())
-                  : current.reservationFence();
-          int changed =
-              dsl.execute(
-                  "UPDATE account_tenant_capacity_reservations SET state = ?, execution_status = ?, owner_readback = ?, owner_readback_digest = ?, reservation_fence = ?, recovery_attempt_count = ?, next_reconcile_at = NULL "
-                      + "WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ? AND admission_attempt_id = ? AND mutation_digest = ? AND reservation_fence = ? AND recovery_owner = ? AND recovery_claim_fence = ? AND state = 'RESERVED' AND execution_status = 'OWNER_EXECUTION_PENDING'",
-                  next.name(),
-                  committed ? "COMMITTED" : "NOT_EXECUTED_AFTER_AUTHORIZATION",
-                  exactProof,
-                  sha256(exactProof),
-                  reservationFence,
-                  attempt,
-                  request.identity().tenantId(),
-                  request.identity().requestId(),
-                  request.identity().admissionId(),
-                  request.admissionAttemptId(),
-                  request.mutationDigest(),
-                  current.reservationFence(),
-                  workerId,
-                  claim.fence());
-          if (changed != 1) throw conflict();
-          return capacity.exact(request, Objects.requireNonNull(capacity.find(request.identity())));
-        });
+    return owner.inTransaction(() -> {
+      Record row = capacity.find(request.identity());
+      if (row == null) throw conflict();
+      Result current = capacity.exact(request, row);
+      AccountTenantCapacityOwner.requireClaim(row, workerId, claim.fence(), clock.instant());
+      if (!current.equals(claim.reservation())) throw conflict();
+      int attempt = Math.incrementExact(Math.toIntExact(number(row, "recovery_attempt_count")));
+      if (attempt > AccountCapacityOriginContinuation.MAX_OBSERVATIONS) throw unavailable();
+      Instant now = clock.instant();
+      boolean indeterminate =
+          observed == null || observed.disposition() == Disposition.INDETERMINATE;
+      boolean quarantine =
+          indeterminate
+              && (attempt == AccountCapacityOriginContinuation.MAX_OBSERVATIONS
+                  || !now.isBefore(claim.reconcileDeadline()));
+      String outcome =
+          quarantine
+              ? State.QUARANTINED_REQUIRES_AUTHORITY_REMEDIATION.name()
+              : observed == null ? "SOURCE_UNAVAILABLE" : observed.disposition().name();
+      int retained =
+          dsl.execute(
+              "INSERT INTO account_tenant_capacity_recovery_evidence (tenant_uuid, request_id, admission_id, admission_attempt_id, recovery_claim_fence, recovery_policy_version, recovery_attempt_number, observed_at, outcome, canonical_readback, readback_digest) VALUES (?, ?, ?, ?, ?, 'capacity-recovery/1', ?, ?::timestamptz, ?, ?, ?)",
+              request.identity().tenantId(),
+              request.identity().requestId(),
+              request.identity().admissionId(),
+              request.admissionAttemptId(),
+              claim.fence(),
+              attempt,
+              at(now),
+              outcome,
+              exactProof,
+              exactProof == null ? null : sha256(exactProof));
+      if (retained != 1) throw unavailable();
+      if (indeterminate) {
+        int updated =
+            dsl.execute(
+                "UPDATE account_tenant_capacity_reservations SET recovery_attempt_count = ?, state = ?, recovery_escalated_at = ?::timestamptz, next_reconcile_at = ?::timestamptz WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ? AND recovery_owner = ? AND recovery_claim_fence = ? AND state = 'RESERVED' AND execution_status = 'OWNER_EXECUTION_PENDING'",
+                attempt,
+                quarantine
+                    ? State.QUARANTINED_REQUIRES_AUTHORITY_REMEDIATION.name()
+                    : State.RESERVED.name(),
+                quarantine ? at(now) : null,
+                quarantine
+                    ? null
+                    : at(
+                        now.plusSeconds(5).isBefore(claim.reconcileDeadline())
+                            ? now.plusSeconds(5)
+                            : claim.reconcileDeadline()),
+                request.identity().tenantId(),
+                request.identity().requestId(),
+                request.identity().admissionId(),
+                workerId,
+                claim.fence());
+        if (updated != 1) throw conflict();
+        return capacity.exact(request, Objects.requireNonNull(capacity.find(request.identity())));
+      }
+      boolean committed = observed.disposition() == Disposition.COMMITTED;
+      State next =
+          committed
+              ? State.FINALIZED
+              : noCommitAction == NoCommitAction.RELEASE ? State.RELEASED : State.RESERVED;
+      if (committed || next == State.RELEASED) moveUsage(request, committed);
+      long reservationFence =
+          next == State.RELEASED
+              ? Math.incrementExact(current.reservationFence())
+              : current.reservationFence();
+      int changed =
+          dsl.execute(
+              "UPDATE account_tenant_capacity_reservations SET state = ?, execution_status = ?, owner_readback = ?, owner_readback_digest = ?, reservation_fence = ?, recovery_attempt_count = ?, next_reconcile_at = NULL "
+                  + "WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ? AND admission_attempt_id = ? AND mutation_digest = ? AND reservation_fence = ? AND recovery_owner = ? AND recovery_claim_fence = ? AND state = 'RESERVED' AND execution_status = 'OWNER_EXECUTION_PENDING'",
+              next.name(),
+              committed ? "COMMITTED" : "NOT_EXECUTED_AFTER_AUTHORIZATION",
+              exactProof,
+              sha256(exactProof),
+              reservationFence,
+              attempt,
+              request.identity().tenantId(),
+              request.identity().requestId(),
+              request.identity().admissionId(),
+              request.admissionAttemptId(),
+              request.mutationDigest(),
+              current.reservationFence(),
+              workerId,
+              claim.fence());
+      if (changed != 1) throw conflict();
+      return capacity.exact(request, Objects.requireNonNull(capacity.find(request.identity())));
+    });
   }
 
   private void moveUsage(Request request, boolean committed) {

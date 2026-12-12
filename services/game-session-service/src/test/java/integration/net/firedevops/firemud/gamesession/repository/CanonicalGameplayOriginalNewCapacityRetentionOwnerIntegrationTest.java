@@ -1046,14 +1046,13 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
             () -> capacityOwner().requireAdmittedLogoutFence(logout, execution, deadline()))
         .isInstanceOf(IllegalStateException.class);
     assertThat(physicalImage()).isEqualTo(physical);
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .dsl()
-                    .execute(
-                        "DELETE FROM game_session_original_new_admitted_logout_intent WHERE"
-                            + " logout_id = ?",
-                        logout))
+    assertThatThrownBy(() ->
+            fixture
+                .dsl()
+                .execute(
+                    "DELETE FROM game_session_original_new_admitted_logout_intent WHERE"
+                        + " logout_id = ?",
+                    logout))
         .isInstanceOf(org.jooq.exception.DataAccessException.class);
     var binding = admitted.candidate().bindingIdentity();
     var ref = binding.bindingRef();
@@ -1098,15 +1097,11 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
             RedisScriptCatalog.fromContributions(List.of()),
             CLOCK,
             tags);
-    assertThatThrownBy(
-            () ->
-                ownerWithoutLogoutDescriptor.requireAdmittedLogoutFence(
-                    logout, execution, deadline()))
+    assertThatThrownBy(() ->
+            ownerWithoutLogoutDescriptor.requireAdmittedLogoutFence(logout, execution, deadline()))
         .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(
-            () ->
-                capacityOwner()
-                    .requireAdmittedLogoutFence(UUID.randomUUID(), execution, deadline()))
+    assertThatThrownBy(() ->
+            capacityOwner().requireAdmittedLogoutFence(UUID.randomUUID(), execution, deadline()))
         .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class);
     assertThat(physicalImage()).isEqualTo(fenced);
     assertThat(sqlImage()).isEqualTo(sql);

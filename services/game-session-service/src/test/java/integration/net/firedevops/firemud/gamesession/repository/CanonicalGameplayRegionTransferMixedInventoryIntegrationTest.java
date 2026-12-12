@@ -213,11 +213,10 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
           connection
               .sync()
               .hgetall(ascii(origin.redisKey()))
-              .forEach(
-                  (key, value) ->
-                      fields.put(
-                          new String(key, StandardCharsets.US_ASCII),
-                          new String(value, StandardCharsets.US_ASCII)));
+              .forEach((key, value) ->
+                  fields.put(
+                      new String(key, StandardCharsets.US_ASCII),
+                      new String(value, StandardCharsets.US_ASCII)));
           assertThat(fields)
               .containsExactlyInAnyOrderEntriesOf(
                   Map.of(
@@ -337,7 +336,9 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
       try (var connection = proof.redis.connect(ByteArrayCodec.INSTANCE)) {
         assertThat(connection.sync().pexpire(ascii(original.grant.key()), 0L)).isTrue();
       }
-      var leases = new CanonicalGameplayRegionLeaseRedisOwner(proof.redis, proof.coordinationUri, proof.scripts);
+      var leases =
+          new CanonicalGameplayRegionLeaseRedisOwner(
+              proof.redis, proof.coordinationUri, proof.scripts);
       long initialDeadline = transferDeadline();
       long start = System.nanoTime();
       var grant =
@@ -389,8 +390,8 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
       long installStart = System.nanoTime();
       CanonicalGameplayRegionRuntimeStatus installed = null;
       if (loseLastMarker) {
-        assertThatThrownBy(
-                () -> proof.installCalibrationTransfer(transfer, transferId, leases, grant, deadline))
+        assertThatThrownBy(() ->
+                proof.installCalibrationTransfer(transfer, transferId, leases, grant, deadline))
             .isInstanceOf(IllegalStateException.class)
             .hasMessage("Original NEW capacity execution is indeterminate");
       } else {
@@ -425,10 +426,9 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
         assertThat(proof.transfers.readCurrent(transferId, last.ordinal()).controlState())
             .isEqualTo("FROZEN");
         assertThat(proof.physicalExecutionExists(last.execution())).isFalse();
-        assertThatThrownBy(
-                () ->
-                    proof.installCalibrationTransfer(
-                        transfer, transferId, leases, grant, transferDeadline()))
+        assertThatThrownBy(() ->
+                proof.installCalibrationTransfer(
+                    transfer, transferId, leases, grant, transferDeadline()))
             .isInstanceOf(IllegalStateException.class)
             .hasMessage("Original NEW capacity execution is indeterminate");
         assertThat(proof.currentOwner()).isEqualTo(proof.prior);

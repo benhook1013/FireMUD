@@ -29,9 +29,9 @@ import org.springframework.transaction.support.TransactionTemplate;
  * inputs, or if retained history cannot be fully qualified, inspection protects the whole affected
  * reservation scope. Where inputs and history are qualified, inspection protects exact current and
  * immutable historical evaluation references, including terminal reservations. An unreferenced
- * candidate is not authorization to delete. There is
- * no cleanup operation or policy-approval API here. Existing database UPDATE/DELETE/TRUNCATE guards
- * remain unchanged and reject physical cleanup.
+ * candidate is not authorization to delete. There is no cleanup operation or policy-approval API
+ * here. Existing database UPDATE/DELETE/TRUNCATE guards remain unchanged and reject physical
+ * cleanup.
  */
 @SuppressFBWarnings(value = "EI_EXPOSE_REP2", justification = "Private Account owner collaborator.")
 public final class AccountCapacityEvaluationRetentionInspectionOwner {

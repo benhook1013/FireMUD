@@ -275,56 +275,55 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
             : CanonicalGameplayCapacityOrigin.State.CLOSURE_CLAIMED;
     var retained =
         sql()
-            .transactionResult(
-                configuration -> {
-                  var tx = DSL.using(configuration);
-                  if (!CanonicalGameplayCapacityOriginRepository.requireObservationInTransaction(
-                      tx, origin, permit, clock.instant(), resolution)) return null;
-                  if (resolution.status()
-                      == net.firedevops.firemud.common.account.capacity
-                          .AccountCapacityOriginResolution.Status.UNKNOWN) return null;
-                  var claimed =
-                      CanonicalGameplayCapacityOriginRepository.claimInTransaction(
-                          tx, origin, before.ownerId(), before.ownerFence(), target, resolution);
-                  if (!denied) {
-                    var execution =
-                        new OriginalNewCapacityExecution(
-                            resolution.request(),
-                            resolution.reservation(),
-                            origin.transitionId(),
-                            origin.candidateDigest(),
-                            origin.selectedOwnerId(),
-                            origin.selectedOwnerFence());
-                    CanonicalGameplayCapacityEvidenceBudget.requireCharge(
-                        tx, execution, origin.tenantGameplayTag());
-                    Record existing = find(tx, execution);
-                    if (existing != null) {
-                      exact(existing, execution);
-                      if (!"CLOSURE_CLAIMED".equals(existing.get("status", String.class))
-                          && !"CLOSED".equals(existing.get("status", String.class)))
-                        throw unavailable();
-                    } else if (tx.execute(
-                            "INSERT INTO "
-                                + TABLE
-                                + " (tenant_id,request_id,admission_id,admission_attempt_id,transition_id,capacity_rearm_fence,reservation_id,reservation_fence,mutation_digest,execution_digest,canonical_execution,selected_owner_id,selected_owner_fence,tenant_gameplay_tag,status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'CLOSURE_CLAIMED')",
-                            resolution.request().identity().tenantId(),
-                            resolution.request().identity().requestId(),
-                            resolution.request().identity().admissionId(),
-                            resolution.request().admissionAttemptId(),
-                            origin.transitionId(),
-                            resolution.request().capacityRearmFence(),
-                            resolution.reservation().reservationId(),
-                            resolution.reservation().reservationFence(),
-                            resolution.request().mutationDigest(),
-                            execution.digest(),
-                            execution.canonicalBytes(),
-                            origin.selectedOwnerId(),
-                            origin.selectedOwnerFence(),
-                            origin.tenantGameplayTag())
-                        != 1) throw unavailable();
-                  }
-                  return claimed;
-                });
+            .transactionResult(configuration -> {
+              var tx = DSL.using(configuration);
+              if (!CanonicalGameplayCapacityOriginRepository.requireObservationInTransaction(
+                  tx, origin, permit, clock.instant(), resolution)) return null;
+              if (resolution.status()
+                  == net.firedevops.firemud.common.account.capacity.AccountCapacityOriginResolution
+                      .Status.UNKNOWN) return null;
+              var claimed =
+                  CanonicalGameplayCapacityOriginRepository.claimInTransaction(
+                      tx, origin, before.ownerId(), before.ownerFence(), target, resolution);
+              if (!denied) {
+                var execution =
+                    new OriginalNewCapacityExecution(
+                        resolution.request(),
+                        resolution.reservation(),
+                        origin.transitionId(),
+                        origin.candidateDigest(),
+                        origin.selectedOwnerId(),
+                        origin.selectedOwnerFence());
+                CanonicalGameplayCapacityEvidenceBudget.requireCharge(
+                    tx, execution, origin.tenantGameplayTag());
+                Record existing = find(tx, execution);
+                if (existing != null) {
+                  exact(existing, execution);
+                  if (!"CLOSURE_CLAIMED".equals(existing.get("status", String.class))
+                      && !"CLOSED".equals(existing.get("status", String.class)))
+                    throw unavailable();
+                } else if (tx.execute(
+                        "INSERT INTO "
+                            + TABLE
+                            + " (tenant_id,request_id,admission_id,admission_attempt_id,transition_id,capacity_rearm_fence,reservation_id,reservation_fence,mutation_digest,execution_digest,canonical_execution,selected_owner_id,selected_owner_fence,tenant_gameplay_tag,status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'CLOSURE_CLAIMED')",
+                        resolution.request().identity().tenantId(),
+                        resolution.request().identity().requestId(),
+                        resolution.request().identity().admissionId(),
+                        resolution.request().admissionAttemptId(),
+                        origin.transitionId(),
+                        resolution.request().capacityRearmFence(),
+                        resolution.reservation().reservationId(),
+                        resolution.reservation().reservationFence(),
+                        resolution.request().mutationDigest(),
+                        execution.digest(),
+                        execution.canonicalBytes(),
+                        origin.selectedOwnerId(),
+                        origin.selectedOwnerFence(),
+                        origin.tenantGameplayTag())
+                    != 1) throw unavailable();
+              }
+              return claimed;
+            });
     if (retained == null) throw unavailable();
     long physicalDeadline =
         Math.min(
@@ -866,8 +865,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
           var tx = DSL.using(configuration);
           // The send-state trigger requires READ COMMITTED; never inherit a stricter default.
           tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
-          if (origin != null)
-            CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(tx);
+          if (origin != null) CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(tx);
           requireSelectedOwner(tx, candidate, selected);
           requireProvisionalTransitionForCapacity(tx, candidate.bindingDecisionId());
           if (origin == null) {
@@ -1025,15 +1023,14 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
           var retained =
               owner
                   .sql()
-                  .transactionResult(
-                      configuration ->
-                          CanonicalGameplayCapacityOriginRepository.claimInTransaction(
-                              DSL.using(configuration),
-                              origin,
-                              before.ownerId(),
-                              before.ownerFence(),
-                              CanonicalGameplayCapacityOrigin.State.DENIED,
-                              resolution));
+                  .transactionResult(configuration ->
+                      CanonicalGameplayCapacityOriginRepository.claimInTransaction(
+                          DSL.using(configuration),
+                          origin,
+                          before.ownerId(),
+                          before.ownerFence(),
+                          CanonicalGameplayCapacityOrigin.State.DENIED,
+                          resolution));
           owner
               .originRedis()
               .apply(
@@ -1047,21 +1044,20 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
                   owner.budget.absoluteDeadlineMillis());
           owner
               .sql()
-              .transaction(
-                  configuration -> {
-                    var tx = DSL.using(configuration);
-                    tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
-                    var selected =
-                        new CurrentOwner(origin.selectedOwnerId(), origin.selectedOwnerFence());
-                    requireSelectedOwner(tx, origin.candidate(), selected);
-                    CanonicalGameplayCapacityEvidenceBudget.settleDenied(
-                        tx,
-                        origin.request(),
-                        origin.candidateDigest(),
-                        selected,
-                        origin.tenantGameplayTag(),
-                        denial);
-                  });
+              .transaction(configuration -> {
+                var tx = DSL.using(configuration);
+                tx.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+                var selected =
+                    new CurrentOwner(origin.selectedOwnerId(), origin.selectedOwnerFence());
+                requireSelectedOwner(tx, origin.candidate(), selected);
+                CanonicalGameplayCapacityEvidenceBudget.settleDenied(
+                    tx,
+                    origin.request(),
+                    origin.candidateDigest(),
+                    selected,
+                    origin.tenantGameplayTag(),
+                    denial);
+              });
           return null;
         });
   }
@@ -1237,12 +1233,12 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
         }
         install =
             finalOwner.prepareCapacityInstall(
-                    source,
-                    template,
-                    accountOpen,
-                    issuerOpen,
-                    execution,
-                    budget.deadline().withLimit(deadline));
+                source,
+                template,
+                accountOpen,
+                issuerOpen,
+                execution,
+                budget.deadline().withLimit(deadline));
       } catch (RuntimeException preparationFailure) {
         // Only an exact concurrent dispatcher can turn a preflight failure into read-only recovery.
         Record concurrentlyRetained = find(sql(), execution);
