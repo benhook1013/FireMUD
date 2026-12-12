@@ -80,6 +80,23 @@ class AccountCheckoutReceivingConfigurationTest {
   }
 
   @Test
+  void rejectsRelaxedBooleanOptInWithoutRegisteringClients() {
+    for (String configured : new String[] {"yes", "1", "off", " true "}) {
+      try (var context = new AnnotationConfigApplicationContext()) {
+        context.getEnvironment().setActiveProfiles("isolated-checkout-receiving");
+        addProperties(context, Map.of("firemud.account.checkout-receiving.enabled", configured));
+        context.register(AccountCheckoutReceivingConfiguration.class);
+
+        Throwable failure = catchThrowable(context::refresh);
+
+        assertThat(failure).as("configured enabled: %s", configured).isNotNull();
+        assertThat(messageChain(failure))
+            .contains("Checkout receiving enabled must be true or false");
+      }
+    }
+  }
+
+  @Test
   void isolatedReceivingProfileCannotRunWithProductionProfile() {
     try (var context = new AnnotationConfigApplicationContext()) {
       context.getEnvironment().setActiveProfiles("isolated-checkout-receiving", "prod");
@@ -124,13 +141,39 @@ class AccountCheckoutReceivingConfigurationTest {
   }
 
   @Test
+  void enabledReceivingRejectsMissingOrNonFileAccountCa() throws Exception {
+    var properties = new AccountCheckoutReceivingProperties();
+    properties.setEnabled(true);
+    properties.setWorkloadNamespace("checkout-test");
+    properties.setAccountHttpsBaseUrl("https://account-service:8443");
+
+    for (String unset : new String[] {null, ""}) {
+      properties.setAccountCaCertPath(unset);
+      assertThat(catchThrowable(properties::validateEnabledConfiguration))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("explicit Account HTTPS CA");
+    }
+    for (Path nonFile :
+        new Path[] {temporaryDirectory.resolve("missing-ca.pem"), temporaryDirectory}) {
+      properties.setAccountCaCertPath(nonFile.toString());
+      assertThat(catchThrowable(properties::validateEnabledConfiguration))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("readable file-backed Account HTTPS CA");
+    }
+
+    Path ca = Files.writeString(temporaryDirectory.resolve("account-ca.pem"), "test CA");
+    properties.setAccountCaCertPath(ca.toString());
+    properties.validateEnabledConfiguration();
+  }
+
+  @Test
   void authenticatedAccountInvalidArgumentMapsToSafeBadRequest() {
     var authenticationClient = mock(AccountControlUiAuthenticationClient.class);
     var checkoutClient = mock(AccountCheckoutHttpClient.class);
     var controller =
         new AccountCheckoutGatewayController(
             authenticationClient, checkoutClient, receivingProperties());
-    when(authenticationClient.login(any()))
+    when(authenticationClient.login(any(), any()))
         .thenThrow(
             new AccountControlUiAuthenticationClient.AuthenticationInvalidRequestException());
     String secret = "controlled-primary-secret";
@@ -156,7 +199,8 @@ class AccountCheckoutReceivingConfigurationTest {
                 headerProperties,
                 8080,
                 java.time.Clock.systemUTC(),
-                java.util.Set.of("test")));
+                java.util.Set.of("test")),
+            true);
     var responseHolder = new AtomicReference<org.springframework.http.ResponseEntity<byte[]>>();
     trust
         .filter(
@@ -171,7 +215,7 @@ class AccountCheckoutReceivingConfigurationTest {
     assertThat(new String(response.getBody(), StandardCharsets.UTF_8))
         .contains("\"status\":\"ERROR\"")
         .doesNotContain(secret);
-    verify(authenticationClient).login(any());
+    verify(authenticationClient).login(any(), any());
   }
 
   @Test
@@ -274,7 +318,7 @@ class AccountCheckoutReceivingConfigurationTest {
   private static MockServerWebExchange receivingExchange(HttpMethod method, String path) {
     return MockServerWebExchange.from(
         MockServerHttpRequest.method(method, URI.create("https://localhost" + path))
-            .header("X-Client-IP", "192.0.2.123")
+            .remoteAddress(new java.net.InetSocketAddress("192.0.2.123", 443))
             .build());
   }
 

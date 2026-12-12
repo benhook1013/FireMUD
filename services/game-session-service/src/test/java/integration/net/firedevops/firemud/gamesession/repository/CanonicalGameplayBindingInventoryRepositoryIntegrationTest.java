@@ -152,13 +152,11 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
           .isEqualTo(beforeLeaseFreeAttempt.inventoryRevision());
       assertThat(afterLeaseFreeAttempt.bindings())
           .singleElement()
-          .satisfies(
-              candidate ->
-                  assertThat(candidate.lifecycle())
-                      .isEqualTo(
-                          net.firedevops.firemud.gamesession.binding
-                              .CanonicalGameplayBindingInventoryEntry.Lifecycle
-                              .CANDIDATE_PREPARED));
+          .satisfies(candidate ->
+              assertThat(candidate.lifecycle())
+                  .isEqualTo(
+                      net.firedevops.firemud.gamesession.binding
+                          .CanonicalGameplayBindingInventoryEntry.Lifecycle.CANDIDATE_PREPARED));
       var storedDecision =
           dsl.fetchOne(
               "SELECT admission_request_id, admission_lease_id"
@@ -173,13 +171,11 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
           .satisfies(obligation -> assertThat(obligation.expectedPriorGeneration()).isNull());
       assertThat(repository.readSnapshot().bindings())
           .singleElement()
-          .satisfies(
-              candidate ->
-                  assertThat(candidate.lifecycle())
-                      .isEqualTo(
-                          net.firedevops.firemud.gamesession.binding
-                              .CanonicalGameplayBindingInventoryEntry.Lifecycle
-                              .CANDIDATE_PREPARED));
+          .satisfies(candidate ->
+              assertThat(candidate.lifecycle())
+                  .isEqualTo(
+                      net.firedevops.firemud.gamesession.binding
+                          .CanonicalGameplayBindingInventoryEntry.Lifecycle.CANDIDATE_PREPARED));
     } finally {
       dropSchema(schema);
     }
@@ -207,13 +203,12 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
                   .PRESENT_AWAITING_COVERAGE);
       assertThat(fixture.repository().readSnapshot().accountIndexObligations())
           .singleElement()
-          .satisfies(
-              obligation ->
-                  assertThat(obligation.projectionState())
-                      .isEqualTo(
-                          net.firedevops.firemud.gamesession.binding
-                              .CanonicalGameplayBindingAccountIndexObligation.ProjectionState
-                              .PRESENT_AWAITING_COVERAGE));
+          .satisfies(obligation ->
+              assertThat(obligation.projectionState())
+                  .isEqualTo(
+                      net.firedevops.firemud.gamesession.binding
+                          .CanonicalGameplayBindingAccountIndexObligation.ProjectionState
+                          .PRESENT_AWAITING_COVERAGE));
     } finally {
       dropSchema(testSchema.schema());
     }
@@ -361,38 +356,35 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
       var completed = fixture.repository().readSnapshot();
       assertThat(completed.transitions())
           .singleElement()
-          .satisfies(
-              transition ->
-                  assertThat(transition.status())
-                      .isEqualTo(CanonicalGameplayBindingTransitionSnapshot.Status.PROVISIONAL));
+          .satisfies(transition ->
+              assertThat(transition.status())
+                  .isEqualTo(CanonicalGameplayBindingTransitionSnapshot.Status.PROVISIONAL));
       assertThat(completed.bindings())
           .singleElement()
-          .satisfies(
-              candidate -> {
-                assertThat(candidate.lifecycle())
-                    .isEqualTo(
-                        net.firedevops.firemud.gamesession.binding
-                            .CanonicalGameplayBindingInventoryEntry.Lifecycle.PROVISIONAL);
-                assertThat(candidate.accountIndexState())
-                    .isEqualTo(
-                        net.firedevops.firemud.gamesession.binding
-                            .CanonicalGameplayBindingInventoryEntry.IndexState.ACKNOWLEDGED);
-              });
+          .satisfies(candidate -> {
+            assertThat(candidate.lifecycle())
+                .isEqualTo(
+                    net.firedevops.firemud.gamesession.binding
+                        .CanonicalGameplayBindingInventoryEntry.Lifecycle.PROVISIONAL);
+            assertThat(candidate.accountIndexState())
+                .isEqualTo(
+                    net.firedevops.firemud.gamesession.binding
+                        .CanonicalGameplayBindingInventoryEntry.IndexState.ACKNOWLEDGED);
+          });
       assertThat(completed.accountIndexObligations())
           .singleElement()
-          .satisfies(
-              obligation -> {
-                assertThat(obligation.status())
-                    .isEqualTo(
-                        net.firedevops.firemud.gamesession.binding
-                            .CanonicalGameplayBindingAccountIndexObligation.Status.ACKNOWLEDGED);
-                assertThat(obligation.projectionState())
-                    .isEqualTo(
-                        net.firedevops.firemud.gamesession.binding
-                            .CanonicalGameplayBindingAccountIndexObligation.ProjectionState
-                            .PRESENT_AWAITING_COVERAGE);
-                assertThat(obligation.projectedMember()).isEqualTo(operation.member());
-              });
+          .satisfies(obligation -> {
+            assertThat(obligation.status())
+                .isEqualTo(
+                    net.firedevops.firemud.gamesession.binding
+                        .CanonicalGameplayBindingAccountIndexObligation.Status.ACKNOWLEDGED);
+            assertThat(obligation.projectionState())
+                .isEqualTo(
+                    net.firedevops.firemud.gamesession.binding
+                        .CanonicalGameplayBindingAccountIndexObligation.ProjectionState
+                        .PRESENT_AWAITING_COVERAGE);
+            assertThat(obligation.projectedMember()).isEqualTo(operation.member());
+          });
 
       var controlAfter =
           Objects.requireNonNull(
@@ -520,6 +512,19 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
               net.firedevops.firemud.gamesession.binding
                   .CanonicalGameplayBindingAccountIndexProjectionReceipt.State
                   .PRESENT_AWAITING_COVERAGE);
+      var persistedObservation =
+          testSchema
+              .dsl()
+              .fetchSingle(
+                  "SELECT projection_state, projection_member, projection_inventory_revision"
+                      + " FROM game_session_canonical_binding_account_index_obligation"
+                      + " WHERE transition_id = ? AND obligation_ordinal = 0",
+                  TRANSITION_ID);
+      assertThat(persistedObservation.get("projection_state", String.class))
+          .isEqualTo("PRESENT_AWAITING_COVERAGE");
+      assertThat(persistedObservation.get("projection_member", String.class)).isEqualTo(member);
+      assertThat(persistedObservation.get("projection_inventory_revision").toString())
+          .isEqualTo(historicalObservation.projectionInventoryRevision().toString());
       var beforeRepair = fixture.repository().readSnapshot();
       assertThat(beforeRepair.accountIndexObligations().getFirst().status())
           .isEqualTo(
@@ -532,7 +537,7 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
         assertThat(operation.originalObligation().projectionInventoryRevision()).isNull();
       } else {
         assertThat(operation.originalObligation().projectedMember()).isEqualTo(member);
-        assertThat(operation.originalObligation().inventoryRevision())
+        assertThat(operation.originalObligation().projectionInventoryRevision())
             .isEqualTo(historicalObservation.projectionInventoryRevision());
       }
       assertThat(fixture.repository().readSnapshot()).isEqualTo(beforeRepair);
@@ -542,74 +547,50 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
               redisFixture.applicationClient(),
               RedisScriptCatalog.loadInstalled(getClass().getClassLoader()));
       var readback = redisOwner.projectAndRead(operation);
+      String frozenProjectionSql =
+          "SELECT original_projection_state, original_projection_member,"
+              + " original_projection_inventory_revision"
+              + " FROM game_session_canonical_account_member_repair_operation"
+              + " WHERE transition_id = ?";
+      var frozenProjection = testSchema.dsl().fetchSingle(frozenProjectionSql, TRANSITION_ID);
       var acknowledgement =
           fixture.repository().acknowledgeAccountMemberRepair(operation, readback);
+      assertThat(testSchema.dsl().fetchSingle(frozenProjectionSql, TRANSITION_ID))
+          .isEqualTo(frozenProjection);
       assertThat(acknowledgement.member()).isEqualTo(member);
       var completed = fixture.repository().readSnapshot();
       assertThat(completed.accountIndexObligations().getFirst().projectionInventoryRevision())
-          .isEqualTo(
-              observeAfterFreeze
-                  ? completed.inventoryRevision()
-                  : historicalObservation.projectionInventoryRevision());
+          .isEqualTo(historicalObservation.projectionInventoryRevision());
+      if (observeAfterFreeze) {
+        assertThat(historicalObservation.projectionInventoryRevision())
+            .isGreaterThan(operation.inventorySnapshotRevision())
+            .isLessThan(completed.inventoryRevision());
+      }
+      String repairImageSql =
+          "SELECT to_jsonb(repair)::text AS evidence, repair.xmin::text AS row_version FROM"
+              + " game_session_canonical_account_member_repair_operation repair"
+              + " WHERE transition_id = ?";
+      var immutableRepairBefore = testSchema.dsl().fetchSingle(repairImageSql, TRANSITION_ID);
       assertThat(fixture.repository().acknowledgeAccountMemberRepair(operation, readback))
           .isEqualTo(acknowledgement);
-      var immutableRepairBefore =
-          testSchema
-              .dsl()
-              .fetchSingle(
-                  "SELECT to_jsonb(repair)::text AS evidence FROM"
-                      + " game_session_canonical_account_member_repair_operation repair"
-                      + " WHERE transition_id = ?",
-                  TRANSITION_ID)
-              .get("evidence", String.class);
-      if (observeAfterFreeze) {
-        // Reproduce the old COALESCE writer's completed row, not a new repair operation.
-        testSchema
-            .dsl()
-            .execute(
-                "UPDATE game_session_canonical_binding_account_index_obligation"
-                    + " SET projection_inventory_revision = ? WHERE transition_id = ?",
-                historicalObservation.projectionInventoryRevision(),
-                TRANSITION_ID);
-      }
-      try (var migration =
-          getClass()
-              .getResourceAsStream(
-                  "/db/migration/V1065.0.13__repair_frozen_required_member_projection.sql")) {
-        assertThat(migration).isNotNull();
-        String correction =
-            new String(migration.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8)
-                .split("-- Runtime-family catalog registration", 2)[0];
-        assertThat(testSchema.dsl().execute(correction)).isEqualTo(observeAfterFreeze ? 1 : 0);
-        assertThat(testSchema.dsl().execute(correction)).isZero();
-      }
-      assertThat(
-              testSchema
-                  .dsl()
-                  .fetchSingle(
-                      "SELECT to_jsonb(repair)::text AS evidence FROM"
-                          + " game_session_canonical_account_member_repair_operation repair"
-                          + " WHERE transition_id = ?",
-                      TRANSITION_ID)
-                  .get("evidence", String.class))
+      assertThat(acknowledgement.operation()).isEqualTo(operation);
+      assertThat(testSchema.dsl().fetchSingle(repairImageSql, TRANSITION_ID))
           .isEqualTo(immutableRepairBefore);
-      assertThat(fixture.repository().readSnapshot().accountIndexObligations())
-          .isEqualTo(completed.accountIndexObligations());
+      assertThat(fixture.repository().readSnapshot()).isEqualTo(completed);
       assertThat(fixture.repository().readSnapshot().accountIndexObligations())
           .singleElement()
-          .satisfies(
-              obligation -> {
-                assertThat(obligation.status())
-                    .isEqualTo(
-                        net.firedevops.firemud.gamesession.binding
-                            .CanonicalGameplayBindingAccountIndexObligation.Status.ACKNOWLEDGED);
-                assertThat(obligation.projectionState())
-                    .isEqualTo(
-                        net.firedevops.firemud.gamesession.binding
-                            .CanonicalGameplayBindingAccountIndexObligation.ProjectionState
-                            .PRESENT_AWAITING_COVERAGE);
-                assertThat(obligation.projectedMember()).isEqualTo(member);
-              });
+          .satisfies(obligation -> {
+            assertThat(obligation.status())
+                .isEqualTo(
+                    net.firedevops.firemud.gamesession.binding
+                        .CanonicalGameplayBindingAccountIndexObligation.Status.ACKNOWLEDGED);
+            assertThat(obligation.projectionState())
+                .isEqualTo(
+                    net.firedevops.firemud.gamesession.binding
+                        .CanonicalGameplayBindingAccountIndexObligation.ProjectionState
+                        .PRESENT_AWAITING_COVERAGE);
+            assertThat(obligation.projectedMember()).isEqualTo(member);
+          });
     } finally {
       if (redisFixture != null) {
         redisFixture.deleteAccountKey(ACCOUNT_ID);
@@ -669,20 +650,18 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
       var snapshot = fixture.repository().readSnapshot();
       assertThat(snapshot.accountIndexObligations())
           .singleElement()
-          .satisfies(
-              obligation ->
-                  assertThat(obligation.status())
-                      .isEqualTo(
-                          net.firedevops.firemud.gamesession.binding
-                              .CanonicalGameplayBindingAccountIndexObligation.Status.REQUIRED));
+          .satisfies(obligation ->
+              assertThat(obligation.status())
+                  .isEqualTo(
+                      net.firedevops.firemud.gamesession.binding
+                          .CanonicalGameplayBindingAccountIndexObligation.Status.REQUIRED));
       assertThat(snapshot.bindings())
           .singleElement()
-          .satisfies(
-              candidate ->
-                  assertThat(candidate.accountIndexState())
-                      .isEqualTo(
-                          net.firedevops.firemud.gamesession.binding
-                              .CanonicalGameplayBindingInventoryEntry.IndexState.REPAIR_REQUIRED));
+          .satisfies(candidate ->
+              assertThat(candidate.accountIndexState())
+                  .isEqualTo(
+                      net.firedevops.firemud.gamesession.binding
+                          .CanonicalGameplayBindingInventoryEntry.IndexState.REPAIR_REQUIRED));
       var pending =
           Objects.requireNonNull(
               testSchema
@@ -878,15 +857,14 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
               RedisScriptCatalog.loadInstalled(getClass().getClassLoader()));
       redisOwner.projectAndRead(operation);
 
-      assertThatThrownBy(
-              () ->
-                  testSchema
-                      .dsl()
-                      .execute(
-                          "UPDATE game_session_canonical_binding_transition"
-                              + " SET status = 'ABORTED' WHERE transition_id = ?"
-                              + " AND status = 'PROVISIONAL'",
-                          TRANSITION_ID))
+      assertThatThrownBy(() ->
+              testSchema
+                  .dsl()
+                  .execute(
+                      "UPDATE game_session_canonical_binding_transition"
+                          + " SET status = 'ABORTED' WHERE transition_id = ?"
+                          + " AND status = 'PROVISIONAL'",
+                      TRANSITION_ID))
           .isInstanceOfSatisfying(
               org.jooq.exception.DataAccessException.class,
               failure -> {
@@ -1006,36 +984,33 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
       try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
         try {
           Future<Integer> runtimeMutation =
-              executor.submit(
-                  () ->
-                      testSchema
-                          .dsl()
-                          .transactionResult(
-                              configuration -> {
-                                DSLContext transaction = DSL.using(configuration);
-                                var runtime =
-                                    transaction.fetchOne(
-                                        "SELECT id FROM game_instances"
-                                            + " WHERE tenant_id = ? AND id = ? FOR UPDATE",
-                                        target.gameSessionTenantId(),
-                                        target.gameInstanceId());
-                                if (runtime == null) {
-                                  throw new IllegalStateException("Expected current runtime row");
-                                }
-                                runtimeRowLocked.countDown();
-                                awaitLatch(allowRuntimeMutation);
-                                return transaction.execute(
-                                    "UPDATE game_instances SET row_version = row_version + 1"
-                                        + " WHERE tenant_id = ? AND id = ?",
-                                    target.gameSessionTenantId(),
-                                    target.gameInstanceId());
-                              }));
+              executor.submit(() ->
+                  testSchema
+                      .dsl()
+                      .transactionResult(configuration -> {
+                        DSLContext transaction = DSL.using(configuration);
+                        var runtime =
+                            transaction.fetchOne(
+                                "SELECT id FROM game_instances"
+                                    + " WHERE tenant_id = ? AND id = ? FOR UPDATE",
+                                target.gameSessionTenantId(),
+                                target.gameInstanceId());
+                        if (runtime == null) {
+                          throw new IllegalStateException("Expected current runtime row");
+                        }
+                        runtimeRowLocked.countDown();
+                        awaitLatch(allowRuntimeMutation);
+                        return transaction.execute(
+                            "UPDATE game_instances SET row_version = row_version + 1"
+                                + " WHERE tenant_id = ? AND id = ?",
+                            target.gameSessionTenantId(),
+                            target.gameInstanceId());
+                      }));
 
           assertThat(runtimeRowLocked.await(5, TimeUnit.SECONDS)).isTrue();
           Future<CanonicalGameplayBindingTransitionSnapshot> decisionAcquisition =
-              executor.submit(
-                  () ->
-                      fixture.repository().markProvisional(fixture.evidence(), fixture.decision()));
+              executor.submit(() ->
+                  fixture.repository().markProvisional(fixture.evidence(), fixture.decision()));
 
           awaitBindingLockWait(testSchema.dsl(), applicationName);
           allowRuntimeMutation.countDown();
@@ -1059,31 +1034,29 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
           CountDownLatch projectionRuntimeRowLocked = new CountDownLatch(1);
           CountDownLatch allowFencedRuntimeMutation = new CountDownLatch(1);
           Future<Integer> fencedRuntimeMutation =
-              executor.submit(
-                  () ->
-                      testSchema
-                          .dsl()
-                          .transactionResult(
-                              configuration -> {
-                                DSLContext transaction = DSL.using(configuration);
-                                var runtime =
-                                    transaction.fetchOne(
-                                        "SELECT id FROM game_instances"
-                                            + " WHERE tenant_id = ? AND id = ? FOR UPDATE",
-                                        target.gameSessionTenantId(),
-                                        target.gameInstanceId());
-                                if (runtime == null) {
-                                  throw new IllegalStateException("Expected current runtime row");
-                                }
-                                projectionRuntimeRowLocked.countDown();
-                                awaitLatch(allowFencedRuntimeMutation);
-                                return transaction.execute(
-                                    "UPDATE game_instances SET status = 'STOPPED',"
-                                        + " row_version = row_version + 1"
-                                        + " WHERE tenant_id = ? AND id = ?",
-                                    target.gameSessionTenantId(),
-                                    target.gameInstanceId());
-                              }));
+              executor.submit(() ->
+                  testSchema
+                      .dsl()
+                      .transactionResult(configuration -> {
+                        DSLContext transaction = DSL.using(configuration);
+                        var runtime =
+                            transaction.fetchOne(
+                                "SELECT id FROM game_instances"
+                                    + " WHERE tenant_id = ? AND id = ? FOR UPDATE",
+                                target.gameSessionTenantId(),
+                                target.gameInstanceId());
+                        if (runtime == null) {
+                          throw new IllegalStateException("Expected current runtime row");
+                        }
+                        projectionRuntimeRowLocked.countDown();
+                        awaitLatch(allowFencedRuntimeMutation);
+                        return transaction.execute(
+                            "UPDATE game_instances SET status = 'STOPPED',"
+                                + " row_version = row_version + 1"
+                                + " WHERE tenant_id = ? AND id = ?",
+                            target.gameSessionTenantId(),
+                            target.gameInstanceId());
+                      }));
           Future<?> accountIndexReadback;
           try {
             assertThat(projectionRuntimeRowLocked.await(5, TimeUnit.SECONDS)).isTrue();
@@ -1092,11 +1065,10 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
             String member =
                 CanonicalGameplayAccountIndexMember.of(provisionalEvidence.candidate()).value();
             accountIndexReadback =
-                executor.submit(
-                    () ->
-                        fixture
-                            .repository()
-                            .markCandidateAccountIndexPresent(provisionalEvidence, member));
+                executor.submit(() ->
+                    fixture
+                        .repository()
+                        .markCandidateAccountIndexPresent(provisionalEvidence, member));
             awaitBindingLockWait(testSchema.dsl(), applicationName);
           } finally {
             allowFencedRuntimeMutation.countDown();
@@ -1208,20 +1180,17 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
       assertThat(snapshot.bindings())
           .allSatisfy(row -> assertThat(row.identity().issuerId()).isEqualTo(ISSUER_ID));
       assertThat(snapshot.bindings())
-          .anySatisfy(
-              row ->
-                  assertThat(row.lifecycle())
-                      .isEqualTo(
-                          net.firedevops.firemud.gamesession.binding
-                              .CanonicalGameplayBindingInventoryEntry.Lifecycle.ACTIVE));
+          .anySatisfy(row ->
+              assertThat(row.lifecycle())
+                  .isEqualTo(
+                      net.firedevops.firemud.gamesession.binding
+                          .CanonicalGameplayBindingInventoryEntry.Lifecycle.ACTIVE));
       assertThat(snapshot.bindings())
-          .anySatisfy(
-              row ->
-                  assertThat(row.lifecycle())
-                      .isEqualTo(
-                          net.firedevops.firemud.gamesession.binding
-                              .CanonicalGameplayBindingInventoryEntry.Lifecycle
-                              .CANDIDATE_PREPARED));
+          .anySatisfy(row ->
+              assertThat(row.lifecycle())
+                  .isEqualTo(
+                      net.firedevops.firemud.gamesession.binding
+                          .CanonicalGameplayBindingInventoryEntry.Lifecycle.CANDIDATE_PREPARED));
       assertThat(snapshot.accountIndexObligations()).hasSize(2);
       assertThat(snapshot.accountIndexObligations().get(0).expectedPriorGeneration())
           .isEqualTo(BigInteger.valueOf(5));
@@ -1442,7 +1411,7 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
             .withAuthentication(MEMBER_REPAIR_PRINCIPAL, MEMBER_REPAIR_PASSWORD)
             .build();
     applicationUri.setTimeout(Duration.ofSeconds(5));
-    RedisClient applicationClient = RedisClient.create(applicationUri);
+    RedisClient applicationClient = PinnedRedisClient.create(applicationUri);
     applicationClient.setOptions(
         ClientOptions.builder()
             .autoReconnect(false)

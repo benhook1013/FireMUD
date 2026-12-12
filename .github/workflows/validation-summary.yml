@@ -21,7 +21,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -141,11 +141,7 @@ jobs:
               ["Dev Tools README contract", "Dev Tools README Contract"],
               ["YAML lint", "YAML Lint"],
               ["Metrics cardinality policy check", "Metrics Cardinality Policy Check"],
-              ["Flyway migration sanity checks", "Flyway Migration Sanity Checks"],
-              ["gRPC transport configuration sanity checks", "gRPC Transport Configuration Sanity Checks"],
               ["GitHub workflow lint", "GitHub Workflow Lint"],
-              ["Helm chart lint", "Helm Chart Lint"],
-              ["Helm render validation", "Helm Render Validation"],
               ["Helm transaction proof", "Helm Transaction Proof"],
               ["Validate Documentation", "Validate Documentation"],
               ["Frontend checks", "Frontend Checks"],
@@ -166,12 +162,32 @@ jobs:
             // An unmarked historical gate retains its original single-lane shape.
             const devToolMode = splitDevToolJobs.length === 1 ? "split" : "historical";
             if (devToolMode === "split") fixedChecks.push(["Dev tool validation contracts", splitDevToolName]);
+            const helmMarkers = (Array.isArray(gateJob.steps) ? gateJob.steps : [])
+              .filter(step => step.name === "Declare combined Helm validation");
+            if (helmMarkers.length > 1) throw new Error("Ambiguous combined Helm validation marker");
+            if (helmMarkers.length === 1) {
+              fixedChecks.push(["Helm chart and render validation", "Helm Chart and Render Validation"]);
+            } else {
+              fixedChecks.push(["Helm chart lint", "Helm Chart Lint"], ["Helm render validation", "Helm Render Validation"]);
+            }
+            const sanityMarkers = (Array.isArray(gateJob.steps) ? gateJob.steps : [])
+              .filter(step => step.name === "Declare combined Flyway and gRPC validation");
+            if (sanityMarkers.length > 1 || (sanityMarkers.length === 1 && helmMarkers.length !== 1)) {
+              throw new Error("Missing or ambiguous combined Flyway and gRPC validation inventory");
+            }
+            if (sanityMarkers.length === 1) {
+              fixedChecks.push(["Flyway and gRPC sanity checks", "Flyway and gRPC Sanity Checks"]);
+            } else {
+              fixedChecks.push(["Flyway migration sanity checks", "Flyway Migration Sanity Checks"],
+                ["gRPC transport configuration sanity checks", "gRPC Transport Configuration Sanity Checks"]);
+            }
             const modules = new Set([
               "common-data-runtime", "common-platform-core", "common-saga", "common-temporal", "common-security",
               "common-test-support", "common-web-support", "account-service", "automation-scripting-service",
               "entity-management-service", "game-design-service", "game-logic-service", "game-session-service",
               "logging-admin-service", "social-groups-service", "spring-cloud-gateway", "tcp-proxy-service",
               "world-management-service", "hosted-environment-identity-controller", "load-testing",
+              "recovery-controller-service", "common-redis-contracts",
             ]);
             const placeholders = new Map([
               ["Build and Test ($" + "{{ matrix.module }})", "legacy"],

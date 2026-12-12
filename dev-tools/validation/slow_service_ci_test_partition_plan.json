@@ -23,10 +23,6 @@
               "partition": 4,
               "weight_seconds": 33.287
             },
-            "integration.net.firedevops.firemud.accountservice.authordraft.AccountDraftFenceHistoryPostgresIntegrationTest": {
-              "partition": 4,
-              "weight_seconds": 5.093
-            },
             "integration.net.firedevops.firemud.accountservice.hostedterms.HostedTermsDisclosureHandoffPostgresIntegrationTest": {
               "partition": 2,
               "weight_seconds": 46.263
@@ -106,10 +102,6 @@
             "integration.net.firedevops.firemud.accountservice.repository.AccountSourceCurrentnessForwardMigrationsPostgresIntegrationTest": {
               "partition": 1,
               "weight_seconds": 41.182
-            },
-            "integration.net.firedevops.firemud.accountservice.repository.AccountSourceFoundationV73UpgradePostgresIntegrationTest": {
-              "partition": 4,
-              "weight_seconds": 4.159
             },
             "integration.net.firedevops.firemud.accountservice.repository.AccountStartSessionActivationProtectionPostgresIntegrationTest": {
               "partition": 4,
@@ -207,8 +199,12 @@
               "partition": 1,
               "weight_seconds": 112.149
             },
+            "net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionDispatchPostgresIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 285.492
+            },
             "net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecyclePostgresIntegrationTest": {
-              "partition": 1,
+              "partition": 2,
               "weight_seconds": 47.457
             },
             "net.firedevops.firemud.accountservice.repository.AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest": {
@@ -276,7 +272,7 @@
               "weight_seconds": 102.152
             },
             "net.firedevops.firemud.accountservice.service.session.AccountOriginalDraftOrderPostgresIntegrationTest": {
-              "partition": 4,
+              "partition": 3,
               "weight_seconds": 210.979
             },
             "net.firedevops.firemud.accountservice.service.session.AccountPublicationAuthorizationMtlsPostgresIntegrationTest": {
@@ -1373,10 +1369,6 @@
               "partition": 4,
               "weight_seconds": 47.09916302582058
             },
-            "integration.net.firedevops.firemud.gamesession.repository.CanonicalRosterCorrectionMigrationOrderingPostgresIntegrationTest": {
-              "partition": 2,
-              "weight_seconds": 8.244691343699234
-            },
             "integration.net.firedevops.firemud.gamesession.repository.GameSessionCanonicalRealmCatalogRepositoryIntegrationTest": {
               "partition": 2,
               "weight_seconds": 16.976687065494872
@@ -1385,9 +1377,17 @@
               "partition": 3,
               "weight_seconds": 10.822521113543948
             },
+            "integration.net.firedevops.firemud.gamesession.repository.GameSessionCurrentPrivatePlaytestPostgresIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 60.427
+            },
             "integration.net.firedevops.firemud.gamesession.repository.GameSessionFreshTenantAssociationRepositoryIntegrationTest": {
               "partition": 4,
               "weight_seconds": 10.740437860090609
+            },
+            "integration.net.firedevops.firemud.gamesession.repository.GameSessionInitialPlaytestLifecyclePostgresIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 693.235
             },
             "integration.net.firedevops.firemud.gamesession.repository.GameSessionOriginalStartSessionAssociationReadIntegrationTest": {
               "partition": 2,
@@ -1413,6 +1413,10 @@
               "partition": 4,
               "weight_seconds": 11.954023176970347
             },
+            "integration.net.firedevops.firemud.gamesession.service.AccountPublicJwksReadClientMtlsIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 7.413
+            },
             "integration.net.firedevops.firemud.gamesession.service.GameSessionCanonicalLaunchPreparationServiceIntegrationTest": {
               "partition": 3,
               "weight_seconds": 11.960257348118699
@@ -1420,6 +1424,14 @@
             "integration.net.firedevops.firemud.gamesession.service.GameSessionStartSessionOperatorAuthorizationCoordinatorIntegrationTest": {
               "partition": 3,
               "weight_seconds": 6.357815542797179
+            },
+            "integration.net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 49.563
+            },
+            "integration.net.firedevops.firemud.gamesession.service.impl.GameSessionJwtReadinessReceiverMtlsIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 11.16
             },
             "net.firedevops.firemud.gamesession.GameSessionApplicationIntegrationTest": {
               "partition": 2,
@@ -1436,6 +1448,10 @@
             "net.firedevops.firemud.gamesession.client.GameDesignFreshTenantCreationClientMtlsIntegrationTest": {
               "partition": 3,
               "weight_seconds": 7.566205717053286
+            },
+            "net.firedevops.firemud.gamesession.command.text.DirectTextWorldMenuRedisStoreIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 4.9
             },
             "net.firedevops.firemud.gamesession.controller.EffectiveSettingsControllerIntegrationTest": {
               "partition": 2,
@@ -1457,10 +1473,6 @@
               "partition": 1,
               "weight_seconds": 14.014416741501611
             },
-            "net.firedevops.firemud.gamesession.repository.CanonicalGameplayAccountAdmissionIntentMigrationPostgresIntegrationTest": {
-              "partition": 2,
-              "weight_seconds": 2.0645496786301676
-            },
             "net.firedevops.firemud.gamesession.repository.CanonicalGameplayAccountClosedBarrierRedisOwnerIntegrationTest": {
               "partition": 3,
               "weight_seconds": 29.59776655533918
@@ -1478,8 +1490,8 @@
               "weight_seconds": 24.41093615990798
             },
             "net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest": {
-              "partition": 2,
-              "weight_seconds": 171.72751748110628
+              "partition": 3,
+              "weight_seconds": 277.76
             },
             "net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerBindingLocalOperationRepositoryIntegrationTest": {
               "partition": 4,
@@ -1500,14 +1512,6 @@
             "net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerBootstrapPartitionRedisOwnerIntegrationTest": {
               "partition": 2,
               "weight_seconds": 12.939022218410406
-            },
-            "net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerIdentityMigrationPostgresIntegrationTest": {
-              "partition": 4,
-              "weight_seconds": 2.8749919279162923
-            },
-            "net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerLayoutBootstrapMigrationPostgresIntegrationTest": {
-              "partition": 1,
-              "weight_seconds": 2.1320865327373446
             },
             "net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerLayoutBootstrapRepositoryIntegrationTest": {
               "partition": 4,
@@ -1541,6 +1545,14 @@
               "partition": 3,
               "weight_seconds": 48.6140666148708
             },
+            "net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 537.353
+            },
+            "net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 366.448
+            },
             "net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest": {
               "partition": 4,
               "weight_seconds": 0.3065134147941114
@@ -1548,6 +1560,14 @@
             "net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest": {
               "partition": 3,
               "weight_seconds": 118.43054930529631
+            },
+            "net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewRegionHandoffIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 474.721
+            },
+            "net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 541.53
             },
             "net.firedevops.firemud.gamesession.repository.CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest": {
               "partition": 3,
@@ -1569,6 +1589,14 @@
               "partition": 4,
               "weight_seconds": 2.580946855418891
             },
+            "net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 1086.714
+            },
+            "net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionTransferSerializationIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 627.327
+            },
             "net.firedevops.firemud.gamesession.repository.CanonicalGameplayRosterReferencePostgresIntegrationTest": {
               "partition": 4,
               "weight_seconds": 98.73160750501982
@@ -1576,10 +1604,6 @@
             "net.firedevops.firemud.gamesession.repository.CanonicalGameplayTenantGameplayTagRepositoryPostgresIntegrationTest": {
               "partition": 4,
               "weight_seconds": 6.107409668338261
-            },
-            "net.firedevops.firemud.gamesession.repository.ExactScriptPatchBaseMigrationIntegrationTest": {
-              "partition": 3,
-              "weight_seconds": 2.7710890754437125
             },
             "net.firedevops.firemud.gamesession.repository.GameInstanceScriptPinMigrationIntegrationTest": {
               "partition": 1,
@@ -1593,21 +1617,21 @@
               "partition": 4,
               "weight_seconds": 2.4365218904820045
             },
-            "net.firedevops.firemud.gamesession.repository.GameSessionFreshTenantHistoryPostgresIntegrationTest": {
-              "partition": 3,
-              "weight_seconds": 2.3596337796522953
+            "net.firedevops.firemud.gamesession.repository.GameSessionRuntimeFamilyCatalogPostgresIntegrationTest": {
+              "partition": 1,
+              "weight_seconds": 254.656
             },
             "net.firedevops.firemud.gamesession.repository.GameSessionV2QuiescenceMigrationIntegrationTest": {
               "partition": 4,
               "weight_seconds": 1.9190856851685552
             },
+            "net.firedevops.firemud.gamesession.repository.GameplayAdmissionPointerCardinalityIntegrationTest": {
+              "partition": 3,
+              "weight_seconds": 6.066
+            },
             "net.firedevops.firemud.gamesession.repository.GameplayAdmissionPointerMigrationIntegrationTest": {
               "partition": 2,
               "weight_seconds": 3.9109033670679167
-            },
-            "net.firedevops.firemud.gamesession.repository.GameplayCommandAccountUuidMigrationIntegrationTest": {
-              "partition": 1,
-              "weight_seconds": 2.6349763387046323
             },
             "net.firedevops.firemud.gamesession.repository.GameplayCommandRepositoryIntegrationTest": {
               "partition": 4,
@@ -1653,6 +1677,10 @@
               "partition": 3,
               "weight_seconds": 2.124813333064264
             },
+            "net.firedevops.firemud.gamesession.service.impl.CurrentPrivatePlaytestLifecycleReadGrpcServiceIntegrationTest": {
+              "partition": 2,
+              "weight_seconds": 0.287
+            },
             "net.firedevops.firemud.gamesession.service.impl.GameInstanceServiceLifecycleIntegrationTest": {
               "partition": 1,
               "weight_seconds": 5.75621802698094
@@ -1660,6 +1688,10 @@
             "net.firedevops.firemud.gamesession.service.impl.GameSessionGrpcServicePingIntegrationTest": {
               "partition": 3,
               "weight_seconds": 0.49353854924475565
+            },
+            "net.firedevops.firemud.gamesession.service.impl.SessionContextSecretAndPresenceRedisIntegrationTest": {
+              "partition": 4,
+              "weight_seconds": 1.118
             },
             "net.firedevops.firemud.gamesession.service.impl.TickQueueControlServiceRedisIntegrationTest": {
               "partition": 1,
@@ -1695,10 +1727,6 @@
             "db.migration.V4__retain_gameplay_command_script_patch_base_provenanceTest": {
               "partition": 2,
               "weight_seconds": 0.001036787325424828
-            },
-            "net.firedevops.firemud.gamesession.CrossServiceAppHarnessTest": {
-              "partition": 2,
-              "weight_seconds": 2.515246051480633
             },
             "net.firedevops.firemud.gamesession.binding.CanonicalGameplayAccountMemberRepairOperationTest": {
               "partition": 2,
@@ -1736,6 +1764,14 @@
               "partition": 2,
               "weight_seconds": 7.684667656048825
             },
+            "net.firedevops.firemud.gamesession.client.AccountPlayerAdmissionEntitlementClientMtlsTest": {
+              "partition": 1,
+              "weight_seconds": 12.826
+            },
+            "net.firedevops.firemud.gamesession.client.AccountTenantCapacityClientMtlsTest": {
+              "partition": 3,
+              "weight_seconds": 17.959
+            },
             "net.firedevops.firemud.gamesession.client.AutomationScriptingClientTest": {
               "partition": 2,
               "weight_seconds": 0.07153832545431314
@@ -1767,6 +1803,10 @@
             "net.firedevops.firemud.gamesession.client.CanonicalPreseededActorRuntimeReferenceClientTest": {
               "partition": 4,
               "weight_seconds": 0.12026732974928007
+            },
+            "net.firedevops.firemud.gamesession.client.DirectTextIssuedConnectScopeTest": {
+              "partition": 2,
+              "weight_seconds": 0.015
             },
             "net.firedevops.firemud.gamesession.client.EntityManagementClientTest": {
               "partition": 1,
@@ -1868,6 +1908,10 @@
               "partition": 2,
               "weight_seconds": 0.006220723952548968
             },
+            "net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionSnapshotCodecTest": {
+              "partition": 4,
+              "weight_seconds": 0.129
+            },
             "net.firedevops.firemud.gamesession.command.text.EquipmentCommandHandlerTest": {
               "partition": 1,
               "weight_seconds": 0.012441447905097935
@@ -1923,6 +1967,10 @@
             "net.firedevops.firemud.gamesession.command.text.MoveCommandHandlerTest": {
               "partition": 2,
               "weight_seconds": 0.03628755638986898
+            },
+            "net.firedevops.firemud.gamesession.command.text.ObservedDirectTextTransportTest": {
+              "partition": 1,
+              "weight_seconds": 0.003
             },
             "net.firedevops.firemud.gamesession.command.text.PlayCommandHandlerTest": {
               "partition": 1,
@@ -1984,6 +2032,10 @@
               "partition": 2,
               "weight_seconds": 0.004147149301699312
             },
+            "net.firedevops.firemud.gamesession.config.AuthenticatedGameplayRuntimeConfigurationTest": {
+              "partition": 3,
+              "weight_seconds": 2.142
+            },
             "net.firedevops.firemud.gamesession.config.EffectiveCommandHistorySettingsResolverTest": {
               "partition": 2,
               "weight_seconds": 0.054949728247515886
@@ -1995,6 +2047,22 @@
             "net.firedevops.firemud.gamesession.config.EffectiveSettingsResolverTest": {
               "partition": 2,
               "weight_seconds": 0.004147149301699312
+            },
+            "net.firedevops.firemud.gamesession.config.GameSessionAccountPublicJwksConfigurationTest": {
+              "partition": 2,
+              "weight_seconds": 1.24
+            },
+            "net.firedevops.firemud.gamesession.config.GameSessionJwtReadinessPassiveSourceTest": {
+              "partition": 4,
+              "weight_seconds": 0.322
+            },
+            "net.firedevops.firemud.gamesession.config.GameSessionJwtReadinessProbeOwnerWorkloadGuardTest": {
+              "partition": 1,
+              "weight_seconds": 0.009
+            },
+            "net.firedevops.firemud.gamesession.config.InitialGameplayLoginProtectedSourcesConfigurationTest": {
+              "partition": 3,
+              "weight_seconds": 0.367
             },
             "net.firedevops.firemud.gamesession.controller.EffectiveSettingsControllerTest": {
               "partition": 1,
@@ -2120,6 +2188,10 @@
               "partition": 4,
               "weight_seconds": 0.7070889559397328
             },
+            "net.firedevops.firemud.gamesession.repository.CanonicalGameplayAdmissionPublishedReadGrpcServiceTest": {
+              "partition": 2,
+              "weight_seconds": 1.273
+            },
             "net.firedevops.firemud.gamesession.repository.CanonicalGameplayBindingInventorySqlTest": {
               "partition": 2,
               "weight_seconds": 0.01036787325424828
@@ -2224,6 +2296,14 @@
               "partition": 1,
               "weight_seconds": 0.001036787325424828
             },
+            "net.firedevops.firemud.gamesession.repository.GameSessionPrivateWorldPreparationBuildReaderTest": {
+              "partition": 4,
+              "weight_seconds": 0.052
+            },
+            "net.firedevops.firemud.gamesession.repository.GameSessionRuntimeFamilyCatalogRepositoryTest": {
+              "partition": 1,
+              "weight_seconds": 0.061
+            },
             "net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOperatorAttemptRepositoryTest": {
               "partition": 3,
               "weight_seconds": 0.002073574650849656
@@ -2292,9 +2372,33 @@
               "partition": 4,
               "weight_seconds": 0.05080257894581658
             },
+            "net.firedevops.firemud.gamesession.service.GameSessionAccountPublicJwksSourceTest": {
+              "partition": 3,
+              "weight_seconds": 0.954
+            },
             "net.firedevops.firemud.gamesession.service.GameSessionCanonicalLaunchPreparationServiceTest": {
               "partition": 2,
               "weight_seconds": 0.34525017936646774
+            },
+            "net.firedevops.firemud.gamesession.service.GameSessionJwtReadinessProbeCryptoTest": {
+              "partition": 2,
+              "weight_seconds": 2.843
+            },
+            "net.firedevops.firemud.gamesession.service.GameSessionJwtReadinessProtectedJwksSourceTest": {
+              "partition": 4,
+              "weight_seconds": 0.105
+            },
+            "net.firedevops.firemud.gamesession.service.GameSessionJwtReadinessProtectedLocalIdentityProviderTest": {
+              "partition": 1,
+              "weight_seconds": 0.347
+            },
+            "net.firedevops.firemud.gamesession.service.GameSessionJwtReadinessReceiverEngineTest": {
+              "partition": 3,
+              "weight_seconds": 0.19
+            },
+            "net.firedevops.firemud.gamesession.service.GameSessionJwtReadinessReceiverProtoMapperTest": {
+              "partition": 2,
+              "weight_seconds": 0.005
             },
             "net.firedevops.firemud.gamesession.service.GameSessionStartSessionOperatorAuthorizationCoordinatorTest": {
               "partition": 2,
@@ -2327,6 +2431,10 @@
             "net.firedevops.firemud.gamesession.service.InitialGameplayLoginRedisBindingTest": {
               "partition": 2,
               "weight_seconds": 0.006220723952548968
+            },
+            "net.firedevops.firemud.gamesession.service.LettuceInitialGameplayLoginConnectionProviderTest": {
+              "partition": 4,
+              "weight_seconds": 0.21
             },
             "net.firedevops.firemud.gamesession.service.PlayerCommandHistoryRetentionSweepJobTest": {
               "partition": 1,
@@ -2488,6 +2596,10 @@
               "partition": 2,
               "weight_seconds": 0.0
             },
+            "net.firedevops.firemud.gamesession.service.impl.PrivateWorldPreparationReadGrpcServiceTest": {
+              "partition": 1,
+              "weight_seconds": 0.436
+            },
             "net.firedevops.firemud.gamesession.service.impl.RedisAccountRecentPresenceServiceTest": {
               "partition": 1,
               "weight_seconds": 0.015551809881372421
@@ -2572,33 +2684,9 @@
               "partition": 2,
               "weight_seconds": 0.09538443393908418
             },
-            "net.firedevops.firemud.gamesession.test.ChatTestFixturesTest": {
+            "net.firedevops.firemud.gamesession.testing.ControlledPlayerCreatedOriginalOwnerFixtureTest": {
               "partition": 3,
-              "weight_seconds": 0.007257511277973797
-            },
-            "net.firedevops.firemud.gamesession.test.GameInstanceTestFixturesTest": {
-              "partition": 3,
-              "weight_seconds": 0.10056837056620833
-            },
-            "net.firedevops.firemud.gamesession.test.GameplayCommandTestFixturesTest": {
-              "partition": 2,
-              "weight_seconds": 0.001036787325424828
-            },
-            "net.firedevops.firemud.gamesession.test.LookTestFixturesTest": {
-              "partition": 1,
-              "weight_seconds": 0.009331085928823452
-            },
-            "net.firedevops.firemud.gamesession.test.stubs.EntityManagementStubServerTest": {
-              "partition": 2,
-              "weight_seconds": 0.08605334801026074
-            },
-            "net.firedevops.firemud.gamesession.test.stubs.GameDesignStubServerTest": {
-              "partition": 2,
-              "weight_seconds": 0.0404347056915683
-            },
-            "net.firedevops.firemud.gamesession.test.stubs.WorldManagementStubServerTest": {
-              "partition": 3,
-              "weight_seconds": 0.054949728247515886
+              "weight_seconds": 0.144
             },
             "net.firedevops.firemud.gamesession.testsupport.GameplayStructuredCommandAssertionsTest": {
               "partition": 1,
@@ -2607,6 +2695,18 @@
             "net.firedevops.firemud.gamesession.testsupport.GameplayTranscriptMatchersTest": {
               "partition": 2,
               "weight_seconds": 0.0
+            },
+            "net.firedevops.firemud.gamesession.websocket.AuthenticatedDirectTextCommandReceiverTest": {
+              "partition": 2,
+              "weight_seconds": 0.564
+            },
+            "net.firedevops.firemud.gamesession.websocket.AuthenticatedDirectTextSessionsTest": {
+              "partition": 4,
+              "weight_seconds": 0.397
+            },
+            "net.firedevops.firemud.gamesession.websocket.AuthenticatedGameplayListenerConfigurationTest": {
+              "partition": 1,
+              "weight_seconds": 10.743
             },
             "net.firedevops.firemud.gamesession.websocket.GameSessionWebSocketHandlerTest": {
               "partition": 4,
@@ -2623,6 +2723,10 @@
             "unit.net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentityTest": {
               "partition": 4,
               "weight_seconds": 0.001036787325424828
+            },
+            "unit.net.firedevops.firemud.gamesession.client.AutomationRuntimeFamilyCatalogClientMtlsTest": {
+              "partition": 3,
+              "weight_seconds": 11.963
             },
             "unit.net.firedevops.firemud.gamesession.client.CanonicalGameplayRosterClientTest": {
               "partition": 4,
@@ -2643,6 +2747,26 @@
             "unit.net.firedevops.firemud.gamesession.client.CanonicalPreseededActorAssignmentClientTest": {
               "partition": 3,
               "weight_seconds": 0.04976579162039174
+            },
+            "unit.net.firedevops.firemud.gamesession.client.EntityRuntimeFamilyCatalogClientMtlsTest": {
+              "partition": 2,
+              "weight_seconds": 16.857
+            },
+            "unit.net.firedevops.firemud.gamesession.client.SocialRuntimeFamilyCatalogClientMtlsTest": {
+              "partition": 4,
+              "weight_seconds": 7.105
+            },
+            "unit.net.firedevops.firemud.gamesession.client.WorldRuntimeFamilyCatalogClientMtlsTest": {
+              "partition": 1,
+              "weight_seconds": 9.632
+            },
+            "unit.net.firedevops.firemud.gamesession.command.text.DirectTextWorldMenuRedisStoreTest": {
+              "partition": 3,
+              "weight_seconds": 0.559
+            },
+            "unit.net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionServiceTest": {
+              "partition": 2,
+              "weight_seconds": 0.261
             },
             "unit.net.firedevops.firemud.gamesession.config.CanonicalGameInstanceLaunchAssociationReadConfigurationTest": {
               "partition": 3,
@@ -2704,6 +2828,14 @@
               "partition": 3,
               "weight_seconds": 0.002073574650849656
             },
+            "unit.net.firedevops.firemud.gamesession.repository.GameSessionPrivateFreshRuntimeAllocationRepositoryTest": {
+              "partition": 4,
+              "weight_seconds": 0.006
+            },
+            "unit.net.firedevops.firemud.gamesession.repository.GameSessionPrivatePreparationProtectionRepositoryTest": {
+              "partition": 1,
+              "weight_seconds": 5.777
+            },
             "unit.net.firedevops.firemud.gamesession.repository.GameSessionStartSessionLaunchDescriptorRepositoryTest": {
               "partition": 2,
               "weight_seconds": 0.09434764661365935
@@ -2747,6 +2879,10 @@
             "unit.net.firedevops.firemud.gamesession.service.GameplayAdmissionPointerSnapshotsTest": {
               "partition": 1,
               "weight_seconds": 0.003110361976274484
+            },
+            "unit.net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyTest": {
+              "partition": 3,
+              "weight_seconds": 0.301
             },
             "unit.net.firedevops.firemud.gamesession.service.impl.CanonicalGameInstanceLaunchAssociationReadGrpcServiceTest": {
               "partition": 4,
@@ -2921,10 +3057,6 @@
               "partition": 1,
               "weight_seconds": 4.451
             },
-            "net.firedevops.firemud.worldmanagement.data.LegacyDemoSeedingPostgresIntegrationTest": {
-              "partition": 1,
-              "weight_seconds": 10.53
-            },
             "net.firedevops.firemud.worldmanagement.data.RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest": {
               "partition": 2,
               "weight_seconds": 15.47
@@ -2936,10 +3068,6 @@
             "net.firedevops.firemud.worldmanagement.service.impl.RunOwnedWorldLaunchEvidenceMtlsIntegrationTest": {
               "partition": 2,
               "weight_seconds": 17.883
-            },
-            "net.firedevops.firemud.worldmanagement.tenant.WorldAppliedGraphHistoryPostgresIntegrationTest": {
-              "partition": 2,
-              "weight_seconds": 4.857
             },
             "net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceExecutionTerminalSchemaPostgresIntegrationTest": {
               "partition": 1,
@@ -2961,14 +3089,6 @@
               "partition": 2,
               "weight_seconds": 22.646
             },
-            "net.firedevops.firemud.worldmanagement.tenant.WorldInitialAdmissionHoldHistoryPostgresIntegrationTest": {
-              "partition": 2,
-              "weight_seconds": 4.031
-            },
-            "net.firedevops.firemud.worldmanagement.tenant.WorldOperationalRegionAssignmentPostgresIntegrationTest": {
-              "partition": 2,
-              "weight_seconds": 3.407
-            },
             "net.firedevops.firemud.worldmanagement.tenant.WorldPrivateFreshOperationPostgresIntegrationTest": {
               "partition": 2,
               "weight_seconds": 34.204
@@ -2980,10 +3100,6 @@
             "net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationRegistryPostgresIntegrationTest": {
               "partition": 2,
               "weight_seconds": 25.14
-            },
-            "net.firedevops.firemud.worldmanagement.tenant.WorldSelectedFullPublicationEvidenceFixtureTest": {
-              "partition": 1,
-              "weight_seconds": 2.158
             },
             "net.firedevops.firemud.worldmanagement.tenant.WorldSelectedPublicationPostgresIntegrationTest": {
               "partition": 2,
@@ -3499,7 +3615,27 @@
       "run_id": 41131475765,
       "source_assessment": "R1308-independent-runner-partition-assessment",
       "source_head": "38c0da4fe656c07dad184838d8dcadf370a382c3",
-      "source_option": 2
+      "source_option": 2,
+      "handoff_suite_placement": {
+        "artifact_id": 16317489664,
+        "artifact_partition": 2,
+        "run_id": 48363117557,
+        "run_attempt": 1,
+        "source_head": "e65e34f2189f7931eb5e4417b201dbd214837c29",
+        "workflow_sha": "acf30b4711eea309766f88d2b5b38eade9280c94",
+        "held_out_run_ids": [48078455088, 48349616317, 48446833273, 48446833687],
+        "weight_method": "Hosted JUnit elapsed seconds for the six previously unweighted outer integration classes. Whole-class placement uses observed shard completion times and the measured integration-task to JUnit elapsed ratio. The hosted weights precede fixture consolidation and the replay gives it no savings credit. Other recorded weights and deterministic fallback are retained."
+      },
+      "timing_updates": [
+        {
+          "class": "integration.net.firedevops.firemud.gamesession.repository.GameSessionInitialPlaytestLifecyclePostgresIntegrationTest",
+          "artifact_id": 15144069479,
+          "run_id": 45871407242,
+          "run_attempt": 1,
+          "source_head": "edcfb1884bc38f7fc953bb0eb89818af3a75fe32",
+          "workflow_sha": "47bc504d94279a1f73ae4df3421f49060e3469d1"
+        }
+      ]
     },
     "world-management-service": {
       "artifact_id": 13604416967,

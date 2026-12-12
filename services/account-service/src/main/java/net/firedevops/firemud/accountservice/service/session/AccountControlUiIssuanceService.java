@@ -8,20 +8,31 @@ import java.util.Arrays;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority;
+import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountAuthorityUnavailable;
+import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountRestrictionRefused;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAuthority;
 import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService.CapturedEnvironmentBoundary;
+import net.firedevops.firemud.accountservice.repository.AccountPlatformRestrictionOperationRepository.RestrictionProjectionUnavailableException;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseRefusal;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAdmissionCoordinator;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader.RegistryAbsentException;
 import net.firedevops.firemud.common.EmailCanonicalization;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec.SourceContext;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import org.jooq.exception.DataAccessException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -32,8 +43,11 @@ import org.springframework.transaction.support.TransactionTemplate;
  * independently protected exact peer binding supplies transport identity, never creator authority.
  */
 public final class AccountControlUiIssuanceService {
+  private static final Logger LOGGER =
+      LoggerFactory.getLogger(AccountControlUiIssuanceService.class);
   private final AccountServiceImpl primaryAuthentication;
   private final AccountCredentialAbuseService credentialAbuse;
+  private final AccountCredentialAdmissionCoordinator subjectCustody;
   private final AccountControlUiIssuanceRepository operations;
   private final AccountControlUiAccountAuthority authority;
   private final DraftAuthorizationFenceRepository fences;
@@ -42,15 +56,13 @@ public final class AccountControlUiIssuanceService {
   private final AccountControlUiCoordination registry;
   private final AccountControlUiActorService actors;
   private final TransactionTemplate transaction;
+  private final TransactionTemplate guardedVerificationTransaction;
   private final Clock clock;
   private final long sessionSafetyMarginMillis;
   private final String protectedCallerUri;
+  // Rotating keyset for this node's one-item maintenance pass.
+  private UUID revocationCursor;
 
-  @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
-      value = "EI_EXPOSE_REP2",
-      justification =
-          "Injected primary authentication and Draft fence services remain internal Account owner"
-              + " collaborators.")
   public AccountControlUiIssuanceService(
       AccountServiceImpl primaryAuthentication,
       AccountCredentialAbuseService credentialAbuse,
@@ -65,8 +77,44 @@ public final class AccountControlUiIssuanceService {
       Clock clock,
       @Value("${firemud.auth.session-safety-margin-ms:300000}") long sessionSafetyMarginMillis,
       String independentlyProtectedCallerUri) {
+    this(
+        primaryAuthentication,
+        credentialAbuse,
+        operations,
+        authority,
+        fences,
+        signers,
+        cryptography,
+        registry,
+        actors,
+        transactions,
+        clock,
+        sessionSafetyMarginMillis,
+        independentlyProtectedCallerUri,
+        null);
+  }
+
+  @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "Injected Account owner services and repositories are shared collaborators.")
+  public AccountControlUiIssuanceService(
+      AccountServiceImpl primaryAuthentication,
+      AccountCredentialAbuseService credentialAbuse,
+      AccountControlUiIssuanceRepository operations,
+      AccountControlUiAccountAuthority authority,
+      DraftAuthorizationFenceRepository fences,
+      AccountControlUiSignerOwner signers,
+      AccountControlUiResponseCryptography cryptography,
+      AccountControlUiCoordination registry,
+      AccountControlUiActorService actors,
+      PlatformTransactionManager transactions,
+      Clock clock,
+      long sessionSafetyMarginMillis,
+      String independentlyProtectedCallerUri,
+      AccountCredentialAdmissionCoordinator subjectCustody) {
     this.primaryAuthentication = Objects.requireNonNull(primaryAuthentication);
     this.credentialAbuse = credentialAbuse;
+    this.subjectCustody = subjectCustody;
     this.operations = Objects.requireNonNull(operations);
     this.authority = Objects.requireNonNull(authority);
     this.fences = Objects.requireNonNull(fences);
@@ -86,6 +134,10 @@ public final class AccountControlUiIssuanceService {
             .uri();
     transaction = new TransactionTemplate(Objects.requireNonNull(transactions));
     transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+    guardedVerificationTransaction = new TransactionTemplate(transactions);
+    guardedVerificationTransaction.setIsolationLevel(
+        TransactionDefinition.ISOLATION_READ_COMMITTED);
+    guardedVerificationTransaction.setTimeout(5);
   }
 
   public IssuedCredential issue(Request request, CapturedEnvironmentBoundary environment) {
@@ -116,6 +168,56 @@ public final class AccountControlUiIssuanceService {
             java.util.Optional.empty(),
             java.util.Optional.empty(),
             java.util.Optional.of(request.sourceContext)));
+  }
+
+  private void completeVerificationWithoutFailure(GuardedAdmission admission) {
+    if (admission != null && admission.custody() != null) {
+      subjectCustody.completeVerificationWithoutFailure(admission.custody());
+    }
+  }
+
+  private InitialPreparation executeVerification(
+      GuardedAdmission admission, TransactionCallback<InitialPreparation> action) {
+    var verification =
+        admission != null && admission.custody() != null
+            ? guardedVerificationTransaction
+            : transaction;
+    try {
+      return verification.execute(action);
+    } catch (BeforeCredentialVerificationExpired
+        | AccountCredentialAdmissionCoordinator.VerificationReservationNotCurrent expired) {
+      // Only the pre-credential guards can produce this marker. A failed rollback
+      // propagates its transaction exception instead and cannot reach this cleanup.
+      if (admission != null && admission.custody() != null) {
+        transaction.executeWithoutResult(unused -> completeVerificationWithoutFailure(admission));
+      }
+      throw AccountCredentialAbuseRefusal.unavailable();
+    } catch (VerifiedPrimaryNonFailureRefusal unavailable) {
+      // The transaction returned only after successful rollback. Release the exact reservation
+      // without charging a credential failure or committing primary authentication side effects.
+      if (admission != null && admission.custody() != null) {
+        try {
+          transaction.executeWithoutResult(unused -> completeVerificationWithoutFailure(admission));
+        } catch (RuntimeException releaseFailure) {
+          unavailable.failure.addSuppressed(releaseFailure);
+        }
+      }
+      throw unavailable.failure;
+    }
+  }
+
+  private static final class VerifiedPrimaryNonFailureRefusal extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+    private final RuntimeException failure;
+
+    private VerifiedPrimaryNonFailureRefusal(RuntimeException failure) {
+      super(failure);
+      this.failure = failure;
+    }
+  }
+
+  private static final class BeforeCredentialVerificationExpired extends RuntimeException {
+    private static final long serialVersionUID = 1L;
   }
 
   private IssuedCredential issueInternal(Invocation request) {
@@ -152,20 +254,36 @@ public final class AccountControlUiIssuanceService {
           request.scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT
               ? transaction.execute(ignored -> selectReplay(request, peer.uri(), exactRequest))
               : null;
-      AccountCredentialAbuseService.Permit permit = null;
+      GuardedAdmission admission = null;
+      AccountCredentialAbuseRefusal admissionRefusal = null;
       if (initial == null && request.scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT) {
-        permit = admitNewAccountAttempt(request, email);
+        try {
+          admission = admitNewAccountAttempt(request);
+        } catch (AccountCredentialAbuseRefusal refusal) {
+          admissionRefusal = refusal;
+        }
       }
-      final AccountCredentialAbuseService.Permit selectedPermit = permit;
-      if (initial == null)
+      final GuardedAdmission selectedAdmission = admission;
+      final AccountCredentialAbuseService.Permit selectedPermit =
+          selectedAdmission == null ? null : selectedAdmission.permit();
+      final AccountCredentialAbuseRefusal selectedRefusal = admissionRefusal;
+      if (initial == null) {
         initial =
-            transaction.execute(
+            executeVerification(
+                selectedAdmission,
                 ignored -> {
+                  if (selectedAdmission != null && selectedAdmission.custody() != null) {
+                    subjectCustody.lockVerification(selectedAdmission.custody());
+                  }
                   var replay = selectReplay(request, peer.uri(), exactRequest);
-                  if (replay != null) return replay;
+                  if (replay != null) {
+                    completeVerificationWithoutFailure(selectedAdmission);
+                    return replay;
+                  }
+                  if (selectedRefusal != null) throw selectedRefusal;
                   if (request.scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT
                       && !credentialAbuse.isUsable(selectedPermit))
-                    throw AccountCredentialAbuseRefusal.unavailable();
+                    throw new BeforeCredentialVerificationExpired();
                   // Preserve canonical tenant -> Account owner order before OTP/advisory
                   // authentication.
                   java.util.Optional<AccountControlUiAuthority.Snapshot> tenantSource =
@@ -186,7 +304,7 @@ public final class AccountControlUiIssuanceService {
                                 request.secret,
                                 () -> {
                                   if (!credentialAbuse.isUsable(selectedPermit)) {
-                                    throw AccountCredentialAbuseRefusal.unavailable();
+                                    throw new BeforeCredentialVerificationExpired();
                                   }
                                 })
                             : primaryAuthentication.authenticateControlUiPrimaryIdentity(
@@ -194,21 +312,61 @@ public final class AccountControlUiIssuanceService {
                   } catch (AuthenticationException denial) {
                     // Only primary denial commits attempt accounting. No signer/issuance work
                     // follows.
+                    if (!"AUTH_INVALID_CREDENTIALS".equals(denial.getCode())) {
+                      completeVerificationWithoutFailure(selectedAdmission);
+                    }
                     return new InitialPreparation(null, denial);
                   }
-                  var source =
-                      tenantSource.orElseGet(
-                          () -> authority.captureAccount(authenticated.accountId()));
+                  AccountControlUiAuthority.Snapshot source;
+                  try {
+                    source =
+                        tenantSource.orElseGet(
+                            () -> authority.captureAccount(authenticated.accountId()));
+                  } catch (AccountRestrictionRefused
+                      | AccountAuthorityUnavailable
+                      | RestrictionProjectionUnavailableException restriction) {
+                    if (selectedAdmission == null || selectedAdmission.custody() == null) {
+                      throw restriction;
+                    }
+                    throw new VerifiedPrimaryNonFailureRefusal(restriction);
+                  }
                   if (!source.actor().equals(authenticated.accountId())
                       || source.scopeKind() != request.scopeKind) {
                     throw denied();
                   }
                   if (source.scopeKind() == AccountControlUiAuthority.ScopeKind.ACCOUNT) {
-                    fences.lockProducerSourcesNowait(source.sources());
+                    try {
+                      fences.lockProducerSourcesNowait(source.sources());
+                    } catch (DataAccessException lockFailure) {
+                      if (!"55P03".equals(lockFailure.sqlState())
+                          || selectedAdmission == null
+                          || selectedAdmission.custody() == null) {
+                        throw lockFailure;
+                      }
+                      throw new VerifiedPrimaryNonFailureRefusal(lockFailure);
+                    }
                   }
-                  var signer = signers.captureCurrent();
+                  AccountControlUiSignerOwner.Capture signer;
+                  try {
+                    signer = signers.captureCurrent();
+                  } catch (
+                      AccountControlUiSignerOwner.SignerSourceUnavailableException unavailable) {
+                    if (selectedAdmission == null || selectedAdmission.custody() == null) {
+                      throw unavailable;
+                    }
+                    throw new VerifiedPrimaryNonFailureRefusal(unavailable);
+                  }
                   String macKey = cryptography.currentKeyId();
-                  String requestDigest = cryptography.requestDigest(macKey, exactRequest);
+                  String requestDigest;
+                  try {
+                    requestDigest = cryptography.requestDigest(macKey, exactRequest);
+                  } catch (AccountControlUiResponseCryptography.RequestMacUnavailable unavailable) {
+                    if (selectedAdmission == null || selectedAdmission.custody() == null) {
+                      throw unavailable;
+                    }
+                    // Primary succeeded but no issuance was prepared.
+                    throw new VerifiedPrimaryNonFailureRefusal(unavailable);
+                  }
                   var stored =
                       operations.prepare(
                           request.requestId,
@@ -221,19 +379,28 @@ public final class AccountControlUiIssuanceService {
                           signer,
                           Instant.ofEpochSecond(clock.instant().getEpochSecond()),
                           sessionSafetyMarginMillis);
+                  completeVerificationWithoutFailure(selectedAdmission);
                   return new InitialPreparation(new Prepared(stored, source, signer), null);
                 });
+      }
       if (initial == null) {
         throw denied();
+      }
+      if (selectedAdmission != null
+          && selectedAdmission.custody() != null
+          && initial.denial instanceof AuthenticationException failure
+          && "AUTH_INVALID_CREDENTIALS".equals(failure.getCode())) {
+        subjectCustody.recordFailure(selectedAdmission.custody());
       }
       if (initial.denial != null) {
         // This runs after SQL completion. Shared-accounting failure must not become a credential
         // denial or roll back the original OTP failure history.
-        if (permit != null
+        if (selectedAdmission != null
+            && selectedAdmission.custody() == null
             && initial.denial instanceof AuthenticationException failure
             && "AUTH_INVALID_CREDENTIALS".equals(failure.getCode())) {
           if (TransactionSynchronizationManager.isActualTransactionActive()) throw denied();
-          var recorded = credentialAbuse.recordFailure(permit);
+          var recorded = credentialAbuse.recordFailure(selectedPermit);
           if (recorded == null
               || recorded.outcome() != AccountCredentialAbuseService.Outcome.FAILURE_RECORDED)
             throw AccountCredentialAbuseRefusal.from(recorded);
@@ -254,6 +421,7 @@ public final class AccountControlUiIssuanceService {
         if (!Arrays.equals(original.claims, AccountControlUiAuthority.canonical(spec.claims()))) {
           throw denied();
         }
+        var bindingDenied = new AtomicReference<RuntimeException>();
         signers.sign(
             preparation.signer,
             spec,
@@ -266,15 +434,26 @@ public final class AccountControlUiIssuanceService {
                 throw denied();
               }
               byte[] binding = envelopeBinding(original, tokenHash);
-              byte[] encrypted = cryptography.seal(credential, binding, original.recoveryExpiry);
-              transaction.execute(
-                  ignored -> {
-                    var stillCurrent = current(original, environment);
-                    operations.bindCandidate(
-                        stillCurrent.stored, tokenHash, encrypted, binding, stillCurrent.signer);
-                    return null;
-                  });
+              try {
+                byte[] encrypted = cryptography.seal(credential, binding, original.recoveryExpiry);
+                transaction.execute(ignored -> {
+                  var stillCurrent = current(original, environment);
+                  operations.bindCandidate(
+                      stillCurrent.stored, tokenHash, encrypted, binding, stillCurrent.signer);
+                  return null;
+                });
+              } catch (AccountResponseEnvelopeCryptography.ResponseSealExpiredException expired) {
+                bindingDenied.set(new RecoveryLost(original));
+              } catch (PermanentRecoveryDenialException
+                  | RecoveryLost
+                  | AccountRestrictionRefused denial) {
+                // The transaction has rolled back. Carry only the typed result out of the
+                // signer callback; the signer's own failures must still propagate unchanged.
+                bindingDenied.set(denial);
+              }
             });
+        var denial = bindingDenied.get();
+        if (denial != null) throw denial;
       }
       var candidate = transaction.execute(ignored -> current(original, environment).stored);
       if (candidate == null) {
@@ -282,35 +461,39 @@ public final class AccountControlUiIssuanceService {
       }
       AccountControlUiIssuanceRepository.Committed committed;
       if ("CANDIDATE".equals(candidate.status)) {
-        var pending =
-            registry.registerPending(
-                candidate.tokenHash, candidate.pendingRegistry, candidate.expiryMillis());
-        committed =
-            transaction.execute(
-                ignored -> {
-                  var observed = current(candidate, environment);
-                  return operations.commit(observed.stored, pending);
-                });
+        committed = registerOrRecoverCommitted(candidate, environment);
       } else if ("COMMITTED".equals(candidate.status)) {
         committed =
-            transaction.execute(
-                ignored -> {
-                  current(candidate, environment);
-                  return operations.requireCommitted(candidate);
-                });
+            transaction.execute(ignored -> {
+              current(candidate, environment);
+              return operations.requireCommitted(candidate);
+            });
       } else {
         throw denied();
       }
       if (committed == null) {
         throw denied();
       }
-      registry.activate(committed);
+      try {
+        registry.activate(committed);
+      } catch (IllegalStateException activationFailure) {
+        boolean durablyRevoked;
+        try {
+          durablyRevoked =
+              Boolean.TRUE.equals(
+                  transaction.execute(ignored -> operations.isDurablyRevoked(committed.stored)));
+        } catch (RuntimeException unavailable) {
+          // An unproved read is not authoritative denial; preserve the original activation result.
+          throw activationFailure;
+        }
+        if (durablyRevoked) throw new PermanentRecoveryDenialException();
+        throw activationFailure;
+      }
       var envelope =
-          transaction.execute(
-              ignored -> {
-                current(committed.stored, environment);
-                return operations.envelope(committed.stored);
-              });
+          transaction.execute(ignored -> {
+            current(committed.stored, environment);
+            return operations.envelope(committed.stored);
+          });
       if (envelope == null
           || !Arrays.equals(
               envelope.binding(), envelopeBinding(committed.stored, committed.tokenHash()))) {
@@ -345,8 +528,20 @@ public final class AccountControlUiIssuanceService {
             throw denied();
           }
         }
+        if (!clock.instant().isBefore(committed.stored.recoveryExpiry)) {
+          throw new RecoveryLost(committed.stored);
+        }
         return new IssuedCredential(
-            credential, committed.stored.expiresAt, committed.stored.recoveryExpiry);
+            credential,
+            committed.stored.accountId,
+            committed.stored.expiresAt,
+            committed.stored.recoveryExpiry);
+      } catch (RegistryAbsentException missing) {
+        if (Boolean.TRUE.equals(
+            transaction.execute(ignored -> operations.isDurablyRevoked(committed.stored)))) {
+          throw new PermanentRecoveryDenialException();
+        }
+        throw new IllegalStateException("Final Account registry evidence unavailable", missing);
       } finally {
         Arrays.fill(credential, (byte) 0);
       }
@@ -355,23 +550,82 @@ public final class AccountControlUiIssuanceService {
       // Persist denial first; ambiguous/missing Redis evidence leaves REVOKING, never success.
       var failed =
           transaction.execute(ignored -> operations.beginRecoveryFailure(permanent.original));
-      if (failed == null) {
+      if (failed == null
+          || !java.util.List.of("FAILED", "REVOKING", "REVOKED").contains(failed.status)) {
         throw denied();
       }
-      if ("REVOKING".equals(failed.status)) {
-        var receipt = registry.revoke(failed);
-        transaction.execute(
-            ignored -> {
-              operations.finishRecoveryFailure(failed, receipt);
-              return null;
-            });
-      } else if (!java.util.List.of("FAILED", "REVOKED").contains(failed.status)) {
-        throw denied();
-      }
+      // The committed row already denies recovery and bearer use. Only maintenance waits for
+      // Coordination and records an exact cleanup receipt.
       throw new PermanentRecoveryDenialException();
     } finally {
       Arrays.fill(exactRequest, (byte) 0);
     }
+  }
+
+  /** Runs only in the isolated receiving composition that creates this owner. */
+  @Scheduled(
+      fixedDelayString = "${firemud.account.checkout-receiving.revocation-retry-interval-ms:5000}")
+  public synchronized void retryDurableRevocation() {
+    UUID after = revocationCursor;
+    try {
+      var pending =
+          transaction.execute(ignored -> {
+            operations.boundRevocationMaintenanceQueries();
+            return operations.nextDurableRevocation(after, clock.millis());
+          });
+      if (pending == null) {
+        revocationCursor = null;
+        return;
+      }
+      // Advance before Coordination: one refused row must not starve other work.
+      revocationCursor = pending.operationId;
+      finishRevocation(pending);
+    } catch (RuntimeException failure) {
+      // Preserve the durable denial. Do not log owner identifiers or provider detail.
+      LOGGER.debug(
+          "Account control-ui revocation remains pending ({})", failure.getClass().getSimpleName());
+    }
+  }
+
+  private AccountControlUiIssuanceRepository.Committed registerOrRecoverCommitted(
+      AccountControlUiIssuanceRepository.Stored candidate,
+      java.util.Optional<CapturedEnvironmentBoundary> environment) {
+    AccountControlUiCoordination.Receipt pending;
+    try {
+      pending =
+          registry.registerPending(
+              candidate.tokenHash, candidate.pendingRegistry, candidate.expiryMillis());
+    } catch (IllegalStateException registrationFailure) {
+      try {
+        var recovered =
+            transaction.execute(ignored -> {
+              var observed = current(candidate, environment);
+              return "COMMITTED".equals(observed.stored.status)
+                  ? operations.requireCommitted(observed.stored)
+                  : null;
+            });
+        if (recovered != null) return recovered;
+      } catch (PermanentRecoveryDenialException | RecoveryLost | AccountRestrictionRefused denial) {
+        throw denial;
+      } catch (RuntimeException unavailable) {
+        // An unproved read cannot authorize recovery or overwrite the original refusal.
+        throw registrationFailure;
+      }
+      throw registrationFailure;
+    }
+    return transaction.execute(ignored -> {
+      var observed = current(candidate, environment);
+      return operations.commit(observed.stored, pending);
+    });
+  }
+
+  private void finishRevocation(AccountControlUiIssuanceRepository.Stored pending) {
+    var receipt = registry.revoke(pending);
+    transaction.execute(ignored -> {
+      operations.boundRevocationMaintenanceQueries();
+      operations.finishRecoveryFailure(pending, receipt);
+      return null;
+    });
   }
 
   private void requireRequestBinding(
@@ -407,7 +661,7 @@ public final class AccountControlUiIssuanceService {
   }
 
   /** Signals a retained original credential that can no longer be recovered. */
-  public static final class PermanentRecoveryDenialException extends RuntimeException {
+  public static final class PermanentRecoveryDenialException extends IllegalStateException {
     public PermanentRecoveryDenialException() {
       super("Control-ui original credential recovery is permanently denied");
     }
@@ -430,7 +684,7 @@ public final class AccountControlUiIssuanceService {
                 .capture(original.accountId, original.tenantId(), environment.orElseThrow());
     fences.lockProducerSourcesNowait(source.sources());
     if (!Arrays.equals(source.evidence(), original.sources)) {
-      throw denied();
+      throw new PermanentRecoveryDenialException();
     }
     var signer = signers.requireOriginal(original.signerReceipt);
     var stored = operations.findRequest(original.requestId);
@@ -439,7 +693,10 @@ public final class AccountControlUiIssuanceService {
         || !Arrays.equals(stored.sources, original.sources)
         || !Arrays.equals(stored.claims, original.claims)
         || !Arrays.equals(stored.signerReceipt, original.signerReceipt)) {
-      throw denied();
+      throw new PermanentRecoveryDenialException();
+    }
+    if (java.util.List.of("FAILED", "REVOKING", "REVOKED").contains(stored.status)) {
+      throw new RecoveryLost(stored);
     }
     return new Prepared(stored, source, signer);
   }
@@ -470,12 +727,13 @@ public final class AccountControlUiIssuanceService {
   }
 
   private InitialPreparation selectReplay(Invocation request, String peer, byte[] exactRequest) {
-    boolean account = request.scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT;
-    if (account) operations.lockReplayRequest(request.requestId);
     var existing = operations.findRequest(request.requestId);
+    if (existing != null) requireRequestBinding(existing, request, peer);
+    // Refuse a known foreign context without waiting on its request lock, then reread while locked.
+    operations.lockReplayRequest(request.requestId);
+    existing = operations.findRequest(request.requestId);
     if (existing == null) return null;
     requireRequestBinding(existing, request, peer);
-    if (!account) operations.lockReplayRequest(existing.requestId);
     if (operations.countReplayFailures(existing) >= 5) {
       return new InitialPreparation(null, new IdempotencyConflictException());
     }
@@ -486,21 +744,28 @@ public final class AccountControlUiIssuanceService {
     return new InitialPreparation(current(existing, request.environment), null);
   }
 
-  private AccountCredentialAbuseService.Permit admitNewAccountAttempt(
-      Invocation request, String email) {
+  private GuardedAdmission admitNewAccountAttempt(Invocation request) {
     if (TransactionSynchronizationManager.isActualTransactionActive()) throw denied();
     if (credentialAbuse == null) throw AccountCredentialAbuseRefusal.unavailable();
     var source = request.sourceContext.orElseThrow(AccountCredentialAbuseRefusal::unavailable);
-    var decision =
-        credentialAbuse.admit(
-            new AccountCredentialAbuseService.CredentialSourceContext(
-                source.canonicalClientAddress(), AccountCredentialAbuseService.Transport.HTTP),
-            email);
+    var credentialSource =
+        new AccountCredentialAbuseService.CredentialSourceContext(
+            source.canonicalClientAddress(), AccountCredentialAbuseService.Transport.HTTP);
+    // The key builder bounds the presented value before canonicalizing it.
+    if (subjectCustody != null) {
+      var claim = subjectCustody.admit(credentialSource, request.email);
+      return new GuardedAdmission(claim.permit(), claim);
+    }
+    var decision = credentialAbuse.admit(credentialSource, request.email);
     if (decision == null || decision.outcome() != AccountCredentialAbuseService.Outcome.ADMITTED) {
       throw AccountCredentialAbuseRefusal.from(decision);
     }
-    return decision.permit();
+    return new GuardedAdmission(decision.permit(), null);
   }
+
+  private record GuardedAdmission(
+      AccountCredentialAbuseService.Permit permit,
+      AccountCredentialAdmissionCoordinator.Admission custody) {}
 
   private record Invocation(
       UUID requestId,
@@ -609,12 +874,19 @@ public final class AccountControlUiIssuanceService {
 
   public static final class IssuedCredential implements AutoCloseable {
     private final byte[] bytes;
+    private final UUID accountId;
     private final Instant expiresAt, recoveryExpiresAt;
 
-    private IssuedCredential(byte[] bytes, Instant expiresAt, Instant recoveryExpiresAt) {
+    private IssuedCredential(
+        byte[] bytes, UUID accountId, Instant expiresAt, Instant recoveryExpiresAt) {
       this.bytes = bytes.clone();
+      this.accountId = Objects.requireNonNull(accountId);
       this.expiresAt = expiresAt;
       this.recoveryExpiresAt = recoveryExpiresAt;
+    }
+
+    public UUID accountId() {
+      return accountId;
     }
 
     public byte[] compactBytes() {

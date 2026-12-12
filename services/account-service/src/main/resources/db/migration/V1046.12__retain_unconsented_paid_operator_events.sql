@@ -10,6 +10,8 @@ CREATE TABLE subscription_first_invoice_unconsented_paid_events (
     FOREIGN KEY (subscription_id, tuple_digest)
         REFERENCES subscription_first_invoices(subscription_id, tuple_digest) ON DELETE RESTRICT
 );
+CREATE INDEX first_invoice_unconsented_paid_by_subscription
+    ON subscription_first_invoice_unconsented_paid_events (subscription_id);
 -- [jooq ignore start]
 CREATE FUNCTION account_first_invoice_unconsented_paid_guard() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE invoice subscription_first_invoices%ROWTYPE;
@@ -24,7 +26,7 @@ BEGIN
     SELECT status INTO STRICT state FROM subscription WHERE subscription_id=NEW.subscription_id FOR UPDATE;
     SELECT * INTO STRICT invoice FROM subscription_first_invoices WHERE subscription_id=NEW.subscription_id;
     SELECT * INTO STRICT inbox FROM stripe_event_inbox WHERE provider_event_id=NEW.provider_event_id;
-    payload := convert_from(inbox.raw_payload, 'UTF8')::JSONB;
+    payload := account_stripe_event_evidence(inbox)::JSONB;
     intent := payload #> '{data,object}';
     IF state='canceled'
         OR EXISTS (SELECT 1 FROM subscription_first_invoice_confirmations WHERE subscription_id=NEW.subscription_id)
@@ -46,7 +48,7 @@ BEGIN
         OR intent->'amount_received' IS DISTINCT FROM to_jsonb(invoice.amount)
         OR intent->>'currency' IS DISTINCT FROM invoice.currency
         OR intent->'livemode' IS DISTINCT FROM to_jsonb(invoice.livemode)
-        OR inbox.provider_created_at_epoch_seconds < floor(EXTRACT(EPOCH FROM invoice.captured_at))
+        OR inbox.received_at < invoice.captured_at
     THEN
         RAISE EXCEPTION 'Unconsented paid operator evidence lacks exact retained invoice and signed success' USING ERRCODE='23514';
     END IF;
@@ -56,15 +58,26 @@ $$;
 CREATE TRIGGER first_invoice_unconsented_paid_guard
     BEFORE INSERT OR UPDATE OR DELETE ON subscription_first_invoice_unconsented_paid_events
     FOR EACH ROW EXECUTE FUNCTION account_first_invoice_unconsented_paid_guard();
+-- Bind the retained amount token form as well as the numeric tuple. This obligation
+-- must be replayable by the same exact-event reader as a late-paid conflict.
+CREATE TRIGGER first_invoice_unconsented_paid_integral_amounts
+    AFTER INSERT ON subscription_first_invoice_unconsented_paid_events
+    FOR EACH ROW EXECUTE FUNCTION account_first_invoice_late_paid_integral_amounts();
 CREATE TRIGGER first_invoice_unconsented_paid_no_truncate
     BEFORE TRUNCATE ON subscription_first_invoice_unconsented_paid_events
     FOR EACH STATEMENT EXECUTE FUNCTION account_first_invoice_unconsented_paid_guard();
 -- A new consent cannot turn an unresolved paid operator item into another provider command.
 CREATE FUNCTION account_first_invoice_unconsented_paid_confirmation_guard() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE invoice subscription_first_invoices%ROWTYPE;
 BEGIN
     PERFORM 1 FROM subscription WHERE subscription_id=NEW.subscription_id FOR UPDATE;
+    SELECT * INTO STRICT invoice FROM subscription_first_invoices
+    WHERE (subscription_id, tuple_digest) = (NEW.subscription_id, NEW.tuple_digest);
+    -- Under the owner lock, serialize with signed intake on its existing exact intent lock.
     IF EXISTS (SELECT 1 FROM subscription_first_invoice_unconsented_paid_events
-               WHERE subscription_id=NEW.subscription_id) THEN
+               WHERE subscription_id=NEW.subscription_id)
+        OR account_first_invoice_signed_success_retained(invoice.payment_intent_id, invoice.livemode)
+    THEN
         RAISE EXCEPTION 'Unconsented paid invoice requires operator resolution before confirmation' USING ERRCODE='23514';
     END IF;
     RETURN NEW;

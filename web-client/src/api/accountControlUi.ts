@@ -22,10 +22,7 @@ export class AccountControlUiApiError extends Error {
   readonly status: number;
   readonly uncertain: boolean;
 
-  constructor(
-    status: number,
-    uncertain = status < 400 || status === 408 || status >= 500
-  ) {
+  constructor(status: number, uncertain = status < 400 || status >= 500) {
     super('Account sign-in could not be completed.');
     this.name = 'AccountControlUiApiError';
     this.status = status;
@@ -37,8 +34,39 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const jwt = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 const timestamp =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+// Match the Account gRPC email boundary before a draft can replace recovery IDs.
+// Match Java whitespace, Unicode space separators, and ISO controls; allow international text.
+const invalidLoginEmailCharacter =
+  /[\p{Cc}\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ud800-\udfff]/u;
+// The receiving codec rejects NUL and unpaired UTF-16 surrogates.
+const unpairedLoginSecretSurrogate = /[\ud800-\udfff]/u;
+const loginCredentialUtf8 = new TextEncoder();
+
+export function validControlUiLoginCredentials(
+  email: string,
+  secret: string
+): boolean {
+  const at = typeof email === 'string' ? email.indexOf('@') : -1;
+  return (
+    typeof email === 'string' &&
+    email.length >= 3 &&
+    email.length <= 254 &&
+    at > 0 &&
+    at < email.length - 1 &&
+    at === email.lastIndexOf('@') &&
+    !invalidLoginEmailCharacter.test(email) &&
+    loginCredentialUtf8.encode(email).byteLength <= 320 &&
+    typeof secret === 'string' &&
+    secret.length >= 1 &&
+    secret.length <= 1024 &&
+    !secret.includes('\0') &&
+    !unpairedLoginSecretSurrogate.test(secret)
+  );
+}
+
 const maxLoginResponseBytes = 32 * 1024;
-export const accountControlUiLoginTimeoutMs = 10_000;
+// Gateway allows 30 s for admission, 5 s for the body and 5 s for AuthLogin.
+export const accountControlUiLoginTimeoutMs = 45_000;
 export const maxControlUiSessionLifetimeMs = 24 * 60 * 60 * 1000;
 
 function requireSecureOrigin(value: string): URL {
@@ -184,13 +212,7 @@ export function createAccountControlUiApi(
       if (
         !uuid.test(request.requestId) ||
         !uuid.test(request.callerContextId) ||
-        typeof request.email !== 'string' ||
-        request.email.length < 3 ||
-        request.email.length > 254 ||
-        request.email.trim() !== request.email ||
-        typeof request.secret !== 'string' ||
-        request.secret.length < 1 ||
-        request.secret.length > 1024
+        !validControlUiLoginCredentials(request.email, request.secret)
       ) {
         throw new AccountControlUiApiError(0, false);
       }
@@ -231,6 +253,8 @@ export function createAccountControlUiApi(
         try {
           assertWithinDeadline();
           if (response.status !== 200) {
+            // The receiving Gateway emits HTTP 408 before calling Account.
+            // A browser timeout with no response remains uncertain (status 0).
             throw new AccountControlUiApiError(response.status);
           }
         } catch (error) {

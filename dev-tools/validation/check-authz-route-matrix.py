@@ -142,6 +142,12 @@ FIRST_INVOICE_ROUTES = (
     "POST /billing/hosting/subscriptions/{subscriptionId}/first-invoice/confirm",
     "POST /billing/hosting/subscriptions/{subscriptionId}/first-invoice/renew",
 )
+FIRST_INVOICE_MUTATION_CONTRACTS = (
+    "current_owner_read_only_exact_retained_invoice_and_reservation",
+    "current_owner_and_actual_billing_purpose_primary_authentication",
+    "current_owner_billing_purpose_reauthentication_explicit_exact_tuple_consent_single_dispatch",
+    "current_owner_fresh_billing_reauthentication_explicit_unchanged_consent_authorization_version_fence_no_command_replay",
+)
 FIRST_INVOICE_REQUIRED_LIVE_CHECKS = {
     "issuer_generation",
     "account_generation",
@@ -5476,7 +5482,9 @@ def validate_first_invoice_routes(
     live_checks_cache: LiveChecksCache | None = None,
     cardinality_errors: set[str] | None = None,
 ) -> None:
-    for route_name in FIRST_INVOICE_ROUTES:
+    for route_name, expected_contract in zip(
+        FIRST_INVOICE_ROUTES, FIRST_INVOICE_MUTATION_CONTRACTS, strict=True
+    ):
         route = resolve_unique_route(
             routes,
             "account-service",
@@ -5489,6 +5497,13 @@ def validate_first_invoice_routes(
         label = f"account-service {route_name}"
         if route.get("route_status") != "target_not_currently_routable":
             append_unique_error(errors, f"{label} must remain target_not_currently_routable")
+        if route.get("scope") != "account" or route.get("classification") != "account_scoped":
+            append_unique_error(errors, f"{label} must declare account scope and account_scoped classification")
+        if route.get("subject_binding") != "authenticated_current_subscription_billing_owner":
+            append_unique_error(
+                errors,
+                f"{label} must declare subject_binding authenticated_current_subscription_billing_owner",
+            )
         checks = route_live_checks(route, label, errors, live_checks_cache)
         is_read = route_name == FIRST_INVOICE_ROUTES[0]
         binding_check = "retained_first_invoice_binding" if is_read else "exact_reserved_instrument"
@@ -5501,11 +5516,15 @@ def validate_first_invoice_routes(
             )
         if is_read and "exact_reserved_instrument" in checks:
             append_unique_error(errors, f"{label} must use retained read binding, not live instrument eligibility")
-        if (
-            is_read
-            and route.get("mutation_contract") != "current_owner_read_only_exact_retained_invoice_and_reservation"
-        ):
-            append_unique_error(errors, f"{label} must retain the read-only exact invoice/reservation contract")
+        if route.get("accepted_token_profiles") != ["control-ui"]:
+            append_unique_error(errors, f"{label} must declare accepted_token_profiles=['control-ui']")
+        if route.get("issued_token_state") != "current_exact_active_control_ui_registry_record":
+            append_unique_error(errors, f"{label} must declare current_exact_active_control_ui_registry_record")
+        if route.get("mutation_contract") != expected_contract:
+            if is_read:
+                append_unique_error(errors, f"{label} must retain the read-only exact invoice/reservation contract")
+            else:
+                append_unique_error(errors, f"{label} must declare mutation_contract {expected_contract}")
         if not is_read and "retained_first_invoice_binding" in checks:
             append_unique_error(errors, f"{label} cannot substitute retained read binding for mutation authority")
 

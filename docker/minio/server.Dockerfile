@@ -1,5 +1,5 @@
 # Build from the fixed MinIO source commit supplied as the build context.
-FROM golang:1.27.3-bookworm@sha256:dc0963f32053e4bc451d24d87e3892d42d01021b61f093e98eb95c0352bb84b0 AS build
+FROM golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS build
 
 ENV CGO_ENABLED=0 \
     GOSUMDB=sum.golang.org \

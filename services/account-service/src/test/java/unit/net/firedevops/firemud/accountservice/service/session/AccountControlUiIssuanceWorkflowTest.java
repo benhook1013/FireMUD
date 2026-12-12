@@ -32,6 +32,7 @@ import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFence
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService.CapturedEnvironmentBoundary;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseRefusal;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAdmissionCoordinator;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec.SourceContext;
@@ -40,6 +41,9 @@ import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -72,19 +76,16 @@ class AccountControlUiIssuanceWorkflowTest {
             "creator@example.test", "test-only-secret"))
         .thenThrow(denial);
     try (var ignored = fixture.withPeer(ISSUER)) {
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .service()
-                      .issue(
-                          fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
-                          fixture.environment))
+      assertThatThrownBy(() ->
+              fixture
+                  .service()
+                  .issue(
+                      fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
+                      fixture.environment))
           .isInstanceOf(AuthenticationException.class)
           .hasMessage(denial.getMessage())
-          .satisfies(
-              error ->
-                  assertThat(((AuthenticationException) error).getCode())
-                      .isEqualTo(denial.getCode()));
+          .satisfies(error ->
+              assertThat(((AuthenticationException) error).getCode()).isEqualTo(denial.getCode()));
     }
     var order = inOrder(fixture.primary, fixture.transactions);
     order
@@ -160,26 +161,29 @@ class AccountControlUiIssuanceWorkflowTest {
     }
   }
 
-  @Test
-  void replayCredentialMismatchCommitsFailureBeforeReportingConflictWithoutPrimaryAuthentication() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void replayCredentialMismatchCommitsFailureBeforeReportingConflictWithoutPrimaryAuthentication(
+      boolean initiallyAbsent) {
     Fixture fixture = new Fixture(NOW.plusSeconds(30));
     var original = fixture.existing();
+    if (initiallyAbsent) {
+      when(fixture.operations.findRequest(original.requestId)).thenReturn(null, original);
+    }
     AtomicReference<byte[]> replayMacInput = new AtomicReference<>();
     when(fixture.cryptography.requestDigest(anyString(), any(byte[].class)))
-        .thenAnswer(
-            call -> {
-              replayMacInput.set(call.getArgument(1, byte[].class).clone());
-              return "changed-request-digest";
-            });
+        .thenAnswer(call -> {
+          replayMacInput.set(call.getArgument(1, byte[].class).clone());
+          return "changed-request-digest";
+        });
 
     try (var ignored = fixture.withPeer(ISSUER)) {
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .service()
-                      .issue(
-                          fixture.request(fixture.tenant, fixture.context, "wrong-secret"),
-                          fixture.environment))
+      assertThatThrownBy(() ->
+              fixture
+                  .service()
+                  .issue(
+                      fixture.request(fixture.tenant, fixture.context, "wrong-secret"),
+                      fixture.environment))
           .isInstanceOf(AccountControlUiIssuanceService.IdempotencyConflictException.class);
     }
 
@@ -230,11 +234,12 @@ class AccountControlUiIssuanceWorkflowTest {
   void unavailableReplayCustodyRollsBackWithoutCountingACredentialFailure() {
     Fixture fixture = new Fixture(NOW.plusSeconds(30));
     fixture.accountExisting();
+    var custodyFailure = new IllegalStateException("custody unavailable");
     when(fixture.cryptography.requestDigest(anyString(), any(byte[].class)))
-        .thenThrow(new IllegalStateException("custody unavailable"));
+        .thenThrow(custodyFailure);
     try (var ignored = fixture.withPeer(ISSUER)) {
       assertThatThrownBy(() -> fixture.service().issueAccount(fixture.accountRequest()))
-          .isInstanceOf(IllegalStateException.class);
+          .isSameAs(custodyFailure);
     }
     verify(fixture.operations, never()).recordReplayFailure(any());
     verify(fixture.transactions).rollback(any());
@@ -250,13 +255,12 @@ class AccountControlUiIssuanceWorkflowTest {
         .thenThrow(new IllegalStateException("test-only source unavailable"));
 
     try (var ignored = fixture.withPeer(ISSUER)) {
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .service()
-                      .issue(
-                          fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
-                          fixture.environment))
+      assertThatThrownBy(() ->
+              fixture
+                  .service()
+                  .issue(
+                      fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
+                      fixture.environment))
           .isInstanceOf(IllegalStateException.class);
     }
 
@@ -264,8 +268,10 @@ class AccountControlUiIssuanceWorkflowTest {
     verifyNoInteractions(fixture.registry, fixture.primary);
   }
 
-  @Test
-  void committedRecoveryReturnsTheExactOriginalCredentialWithoutPrimaryAuthenticationOrSigning() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void committedRecoveryReturnsTheExactOriginalCredentialOnlyWithinTheRecoveryWindow(
+      boolean expiresDuringReadback) {
     Fixture fixture = new Fixture(NOW.plusSeconds(30));
     byte[] exactCredential = "test-only-original-compact-jwt".getBytes(StandardCharsets.US_ASCII);
     String tokenHash = AccountControlUiIssuanceRepository.hash(exactCredential);
@@ -277,24 +283,36 @@ class AccountControlUiIssuanceWorkflowTest {
     byte[] expectedCredential = exactCredential.clone();
     when(fixture.cryptography.open(any(byte[].class), any(byte[].class), any(Instant.class)))
         .thenReturn(exactCredential);
+    var now = new AtomicReference<>(NOW);
+    var clock = mock(Clock.class);
+    when(clock.instant()).thenAnswer(call -> now.get());
     var actor = mock(AccountControlUiActorService.AuthenticatedActor.class);
     when(actor.accountId()).thenReturn(fixture.account);
     when(actor.issuanceOperationId()).thenReturn(fixture.operationId);
     when(fixture.actors.authenticate(
             "test-only-original-compact-jwt", fixture.tenant, fixture.environment))
-        .thenReturn(actor);
+        .thenAnswer(call -> {
+          if (expiresDuringReadback) now.set(fixture.recoveryExpiry);
+          return actor;
+        });
 
+    var request = fixture.request(fixture.tenant, fixture.context, "test-only-secret");
     try (var ignored = fixture.withPeer(ISSUER)) {
-      try (var issued =
-          fixture
-              .service()
-              .issue(
-                  fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
-                  fixture.environment)) {
-        org.assertj.core.api.Assertions.assertThat(issued.compactBytes())
-            .containsExactly(expectedCredential);
-        org.assertj.core.api.Assertions.assertThat(issued.expiresAt())
-            .isEqualTo(NOW.plusSeconds(300));
+      if (expiresDuringReadback) {
+        var revoking = fixture.stored("REVOKING", original.recoveryExpiry, original.tokenHash);
+        Mockito.doReturn(revoking)
+            .when(fixture.operations)
+            .beginRecoveryFailure(argThat(actual -> sameOriginalRecord(original, actual)));
+        assertThatThrownBy(() -> fixture.serviceAt(clock).issue(request, fixture.environment))
+            .isExactlyInstanceOf(
+                AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
+        verify(fixture.operations)
+            .beginRecoveryFailure(argThat(actual -> sameOriginalRecord(original, actual)));
+      } else {
+        try (var issued = fixture.serviceAt(clock).issue(request, fixture.environment)) {
+          assertThat(issued.compactBytes()).containsExactly(expectedCredential);
+          assertThat(issued.expiresAt()).isEqualTo(NOW.plusSeconds(300));
+        }
       }
     }
     org.assertj.core.api.Assertions.assertThat(exactCredential).containsOnly((byte) 0);
@@ -336,21 +354,19 @@ class AccountControlUiIssuanceWorkflowTest {
     AtomicReference<byte[]> requestBytes = new AtomicReference<>();
     when(fixture.primary.authenticateControlUiPrimaryIdentity(
             eq("creator@example.test"), eq("test-only-secret"), any(Runnable.class)))
-        .thenAnswer(
-            call -> {
-              call.getArgument(2, Runnable.class).run();
-              return authenticated;
-            });
+        .thenAnswer(call -> {
+          call.getArgument(2, Runnable.class).run();
+          return authenticated;
+        });
     when(fixture.authority.captureAccount(fixture.account)).thenReturn(source);
     when(fixture.signers.captureCurrent()).thenReturn(signer);
     when(fixture.signers.requireOriginal(any(byte[].class))).thenReturn(signer);
     when(fixture.cryptography.currentKeyId()).thenReturn("test-only-mac-key");
     when(fixture.cryptography.requestDigest(anyString(), any(byte[].class)))
-        .thenAnswer(
-            call -> {
-              requestBytes.set(call.getArgument(1, byte[].class).clone());
-              return "account-request-digest";
-            });
+        .thenAnswer(call -> {
+          requestBytes.set(call.getArgument(1, byte[].class).clone());
+          return "account-request-digest";
+        });
     when(fixture.cryptography.seal(any(byte[].class), any(byte[].class), any(Instant.class)))
         .thenReturn(new byte[] {8});
     when(fixture.cryptography.open(any(byte[].class), any(byte[].class), any(Instant.class)))
@@ -358,7 +374,7 @@ class AccountControlUiIssuanceWorkflowTest {
     when(fixture.actors.verifySigned("test-only-account-token")).thenReturn(signed);
     when(fixture.actors.authenticateAccount("test-only-account-token")).thenReturn(actor);
     when(fixture.operations.findRequest(fixture.requestId))
-        .thenReturn(null, null, prepared, candidate, candidate, committedStored);
+        .thenReturn(null, null, null, null, prepared, candidate, candidate, committedStored);
     when(fixture.operations.prepare(
             any(),
             anyString(),
@@ -457,22 +473,189 @@ class AccountControlUiIssuanceWorkflowTest {
     verify(fixture.registry).activate(committed);
   }
 
+  @ParameterizedTest
+  @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+  void candidateBindingPreservesTypedDenialWithoutMaskingSignerFailure(
+      boolean expireAfterSealing, boolean failAfterCallback) throws Exception {
+    Fixture fixture = new Fixture(NOW.plusSeconds(60));
+    fixture.allowControlledAttempt();
+    var now = new AtomicReference<>(NOW);
+    var clock = mock(Clock.class);
+    when(clock.instant()).thenAnswer(call -> now.get());
+    fixture.serviceAt(clock);
+    var source = fixture.accountSource();
+    var changedSource = fixture.accountSource();
+    when(changedSource.evidence()).thenReturn(new byte[] {2});
+    when(fixture.authority.captureAccount(fixture.account)).thenReturn(source, changedSource);
+
+    var spec =
+        new AccountControlUiSigningSpec(
+            fixture.operationId, fixture.requestId, fixture.jti, source, NOW, NOW.plusSeconds(300));
+    var prepared =
+        fixture.storedAccount(
+            "PREPARED", fixture.recoveryExpiry, null, spec.claims(), source.evidence());
+    when(fixture.operations.prepare(
+            any(),
+            anyString(),
+            any(),
+            anyString(),
+            anyString(),
+            any(),
+            any(),
+            any(),
+            any(),
+            anyLong()))
+        .thenReturn(prepared);
+    when(fixture.operations.findRequest(fixture.requestId)).thenReturn(null, null, prepared);
+    var signer = mock(AccountControlUiSignerOwner.Capture.class);
+    when(fixture.signers.requireOriginal(prepared.signerReceipt)).thenReturn(signer);
+    when(fixture.signers.captureCurrent()).thenReturn(signer);
+    when(fixture.cryptography.currentKeyId()).thenReturn("test-only-mac-key");
+    when(fixture.cryptography.requestDigest(anyString(), any(byte[].class)))
+        .thenReturn("account-request-digest");
+    when(fixture.cryptography.seal(any(byte[].class), any(byte[].class), any(Instant.class)))
+        .thenAnswer(call -> {
+          if (expireAfterSealing) now.set(fixture.recoveryExpiry);
+          return new byte[] {8};
+        });
+    if (expireAfterSealing && !failAfterCallback) {
+      var failed = fixture.storedAccount("FAILED", fixture.recoveryExpiry, null);
+      when(fixture.operations.beginRecoveryFailure(prepared)).thenReturn(failed);
+    }
+    var authenticated = mock(AccountServiceImpl.ControlUiPrimaryIdentity.class);
+    when(authenticated.accountId()).thenReturn(fixture.account);
+    when(fixture.primary.authenticateControlUiPrimaryIdentity(
+            eq("creator@example.test"), eq("test-only-secret"), any(Runnable.class)))
+        .thenAnswer(call -> {
+          call.getArgument(2, Runnable.class).run();
+          return authenticated;
+        });
+    var signed = signedObservation(spec.claims());
+    when(fixture.actors.verifySigned("test-only-account-token")).thenReturn(signed);
+
+    var unrelatedSignerFailure = new IllegalStateException("Synthetic signer failure");
+    byte[] credential = "test-only-account-token".getBytes(StandardCharsets.US_ASCII);
+    String tokenHash = AccountControlUiIssuanceRepository.hash(credential);
+    doAnswer(
+            call -> {
+              java.util.function.BiConsumer<String, byte[]> consumer = call.getArgument(2);
+              consumer.accept(tokenHash, credential);
+              if (failAfterCallback) {
+                throw unrelatedSignerFailure;
+              }
+              return "test-only-sign-result";
+            })
+        .when(fixture.signers)
+        .sign(any(), any(), any());
+
+    try (var ignored = fixture.withPeer(ISSUER)) {
+      var failure =
+          assertThatThrownBy(() -> fixture.service().issueAccount(fixture.accountRequest()));
+      if (failAfterCallback) {
+        failure.isSameAs(unrelatedSignerFailure);
+      } else {
+        failure
+            .isExactlyInstanceOf(
+                AccountControlUiIssuanceService.PermanentRecoveryDenialException.class)
+            .hasNoCause();
+      }
+    }
+    verify(fixture.operations, never()).bindCandidate(any(), anyString(), any(), any(), any());
+    if (expireAfterSealing && !failAfterCallback) {
+      verify(fixture.operations).beginRecoveryFailure(prepared);
+    } else {
+      verify(fixture.operations, never()).beginRecoveryFailure(any());
+    }
+    verifyNoInteractions(fixture.registry);
+  }
+
   @Test
   void accountSignInRequiresSourceBeforeAnyPrimaryOrIssuanceWork() {
     Fixture fixture = new Fixture(NOW);
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .service()
-                    .issueAccount(
-                        new AccountControlUiIssuanceService.AccountSignInRequest(
-                            fixture.requestId,
-                            "creator@example.test",
-                            "test-only-secret",
-                            fixture.context,
-                            null)))
+    assertThatThrownBy(() ->
+            fixture
+                .service()
+                .issueAccount(
+                    new AccountControlUiIssuanceService.AccountSignInRequest(
+                        fixture.requestId,
+                        "creator@example.test",
+                        "test-only-secret",
+                        fixture.context,
+                        null)))
         .isInstanceOf(IllegalArgumentException.class);
     org.mockito.Mockito.verifyNoInteractions(fixture.primary, fixture.operations, fixture.signers);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"CANDIDATE", "COMMITTED"})
+  void lockedCandidateTransitionUsesTheRetainedWinner(String winningStatus) {
+    var f = new Fixture(NOW.plusSeconds(30));
+    f.useAccountOwnerRepository("original-token-hash");
+    var prepared =
+        f.stored(
+            "PREPARED",
+            f.recoveryExpiry,
+            null,
+            ISSUER,
+            AccountControlUiAuthority.ScopeKind.ACCOUNT,
+            null);
+    var winner =
+        f.stored(
+            winningStatus,
+            f.recoveryExpiry,
+            "original-token-hash",
+            ISSUER,
+            AccountControlUiAuthority.ScopeKind.ACCOUNT,
+            null);
+    f.ownerRow = f.rowFor(winner, "original-token-hash");
+    var signer = mock(AccountControlUiSignerOwner.Capture.class);
+    when(signer.receipt()).thenReturn(winner.signerReceipt);
+
+    var result =
+        new org.springframework.transaction.support.TransactionTemplate(f.transactions)
+            .execute(status ->
+                f.operations.bindCandidate(
+                    prepared, "discarded-local-token", new byte[] {7}, new byte[] {8}, signer));
+    assertThat(result).isNotNull();
+    assertThat(result.status).isEqualTo(winningStatus);
+    assertThat(result.tokenHash).isEqualTo("original-token-hash");
+    verify(f.ownerDsl, never()).execute(anyString(), any(Object[].class));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"COMMITTED", "REVOKING", "REVOKED"})
+  void activationFailureRequiresExactDurableRevocationForPermanentDenial(String durableStatus) {
+    var f = new Fixture(NOW.plusSeconds(30));
+    var original = f.useAccountOwnerRepository("original-token-hash");
+    f.accountRecoveryInputs();
+    var activationFailure = new IllegalStateException("controlled activation unavailable");
+    doAnswer(
+            call -> {
+              var after =
+                  f.stored(
+                      durableStatus,
+                      f.recoveryExpiry,
+                      original.tokenHash,
+                      ISSUER,
+                      AccountControlUiAuthority.ScopeKind.ACCOUNT,
+                      null);
+              f.ownerRow = f.rowFor(after, original.tokenHash);
+              throw activationFailure;
+            })
+        .when(f.registry)
+        .activate(any());
+    try (var ignored = f.withPeer(ISSUER)) {
+      var refusal = assertThatThrownBy(() -> f.service().issueAccount(f.accountRequest()));
+      if ("COMMITTED".equals(durableStatus)) {
+        refusal.isSameAs(activationFailure);
+      } else {
+        refusal.isInstanceOf(
+            AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
+      }
+    }
+    verify(f.operations, never()).envelope(any());
+    verify(f.operations, never()).beginRecoveryFailure(any());
+    verifyNoInteractions(f.actors, f.primary);
   }
 
   @Test
@@ -495,6 +678,21 @@ class AccountControlUiIssuanceWorkflowTest {
     when(replay.actors.authenticateAccount("test-only-account-original")).thenReturn(actor);
 
     var retry = replay.accountRequest();
+    byte[] expectedMacInput =
+        AccountControlUiAuthority.canonical(
+            Map.of(
+                "schema", "account-control-ui-request/v1",
+                "requestId", retry.requestId().toString(),
+                "email", retry.email(),
+                "secret", retry.secret(),
+                "authorizationScope", "ACCOUNT",
+                "callerWorkload", ISSUER,
+                "callerContextId", retry.callerContextId().toString()));
+    when(replay.cryptography.requestDigest(anyString(), any(byte[].class)))
+        .thenAnswer(call ->
+            java.util.Arrays.equals(expectedMacInput, call.getArgument(1, byte[].class))
+                ? original.requestDigest
+                : "synthetic-mismatched-digest");
     var changedSourceRetry =
         new AccountControlUiIssuanceService.AccountSignInRequest(
             retry.requestId(),
@@ -510,8 +708,7 @@ class AccountControlUiIssuanceWorkflowTest {
     verify(replay.authority, org.mockito.Mockito.atLeastOnce()).captureAccount(replay.account);
     verify(replay.actors).authenticateAccount("test-only-account-original");
     verify(replay.operations, never()).recordReplayFailure(any());
-    verify(replay.primary, never())
-        .authenticateControlUiPrimaryIdentity(anyString(), anyString(), any(Runnable.class));
+    verifyNoInteractions(replay.primary);
     verify(replay.signers, never()).sign(any(), any(), any());
     assertThat(original.scopeKind()).isEqualTo(AccountControlUiAuthority.ScopeKind.ACCOUNT);
     assertThat(original.optionalTenantId()).isEmpty();
@@ -525,14 +722,12 @@ class AccountControlUiIssuanceWorkflowTest {
       }
       try (var ignored = conflict.withPeer(ISSUER)) {
         if (originalWasAccount) {
-          assertThatThrownBy(
-                  () ->
-                      conflict
-                          .service()
-                          .issue(
-                              conflict.request(
-                                  conflict.tenant, conflict.context, "test-only-secret"),
-                              conflict.environment))
+          assertThatThrownBy(() ->
+                  conflict
+                      .service()
+                      .issue(
+                          conflict.request(conflict.tenant, conflict.context, "test-only-secret"),
+                          conflict.environment))
               .isInstanceOf(AccountControlUiIssuanceService.IdempotencyConflictException.class);
         } else {
           assertThatThrownBy(() -> conflict.service().issueAccount(conflict.accountRequest()))
@@ -562,13 +757,12 @@ class AccountControlUiIssuanceWorkflowTest {
         .thenThrow(new IllegalStateException("test-only active registry unavailable"));
 
     try (var ignored = fixture.withPeer(ISSUER)) {
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .service()
-                      .issue(
-                          fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
-                          fixture.environment))
+      assertThatThrownBy(() ->
+              fixture
+                  .service()
+                  .issue(
+                      fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
+                      fixture.environment))
           .isInstanceOf(IllegalStateException.class);
     }
 
@@ -578,7 +772,7 @@ class AccountControlUiIssuanceWorkflowTest {
   }
 
   @Test
-  void missingOriginalEnvelopeCreatesRevokingIntentAndDoesNotClaimRevocationOnRegistryFailure() {
+  void missingOriginalEnvelopeCreatesRevokingIntentWithoutCallingRegistry() {
     Fixture fixture = new Fixture(NOW.plusSeconds(30));
     var original = fixture.useOwnerRepository("unused-token-hash");
     fixture.recoveryInputs();
@@ -587,56 +781,74 @@ class AccountControlUiIssuanceWorkflowTest {
     doAnswer(call -> revoking)
         .when(fixture.operations)
         .beginRecoveryFailure(argThat(actual -> sameOriginalRecord(original, actual)));
-    when(fixture.registry.revoke(revoking))
-        .thenThrow(new IllegalStateException("test-only Coordination unavailable"));
 
     try (var ignored = fixture.withPeer(ISSUER)) {
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .service()
-                      .issue(
-                          fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
-                          fixture.environment))
-          .isInstanceOf(IllegalStateException.class);
+      assertThatThrownBy(() ->
+              fixture
+                  .service()
+                  .issue(
+                      fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
+                      fixture.environment))
+          .isExactlyInstanceOf(
+              AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
     }
 
     ArgumentCaptor<AccountControlUiIssuanceRepository.Stored> originalCaptor =
         ArgumentCaptor.forClass(AccountControlUiIssuanceRepository.Stored.class);
     verify(fixture.operations).beginRecoveryFailure(originalCaptor.capture());
     assertThat(sameOriginalRecord(original, originalCaptor.getValue())).isTrue();
-    verify(fixture.registry)
-        .revoke(
-            argThat(
-                actual ->
-                    "REVOKING".equals(actual.status)
-                        && original.tokenHash.equals(actual.tokenHash)
-                        && original.operationId.equals(actual.operationId)));
+    verify(fixture.registry, never()).revoke(any());
     verify(fixture.operations, never()).finishRecoveryFailure(any(), any());
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"FAILED", "REVOKING", "REVOKED"})
+  void terminalRecoveryStatusFoundOnRereadIsPermanentlyDenied(String status) {
+    Fixture fixture = new Fixture(NOW.plusSeconds(30));
+    var original = fixture.existing();
+    var terminal =
+        fixture.stored(
+            status, original.recoveryExpiry, "FAILED".equals(status) ? null : original.tokenHash);
+    when(fixture.operations.findRequest(original.requestId)).thenReturn(original, terminal);
+    when(fixture.operations.beginRecoveryFailure(terminal)).thenReturn(terminal);
+    fixture.recoveryInputs();
+
+    try (var ignored = fixture.withPeer(ISSUER)) {
+      assertThatThrownBy(() ->
+              fixture
+                  .service()
+                  .issue(
+                      fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
+                      fixture.environment))
+          .isExactlyInstanceOf(
+              AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
+    }
+
+    verify(fixture.operations).beginRecoveryFailure(terminal);
+    verify(fixture.operations, never()).envelope(any());
+    verifyNoInteractions(fixture.registry, fixture.primary);
+  }
+
   @Test
-  void expiredOriginalPersistsRevokingIntentBeforeUnavailableRegistryAndNeverReturnsCredential() {
+  void expiredOriginalPersistsRevokingIntentAndNeverReturnsCredential() {
     Fixture fixture = new Fixture(NOW.minusSeconds(1));
     var original = fixture.existing();
     var revoking = fixture.stored("REVOKING", original.recoveryExpiry, original.tokenHash);
     when(fixture.operations.beginRecoveryFailure(original)).thenReturn(revoking);
-    when(fixture.registry.revoke(revoking))
-        .thenThrow(new IllegalStateException("test-only Coordination unavailable"));
 
     try (var ignored = fixture.withPeer(ISSUER)) {
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .service()
-                      .issue(
-                          fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
-                          fixture.environment))
-          .isInstanceOf(IllegalStateException.class);
+      assertThatThrownBy(() ->
+              fixture
+                  .service()
+                  .issue(
+                      fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
+                      fixture.environment))
+          .isExactlyInstanceOf(
+              AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
     }
 
     verify(fixture.operations).beginRecoveryFailure(original);
-    verify(fixture.registry).revoke(revoking);
+    verifyNoInteractions(fixture.registry);
     verify(fixture.operations, never()).finishRecoveryFailure(any(), any());
     verifyNoInteractions(fixture.primary, fixture.signers);
     verify(fixture.cryptography, never())
@@ -646,24 +858,49 @@ class AccountControlUiIssuanceWorkflowTest {
   }
 
   @Test
-  void expiredOriginalReturnsPermanentDenialOnlyAfterRevocationIsRetained() {
+  void expiredCleanupWindowDoesNotRecontactRegistryForDurablyDeniedRecovery() {
+    Fixture fixture = new Fixture(NOW.minusSeconds(1));
+    var original = fixture.existing();
+    var revoking = fixture.stored("REVOKING", original.recoveryExpiry, original.tokenHash);
+    when(fixture.operations.beginRecoveryFailure(original)).thenReturn(revoking);
+    var service = fixture.serviceAt(Instant.ofEpochMilli(revoking.expiryMillis()));
+
+    try (var ignored = fixture.withPeer(ISSUER)) {
+      assertThatThrownBy(() ->
+              service.issue(
+                  fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
+                  fixture.environment))
+          .isExactlyInstanceOf(
+              AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
+    }
+
+    verify(fixture.operations).beginRecoveryFailure(original);
+    verify(fixture.operations, never()).finishRecoveryFailure(any(), any());
+    verifyNoInteractions(fixture.registry, fixture.primary, fixture.signers);
+  }
+
+  @Test
+  void expiredOriginalDeniesBeforeMaintenanceFinishesExactRevocationReceipt() {
     Fixture fixture = new Fixture(NOW.minusSeconds(1));
     var original = fixture.existing();
     var revoking = fixture.stored("REVOKING", original.recoveryExpiry, original.tokenHash);
     var receipt = mock(AccountControlUiCoordination.Receipt.class);
     when(fixture.operations.beginRecoveryFailure(original)).thenReturn(revoking);
     when(fixture.registry.revoke(revoking)).thenReturn(receipt);
+    when(fixture.operations.nextDurableRevocation(null, NOW.toEpochMilli())).thenReturn(revoking);
+    var service = fixture.service();
 
     try (var ignored = fixture.withPeer(ISSUER)) {
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .service()
-                      .issue(
-                          fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
-                          fixture.environment))
+      assertThatThrownBy(() ->
+              service.issue(
+                  fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
+                  fixture.environment))
           .isInstanceOf(AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
     }
+
+    verifyNoInteractions(fixture.registry);
+    verify(fixture.operations, never()).finishRecoveryFailure(any(), any());
+    service.retryDurableRevocation();
 
     var order = inOrder(fixture.operations, fixture.registry);
     order.verify(fixture.operations).beginRecoveryFailure(original);
@@ -672,6 +909,33 @@ class AccountControlUiIssuanceWorkflowTest {
     verifyNoInteractions(fixture.primary, fixture.signers);
     verify(fixture.cryptography, never())
         .open(any(byte[].class), any(byte[].class), any(Instant.class));
+  }
+
+  @Test
+  void revocationMaintenanceRotatesAndOnlyFinishesAnExactReceipt() {
+    Fixture fixture = new Fixture(NOW.plusSeconds(30));
+    var pending = fixture.stored("REVOKING", NOW.plusSeconds(30), "test-token-hash");
+    var receipt = mock(AccountControlUiCoordination.Receipt.class);
+    var service = fixture.service();
+    when(fixture.operations.nextDurableRevocation(null, NOW.toEpochMilli())).thenReturn(pending);
+    when(fixture.operations.nextDurableRevocation(pending.operationId, NOW.toEpochMilli()))
+        .thenReturn(null);
+    when(fixture.registry.revoke(pending))
+        .thenThrow(new IllegalStateException("synthetic Coordination unavailable"))
+        .thenReturn(receipt);
+    service.retryDurableRevocation();
+    verify(fixture.operations, never()).finishRecoveryFailure(any(), any());
+    service.retryDurableRevocation(); // End of traversal, reset the cursor.
+    verify(fixture.operations).nextDurableRevocation(pending.operationId, NOW.toEpochMilli());
+    service.retryDurableRevocation();
+    verify(fixture.operations).finishRecoveryFailure(pending, receipt);
+    verifyNoInteractions(
+        fixture.primary,
+        fixture.authority,
+        fixture.fences,
+        fixture.signers,
+        fixture.cryptography,
+        fixture.actors);
   }
 
   private static AccountControlUiIssuanceRepository.Committed committed(
@@ -753,16 +1017,11 @@ class AccountControlUiIssuanceWorkflowTest {
             300_000L,
             ISSUER);
     try (var ignored = f.withPeer(ISSUER)) {
-      assertThatThrownBy(
-              () ->
-                  issuer.issue(
-                      new AccountControlUiIssuanceService.Request(
-                          f.requestId,
-                          "owner@example.test",
-                          "controlled-secret",
-                          f.tenant,
-                          f.context),
-                      f.environment))
+      assertThatThrownBy(() ->
+              issuer.issue(
+                  new AccountControlUiIssuanceService.Request(
+                      f.requestId, "owner@example.test", "controlled-secret", f.tenant, f.context),
+                  f.environment))
           .isInstanceOf(IllegalStateException.class);
     }
     org.mockito.Mockito.verifyNoInteractions(f.primary, f.operations, f.signers, f.registry);
@@ -783,27 +1042,34 @@ class AccountControlUiIssuanceWorkflowTest {
   void remoteAdmissionAndFailureAccountingRunOutsideSqlAfterCredentialDenialCommits() {
     var f = new Fixture(NOW.plusSeconds(30));
     f.allowControlledAttempt();
+    var request =
+        new AccountControlUiIssuanceService.AccountSignInRequest(
+            f.requestId,
+            " Creator@Example.Test ",
+            "test-only-secret",
+            f.context,
+            new SourceContext("192.0.2.10"));
     when(f.primary.authenticateControlUiPrimaryIdentity(
             anyString(), anyString(), any(Runnable.class)))
-        .thenAnswer(
-            call -> {
-              call.getArgument(2, Runnable.class).run();
-              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
-              throw new AuthenticationException("AUTH_INVALID_CREDENTIALS", "Invalid credentials");
-            });
+        .thenAnswer(call -> {
+          call.getArgument(2, Runnable.class).run();
+          assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+          throw new AuthenticationException("AUTH_INVALID_CREDENTIALS", "Invalid credentials");
+        });
     try (var ignored = f.withPeer(ISSUER)) {
-      assertThatThrownBy(() -> f.service().issueAccount(f.accountRequest()))
+      assertThatThrownBy(() -> f.service().issueAccount(request))
           .isInstanceOf(AuthenticationException.class);
     }
     var ordered = inOrder(f.operations, f.transactions, f.abuse, f.primary);
     ordered.verify(f.operations).findRequest(f.requestId);
     ordered.verify(f.transactions).commit(any());
-    ordered.verify(f.abuse).admit(any(), eq("creator@example.test"));
+    ordered.verify(f.abuse).admit(any(), eq(" Creator@Example.Test "));
     ordered.verify(f.operations).lockReplayRequest(f.requestId);
     ordered.verify(f.operations).findRequest(f.requestId);
     ordered
         .verify(f.primary)
-        .authenticateControlUiPrimaryIdentity(anyString(), anyString(), any(Runnable.class));
+        .authenticateControlUiPrimaryIdentity(
+            eq("creator@example.test"), eq("test-only-secret"), any(Runnable.class));
     ordered.verify(f.transactions).commit(any());
     ordered.verify(f.abuse).recordFailure(any());
     verify(f.transactions, never()).rollback(any());
@@ -816,11 +1082,10 @@ class AccountControlUiIssuanceWorkflowTest {
     f.allowControlledAttempt();
     when(f.primary.authenticateControlUiPrimaryIdentity(
             anyString(), anyString(), any(Runnable.class)))
-        .thenAnswer(
-            call -> {
-              call.getArgument(2, Runnable.class).run();
-              throw new AuthenticationException("AUTH_INVALID_CREDENTIALS", "Invalid credentials");
-            });
+        .thenAnswer(call -> {
+          call.getArgument(2, Runnable.class).run();
+          throw new AuthenticationException("AUTH_INVALID_CREDENTIALS", "Invalid credentials");
+        });
     when(f.abuse.recordFailure(any()))
         .thenReturn(
             new AccountCredentialAbuseService.Decision(
@@ -828,7 +1093,10 @@ class AccountControlUiIssuanceWorkflowTest {
     try (var ignored = f.withPeer(ISSUER)) {
       assertThatThrownBy(() -> f.service().issueAccount(f.accountRequest()))
           .isInstanceOf(AccountCredentialAbuseRefusal.class)
-          .hasMessage("AUTH_ABUSE_CONTROL_UNAVAILABLE");
+          .hasMessage("AUTH_ABUSE_CONTROL_UNAVAILABLE")
+          .satisfies(error ->
+              assertThat(((AccountCredentialAbuseRefusal) error).retryAfterMillis())
+                  .isEqualTo(2000L));
     }
     verify(f.transactions, never()).rollback(any());
   }
@@ -843,36 +1111,75 @@ class AccountControlUiIssuanceWorkflowTest {
                 AccountCredentialAbuseService.Outcome.RETRY_LATER, Duration.ofMillis(1501), null));
     try (var ignored = f.withPeer(ISSUER)) {
       assertThatThrownBy(() -> f.service().issueAccount(f.accountRequest()))
-          .isInstanceOf(AccountCredentialAbuseRefusal.class)
-          .satisfies(
-              error ->
-                  assertThat(((AccountCredentialAbuseRefusal) error).retryAfterMillis())
-                      .isEqualTo(1501));
+          .isInstanceOfSatisfying(
+              AccountCredentialAbuseRefusal.class,
+              refusal -> {
+                assertThat(refusal.retryLater()).isTrue();
+                assertThat(refusal.retryAfterMillis()).isEqualTo(1501);
+              });
     }
     verifyNoInteractions(f.primary, f.authority, f.signers, f.registry);
     verify(f.abuse, never()).recordFailure(any());
   }
 
-  @Test
-  void concurrentReplayWinnerIsRecheckedBeforePrimaryAndDoesNotSpendNewFailureBudget() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void concurrentReplayWinnerIsRecheckedBeforePrimaryAndDoesNotSpendNewFailureBudget(
+      boolean admissionUnavailable) {
+    assertConcurrentReplayWinner(admissionUnavailable, 5);
+    assertConcurrentReplayWinner(admissionUnavailable, 4);
+  }
+
+  private void assertConcurrentReplayWinner(boolean admissionUnavailable, int priorFailures) {
     var f = new Fixture(NOW.plusSeconds(30));
     f.allowControlledAttempt();
-    when(f.abuse.admit(any(), anyString()))
-        .thenAnswer(
-            call -> {
-              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
-              var original = f.accountExisting();
-              when(f.operations.countReplayFailures(original)).thenReturn(5);
-              return new AccountCredentialAbuseService.Decision(
-                  AccountCredentialAbuseService.Outcome.ADMITTED,
-                  null,
-                  mock(AccountCredentialAbuseService.Permit.class));
-            });
-    try (var ignored = f.withPeer(ISSUER)) {
-      assertThatThrownBy(() -> f.service().issueAccount(f.accountRequest()))
-          .isInstanceOf(AccountControlUiIssuanceService.IdempotencyConflictException.class);
+    byte[] credential = "test-only-concurrent-original".getBytes(StandardCharsets.US_ASCII);
+    byte[] expected = credential.clone();
+    String tokenHash = AccountControlUiIssuanceRepository.hash(credential);
+    var original = f.useAccountOwnerRepository(tokenHash);
+    var winnerRow = f.ownerRow;
+    f.ownerRow = null;
+    doAnswer(call -> f.ownerRow == null ? null : original)
+        .when(f.operations)
+        .findRequest(f.requestId);
+    if (priorFailures < 5) {
+      f.accountRecoveryInputs();
+      var binding = f.envelopeBinding(original, tokenHash);
+      var envelope = new AccountControlUiIssuanceRepository.Envelope(new byte[] {9}, binding);
+      doAnswer(call -> envelope).when(f.operations).envelope(any());
+      when(f.cryptography.open(any(byte[].class), any(byte[].class), any(Instant.class)))
+          .thenReturn(credential);
+      var actor = mock(AccountControlUiActorService.AccountAuthenticatedActor.class);
+      when(actor.accountId()).thenReturn(f.account);
+      when(actor.issuanceOperationId()).thenReturn(f.operationId);
+      when(f.actors.authenticateAccount("test-only-concurrent-original")).thenReturn(actor);
     }
-    verifyNoInteractions(f.primary, f.signers, f.registry);
+    doAnswer(call -> priorFailures).when(f.operations).countReplayFailures(any());
+    when(f.abuse.admit(any(), anyString()))
+        .thenAnswer(call -> {
+          assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+          f.ownerRow = winnerRow;
+          return new AccountCredentialAbuseService.Decision(
+              admissionUnavailable
+                  ? AccountCredentialAbuseService.Outcome.UNAVAILABLE
+                  : AccountCredentialAbuseService.Outcome.ADMITTED,
+              null,
+              admissionUnavailable ? null : mock(AccountCredentialAbuseService.Permit.class));
+        });
+    try (var ignored = f.withPeer(ISSUER)) {
+      if (priorFailures >= 5) {
+        assertThatThrownBy(() -> f.service().issueAccount(f.accountRequest()))
+            .isInstanceOf(AccountControlUiIssuanceService.IdempotencyConflictException.class);
+        verifyNoInteractions(f.signers, f.registry);
+      } else {
+        try (var issued = f.service().issueAccount(f.accountRequest())) {
+          assertThat(issued.compactBytes()).containsExactly(expected);
+        }
+        verify(f.signers, never()).sign(any(), any(), any());
+      }
+    }
+    verifyNoInteractions(f.primary);
+    verify(f.abuse).admit(any(), anyString());
     verify(f.abuse, never()).recordFailure(any());
     verify(f.operations, never()).recordReplayFailure(any());
   }
@@ -898,11 +1205,10 @@ class AccountControlUiIssuanceWorkflowTest {
     when(f.abuse.isUsable(any())).thenReturn(true, false);
     when(f.primary.authenticateControlUiPrimaryIdentity(
             anyString(), anyString(), any(Runnable.class)))
-        .thenAnswer(
-            call -> {
-              call.getArgument(2, Runnable.class).run();
-              return null;
-            });
+        .thenAnswer(call -> {
+          call.getArgument(2, Runnable.class).run();
+          return null;
+        });
     try (var ignored = f.withPeer(ISSUER)) {
       assertThatThrownBy(() -> f.service().issueAccount(f.accountRequest()))
           .isInstanceOf(AccountCredentialAbuseRefusal.class);
@@ -914,6 +1220,129 @@ class AccountControlUiIssuanceWorkflowTest {
     verifyNoInteractions(f.authority, f.signers, f.registry);
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void releasesOnlyKnownNonVerificationAfterSuccessfulRollback(boolean rollbackFailed) {
+    var f = new Fixture(NOW.plusSeconds(30));
+    f.allowControlledAttempt();
+    f.subjectCustody = mock(AccountCredentialAdmissionCoordinator.class);
+    var admission = mock(AccountCredentialAdmissionCoordinator.Admission.class);
+    var permit = mock(AccountCredentialAbuseService.Permit.class);
+    when(admission.permit()).thenReturn(permit);
+    when(f.subjectCustody.admit(any(), anyString())).thenReturn(admission);
+    when(f.abuse.isUsable(permit)).thenReturn(true, false);
+    when(f.primary.authenticateControlUiPrimaryIdentity(
+            anyString(), anyString(), any(Runnable.class)))
+        .thenAnswer(call -> {
+          call.getArgument(2, Runnable.class).run();
+          return null;
+        });
+    if (rollbackFailed) {
+      doAnswer(
+              call -> {
+                TransactionSynchronizationManager.clear();
+                throw new org.springframework.transaction.TransactionSystemException(
+                    "synthetic rollback unavailable");
+              })
+          .when(f.transactions)
+          .rollback(any());
+    }
+    try (var ignored = f.withPeer(ISSUER)) {
+      assertThatThrownBy(() -> f.service().issueAccount(f.accountRequest()))
+          .isInstanceOf(
+              rollbackFailed
+                  ? org.springframework.transaction.TransactionSystemException.class
+                  : AccountCredentialAbuseRefusal.class);
+    }
+    if (rollbackFailed) {
+      verify(f.subjectCustody, never()).completeVerificationWithoutFailure(any());
+    } else {
+      var order = org.mockito.Mockito.inOrder(f.transactions, f.subjectCustody);
+      order.verify(f.subjectCustody).lockVerification(admission);
+      order.verify(f.transactions).rollback(any());
+      order.verify(f.transactions).getTransaction(any());
+      order.verify(f.subjectCustody).completeVerificationWithoutFailure(admission);
+      order.verify(f.transactions).commit(any());
+    }
+    verify(f.subjectCustody, never()).recordFailure(any());
+    verifyNoInteractions(f.authority, f.signers, f.registry);
+  }
+
+  @Test
+  void releasesVerifiedPrimaryReservationWhenCurrentSignerIsUnavailable() {
+    var f = new Fixture(NOW.plusSeconds(30));
+    f.allowControlledAttempt();
+    f.subjectCustody = mock(AccountCredentialAdmissionCoordinator.class);
+    var admission = mock(AccountCredentialAdmissionCoordinator.Admission.class);
+    var permit = mock(AccountCredentialAbuseService.Permit.class);
+    when(admission.permit()).thenReturn(permit);
+    when(f.subjectCustody.admit(any(), anyString())).thenReturn(admission);
+    var authenticated = mock(AccountServiceImpl.ControlUiPrimaryIdentity.class);
+    when(authenticated.accountId()).thenReturn(f.account);
+    when(f.primary.authenticateControlUiPrimaryIdentity(
+            anyString(), anyString(), any(Runnable.class)))
+        .thenReturn(authenticated);
+    var source = f.accountSource();
+    when(f.authority.captureAccount(f.account)).thenReturn(source);
+    var unavailable = new AccountControlUiSignerOwner.SignerSourceUnavailableException();
+    when(f.signers.captureCurrent()).thenThrow(unavailable);
+
+    try (var ignored = f.withPeer(ISSUER)) {
+      assertThatThrownBy(() -> f.service().issueAccount(f.accountRequest())).isSameAs(unavailable);
+    }
+
+    var order = org.mockito.Mockito.inOrder(f.transactions, f.subjectCustody, f.signers);
+    order.verify(f.subjectCustody).lockVerification(admission);
+    order.verify(f.signers).captureCurrent();
+    order.verify(f.transactions).rollback(any());
+    order.verify(f.transactions).getTransaction(any());
+    order.verify(f.subjectCustody).completeVerificationWithoutFailure(admission);
+    order.verify(f.transactions).commit(any());
+    verify(f.subjectCustody, never()).recordFailure(any());
+    verify(f.abuse, never()).recordFailure(any());
+    verifyNoInteractions(f.registry);
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {0, 320})
+  void replayFailureInsertUsesOnlyTheExistingOrBoundedLockBudget(int previousTimeout) {
+    var f = new Fixture(NOW.plusSeconds(30));
+    var original = f.storedAccount("COMMITTED", f.recoveryExpiry, "original-account-token-hash");
+    var dsl = mock(DSLContext.class);
+    var count = mock(Record.class);
+    var timeout = mock(Record.class);
+    String countSql =
+        "SELECT count(*)::integer AS failures FROM account_control_ui_issuance_replay_failures"
+            + " WHERE operation_id = ? AND request_id = ?";
+    String timeoutSql =
+        "SELECT setting::integer FROM pg_catalog.pg_settings"
+            + " WHERE name = 'lock_timeout' AND unit = 'ms'";
+    String setTimeoutSql = "SELECT set_config('lock_timeout', ?, true)";
+    String insertSql =
+        "INSERT INTO account_control_ui_issuance_replay_failures"
+            + " (operation_id, request_id, failure_number) VALUES (?, ?, ?)";
+    when(dsl.fetchOne(countSql, original.operationId, original.requestId)).thenReturn(count);
+    when(count.get("failures", Integer.class)).thenReturn(2);
+    when(dsl.fetchSingle(timeoutSql)).thenReturn(timeout);
+    when(timeout.get(0, Integer.class)).thenReturn(previousTimeout);
+    when(dsl.execute(insertSql, original.operationId, original.requestId, 3)).thenReturn(1);
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+
+    new AccountControlUiIssuanceRepository(dsl).recordReplayFailure(original);
+
+    var order = inOrder(dsl);
+    order.verify(dsl).fetchOne(countSql, original.operationId, original.requestId);
+    order.verify(dsl).fetchSingle(timeoutSql);
+    if (previousTimeout == 0) order.verify(dsl).fetch(setTimeoutSql, "750ms");
+    order.verify(dsl).execute(insertSql, original.operationId, original.requestId, 3);
+    if (previousTimeout == 0) {
+      order.verify(dsl).fetch(setTimeoutSql, "0ms");
+    } else {
+      verify(dsl, never()).fetch(org.mockito.ArgumentMatchers.eq(setTimeoutSql), anyString());
+    }
+    order.verifyNoMoreInteractions();
+  }
+
   private static final class Fixture {
     final UUID requestId = UUID.randomUUID();
     final UUID operationId = UUID.randomUUID();
@@ -923,6 +1352,7 @@ class AccountControlUiIssuanceWorkflowTest {
     final UUID context = UUID.randomUUID();
     final AccountServiceImpl primary = mock(AccountServiceImpl.class);
     AccountControlUiIssuanceRepository operations = mock(AccountControlUiIssuanceRepository.class);
+    DSLContext ownerDsl;
     final AccountControlUiAuthority authority = mock(AccountControlUiAuthority.class);
     final DraftAuthorizationFenceRepository fences = mock(DraftAuthorizationFenceRepository.class);
     final AccountControlUiSignerOwner signers = mock(AccountControlUiSignerOwner.class);
@@ -934,37 +1364,35 @@ class AccountControlUiIssuanceWorkflowTest {
     final PlatformTransactionManager transactions = mock(PlatformTransactionManager.class);
     AccountControlUiIssuanceService service;
     AccountCredentialAbuseService abuse;
+    AccountCredentialAdmissionCoordinator subjectCustody;
 
     void allowControlledAttempt() {
       abuse = mock(AccountCredentialAbuseService.class);
       when(abuse.isUsable(any())).thenReturn(true);
       when(abuse.admit(any(), anyString()))
-          .thenAnswer(
-              call -> {
-                assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
-                return new AccountCredentialAbuseService.Decision(
-                    AccountCredentialAbuseService.Outcome.ADMITTED,
-                    null,
-                    mock(AccountCredentialAbuseService.Permit.class));
-              });
+          .thenAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            return new AccountCredentialAbuseService.Decision(
+                AccountCredentialAbuseService.Outcome.ADMITTED,
+                null,
+                mock(AccountCredentialAbuseService.Permit.class));
+          });
       when(abuse.recordFailure(any()))
-          .thenAnswer(
-              call -> {
-                assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
-                return new AccountCredentialAbuseService.Decision(
-                    AccountCredentialAbuseService.Outcome.FAILURE_RECORDED, null, null);
-              });
+          .thenAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            return new AccountCredentialAbuseService.Decision(
+                AccountCredentialAbuseService.Outcome.FAILURE_RECORDED, null, null);
+          });
     }
 
     Record ownerRow;
 
     Fixture(Instant recoveryExpiry) {
       when(transactions.getTransaction(any(TransactionDefinition.class)))
-          .thenAnswer(
-              call -> {
-                TransactionSynchronizationManager.setActualTransactionActive(true);
-                return new SimpleTransactionStatus();
-              });
+          .thenAnswer(call -> {
+            TransactionSynchronizationManager.setActualTransactionActive(true);
+            return new SimpleTransactionStatus();
+          });
       doAnswer(
               call -> {
                 TransactionSynchronizationManager.clear();
@@ -983,6 +1411,14 @@ class AccountControlUiIssuanceWorkflowTest {
     }
 
     AccountControlUiIssuanceService service() {
+      return serviceAt(NOW);
+    }
+
+    AccountControlUiIssuanceService serviceAt(Instant now) {
+      return serviceAt(Clock.fixed(now, ZoneOffset.UTC));
+    }
+
+    AccountControlUiIssuanceService serviceAt(Clock clock) {
       if (service == null) {
         service =
             new AccountControlUiIssuanceService(
@@ -996,9 +1432,10 @@ class AccountControlUiIssuanceWorkflowTest {
                 registry,
                 actors,
                 transactions,
-                Clock.fixed(NOW, ZoneOffset.UTC),
+                clock,
                 300_000L,
-                ISSUER);
+                ISSUER,
+                subjectCustody);
       }
       return service;
     }
@@ -1037,6 +1474,7 @@ class AccountControlUiIssuanceWorkflowTest {
         String tokenHash, AccountControlUiAuthority.ScopeKind scopeKind, UUID tenantId) {
       var stored = stored("COMMITTED", recoveryExpiry, tokenHash, ISSUER, scopeKind, tenantId);
       var dsl = mock(DSLContext.class);
+      ownerDsl = dsl;
       var connection = mock(java.sql.Connection.class);
       try {
         when(connection.getTransactionIsolation())
@@ -1052,6 +1490,12 @@ class AccountControlUiIssuanceWorkflowTest {
           .when(dsl)
           .connection(any(org.jooq.ConnectionRunnable.class));
       when(dsl.fetchOne(anyString(), any(Object[].class))).thenAnswer(call -> ownerRow);
+      var lockTimeout = mock(Record.class);
+      when(lockTimeout.get(0, Integer.class)).thenReturn(0);
+      when(dsl.fetchSingle(
+              "SELECT setting::integer FROM pg_catalog.pg_settings"
+                  + " WHERE name = 'lock_timeout' AND unit = 'ms'"))
+          .thenReturn(lockTimeout);
       operations = Mockito.spy(new AccountControlUiIssuanceRepository(dsl));
       doAnswer(call -> 0).when(operations).countReplayFailures(any());
       doAnswer(call -> stored).when(operations).findRequest(requestId);

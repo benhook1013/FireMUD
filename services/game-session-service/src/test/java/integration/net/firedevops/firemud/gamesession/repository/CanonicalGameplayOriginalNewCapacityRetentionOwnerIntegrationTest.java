@@ -2,14 +2,17 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
+import io.lettuce.core.RedisClient;
 import java.util.Map;
 import java.util.UUID;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingTransitionSnapshot;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.GenericContainer;
-import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
@@ -25,17 +28,8 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
     extends CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSupport {
   @Container
-  static final PostgreSQLContainer<?> POSTGRES =
-      new PostgreSQLContainer<>(TestContainerImages.postgres());
-
-  @Container
   static final GenericContainer<?> REDIS =
       new GenericContainer<>(TestContainerImages.redis()).withExposedPorts(6379);
-
-  @Override
-  PostgreSQLContainer<?> postgresContainer() {
-    return POSTGRES;
-  }
 
   @Override
   GenericContainer<?> redisContainer() {
@@ -56,16 +50,36 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
             "sha256:" + "0".repeat(64),
             controlledCapacity.selectedOwnerId(),
             controlledCapacity.selectedOwnerFence());
+    assertThat(changed.transitionId()).isEqualTo(source.candidate().bindingDecisionId());
+    assertThat(changed.request().identity().tenantId())
+        .isEqualTo(source.candidate().bindingIdentity().tenantId());
+    assertThat(changed.candidateDigest())
+        .isNotEqualTo(
+            CanonicalGameplayIssuerMemberV2Codec.sha256(source.candidate().canonicalBytes()));
     String retained = sqlImage();
     Map<String, String> physical = physicalImage();
 
-    assertThatThrownBy(
-            () ->
-                new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
-                        ownerClient, catalog, CLOCK, tags)
-                    .fenceCapacityExecutionOnce(
-                        changed, source.candidate(), assignment, UUID.randomUUID(), deadline()))
-        .isInstanceOf(IllegalStateException.class);
+    var noRedis = mock(RedisClient.class);
+    var redisOwner =
+        new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(noRedis, catalog, CLOCK, tags);
+    var preparedDispatch = mock(CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch.class);
+    var sealedDispatch = mock(CanonicalGameplayRegionOwnerTransferRepository.FenceDispatch.class);
+    when(sealedDispatch.sealed()).thenReturn(true);
+
+    String bindingCheck =
+        CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.class.getName()
+            + ".requireExecutionBinding(";
+    assertThatThrownBy(() ->
+            redisOwner.prepareTransferReceipt(
+                changed, source.candidate(), assignment, preparedDispatch, deadline()))
+        .isExactlyInstanceOf(IllegalStateException.class)
+        .hasStackTraceContaining(bindingCheck);
+    assertThatThrownBy(() ->
+            redisOwner.applyTransferReceipt(
+                changed, source.candidate(), assignment, sealedDispatch, deadline()))
+        .isExactlyInstanceOf(IllegalStateException.class)
+        .hasStackTraceContaining(bindingCheck);
+    verifyNoInteractions(noRedis);
     assertThat(admin.type(ascii(capacityKey(assignment)))).isEqualTo("none");
     assertThat(sqlImage()).isEqualTo(retained);
     assertThat(physicalImage()).isEqualTo(physical);
@@ -110,15 +124,20 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
           .hasMessage("Controlled positive execution retention failure");
       assertThat(retentionAttempted).isTrue();
       assertThat(sqlImage()).isEqualTo(before);
-      assertThatThrownBy(
-              () ->
-                  capacityOwner()
-                      .readExact(controlledCapacity.request(), controlledCapacity.reservation()))
+      assertThatThrownBy(() ->
+              capacityOwner()
+                  .readExact(controlledCapacity.request(), controlledCapacity.reservation()))
           .isInstanceOf(IllegalStateException.class);
+      // A replacement configured for a new namespace must recover the original, already applied
+      // effect using the namespace bound to the exact stored request.
+      var replacementTags =
+          new CanonicalGameplayTenantGameplayTagRepository(fixture.dsl(), "replacement", 1);
+      var replacementOwner =
+          new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+              fixture.dsl(), ownerClient, catalog, CLOCK, replacementTags);
       var recovered =
-          capacityOwner()
-              .retainCommittedBeforeCleanup(
-                  controlledCapacity.request(), controlledCapacity.reservation(), deadline());
+          replacementOwner.retainCommittedBeforeCleanup(
+              controlledCapacity.request(), controlledCapacity.reservation(), deadline());
       assertThat(recovered.disposition()).isEqualTo("COMMITTED");
       assertThat(recovered.physicalDigest()).isEqualTo("sha256:" + readback.finalSessionSha256());
       assertThat(
@@ -159,20 +178,19 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
 
     fixture
         .dsl()
-        .transaction(
-            configuration -> {
-              var historical = org.jooq.impl.DSL.using(configuration);
-              // Reproduce the retained pre-V1063 receipt shape without granting a normal writer
-              // this mutation.
-              historical.execute("SET LOCAL session_replication_role = replica");
-              assertThat(
-                      historical.execute(
-                          "UPDATE game_session_canonical_binding_transition SET"
-                              + " original_new_capacity_execution_digest = NULL WHERE transition_id"
-                              + " = ?",
-                          fixture.transitionId()))
-                  .isEqualTo(1);
-            });
+        .transaction(configuration -> {
+          var historical = org.jooq.impl.DSL.using(configuration);
+          // Reproduce the retained pre-V1063 receipt shape without granting a normal writer
+          // this mutation.
+          historical.execute("SET LOCAL session_replication_role = replica");
+          assertThat(
+                  historical.execute(
+                      "UPDATE game_session_canonical_binding_transition SET"
+                          + " original_new_capacity_execution_digest = NULL WHERE transition_id"
+                          + " = ?",
+                      fixture.transitionId()))
+              .isEqualTo(1);
+        });
 
     String retained = sqlImage();
     var physical = physicalImage();
@@ -202,15 +220,14 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
     var request = controlledCapacity.request();
     var reservation = controlledCapacity.reservation();
     var owner = capacityOwner();
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .dsl()
-                    .execute(
-                        "UPDATE game_session_original_new_capacity_execution SET status = 'CLOSED',"
-                            + " terminal_readback = ? WHERE execution_digest = ?",
-                        new byte[] {1},
-                        controlledCapacity.digest()))
+    assertThatThrownBy(() ->
+            fixture
+                .dsl()
+                .execute(
+                    "UPDATE game_session_original_new_capacity_execution SET status = 'CLOSED',"
+                        + " terminal_readback = ? WHERE execution_digest = ?",
+                    new byte[] {1},
+                    controlledCapacity.digest()))
         .isInstanceOf(org.jooq.exception.DataAccessException.class)
         .hasMessageContaining("retained final receipt");
     assertThatThrownBy(() -> owner.readExact(request, reservation))
@@ -314,19 +331,17 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
     }
     fixture
         .dsl()
-        .transaction(
-            configuration -> {
-              var damaged = org.jooq.impl.DSL.using(configuration);
-              // Simulate lost durable topology, not an authorized mapping retirement.
-              damaged.execute("SET LOCAL session_replication_role = replica");
-              damaged.execute("DELETE FROM game_session_canonical_tenant_gameplay_tag");
-            });
+        .transaction(configuration -> {
+          var damaged = org.jooq.impl.DSL.using(configuration);
+          // Simulate lost durable topology, not an authorized mapping retirement.
+          damaged.execute("SET LOCAL session_replication_role = replica");
+          damaged.execute("DELETE FROM game_session_canonical_tenant_gameplay_tag");
+        });
     var physical = physicalImage();
-    assertThatThrownBy(
-            () ->
-                capacityOwner()
-                    .retainCommittedBeforeCleanup(
-                        controlledCapacity.request(), controlledCapacity.reservation()))
+    assertThatThrownBy(() ->
+            capacityOwner()
+                .retainCommittedBeforeCleanup(
+                    controlledCapacity.request(), controlledCapacity.reservation()))
         .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
         .hasMessage("Retained capacity execution mapping is unavailable");
     assertThat(
@@ -376,6 +391,61 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
     var original = regionBinding.installation();
     var pinned = source;
     admin.pexpire(ascii(original.grant.key()), 0);
+    byte[] servingSessionKey = ascii(installation.sessionKey());
+    byte[] servingSession = admin.get(servingSessionKey);
+    assertThat(servingSession).containsExactly(committed);
+    assertThat(admin.pexpire(servingSessionKey, 0)).isTrue();
+    try {
+      assertThatThrownBy(this::actualTransferHandoff)
+          .isInstanceOf(CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed.class)
+          .hasCauseInstanceOf(IllegalStateException.class)
+          .hasStackTraceContaining("Original NEW final admission Redis readback is unavailable");
+      assertThat(
+              fixture
+                  .dsl()
+                  .fetchSingle(
+                      """
+                      SELECT state FROM game_session_region_owner_transfer
+                      WHERE tenant_id=? AND game_instance_id=? AND region_id=?
+                        AND old_owner_id=? AND old_owner_fence=?
+                      """,
+                      original.status.tenantId(),
+                      original.status.gameInstanceId(),
+                      original.status.regionId(),
+                      original.status.ownerInstanceId(),
+                      original.status.executorFence().longValueExact())
+                  .get(0, String.class))
+          .isEqualTo("FROZEN");
+      assertThatThrownBy(() -> probeGuardedReplacement("successor-without-positive-serving-proof"))
+          .rootCause()
+          .isInstanceOfSatisfying(
+              org.postgresql.util.PSQLException.class,
+              failure -> {
+                assertThat(failure.getSQLState()).isEqualTo("23514");
+                assertThat(failure.getMessage())
+                    .contains("Region transfer must complete with owner installation");
+              });
+      assertThat(
+              fixture
+                  .dsl()
+                  .fetchSingle(
+                      "SELECT status FROM game_session_canonical_binding_transition WHERE"
+                          + " transition_id=?",
+                      fixture.transitionId())
+                  .get(0, String.class))
+          .isEqualTo("PROVISIONAL");
+      assertThat(
+              new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl())
+                  .find(original.source)
+                  .orElseThrow())
+          .isEqualTo(original.status);
+    } finally {
+      admin.set(servingSessionKey, servingSession);
+    }
+    // The refused contender acquired this lease, but its grant may already have expired.
+    byte[] regionLeaseKey = ascii(original.grant.key());
+    admin.pexpire(regionLeaseKey, 0);
+    assertThat(admin.get(regionLeaseKey)).isNull();
     var successor = actualTransferHandoff();
     assertThat(successor.status.executorFence()).isGreaterThan(original.status.executorFence());
     assertThat(
@@ -424,32 +494,40 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
     var assignment = tags.assignmentForTransition(fixture.transitionId());
     var account = controlledAccountOpen();
     var issuer = issuerOpen();
-    capacityOwner()
-        .closeOriginalAttempt(controlledCapacity.request(), controlledCapacity.reservation());
-    var retained =
-        capacityOwner().readExact(controlledCapacity.request(), controlledCapacity.reservation());
+    var owner = capacityOwner();
+    owner.closeOriginalAttempt(controlledCapacity.request(), controlledCapacity.reservation());
+    var retained = owner.readExact(controlledCapacity.request(), controlledCapacity.reservation());
+    byte[] candidateBefore = admin.dump(ascii(installation.sessionKey()));
+    assertThat(candidateBefore).isNotNull();
+    try (var credential =
+            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
+        var template = credential.template()) {
+      assertThatThrownBy(() ->
+              finalOwner()
+                  .finalizeOriginalNewOnce(
+                      source, template, account, issuer, controlledCapacity, deadline()))
+          .isInstanceOf(IllegalStateException.class);
+    }
+    assertThat(admin.hget(ascii(capacityKey(assignment)), ascii("state")))
+        .containsExactly(ascii("CLOSED"));
+    assertThat(admin.dump(ascii(installation.sessionKey()))).containsExactly(candidateBefore);
     // Controlled physical retirement only. The existing genuine never-admitted owner accepts
     // untouched PREPARED attempts, not this already-acknowledged PROVISIONAL candidate.
     controlledRemoveServingKeys(source, assignment);
-    var replay =
-        capacityOwner().readExact(controlledCapacity.request(), controlledCapacity.reservation());
+    String rows = sqlImage();
+    var physical = physicalImage();
+
+    owner.closeOriginalAttempt(controlledCapacity.request(), controlledCapacity.reservation());
+
+    assertThat(sqlImage()).isEqualTo(rows);
+    assertThat(physicalImage()).isEqualTo(physical);
+    var replay = owner.readExact(controlledCapacity.request(), controlledCapacity.reservation());
+    assertThat(replay.disposition()).isEqualTo("NOT_EXECUTED_AFTER_AUTHORIZATION");
     assertThat(replay.canonicalReadback()).containsExactly(retained.canonicalReadback());
     assertThat(replay.currentOwnerId()).isEqualTo(retained.currentOwnerId());
     assertThat(replay.currentOwnerFence()).isEqualTo(retained.currentOwnerFence());
     assertThat(replay.execution().selectedOwnerFence())
         .isEqualTo(controlledCapacity.selectedOwnerFence());
-    try (var credential =
-            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
-        var template = credential.template()) {
-      assertThatThrownBy(
-              () ->
-                  finalOwner()
-                      .finalizeOriginalNewOnce(
-                          source, template, account, issuer, controlledCapacity, deadline()))
-          .isInstanceOf(IllegalStateException.class);
-    }
-    assertThat(admin.hget(ascii(capacityKey(assignment)), ascii("state")))
-        .containsExactly(ascii("CLOSED"));
     assertThat(admin.type(ascii(installation.sessionKey()))).isEqualTo("none");
     assertThat(
             capacityOwner()
@@ -468,21 +546,19 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
     var callers = java.util.concurrent.Executors.newFixedThreadPool(2);
     try {
       var first =
-          callers.submit(
-              () -> {
-                start.await();
-                firstOwner.closeOriginalAttempt(
-                    controlledCapacity.request(), controlledCapacity.reservation());
-                return true;
-              });
+          callers.submit(() -> {
+            start.await();
+            firstOwner.closeOriginalAttempt(
+                controlledCapacity.request(), controlledCapacity.reservation());
+            return true;
+          });
       var second =
-          callers.submit(
-              () -> {
-                start.await();
-                secondOwner.closeOriginalAttempt(
-                    controlledCapacity.request(), controlledCapacity.reservation());
-                return true;
-              });
+          callers.submit(() -> {
+            start.await();
+            secondOwner.closeOriginalAttempt(
+                controlledCapacity.request(), controlledCapacity.reservation());
+            return true;
+          });
       start.countDown();
       assertThat(first.get(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
       assertThat(second.get(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
@@ -504,28 +580,6 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
     assertThat(row.get("status", String.class)).isEqualTo("CLOSED");
     assertThat(row.get("terminal_readback", byte[].class))
         .containsExactly(retained.canonicalReadback());
-  }
-
-  @Test
-  void closeReplayAfterServingRetirementUsesRetainedClosedProof() throws Exception {
-    repairAccountMember();
-    bridge();
-    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
-    var assignment = tags.assignmentForTransition(fixture.transitionId());
-    var owner = capacityOwner();
-    owner.closeOriginalAttempt(controlledCapacity.request(), controlledCapacity.reservation());
-    var retained = owner.readExact(controlledCapacity.request(), controlledCapacity.reservation());
-    controlledRemoveServingKeys(source, assignment);
-    String rows = sqlImage();
-    var physical = physicalImage();
-
-    owner.closeOriginalAttempt(controlledCapacity.request(), controlledCapacity.reservation());
-
-    assertThat(sqlImage()).isEqualTo(rows);
-    assertThat(physicalImage()).isEqualTo(physical);
-    var replay = owner.readExact(controlledCapacity.request(), controlledCapacity.reservation());
-    assertThat(replay.disposition()).isEqualTo("NOT_EXECUTED_AFTER_AUTHORIZATION");
-    assertThat(replay.canonicalReadback()).containsExactly(retained.canonicalReadback());
   }
 
   @Test
@@ -559,16 +613,15 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
             new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
         var raw = credential.template();
         var bound = raw.bindCapacityExecution(controlledCapacity)) {
-      assertThatThrownBy(
-              () ->
-                  capacityOwner()
-                      .authorize(
-                          source,
-                          bound,
-                          controlledAccountOpen(),
-                          issuerOpen(),
-                          controlledCapacity,
-                          deadline()))
+      assertThatThrownBy(() ->
+              capacityOwner()
+                  .authorize(
+                      source,
+                      bound,
+                      controlledAccountOpen(),
+                      issuerOpen(),
+                      controlledCapacity,
+                      deadline()))
           .isInstanceOf(IllegalStateException.class);
     }
     assertThat(admin.type(ascii(capacityKey(assignment)))).isEqualTo("none");
@@ -585,24 +638,25 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
     var retained =
         capacityOwner().readExact(controlledCapacity.request(), controlledCapacity.reservation());
     String rows = sqlImage();
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .dsl()
-                    .execute(
-                        "UPDATE game_session_canonical_binding_transition SET"
-                            + " original_new_final_session_sha256 = ?,"
-                            + " original_new_capacity_execution_digest = ?,"
-                            + " original_new_admission_at_ms = ?,"
-                            + " original_new_continuity_expires_at_ms = ?,"
-                            + " original_new_session_duration_ms = ? WHERE transition_id = ?",
-                        "a".repeat(64),
-                        controlledCapacity.digest(),
-                        CLOCK.millis(),
-                        CLOCK.millis() + 1000,
-                        1000L,
-                        fixture.transitionId()))
-        .isInstanceOf(org.jooq.exception.DataAccessException.class);
+    assertThatThrownBy(() ->
+            fixture
+                .dsl()
+                .execute(
+                    "UPDATE game_session_canonical_binding_transition SET"
+                        + " original_new_final_session_sha256 = ?,"
+                        + " original_new_capacity_execution_digest = ?,"
+                        + " original_new_admission_at_ms = ?,"
+                        + " original_new_continuity_expires_at_ms = ?,"
+                        + " original_new_session_duration_ms = ? WHERE transition_id = ?",
+                    "a".repeat(64),
+                    controlledCapacity.digest(),
+                    CLOCK.millis(),
+                    CLOCK.millis() + 1000,
+                    1000L,
+                    fixture.transitionId()))
+        .isInstanceOf(org.jooq.exception.DataAccessException.class)
+        .hasMessageContaining(
+            "Original NEW final receipt requires its exact authorized capacity execution");
     assertThat(sqlImage()).isEqualTo(rows);
     assertThat(
             capacityOwner()
@@ -623,22 +677,19 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
                     ownerClient, catalog, CLOCK, tags)
                 .closeCapacityExecutionOnce(controlledCapacity, source.candidate(), assignment))
         .isEqualTo(4);
-    assertThatThrownBy(
-            () ->
-                capacityOwner()
-                    .readExact(controlledCapacity.request(), controlledCapacity.reservation()))
+    assertThatThrownBy(() ->
+            capacityOwner()
+                .readExact(controlledCapacity.request(), controlledCapacity.reservation()))
         .isInstanceOf(IllegalStateException.class);
     controlledRemoveServingKeys(source, assignment);
-    assertThatThrownBy(
-            () ->
-                capacityOwner()
-                    .closeOriginalAttempt(
-                        controlledCapacity.request(), controlledCapacity.reservation()))
+    assertThatThrownBy(() ->
+            capacityOwner()
+                .closeOriginalAttempt(
+                    controlledCapacity.request(), controlledCapacity.reservation()))
         .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(
-            () ->
-                capacityOwner()
-                    .readExact(controlledCapacity.request(), controlledCapacity.reservation()))
+    assertThatThrownBy(() ->
+            capacityOwner()
+                .readExact(controlledCapacity.request(), controlledCapacity.reservation()))
         .isInstanceOf(IllegalStateException.class);
     assertThat(
             fixture
@@ -649,6 +700,61 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
                     controlledCapacity.digest())
                 .get(0, String.class))
         .isEqualTo("AUTHORIZED");
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void pausedCloseOnlyRetainsAnExactAlreadyCommittedOriginal(boolean applied) throws Exception {
+    repairAccountMember();
+    bridge();
+    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
+    String finalDigest = null;
+    if (applied) {
+      try (var credential =
+              new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
+          var template = credential.template();
+          var actual =
+              finalOwner()
+                  .finalizeOriginalNewOnce(
+                      source,
+                      template,
+                      controlledAccountOpen(),
+                      issuerOpen(),
+                      controlledCapacity,
+                      deadline())) {
+        finalDigest = actual.finalSessionSha256();
+      }
+    }
+    var binding = source.candidate().bindingIdentity();
+    assertThat(
+            fixture
+                .dsl()
+                .execute(
+                    "UPDATE game_session_region_runtime_status SET paused=TRUE"
+                        + " WHERE tenant_id=? AND game_instance_id=? AND region_id=?"
+                        + " AND owner_instance_id=? AND executor_fence=?",
+                    binding.tenantId(),
+                    binding.gameInstanceId(),
+                    binding.regionId(),
+                    controlledCapacity.selectedOwnerId(),
+                    controlledCapacity.selectedOwnerFence()))
+        .isEqualTo(1);
+    var physical = physicalImage();
+    var rows = sqlImage();
+    var owner = capacityOwner();
+    assertThatThrownBy(() ->
+            owner.closeOriginalAttempt(
+                controlledCapacity.request(), controlledCapacity.reservation()))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(physicalImage()).isEqualTo(physical);
+    if (applied) {
+      var retained =
+          owner.readExact(controlledCapacity.request(), controlledCapacity.reservation());
+      assertThat(retained.disposition()).isEqualTo("COMMITTED");
+      assertThat(retained.physicalDigest()).isEqualTo("sha256:" + finalDigest);
+    } else {
+      assertThat(sqlImage()).isEqualTo(rows);
+    }
   }
 
   @Test
@@ -679,11 +785,10 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
         capacityOwner().readExact(controlledCapacity.request(), controlledCapacity.reservation());
     assertThat(retained.disposition()).isEqualTo("COMMITTED");
     assertThat(retained.physicalDigest()).isEqualTo("sha256:" + finalDigest);
-    assertThatThrownBy(
-            () ->
-                capacityOwner()
-                    .closeOriginalAttempt(
-                        controlledCapacity.request(), controlledCapacity.reservation()))
+    assertThatThrownBy(() ->
+            capacityOwner()
+                .closeOriginalAttempt(
+                    controlledCapacity.request(), controlledCapacity.reservation()))
         .isInstanceOf(IllegalStateException.class);
     assertThat(sqlImage()).isEqualTo(rows);
     assertThat(physicalImage()).isEqualTo(physical);
@@ -753,10 +858,9 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
       assertThat(intent.state().name()).isEqualTo("ACQUISITION_INTENT");
       assertThat(barrier.readFinalObservation(intent.operationId())).isEmpty();
       assertThat(intent.cohortRows())
-          .filteredOn(
-              row ->
-                  row.kind() == CanonicalGameplayAccountAdmissionFenceIntent.CohortKind.TRANSITION
-                      && row.sourceKey().equals(fixture.transitionId().toString()))
+          .filteredOn(row ->
+              row.kind() == CanonicalGameplayAccountAdmissionFenceIntent.CohortKind.TRANSITION
+                  && row.sourceKey().equals(fixture.transitionId().toString()))
           .hasSize(1);
       assertThat(physicalImage()).isEqualTo(physicalBeforeFence);
       String rows = sqlImage();
@@ -764,34 +868,29 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
       for (int attempt = 0; attempt < 2; attempt++) {
         // Current authority deliberately cannot promote this historical positive through a
         // newer frozen Account cohort. A future receipt-only recovery owner needs its own proof.
-        assertThatThrownBy(
-                () ->
-                    new CanonicalGameplayBindingInventoryRepository(fixture.dsl())
-                        .commitOriginalNewFinalAdmission(actual))
+        assertThatThrownBy(() ->
+                new CanonicalGameplayBindingInventoryRepository(fixture.dsl())
+                    .commitOriginalNewFinalAdmission(actual))
             .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
             .hasMessage("Account-fence acquisition intent blocks a new binding transition");
-        assertThatThrownBy(
-                () ->
-                    new CanonicalGameplayBindingInventoryRepository(fixture.dsl())
-                        .readOriginalNewFinalAdmissionSource(decision))
+        assertThatThrownBy(() ->
+                new CanonicalGameplayBindingInventoryRepository(fixture.dsl())
+                    .readOriginalNewFinalAdmissionSource(decision))
             .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
             .hasMessage("Account-fence acquisition intent blocks a new binding transition");
-        assertThatThrownBy(
-                () ->
-                    capacityOwner()
-                        .retainCommittedBeforeCleanup(
-                            controlledCapacity.request(), controlledCapacity.reservation()))
+        assertThatThrownBy(() ->
+                capacityOwner()
+                    .retainCommittedBeforeCleanup(
+                        controlledCapacity.request(), controlledCapacity.reservation()))
             .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class);
-        assertThatThrownBy(
-                () ->
-                    capacityOwner()
-                        .closeOriginalAttempt(
-                            controlledCapacity.request(), controlledCapacity.reservation()))
+        assertThatThrownBy(() ->
+                capacityOwner()
+                    .closeOriginalAttempt(
+                        controlledCapacity.request(), controlledCapacity.reservation()))
             .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class);
-        assertThatThrownBy(
-                () ->
-                    capacityOwner()
-                        .readExact(controlledCapacity.request(), controlledCapacity.reservation()))
+        assertThatThrownBy(() ->
+                capacityOwner()
+                    .readExact(controlledCapacity.request(), controlledCapacity.reservation()))
             .isInstanceOf(IllegalStateException.class);
         // This remains the SQL-commit guard; the source/commit assertions above independently
         // prove that the newer Account fence prevents reconciliation of the physical positive.
@@ -826,5 +925,75 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
                   .get(0, String.class))
           .isEqualTo("AUTHORIZED");
     }
+  }
+
+  @Test
+  void missingCommittedServingEvidenceCannotReleaseOriginalOwnerCustody() throws Exception {
+    repairAccountMember();
+    bridge();
+    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
+    try (var credential =
+            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
+        var template = credential.template();
+        var actual =
+            finalOwner()
+                .finalizeOriginalNewOnce(
+                    source,
+                    template,
+                    controlledAccountOpen(),
+                    issuerOpen(),
+                    controlledCapacity,
+                    deadline())) {
+      commitHistoricalSplitReceipt(actual);
+      var retained = inventory.readRegionTransferOriginalSource(fixture.transitionId(), source);
+      assertThat(retained.finalReceipt())
+          .hasValueSatisfying(receipt ->
+              assertThat(receipt.finalSessionSha256()).isEqualTo(actual.finalSessionSha256()));
+    }
+    var original = regionBinding.installation();
+    var statusRepository = new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl());
+    admin.pexpire(ascii(original.grant.key()), 0L);
+    assertThat(admin.get(ascii(original.grant.key()))).isNull();
+    assertThat(admin.get(ascii(installation.sessionKey()))).isNotNull();
+    assertThatThrownBy(this::actualTransferHandoff)
+        .as("an existing serving session cannot substitute for missing SQL retention")
+        .isExactlyInstanceOf(IllegalStateException.class)
+        .hasMessage("Original NEW capacity execution is indeterminate")
+        .hasStackTraceContaining(
+            "CanonicalGameplayOriginalNewCapacityExecutionOwner.requireRetainedCommittedOriginal");
+    assertThat(admin.get(ascii(original.grant.key())))
+        .as("refused handoff leaves the expired region grant absent")
+        .isNull();
+    assertThat(admin.del(ascii(installation.sessionKey()))).isEqualTo(1L);
+    String rows = sqlImage();
+    var physical = physicalImage();
+    assertThatThrownBy(() ->
+            capacityOwner()
+                .closeOriginalAttempt(
+                    controlledCapacity.request(), controlledCapacity.reservation()))
+        .isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() ->
+            capacityOwner()
+                .retainCommittedBeforeCleanup(
+                    controlledCapacity.request(), controlledCapacity.reservation()))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(statusRepository.find(original.source)).contains(original.status);
+    assertThatThrownBy(() -> replaceRegionOwner("successor-with-missing-committed-evidence"))
+        .isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> probeGuardedReplacement("successor-with-missing-committed-evidence"))
+        .rootCause()
+        .isInstanceOfSatisfying(
+            org.postgresql.util.PSQLException.class,
+            failure -> {
+              assertThat(failure.getSQLState()).isEqualTo("23514");
+              assertThat(failure.getMessage())
+                  .contains("Region owner replacement lacks exact transfer custody");
+            });
+    assertThatThrownBy(() ->
+            capacityOwner()
+                .readExact(controlledCapacity.request(), controlledCapacity.reservation()))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(sqlImage()).isEqualTo(rows);
+    assertThat(physicalImage()).isEqualTo(physical);
   }
 }

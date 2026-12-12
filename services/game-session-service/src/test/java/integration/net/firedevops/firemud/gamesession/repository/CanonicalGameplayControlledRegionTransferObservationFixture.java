@@ -96,10 +96,10 @@ final class CanonicalGameplayControlledRegionTransferObservationFixture {
     owner.put("transferIntentDigest", transfer.transferIntentDigest());
     owner.put("frozenSourceDigest", transfer.frozenSourceDigest());
     owner.put("oldRegionOwnerId", transfer.oldRegionOwnerId());
-    owner.put("oldRegionOwnerFence", transfer.oldRegionOwnerFence());
+    owner.put("oldRegionOwnerFence", Long.toString(transfer.oldRegionOwnerFence()));
     owner.put("gameInstanceId", transfer.gameInstanceId().toString());
     owner.put("regionId", transfer.regionId().toString());
-    owner.put("regionEpoch", transfer.regionEpoch());
+    owner.put("regionEpoch", Long.toString(transfer.regionEpoch()));
     owner.put("transitionId", transfer.transitionId().toString());
     owner.put("requestId", transfer.requestId().toString());
     owner.put("accountId", transfer.accountId().toString());
@@ -128,7 +128,7 @@ final class CanonicalGameplayControlledRegionTransferObservationFixture {
     deployment.put("storageGeneration", evidence.storageGeneration());
     deployment.put("aofGeneration", evidence.aofGeneration());
     Map<String, Object> root = new LinkedHashMap<>();
-    root.put("schema", "firemud.gs.protected-region-owner-transfer-read/v1");
+    root.put("schema", "firemud.gs.protected-region-owner-transfer-read/v2");
     root.put("attestorBinding", request.attestorBinding());
     root.put("attestorKeyId", KEY_ID);
     root.put("acceptedAttestationDigest", request.acceptedAttestationDigest());

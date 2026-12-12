@@ -29,7 +29,6 @@ describe('first-invoice owner API', () => {
     const authenticated = vi.fn().mockResolvedValue(
       Response.json({
         status: 'AUTHORIZED_NOT_CONFIRMED',
-        clientSecret: null,
       })
     );
     const client = createFirstInvoiceClient(
@@ -53,6 +52,29 @@ describe('first-invoice owner API', () => {
     );
     expect(JSON.parse(authenticated.mock.calls[0][1].body)).toEqual(renewal);
   });
+  it('uses the canonical subscription identity for owner reads but rejects a different subscription', async () => {
+    const canonical = 'a1111111-1111-4111-8111-111111111111';
+    const authenticated = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({ ...invoice, subscriptionId: canonical })
+      )
+      .mockResolvedValueOnce(Response.json(invoice));
+    const client = createFirstInvoiceClient(
+      'https://game.example',
+      authenticated
+    );
+    await expect(client.read(canonical.toUpperCase())).resolves.toMatchObject({
+      subscriptionId: canonical,
+    });
+    expect(authenticated.mock.calls[0][0].pathname).toContain(
+      `/${canonical}/first-invoice`
+    );
+    await expect(client.read(canonical.toUpperCase())).rejects.toBeInstanceOf(
+      FirstInvoiceError
+    );
+  });
+
   it('uses the authenticated injection, exact Gateway route, and no-store HTTPS without URL credentials', async () => {
     const authenticated = vi.fn().mockResolvedValue(Response.json(invoice));
     const client = createFirstInvoiceClient(
@@ -179,18 +201,34 @@ describe('first-invoice owner API', () => {
       authenticated
     );
 
-    await expect(client.read(subscriptionId)).rejects.toEqual(
-      new FirstInvoiceError(401, 'AUTH_INVALID_CREDENTIALS')
-    );
+    const confirmationRequestId = '55555555-5555-4555-8555-555555555555';
+    await expect(
+      client.reauthenticate(subscriptionId, {
+        requestId: '44444444-4444-4444-8444-444444444444',
+        confirmationRequestId,
+        billingBinding: {
+          originalRequestId: confirmationRequestId,
+          expectedRowVersion: invoice.expectedRowVersion,
+          expectedAuthorizationVersion: 0,
+          acceptedTupleDigest: invoice.tupleDigest,
+          invoiceExpiresAt: invoice.expiresAt,
+          authorizationPurpose: 'INITIAL_CONFIRMATION',
+        },
+        email: 'owner@example.com',
+        secret: 'test-secret',
+      })
+    ).rejects.toEqual(new FirstInvoiceError(401, 'AUTH_INVALID_CREDENTIALS'));
   });
 
-  it('refuses another intent secret, secret on non-action status, and unknown status', async () => {
+  it('refuses missing or mismatched action secrets, secrets on non-action statuses, and unknown statuses', async () => {
     const authenticated = vi.fn();
     const client = createFirstInvoiceClient(
       'https://game.example',
       authenticated
     );
     for (const handoff of [
+      { status: 'requires_action' },
+      { status: 'requires_action', clientSecret: 'pi_existing_secret_' },
       { status: 'requires_action', clientSecret: 'pi_other_secret_private' },
       { status: 'succeeded', clientSecret: 'pi_existing_secret_private' },
       { status: 'canceled', clientSecret: null },
@@ -279,6 +317,25 @@ describe('first-invoice owner API', () => {
       preRowOriginalRequestId: null,
     });
   });
+
+  it.each(['RECONCILING', 'OPERATOR_RECONCILIATION_REQUIRED'] as const)(
+    'retains read-only owner state %s',
+    async (state) => {
+      const authenticated = vi
+        .fn()
+        .mockResolvedValue(Response.json({ ...invoice, state }));
+      const client = createFirstInvoiceClient(
+        'https://game.example',
+        authenticated
+      );
+
+      await expect(client.read(subscriptionId)).resolves.toMatchObject({
+        state,
+        preRowOriginalRequestId: null,
+      });
+      expect(authenticated).toHaveBeenCalledTimes(1);
+    }
+  );
 
   it('compares all consent-bearing display fields and row version', () => {
     expect(sameCharge(invoice, { ...invoice })).toBe(true);

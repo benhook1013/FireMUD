@@ -248,15 +248,14 @@ class CapacityAdmissionDigestTest {
             TenantCapacityAdmission.State.RESERVED,
             denied.evidence().snapshotIdentity(),
             denied.evidence().evaluationIdentity());
-    assertThatThrownBy(
-            () ->
-                new OriginalNewCapacityExecution(
-                    denied,
-                    reservation,
-                    denied.identity().admissionId(),
-                    "sha256:" + "a".repeat(64),
-                    "owner-1",
-                    1))
+    assertThatThrownBy(() ->
+            new OriginalNewCapacityExecution(
+                denied,
+                reservation,
+                denied.identity().admissionId(),
+                "sha256:" + "a".repeat(64),
+                "owner-1",
+                1))
         .isInstanceOf(IllegalArgumentException.class);
 
     for (Request invalid :
@@ -297,7 +296,7 @@ class CapacityAdmissionDigestTest {
   }
 
   @Test
-  void originalExecutionPreservesAndEscapesOpaqueRuntimeOwnerIdentity() throws Exception {
+  void originalExecutionAcceptsOnlyTheSharedAsciiOwnerGrammar() throws Exception {
     Request request = CapacityAdmissionTestFixture.playerRequest();
     var reservation =
         new TenantCapacityAdmission.Result(
@@ -311,8 +310,7 @@ class CapacityAdmissionDigestTest {
             TenantCapacityAdmission.State.RESERVED,
             request.evidence().snapshotIdentity(),
             request.evidence().evaluationIdentity());
-    for (String owner :
-        List.of("owner-1", "game-session/worker α", "worker\"\\α", "😀".repeat(120))) {
+    for (String owner : List.of("owner-1", "game-session.worker:a_1", "a".repeat(120))) {
       var execution =
           new OriginalNewCapacityExecution(
               request,
@@ -323,19 +321,40 @@ class CapacityAdmissionDigestTest {
               1);
       var json = JsonMapper.builder().build().readTree(execution.canonicalBytes());
       assertThat(json.get("selectedOwnerId").asText()).isEqualTo(owner);
-      assertThat(execution.canonicalBytes()).isEqualTo(execution.canonicalBytes());
+      if (owner.equals("owner-1")) {
+        // Fixed pre-change ASCII v1 vector: a serializer change must not silently rebind evidence.
+        try (var expected =
+            getClass().getResourceAsStream("/capacity/original-new-execution-v1-ascii.json")) {
+          assertThat(expected).isNotNull();
+          byte[] fixture = expected.readAllBytes();
+          if (fixture.length > 0 && fixture[fixture.length - 1] == '\n') {
+            fixture = java.util.Arrays.copyOf(fixture, fixture.length - 1);
+          }
+          assertThat(execution.canonicalBytes()).containsExactly(fixture);
+        }
+        assertThat(execution.digest())
+            .isEqualTo("sha256:33fe9353b3ccf85f8daa07d8630cbed558bb08e4e1f8bad875b5c33f14ac94b2");
+      }
     }
     for (String owner :
-        List.of("", " ", " owner", "owner\t", "😀".repeat(121), "bad\u0000id", "bad\uD800id")) {
-      assertThatThrownBy(
-              () ->
-                  new OriginalNewCapacityExecution(
-                      request,
-                      reservation,
-                      request.identity().admissionId(),
-                      "sha256:" + "a".repeat(64),
-                      owner,
-                      1))
+        List.of(
+            "",
+            " ",
+            " owner",
+            "owner\t",
+            "worker east",
+            "game-session/worker α",
+            "owner-α",
+            "a".repeat(121),
+            "bad\u0000id")) {
+      assertThatThrownBy(() ->
+              new OriginalNewCapacityExecution(
+                  request,
+                  reservation,
+                  request.identity().admissionId(),
+                  "sha256:" + "a".repeat(64),
+                  owner,
+                  1))
           .isInstanceOf(IllegalArgumentException.class);
     }
   }
@@ -360,15 +379,14 @@ class CapacityAdmissionDigestTest {
               request.evidence().snapshotIdentity(),
               request.evidence().evaluationIdentity());
       reservation.requireBinding(request);
-      assertThatThrownBy(
-              () ->
-                  new OriginalNewCapacityExecution(
-                      request,
-                      reservation,
-                      request.identity().admissionId(),
-                      "sha256:" + "a".repeat(64),
-                      "owner-1",
-                      1))
+      assertThatThrownBy(() ->
+              new OriginalNewCapacityExecution(
+                  request,
+                  reservation,
+                  request.identity().admissionId(),
+                  "sha256:" + "a".repeat(64),
+                  "owner-1",
+                  1))
           .as(state.name())
           .isInstanceOf(IllegalArgumentException.class);
     }
@@ -411,9 +429,8 @@ class CapacityAdmissionDigestTest {
             " " + json,
             json.replaceFirst("\"outboxSequence\":\"3\"", "\"outboxSequence\":\"4\""),
             "{\"bundleVersion\":\"1\"," + json.substring(1))) {
-      assertThatThrownBy(
-              () ->
-                  Evidence.parse(changed.getBytes(StandardCharsets.UTF_8), Owner.WORLD_MANAGEMENT))
+      assertThatThrownBy(() ->
+              Evidence.parse(changed.getBytes(StandardCharsets.UTF_8), Owner.WORLD_MANAGEMENT))
           .isInstanceOf(IllegalArgumentException.class);
     }
     Evidence changed =

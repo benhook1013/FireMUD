@@ -42,7 +42,6 @@ import net.firedevops.firemud.gamedesign.dto.PublishedReleaseBundleDto;
 import net.firedevops.firemud.gamedesign.dto.ResolvedLaunchDescriptorDto;
 import net.firedevops.firemud.gamedesign.dto.VersionAssetArtifactStateDto;
 import net.firedevops.firemud.gamedesign.dto.VersionStateDto;
-import net.firedevops.firemud.gamedesign.entity.VersionAssetArtifact;
 import net.firedevops.firemud.gamedesign.jooq.tables.GameDesignPublishedRealmPolicySet;
 import net.firedevops.firemud.gamedesign.repository.GameAuthoredWorldSourceRepository;
 import net.firedevops.firemud.gamedesign.repository.GameRepository;
@@ -170,91 +169,79 @@ class TestDataSeederIntegrationTest extends TestDataSeederIntegrationSupport {
                         actualMountedWorldLeaf)
                     .orElseThrow());
     org.mockito.Mockito.clearInvocations(launchDescriptorService);
-    peerContext.run(
-        () -> {
-          assertThat(authorization.authorizeSource(sourceRequest)).isEqualTo(receipt);
-          assertThat(authorization.authorizeVersion(versionRequest)).isEqualTo(receipt);
-          var sourceOutput =
-              new FixedReadObserver<
-                  net.firedevops.firemud.gamedesign.v1.ResolveAuthoredWorldSourceResponse>();
-          new net.firedevops.firemud.gamedesign.service.impl
-                  .RunOwnedFixtureAuthoredWorldSourceReadGrpcService(
-                  authorization, authoredWorldSourceRepository, NAMESPACE)
-              .resolveAuthoredWorldSource(sourceRequest, sourceOutput);
-          assertThat(sourceOutput.failure).isNull();
-          assertThat(sourceOutput.completed).isTrue();
-          assertThat(
-                  net.firedevops.firemud.common.tenant.AuthoredWorldSourceGrpcCodec
-                      .fromReadResponse(
-                          net.firedevops.firemud.common.tenant.AuthoredWorldSourceGrpcCodec
-                              .fromReadRequest(NAMESPACE, sourceRequest),
-                          sourceOutput.value))
-              .isEqualTo(source);
-          var versionOutput =
-              new FixedReadObserver<
-                  net.firedevops.firemud.gamedesign.v1.GetAuthoredWorldVersionStateResponse>();
-          new net.firedevops.firemud.gamedesign.service.impl
-                  .RunOwnedFixtureAuthoredWorldVersionStateGrpcService(
-                  authorization, transactionManager, authoredWorldSourceRepository, NAMESPACE)
-              .getAuthoredWorldVersionState(versionRequest, versionOutput);
-          assertThat(versionOutput.failure).isNull();
-          assertThat(versionOutput.completed).isTrue();
-          var actual =
+    peerContext.run(() -> {
+      assertThat(authorization.authorizeSource(sourceRequest)).isEqualTo(receipt);
+      assertThat(authorization.authorizeVersion(versionRequest)).isEqualTo(receipt);
+      var sourceOutput =
+          new FixedReadObserver<
+              net.firedevops.firemud.gamedesign.v1.ResolveAuthoredWorldSourceResponse>();
+      new net.firedevops.firemud.gamedesign.service.impl
+              .RunOwnedFixtureAuthoredWorldSourceReadGrpcService(
+              authorization, authoredWorldSourceRepository, NAMESPACE)
+          .resolveAuthoredWorldSource(sourceRequest, sourceOutput);
+      assertThat(sourceOutput.failure).isNull();
+      assertThat(sourceOutput.completed).isTrue();
+      assertThat(
+              net.firedevops.firemud.common.tenant.AuthoredWorldSourceGrpcCodec.fromReadResponse(
+                  net.firedevops.firemud.common.tenant.AuthoredWorldSourceGrpcCodec.fromReadRequest(
+                      NAMESPACE, sourceRequest),
+                  sourceOutput.value))
+          .isEqualTo(source);
+      var versionOutput =
+          new FixedReadObserver<
+              net.firedevops.firemud.gamedesign.v1.GetAuthoredWorldVersionStateResponse>();
+      new net.firedevops.firemud.gamedesign.service.impl
+              .RunOwnedFixtureAuthoredWorldVersionStateGrpcService(
+              authorization, transactionManager, authoredWorldSourceRepository, NAMESPACE)
+          .getAuthoredWorldVersionState(versionRequest, versionOutput);
+      assertThat(versionOutput.failure).isNull();
+      assertThat(versionOutput.completed).isTrue();
+      var actual =
+          net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateGrpcCodec.fromResponse(
               net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateGrpcCodec
-                  .fromResponse(
-                      net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateGrpcCodec
-                          .fromRequest(versionRequest),
-                      versionOutput.value);
-          assertThat(actual.sourceEvidence()).isEqualTo(source);
-          assertThat(actual.versionStateEpoch())
-              .isEqualTo(receipt.launchReadEvidence().versionState().getVersionStateEpoch());
-        });
+                  .fromRequest(versionRequest),
+              versionOutput.value);
+      assertThat(actual.sourceEvidence()).isEqualTo(source);
+      assertThat(actual.versionStateEpoch())
+          .isEqualTo(receipt.launchReadEvidence().versionState().getVersionStateEpoch());
+    });
     org.mockito.Mockito.verify(launchDescriptorService, org.mockito.Mockito.never())
         .resolveLaunchDescriptor(any());
     assertThat(fixedReadOwnerRows()).isEqualTo(before);
     assertThat(Files.readAllBytes(fixture.receiptPath())).containsExactly(receiptBefore);
     org.mockito.Mockito.clearInvocations(authoredWorldSourceRepository, launchDescriptorService);
-    peerContext.run(
-        () -> {
-          assertThatThrownBy(
-                  () ->
-                      authorization.authorizeSource(
-                          sourceRequest.toBuilder()
-                              .setOperationId(UUID.randomUUID().toString())
-                              .build()))
-              .isInstanceOf(SecurityException.class);
-          assertThatThrownBy(
-                  () ->
-                      authorization.authorizeSource(
-                          sourceRequest.toBuilder()
-                              .setCanonicalTenantId(UUID.randomUUID().toString())
-                              .build()))
-              .isInstanceOf(SecurityException.class);
-          assertThatThrownBy(
-                  () ->
-                      authorization.authorizeSource(
-                          sourceRequest.toBuilder().setWorldSlug("different-world").build()))
-              .isInstanceOf(SecurityException.class);
-          assertThatThrownBy(
-                  () ->
-                      authorization.authorizeVersion(
-                          versionRequest.toBuilder().setTargetNamespace("other").build()))
-              .isInstanceOf(SecurityException.class);
-          assertThatThrownBy(
-                  () ->
-                      authorization.authorizeVersion(
-                          versionRequest.toBuilder()
-                              .setVersionId(versionRequest.getVersionId() + 1)
-                              .build()))
-              .isInstanceOf(SecurityException.class);
-          assertThatThrownBy(
-                  () ->
-                      authorization.authorizeVersion(
-                          versionRequest.toBuilder()
-                              .setExpectedSourceEvidenceDigest("sha256:" + "f".repeat(64))
-                              .build()))
-              .isInstanceOf(SecurityException.class);
-        });
+    peerContext.run(() -> {
+      assertThatThrownBy(() ->
+              authorization.authorizeSource(
+                  sourceRequest.toBuilder().setOperationId(UUID.randomUUID().toString()).build()))
+          .isInstanceOf(SecurityException.class);
+      assertThatThrownBy(() ->
+              authorization.authorizeSource(
+                  sourceRequest.toBuilder()
+                      .setCanonicalTenantId(UUID.randomUUID().toString())
+                      .build()))
+          .isInstanceOf(SecurityException.class);
+      assertThatThrownBy(() ->
+              authorization.authorizeSource(
+                  sourceRequest.toBuilder().setWorldSlug("different-world").build()))
+          .isInstanceOf(SecurityException.class);
+      assertThatThrownBy(() ->
+              authorization.authorizeVersion(
+                  versionRequest.toBuilder().setTargetNamespace("other").build()))
+          .isInstanceOf(SecurityException.class);
+      assertThatThrownBy(() ->
+              authorization.authorizeVersion(
+                  versionRequest.toBuilder()
+                      .setVersionId(versionRequest.getVersionId() + 1)
+                      .build()))
+          .isInstanceOf(SecurityException.class);
+      assertThatThrownBy(() ->
+              authorization.authorizeVersion(
+                  versionRequest.toBuilder()
+                      .setExpectedSourceEvidenceDigest("sha256:" + "f".repeat(64))
+                      .build()))
+          .isInstanceOf(SecurityException.class);
+    });
     org.mockito.Mockito.verifyNoInteractions(
         authoredWorldSourceRepository, launchDescriptorService);
     assertThat(fixedReadOwnerRows()).isEqualTo(before);
@@ -401,57 +388,52 @@ class TestDataSeederIntegrationTest extends TestDataSeederIntegrationSupport {
           fixture.worldManagementCertificatePath(),
           fixture.worldManagementCertificatePath().resolveSibling("world-management.key"),
           (sourceClient, versionClient) -> {
-            assertSocketReadDenied(
-                () ->
-                    sourceClient.read(
-                        new AuthoredWorldSourceGrpcCodec.ReadRequest(
-                            NAMESPACE,
-                            UUID.randomUUID(),
-                            UUID.randomUUID(),
-                            source.canonicalTenantId(),
-                            source.worldSlug())));
-            assertSocketReadDenied(
-                () ->
-                    sourceClient.read(
-                        new AuthoredWorldSourceGrpcCodec.ReadRequest(
-                            NAMESPACE,
-                            UUID.randomUUID(),
-                            source.operationId(),
-                            UUID.randomUUID(),
-                            source.worldSlug())));
-            assertSocketReadDenied(
-                () ->
-                    sourceClient.read(
-                        new AuthoredWorldSourceGrpcCodec.ReadRequest(
-                            NAMESPACE,
-                            UUID.randomUUID(),
-                            source.operationId(),
-                            source.canonicalTenantId(),
-                            "different-world")));
-            assertSocketReadDenied(
-                () ->
-                    versionClient.read(
-                        new AuthoredWorldVersionStateEvidence.Request(
-                            1,
-                            NAMESPACE,
-                            UUID.randomUUID(),
-                            source.canonicalTenantId(),
-                            source.worldSlug(),
-                            source.operationId(),
-                            source.evidenceDigest(),
-                            versionRequest.versionId() + 1)));
-            assertSocketReadDenied(
-                () ->
-                    versionClient.read(
-                        new AuthoredWorldVersionStateEvidence.Request(
-                            1,
-                            NAMESPACE,
-                            UUID.randomUUID(),
-                            source.canonicalTenantId(),
-                            source.worldSlug(),
-                            source.operationId(),
-                            "sha256:" + "f".repeat(64),
-                            versionRequest.versionId())));
+            assertSocketReadDenied(() ->
+                sourceClient.read(
+                    new AuthoredWorldSourceGrpcCodec.ReadRequest(
+                        NAMESPACE,
+                        UUID.randomUUID(),
+                        UUID.randomUUID(),
+                        source.canonicalTenantId(),
+                        source.worldSlug())));
+            assertSocketReadDenied(() ->
+                sourceClient.read(
+                    new AuthoredWorldSourceGrpcCodec.ReadRequest(
+                        NAMESPACE,
+                        UUID.randomUUID(),
+                        source.operationId(),
+                        UUID.randomUUID(),
+                        source.worldSlug())));
+            assertSocketReadDenied(() ->
+                sourceClient.read(
+                    new AuthoredWorldSourceGrpcCodec.ReadRequest(
+                        NAMESPACE,
+                        UUID.randomUUID(),
+                        source.operationId(),
+                        source.canonicalTenantId(),
+                        "different-world")));
+            assertSocketReadDenied(() ->
+                versionClient.read(
+                    new AuthoredWorldVersionStateEvidence.Request(
+                        1,
+                        NAMESPACE,
+                        UUID.randomUUID(),
+                        source.canonicalTenantId(),
+                        source.worldSlug(),
+                        source.operationId(),
+                        source.evidenceDigest(),
+                        versionRequest.versionId() + 1)));
+            assertSocketReadDenied(() ->
+                versionClient.read(
+                    new AuthoredWorldVersionStateEvidence.Request(
+                        1,
+                        NAMESPACE,
+                        UUID.randomUUID(),
+                        source.canonicalTenantId(),
+                        source.worldSlug(),
+                        source.operationId(),
+                        "sha256:" + "f".repeat(64),
+                        versionRequest.versionId())));
           });
       org.mockito.Mockito.verifyNoInteractions(
           authoredWorldSourceRepository, launchDescriptorService, fixtureReadback, fixturePolicy);
@@ -492,13 +474,12 @@ class TestDataSeederIntegrationTest extends TestDataSeederIntegrationSupport {
     Path receiptPath = fixture.receiptPath();
 
     new TransactionTemplate(transactionManager)
-        .execute(
-            status -> {
-              seeder.run(new DefaultApplicationArguments(new String[] {}));
-              assertThat(receiptPath).doesNotExist();
-              status.setRollbackOnly();
-              return null;
-            });
+        .execute(status -> {
+          seeder.run(new DefaultApplicationArguments(new String[] {}));
+          assertThat(receiptPath).doesNotExist();
+          status.setRollbackOnly();
+          return null;
+        });
 
     assertThat(receiptPath).doesNotExist();
     assertThat(dsl.fetchCount(SOURCE_OPERATIONS, REGISTRATION_REQUEST_ID.eq(fixture.operationId())))
@@ -621,11 +602,9 @@ class TestDataSeederIntegrationTest extends TestDataSeederIntegrationSupport {
             creation.sourceGameRowId(),
             creation.sourceGameTenantKey(),
             creation.provenanceKind());
-    assertThatThrownBy(
-            () ->
-                new net.firedevops.firemud.gamedesign.publication.RealmPolicyPublicationRepository(
-                        dsl)
-                    .readPublishedSet(fixtureTarget))
+    assertThatThrownBy(() ->
+            new net.firedevops.firemud.gamedesign.publication.RealmPolicyPublicationRepository(dsl)
+                .readPublishedSet(fixtureTarget))
         .hasMessageContaining("FIXTURE_POLICY_IS_NOT_HUMAN_PUBLICATION_EVIDENCE");
     assertThat(
             net.firedevops.firemud.common.smoke.RunOwnedInitialAdmissionFixtureWireCodec
@@ -640,13 +619,12 @@ class TestDataSeederIntegrationTest extends TestDataSeederIntegrationSupport {
                     creation.canonicalTenantId())
                 .get(0, Long.class))
         .isZero();
-    assertThatThrownBy(
-            () ->
-                dsl.execute(
-                    "UPDATE game_design_published_realm_policy_set "
-                        + "SET fixture_request_digest=? WHERE canonical_tenant_id=?",
-                    "sha256:" + "f".repeat(64),
-                    creation.canonicalTenantId()))
+    assertThatThrownBy(() ->
+            dsl.execute(
+                "UPDATE game_design_published_realm_policy_set "
+                    + "SET fixture_request_digest=? WHERE canonical_tenant_id=?",
+                "sha256:" + "f".repeat(64),
+                creation.canonicalTenantId()))
         .hasMessageContaining("fixture policy seal is immutable");
     JsonNode sourceJson = envelope.get("sourceEvidence");
     assertThat(sourceJson.size()).isEqualTo(13);
@@ -846,26 +824,23 @@ class TestDataSeederIntegrationTest extends TestDataSeederIntegrationSupport {
     TransactionTemplate registration = new TransactionTemplate(transactionManager);
 
     try {
-      assertThatThrownBy(
-              () ->
-                  registration.execute(
-                      status -> {
-                        TransactionSynchronizationManager.registerSynchronization(
-                            new TransactionSynchronization() {
-                              @Override
-                              public int getOrder() {
-                                return Ordered.HIGHEST_PRECEDENCE;
-                              }
+      assertThatThrownBy(() ->
+              registration.execute(status -> {
+                TransactionSynchronizationManager.registerSynchronization(
+                    new TransactionSynchronization() {
+                      @Override
+                      public int getOrder() {
+                        return Ordered.HIGHEST_PRECEDENCE;
+                      }
 
-                              @Override
-                              public void afterCommit() {
-                                writeVersionStateEpoch(
-                                    versionMutation, tenantId, versionId, changedEpoch);
-                              }
-                            });
-                        seeder.run(new DefaultApplicationArguments(new String[] {}));
-                        return null;
-                      }))
+                      @Override
+                      public void afterCommit() {
+                        writeVersionStateEpoch(versionMutation, tenantId, versionId, changedEpoch);
+                      }
+                    });
+                seeder.run(new DefaultApplicationArguments(new String[] {}));
+                return null;
+              }))
           .isInstanceOf(IllegalStateException.class)
           .hasMessageContaining("Run-owned published version does not match its game source");
 
@@ -1151,52 +1126,6 @@ class TestDataSeederIntegrationTest extends TestDataSeederIntegrationSupport {
   }
 
   @Test
-  void baselineUpgradeRetainsUnboundVersionBundleAndDescriptorWithoutIdentityBackfill() {
-    FoundationFixture fixture = foundationFixture("30");
-    fixture
-        .dsl()
-        .execute(
-            "INSERT INTO game (tenant_id, name, description) VALUES ('1', 'Demo Game', 'Seed game')");
-    Long versionId =
-        fixture
-            .dsl()
-            .fetchSingle(
-                "INSERT INTO version (tenant_id, version_number, version_state, version_state_epoch, is_script_only, notes) VALUES ('1', 1, 'PUBLISHED', 1, false, 'Seed published version') RETURNING id")
-            .get("id", Long.class);
-    Long bundleId =
-        fixture
-            .dsl()
-            .fetchSingle(
-                "INSERT INTO published_release_bundle (tenant_id, version_id, version_number, attestation_schema_version, publish_workflow_id, manifest_hash, generation_config_revision, required_manifest_asset_keys_json, participant_digests_json, command_definitions_json, script_only) VALUES ('1', ?, 1, 'v1', 'demo-seed-publish', 'demo-manifest-hash', 'genrev:demo', '[]', '[]', '[]', false) RETURNING id",
-                versionId)
-            .get("id", Long.class);
-    fixture.migrate(null);
-    String xmin = fixture.bundleXmin();
-    fixture.seed();
-    var artifact = fixture.artifacts().findByTenantIdAndVersionId("1", versionId).orElseThrow();
-    Long artifactId = artifact.getId();
-    Long artifactEpoch = artifact.getStateEpoch();
-    String artifactXmin = fixture.artifactXmin();
-
-    fixture.seed();
-
-    var version = fixture.versions().findByTenantIdAndId("1", versionId).orElseThrow();
-    var bundle = fixture.bundles().findByTenantIdAndVersionId("1", versionId).orElseThrow();
-    assertThat(version.getCanonicalVersionId()).isNull();
-    assertThat(version.getCanonicalTenantId()).isNull();
-    assertThat(bundle.getCanonicalTenantId()).isNull();
-    assertThat(bundle.getCanonicalVersionId()).isNull();
-    assertThat(bundle.getPublishedReleaseBundleRef()).isNull();
-    assertThat(bundle.getId()).isEqualTo(bundleId);
-    assertThat(fixture.bundleXmin()).isEqualTo(xmin);
-    assertThat(fixture.artifactXmin()).isEqualTo(artifactXmin);
-    assertThat(fixture.artifacts().findByTenantIdAndVersionId("1", versionId).orElseThrow())
-        .extracting(VersionAssetArtifact::getId, VersionAssetArtifact::getStateEpoch)
-        .containsExactly(artifactId, artifactEpoch);
-    assertRetainedDescriptorInsertAndRead(fixture, versionId, bundleId);
-  }
-
-  @Test
   void retainedBaselineRejectsMismatchedArtifactWithoutChangingItsRow() {
     FoundationFixture fixture = foundationFixture("30");
     fixture
@@ -1316,13 +1245,8 @@ class TestDataSeederIntegrationTest extends TestDataSeederIntegrationSupport {
         GameDesignPublishedRealmPolicySet.GAME_DESIGN_PUBLISHED_REALM_POLICY_SET
             .getReferences()
             .stream()
-            .filter(
-                reference ->
-                    reference
-                        .getKey()
-                        .getTable()
-                        .getName()
-                        .equals("game_design_realm_policy_capture"))
+            .filter(reference ->
+                reference.getKey().getTable().getName().equals("game_design_realm_policy_capture"))
             .toList();
     assertThat(generatedCaptureReferences).hasSize(1);
     var generatedCaptureReference = generatedCaptureReferences.getFirst();

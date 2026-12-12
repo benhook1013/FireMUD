@@ -59,9 +59,11 @@ import net.firedevops.firemud.gamesession.service.CanonicalGameplayIssuerBinding
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayIssuerBindingLocalReleaseRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayIssuerBindingLocalRetirementRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayIssuerBootstrapPartitionRedisScriptContribution;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.MigrationVersion;
+import org.flywaydb.core.api.configuration.FluentConfiguration;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
@@ -90,8 +92,25 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
               .normalize();
   private final DriverManagerDataSource connectionSettings;
   private final HikariDataSource dataSource;
-  private final String schema =
-      "gs_abort_composition_" + UUID.randomUUID().toString().replace("-", "");
+  private static final String FORK_SCHEMA = "gs_abort_composition";
+  private static List<String> forkMigrationHistory;
+  private static final ForkPostgresDatabaseTemplate FORK_TEMPLATE =
+      new ForkPostgresDatabaseTemplate(connection -> {
+        var source = jdbcSource(connection, FORK_SCHEMA);
+        var flyway =
+            migrationConfiguration(source, FORK_SCHEMA).failOnMissingLocations(true).load();
+        flyway.migrate();
+        flyway.validate();
+        var history = migrationHistoryImage(DSL.using(source, SQLDialect.POSTGRES), FORK_SCHEMA);
+        if (history.isEmpty() || flyway.info().pending().length != 0) {
+          throw new IllegalStateException(
+              "Game Session PostgreSQL template has incomplete migrations");
+        }
+        forkMigrationHistory = List.copyOf(history);
+      });
+
+  private final String schema;
+  private final ForkPostgresDatabaseTemplate.Database forkDatabase;
   private final CanonicalGameplayBindingInventoryRepository repository;
   private final CanonicalPlayableTarget target;
   private final CanonicalGameplayBindingIdentity identity;
@@ -104,7 +123,7 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
   private final AtomicReference<
           CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerState>
       issuerState;
-  private final CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerStateSource
+  private final CanonicalGameplayIssuerAdmissionBarrierRedisOwner.BudgetedCurrentIssuerStateSource
       issuerSource;
   private final CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerState
       initialIssuerState;
@@ -172,7 +191,9 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
         seedBootstrapMemberCount,
         migrationTarget,
         afterBootstrap,
-        false);
+        false,
+        MigrationVersion.LATEST,
+        null);
   }
 
   /** Genuine original preparation precedes the actual installed bootstrap; no local row is made. */
@@ -188,7 +209,9 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
         originalInBootstrap ? 1 : 0,
         null,
         (data, intent) -> {},
-        originalInBootstrap);
+        originalInBootstrap,
+        MigrationVersion.LATEST,
+        null);
   }
 
   private CanonicalGameplayAdmissionAbortCompositionFixture(
@@ -199,7 +222,9 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
       MigrationVersion migrationTarget,
       BiConsumer<DriverManagerDataSource, CanonicalGameplayIssuerLayoutBootstrapIntent>
           afterBootstrap,
-      boolean originalInBootstrap) {
+      boolean originalInBootstrap,
+      MigrationVersion targetAfterBootstrap,
+      ForkPostgresDatabaseTemplate.Database forkDatabase) {
     long phaseStartedAt;
     if (seedBootstrapMemberCount < 0 || seedBootstrapMemberCount > 256) {
       throw new IllegalArgumentException("Bootstrap fixture member count must be within [0, 256]");
@@ -207,6 +232,11 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
     phaseStartedAt = System.nanoTime();
     this.issuerRedisClient =
         java.util.Objects.requireNonNull(issuerRedisClient, "issuerRedisClient");
+    this.forkDatabase = forkDatabase;
+    schema =
+        forkDatabase == null
+            ? "gs_abort_composition_" + UUID.randomUUID().toString().replace("-", "")
+            : FORK_SCHEMA;
     connectionSettings = new DriverManagerDataSource();
     connectionSettings.setDriverClassName("org.postgresql.Driver");
     connectionSettings.setUrl(
@@ -225,18 +255,17 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
       dataSource.setAutoCommit(true);
       dataSource.setMinimumIdle(1);
       dataSource.setMaximumPoolSize(8);
-      var migration =
-          Flyway.configure()
-              .dataSource(dataSource)
-              .schemas(schema)
-              .defaultSchema(schema)
-              .placeholders(java.util.Map.of("serviceSchema", schema))
-              .locations(SERVICE_MIGRATIONS, SHARED_SAGA_MIGRATIONS);
-      if (migrationTarget != null) migration.target(migrationTarget);
-      migration.load().migrate();
-      logElapsedPhase("schema_migration", phaseStartedAt);
-      phaseStartedAt = System.nanoTime();
       dsl = DSL.using(dataSource, SQLDialect.POSTGRES);
+      if (forkDatabase == null) {
+        var migration = migrationConfiguration(dataSource, schema);
+        if (migrationTarget != null) migration.target(migrationTarget);
+        migration.load().migrate();
+        logElapsedPhase("schema_migration", phaseStartedAt);
+      } else if (!schema.equals(dsl.fetchSingle("SELECT current_schema()").get(0, String.class))
+          || !forkMigrationHistory.equals(migrationHistoryImage(dsl, schema))) {
+        throw new IllegalStateException("Game Session PostgreSQL clone differs from its template");
+      }
+      phaseStartedAt = System.nanoTime();
       var runtime =
           CanonicalGameplayBindingRuntimeTestFixtures.seedRunningLaunch(
               dataSource, accountCandidate.tenantId(), "test");
@@ -316,7 +345,8 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
           new CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerState(
               bootstrapIntent.sourceCheckpoint(), stableIncarnation());
       issuerState = new AtomicReference<>(initialIssuerState);
-      issuerSource = issuerState::get;
+      // The controlled source reads only local memory in either composition.
+      issuerSource = ignored -> issuerState.get();
       issuerCatalog =
           RedisScriptCatalog.fromContributions(
               List.of(
@@ -361,8 +391,8 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
               .completeInitialBootstrap(bootstrapIntent.operationId(), bootstrapRequestId);
       Objects.requireNonNull(afterBootstrap, "afterBootstrap")
           .accept(connectionSettings, bootstrapIntent);
-      if (migrationTarget != null) {
-        upgradeWithDefaultGameSessionMigrations(MigrationVersion.LATEST, dataSource);
+      if (migrationTarget != null && targetAfterBootstrap != null) {
+        upgradeWithDefaultGameSessionMigrations(targetAfterBootstrap, dataSource);
       }
       new CanonicalGameplayIssuerAdmissionControlRepository(dsl)
           .installInitialOpen(installedAnchor, issuerSource);
@@ -380,19 +410,18 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
                 .candidateReservation()
                 .reservationId();
         originalSource =
-            dsl.transactionResult(
-                configuration -> {
-                  var transaction = DSL.using(configuration);
-                  CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
-                  var row =
-                      transaction.fetchSingle(
-                          "SELECT * FROM game_session_canonical_issuer_bootstrap_member_operation WHERE bootstrap_operation_id = ? AND reservation_id = ?",
-                          installedAnchor.bootstrapOperationId(),
-                          originalReservationId);
-                  return CanonicalGameplayIssuerOriginalMemberSourceRepository
-                      .readInstalledInTransaction(
-                          transaction, installedAnchor, initialIssuerState, row);
-                });
+            dsl.transactionResult(configuration -> {
+              var transaction = DSL.using(configuration);
+              CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
+              var row =
+                  transaction.fetchSingle(
+                      "SELECT * FROM game_session_canonical_issuer_bootstrap_member_operation WHERE bootstrap_operation_id = ? AND reservation_id = ?",
+                      installedAnchor.bootstrapOperationId(),
+                      originalReservationId);
+              return CanonicalGameplayIssuerOriginalMemberSourceRepository
+                  .readInstalledInTransaction(
+                      transaction, installedAnchor, initialIssuerState, row);
+            });
       } else {
         var request =
             new CanonicalGameplayIssuerBindingLocalOperation.Request(
@@ -416,6 +445,59 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
       }
       throw failure;
     }
+  }
+
+  static void prepareForkDatabase() {
+    FORK_TEMPLATE.prepare();
+  }
+
+  static CanonicalGameplayAdmissionAbortCompositionFixture usingForkCurrentDatabase(
+      Candidate candidate, RedisClient redis) {
+    var database = FORK_TEMPLATE.checkout();
+    try {
+      return new CanonicalGameplayAdmissionAbortCompositionFixture(
+          jdbcSource(database.connectionSettings(), FORK_SCHEMA),
+          candidate,
+          redis,
+          0,
+          null,
+          (data, intent) -> {},
+          false,
+          MigrationVersion.LATEST,
+          database);
+    } catch (RuntimeException | Error failure) {
+      try (database) {
+        throw failure;
+      }
+    }
+  }
+
+  private static DriverManagerDataSource jdbcSource(
+      ForkPostgresDatabaseTemplate.ConnectionSettings settings, String schema) {
+    var source = new DriverManagerDataSource();
+    source.setDriverClassName("org.postgresql.Driver");
+    String url = settings.url();
+    source.setUrl(url + (url.contains("?") ? "&" : "?") + "currentSchema=" + schema);
+    source.setUsername(settings.username());
+    source.setPassword(settings.password());
+    return source;
+  }
+
+  private static FluentConfiguration migrationConfiguration(DataSource dataSource, String schema) {
+    return Flyway.configure()
+        .dataSource(dataSource)
+        .schemas(schema)
+        .defaultSchema(schema)
+        .placeholders(Map.of("serviceSchema", schema))
+        .locations(SERVICE_MIGRATIONS, SHARED_SAGA_MIGRATIONS);
+  }
+
+  /** Returns the exact database holding this fixture's SQL proof. */
+  ForkPostgresDatabaseTemplate.ConnectionSettings databaseSettings() {
+    return new ForkPostgresDatabaseTemplate.ConnectionSettings(
+        connectionSettings.getUrl(),
+        connectionSettings.getUsername(),
+        connectionSettings.getPassword());
   }
 
   static void logElapsedPhase(String phase, long startedAtNanos) {
@@ -677,6 +759,41 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
         target);
   }
 
+  /** Uses the same typed billing authority as the controlled capacity entitlement builder. */
+  CanonicalGameplayAdmissionDecision originalPreparedDecisionWithControlledCapacityLease() {
+    var carrier =
+        new LinkedHashMap<>(controlledLeaseEvidence(identity, generation, target).carrier());
+    String tenant = identity.tenantId().toString();
+    carrier.put(
+        "authorityTuple",
+        Map.of(
+            "issuerAuthGeneration",
+            identity.issuerAuthGeneration().toString(),
+            "accountAuthorityGeneration",
+            "1",
+            "tenantAuthorityGeneration",
+            Map.of(tenant, "2"),
+            "membershipAuthorityGeneration",
+            Map.of(tenant, "1"),
+            "privateRealmGrantVersions",
+            List.of(),
+            "tenantBillingCutoff",
+            Map.of(
+                tenant,
+                Map.of(
+                    "tenantAuthorityGeneration", "2",
+                    "tenantBillingSequence", "1",
+                    "outboxStreamKey", "account:auth-authority:v1:tenant/" + tenant,
+                    "outboxSequence", "1"))));
+    return new CanonicalGameplayAdmissionDecision(
+        transitionId,
+        AccountGameplayAdmissionLeaseEvidence.fromCarrier(carrier),
+        identity,
+        generation,
+        null,
+        target);
+  }
+
   /** Current controlled issuer source used by the actual bootstrap and local ACK owners. */
   CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerStateSource
       currentIssuerSource() {
@@ -920,7 +1037,7 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
             .withAuthentication("gamesession_coord_app", password)
             .build();
     uri.setTimeout(Duration.ofSeconds(5));
-    memberRedisApplication = RedisClient.create(uri);
+    memberRedisApplication = PinnedRedisClient.create(uri);
     memberRedisApplication.setOptions(
         ClientOptions.builder()
             .autoReconnect(false)
@@ -993,9 +1110,14 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
 
   /** Captures exact existing Flyway rows so a forward upgrade can prove append-only history. */
   public List<String> migrationHistoryImage() {
+    return migrationHistoryImage(dsl, schema);
+  }
+
+  private static List<String> migrationHistoryImage(DSLContext dsl, String schema) {
     return dsl.fetch(
-            "SELECT to_jsonb(history_row)::text AS row_json FROM flyway_schema_history"
-                + " history_row ORDER BY installed_rank")
+            "SELECT to_jsonb(history_row)::text AS row_json FROM {0} history_row"
+                + " ORDER BY installed_rank",
+            DSL.name(schema, "flyway_schema_history"))
         .getValues("row_json", String.class);
   }
 
@@ -1064,20 +1186,19 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
    */
   public void recordOriginalAccountAbortThenAdvanceControlBeforeCommit() {
     var source = repository.readFirstNewAdmissionAbortSource(transitionId);
-    dsl.transaction(
-        configuration -> {
-          DSLContext transaction = DSL.using(configuration);
-          var transactionRepository = new CanonicalGameplayBindingInventoryRepository(transaction);
-          transactionRepository.recordFirstNewAccountAbort(
-              source,
+    dsl.transaction(configuration -> {
+      DSLContext transaction = DSL.using(configuration);
+      var transactionRepository = new CanonicalGameplayBindingInventoryRepository(transaction);
+      transactionRepository.recordFirstNewAccountAbort(
+          source,
+          UUID.nameUUIDFromBytes(
+              "original-controller-stale-control-cleanup".getBytes(StandardCharsets.UTF_8)));
+      new CanonicalGameplayAccountAdmissionBarrierRepository(transaction)
+          .beginFenceIntent(
+              identity.accountId(),
               UUID.nameUUIDFromBytes(
-                  "original-controller-stale-control-cleanup".getBytes(StandardCharsets.UTF_8)));
-          new CanonicalGameplayAccountAdmissionBarrierRepository(transaction)
-              .beginFenceIntent(
-                  identity.accountId(),
-                  UUID.nameUUIDFromBytes(
-                      "original-controller-stale-control-intent".getBytes(StandardCharsets.UTF_8)));
-        });
+                  "original-controller-stale-control-intent".getBytes(StandardCharsets.UTF_8)));
+    });
   }
 
   /** Independent read under the same real GS role; retained ACK never implies physical removal. */
@@ -1479,27 +1600,24 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
                 negative.state(),
                 negative.orphanCleanupId(),
                 negative.negativeResolutionId()));
-    assertThatThrownBy(
-            () ->
-                CanonicalGameplayIssuerBindingLocalReleaseOperationRepository.readOperation(
-                    dsl, releaseRow, unresolvedSource, originalSource))
+    assertThatThrownBy(() ->
+            CanonicalGameplayIssuerBindingLocalReleaseOperationRepository.readOperation(
+                dsl, releaseRow, unresolvedSource, originalSource))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("phase differs");
-    assertThatThrownBy(
-            () ->
-                new CanonicalGameplayAdmissionAbortSource(
-                    source.transition(),
-                    source.candidate(),
-                    source.reservation(),
-                    source.originalDecision(),
-                    source.orphanCleanupId()))
+    assertThatThrownBy(() ->
+            new CanonicalGameplayAdmissionAbortSource(
+                source.transition(),
+                source.candidate(),
+                source.reservation(),
+                source.originalDecision(),
+                source.orphanCleanupId()))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("not retained for exact cleanup");
     releaseRow.set(releaseRow.field("completion_inventory_revision", BigDecimal.class), null);
-    assertThatThrownBy(
-            () ->
-                CanonicalGameplayIssuerBindingLocalReleaseOperationRepository.readOperation(
-                    dsl, releaseRow, source, originalSource))
+    assertThatThrownBy(() ->
+            CanonicalGameplayIssuerBindingLocalReleaseOperationRepository.readOperation(
+                dsl, releaseRow, source, originalSource))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("phase differs");
   }
@@ -1550,13 +1668,12 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
     var work = localProjectionRepository.readPreparedPartitionWork(originalSource);
     return BigInteger.valueOf(
         work.localEntries().stream()
-            .filter(
-                entry ->
-                    entry
-                        .memberValue()
-                        .reservation()
-                        .partitionId()
-                        .equals(originalSource.reservation().partitionId()))
+            .filter(entry ->
+                entry
+                    .memberValue()
+                    .reservation()
+                    .partitionId()
+                    .equals(originalSource.reservation().partitionId()))
             .filter(
                 CanonicalGameplayIssuerBindingLocalProjectionRepository.LocalEntry
                     ::countsTowardCapacity)
@@ -1786,6 +1903,14 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
       CanonicalGameplayBindingIdentity candidate,
       BigInteger bindingGeneration,
       CanonicalPlayableTarget target) {
+    return controlledLeaseEvidence(candidate, bindingGeneration, target, UUID.randomUUID());
+  }
+
+  static AccountGameplayAdmissionLeaseEvidence controlledLeaseEvidence(
+      CanonicalGameplayBindingIdentity candidate,
+      BigInteger bindingGeneration,
+      CanonicalPlayableTarget target,
+      UUID requestId) {
     long now = System.currentTimeMillis();
     String nowSeconds = Long.toString(now / 1000L);
     Map<String, Object> carrier = new LinkedHashMap<>();
@@ -1797,7 +1922,7 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
     carrier.put(
         "callerWorkload",
         "spiffe://firemud/ns/" + target.targetNamespace() + "/sa/game-session-service");
-    carrier.put("requestId", UUID.randomUUID().toString());
+    carrier.put("requestId", requestId.toString());
     carrier.put("leaseId", UUID.randomUUID().toString());
     carrier.put("leaseFence", "1");
     Map<String, Object> scope = new LinkedHashMap<>();
@@ -1950,74 +2075,73 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
         .isEqualTo(
             net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingTransitionSnapshot
                 .Status.PREPARED);
-    dsl.transaction(
-        configuration -> {
-          DSLContext transaction = DSL.using(configuration);
-          BigInteger currentRevision =
-              CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
-          BigInteger nextRevision = currentRevision.add(BigInteger.ONE);
-          BigInteger priorRevision = prepared.inventoryRevision();
-          assertThat(
-                  transaction.fetchOne(
-                      "SELECT id FROM game_instances"
-                          + " WHERE tenant_id = ? AND id = ? AND game_instance_uuid = ? FOR UPDATE",
-                      decision.targetEvidence().gameSessionTenantId(),
-                      decision.targetEvidence().gameInstanceId(),
-                      decision.targetEvidence().canonicalGameInstanceId()))
-              .isNotNull();
-          assertThat(
-                  seedHistoricalProvisionalTransition(
-                      transaction, prepared, decision, priorRevision, nextRevision))
-              .isOne();
-          assertThat(
-                  transaction.execute(
-                      "UPDATE game_session_canonical_gameplay_binding_inventory"
-                          + " SET lifecycle = 'PROVISIONAL', inventory_revision = ?"
-                          + " WHERE binding_ref = ? AND transition_id = ?"
-                          + " AND lifecycle = 'CANDIDATE_PREPARED'"
-                          + " AND binding_generation = ? AND account_index_fence = ?"
-                          + " AND account_index_state = 'REPAIR_REQUIRED'"
-                          + " AND issuer_index_state = 'REPAIR_REQUIRED' AND inventory_revision = ?",
-                      new BigDecimal(nextRevision),
-                      prepared.bindingRef().bytes(),
-                      prepared.transitionId(),
-                      new BigDecimal(prepared.bindingGeneration()),
-                      prepared.candidateAccountIndexFence(),
-                      new BigDecimal(priorRevision)))
-              .isOne();
-          for (String obligationTable :
-              List.of(
-                  "game_session_canonical_binding_account_index_obligation",
-                  "game_session_canonical_binding_issuer_index_obligation",
-                  "game_session_canonical_binding_region_bridge_obligation")) {
-            assertThat(
-                    transaction.execute(
-                        "UPDATE "
-                            + obligationTable
-                            + " SET inventory_revision = ? WHERE transition_id = ? AND inventory_revision = ?",
-                        new BigDecimal(nextRevision),
-                        prepared.transitionId(),
-                        new BigDecimal(priorRevision)))
-                .isOne();
-          }
-          assertThat(
-                  transaction.execute(
-                      "UPDATE game_session_canonical_issuer_partition_reservation"
-                          + " SET inventory_revision = ? WHERE reservation_id = ? AND transition_id = ?"
-                          + " AND lifecycle = 'RESERVED' AND inventory_revision = ?",
-                      new BigDecimal(nextRevision),
-                      prepared.issuerReservationId(),
-                      prepared.transitionId(),
-                      new BigDecimal(priorRevision)))
-              .isOne();
-          assertThat(
-                  transaction.execute(
-                      "UPDATE game_session_canonical_binding_inventory_clock"
-                          + " SET inventory_revision = ? WHERE singleton_id = 1 AND inventory_revision = ?",
-                      new BigDecimal(nextRevision),
-                      new BigDecimal(currentRevision)))
-              .isOne();
-        });
+    dsl.transaction(configuration -> {
+      DSLContext transaction = DSL.using(configuration);
+      BigInteger currentRevision =
+          CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
+      BigInteger nextRevision = currentRevision.add(BigInteger.ONE);
+      BigInteger priorRevision = prepared.inventoryRevision();
+      assertThat(
+              transaction.fetchOne(
+                  "SELECT id FROM game_instances"
+                      + " WHERE tenant_id = ? AND id = ? AND game_instance_uuid = ? FOR UPDATE",
+                  decision.targetEvidence().gameSessionTenantId(),
+                  decision.targetEvidence().gameInstanceId(),
+                  decision.targetEvidence().canonicalGameInstanceId()))
+          .isNotNull();
+      assertThat(
+              seedHistoricalProvisionalTransition(
+                  transaction, prepared, decision, priorRevision, nextRevision))
+          .isOne();
+      assertThat(
+              transaction.execute(
+                  "UPDATE game_session_canonical_gameplay_binding_inventory"
+                      + " SET lifecycle = 'PROVISIONAL', inventory_revision = ?"
+                      + " WHERE binding_ref = ? AND transition_id = ?"
+                      + " AND lifecycle = 'CANDIDATE_PREPARED'"
+                      + " AND binding_generation = ? AND account_index_fence = ?"
+                      + " AND account_index_state = 'REPAIR_REQUIRED'"
+                      + " AND issuer_index_state = 'REPAIR_REQUIRED' AND inventory_revision = ?",
+                  new BigDecimal(nextRevision),
+                  prepared.bindingRef().bytes(),
+                  prepared.transitionId(),
+                  new BigDecimal(prepared.bindingGeneration()),
+                  prepared.candidateAccountIndexFence(),
+                  new BigDecimal(priorRevision)))
+          .isOne();
+      for (String obligationTable :
+          List.of(
+              "game_session_canonical_binding_account_index_obligation",
+              "game_session_canonical_binding_issuer_index_obligation",
+              "game_session_canonical_binding_region_bridge_obligation")) {
+        assertThat(
+                transaction.execute(
+                    "UPDATE "
+                        + obligationTable
+                        + " SET inventory_revision = ? WHERE transition_id = ? AND inventory_revision = ?",
+                    new BigDecimal(nextRevision),
+                    prepared.transitionId(),
+                    new BigDecimal(priorRevision)))
+            .isOne();
+      }
+      assertThat(
+              transaction.execute(
+                  "UPDATE game_session_canonical_issuer_partition_reservation"
+                      + " SET inventory_revision = ? WHERE reservation_id = ? AND transition_id = ?"
+                      + " AND lifecycle = 'RESERVED' AND inventory_revision = ?",
+                  new BigDecimal(nextRevision),
+                  prepared.issuerReservationId(),
+                  prepared.transitionId(),
+                  new BigDecimal(priorRevision)))
+          .isOne();
+      assertThat(
+              transaction.execute(
+                  "UPDATE game_session_canonical_binding_inventory_clock"
+                      + " SET inventory_revision = ? WHERE singleton_id = 1 AND inventory_revision = ?",
+                  new BigDecimal(nextRevision),
+                  new BigDecimal(currentRevision)))
+          .isOne();
+    });
   }
 
   private static int seedHistoricalProvisionalTransition(
@@ -2191,10 +2315,9 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
       try {
         if (memberRedis != null) memberRedis.stop();
       } finally {
-        try {
-          dsl.execute("DROP SCHEMA \"" + schema + "\" CASCADE");
-        } finally {
-          dataSource.close();
+        try (var ownedDatabase = forkDatabase;
+            var pool = dataSource) {
+          if (ownedDatabase == null) dsl.execute("DROP SCHEMA \"" + schema + "\" CASCADE");
         }
       }
     }

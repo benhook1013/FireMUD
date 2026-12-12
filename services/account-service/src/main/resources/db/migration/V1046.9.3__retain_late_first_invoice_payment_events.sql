@@ -38,6 +38,7 @@ DECLARE
     original_inbox stripe_event_inbox%ROWTYPE;
     event_payload JSONB;
     original_payload JSONB;
+    checked_at TIMESTAMPTZ;
 BEGIN
     IF TG_OP <> 'INSERT' THEN
         RAISE EXCEPTION 'Late first-invoice conflict event evidence is immutable'
@@ -61,8 +62,8 @@ BEGIN
     FROM stripe_event_inbox
     WHERE provider_event_id = retained_conflict.provider_event_id;
 
-    event_payload := convert_from(inbox.raw_payload, 'UTF8')::jsonb;
-    original_payload := convert_from(original_inbox.raw_payload, 'UTF8')::jsonb;
+    event_payload := account_stripe_event_evidence(inbox)::jsonb;
+    original_payload := account_stripe_event_evidence(original_inbox)::jsonb;
     IF current_row.status <> 'canceled'
         OR current_row.current_receipt_request_id IS NULL
         OR current_row.lifecycle_inflight_request_id IS NOT NULL
@@ -151,6 +152,18 @@ BEGIN
         ) THEN
         RAISE EXCEPTION 'Late first-invoice conflict event must match its exact retained conflict and paid tuple'
             USING ERRCODE = '23514';
+    END IF;
+
+    -- Independently enforce freshness at the link insert under the subscription lock.
+    -- Exact application replays return the already retained result before attempting a new link.
+    checked_at := clock_timestamp();
+    IF checked_at < NEW.observation_observed_at THEN
+        RAISE EXCEPTION 'Late first-invoice conflict event observation is in the future'
+            USING ERRCODE = '23514';
+    END IF;
+    IF checked_at >= NEW.observation_expires_at THEN
+        RAISE EXCEPTION 'Late first-invoice conflict event observation expired at insertion'
+            USING ERRCODE = '23514', CONSTRAINT = 'first_invoice_related_paid_observation_expired';
     END IF;
 
     NEW.created_transaction_id := txid_current();

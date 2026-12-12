@@ -1,0 +1,42 @@
+name: Refresh Preview Runtime Base
+
+# Privileged observer for PR-authored preview runs. It uses nothing from the
+# source run except GitHub's own PR association, reads the live PR, base ref and
+# test merge, and dispatches a runtime refresh only for an eligible stale tuple.
+# It never checks out PR code or downloads artifacts.
+on:
+  workflow_run:
+    workflows: [PR Preview Environment]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  refresh:
+    if: ${{ github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # Send the typed repository_dispatch.
+      pull-requests: read
+    steps:
+      - name: Check out trusted default branch image policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Set up canonical Python
+        uses: ./.github/actions/setup-python
+
+      - name: Set up canonical GitHub CLI
+        uses: ./.github/actions/setup-gh
+
+      - name: Dispatch a runtime refresh for the live tuple
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          script: |
+            const observe = require('./dev-tools/hosted/preview/preview-runtime-refresh.cjs');
+            await observe({github, context, core});

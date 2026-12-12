@@ -33,6 +33,7 @@ import net.firedevops.firemud.gamesession.client.CanonicalGameplayLoginAccountCl
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository;
+import net.firedevops.firemud.gamesession.repository.PinnedRedisClient;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginRedisBinding.AcknowledgementPolicy;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginRedisBinding.Profile;
 import org.jooq.DSLContext;
@@ -325,7 +326,7 @@ public final class InitialGameplayLoginPhysicalCompositionFixture implements Aut
     if (username != null) builder.withAuthentication(username, password);
     var uri = builder.build();
     uri.setTimeout(Duration.ofSeconds(10));
-    var client = RedisClient.create(uri);
+    var client = PinnedRedisClient.create(uri);
     client.setOptions(
         ClientOptions.builder()
             .autoReconnect(false)

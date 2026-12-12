@@ -18,7 +18,7 @@ case "${EXPECTED_WORKFLOW_FILE}" in
   security.yml) workflow_name='Security Gate'; gate_name='Security Gate' ;;
   codeql.yml) workflow_name='CodeQL Analysis'; gate_name='CodeQL Gate' ;;
   license-scan.yml) workflow_name='License Gate'; gate_name='License Gate' ;;
-  smoke.yml) workflow_name='PR Smoke Gate'; gate_name='Smoke Gate' ;;
+  runtime-images.yml) workflow_name='Build Runtime Images'; gate_name='Smoke Gate' ;;
   *) fail_closed "Unsupported required gate workflow." ;;
 esac
 [[ "${EXPECTED_WORKFLOW_PATH}" == ".github/workflows/${EXPECTED_WORKFLOW_FILE}" &&
@@ -82,7 +82,7 @@ native_identity() {
   fi
   title="$(jq -er '.display_title | select(type == "string")' <<<"${run}")" || return 1
   title_base="$(jq -ern --arg title "${title}" --arg name "${workflow_name}" --arg pr "${PR_NUMBER}" --arg head "${HEAD_SHA}" '
-    $title | capture("^(?<name>.*) pr-(?<pr>[1-9][0-9]*) base-(?<base>[0-9A-Fa-f]{40}) head-(?<head>[0-9A-Fa-f]{40})$")
+    $title | capture("^(?<name>.*) pr-(?<pr>[1-9][0-9]*) base-(?<base>[0-9A-Fa-f]{40}) head-(?<head>[0-9A-Fa-f]{40})( merge-[0-9A-Fa-f]{40} mode-(required|metadata))?$")
     | select(.name == $name and .pr == $pr and .head == $head) | .base')" || return 1
   [[ "${current}" != true && "${require_current_base}" != true || "${title_base}" == "${BASE_SHA}" ]] || return 1
   jq -e --argjson id "${run_id}" --argjson attempt "${attempt}" --argjson workflow "${workflow_id}" \
@@ -96,8 +96,8 @@ native_identity() {
       .run_number < $current_number or
       (.run_number == $current_number and .id == $current_run and .run_attempt <= $current_attempt) end) and
     .repository.full_name == $repo and .head_repository.full_name == $head_repo and
-    .head_sha == $head and .head_branch == $branch and .display_title == $title and
-    (.name == $name or .name == $title) and
+    .head_sha == $head and .head_branch == $branch and (.display_title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == ($title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) and
+    (.name == $name or ((.name // "") | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == ($title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; ""))) and
     (.path == $path or (.path | startswith($path + "@") and length > ($path | length) + 1)) and
     (.pull_requests | type == "array") and
     ((.pull_requests | length) == 0 or any(.pull_requests[]; .number == $pr)) and
@@ -162,9 +162,9 @@ jq -e --arg title "${current_title}" --argjson id "${GITHUB_RUN_ID}" --argjson a
   --arg path "${EXPECTED_WORKFLOW_PATH}" --argjson pr "${PR_NUMBER}" '
   .id == $id and .run_attempt == $attempt and .workflow_id == $workflow and .repository.full_name == $repo and
   (.run_number | type == "number" and . > 0 and . == floor) and
-  .event == "pull_request" and .display_title == $title and .head_sha == $head and
+  .event == "pull_request" and (.display_title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == ($title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) and .head_sha == $head and
   .head_repository.full_name == $head_repo and .head_branch == $branch and
-  (.name == $name or .name == $title) and
+  (.name == $name or ((.name // "") | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == ($title | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; ""))) and
   (.path == $path or (.path | startswith($path + "@") and length > ($path | length) + 1)) and
   (.pull_requests | type == "array") and
   ((.pull_requests | length) == 0 or any(.pull_requests[]; .number == $pr)) and

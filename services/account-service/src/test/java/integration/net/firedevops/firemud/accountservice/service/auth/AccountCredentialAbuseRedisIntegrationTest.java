@@ -1,10 +1,12 @@
 package net.firedevops.firemud.accountservice.service.auth;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.lettuce.core.AclSetuserArgs;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisClient;
+import io.lettuce.core.RedisException;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.ScriptOutputType;
 import io.lettuce.core.api.StatefulRedisConnection;
@@ -15,6 +17,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
@@ -26,7 +29,6 @@ import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuse
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.CredentialSourceContext;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Outcome;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Transport;
-import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -45,7 +47,8 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 @SuppressWarnings("resource")
 class AccountCredentialAbuseRedisIntegrationTest {
   private static final String PRINCIPAL = "account_cache_app";
-  private static final String PASSWORD = UUID.randomUUID().toString();
+  private static final String ADMIN_PASSWORD = UUID.randomUUID().toString();
+  private static final String APPLICATION_PASSWORD = UUID.randomUUID().toString();
   private static final long PROCESS_BYTES = 256L * 1024 * 1024;
   private static final long POLICY_BYTES = 64L * 1024 * 1024;
   @Container static final GenericContainer<?> redis = container(false);
@@ -54,9 +57,11 @@ class AccountCredentialAbuseRedisIntegrationTest {
 
   @BeforeAll
   static void prepareOwnedFixture() {
+    assertAuthenticationRequired(redis);
     admin = client(redis, false);
     try (var connection = admin.connect(ByteArrayCodec.INSTANCE)) {
-      assertThat(connection.sync().info("server")).contains("redis_version:8.10.3\r\n");
+      assertThat(connection.sync().info("server"))
+          .contains(AccountCredentialAbuseCacheFixture.QUALIFIED_REDIS_VERSION_LINE);
       configurePrincipal(connection, true);
     }
     application = client(redis, true);
@@ -78,38 +83,97 @@ class AccountCredentialAbuseRedisIntegrationTest {
   }
 
   @Test
-  void boundsActualKeysAfterPressureCounterLossAndFullReset() {
+  void boundsActualKeysAfterPressureCounterLossAndFullReset() throws InterruptedException {
     var policy = policy(4_096);
     try (var key = key();
         var connection = application.connect(ByteArrayCodec.INSTANCE);
         var inspector = admin.connect(ByteArrayCodec.INSTANCE)) {
-      var service = service(policy, key, connection);
-      for (int i = 0; i < 24; i++) {
-        service.admit(source("192.0.2." + (i + 1)), "candidate" + i + "@example.test");
-        assertEnvelope(inspector, policy);
+      boolean completedPressureLoss = false;
+      for (int phase = 0; phase < 2 && !completedPressureLoss; phase++) {
+        if (phase > 0) inspector.sync().flushdb();
+        completedPressureLoss = provePressureLossInOneWindow(policy, key, connection, inspector);
       }
-      for (byte[] pressure :
-          inspector.sync().keys(AccountCredentialAbuseSubjectKeys.PREFIX + "pressure:*")) {
-        inspector.sync().del(List.of(pressure).toArray(byte[][]::new));
-      }
-      for (int i = 0; i < 24; i++) {
-        service.admit(source("198.51.100." + (i + 1)), "new" + i + "@example.test");
-        assertEnvelope(inspector, policy);
-      }
+      assertThat(completedPressureLoss)
+          .as("pressure-loss proof stayed in its Redis window")
+          .isTrue();
       inspector.sync().flushdb();
-      assertThat(service.admit(source("192.0.2.1"), "fresh@example.test").outcome())
+      assertThat(
+              inActiveWindow(policy, key, connection, inspector)
+                  .admit(source("192.0.2.1"), "fresh@example.test")
+                  .outcome())
           .isEqualTo(Outcome.ADMITTED);
       assertEnvelope(inspector, policy);
     }
   }
 
+  private static boolean provePressureLossInOneWindow(
+      AccountCredentialAbusePolicy policy,
+      AccountCredentialAbuseSubjectKeys.DigestKey key,
+      StatefulRedisConnection<byte[], byte[]> connection,
+      StatefulRedisConnection<byte[], byte[]> inspector)
+      throws InterruptedException {
+    Instant seedSample = freshWindowSample(inspector, policy);
+    long windowMillis = policy.window().toMillis();
+    long window = Math.floorDiv(seedSample.toEpochMilli(), windowMillis);
+    var seedSource = source("192.0.2.1");
+    String seedCandidate = "seed@example.test";
+    assertThat(
+            atSample(policy, key, connection, seedSample)
+                .admit(seedSource, seedCandidate)
+                .outcome())
+        .isEqualTo(Outcome.ADMITTED);
+    var seedSubjects =
+        inspector.sync().keys(AccountCredentialAbuseSubjectKeys.PREFIX + "subject:*");
+    assertThat(seedSubjects).hasSize(2);
+    String pressurePattern = AccountCredentialAbuseSubjectKeys.PREFIX + "pressure:*";
+    for (int i = 0; i < 48; i++) {
+      Instant sample = redisNow(inspector);
+      if (Math.floorDiv(sample.toEpochMilli(), windowMillis) != window) return false;
+      if (i == 24) {
+        assertThat(inspector.sync().dbsize()).isEqualTo(policy.maximumActiveSubjects());
+        var pressure = inspector.sync().keys(pressurePattern);
+        assertThat(pressure).hasSize(1);
+        assertThat(inspector.sync().del(pressure.toArray(byte[][]::new))).isEqualTo(1);
+        assertThat(inspector.sync().keys(pressurePattern)).isEmpty();
+        assertThat(inspector.sync().exists(seedSubjects.toArray(byte[][]::new))).isEqualTo(2);
+        Instant retrySample = redisNow(inspector);
+        if (Math.floorDiv(retrySample.toEpochMilli(), windowMillis) != window) return false;
+        assertThat(
+                atSample(policy, key, connection, retrySample)
+                    .admit(seedSource, seedCandidate)
+                    .outcome())
+            .isEqualTo(Outcome.ADMITTED);
+        assertThat(inspector.sync().keys(pressurePattern)).hasSize(1);
+        assertThat(inspector.sync().dbsize()).isEqualTo(policy.maximumActiveSubjects());
+        sample = redisNow(inspector);
+        if (Math.floorDiv(sample.toEpochMilli(), windowMillis) != window) return false;
+      }
+      var service = atSample(policy, key, connection, sample);
+      if (i < 24) {
+        service.admit(source("192.0.2." + (i + 1)), "candidate" + i + "@example.test");
+      } else {
+        int n = i - 24;
+        var outcome = service.admit(source("198.51.100." + (n + 1)), "new" + n + "@example.test");
+        if (n == 0) {
+          if (Math.floorDiv(redisNow(inspector).toEpochMilli(), windowMillis) != window)
+            return false;
+          assertThat(outcome.outcome()).isEqualTo(Outcome.UNAVAILABLE);
+          assertThat(inspector.sync().dbsize()).isEqualTo(policy.maximumActiveSubjects());
+        }
+      }
+      assertEnvelope(inspector, policy);
+    }
+    return Math.floorDiv(redisNow(inspector).toEpochMilli(), windowMillis) == window;
+  }
+
   @Test
-  void retainsFixedExpiryAndMeasuresValuesWhileCleaningAnOversizedProvisionalBucket() {
+  void retainsFixedExpiryAndMeasuresValuesWhileCleaningAnOversizedProvisionalBucket()
+      throws Exception {
     var policy = policy(4_096);
     try (var key = key();
         var connection = application.connect(ByteArrayCodec.INSTANCE);
         var inspector = admin.connect(ByteArrayCodec.INSTANCE)) {
-      var service = service(policy, key, connection);
+      var service = inActiveWindow(policy, key, connection, inspector);
       var first = service.admit(source("192.0.2.1"), "player@example.test");
       assertThat(first.outcome()).isEqualTo(Outcome.ADMITTED);
       byte[] candidate = onlyCandidateKey(inspector);
@@ -123,17 +187,53 @@ class AccountCredentialAbuseRedisIntegrationTest {
       assertThat(tooSmall.admit(source("192.0.2.1"), "player@example.test").outcome())
           .isEqualTo(Outcome.UNAVAILABLE);
       assertThat(inspector.sync().dbsize()).isZero();
+
+      // The composed refusal happens in pressure admission, so witness subject cleanup directly.
+      var smallPolicy = policy(1);
+      Instant now = freshWindowSample(inspector, smallPolicy);
+      long window = now.toEpochMilli() / smallPolicy.window().toMillis();
+      var subject =
+          new AccountCredentialAbuseSubjectKeys(smallPolicy.scope(), key)
+              .source("192.0.2.1", window);
+      var bucketScript =
+          new AccountCredentialAbuseRedisScriptContribution()
+              .descriptors().stream()
+                  .filter(descriptor ->
+                      descriptor
+                          .scriptId()
+                          .equals(AccountCredentialAbuseRedisScriptContribution.BUCKET_ID))
+                  .findFirst()
+                  .orElseThrow();
+      var cleaned =
+          invokeOwnedScript(
+              connection,
+              bucketScript.resourcePath(),
+              smallPolicy,
+              now,
+              window,
+              subject.redisKey(),
+              subject.collisionWitness(),
+              "READ");
+      assertThat(new String((byte[]) cleaned.getFirst(), StandardCharsets.US_ASCII))
+          .isEqualTo("CLEANED_UNAVAILABLE");
+      assertThat(cleaned.subList(1, cleaned.size())).containsExactly(0L, 0L);
+      assertThat(inspector.sync().dbsize()).isZero();
     }
   }
 
   @Test
-  void detectsWitnessCollisionAndDeniedCleanupWithoutAdmitting() {
+  void detectsWitnessCollisionAndDeniedCleanupWithoutAdmitting() throws InterruptedException {
     var policy = policy(4_096);
     try (var key = key();
         var connection = application.connect(ByteArrayCodec.INSTANCE);
         var inspector = admin.connect(ByteArrayCodec.INSTANCE)) {
-      var service = service(policy, key, connection);
-      assertThat(service.admit(source("192.0.2.1"), "player@example.test").outcome())
+      Instant sample = freshWindowSample(inspector, policy);
+      var collisionService =
+          AccountCredentialAbuseConfiguration.controlled(
+              AccountCredentialAbusePolicySource.controlled(policy, key),
+              connection,
+              Clock.fixed(sample, ZoneOffset.UTC));
+      assertThat(collisionService.admit(source("192.0.2.1"), "player@example.test").outcome())
           .isEqualTo(Outcome.ADMITTED);
       byte[] candidate = onlyCandidateKey(inspector);
       Long expiry = inspector.sync().pexpiretime(candidate);
@@ -142,12 +242,18 @@ class AccountCredentialAbuseRedisIntegrationTest {
           original.replaceFirst(
               "wsh-v2-test-key-[0-9a-f]{64}", "wsh-v2-test-key-" + "f".repeat(64));
       assertThat(collided).isNotEqualTo(original);
-      inspector.sync().set(candidate, bytes(collided));
-      inspector.sync().pexpireat(candidate, expiry);
-      assertThat(service.admit(source("192.0.2.1"), "player@example.test").outcome())
+      assertThat(inspector.sync().set(candidate, bytes(collided))).isEqualTo("OK");
+      assertThat(inspector.sync().pexpireat(candidate, expiry)).isTrue();
+      assertThat(inspector.sync().get(candidate)).isEqualTo(bytes(collided));
+      Instant retryAt = redisNow(inspector);
+      assertSameWindow(sample, retryAt, policy);
+      var sameWindowRetry = atSample(policy, key, connection, retryAt);
+      assertThat(sameWindowRetry.admit(source("192.0.2.1"), "player@example.test").outcome())
           .isEqualTo(Outcome.UNAVAILABLE);
+      assertProbeStayedCurrent(retryAt, inspector, policy);
       inspector.sync().flushdb();
       configurePrincipal(inspector, false);
+      var service = service(policy, key, connection);
       assertThat(service.admit(source("192.0.2.2"), "other@example.test").outcome())
           .isEqualTo(Outcome.UNAVAILABLE);
       assertThat(inspector.sync().dbsize()).isZero();
@@ -169,7 +275,7 @@ class AccountCredentialAbuseRedisIntegrationTest {
         // a missing subject-script preflight. These are only this run-owned fixture's keys.
         var keys = new AccountCredentialAbuseSubjectKeys(policy.scope(), key);
         for (var descriptor : new AccountCredentialAbuseRedisScriptContribution().descriptors()) {
-          Instant now = Instant.now();
+          Instant now = freshWindowSample(inspector, policy);
           long window = now.toEpochMilli() / policy.window().toMillis();
           boolean pressure =
               descriptor
@@ -178,32 +284,17 @@ class AccountCredentialAbuseRedisIntegrationTest {
           var subject = keys.source("192.0.2.1", window);
           String redisKey = pressure ? keys.pressure(window) : subject.redisKey();
           String witness = pressure ? "pressure-v1" : subject.collisionWitness();
-          byte[] script;
-          try (var input =
-              getClass().getClassLoader().getResourceAsStream(descriptor.resourcePath())) {
-            assertThat(input).isNotNull();
-            script = input.readNBytes(32 * 1024 + 1);
-          }
-          assertThat(script.length).isLessThanOrEqualTo(32 * 1024);
-          String sha = connection.sync().scriptLoad(script);
-          byte[][] argv = {
-            bytes(Long.toString(now.toEpochMilli())),
-            bytes(Long.toString(policy.expiryEpochMillis(window))),
-            bytes(Long.toString(policy.maximumSignalSkew().toMillis())),
-            bytes(Long.toString(policy.maximumActiveSubjects())),
-            bytes(Long.toString(policy.maximumMemoryBytes())),
-            bytes(Long.toString(policy.maximumBucketMemoryBytes())),
-            bytes(Long.toString(policy.maximumCounter())),
-            bytes(Long.toString(policy.maximumAdmissionsPerWindow())),
-            bytes(pressure ? "ADMIT" : "READ"),
-            bytes(witness),
-            bytes(Long.toString(policy.window().toMillis())),
-            bytes(Long.toString(policy.timeToLive().toMillis()))
-          };
-          List<Object> result =
-              connection
-                  .sync()
-                  .evalsha(sha, ScriptOutputType.MULTI, new byte[][] {bytes(redisKey)}, argv);
+          var result =
+              invokeOwnedScript(
+                  connection,
+                  descriptor.resourcePath(),
+                  policy,
+                  now,
+                  window,
+                  redisKey,
+                  witness,
+                  pressure ? "ADMIT" : "READ");
+          assertProbeStayedCurrent(now, inspector, policy);
           assertThat(result).hasSize(3);
           assertThat(new String((byte[]) result.getFirst(), StandardCharsets.US_ASCII))
               .isEqualTo("UNAVAILABLE");
@@ -212,7 +303,10 @@ class AccountCredentialAbuseRedisIntegrationTest {
           assertThat(inspector.sync().dbsize()).isZero();
         }
         configurePrincipal(inspector, true);
-        assertThat(service.admit(source("192.0.2.1"), "player@example.test").outcome())
+        assertThat(
+                inActiveWindow(policy, key, connection, inspector)
+                    .admit(source("192.0.2.1"), "player@example.test")
+                    .outcome())
             .isEqualTo(Outcome.ADMITTED);
         assertEnvelope(inspector, policy);
       }
@@ -220,13 +314,17 @@ class AccountCredentialAbuseRedisIntegrationTest {
   }
 
   @Test
-  void preservesBoundsAfterActualEvictionAndReturnsUnavailableDuringForeignPressure() {
+  void preservesBoundsAfterActualEvictionAndReturnsUnavailableDuringForeignPressure()
+      throws InterruptedException {
     var policy = policy(4_096);
     try (var key = key();
         var connection = application.connect(ByteArrayCodec.INSTANCE);
         var inspector = admin.connect(ByteArrayCodec.INSTANCE)) {
       var service = service(policy, key, connection);
-      assertThat(service.admit(source("192.0.2.1"), "player@example.test").outcome())
+      assertThat(
+              inActiveWindow(policy, key, connection, inspector)
+                  .admit(source("192.0.2.1"), "player@example.test")
+                  .outcome())
           .isEqualTo(Outcome.ADMITTED);
       long before = metric(inspector.sync().info("stats"), "evicted_keys");
       byte[] payload = new byte[64 * 1024];
@@ -241,7 +339,11 @@ class AccountCredentialAbuseRedisIntegrationTest {
       assertThat(service.admit(source("192.0.2.2"), "other@example.test").outcome())
           .isEqualTo(Outcome.UNAVAILABLE);
       inspector.sync().del(fillers.toArray(byte[][]::new));
-      service.admit(source("192.0.2.2"), "other@example.test");
+      assertThat(
+              inActiveWindow(policy, key, connection, inspector)
+                  .admit(source("192.0.2.2"), "other@example.test")
+                  .outcome())
+          .isEqualTo(Outcome.ADMITTED);
       assertEnvelope(inspector, policy);
     }
   }
@@ -252,15 +354,17 @@ class AccountCredentialAbuseRedisIntegrationTest {
     try (var key = key();
         var inspector = admin.connect(ByteArrayCodec.INSTANCE)) {
       var keys = new AccountCredentialAbuseSubjectKeys(policy.scope(), key);
-      Instant now = Instant.now();
-      long window = now.toEpochMilli() / policy.window().toMillis();
-      var buckets =
-          new Buckets(
-              keys.source("192.0.2.1", window),
-              keys.candidate("player@example.test", window),
-              keys.pressure(window),
-              policy.expiryEpochMillis(window));
+      Buckets buckets;
       try (var seed = application.connect(ByteArrayCodec.INSTANCE)) {
+        // ADMIT requires the active window; later FAIL updates can use the retained window.
+        Instant now = freshWindowSample(inspector, policy);
+        long window = now.toEpochMilli() / policy.window().toMillis();
+        buckets =
+            new Buckets(
+                keys.source("192.0.2.1", window),
+                keys.candidate("player@example.test", window),
+                keys.pressure(window),
+                policy.expiryEpochMillis(window));
         assertThat(new AccountCredentialAbuseRedisStore(seed).admit(policy, buckets, now))
             .isNotNull();
       }
@@ -268,22 +372,25 @@ class AccountCredentialAbuseRedisIntegrationTest {
         var futures = new ArrayList<java.util.concurrent.Future<Boolean>>();
         for (int i = 0; i < 4; i++)
           futures.add(
-              pool.submit(
-                  () -> {
-                    try (var connection = application.connect(ByteArrayCodec.INSTANCE)) {
-                      var store = new AccountCredentialAbuseRedisStore(connection);
-                      for (int n = 0; n < 3; n++)
-                        if (!store.recordFailure(policy, buckets, Instant.now())) return false;
-                      return true;
-                    }
-                  }));
+              pool.submit(() -> {
+                try (var connection = application.connect(ByteArrayCodec.INSTANCE)) {
+                  var store = new AccountCredentialAbuseRedisStore(connection);
+                  for (int n = 0; n < 3; n++)
+                    if (!store.recordFailure(policy, buckets, Instant.now())) return false;
+                  return true;
+                }
+              }));
         for (var future : futures) assertThat(future.get(10, TimeUnit.SECONDS)).isTrue();
       }
-      String candidate =
-          new String(
-              inspector.sync().get(bytes(buckets.candidate().redisKey())),
-              StandardCharsets.US_ASCII);
-      assertThat(candidate).endsWith("|0000000000000012|0000000000000000");
+      for (var subject : List.of(buckets.source(), buckets.candidate())) {
+        String value =
+            new String(inspector.sync().get(bytes(subject.redisKey())), StandardCharsets.US_ASCII);
+        assertThat(value).endsWith("|0000000000000012|0000000000000000");
+      }
+      String pressure =
+          new String(inspector.sync().get(bytes(buckets.pressure())), StandardCharsets.US_ASCII);
+      // Pressure stores admissions first and failures second; the single seed admitted here.
+      assertThat(pressure).endsWith("|0000000000000001|0000000000000012");
       assertEnvelope(inspector, policy);
     }
   }
@@ -302,6 +409,7 @@ class AccountCredentialAbuseRedisIntegrationTest {
     // A second bounded disposable process exercises refusal, not Cluster qualification.
     try (var cluster = container(true)) {
       cluster.start();
+      assertAuthenticationRequired(cluster);
       RedisClient clusterAdmin = client(cluster, false);
       RedisClient clusterApp = null;
       try {
@@ -325,24 +433,23 @@ class AccountCredentialAbuseRedisIntegrationTest {
   }
 
   private static GenericContainer<?> container(boolean cluster) {
-    return new GenericContainer<>(TestContainerImages.redis())
+    return new GenericContainer<>(AccountCredentialAbuseCacheFixture.QUALIFIED_REDIS_IMAGE)
         .withLabel("firemud.proof", "account-shared-abuse")
         .withLabel(
             "firemud.proof.run", System.getenv().getOrDefault("GITHUB_RUN_ID", "local-unrun"))
         .withExposedPorts(6379)
         .withStartupTimeout(Duration.ofSeconds(30))
-        .withCreateContainerCmdModifier(
-            command ->
-                java.util.Objects.requireNonNull(command.getHostConfig())
-                    .withMemory(PROCESS_BYTES)
-                    .withMemorySwap(PROCESS_BYTES)
-                    .withPidsLimit(128L))
+        .withCreateContainerCmdModifier(command ->
+            java.util.Objects.requireNonNull(command.getHostConfig())
+                .withMemory(PROCESS_BYTES)
+                .withMemorySwap(PROCESS_BYTES)
+                .withPidsLimit(128L))
         .withCommand(
             "redis-server",
             "--bind",
             "0.0.0.0",
-            "--protected-mode",
-            "no",
+            "--requirepass",
+            ADMIN_PASSWORD,
             "--save",
             "",
             "--appendonly",
@@ -355,11 +462,34 @@ class AccountCredentialAbuseRedisIntegrationTest {
             cluster ? "yes" : "no");
   }
 
-  private static RedisClient client(GenericContainer<?> target, boolean authenticated) {
-    var builder =
-        RedisURI.Builder.redis(target.getHost(), target.getMappedPort(6379))
-            .withTimeout(Duration.ofSeconds(2));
-    if (authenticated) builder.withAuthentication(PRINCIPAL, PASSWORD);
+  private static void assertAuthenticationRequired(GenericContainer<?> target) {
+    var unauthenticated = RedisClient.create(address(target).build());
+    try {
+      assertThatThrownBy(
+              () -> {
+                try (var connection = unauthenticated.connect(ByteArrayCodec.INSTANCE)) {
+                  connection.sync().ping();
+                }
+              })
+          .isInstanceOf(RedisException.class)
+          .hasStackTraceContaining("NOAUTH");
+    } finally {
+      unauthenticated.shutdown();
+    }
+  }
+
+  private static RedisURI.Builder address(GenericContainer<?> target) {
+    return RedisURI.Builder.redis(target.getHost(), target.getMappedPort(6379))
+        .withTimeout(Duration.ofSeconds(2));
+  }
+
+  private static RedisClient client(GenericContainer<?> target, boolean applicationPrincipal) {
+    var builder = address(target);
+    if (applicationPrincipal) {
+      builder.withAuthentication(PRINCIPAL, APPLICATION_PASSWORD);
+    } else {
+      builder.withAuthentication("default", ADMIN_PASSWORD);
+    }
     var client = RedisClient.create(builder.build());
     client.setOptions(ClientOptions.builder().autoReconnect(false).build());
     return client;
@@ -376,7 +506,7 @@ class AccountCredentialAbuseRedisIntegrationTest {
         new AclSetuserArgs()
             .reset()
             .on()
-            .addPassword(PASSWORD)
+            .addPassword(APPLICATION_PASSWORD)
             .keyPattern(AccountCredentialAbuseSubjectKeys.PREFIX + "*")
             .addCommand(CommandType.HELLO)
             .addCommand(CommandType.PING)
@@ -394,6 +524,107 @@ class AccountCredentialAbuseRedisIntegrationTest {
     if (cleanup) args.addCommand(CommandType.DEL);
     if (expiry) args.addCommand(CommandType.PEXPIRETIME);
     connection.sync().aclSetuser(PRINCIPAL, args);
+  }
+
+  private static AccountCredentialAbuseService inActiveWindow(
+      AccountCredentialAbusePolicy policy,
+      AccountCredentialAbuseSubjectKeys.DigestKey key,
+      StatefulRedisConnection<byte[], byte[]> connection,
+      StatefulRedisConnection<byte[], byte[]> inspector)
+      throws InterruptedException {
+    return atSample(policy, key, connection, freshWindowSample(inspector, policy));
+  }
+
+  private static AccountCredentialAbuseService atSample(
+      AccountCredentialAbusePolicy policy,
+      AccountCredentialAbuseSubjectKeys.DigestKey key,
+      StatefulRedisConnection<byte[], byte[]> connection,
+      Instant sample) {
+    return AccountCredentialAbuseConfiguration.controlled(
+        AccountCredentialAbusePolicySource.controlled(policy, key),
+        connection,
+        Clock.fixed(sample, ZoneOffset.UTC));
+  }
+
+  private static void assertSameWindow(
+      Instant sample, Instant observed, AccountCredentialAbusePolicy policy) {
+    long millis = policy.window().toMillis();
+    assertThat(Math.floorDiv(observed.toEpochMilli(), millis))
+        .isEqualTo(Math.floorDiv(sample.toEpochMilli(), millis));
+  }
+
+  private static void assertProbeStayedCurrent(
+      Instant sample,
+      StatefulRedisConnection<byte[], byte[]> inspector,
+      AccountCredentialAbusePolicy policy) {
+    Instant observed = redisNow(inspector);
+    assertSameWindow(sample, observed, policy);
+    assertThat(Duration.between(sample, observed).abs()).isLessThan(policy.maximumSignalSkew());
+  }
+
+  private static Instant freshWindowSample(
+      StatefulRedisConnection<byte[], byte[]> inspector, AccountCredentialAbusePolicy policy)
+      throws InterruptedException {
+    long windowMillis = policy.window().toMillis();
+    long needed = policy.maximumSignalSkew().plus(policy.decisionTimeout()).toMillis();
+    long started = System.nanoTime();
+    long budget = Duration.ofSeconds(10).toNanos();
+    while (System.nanoTime() - started < budget) {
+      Instant now = redisNow(inspector);
+      long remaining = windowMillis - Math.floorMod(now.toEpochMilli(), windowMillis);
+      if (remaining > needed) return now;
+      long available = budget - (System.nanoTime() - started);
+      if (available > 0) {
+        TimeUnit.NANOSECONDS.sleep(
+            Math.min(available, TimeUnit.MILLISECONDS.toNanos(remaining + 1)));
+      }
+    }
+    throw new AssertionError("Could not seed within the active Redis fixture window");
+  }
+
+  private static Instant redisNow(StatefulRedisConnection<byte[], byte[]> inspector) {
+    var time = inspector.sync().time();
+    return Instant.ofEpochSecond(
+        Long.parseLong(new String(time.get(0), StandardCharsets.US_ASCII)),
+        TimeUnit.MICROSECONDS.toNanos(
+            Long.parseLong(new String(time.get(1), StandardCharsets.US_ASCII))));
+  }
+
+  private static List<Object> invokeOwnedScript(
+      StatefulRedisConnection<byte[], byte[]> connection,
+      String path,
+      AccountCredentialAbusePolicy policy,
+      Instant now,
+      long window,
+      String key,
+      String witness,
+      String operation)
+      throws java.io.IOException {
+    byte[] script;
+    try (var input =
+        AccountCredentialAbuseRedisIntegrationTest.class
+            .getClassLoader()
+            .getResourceAsStream(path)) {
+      assertThat(input).isNotNull();
+      script = input.readNBytes(32 * 1024 + 1);
+    }
+    assertThat(script.length).isLessThanOrEqualTo(32 * 1024);
+    String sha = connection.sync().scriptLoad(script);
+    byte[][] argv = {
+      bytes(Long.toString(now.toEpochMilli())),
+      bytes(Long.toString(policy.expiryEpochMillis(window))),
+      bytes(Long.toString(policy.maximumSignalSkew().toMillis())),
+      bytes(Long.toString(policy.maximumActiveSubjects())),
+      bytes(Long.toString(policy.maximumMemoryBytes())),
+      bytes(Long.toString(policy.maximumBucketMemoryBytes())),
+      bytes(Long.toString(policy.maximumCounter())),
+      bytes(Long.toString(policy.maximumAdmissionsPerWindow())),
+      bytes(operation),
+      bytes(witness),
+      bytes(Long.toString(policy.window().toMillis())),
+      bytes(Long.toString(policy.timeToLive().toMillis()))
+    };
+    return connection.sync().evalsha(sha, ScriptOutputType.MULTI, new byte[][] {bytes(key)}, argv);
   }
 
   private static AccountCredentialAbuseService service(
