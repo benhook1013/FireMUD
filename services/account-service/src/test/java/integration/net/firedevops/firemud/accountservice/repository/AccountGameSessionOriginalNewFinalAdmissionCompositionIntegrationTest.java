@@ -217,29 +217,34 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   }
 
   @Test
-  void expiredRedisBudgetCannotInitializeOriginWithLongerCallerDeadline() throws Exception {
+  void prechargeOutsideEvaluationWindowCannotInitializeOriginWithLongerCallerDeadline()
+      throws Exception {
     try (Session session = session()) {
       session.enableOriginReceiving();
-      // The actual Redis clock has passed the locally admitted five-second deadline.
-      var clockBehindRedis = Clock.offset(CLOCK, java.time.Duration.ofSeconds(-10));
+      // Precharge samples a clock before the evaluation's admissible window.
+      var clockBeforeEvaluation = Clock.offset(CLOCK, java.time.Duration.ofSeconds(-10));
       long callerDeadline = CLOCK.millis() + 30_000L;
       String accountCapacity = session.capacityImage();
-      assertThatThrownBy(() ->
-              session.gs.prepareReceivingOrigin(
-                  session.capacityRequest, clockBehindRedis, callerDeadline))
+      assertThatThrownBy(
+              () ->
+                  session.gs.prepareReceivingOrigin(
+                      session.capacityRequest, clockBeforeEvaluation, callerDeadline))
           .isInstanceOf(IllegalStateException.class)
-          .hasMessage("Exact physical capacity origin custody unavailable");
-      String retainedOrigin = session.gs.originSqlImage();
-      assertThat(retainedOrigin).contains("\"state\": \"OPEN\"");
+          .hasMessage("Original NEW capacity evidence budget is unavailable");
+      assertThat(
+              session
+                  .gs
+                  .dsl()
+                  .fetchCount(
+                      org.jooq.impl.DSL.table("game_session_original_new_capacity_origin")))
+          .isZero();
       assertThat(session.gs.originPhysicalImage())
           .containsOnlyKeys("pttl")
           .containsEntry("pttl", "-2");
-      assertThatThrownBy(() -> session.gs.prepareReceivingOrigin(session.capacityRequest))
-          .isInstanceOf(IllegalStateException.class);
-      assertThat(session.gs.originPhysicalImage())
-          .containsOnlyKeys("pttl")
-          .containsEntry("pttl", "-2");
-      assertThat(session.gs.originSqlImage()).isEqualTo(retainedOrigin);
+      assertThat(
+              session.dsl.fetchCount(
+                  org.jooq.impl.DSL.table("account_tenant_capacity_reservations")))
+          .isZero();
       assertThat(session.capacityImage()).isEqualTo(accountCapacity);
     }
   }
