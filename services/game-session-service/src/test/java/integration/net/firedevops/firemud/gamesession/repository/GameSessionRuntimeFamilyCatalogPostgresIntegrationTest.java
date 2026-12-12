@@ -103,7 +103,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       Map<String, String> before = f.rows(f.tables());
       var evidence = f.owner().capture(request());
       var catalog = evidence.catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(24);
+      assertThat(catalog.catalogEpoch()).isEqualTo(11);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -214,20 +214,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "catalog-installation:1061",
               "catalog-installation:1062",
               "catalog-installation:1063",
-              "catalog-installation:1064",
               "catalog-installation:1065",
-              "catalog-installation:1065.0.1",
-              "catalog-installation:1065.0.2",
-              "catalog-installation:1065.0.3",
-              "catalog-installation:1065.0.4",
-              "catalog-installation:1065.0.5",
-              "catalog-installation:1065.0.6",
-              "catalog-installation:1065.0.7",
-              "catalog-installation:1065.0.8",
-              "catalog-installation:1065.0.9",
-              "catalog-installation:1065.0.10",
-              "catalog-installation:1065.0.11",
-              "catalog-installation:1065.0.12",
               "catalog-installation:1065.0.13",
               "catalog-installation:1065.1",
               "catalog-installation:1065.2")
@@ -240,20 +227,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                       || identity.contains(":1061:")
                       || identity.contains(":1062:")
                       || identity.contains(":1063:")
-                      || identity.contains(":1064:")
                       || identity.contains(":1065:")
-                      || identity.contains(":1065.0.1:")
-                      || identity.contains(":1065.0.2:")
-                      || identity.contains(":1065.0.3:")
-                      || identity.contains(":1065.0.4:")
-                      || identity.contains(":1065.0.5:")
-                      || identity.contains(":1065.0.6:")
-                      || identity.contains(":1065.0.7:")
-                      || identity.contains(":1065.0.8:")
-                      || identity.contains(":1065.0.9:")
-                      || identity.contains(":1065.0.10:")
-                      || identity.contains(":1065.0.11:")
-                      || identity.contains(":1065.0.12:")
                       || identity.contains(":1065.0.13:")
                       || identity.contains(":1065.1:")
                       || identity.contains(":1065.2:"));
@@ -375,7 +349,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
             "CREATE MATERIALIZED VIEW catalog_probe_materialized AS SELECT id,description FROM game_manifest WITH NO DATA");
         migration(f.source, f.schema, f.history, null).migrate();
         var original = f.owner().capture(request());
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(24);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(11);
         assertThat(original.catalog().schemaFacts())
             .anyMatch(
                 fact ->
@@ -512,20 +486,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "1061",
               "1062",
               "1063",
-              "1064",
               "1065",
-              "1065.0.1",
-              "1065.0.2",
-              "1065.0.3",
-              "1065.0.4",
-              "1065.0.5",
-              "1065.0.6",
-              "1065.0.7",
-              "1065.0.8",
-              "1065.0.9",
-              "1065.0.10",
-              "1065.0.11",
-              "1065.0.12",
               "1065.0.13",
               "1065.1",
               "1065.2")) {
@@ -573,7 +534,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           f.dsl.execute("DELETE FROM " + f.history + " WHERE installed_rank=10000");
         }
       }
-      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(24);
+      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(11);
     }
   }
 
@@ -1242,7 +1203,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
-  void historicalFinalObservationUpgradePreservesPopulatedV1065Point1AndSealsEpochTwentyFour() {
+  void historicalFinalObservationUpgradePreservesPopulatedV1065Point1AndSealsEpochEleven() {
     try (Fixture f = fixture("1065.1")) {
       f.populatePredecessor();
       assertThat(f.count("gameplay_command")).isPositive();
@@ -1251,7 +1212,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       String observationFamily = "game_session_account_fence_final_observation";
       assertThat(f.tables()).doesNotContain(observationFamily);
       var original = f.owner().capture(request());
-      assertThat(original.catalog().catalogEpoch()).isEqualTo(23);
+      assertThat(original.catalog().catalogEpoch()).isEqualTo(10);
       assertThat(f.owner().readExact(original.request())).isEqualTo(original);
 
       Map<String, String> predecessorRows = f.rows(f.tables());
@@ -1291,7 +1252,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   .fetch(
                       "SELECT to_jsonb(e)::text||':'||xmin::text FROM "
                           + EPOCHS
-                          + " e WHERE catalog_epoch<=23 ORDER BY catalog_epoch")
+                          + " e WHERE catalog_epoch<=10 ORDER BY catalog_epoch")
                   .getValues(0, String.class))
           .isEqualTo(predecessorEpochs);
       assertThat(f.evidence(original.request())).isEqualTo(snapshot);
@@ -1301,7 +1262,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
 
       assertThat(f.count(EPOCHS)).isEqualTo(predecessorEpochs.size() + 1L);
       var current = f.owner().capture(request());
-      assertThat(current.catalog().catalogEpoch()).isEqualTo(24);
+      assertThat(current.catalog().catalogEpoch()).isEqualTo(11);
       assertThat(current.catalog().families())
           .anySatisfy(
               family -> {
@@ -1316,7 +1277,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   .fetchSingle(
                       "SELECT catalog_bytes=gs_runtime_family_catalog_bytes(catalog_epoch) FROM "
                           + EPOCHS
-                          + " WHERE catalog_epoch=24")
+                          + " WHERE catalog_epoch=11")
                   .get(0, Boolean.class))
           .isTrue();
       migration(f.source, f.schema, f.history, "1065.2").validate();
