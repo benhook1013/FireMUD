@@ -1759,7 +1759,7 @@ jobs:
         continue-on-error: true
         if: ${{ needs.image-meta.outputs.runtime_smoke_required == 'true' }}
         env:
-          FIREMUD_SMOKE_ADMISSION_QUALIFICATION: baseline
+          FIREMUD_SMOKE_ADMISSION_QUALIFICATION: held
           SMOKE_MINIO_SERVER_IMAGE_ID: >-
             ${{ steps.minio-source.outputs.server_image_id }}
           SMOKE_MINIO_CLIENT_IMAGE_ID: >-
