@@ -19,27 +19,36 @@ KUBE_SPEC.loader.exec_module(kube_api)
 
 
 class SignerPreflightTest(unittest.TestCase):
+    def test_inventory_accepts_both_current_workload_pins(self):
+        self.check_inventory_pins([(["account-pin", "session-pin"], True)])
+
     def test_inventory_requires_both_current_workload_pins(self):
+        self.check_inventory_pins([(["regenerated", "session-pin"], False),
+                                   (["account-pin", "regenerated"], False)])
+
+    def check_inventory_pins(self, cases):
         with tempfile.TemporaryDirectory() as root:
             out = Path(root)
             api = out / "account-jwt-api"
             api.mkdir()
             inventory = api / "validator-inventory.json"
-            inventory.write_text(json.dumps({"validators": [
+            inventory.write_text("parser seam placeholder\n")
+            # The generated-fixture integration test exercises the real v2 parser.
+            parsed = {"validators": [
                 {"validatorId": "account-service", "receiverPods": [{"leafSpkiSha256": "account-pin"}]},
                 {"validatorId": "game-session-service", "receiverPods": [{"leafSpkiSha256": "session-pin"}]},
-            ]}))
+            ]}
             account, session = Path("account"), Path("session")
             original = inventory.read_bytes()
-            for pins, matches in [(["account-pin", "session-pin"], True),
-                                  (["regenerated", "session-pin"], False),
-                                  (["account-pin", "regenerated"], False)]:
+            for pins, matches in cases:
                 with self.subTest(pins=pins), patch.object(fixtures, "spki_sha256", side_effect=pins), \
+                        patch.object(fixtures, "read_retained_inventory", return_value=parsed) as read, \
                         patch.object(fixtures, "run") as openssl, \
                         patch.object(fixtures, "validate_login_keyring"), \
                         patch.object(fixtures, "validate_mounted_tls") as mounted_tls:
                     if matches:
                         fixtures.validate_retained_fixtures(out, out, account, session)
+                        read.assert_called_once_with(inventory)
                         self.assertEqual(
                             [call.args[:4] for call in openssl.call_args_list],
                             [("openssl", "verify", "-purpose", "sslserver"),
@@ -66,18 +75,18 @@ class SignerPreflightTest(unittest.TestCase):
                          [None, subprocess.CalledProcessError(2, "openssl")]):
             with self.subTest(checked_leaves=len(statuses)), tempfile.TemporaryDirectory() as root:
                 out = Path(root)
-                api = out / "account-jwt-api"
-                api.mkdir()
-                (api / "validator-inventory.json").write_text(json.dumps({"validators": [
+                parsed = {"validators": [
                     {"validatorId": unit, "receiverPods": [{"leafSpkiSha256": "expected"}]}
                     for unit in ("account-service", "game-session-service")
-                ]}))
+                ]}
                 argv = ["fixtures", str(out), str(out), "--check-retained",
                         "--account-leaf", "account", "--validator-leaf", "session"]
                 with patch("sys.argv", argv), patch.object(fixtures, "spki_sha256", return_value="expected"), \
-                        patch.object(fixtures, "run", side_effect=statuses), \
+                        patch.object(fixtures, "read_retained_inventory", return_value=parsed), \
+                        patch.object(fixtures, "run", side_effect=statuses) as openssl, \
                         patch.object(fixtures.argparse.ArgumentParser, "exit") as exit_parser:
                     fixtures.main()
+                    self.assertEqual(openssl.call_count, len(statuses))
                     self.assertEqual(exit_parser.call_args.args[0], 1)
                     self.assertIn("start a fresh claimed run", exit_parser.call_args.args[1])
 
