@@ -23,6 +23,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import secrets
 import stat
 import subprocess
@@ -119,10 +120,47 @@ def validate_retained_api_identity(out, binding):
         value = identity[field]
         if not isinstance(value, str) or not value or value != binding[field]:
             raise ValueError("retained API identity and Account binding disagree")
-    stand_in = (out / "kube/token").read_bytes()
-    account = (out / "api-token/token").read_bytes()
-    if not stand_in.strip() or not secrets.compare_digest(stand_in, account):
+    stand_in = read_bounded_fixture(out / "kube/token", 16 * 1024)
+    account = read_bounded_fixture(out / "api-token/token", 16 * 1024)
+    # Match AccountJwtJwksApiBinding's protected bearer syntax before comparing projections.
+    if not re.fullmatch(rb"[!-~]{1,16384}", account) or not secrets.compare_digest(stand_in, account):
         raise ValueError("retained API token projections disagree")
+
+
+def read_bounded_fixture(path, limit):
+    with path.open("rb") as source:
+        value = source.read(limit + 1)
+    if not value or len(value) > limit:
+        raise ValueError("retained fixture file has invalid size")
+    return value
+
+
+def validate_login_keyring(path, header, *, request_digest, now_ms):
+    # Same records as the Account-owned mounted readers; never expose their contents.
+    lines = read_bounded_fixture(path, 16 * 1024).removesuffix(b"\n").split(b"\n")
+    invalid = "retained LOGIN keyring format or active window is invalid"
+    if lines[0] != header or not 2 <= len(lines) <= 10:
+        raise ValueError(invalid)
+    identifiers = set()
+    for index, line in enumerate(lines[1:]):
+        fields = line.split(b" ")
+        role = b"active" if index == 0 else (b"retained" if request_digest else b"retiring")
+        has_expiry = request_digest or index != 0
+        if len(fields) != (4 if has_expiry else 3) or fields[0] != role:
+            raise ValueError(invalid)
+        key_id, encoded = fields[1], fields[-1]
+        if (not re.fullmatch(rb"[A-Za-z0-9_-]{1,32}", key_id) or key_id in identifiers
+                or not re.fullmatch(rb"[A-Za-z0-9_-]{43}", encoded)):
+            raise ValueError(invalid)
+        identifiers.add(key_id)
+        if b64url_raw(base64.urlsafe_b64decode(encoded + b"=")).encode() != encoded:
+            raise ValueError(invalid)
+        if has_expiry:
+            expiry = fields[2]
+            if not re.fullmatch(rb"[1-9][0-9]{0,18}", expiry) or int(expiry) > 2**63 - 1:
+                raise ValueError(invalid)
+            if request_digest and index == 0 and int(expiry) <= now_ms:
+                raise ValueError(invalid)
 
 
 def validate_materializer_pin(binding_path, leaf_pin):
@@ -152,6 +190,17 @@ def validate_retained_fixtures(out, ca_dir, account_leaf, validator_leaf):
     run("openssl", "verify", "-purpose", "sslclient", "-CAfile", str(ca),
         str(out / "materializer/tls.crt"))
     validate_mounted_tls(out, ca)
+    now_ms = time.time_ns() // 1_000_000
+    validate_login_keyring(
+        out / "keyrings/request-digest/keyring",
+        b"firemud-account-credential-request-digest-keyring-v1",
+        request_digest=True, now_ms=now_ms,
+    )
+    validate_login_keyring(
+        out / "keyrings/response-envelope/keyring",
+        b"firemud-account-response-envelope-keyring-v1",
+        request_digest=False, now_ms=now_ms,
+    )
 
 
 def create_output_directory(out, compose_bind_mounts):

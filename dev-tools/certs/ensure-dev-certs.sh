@@ -183,8 +183,12 @@ ensure_compose_mtls_certs() {
     fi
   done
   if [[ "$mode" == reuse-only ]]; then
-    [[ "$(stat -Lc '%u %a' "$authority_dir/ca.key")" == "$owner_id 600" &&
-       "$(stat -Lc '%u %a' "$authority_dir/client.key")" == "$owner_id 600" ]] || return 1
+    for authority_file in ca.key client.key; do
+      if [[ "$(stat -Lc '%u %a' "$authority_dir/$authority_file")" != "$owner_id 600" ]]; then
+        echo "Retained Compose mTLS authority/$authority_file must already be owned by the invoking user and have mode 0600." >&2
+        return 1
+      fi
+    done
   else
     chmod 600 "$authority_dir/ca.key" "$authority_dir/client.key"
     chmod 644 "$authority_dir/ca.crt" "$authority_dir/client.crt"
@@ -299,13 +303,15 @@ ensure_compose_mtls_certs() {
       echo "$identity_recovery" >&2
       return 1
     fi
-    if ! compose_workload_has_exact_uri_san "$workloads_dir/tcp-proxy-service/client.crt" \
-      spiffe://firemud/ns/dev/sa/tcp-proxy-service; then
-      echo "Compose mTLS workload has the wrong SPIFFE identity: tcp-proxy-service" >&2
-      echo "$identity_recovery" >&2
-      return 1
-    fi
-    for service in account-service game-session-service entity-management-service world-management-service game-design-service game-logic-service; do
+    for service in tcp-proxy-service game-logic-service; do
+      if ! compose_workload_has_exact_uri_san "$workloads_dir/$service/client.crt" \
+        "spiffe://firemud/ns/dev/sa/$service"; then
+        echo "Compose mTLS workload has the wrong SPIFFE identity: $service" >&2
+        echo "$identity_recovery" >&2
+        return 1
+      fi
+    done
+    for service in account-service game-session-service entity-management-service world-management-service game-design-service; do
       local san_output
       san_output="$(openssl x509 -in "$workloads_dir/$service/client.crt" -noout -ext subjectAltName)"
       if [[ "$service" == game-design-service ]]; then
