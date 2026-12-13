@@ -267,6 +267,8 @@ class State:
         if previous is not None and not re.fullmatch(r"\.\.[1-9][0-9]*_[a-z0-9_]+", previous):
             raise ValueError("Unexpected projected ConfigMap generation")
         version = tempfile.mkdtemp(prefix=f"..{resource_version}_", dir=root)
+        generation = os.path.basename(version)
+        created_links = []
         try:
             os.chmod(version, 0o755)
             for key, value in data.items():
@@ -282,14 +284,31 @@ class State:
                 target = os.path.join("..data", key)
                 if not os.path.lexists(link):
                     os.symlink(target, link)
+                    created_links.append((link, target))
                 elif os.readlink(link) != target:
                     raise ValueError("Unexpected projected ConfigMap key link")
-            if os.path.lexists(data_tmp):
-                os.unlink(data_tmp)
-            os.symlink(os.path.basename(version), data_tmp)
+            os.symlink(generation, data_tmp)
+            created_links.append((data_tmp, generation))
             os.replace(data_tmp, current)
         except (OSError, ValueError):
-            shutil.rmtree(version, ignore_errors=True)
+            # An I/O failure might make the result uncertain. Keep a published
+            # generation (or one that cannot be checked) rather than unlink it.
+            try:
+                unpublished = os.readlink(current) != generation
+            except FileNotFoundError:
+                unpublished = True
+            except OSError:
+                unpublished = False
+            if unpublished:
+                for link, target in reversed(created_links):
+                    try:
+                        if os.readlink(link) == target:
+                            os.unlink(link)
+                    except OSError:
+                        # Preserve the original failure; unresolved artifacts
+                        # make the next startup fail closed instead of reseeding.
+                        pass
+                shutil.rmtree(version, ignore_errors=True)
             raise
         if previous:
             shutil.rmtree(os.path.join(root, previous), ignore_errors=True)

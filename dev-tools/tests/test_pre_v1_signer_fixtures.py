@@ -53,6 +53,7 @@ class SignerPreflightTest(unittest.TestCase):
                                   (["account-pin", "regenerated"], False)]:
                 with self.subTest(pins=pins), patch.object(fixtures, "spki_sha256", side_effect=pins), \
                         patch.object(fixtures, "run") as openssl, \
+                        patch.object(fixtures, "validate_login_keyring"), \
                         patch.object(fixtures, "validate_mounted_tls") as mounted_tls:
                     if matches:
                         fixtures.validate_retained_fixtures(out, out, account, session)
