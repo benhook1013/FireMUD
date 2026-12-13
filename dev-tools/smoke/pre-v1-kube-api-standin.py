@@ -435,6 +435,27 @@ def make_handler(state):
     return Handler
 
 
+HANDSHAKE_TIMEOUT_SECONDS = 5
+
+
+class TlsThreadingHTTPServer(ThreadingHTTPServer):
+    def __init__(self, server_address, request_handler, tls_context):
+        self.tls_context = tls_context
+        super().__init__(server_address, request_handler)
+
+    def get_request(self):
+        connection, address = super().get_request()
+        try:
+            request_timeout = connection.gettimeout()
+            connection.settimeout(HANDSHAKE_TIMEOUT_SECONDS)
+            connection = self.tls_context.wrap_socket(connection, server_side=True)
+            connection.settimeout(request_timeout)
+            return connection, address
+        except OSError:
+            connection.close()
+            raise
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=6443)
@@ -451,11 +472,10 @@ def main():
     args = parser.parse_args()
     state = State(args)
     state.restore_or_seed()
-    server = ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(state))
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(args.cert, args.key)
-    server.socket = context.wrap_socket(server.socket, server_side=True)
+    server = TlsThreadingHTTPServer(("0.0.0.0", args.port), make_handler(state), context)
     server.serve_forever()
 
 

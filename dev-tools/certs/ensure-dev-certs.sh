@@ -311,6 +311,16 @@ ensure_compose_mtls_certs() {
         return 1
       fi
     done
+    for service in gateway tcp-proxy-service; do
+      local leaf="$workloads_dir/$service/client.crt" eku_output
+      if ! eku_output="$(LC_ALL=C openssl x509 -in "$leaf" -noout -ext extendedKeyUsage)" \
+        || ! grep -Eq '(^|,)[[:space:]]*TLS Web Client Authentication[[:space:]]*(,|$)' <<<"$eku_output" \
+        || ! openssl verify -CAfile "$authority_dir/ca.crt" -purpose sslclient "$leaf" >/dev/null; then
+        echo "Compose mTLS workload has the wrong client certificate purpose: $service" >&2
+        echo "$identity_recovery" >&2
+        return 1
+      fi
+    done
     for service in account-service game-session-service entity-management-service world-management-service game-design-service; do
       local san_output
       san_output="$(openssl x509 -in "$workloads_dir/$service/client.crt" -noout -ext subjectAltName)"
