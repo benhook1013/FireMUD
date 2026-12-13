@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 import secrets
+import stat
 import subprocess
 import time
 import uuid
@@ -84,6 +85,21 @@ def spki_sha256(cert):
     return sha256_hex(spki)
 
 
+def create_output_directory(out, compose_bind_mounts):
+    # Keep the whole standalone tree private before writing the first credential.
+    # Compose can traverse a directly mounted child only under the runner's private parent.
+    parent = out.parent.resolve(strict=True)
+    if compose_bind_mounts:
+        info = parent.stat()
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError("Compose fixture output requires an owner-only mode-0700 parent")
+    out = parent / out.name
+    out.mkdir(mode=0o700)
+    if compose_bind_mounts:
+        out.chmod(0o755)
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output_dir", type=Path)
@@ -93,9 +109,13 @@ def main():
     parser.add_argument("--validator-ip", required=True, help="fixed Game Session container IP")
     parser.add_argument("--account-leaf", type=Path, required=True,
                         help="Account mTLS leaf certificate (Account validator Pod pin)")
+    parser.add_argument("--compose-bind-mounts", action="store_true",
+                        help="allow container traversal only below a private claimed run directory")
     args = parser.parse_args()
-    out = args.output_dir
-    out.mkdir(parents=True, exist_ok=True)
+    try:
+        out = create_output_directory(args.output_dir, args.compose_bind_mounts)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
 
     identity = {
         "environmentId": ENVIRONMENT_ID,
@@ -277,7 +297,6 @@ def main():
     )
 
     (out / "identity.json").write_text(json.dumps(identity, indent=2) + "\n")
-    os.chmod(out, 0o755)
 
 
 if __name__ == "__main__":

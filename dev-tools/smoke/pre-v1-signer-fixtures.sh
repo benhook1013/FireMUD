@@ -10,7 +10,7 @@ prepare_pre_v1_signer_fixtures() {
   if [[ ! -f "$out/identity.json" ]]; then
     rm -rf -- "$out"
     python3 "$root_dir/dev-tools/smoke/pre-v1-signer-fixtures.py" "$out" "$cert_root/authority" \
-      --validator-leaf "$cert_root/workloads/game-session-service/client.crt" \
+      --compose-bind-mounts --validator-leaf "$cert_root/workloads/game-session-service/client.crt" \
       --validator-ip 172.30.0.20 \
       --account-leaf "$cert_root/workloads/account-service/client.crt" || return 1
   fi
