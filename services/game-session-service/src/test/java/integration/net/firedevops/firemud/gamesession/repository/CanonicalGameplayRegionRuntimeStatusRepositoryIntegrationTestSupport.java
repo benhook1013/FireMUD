@@ -437,6 +437,10 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
           InitialCharge.IMMEDIATE);
     }
 
+    TransferSqlProof(int maximumRecords, long maximumBindingBytes) throws Exception {
+      this(maximumRecords, maximumBindingBytes, maximumRecords);
+    }
+
     TransferSqlProof(int maximumRecords, long maximumBindingBytes, int maximumRetainedRecords)
         throws Exception {
       this(
@@ -654,7 +658,7 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
         admission = inventory.readOriginalNewFinalAdmissionSource(decision);
         scope = region.installation().source;
         prior = new CanonicalGameplayRegionRuntimeStatusRepository(sql).find(scope).orElseThrow();
-        var assignment = tags.assignmentForTransition(decision.bindingDecisionId());
+        var assignment = tags.assignmentForTransition(admission.candidate().bindingDecisionId());
         sql.execute(
             "INSERT INTO game_session_capacity_evidence_budget"
                 + " (tenant_id,maximum_records,maximum_binding_bytes,maximum_retained_records) VALUES"
@@ -1258,20 +1262,28 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
       }
     }
 
+    @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
+        value = "VA_PRIMITIVE_ARRAY_PASSED_TO_OBJECT_VARARG",
+        justification =
+            "Lettuce uses byte[] as one binary key; the explicit byte[][] is a one-key varargs array.")
     void losePhysicalExecution(OriginalNewCapacityExecution original) {
-      String tag = tags.assignmentForTransition(original.transitionId()).tenantGameplayTag();
+      byte[] key = physicalExecutionKey(original);
       try (var connection = redis.connect(ByteArrayCodec.INSTANCE)) {
-        assertThat(
-                connection
-                    .sync()
-                    .del(
-                        ascii(
-                            "session:game:capacity-execution:{"
-                                + tag
-                                + "}:"
-                                + original.request().admissionAttemptId())))
-            .isEqualTo(1L);
+        assertThat(connection.sync().del(new byte[][] {key})).isEqualTo(1L);
       }
+    }
+
+    /**
+     * Reads the tag assignment, so resolve it before an install that holds the inventory lock: a
+     * lookup from inside that install would wait on its own lock until the budget expires.
+     */
+    byte[] physicalExecutionKey(OriginalNewCapacityExecution original) {
+      String tag = tags.assignmentForTransition(original.transitionId()).tenantGameplayTag();
+      return ascii(
+          "session:game:capacity-execution:{"
+              + tag
+              + "}:"
+              + original.request().admissionAttemptId());
     }
 
     void rawReplaceOwner(String owner, String correlation) {
