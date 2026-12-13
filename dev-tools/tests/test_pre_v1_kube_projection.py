@@ -44,9 +44,11 @@ class ProjectionStartupTest(unittest.TestCase):
     def test_first_seed_can_retry_after_an_ordinary_pointer_swap_failure(self):
         with tempfile.TemporaryDirectory() as root:
             first = seeded_state(root)
-            with patch.object(standin.os, "replace", side_effect=OSError("pointer swap unavailable")):
-                with self.assertRaisesRegex(OSError, "pointer swap unavailable"):
-                    first.restore_or_seed()
+            with (
+                patch.object(standin.os, "replace", side_effect=OSError("pointer swap unavailable")),
+                self.assertRaisesRegex(OSError, "pointer swap unavailable"),
+            ):
+                first.restore_or_seed()
 
             self.assertEqual(list(Path(root).iterdir()), [])
             restarted = seeded_state(root)
