@@ -447,6 +447,13 @@ class SlowServiceCiPartitionTests(unittest.TestCase):
         self.assertEqual({entry["partition"] for entry in integration["classes"].values()},
                          {1, 2, 3, 4})
         self.assertTrue(all(entry["weight_seconds"] > 0 for entry in integration["classes"].values()))
+        measured_class = (
+            "net.firedevops.firemud.accountservice.repository."
+            "AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest"
+        )
+        self.assertIn(measured_class, integration["classes"])
+        self.assertEqual(integration["classes"][measured_class]["weight_seconds"], 678.244)
+        self.assertEqual(integration["classes"][measured_class]["partition"], 3)
         self.assertEqual(integration["unknown_class_estimated_weight_seconds"], 26.837)
         self.assertEqual(historical["tasks"]["test"]["unknown_class_estimated_weight_seconds"], 0.137)
 
