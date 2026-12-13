@@ -2119,7 +2119,7 @@ for script in \
   grep -q 'SMOKE_MUTATION_BOUNDARY=.*' "$script"
   grep -q 'require_smoke_mutation_boundary' "$script"
   grep -q 'run-owned-compose' "$script"
-  [[ "$script" == *"tcp-proxy-service/telnet-login-look-smoke.sh" ]] || grep -Eq 'login_play_look_steps|websocket_fail_closed_play_steps' "$script"
+  [[ "$script" == *"tcp-proxy-service/telnet-login-look-smoke.sh" ]] || grep -q 'steps = login_play_look_steps(' "$script"
   grep -q 'gameplay_item_container_equipment_steps' "$script"
   if [[ "$script" == *"game-session-service/websocket-login-look-smoke.sh" ]]; then
     grep -Fq -- 'venv_directory = repo_root / ".venv-smoke"' "$script" ||
@@ -2149,7 +2149,7 @@ for script in \
   fi
   helper_source_line="$(grep -n 'run-owned-compose.sh' "$script" | head -1 | cut -d: -f1)"
   mutation_gate_line="$(grep -n '^[[:space:]]*require_smoke_mutation_boundary$' "$script" | head -1 | cut -d: -f1)"
-  endpoint_guard_line="$(grep -n 'Mutation mode requires' "$script" | head -1 | cut -d: -f1)"
+  endpoint_guard_line="$(grep -nF 'refusing endpoint override.' "$script" | head -1 | cut -d: -f1)"
   service_guard_line="$(grep -n '^[[:space:]]*require_run_owned_compose_service' "$script" | head -1 | cut -d: -f1)"
   # shellcheck disable=SC2016 # Match the literal shell variable in the target script.
   python_line="$(grep -n '\$PYTHON.*<<' "$script" | head -1 | cut -d: -f1)"
@@ -2161,6 +2161,14 @@ for script in \
     || "$service_guard_line" -ge "$python_line" ]]; then
     echo "executable shared mutation gate and transport consequences are not ordered before Python in $script" >&2
     exit 1
+  fi
+  if [[ "$script" == *"game-session-service/websocket-login-look-smoke.sh" ]]; then
+    held_guard_line="$(grep -nF 'refusing held-admission qualification.' "$script" | head -1 | cut -d: -f1)"
+    if [[ -z "$held_guard_line" || "$helper_source_line" -ge "$held_guard_line" \
+      || "$held_guard_line" -ge "$mutation_gate_line" ]]; then
+      echo "held WebSocket smoke must refuse mutations before Compose and Python in $script" >&2
+      exit 1
+    fi
   fi
   if grep -q '^[[:space:]]*require_run_owned_compose_project$' "$script"; then
     echo "transport-local mutation guard still calls the shared project gate directly in $script" >&2
