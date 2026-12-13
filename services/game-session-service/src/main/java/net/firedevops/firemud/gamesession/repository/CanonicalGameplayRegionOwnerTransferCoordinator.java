@@ -308,7 +308,15 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
             var dispatch = repository.fenceDispatch(item, before);
             var physical = owner.fenceForTransfer(item, dispatch, budget.deadline(), requireGrant);
             var after = observe(item, budget);
-            repository.retainFence(item, physical, before, after);
+            try {
+              repository.retainFence(item, physical, before, after);
+            } catch (
+                CanonicalGameplayRegionOwnerTransferRepository.RetainFencePrecommitRefusal
+                    refused) {
+              // The physical receipt exists, but this attempt did not commit it. A fresh owner
+              // attempt must re-read the same durable dispatch and Redis proof before retaining.
+              throw held();
+            }
           }
           // A verification round re-reads every retained marker, including older generations,
           // through bounded restartable pages. It never reinstalls a missing retained fence.

@@ -965,72 +965,94 @@ final class CanonicalGameplayRegionOwnerTransferRepository
     if (!before.incarnationDigest().equals(after.incarnationDigest())
         || !item.execution().digest().equals(actual.executionDigest())) throw unavailable();
     var freshness = limitToObservation(limitToObservation(budget().deadline(), before), after);
-    budget()
-        .sqlWithCommitGuard(dsl, () -> requireLiveObservation(freshness))
-        .transaction(configuration -> {
-          var tx = DSL.using(configuration);
-          Record transfer = current(tx, item.transferId(), true);
-          String retained = transfer.get("incarnation_digest", String.class);
-          if (retained != null && !retained.equals(after.incarnationDigest())) throw unavailable();
-          Record row =
-              tx.fetchSingle(
-                  "SELECT * FROM " + ITEM + " WHERE transfer_id=? AND target_ordinal=? FOR UPDATE",
-                  item.transferId(),
-                  item.ordinal());
-          byte[] prior = row.get("fence_readback", byte[].class);
-          if (prior != null && !Arrays.equals(prior, actual.canonicalReadback()))
-            throw unavailable();
-          UUID dispatchId = row.get("fence_dispatch_id", UUID.class);
-          if (dispatchId != null
-              && (!actual.provesDispatchEnded(dispatchId)
-                  || !before.incarnationDigest().equals(row.get("fence_dispatch_incarnation"))))
-            throw unavailable();
-          if (exists(
-              tx,
-              "SELECT 1 FROM "
-                  + ITEM
-                  + " WHERE execution_digest=? AND fence_readback IS NOT NULL"
-                  + " AND (fence_readback IS DISTINCT FROM ? OR incarnation_digest IS DISTINCT FROM ?)",
-              item.execution().digest(),
-              actual.canonicalReadback(),
-              after.incarnationDigest())) throw unavailable();
-          String beforePayload = before.payloadDigest();
-          String afterPayload = after.payloadDigest();
-          if (dispatchId == null && prior == null) {
-            // Without this item's own dispatch, only an earlier transfer's identical receipt for
-            // the same execution carries forward; otherwise a fresh dispatch must come first.
-            Record earlier =
-                tx.fetchOne(
-                    "SELECT before_payload_digest,after_payload_digest FROM "
+    var commitRefusal = new RetainFencePrecommitRefusal();
+    try {
+      budget()
+          .sqlWithCommitGuard(
+              dsl,
+              () -> {
+                if (freshness.isExpiredIncludingWallCutoff(clock)) throw commitRefusal;
+              })
+          .transaction(configuration -> {
+            var tx = DSL.using(configuration);
+            Record transfer = current(tx, item.transferId(), true);
+            String retained = transfer.get("incarnation_digest", String.class);
+            if (retained != null && !retained.equals(after.incarnationDigest()))
+              throw unavailable();
+            Record row =
+                tx.fetchSingle(
+                    "SELECT * FROM "
                         + ITEM
-                        + " WHERE execution_digest=? AND transfer_id<>? AND fence_readback=?"
-                        + " AND incarnation_digest=? ORDER BY transfer_id LIMIT 1",
-                    item.execution().digest(),
+                        + " WHERE transfer_id=? AND target_ordinal=? FOR UPDATE",
                     item.transferId(),
-                    actual.canonicalReadback(),
-                    after.incarnationDigest());
-            if (earlier == null) throw unavailable();
-            beforePayload = earlier.get("before_payload_digest", String.class);
-            afterPayload = earlier.get("after_payload_digest", String.class);
-          }
-          requireLiveObservation(freshness);
-          tx.execute(
-              "UPDATE "
-                  + TRANSFER
-                  + " SET incarnation_digest=? WHERE transfer_id=? AND incarnation_digest IS NULL",
-              after.incarnationDigest(),
-              item.transferId());
-          tx.execute(
-              "UPDATE "
-                  + ITEM
-                  + " SET fence_readback=?,incarnation_digest=?,before_payload_digest=?,after_payload_digest=? WHERE transfer_id=? AND target_ordinal=? AND fence_readback IS NULL",
-              actual.canonicalReadback(),
-              after.incarnationDigest(),
-              beforePayload,
-              afterPayload,
-              item.transferId(),
-              item.ordinal());
-        });
+                    item.ordinal());
+            byte[] prior = row.get("fence_readback", byte[].class);
+            if (prior != null && !Arrays.equals(prior, actual.canonicalReadback()))
+              throw unavailable();
+            UUID dispatchId = row.get("fence_dispatch_id", UUID.class);
+            if (dispatchId != null
+                && (!actual.provesDispatchEnded(dispatchId)
+                    || !before.incarnationDigest().equals(row.get("fence_dispatch_incarnation"))))
+              throw unavailable();
+            if (exists(
+                tx,
+                "SELECT 1 FROM "
+                    + ITEM
+                    + " WHERE execution_digest=? AND fence_readback IS NOT NULL"
+                    + " AND (fence_readback IS DISTINCT FROM ? OR incarnation_digest IS DISTINCT FROM ?)",
+                item.execution().digest(),
+                actual.canonicalReadback(),
+                after.incarnationDigest())) throw unavailable();
+            String beforePayload = before.payloadDigest();
+            String afterPayload = after.payloadDigest();
+            if (dispatchId == null && prior == null) {
+              // Without this item's own dispatch, only an earlier transfer's identical receipt for
+              // the same execution carries forward; otherwise a fresh dispatch must come first.
+              Record earlier =
+                  tx.fetchOne(
+                      "SELECT before_payload_digest,after_payload_digest FROM "
+                          + ITEM
+                          + " WHERE execution_digest=? AND transfer_id<>? AND fence_readback=?"
+                          + " AND incarnation_digest=? ORDER BY transfer_id LIMIT 1",
+                      item.execution().digest(),
+                      item.transferId(),
+                      actual.canonicalReadback(),
+                      after.incarnationDigest());
+              if (earlier == null) throw unavailable();
+              beforePayload = earlier.get("before_payload_digest", String.class);
+              afterPayload = earlier.get("after_payload_digest", String.class);
+            }
+            requireLiveObservation(freshness);
+            tx.execute(
+                "UPDATE "
+                    + TRANSFER
+                    + " SET incarnation_digest=? WHERE transfer_id=? AND incarnation_digest IS NULL",
+                after.incarnationDigest(),
+                item.transferId());
+            tx.execute(
+                "UPDATE "
+                    + ITEM
+                    + " SET fence_readback=?,incarnation_digest=?,before_payload_digest=?,after_payload_digest=? WHERE transfer_id=? AND target_ordinal=? AND fence_readback IS NULL",
+                actual.canonicalReadback(),
+                after.incarnationDigest(),
+                beforePayload,
+                afterPayload,
+                item.transferId(),
+                item.ordinal());
+          });
+    } catch (DataAccessException wrapped) {
+      // jOOQ wraps this callback failure after rollback. No other SQL failure is resumable.
+      if (wrapped.getCause() == commitRefusal
+          && wrapped.getSuppressed().length == 0
+          && commitRefusal.getSuppressed().length == 0) throw commitRefusal;
+      throw wrapped;
+    }
+  }
+
+  static final class RetainFencePrecommitRefusal extends IllegalStateException {
+    private RetainFencePrecommitRefusal() {
+      super("Normal region owner transfer is held");
+    }
   }
 
   /** Private capability follows a complete current physical pass over both custody families. */
