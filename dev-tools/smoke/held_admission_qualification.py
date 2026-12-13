@@ -43,15 +43,15 @@ MAX_GATEWAY_PROBE_OUTPUT_BYTES = 4096
 
 GATEWAY_CONTAINER_PROBE_SCRIPT = r"""set -eu
 timeout_seconds="${1:?bounded probe timeout is required}"
-allow_value="${FIREMUD_GATEWAY_HEADER_TRUST_TCP_PROXY_ALLOW_INSECURE_HEADERS_FROM_TRUSTED_CIDRS:-false}"
-tls_value="${FIREMUD_GATEWAY_TCP_PROXY_TLS_ENABLED:-false}"
+allow_value="${FIREMUD_GATEWAY_HEADER_TRUST_TCP_PROXY_ALLOW_INSECURE_HEADERS_FROM_TRUSTED_CIDRS:-}"
+tls_value="${FIREMUD_GATEWAY_TCP_PROXY_TLS_ENABLED:-}"
 cidr_zero="${FIREMUD_GATEWAY_HEADER_TRUST_TCP_PROXY_INSECURE_TRUSTED_CIDRS_0:-}"
-if [ "$allow_value" = true ]; then allow_state=true; else allow_state=unexpected; fi
-if [ "$tls_value" = false ]; then tls_state=false; else tls_state=unexpected; fi
+if [ "$allow_value" = false ]; then allow_state=false; else allow_state=unexpected; fi
+if [ "$tls_value" = true ]; then tls_state=true; else tls_state=unexpected; fi
 if [ "$cidr_zero" = 172.16.0.0/12 ]; then cidr_state=172.16.0.0/12; else cidr_state=unexpected; fi
 extra_indexes="$(env | awk -F= '$1 ~ /^FIREMUD_GATEWAY_HEADER_TRUST_TCP_PROXY_INSECURE_TRUSTED_CIDRS_[0-9]+$/ && $1 != "FIREMUD_GATEWAY_HEADER_TRUST_TCP_PROXY_INSECURE_TRUSTED_CIDRS_0" { found=1 } END { print found ? "present" : "none" }')"
 printf 'SMOKE_GATEWAY_TRUST allow=%s tls=%s cidr0=%s extra_indexes=%s\n' "$allow_state" "$tls_state" "$cidr_state" "$extra_indexes"
-if [ "$allow_state" != true ] || [ "$tls_state" != false ] || [ "$cidr_state" != 172.16.0.0/12 ] || [ "$extra_indexes" != none ]; then
+if [ "$allow_state" != false ] || [ "$tls_state" != true ] || [ "$cidr_state" != 172.16.0.0/12 ] || [ "$extra_indexes" != none ]; then
   exit 21
 fi
 probe_tmp="$(mktemp -d /tmp/firemud-held-admission.XXXXXX)"
@@ -338,8 +338,8 @@ def validate_gateway_container_first_party_result(
     trust: dict[str, str], result: dict[str, str]
 ) -> None:
     expected_trust = {
-        "allow": "true",
-        "tls": "false",
+        "allow": "false",
+        "tls": "true",
         "cidr0": "172.16.0.0/12",
         "extra_indexes": "none",
     }
@@ -437,8 +437,8 @@ def _assert_gateway_first_party_denial(
                 {"allow", "tls", "cidr0", "extra_indexes"},
             )
             expected_trust = {
-                "allow": "true",
-                "tls": "false",
+                "allow": "false",
+                "tls": "true",
                 "cidr0": "172.16.0.0/12",
                 "extra_indexes": "none",
             }
@@ -455,7 +455,7 @@ def _assert_gateway_first_party_denial(
     trust, probe = parse_gateway_container_probe_output(result.stdout)
     validate_gateway_container_first_party_result(trust, probe)
     print(
-        "Observed run-owned Gateway TCP trust inputs: insecure=true, TLS=false, "
+        "Observed run-owned Gateway TCP trust inputs: insecure=false, TLS=true, "
         "environment CIDR[0]=172.16.0.0/12, higher environment indexes=none."
     )
     print(

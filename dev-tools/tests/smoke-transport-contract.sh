@@ -263,7 +263,7 @@ for status_code, headers, body in (
         raise AssertionError("missing or unexpected Gateway handshake result was accepted")
 
 gateway_probe_output = (
-    "SMOKE_GATEWAY_TRUST allow=true tls=false cidr0=172.16.0.0/12 extra_indexes=none\n"
+    "SMOKE_GATEWAY_TRUST allow=false tls=true cidr0=172.16.0.0/12 extra_indexes=none\n"
     "SMOKE_GATEWAY_RESULT local_ip=127.0.0.1 remote_ip=127.0.0.1 status=403 "
     "class=expected class_count=1 body_bytes=0 curl=ok headers=ok downloaded=0\n"
 )
@@ -280,10 +280,12 @@ for invalid_gateway_output in (
     gateway_probe_output.replace("class_count=1", "class_count=2"),
     gateway_probe_output.replace("body_bytes=0", "body_bytes=1"),
     gateway_probe_output.replace("extra_indexes=none", "extra_indexes=present"),
-    gateway_probe_output.replace("tls=false", "tls=unexpected"),
+    gateway_probe_output.replace("tls=true", "tls=unexpected"),
+    gateway_probe_output.replace("allow=false", "allow=true"),
+    gateway_probe_output.replace("tls=true", "tls=false"),
     gateway_probe_output.replace("downloaded=0", "downloaded=1"),
     gateway_probe_output.splitlines()[0] + "\n",
-    "SMOKE_GATEWAY_TRUST allow=true allow=true tls=false cidr0=172.16.0.0/12 extra_indexes=none\n"
+    "SMOKE_GATEWAY_TRUST allow=false allow=false tls=true cidr0=172.16.0.0/12 extra_indexes=none\n"
     + gateway_probe_output.splitlines()[1]
     + "\n",
     gateway_probe_output + "x" * held_admission.MAX_GATEWAY_PROBE_OUTPUT_BYTES,
@@ -334,7 +336,7 @@ trust_mismatch = subprocess.CompletedProcess(
     ["docker", "compose"],
     21,
     stdout=(
-        "SMOKE_GATEWAY_TRUST allow=true tls=false cidr0=unexpected extra_indexes=none\n"
+        "SMOKE_GATEWAY_TRUST allow=false tls=true cidr0=unexpected extra_indexes=none\n"
     ),
     stderr="",
 )
