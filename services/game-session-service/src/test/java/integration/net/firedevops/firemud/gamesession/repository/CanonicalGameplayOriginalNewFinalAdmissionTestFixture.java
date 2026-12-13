@@ -35,6 +35,7 @@ import net.firedevops.firemud.common.security.AccountPublicJwksCache;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleGrpcCodec;
+import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationLifecycleConsequence;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationOutcome;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRegionResponse;
@@ -319,6 +320,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
 
     final CanonicalInitialPlayerLocationRequest request;
     private final Map<String, Placement> placements = new ConcurrentHashMap<>();
+    private final Map<UUID, CanonicalInitialPlayerLocationRequest> requestsByTransition =
+        new ConcurrentHashMap<>();
     private final AtomicLong nextAdditionalRuntimeEntityId = new AtomicLong(7302L);
     private final Placement originalPlacement;
     final net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocationRegionResolver
@@ -331,6 +334,67 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
         lifecycle;
     private final io.grpc.Server worldServer;
     private final io.grpc.Server entityServer;
+
+    ControlledRegionSources(
+        org.jooq.DSLContext dsl,
+        CanonicalGameplayAdmissionDecision first,
+        CanonicalGameplayAdmissionDecision second,
+        java.nio.file.Path directory)
+        throws Exception {
+      this(dsl, requireIndependentSharedFixture(first, second), directory);
+      try {
+        var target = second.targetEvidence();
+        var identity = second.candidate();
+        var secondRequest =
+            request.toBuilder()
+                .setPlacementOperationUuid(UUID.randomUUID().toString())
+                .setCanonicalAccountUuid(identity.accountId().toString())
+                .setCharacterUuid(identity.characterId().toString())
+                .setAssignmentUuid(UUID.randomUUID().toString())
+                .setInitialAdmissionHoldUuid(target.holdId().toString())
+                .setInitialAdmissionHoldFence(target.holdFence().toString())
+                .setInitialAdmissionRequestId(target.initialAdmissionRequestId())
+                .setInitialAdmissionRequestDigest(target.initialAdmissionRequestDigest())
+                .setActiveLifecycleEpoch(target.activeWorldEpoch())
+                .setTerminalProofDigest(target.ownerProofDigest())
+                .setCommittedPointerVersion(target.pointerVersion())
+                .setAuditEventId(target.auditEventId())
+                .build();
+        requestsByTransition.put(
+            second.bindingDecisionId(), registerAdditionalPlacement(secondRequest));
+      } catch (RuntimeException | Error failure) {
+        closeAfterSetupFailure(failure, this);
+        throw failure;
+      }
+    }
+
+    private static CanonicalGameplayAdmissionDecision requireIndependentSharedFixture(
+        CanonicalGameplayAdmissionDecision first, CanonicalGameplayAdmissionDecision second) {
+      var identity = first.candidate();
+      var added = second.candidate();
+      var target = first.targetEvidence();
+      var addedTarget = second.targetEvidence();
+      if (!target.targetNamespace().equals(addedTarget.targetNamespace())
+          || !identity.tenantId().equals(added.tenantId())
+          || !identity.gameInstanceId().equals(added.gameInstanceId())
+          || !identity.regionId().equals(added.regionId())
+          || !identity.playableStateNamespaceId().equals(added.playableStateNamespaceId())
+          || !target.realmId().equals(addedTarget.realmId())
+          || !target.canonicalVersionId().equals(addedTarget.canonicalVersionId())
+          || identity.characterId().equals(added.characterId())
+          || identity.sessionId().equals(added.sessionId())
+          || first.bindingDecisionId().equals(second.bindingDecisionId())) {
+        throw new IllegalArgumentException(
+            "Controlled region candidates must be independent on the same exact fixture target");
+      }
+      return first;
+    }
+
+    CanonicalInitialPlayerLocationRequest request(UUID transitionId) {
+      var registered = requestsByTransition.get(transitionId);
+      if (registered == null) throw new IllegalArgumentException("Unknown controlled transition");
+      return registered;
+    }
 
     ControlledRegionSources(
         org.jooq.DSLContext dsl,
@@ -502,6 +566,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
               "sha256:" + "e".repeat(64),
               Map.of(canonicalRegion, identity.regionId()));
       originalPlacement = registerPlacement(request, evidence, 7301L);
+      requestsByTransition.put(decision.bindingDecisionId(), request);
       var worldPlacementService =
           new net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationServiceGrpc
               .CanonicalInitialPlayerLocationServiceImplBase() {
@@ -733,6 +798,12 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
               .setCharacterUuid(characterId.toString())
               .setAssignmentUuid(UUID.randomUUID().toString())
               .build();
+      return registerAdditionalPlacement(secondRequest);
+    }
+
+    private CanonicalInitialPlayerLocationRequest registerAdditionalPlacement(
+        CanonicalInitialPlayerLocationRequest secondRequest) {
+      UUID placementId = UUID.fromString(secondRequest.getPlacementOperationUuid());
       var original = originalPlacement.lifecycle();
       var selected = original.request();
       var lifecycleRequest =
