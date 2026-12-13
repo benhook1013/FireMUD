@@ -94,7 +94,8 @@ CREATE TABLE game_session_run_owned_fixture_runtime_completion (
         AND expected_catalog_revision > 0
         AND origin_kind IN ('NO_PRIOR_POINTER', 'EXPECT_CLOSED')
         AND ((origin_kind = 'NO_PRIOR_POINTER' AND expected_prior_pointer_version IS NULL)
-          OR (origin_kind = 'EXPECT_CLOSED' AND expected_prior_pointer_version > 0))
+          OR (origin_kind = 'EXPECT_CLOSED' AND expected_prior_pointer_version IS NOT NULL
+              AND expected_prior_pointer_version > 0))
         AND hold_binding_digest ~ '^sha256:[0-9a-f]{64}$'
         AND fixture_provenance_digest ~ '^sha256:[0-9a-f]{64}$'
         AND game_session_tenant_id > 0
