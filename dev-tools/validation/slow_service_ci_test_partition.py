@@ -17,6 +17,9 @@ from pathlib import Path
 from typing import Any
 
 PLAN_PATH = Path(__file__).with_name("slow_service_ci_test_partition_plan.json")
+ACCOUNT_PLAN_PATH = (
+    Path(__file__).resolve().parents[2] / "services/account-service/ci-test-partition-plan.json"
+)
 SERVICES = ("account-service", "game-session-service", "world-management-service")
 PARTITION_COUNTS = {"account-service": 4, "game-session-service": 4, "world-management-service": 2}
 
@@ -34,7 +37,9 @@ ARTIFACT_PATTERN = re.compile(
 )
 
 
-def load_historical_plan(module: str, path: Path = PLAN_PATH) -> dict[str, Any]:
+def load_historical_plan(module: str, path: Path | None = None) -> dict[str, Any]:
+    if path is None:
+        path = ACCOUNT_PLAN_PATH if module == "account-service" else PLAN_PATH
     plan = json.loads(path.read_text(encoding="utf-8"))
     if plan.get("schema_version") != 2:
         raise ValueError(f"unsupported slow-service partition plan: {path}")
