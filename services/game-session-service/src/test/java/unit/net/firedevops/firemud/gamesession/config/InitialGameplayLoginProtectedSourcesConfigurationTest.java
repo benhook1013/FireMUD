@@ -60,10 +60,9 @@ class InitialGameplayLoginProtectedSourcesConfigurationTest {
   @Test
   void plaintextCoordinationIsAcceptedOnlyUnderPreV1Waiver() {
     String plaintext = COORDINATION_URI.replaceFirst("^rediss:", "redis:");
-    assertThatThrownBy(
-            () ->
-                InitialGameplayLoginProtectedSourcesConfiguration.requiredCoordinationUri(
-                    plaintext, 875))
+    assertThatThrownBy(() ->
+            InitialGameplayLoginProtectedSourcesConfiguration.requiredCoordinationUri(
+                plaintext, 875))
         .isInstanceOf(IllegalArgumentException.class);
 
     RedisURI waived =
@@ -77,10 +76,9 @@ class InitialGameplayLoginProtectedSourcesConfigurationTest {
   @Test
   void preV1QualificationLeaseExistsOnlyUnderWaiver() throws Exception {
     var configuration = new InitialGameplayLoginProtectedSourcesConfiguration();
-    assertThatThrownBy(
-            () ->
-                configuration.preV1InitialGameplayLoginQualification(
-                    net.firedevops.firemud.common.prev1.PreV1GateWaivers.disabled()))
+    assertThatThrownBy(() ->
+            configuration.preV1InitialGameplayLoginQualification(
+                net.firedevops.firemud.common.prev1.PreV1GateWaivers.disabled()))
         .isInstanceOf(IllegalStateException.class);
 
     var qualification =
