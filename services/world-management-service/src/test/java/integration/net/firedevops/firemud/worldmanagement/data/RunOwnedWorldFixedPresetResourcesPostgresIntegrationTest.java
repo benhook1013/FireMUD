@@ -17,6 +17,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -37,6 +38,7 @@ import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcPeerCertificateEvidence;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceClient;
+import net.firedevops.firemud.common.world.GameSessionCanonicalInitialAdmissionOwnerProof;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHoldState;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
@@ -51,6 +53,7 @@ import net.firedevops.firemud.worldmanagement.client.GrpcGameSessionInitialAdmis
 import net.firedevops.firemud.worldmanagement.config.WorldProperties;
 import net.firedevops.firemud.worldmanagement.dto.PreparedWorldInstanceRequest;
 import net.firedevops.firemud.worldmanagement.dto.WorldInstanceLifecycleSnapshotDto;
+import net.firedevops.firemud.worldmanagement.repository.InitialAdmissionBindHoldRepository;
 import net.firedevops.firemud.worldmanagement.repository.RoomInstanceExitRepository;
 import net.firedevops.firemud.worldmanagement.repository.RoomInstanceRepository;
 import net.firedevops.firemud.worldmanagement.service.impl.RoomServiceImpl;
@@ -60,6 +63,7 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredSourceIntakeRe
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredSourceIntakeRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredVersionIdentityReceipt;
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredVersionIdentityRepository;
+import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInitialAdmissionHoldOwner;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInitialAdmissionHoldRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceAssociation;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceAssociationRepository;
@@ -887,54 +891,12 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
   @Test
   void activeFixtureAcquiresAndReadsTypedInitialAdmissionHoldWithFixtureLifecycle()
       throws Exception {
-    var evidence = controlledEvidence();
-    var service = nativeService(evidence);
-    prepareWithInstallation(service, evidence);
-    RunOwnedWorldFixtureLifecycleTestFactory.activate(
-        service, evidence, controlledInstallation, 1L);
-    var association =
-        associationRepository()
-            .readRunOwnedFixtureAssociation(
-                evidence, RunOwnedWorldFixtureEvidenceTestFixtures.request(evidence));
-    var identity = association.identity();
-    var holdRequest =
-        new WorldCanonicalInitialAdmissionHold.Request(
-            identity.targetNamespace(),
-            identity.canonicalTenantId(),
-            identity.worldSlug(),
-            identity.canonicalRealmId(),
-            identity.playableStateNamespaceId(),
-            identity.playableStateScope(),
-            identity.canonicalGameInstanceId(),
-            association.canonicalVersionId(),
-            2L,
-            "fixture-initial-admission-1",
-            "a".repeat(64),
-            WorldCanonicalInitialAdmissionHold.InitialAdmissionOrigin.NO_PRIOR_POINTER,
-            identity.catalogRevision(),
-            null);
-    var lifecycleRequest =
-        new WorldCanonicalInstanceLifecycleEvidence.Request(
-            WorldCanonicalInstanceLifecycleEvidence.Request.SCHEMA_VERSION,
-            UUID.randomUUID(),
-            identity.targetNamespace(),
-            identity.canonicalTenantId(),
-            identity.worldSlug(),
-            identity.canonicalGameInstanceId(),
-            identity.playableStateNamespaceId(),
-            identity.playableStateScope(),
-            identity.publicProduction(),
-            identity.controlPlaneRequestId(),
-            association.canonicalVersionId(),
-            evidence.launchDescriptor().requestDigest(),
-            evidence.launchDescriptor().resultDigest(),
-            association.runOwnedFixture().fixtureProvenanceDigest());
-    var lifecycleRepository =
-        new WorldCanonicalInstanceLifecycleReadRepository(
-            dsl, transactionManager, associationRepository());
-    var holds =
-        new WorldCanonicalInitialAdmissionHoldRepository(
-            dsl, transactionManager, associationRepository(), lifecycleRepository);
+    var fixture = prepareActiveFixtureHold();
+    var association = fixture.association();
+    var lifecycleRepository = fixture.lifecycleRepository();
+    var lifecycleRequest = fixture.lifecycleRequest();
+    var holds = fixture.holds();
+    var holdRequest = fixture.holdRequest();
 
     var room = lifecycleRepository.readRunOwnedFixtureStartRoom(lifecycleRequest).orElseThrow();
     var privateKeys = association.runOwnedFixture().worldPrivateKeys();
@@ -987,6 +949,115 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                 association.worldInstanceId()),
         "55000");
   }
+
+  @Test
+  void activeFixtureHoldSkipsLegacyReconcilerAndSettlesExactOwnerCommit() throws Exception {
+    var fixture = prepareActiveFixtureHold();
+    var holds = fixture.holds();
+    var holdRequest = fixture.holdRequest();
+    var lifecycleRequest = fixture.lifecycleRequest();
+
+    var hold = holds.acquire(holdRequest, lifecycleRequest);
+    assertThat(
+            holds.readState(hold, lifecycleRequest).orElseThrow().isPendingAtExpectedActiveEpoch())
+        .isTrue();
+    assertThat(new InitialAdmissionBindHoldRepository(dsl).findNonterminal(32))
+        .noneMatch(legacyHold -> legacyHold.holdId().equals(hold.holdId().toString()));
+
+    var terminal =
+        new GameSessionCanonicalInitialAdmissionOwnerProof(
+            hold,
+            GameSessionCanonicalInitialAdmissionOwnerProof.Outcome.COMMITTED,
+            1L,
+            91L,
+            "sha256:" + "d".repeat(64),
+            false,
+            Instant.parse("2026-10-24T01:02:03Z"));
+    // This fixture substitutes only the authenticated Game Session reader. World uses its real
+    // owner, guarded finalizer, storage and independently reloaded lifecycle.
+    var owner =
+        new WorldCanonicalInitialAdmissionHoldOwner(
+            holds,
+            requested -> {
+              assertThat(requested).isEqualTo(hold);
+              return terminal;
+            });
+    assertThat(owner.settleFromAuthenticatedOwnerRead(hold)).isEqualTo(terminal);
+    var committed = owner.readState(hold, lifecycleRequest).orElseThrow();
+    assertThat(committed.isRunOwnedFixture()).isTrue();
+    assertThat(committed.holdStatus().name()).isEqualTo("COMMITTED");
+    long rowVersion =
+        scalarLong(
+            "SELECT row_version FROM initial_admission_bind_hold WHERE hold_id = ?", hold.holdId());
+
+    assertThat(owner.settleFromAuthenticatedOwnerRead(hold)).isEqualTo(terminal);
+    assertThat(owner.readState(hold, lifecycleRequest).orElseThrow()).isEqualTo(committed);
+    assertThat(
+            scalarLong(
+                "SELECT row_version FROM initial_admission_bind_hold WHERE hold_id = ?",
+                hold.holdId()))
+        .isEqualTo(rowVersion);
+  }
+
+  private PreparedFixtureHold prepareActiveFixtureHold() throws Exception {
+    var evidence = controlledEvidence();
+    var service = nativeService(evidence);
+    prepareWithInstallation(service, evidence);
+    RunOwnedWorldFixtureLifecycleTestFactory.activate(
+        service, evidence, controlledInstallation, 1L);
+    var association =
+        associationRepository()
+            .readRunOwnedFixtureAssociation(
+                evidence, RunOwnedWorldFixtureEvidenceTestFixtures.request(evidence));
+    var identity = association.identity();
+    var holdRequest =
+        new WorldCanonicalInitialAdmissionHold.Request(
+            identity.targetNamespace(),
+            identity.canonicalTenantId(),
+            identity.worldSlug(),
+            identity.canonicalRealmId(),
+            identity.playableStateNamespaceId(),
+            identity.playableStateScope(),
+            identity.canonicalGameInstanceId(),
+            association.canonicalVersionId(),
+            2L,
+            "fixture-initial-admission-1",
+            "a".repeat(64),
+            WorldCanonicalInitialAdmissionHold.InitialAdmissionOrigin.NO_PRIOR_POINTER,
+            identity.catalogRevision(),
+            null);
+    var lifecycleRequest =
+        new WorldCanonicalInstanceLifecycleEvidence.Request(
+            WorldCanonicalInstanceLifecycleEvidence.Request.SCHEMA_VERSION,
+            UUID.randomUUID(),
+            identity.targetNamespace(),
+            identity.canonicalTenantId(),
+            identity.worldSlug(),
+            identity.canonicalGameInstanceId(),
+            identity.playableStateNamespaceId(),
+            identity.playableStateScope(),
+            identity.publicProduction(),
+            identity.controlPlaneRequestId(),
+            association.canonicalVersionId(),
+            evidence.launchDescriptor().requestDigest(),
+            evidence.launchDescriptor().resultDigest(),
+            association.runOwnedFixture().fixtureProvenanceDigest());
+    var lifecycleRepository =
+        new WorldCanonicalInstanceLifecycleReadRepository(
+            dsl, transactionManager, associationRepository());
+    var holds =
+        new WorldCanonicalInitialAdmissionHoldRepository(
+            dsl, transactionManager, associationRepository(), lifecycleRepository);
+    return new PreparedFixtureHold(
+        association, lifecycleRepository, lifecycleRequest, holds, holdRequest);
+  }
+
+  private record PreparedFixtureHold(
+      WorldCanonicalInstanceAssociation association,
+      WorldCanonicalInstanceLifecycleReadRepository lifecycleRepository,
+      WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest,
+      WorldCanonicalInitialAdmissionHoldRepository holds,
+      WorldCanonicalInitialAdmissionHold.Request holdRequest) {}
 
   @Test
   void fixturePreparingCannotActivateAcquireHoldsPlaceActorsOrReuseConsumedManifests()
