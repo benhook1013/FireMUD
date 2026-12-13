@@ -262,12 +262,12 @@ class State:
             return
         root = self.projection_dir
         current = os.path.join(root, "..data")
-        data_tmp = os.path.join(root, "..data_tmp")
         previous = os.readlink(current) if os.path.lexists(current) else None
         if previous is not None and not re.fullmatch(r"\.\.[1-9][0-9]*_[a-z0-9_]+", previous):
             raise ValueError("Unexpected projected ConfigMap generation")
         version = tempfile.mkdtemp(prefix=f"..{resource_version}_", dir=root)
         generation = os.path.basename(version)
+        data_tmp = os.path.join(root, f"..data_tmp_{generation.removeprefix('..')}")
         created_links = []
         try:
             os.chmod(version, 0o755)

@@ -129,7 +129,7 @@ ensure_compose_mtls_certs() {
   # mounted into a Compose application container.
   # shellcheck disable=SC1090,SC1091 # The ownership helper is resolved relative to this script at runtime.
   source "$ownership_helper"
-  _firemud_smoke_prepare
+  _firemud_smoke_prepare "$mode" || return 1
 
   local expected_root="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls"
   if [[ "$requested_root" != "$expected_root" || "$requested_root" != /* ]]; then
