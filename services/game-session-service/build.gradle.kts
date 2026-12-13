@@ -29,6 +29,7 @@ import org.gradle.jvm.application.tasks.CreateStartScripts
 import org.gradle.language.jvm.tasks.ProcessResources
 import org.gradle.process.CommandLineArgumentProvider
 import org.gradle.process.ExecOperations
+import org.gradle.testing.jacoco.tasks.JacocoReport
 import org.springframework.boot.gradle.tasks.run.BootRun
 
 abstract class MigrationDriverTestClasspathArgumentProvider : CommandLineArgumentProvider {
@@ -264,6 +265,41 @@ tasks.named<Test>("integrationTest") {
     // Each fork runs a whole shard's suites in one JVM. The 512m default ran out on CI
     // (Validation run 48971346062), and two 1g forks fit the 16 GB hosted runner.
     maxHeapSize = "1g"
+}
+
+if (providers.gradleProperty("slowServiceCiPartitionModule").orNull == project.name) {
+    val partition = providers.gradleProperty("slowServiceCiPartition").get()
+    val integrationSelector = layout.buildDirectory.file(
+        "slow-service-ci-partition/${project.name}/partition-$partition/integrationTest.txt",
+    ).get().asFile
+    val isolatedClass = "net.firedevops.firemud.gamesession.repository." +
+        "CanonicalGameplayRegionTransferMixedInventoryIntegrationTest"
+    if (integrationSelector.isFile && isolatedClass in integrationSelector.readLines()) {
+        val ordinaryIntegration = tasks.named<Test>("integrationTest")
+        ordinaryIntegration.configure {
+            filter.excludeTestsMatching(isolatedClass)
+            filter.excludeTestsMatching("$isolatedClass${'$'}*")
+        }
+        val integrationSources = sourceSets["integrationTest"]
+        val isolatedIntegration = tasks.register<Test>("integrationTestIsolated") {
+            description = "Run the selected mixed-inventory suite without another test JVM."
+            group = "verification"
+            testClassesDirs = integrationSources.output.classesDirs
+            classpath = integrationSources.runtimeClasspath
+            javaLauncher.set(javaToolchains.launcherFor(java.toolchain))
+            useJUnitPlatform()
+            maxHeapSize = "1g"
+            maxParallelForks = 1
+            filter.includeTestsMatching(isolatedClass)
+            filter.includeTestsMatching("$isolatedClass${'$'}*")
+            mustRunAfter(tasks.named("test"), ordinaryIntegration, tasks.named("crossServiceTest"))
+        }
+        tasks.named("check") { dependsOn(isolatedIntegration) }
+        tasks.named<JacocoReport>("jacocoTestReport") {
+            dependsOn(isolatedIntegration)
+            executionData(isolatedIntegration.get())
+        }
+    }
 }
 
 val migrationDriverMainClass =

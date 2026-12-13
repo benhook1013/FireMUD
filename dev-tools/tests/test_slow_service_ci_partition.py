@@ -664,6 +664,56 @@ class SlowServiceCiPartitionTests(unittest.TestCase):
             ):
                 PARTITION.verify_artifact_reports(artifact_dir, runnable_manifest)
 
+    def test_game_session_isolated_class_keeps_exact_junit_and_jacoco_evidence(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            isolated = PARTITION.GAME_SESSION_ISOLATED_CLASS
+            ordinary = "example.OrdinaryIntegrationTest"
+            manifest = {
+                "module": "game-session-service",
+                "partition": 3,
+                "tasks": {
+                    "integrationTest": {
+                        "class_universe": [ordinary, isolated],
+                        "assignments": {ordinary: 3, isolated: 3},
+                        "selected_classes": [ordinary, isolated],
+                        "expected_test_classes": [ordinary, isolated],
+                    },
+                },
+            }
+
+            def write_report(task, classes):
+                path = root / "test-results" / task / "TEST-suite.xml"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                cases = "".join(f'<testcase classname="{name}" />' for name in classes)
+                path.write_text(f"<testsuite>{cases}</testsuite>", encoding="utf-8")
+
+            report = root / "reports/jacoco/test/jacocoTestReport.xml"
+            report.parent.mkdir(parents=True)
+            report.write_text("<report />", encoding="utf-8")
+            ordinary_exec = root / "jacoco/integrationTest.exec"
+            ordinary_exec.parent.mkdir()
+            ordinary_exec.write_bytes(b"ordinary-exec")
+            isolated_task = PARTITION.GAME_SESSION_ISOLATED_TASK
+            isolated_exec = root / "jacoco" / f"{isolated_task}.exec"
+            write_report("integrationTest", [ordinary])
+            with self.assertRaisesRegex(ValueError, "isolated JUnit"):
+                PARTITION.verify_artifact_reports(root, manifest)
+            write_report(isolated_task, [isolated])
+            with self.assertRaisesRegex(ValueError, "missing JaCoCo"):
+                PARTITION.verify_artifact_reports(root, manifest)
+            isolated_exec.write_bytes(b"isolated-exec")
+            self.assertCountEqual(
+                PARTITION.verify_artifact_reports(root, manifest), [ordinary_exec, isolated_exec],
+            )
+            write_report("integrationTest", [ordinary, isolated])
+            with self.assertRaisesRegex(ValueError, "also ran in ordinary integrationTest"):
+                PARTITION.verify_artifact_reports(root, manifest)
+            write_report("integrationTest", [ordinary])
+            manifest["tasks"]["integrationTest"]["selected_classes"] = [ordinary]
+            with self.assertRaisesRegex(ValueError, "Unexpected isolated"):
+                PARTITION.verify_artifact_reports(root, manifest)
+
     def test_partial_retry_uses_latest_outcomes_and_physical_execution_attempts(self):
         module = "account-service"
         provenance = make_provenance(module)

@@ -511,6 +511,11 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
         }
         assertThat(proof.executionState(selected)).isEqualTo("COMMITTED");
         String originalReceipts = proof.originalImage();
+        if (cohortSize > CanonicalGameplayRegionOwnerTransferRepository.PAGE_SIZE) {
+          // Give each one-shot dispatch its own budget before measuring paged verification.
+          // The small-cohort case still dispatches through advance within one deadline.
+          for (var item : captured) proof.fence(item);
+        }
 
         var observationLatency = Duration.ofMillis(5);
         var attestor =
