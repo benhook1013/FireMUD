@@ -388,9 +388,9 @@ def validate_gateway_container_first_party_result(
                 "Gateway container loopback handshake had an unexpected result: "
                 f"{field}={result.get(field, 'missing')}, expected {expected}"
             )
-    # HeaderTrustFilter(-4) short-circuits trusted session traffic without a
-    # proxy client IP; this later handshake class proves the observed loopback
-    # request continued as an untrusted peer.
+    # This public loopback request presents no TCP Proxy trust headers. The
+    # exact classified 403 proves the first-party request reached the held
+    # gameplay handshake handler, not merely an earlier rejection.
 
 
 def _assert_gateway_first_party_denial(
