@@ -553,12 +553,18 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
                       fixtureEvidence, originalGameSessionRequest, sourceReceipt, versionIdentity);
           var retainedPlan =
               RunOwnedWorldFixedPresetResources.plan(association, sourceReceipt, versionIdentity);
-          RunOwnedWorldFixedPresetResources.materialize(
+          if (!RunOwnedWorldFixedPresetResources.hasExactActivePreparationReplay(
               dsl,
-              fixtureEvidence,
               retainedPlan,
               association.worldInstanceId(),
-              association.worldPrivateKeys().gameInstanceId());
+              association.worldPrivateKeys().gameInstanceId())) {
+            RunOwnedWorldFixedPresetResources.materialize(
+                dsl,
+                fixtureEvidence,
+                retainedPlan,
+                association.worldInstanceId(),
+                association.worldPrivateKeys().gameInstanceId());
+          }
           return association;
         });
     WorldCanonicalInstanceAssociation committed =
@@ -566,11 +572,6 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
             .associationRepository()
             .readRunOwnedFixtureAssociation(fixtureEvidence, originalGameSessionRequest);
     requireSameFixtureAllocation(allocated, committed);
-    RunOwnedWorldFixedPresetResources.readCommitted(
-        dsl,
-        committed,
-        committed.runOwnedFixture().sourceIntakeReceipt(),
-        committed.versionIdentity());
     WorldInstance materialized =
         worldInstanceRepository
             .findById(committed.worldInstanceId())
@@ -578,6 +579,25 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
                 new IllegalStateException(
                     "RUN_OWNED_WORLD_INSTANCE_MISSING: committed fixture World row is missing"));
     var keys = committed.worldPrivateKeys();
+    boolean activeReplay = STATUS_ACTIVE.equals(materialized.getStatus());
+    if (activeReplay) {
+      var retainedPlan =
+          RunOwnedWorldFixedPresetResources.plan(
+              committed,
+              committed.runOwnedFixture().sourceIntakeReceipt(),
+              committed.versionIdentity());
+      boolean exact =
+          executeFixtureOwnerTransaction(() ->
+              RunOwnedWorldFixedPresetResources.hasExactActivePreparationReplay(
+                  dsl, retainedPlan, committed.worldInstanceId(), keys.gameInstanceId()));
+      if (!exact) throw fixtureEvidenceMismatch();
+    } else {
+      RunOwnedWorldFixedPresetResources.readCommitted(
+          dsl,
+          committed,
+          committed.runOwnedFixture().sourceIntakeReceipt(),
+          committed.versionIdentity());
+    }
     PreparedWorldInstanceRequest worldRequest =
         new PreparedWorldInstanceRequest(
             keys.tenantId(),
@@ -597,9 +617,9 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
         || !Objects.equals(materialized.getTenantId(), keys.tenantId())
         || !Objects.equals(materialized.getGameInstanceId(), keys.gameInstanceId())
         || !Objects.equals(materialized.getVersionId(), keys.versionId())
-        || !STATUS_PREPARING.equals(materialized.getStatus())
-        || !Long.valueOf(1L).equals(materialized.getLifecycleEpoch())
-        || !Long.valueOf(0L).equals(materialized.getRowVersion())
+        || (!activeReplay && !STATUS_PREPARING.equals(materialized.getStatus()))
+        || !Long.valueOf(activeReplay ? 2L : 1L).equals(materialized.getLifecycleEpoch())
+        || !Long.valueOf(activeReplay ? 1L : 0L).equals(materialized.getRowVersion())
         || !Long.valueOf(1L).equals(materialized.getRunOwnedFixturePreparingLifecycleEpoch())
         || !committed
             .runOwnedFixture()
@@ -614,7 +634,7 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
         || materialized.getTerminatedAt() != null) {
       throw fixtureEvidenceMismatch();
     }
-    prepareCounter.increment();
+    if (!activeReplay) prepareCounter.increment();
     return gameSessionSnapshot(originalGameSessionRequest, snapshot(materialized));
   }
 

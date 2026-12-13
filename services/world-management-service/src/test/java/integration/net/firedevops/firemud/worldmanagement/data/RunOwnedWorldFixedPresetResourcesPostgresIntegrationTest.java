@@ -840,7 +840,15 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
             service, evidence, controlledInstallation, 1L);
     assertThat(replay.status()).isEqualTo("ACTIVE");
     assertThat(replay.lifecycleEpoch()).isEqualTo(2L);
+
+    var prepareReplay = prepareWithInstallation(service, evidence);
+    assertThat(prepareReplay).isEqualTo(activated);
     assertThat(scalarLong("SELECT row_version FROM world_instance WHERE id = ?", id)).isEqualTo(1L);
+    assertThat(
+            scalarLong(
+                "SELECT count(*) FROM world_run_owned_fixture_activation WHERE world_instance_id = ?",
+                id))
+        .isEqualTo(1L);
     assertThatThrownBy(() ->
             RunOwnedWorldFixtureLifecycleTestFactory.activate(
                 service, evidence, controlledInstallation, 3L))
