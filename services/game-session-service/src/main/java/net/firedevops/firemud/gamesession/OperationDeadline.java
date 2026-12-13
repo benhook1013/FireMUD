@@ -183,14 +183,25 @@ public final class OperationDeadline {
   /** Converts a retained operation cutoff for an epoch-based protocol field. */
   public long toEpochCutoff(Clock wallClock) {
     long nowMillis = wallClock.millis();
-    long projected = Math.addExact(nowMillis, wholeRemainingMillis());
+    long remaining = cutoff.timeRemaining(TimeUnit.MILLISECONDS);
+    if (remaining <= 0) {
+      throw new EpochCutoffUnavailable("No whole millisecond remains in the operation");
+    }
+    long projected = Math.addExact(nowMillis, remaining);
     if (wallCutoff != null && wallCutoff.isBefore(Instant.ofEpochMilli(projected))) {
       projected = wallCutoff.toEpochMilli();
     }
     if (projected <= nowMillis) {
-      throw new IllegalStateException("No whole millisecond remains before the wall cutoff");
+      throw new EpochCutoffUnavailable("No whole millisecond remains before the wall cutoff");
     }
     return projected;
+  }
+
+  /** The current budget cannot express a future cutoff in an epoch-millisecond protocol field. */
+  public static final class EpochCutoffUnavailable extends IllegalStateException {
+    private EpochCutoffUnavailable(String message) {
+      super(message);
+    }
   }
 
   private long wholeRemainingMillis() {

@@ -316,14 +316,28 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
           List<CanonicalGameplayRegionOwnerTransferRepository.Item> page =
               repository.page(transfer, cursor);
           for (var item : page) {
-            var before = observe(item, budget);
-            var actual = owner.readTransferFence(item, budget.deadline());
-            var after = observe(item, budget);
-            repository.retainVerification(item, actual, before, after);
+            verifyRetainedFenceItem(item, budget, owner);
           }
           if (!repository.finishVerification(transfer)) throw held();
           return transfer;
         });
+  }
+
+  void verifyRetainedFenceItem(
+      CanonicalGameplayRegionOwnerTransferRepository.Item item,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
+      CanonicalGameplayOriginalNewCapacityExecutionOwner owner) {
+    var before = observe(item, budget);
+    var actual = owner.readTransferFence(item, budget.deadline());
+    CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation after;
+    try {
+      after = observe(item, budget);
+    } catch (CanonicalGameplayProtectedIncarnationReceiver.ObservationWindowExhausted exhausted) {
+      // Only read evidence exists for this item; don't retain it or advance the cursor.
+      // The caller may continue the existing page under a fresh admitted budget.
+      throw held();
+    }
+    repository.retainVerification(item, actual, before, after);
   }
 
   private UUID advanceFrozen(
