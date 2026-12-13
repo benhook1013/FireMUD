@@ -20,6 +20,7 @@ import net.firedevops.firemud.gamesession.repository.CanonicalGameInstanceLaunch
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerTestFixtures;
 import net.firedevops.firemud.gamesession.repository.CanonicalInitialAdmissionIntentRepository;
 import net.firedevops.firemud.gamesession.repository.CanonicalInitialAdmissionRepository;
+import net.firedevops.firemud.gamesession.repository.GameInstanceRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalAdmissionPointerRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalInstanceLaunchRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalInstanceLaunchRepository.FixtureCanonicalInstanceLaunch;
@@ -249,6 +250,54 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
     assertThat(targets.get(0).realmId()).isEqualTo(catalog.realmId());
     assertThat(targets.get(0).initialAdmissionRequestId()).isEqualTo(requestId);
     assertThat(targets.get(0).activeWorldEpoch()).isEqualTo(ACTIVE_EPOCH);
+  }
+
+  @Test
+  void refusesOrdinaryScriptPinWhileFixtureIsStartingWithoutChangingRowOrRecordingReceipt() {
+    Fixture f = fixture();
+    var launch = f.instanceLaunches.createVerifiedFixtureStartingLaunch(launchEvidence(source()));
+    var catalog = launch.catalog().snapshot();
+    var association =
+        f.launches
+            .readForInitialAdmission(
+                NAMESPACE, catalog.tenantId(), catalog.realmId(), launch.gameInstanceUuid())
+            .orElseThrow()
+            .association();
+    long tenantId = association.gameSessionTenantId();
+    long instanceId = launch.gameInstanceId();
+    String rowQuery =
+        "SELECT status, row_version, script_patch_version, script_pin_epoch "
+            + "FROM game_instances WHERE tenant_id = ? AND id = ?";
+    var before = f.dsl.fetchSingle(rowQuery, tenantId, instanceId).intoMap();
+    assertThat(before).containsEntry("status", "STARTING").containsEntry("row_version", 0L);
+
+    String requestId = "pin-during-fixture-start";
+    var refused =
+        new GameInstanceRepository(f.dsl)
+            .applyScriptPin(
+                tenantId,
+                instanceId,
+                "SET",
+                "fixture-script-patch",
+                requestId,
+                "fixture-test-operator",
+                "test ordinary script pin",
+                "EXPECT_UNPINNED",
+                null,
+                association.descriptor().versionId());
+    assertThat(refused.errorCode()).isEqualTo("SCRIPT_PIN_FIXTURE_STARTING");
+    assertThat(refused.controlPlaneRequestId()).isEqualTo(requestId);
+    assertThat(refused.resultingScriptPatchVersion()).isNull();
+    assertThat(refused.resultingScriptPinEpoch()).isNull();
+    assertThat(f.dsl.fetchSingle(rowQuery, tenantId, instanceId).intoMap()).isEqualTo(before);
+    assertThat(
+            f.dsl.fetchExists(
+                DSL.selectOne()
+                    .from(DSL.table(DSL.name("script_pin_operation")))
+                    .where(
+                        DSL.field(DSL.name("control_plane_request_id"), String.class)
+                            .eq(requestId))))
+        .isFalse();
   }
 
   private static boolean flag(Fixture f, java.util.function.Supplier<Boolean> owner) {
