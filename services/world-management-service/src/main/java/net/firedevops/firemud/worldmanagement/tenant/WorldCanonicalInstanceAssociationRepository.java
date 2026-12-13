@@ -1017,11 +1017,13 @@ public final class WorldCanonicalInstanceAssociationRepository {
                   preparingEpoch,
                   preparingEpoch + 1L)
               != null;
-      if (!retained
-          || lifecycleEpoch != preparingEpoch + 1L
-          || (expectedEpoch != preparingEpoch && expectedEpoch != lifecycleEpoch)) {
+      if (!retained || lifecycleEpoch != preparingEpoch + 1L) {
         throw new IllegalStateException(
             "LIFECYCLE_EPOCH_MISMATCH: fixture activation replay differs from the retained activation");
+      }
+      if (expectedEpoch != preparingEpoch && expectedEpoch != lifecycleEpoch) {
+        throw new FixtureActivationPreconditionException(
+            "Fixture activation replay requires the retained preparation or activation epoch");
       }
       return false;
     }
@@ -1029,8 +1031,8 @@ public final class WorldCanonicalInstanceAssociationRepository {
         || lifecycleEpoch != preparingEpoch
         || expectedEpoch != preparingEpoch
         || rowVersion != expectedRowVersion) {
-      throw new IllegalStateException(
-          "LIFECYCLE_EPOCH_MISMATCH: fixture activation requires the original PREPARING epoch");
+      throw new FixtureActivationPreconditionException(
+          "Fixture activation requires the original PREPARING epoch");
     }
     // Preparation and activation both fence this World row. Reuse the exact
     // owner readback while it is still PREPARING rather than trusting allocation.
@@ -1064,10 +1066,17 @@ public final class WorldCanonicalInstanceAssociationRepository {
             preparingEpoch,
             rowVersion);
     if (updated != 1) {
-      throw new IllegalStateException(
-          "LIFECYCLE_EPOCH_MISMATCH: fixture World row changed during activation");
+      throw new FixtureActivationPreconditionException(
+          "Fixture World row changed during activation");
     }
     return true;
+  }
+
+  /** The verified fixture's lifecycle preconditions do not match this activation attempt. */
+  public static final class FixtureActivationPreconditionException extends IllegalStateException {
+    private FixtureActivationPreconditionException(String message) {
+      super(message);
+    }
   }
 
   private static void requireFixtureAssociationMatches(
