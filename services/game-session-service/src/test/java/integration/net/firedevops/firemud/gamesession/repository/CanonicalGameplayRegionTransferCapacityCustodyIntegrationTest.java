@@ -2400,6 +2400,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       assertThat(captured).extracting(item -> item.ordinal()).containsExactly(0L, 1L);
       var survivingExecution = captured.getFirst().execution();
       var missingExecution = captured.getLast().execution();
+      byte[] missingKey = proof.physicalExecutionKey(missingExecution);
 
       var connectionDuringInstall = new AtomicReference<String>();
       var checkedAfterCommit = new AtomicBoolean();
@@ -2419,7 +2420,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                 connectionDuringInstall.set(
                     transferReadbackClientId(inspection.sync().clientList()));
                 // Keep ordinal zero so inspecting only the first marker cannot pass this proof.
-                proof.losePhysicalExecution(missingExecution);
+                assertThat(inspection.sync().del(missingKey)).isEqualTo(1L);
               } else if (connectionDuringInstall.get() != null
                   && sql.contains("t.state='COMPLETED'")
                   && checkedAfterCommit.compareAndSet(false, true)) {
@@ -3200,7 +3201,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
           coordinator.advanceWithSuccessorGrant(
               proof.scope, proof.prior, wall.get() + 5_000, null, budget -> budget.check());
       assertThat(id).isNotNull();
-      String before = proof.transferImage(id);
+      String retained = proof.itemImage(id);
       expireAfterLock.set(true);
       long deadline = wall.get() + 5_000;
       assertThatThrownBy(() -> proof.install(coordinator, id, deadline))
@@ -3208,7 +3209,8 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       assertThat(expireAfterLock).isFalse();
       assertThat(wall.get()).isLessThan(deadline);
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
-      assertThat(proof.transferImage(id)).isEqualTo(before);
+      assertThat(proof.transfers.readCurrent(id, 0).controlState()).isEqualTo("FROZEN");
+      assertThat(proof.itemImage(id)).isEqualTo(retained);
     }
   }
 

@@ -1,7 +1,7 @@
 {
   "scriptId": "game-session.original-new-final-admission.v1",
   "resourcePath": "redis/lua/game-session-original-new-final-admission.lua",
-  "sha256": "516f742ab297eb8a8dfc447c7712b07f854a7408717eec1ec3dbbb9e4de857dc",
+  "sha256": "0c1a79d16877c24ed676a3a2cf0721165252c8b62e45319c83487e821cd4d2db",
   "owner": "game-session-service",
   "principal": "gamesession_coord_app",
   "role": "COORDINATION",
