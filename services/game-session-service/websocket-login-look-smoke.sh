@@ -88,7 +88,7 @@ from smoke_common import (
     PlayEntitlementUnavailable,
     canonical_fixture_play_steps,
     gameplay_item_container_equipment_steps,
-    websocket_fail_closed_play_steps,
+    login_play_look_steps,
     run_websocket_smoke_session,
     verify_smoke_account,
     wait_for_account_schema,
@@ -160,12 +160,17 @@ elif fixture_mode:
         "check_hostname": True,
     }
 else:
-    steps = websocket_fail_closed_play_steps(
+    # Both wrappers require positive backend PLAY/LOOK. An entitlement refusal
+    # must reach the existing exit-86 classification, not count as admission.
+    steps = login_play_look_steps(
         login_email,
         password,
         world,
         worlds_expect,
         login_expect,
+        play_expect,
+        look_expect,
+        look_timeout=look_timeout_seconds,
     )
 if not fixture_mode:
     steps += [("LOGOUT", ["OK LOGOUT", "Logged out."], "LOGOUT")]
