@@ -213,8 +213,10 @@ ensure_compose_mtls_certs() {
       echo "Compose mTLS workload fixture contains an unexpected service directory." >&2
       return 1
     fi
+    local identity_recovery="Start a new claimed smoke run to generate a fresh certificate fixture."
     if [[ "$(openssl x509 -in "$workloads_dir/gateway/client.crt" -noout -ext subjectAltName)" != *"URI:spiffe://firemud/ns/dev/sa/spring-cloud-gateway"* ]]; then
       echo "Compose mTLS workload has the wrong SPIFFE identity: gateway" >&2
+      echo "$identity_recovery" >&2
       return 1
     fi
     for service in account-service game-session-service entity-management-service world-management-service game-design-service game-logic-service tcp-proxy-service; do
@@ -227,6 +229,7 @@ ensure_compose_mtls_certs() {
         if [[ "${#gds_uri_sans[@]}" -ne 1 \
           || "${gds_uri_sans[0]:-}" != URI:spiffe://firemud/ns/dev/sa/game-design-service ]]; then
           echo "Compose mTLS workload has the wrong SPIFFE identity: $service" >&2
+          echo "$identity_recovery" >&2
           return 1
         fi
         continue
@@ -236,6 +239,7 @@ ensure_compose_mtls_certs() {
           || ! migrate_legacy_world_management_leaf \
             "$requested_root" "$authority_dir" "$workloads_dir/$service"; then
           echo "Compose mTLS workload has the wrong SPIFFE identity: $service" >&2
+          echo "$identity_recovery" >&2
           return 1
         fi
       fi
