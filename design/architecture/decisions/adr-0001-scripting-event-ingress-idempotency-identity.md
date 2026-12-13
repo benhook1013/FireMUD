@@ -8,7 +8,7 @@ This ADR preserves historical ingress-idempotency context, not an independent cu
 
 ## Implementation Status
 
-The live `ScriptScheduleInstanceServiceImpl.TimerFiringCandidate.identity()` implementation remains narrower than the canonical scheduler preimage until the target and owner/plugin fields are carried. It currently uses resolved `playableStateScope` in the identity preimage and emits `eventSchemaVersion=v1`, `isDryRun=false`, and `triggerMode=TRIGGER_MODE_CATCH_UP`; authoritative `playableStateNamespaceId` identity and separate non-identity scope evidence are target-state. The current values remain explicit preimage inputs even while they are constant. It has no cross-producer golden-vector proof for the canonical preimage or its numeric formatting rules. See the [automation and scheduler runtime tracker](../../project-management/implementation-tracking/automation-and-scheduler-runtime.md#capability-status).
+The live timer candidate identity is narrower than the canonical scheduler preimage, and cross-producer golden-vector proof is absent. Status and proof: [Automation and scheduler runtime tracker](../../project-management/implementation-tracking/automation-and-scheduler-runtime.md).
 
 ## Context
 

@@ -384,10 +384,9 @@ public final class CanonicalPublishedPlayerRouteReadService {
 
     var matches =
         complete.policies().stream()
-            .filter(
-                evidence ->
-                    evidence.policy().worldSlug().equals(route.worldSlug())
-                        && evidence.policy().realmSlug().equals(route.realmSlug()))
+            .filter(evidence ->
+                evidence.policy().worldSlug().equals(route.worldSlug())
+                    && evidence.policy().realmSlug().equals(route.realmSlug()))
             .toList();
     if (matches.size() != 1) {
       throw new InvalidAuthorityException("Published policy set lacks the exact current selector");
@@ -412,6 +411,10 @@ public final class CanonicalPublishedPlayerRouteReadService {
       CanonicalRealmCatalogSnapshot catalog,
       CanonicalInitialAdmissionLaunchTarget launch) {
     CanonicalGameInstanceLaunchAssociation association = launch.association();
+    if (association.isRunOwnedFixture()) {
+      throw new InvalidAuthorityException(
+          "Run-owned fixture launch has no canonical publication evidence");
+    }
     var source = catalog.sourceIntakeReceipt().source();
     var descriptor = association.launchBindingEvidence().descriptor();
     var release = association.launchBindingEvidence().releaseAttestation();

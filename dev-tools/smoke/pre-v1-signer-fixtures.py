@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate pre-v1 Compose fixtures for Account's JWT signer lifecycle.
 
-Compose smoke only, under the pre-v1 gate waiver (ADR 0185). Writes, under OUTPUT_DIR:
+Compose smoke only; production signer custody and readiness are not qualified. Writes, under OUTPUT_DIR:
 
   kube/            TLS leaf, key and bearer token for dev-tools/smoke/pre-v1-kube-api-standin.py
   account-jwt-api/ Account's protected API binding (binding.json), serving CA pin and
@@ -23,7 +23,9 @@ import base64
 import hashlib
 import json
 import os
+import re
 import secrets
+import stat
 import subprocess
 import time
 import uuid
@@ -35,6 +37,19 @@ CLUSTER_ID = "compose-local"
 MATERIALIZER = "account-jwt-materializer"
 API_HOST = "pre-v1-kube-api"
 API_PORT = 6443
+ACCOUNT_MOUNTED_CA = "/etc/firemud/account-jwt-api/serving-ca.pem"
+
+# Exact output fields of this fixture and the corresponding Account digest inputs.
+API_BINDING_FIELDS = (
+    "version", "enabled", "configRevision", "environmentId", "clusterId", "apiServerUrl",
+    "tlsServerName", "servingCaPath", "servingCaSha256", "bearerTokenPath", "namespace",
+    "expectedClusterIncarnationUid", "expectedNamespaceUid", "expectedApiUsername",
+)
+MATERIALIZER_BINDING_VERSION = "account-jwt-signer-materializer-binding/v1"
+MATERIALIZER_DIGEST_FIELDS = (
+    "configRevision", "environmentId", "clusterId", "namespace", "expectedClusterIncarnationUid",
+    "expectedNamespaceUid", "expectedPeerUri", "peerSpkiSha256Pins",
+)
 
 
 def canonical_json(value):
@@ -44,6 +59,27 @@ def canonical_json(value):
 
 def sha256_hex(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def api_binding_digest(fields):
+    preimage = {name: fields.get(name) for name in API_BINDING_FIELDS}
+    if not all(isinstance(value, str) for value in preimage.values()):
+        raise ValueError("retained API binding fields are invalid")
+    return sha256_hex(canonical_json(preimage))
+
+
+def validate_api_binding_digest(binding):
+    if (not isinstance(binding, dict)
+            or set(binding) != set(API_BINDING_FIELDS) | {"bindingDigest"}
+            or binding["bindingDigest"] != api_binding_digest(binding)):
+        raise ValueError("retained API binding digest is invalid")
+
+
+def materializer_binding_digest(fields):
+    preimage = {"digestVersion": MATERIALIZER_BINDING_VERSION}
+    preimage.update((name, fields[name]) for name in MATERIALIZER_DIGEST_FIELDS)
+    preimage["peerSpkiSha256Pins"] = preimage["peerSpkiSha256Pins"].split(",")
+    return sha256_hex(canonical_json(preimage))
 
 
 def b64url_raw(data):
@@ -84,18 +120,259 @@ def spki_sha256(cert):
     return sha256_hex(spki)
 
 
+def validate_mounted_tls(out, authority_ca):
+    """Check the exact TLS files mounted by the retained local Compose fixture."""
+    api = out / "account-jwt-api"
+    binding = json.loads((api / "binding.json").read_text())
+    validate_api_binding_digest(binding)
+    validate_retained_api_identity(out, binding)
+    if binding["tlsServerName"] != API_HOST:
+        raise ValueError("retained API hostname mismatch")
+    mounted_ca = (api / "serving-ca.pem").read_bytes()
+    if (mounted_ca != authority_ca.read_bytes()
+            or binding["servingCaPath"] != ACCOUNT_MOUNTED_CA
+            or binding["servingCaSha256"] != sha256_hex(mounted_ca)
+            or (out / "materializer/ca.crt").read_bytes() != mounted_ca):
+        raise ValueError("retained mounted serving CA mismatch")
+    for name in ("kube", "materializer"):
+        cert, key = (out / name / filename for filename in ("tls.crt", "tls.key"))
+        public_der = subprocess.run(
+            ["openssl", "pkey", "-in", str(key), "-passin", "pass:", "-pubout", "-outform", "DER"],
+            check=True, stdin=subprocess.DEVNULL, capture_output=True,
+        ).stdout
+        leaf_pin = spki_sha256(cert)
+        if sha256_hex(public_der) != leaf_pin:
+            raise ValueError("retained TLS certificate and key mismatch")
+        if name == "materializer":
+            validate_materializer_pin(out / "materializer-binding/binding.properties", leaf_pin)
+
+
+def validate_retained_api_identity(out, binding):
+    """Check the shared fixture projections without exposing credential values."""
+    identity = json.loads((out / "identity.json").read_text())
+    for field in ("expectedNamespaceUid", "expectedClusterIncarnationUid"):
+        value = identity[field]
+        if not isinstance(value, str) or not value or value != binding[field]:
+            raise ValueError("retained API identity and Account binding disagree")
+    stand_in = read_bounded_fixture(out / "kube/token", 16 * 1024)
+    account = read_bounded_fixture(out / "api-token/token", 16 * 1024)
+    # Match AccountJwtJwksApiBinding's protected bearer syntax before comparing projections.
+    if not re.fullmatch(rb"[!-~]{1,16384}", account) or not secrets.compare_digest(stand_in, account):
+        raise ValueError("retained API token projections disagree")
+
+
+def read_bounded_fixture(path, limit):
+    with path.open("rb") as source:
+        value = source.read(limit + 1)
+    if not value or len(value) > limit:
+        raise ValueError("retained fixture file has invalid size")
+    return value
+
+
+def validate_login_keyring(path, header, *, request_digest, now_ms):
+    # Same records as the Account-owned mounted readers; never expose their contents.
+    lines = read_bounded_fixture(path, 16 * 1024).removesuffix(b"\n").split(b"\n")
+    invalid = "retained LOGIN keyring format or active window is invalid"
+    if lines[0] != header or not 2 <= len(lines) <= 10:
+        raise ValueError(invalid)
+    identifiers = set()
+    for index, line in enumerate(lines[1:]):
+        fields = line.split(b" ")
+        role = b"active" if index == 0 else (b"retained" if request_digest else b"retiring")
+        has_expiry = request_digest or index != 0
+        if len(fields) != (4 if has_expiry else 3) or fields[0] != role:
+            raise ValueError(invalid)
+        key_id, encoded = fields[1], fields[-1]
+        if (not re.fullmatch(rb"[A-Za-z0-9_-]{1,32}", key_id) or key_id in identifiers
+                or not re.fullmatch(rb"[A-Za-z0-9_-]{43}", encoded)):
+            raise ValueError(invalid)
+        identifiers.add(key_id)
+        if b64url_raw(base64.urlsafe_b64decode(encoded + b"=")).encode() != encoded:
+            raise ValueError(invalid)
+        if has_expiry:
+            expiry = fields[2]
+            if not re.fullmatch(rb"[1-9][0-9]{0,18}", expiry) or int(expiry) > 2**63 - 1:
+                raise ValueError(invalid)
+            if request_digest and index == 0 and int(expiry) <= now_ms:
+                raise ValueError(invalid)
+
+
+def validate_materializer_pin(binding_path, leaf_pin):
+    # The Compose generator writes one pin; rotation uses a fresh claimed run.
+    raw = read_bounded_fixture(binding_path, 16 * 1024).decode("utf-8")
+    fields = {}
+    for line in raw.removesuffix("\n").split("\n"):
+        name, sep, value = line.partition("=")
+        if not sep or not name or not value or name in fields:
+            raise ValueError("retained materializer binding fields are invalid")
+        fields[name] = value
+    if (set(fields) != set(MATERIALIZER_DIGEST_FIELDS) | {"enabled", "bindingDigest"}
+            or fields["enabled"] != "true"):
+        raise ValueError("retained materializer binding fields are invalid")
+    if fields["peerSpkiSha256Pins"] != leaf_pin:
+        raise ValueError("retained materializer certificate pin mismatch")
+    if fields["bindingDigest"] != materializer_binding_digest(fields):
+        raise ValueError("retained materializer binding digest is invalid")
+
+def validate_retained_fixtures(out, ca_dir, account_leaf, validator_leaf):
+    """Verify the frozen local Compose fixture without renewing it."""
+    inventory_path = out / "account-jwt-api/validator-inventory.json"
+    inventory = json.loads(inventory_path.read_text())
+    for validator_id, cert in (("account-service", account_leaf), ("game-session-service", validator_leaf)):
+        matches = [item for item in inventory["validators"] if item["validatorId"] == validator_id]
+        pin = spki_sha256(cert)
+        if len(matches) != 1 or [pod["leafSpkiSha256"] for pod in matches[0]["receiverPods"]] != [pin]:
+            raise ValueError("retained workload certificate pin mismatch")
+
+    # Validate the actual certificates and their time windows against the
+    # claimed Compose authority, not the file timestamps or identity marker.
+    ca = ca_dir / "ca.crt"
+    run("openssl", "verify", "-purpose", "sslserver", "-verify_hostname", API_HOST,
+        "-CAfile", str(ca), str(out / "kube/tls.crt"))
+    run("openssl", "verify", "-purpose", "sslclient", "-CAfile", str(ca),
+        str(out / "materializer/tls.crt"))
+    validate_mounted_tls(out, ca)
+    now_ms = time.time_ns() // 1_000_000
+    validate_login_keyring(
+        out / "keyrings/request-digest/keyring",
+        b"firemud-account-credential-request-digest-keyring-v1",
+        request_digest=True, now_ms=now_ms,
+    )
+    validate_login_keyring(
+        out / "keyrings/response-envelope/keyring",
+        b"firemud-account-response-envelope-keyring-v1",
+        request_digest=False, now_ms=now_ms,
+    )
+
+
+def create_output_directory(out, compose_bind_mounts):
+    # Keep the whole standalone tree private before writing the first credential.
+    # Compose can traverse a directly mounted child only under the runner's private parent.
+    parent = out.parent.resolve(strict=True)
+    if compose_bind_mounts:
+        info = parent.stat()
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError("Compose fixture output requires an owner-only mode-0700 parent")
+    out = parent / out.name
+    out.mkdir(mode=0o700)
+    if compose_bind_mounts:
+        out.chmod(0o755)
+    return out
+
+
+def create_world_inventory_directory(out, compose_bind_mounts):
+    world = out / "world-runtime-installation"
+    world.mkdir(mode=0o700)
+    if compose_bind_mounts:
+        # World mounts only this non-secret inventory directory read-only.
+        # Its service UID needs traversal even under an owner-private umask.
+        world.chmod(0o755)
+    return world
+
+
+def world_inventory_bytes():
+    """The frozen Compose-only inventory generated for this fixture."""
+    inventory = {
+        "schema": "firemud-runtime-installation-inventory/v1",
+        "artifactId": "8d6a7f0e-2f0c-4f5e-9a51-0c7d3c2e9b11",
+        "installationId": "1f3b9c4a-7e2d-4b8a-8f61-5d2e0a9c7b33",
+        "environment": "local-dev",
+        "generation": "pre-v1-compose-installation-v1",
+        "clusterUid": "compose",
+        "namespaceUid": "compose-dev",
+        "namespace": "dev",
+        "sourceCommit": "0" * 40,
+        "renderedManifestDigest": "sha256:" + sha256_hex(b"docker-compose.yml"),
+        "declarationsDigest": "sha256:" + sha256_hex(b"pre-v1-compose-declarations"),
+        "executor": {
+            "identity": "pre-v1-compose-fixtures/v1",
+            "versionDigest": "sha256:" + sha256_hex(b"pre-v1-signer-fixtures.py"),
+        },
+        "inputBindings": {
+            "migrations": [],
+            "configurations": [],
+            "mountedResources": [],
+            "secretContracts": [],
+            "externalBindings": [],
+        },
+        "members": [
+            {
+                "workloadApiVersion": "v1",
+                "workloadKind": "Pod",
+                "workloadNamespace": "dev",
+                "workloadName": "world-management-service",
+                "containerKind": "APPLICATION",
+                "containerName": "world-management-service",
+                "image": "firemud/world-management-service@sha256:" + sha256_hex(b"compose-world"),
+                "ownerId": "world-management-service",
+                "ownership": "RUNTIME_OWNER",
+                "catalogSources": [
+                    {
+                        "sourceId": "compose-world-sql",
+                        "contract": "firemud/world/catalog/v1",
+                        "epoch": "1",
+                        "digest": "sha256:" + sha256_hex(b"compose-world-sql"),
+                    }
+                ],
+                "families": [
+                    {
+                        "familyId": "compose-world-state",
+                        "catalogSourceId": "compose-world-sql",
+                        "replacementClass": "S3",
+                        "cleanupContract": {
+                            field: f"firemud/world/{field}/v1"
+                            for field in ("operation", "requestIdentity", "acknowledgement", "retention")
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    return json.dumps(inventory, separators=(",", ":")).encode("utf-8")
+
+
+def validate_retained_world_inventory(out):
+    world = out / "world-runtime-installation"
+    path = world / "inventory.json"
+    expected = world_inventory_bytes()
+    if not stat.S_ISDIR(world.lstat().st_mode):
+        raise ValueError("retained World inventory directory is invalid")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as value:
+        info = os.fstat(value.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o222
+                or info.st_mode & 0o444 != 0o444 or info.st_size != len(expected)
+                or value.read(len(expected) + 1) != expected):
+            raise ValueError("retained World inventory is not the generated read-only fixture")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output_dir", type=Path)
     parser.add_argument("compose_ca_dir", type=Path, help="directory holding ca.crt and ca.key")
     parser.add_argument("--validator-leaf", type=Path, required=True,
                         help="Game Session mTLS leaf certificate (receiver Pod pin)")
-    parser.add_argument("--validator-ip", required=True, help="fixed Game Session container IP")
+    parser.add_argument("--validator-ip", help="fixed Game Session container IP (required when generating)")
+
     parser.add_argument("--account-leaf", type=Path, required=True,
                         help="Account mTLS leaf certificate (Account validator Pod pin)")
+    parser.add_argument("--compose-bind-mounts", action="store_true",
+                        help="allow container traversal only below a private claimed run directory")
+    parser.add_argument("--check-retained", action="store_true", help="read-only check of an existing Compose fixture")
     args = parser.parse_args()
-    out = args.output_dir
-    out.mkdir(parents=True, exist_ok=True)
+    if args.check_retained:
+        try:
+            validate_retained_fixtures(args.output_dir, args.compose_ca_dir, args.account_leaf, args.validator_leaf)
+            validate_retained_world_inventory(args.output_dir)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+            parser.exit(1, "Retained pre-v1 signer fixture projections or World inventory are invalid; start a fresh claimed run.\n")
+        return
+    if args.validator_ip is None:
+        parser.error("--validator-ip is required when generating fixtures")
+    try:
+        out = create_output_directory(args.output_dir, args.compose_bind_mounts)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
 
     identity = {
         "environmentId": ENVIRONMENT_ID,
@@ -128,7 +405,7 @@ def main():
         "clusterId": CLUSTER_ID,
         "apiServerUrl": identity["apiServerUrl"],
         "tlsServerName": API_HOST,
-        "servingCaPath": "/etc/firemud/account-jwt-api/serving-ca.pem",
+        "servingCaPath": ACCOUNT_MOUNTED_CA,
         "servingCaSha256": sha256_hex(ca_bytes),
         "bearerTokenPath": "/var/run/secrets/firemud/account-jwt-api-token/token",
         "namespace": NAMESPACE,
@@ -136,15 +413,14 @@ def main():
         "expectedNamespaceUid": identity["expectedNamespaceUid"],
         "expectedApiUsername": identity["apiUsername"],
     }
-    api_binding["bindingDigest"] = sha256_hex(canonical_json(api_binding))
+    api_binding["bindingDigest"] = api_binding_digest(api_binding)
     (api / "binding.json").write_text(json.dumps(api_binding, indent=2) + "\n")
 
     materializer = out / "materializer"
     peer_uri = f"spiffe://firemud/ns/{NAMESPACE}/sa/{MATERIALIZER}"
     crt, _ = leaf(args.compose_ca_dir, materializer, MATERIALIZER, [f"URI:{peer_uri}"], client=True)
     (materializer / "ca.crt").write_bytes(ca_bytes)
-    trust = {
-        "digestVersion": "account-jwt-signer-materializer-binding/v1",
+    trust_file = {
         "configRevision": "pre-v1-compose-1",
         "environmentId": ENVIRONMENT_ID,
         "clusterId": CLUSTER_ID,
@@ -152,13 +428,10 @@ def main():
         "expectedClusterIncarnationUid": identity["expectedClusterIncarnationUid"],
         "expectedNamespaceUid": identity["expectedNamespaceUid"],
         "expectedPeerUri": peer_uri,
-        "peerSpkiSha256Pins": [spki_sha256(crt)],
+        "peerSpkiSha256Pins": spki_sha256(crt),
+        "enabled": "true",
     }
-    digest = sha256_hex(canonical_json(trust))
-    trust_file = {k: v for k, v in trust.items() if k != "digestVersion"}
-    trust_file["peerSpkiSha256Pins"] = ",".join(trust["peerSpkiSha256Pins"])
-    trust_file["enabled"] = "true"
-    trust_file["bindingDigest"] = digest
+    trust_file["bindingDigest"] = materializer_binding_digest(trust_file)
     binding_dir = out / "materializer-binding"
     binding_dir.mkdir(exist_ok=True)
     # AccountJwtSignerMaterializerTrustBinding reads one key=value field per line.
@@ -206,7 +479,7 @@ def main():
         "apiBindingDigest": api_binding["bindingDigest"],
         # Promotion needs the complete production matrix: Account itself validates every
         # production profile and Game Session the representative one. Readiness is
-        # self-attested under the waiver, so the Account Pod IP is a placeholder.
+        # self-attested in this fixture, so the Account Pod IP is a placeholder.
         "validators": [
             {
                 "validatorId": "account-service",
@@ -278,72 +551,14 @@ def main():
 
     # Pre-v1 waiver: the World runtime installation inventory the run-owned fixture freezes its
     # launch owners against (PreV1ComposeRuntimeInstallationSource reads it read-only).
-    world = out / "world-runtime-installation"
-    world.mkdir(parents=True, exist_ok=True)
-    world_inventory = {
-        "schema": "firemud-runtime-installation-inventory/v1",
-        "artifactId": "8d6a7f0e-2f0c-4f5e-9a51-0c7d3c2e9b11",
-        "installationId": "1f3b9c4a-7e2d-4b8a-8f61-5d2e0a9c7b33",
-        "environment": "local-dev",
-        "generation": "pre-v1-compose-installation-v1",
-        "clusterUid": "compose",
-        "namespaceUid": "compose-dev",
-        "namespace": "dev",
-        "sourceCommit": "0" * 40,
-        "renderedManifestDigest": "sha256:" + sha256_hex(b"docker-compose.yml"),
-        "declarationsDigest": "sha256:" + sha256_hex(b"pre-v1-compose-declarations"),
-        "executor": {
-            "identity": "pre-v1-compose-fixtures/v1",
-            "versionDigest": "sha256:" + sha256_hex(b"pre-v1-signer-fixtures.py"),
-        },
-        "inputBindings": {
-            "migrations": [],
-            "configurations": [],
-            "mountedResources": [],
-            "secretContracts": [],
-            "externalBindings": [],
-        },
-        "members": [
-            {
-                "workloadApiVersion": "v1",
-                "workloadKind": "Pod",
-                "workloadNamespace": "dev",
-                "workloadName": "world-management-service",
-                "containerKind": "APPLICATION",
-                "containerName": "world-management-service",
-                "image": "firemud/world-management-service@sha256:" + sha256_hex(b"compose-world"),
-                "ownerId": "world-management-service",
-                "ownership": "RUNTIME_OWNER",
-                "catalogSources": [
-                    {
-                        "sourceId": "compose-world-sql",
-                        "contract": "firemud/world/catalog/v1",
-                        "epoch": "1",
-                        "digest": "sha256:" + sha256_hex(b"compose-world-sql"),
-                    }
-                ],
-                "families": [
-                    {
-                        "familyId": "compose-world-state",
-                        "catalogSourceId": "compose-world-sql",
-                        "replacementClass": "S3",
-                        "cleanupContract": {
-                            field: f"firemud/world/{field}/v1"
-                            for field in ("operation", "requestIdentity", "acknowledgement", "retention")
-                        },
-                    }
-                ],
-            }
-        ],
-    }
+    world = create_world_inventory_directory(out, args.compose_bind_mounts)
     inventory_path = world / "inventory.json"
     if inventory_path.exists():
         inventory_path.unlink()
-    inventory_path.write_text(json.dumps(world_inventory, separators=(",", ":")))
+    inventory_path.write_bytes(world_inventory_bytes())
     os.chmod(inventory_path, 0o444)
 
     (out / "identity.json").write_text(json.dumps(identity, indent=2) + "\n")
-    os.chmod(out, 0o755)
 
 
 if __name__ == "__main__":

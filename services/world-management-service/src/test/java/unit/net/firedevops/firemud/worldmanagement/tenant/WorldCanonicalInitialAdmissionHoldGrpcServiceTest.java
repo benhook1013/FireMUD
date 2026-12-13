@@ -108,6 +108,36 @@ class WorldCanonicalInitialAdmissionHoldGrpcServiceTest {
   }
 
   @Test
+  void authenticatedFixtureAcquireUsesTheRetainedFixtureAssociation() {
+    var owner = mock(WorldCanonicalInitialAdmissionHoldOwner.class);
+    var associations = mock(WorldCanonicalInstanceAssociationRepository.class);
+    var fixture = mock(WorldCanonicalInstanceAssociation.class);
+    when(associations.readOwnerAssociation(GAME_INSTANCE)).thenReturn(Optional.of(fixture));
+    when(fixture.isRunOwnedFixture()).thenReturn(true);
+    var service =
+        WorldCanonicalInitialAdmissionHoldGrpcService.forRunOwnedFixture(
+            owner, associations, NAMESPACE);
+    Request hold = holdRequest(NAMESPACE);
+    var lifecycle = lifecycleRequest(hold, uuid("88888888-8888-4888-8888-888888888888"));
+    var identity = new HoldIdentity(hold, HOLD_ID, HOLD_FENCE);
+    when(owner.acquire(hold, lifecycle)).thenReturn(identity);
+    var request =
+        AcquireCanonicalInitialAdmissionHoldRequest.newBuilder()
+            .setCanonicalHoldRequestBytes(ByteString.copyFrom(hold.canonicalRequestBytes()))
+            .setCanonicalLifecycleReadRequestBytes(ByteString.copyFrom(lifecycle.canonicalBytes()))
+            .build();
+
+    var result = callAcquire(service, request, peer("game-session-service", NAMESPACE));
+
+    assertThat(result.error).isNull();
+    assertThat(result.completed).isTrue();
+    assertThat(result.value.getHoldIdentityBytes().toByteArray())
+        .isEqualTo(identity.canonicalBytes());
+    verify(associations).readOwnerAssociation(GAME_INSTANCE);
+    verify(owner).acquire(hold, lifecycle);
+  }
+
+  @Test
   void identityAbsenceAndStateReadsRemainObservationalNotSettlement() {
     var owner = mock(WorldCanonicalInitialAdmissionHoldOwner.class);
     var service = new WorldCanonicalInitialAdmissionHoldGrpcService(owner, NAMESPACE);

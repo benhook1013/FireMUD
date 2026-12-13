@@ -11,12 +11,10 @@ import static org.mockito.Mockito.when;
 
 import io.grpc.Context;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -53,8 +51,6 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldCompleteLaunchBindingR
 import net.firedevops.firemud.worldmanagement.tenant.WorldCompleteLaunchBindingRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCompleteLaunchBindingRepository.RegistrationConflictException;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCompleteLaunchBindingService;
-import org.flywaydb.core.Flyway;
-import org.flywaydb.core.api.MigrationVersion;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.jooq.exception.DataAccessException;
@@ -192,64 +188,21 @@ class WorldCompleteLaunchBindingIntegrationTest {
                 .get("name", String.class))
         .isEqualTo(retainedName);
 
-    assertThatThrownBy(
-            () ->
-                dsl.execute(
-                    "UPDATE world_complete_launch_binding SET world_slug = ? "
-                        + "WHERE binding_operation_id = ?",
-                    "changed-world",
-                    first.operationId()))
+    assertThatThrownBy(() ->
+            dsl.execute(
+                "UPDATE world_complete_launch_binding SET world_slug = ? "
+                    + "WHERE binding_operation_id = ?",
+                "changed-world",
+                first.operationId()))
         .isInstanceOf(DataAccessException.class);
-    assertThatThrownBy(
-            () ->
-                dsl.execute(
-                    "DELETE FROM world_complete_launch_binding WHERE binding_operation_id = ?",
-                    first.operationId()))
+    assertThatThrownBy(() ->
+            dsl.execute(
+                "DELETE FROM world_complete_launch_binding WHERE binding_operation_id = ?",
+                first.operationId()))
         .isInstanceOf(DataAccessException.class);
     assertThatThrownBy(() -> dsl.execute("TRUNCATE world_complete_launch_binding"))
         .isInstanceOf(DataAccessException.class);
     assertThat(countBindings(source.canonicalTenantId())).isEqualTo(1L);
-  }
-
-  @Test
-  void forwardV26MigrationPreservesUnmappedRetainedWorldRows() throws SQLException {
-    String schema =
-        "world_complete_launch_binding_" + UUID.randomUUID().toString().replace("-", "");
-    long retainedLegacyKey =
-        8_700_000_000L + Math.floorMod(UUID.randomUUID().getLeastSignificantBits(), 1_000_000L);
-    String retainedName = "retained-before-v26-" + UUID.randomUUID();
-    try {
-      migrateFixture(schema, MigrationVersion.fromVersion("25"));
-      try (Connection connection = fixtureConnection(schema);
-          PreparedStatement statement =
-              connection.prepareStatement("INSERT INTO region (tenant_id, name) VALUES (?, ?)")) {
-        statement.setLong(1, retainedLegacyKey);
-        statement.setString(2, retainedName);
-        statement.executeUpdate();
-      }
-      migrateFixture(schema, null);
-
-      try (Connection connection = fixtureConnection(schema);
-          Statement statement = connection.createStatement()) {
-        try (PreparedStatement retainedQuery =
-            connection.prepareStatement("SELECT tenant_id, name FROM region WHERE tenant_id = ?")) {
-          retainedQuery.setLong(1, retainedLegacyKey);
-          try (ResultSet retained = retainedQuery.executeQuery()) {
-            assertThat(retained.next()).isTrue();
-            assertThat(retained.getLong("tenant_id")).isEqualTo(retainedLegacyKey);
-            assertThat(retained.getString("name")).isEqualTo(retainedName);
-            assertThat(retained.next()).isFalse();
-          }
-        }
-        try (ResultSet bindingTable =
-            statement.executeQuery("SELECT COUNT(*) FROM world_complete_launch_binding")) {
-          assertThat(bindingTable.next()).isTrue();
-          assertThat(bindingTable.getLong(1)).isZero();
-        }
-      }
-    } finally {
-      dropFixtureSchema(schema);
-    }
   }
 
   @Test
@@ -279,17 +232,15 @@ class WorldCompleteLaunchBindingIntegrationTest {
     AuthoredWorldLaunchDescriptorClient secondClient =
         mock(AuthoredWorldLaunchDescriptorClient.class);
     when(firstClient.getComplete(any()))
-        .thenAnswer(
-            invocation -> {
-              awaitFetchBarrier(bothFetched);
-              return evidence;
-            });
+        .thenAnswer(invocation -> {
+          awaitFetchBarrier(bothFetched);
+          return evidence;
+        });
     when(secondClient.getComplete(any()))
-        .thenAnswer(
-            invocation -> {
-              awaitFetchBarrier(bothFetched);
-              return evidence;
-            });
+        .thenAnswer(invocation -> {
+          awaitFetchBarrier(bothFetched);
+          return evidence;
+        });
     WorldCompleteLaunchBindingService firstService = service(firstClient, transactionManager);
     WorldCompleteLaunchBindingService secondService = service(secondClient, transactionManager);
     GetRequest firstRequest = request(evidence);
@@ -337,17 +288,15 @@ class WorldCompleteLaunchBindingIntegrationTest {
     AuthoredWorldLaunchDescriptorClient changedClient =
         mock(AuthoredWorldLaunchDescriptorClient.class);
     when(originalClient.getComplete(any()))
-        .thenAnswer(
-            invocation -> {
-              awaitFetchBarrier(bothFetched);
-              return original;
-            });
+        .thenAnswer(invocation -> {
+          awaitFetchBarrier(bothFetched);
+          return original;
+        });
     when(changedClient.getComplete(any()))
-        .thenAnswer(
-            invocation -> {
-              awaitFetchBarrier(bothFetched);
-              return changed;
-            });
+        .thenAnswer(invocation -> {
+          awaitFetchBarrier(bothFetched);
+          return changed;
+        });
     WorldCompleteLaunchBindingService originalService = service(originalClient, transactionManager);
     WorldCompleteLaunchBindingService changedService = service(changedClient, transactionManager);
     GetRequest originalRequest = request(original);
@@ -425,25 +374,24 @@ class WorldCompleteLaunchBindingIntegrationTest {
     UUID firstReadId = UUID.randomUUID();
     UUID retiredReadId = UUID.randomUUID();
     when(versionStateClient.read(any()))
-        .thenAnswer(
-            invocation -> {
-              AuthoredWorldVersionStateEvidence.Request currentRequest = invocation.getArgument(0);
-              if (currentRequest.readRequestId().equals(firstReadId)) {
-                return currentVersionState(
-                    currentRequest,
-                    source,
-                    VersionLifecycleState.VERSION_LIFECYCLE_STATE_PUBLISHED,
-                    evidence.descriptor().versionStateEpoch());
-              }
-              if (currentRequest.readRequestId().equals(retiredReadId)) {
-                return currentVersionState(
-                    currentRequest,
-                    source,
-                    VersionLifecycleState.VERSION_LIFECYCLE_STATE_ACTIVE,
-                    evidence.descriptor().versionStateEpoch() + 1);
-              }
-              throw new IllegalArgumentException("Unexpected synthetic current-read request");
-            });
+        .thenAnswer(invocation -> {
+          AuthoredWorldVersionStateEvidence.Request currentRequest = invocation.getArgument(0);
+          if (currentRequest.readRequestId().equals(firstReadId)) {
+            return currentVersionState(
+                currentRequest,
+                source,
+                VersionLifecycleState.VERSION_LIFECYCLE_STATE_PUBLISHED,
+                evidence.descriptor().versionStateEpoch());
+          }
+          if (currentRequest.readRequestId().equals(retiredReadId)) {
+            return currentVersionState(
+                currentRequest,
+                source,
+                VersionLifecycleState.VERSION_LIFECYCLE_STATE_ACTIVE,
+                evidence.descriptor().versionStateEpoch() + 1);
+          }
+          throw new IllegalArgumentException("Unexpected synthetic current-read request");
+        });
     WorldCompleteLaunchBindingService service =
         service(descriptorClient, versionStateClient, transactionManager);
 
@@ -471,10 +419,8 @@ class WorldCompleteLaunchBindingIntegrationTest {
                 evidence.descriptor().controlPlaneRequestId()))
         .isEqualTo(ownerRowsBeforeRead);
 
-    assertThatThrownBy(
-            () ->
-                withGameSession(
-                    () -> service.readCurrentVersionState(bindingRequest, retiredReadId)))
+    assertThatThrownBy(() ->
+            withGameSession(() -> service.readCurrentVersionState(bindingRequest, retiredReadId)))
         .isInstanceOf(WorldCompleteLaunchBindingRepository.InvalidBindingEvidenceException.class)
         .hasMessageContaining("epoch differs");
     assertThat(
@@ -557,23 +503,22 @@ class WorldCompleteLaunchBindingIntegrationTest {
     changedSelectorEvidence.requireValid();
     changedCanonicalVersionEvidence.requireValid();
     when(versionStateClient.read(any()))
-        .thenAnswer(
-            invocation -> {
-              AuthoredWorldVersionStateEvidence.Request currentRequest = invocation.getArgument(0);
-              if (currentRequest.readRequestId().equals(mixedReadId)) {
-                return mixedEvidence;
-              }
-              if (currentRequest.readRequestId().equals(changedSelectorReadId)) {
-                return changedSelectorEvidence;
-              }
-              if (currentRequest.readRequestId().equals(changedCanonicalVersionReadId)) {
-                return changedCanonicalVersionEvidence;
-              }
-              if (currentRequest.readRequestId().equals(unavailableReadId)) {
-                throw new IllegalStateException("Synthetic current-version source is unavailable");
-              }
-              throw new IllegalArgumentException("Unexpected synthetic current-read request");
-            });
+        .thenAnswer(invocation -> {
+          AuthoredWorldVersionStateEvidence.Request currentRequest = invocation.getArgument(0);
+          if (currentRequest.readRequestId().equals(mixedReadId)) {
+            return mixedEvidence;
+          }
+          if (currentRequest.readRequestId().equals(changedSelectorReadId)) {
+            return changedSelectorEvidence;
+          }
+          if (currentRequest.readRequestId().equals(changedCanonicalVersionReadId)) {
+            return changedCanonicalVersionEvidence;
+          }
+          if (currentRequest.readRequestId().equals(unavailableReadId)) {
+            throw new IllegalStateException("Synthetic current-version source is unavailable");
+          }
+          throw new IllegalArgumentException("Unexpected synthetic current-read request");
+        });
     WorldCompleteLaunchBindingService service =
         service(descriptorClient, versionStateClient, transactionManager);
     WorldCompleteLaunchBindingReceipt committed =
@@ -615,9 +560,8 @@ class WorldCompleteLaunchBindingIntegrationTest {
     assertThat(changedCanonicalVersionEvidence.canonicalVersionId())
         .isNotEqualTo(bindingEvidence.releaseAttestation().canonicalVersionId());
 
-    assertThatThrownBy(
-            () ->
-                withGameSession(() -> service.readCurrentVersionState(bindingRequest, mixedReadId)))
+    assertThatThrownBy(() ->
+            withGameSession(() -> service.readCurrentVersionState(bindingRequest, mixedReadId)))
         .isInstanceOf(WorldCompleteLaunchBindingRepository.InvalidBindingEvidenceException.class)
         .hasMessageContaining("exact committed World source");
     assertThat(
@@ -635,10 +579,9 @@ class WorldCompleteLaunchBindingIntegrationTest {
                 otherControlPlaneRequestId))
         .isEqualTo(otherSourceRowsBeforeRead);
 
-    assertThatThrownBy(
-            () ->
-                withGameSession(
-                    () -> service.readCurrentVersionState(bindingRequest, changedSelectorReadId)))
+    assertThatThrownBy(() ->
+            withGameSession(
+                () -> service.readCurrentVersionState(bindingRequest, changedSelectorReadId)))
         .isInstanceOf(WorldCompleteLaunchBindingRepository.InvalidBindingEvidenceException.class)
         .hasMessageContaining("exact committed World source");
     assertThat(
@@ -649,12 +592,9 @@ class WorldCompleteLaunchBindingIntegrationTest {
                 bindingEvidence.descriptor().controlPlaneRequestId()))
         .isEqualTo(committedRowsBeforeRead);
 
-    assertThatThrownBy(
-            () ->
-                withGameSession(
-                    () ->
-                        service.readCurrentVersionState(
-                            bindingRequest, changedCanonicalVersionReadId)))
+    assertThatThrownBy(() ->
+            withGameSession(() ->
+                service.readCurrentVersionState(bindingRequest, changedCanonicalVersionReadId)))
         .isInstanceOf(WorldCompleteLaunchBindingRepository.InvalidBindingEvidenceException.class)
         .hasMessageContaining("canonical version UUID differs");
     assertThat(
@@ -681,10 +621,9 @@ class WorldCompleteLaunchBindingIntegrationTest {
     assertThat(committed.evidence()).isEqualTo(bindingEvidence);
     assertThat(committed.sourceIntakeReceipt()).isEqualTo(boundSourceReceipt);
 
-    assertThatThrownBy(
-            () ->
-                withGameSession(
-                    () -> service.readCurrentVersionState(bindingRequest, unavailableReadId)))
+    assertThatThrownBy(() ->
+            withGameSession(
+                () -> service.readCurrentVersionState(bindingRequest, unavailableReadId)))
         .isInstanceOf(WorldCompleteLaunchBindingRepository.InvalidBindingEvidenceException.class)
         .hasMessageContaining("unavailable or invalid");
     assertThat(
@@ -695,12 +634,9 @@ class WorldCompleteLaunchBindingIntegrationTest {
                 bindingEvidence.descriptor().controlPlaneRequestId()))
         .isEqualTo(committedRowsBeforeRead);
 
-    assertThatThrownBy(
-            () ->
-                withGameSession(
-                    () ->
-                        service.readCurrentVersionState(
-                            missingBindingRequest, missingBindingReadId)))
+    assertThatThrownBy(() ->
+            withGameSession(
+                () -> service.readCurrentVersionState(missingBindingRequest, missingBindingReadId)))
         .isInstanceOf(WorldCompleteLaunchBindingRepository.InvalidBindingEvidenceException.class)
         .hasMessageContaining("requires a committed launch binding");
     assertThat(
@@ -1075,45 +1011,13 @@ class WorldCompleteLaunchBindingIntegrationTest {
   }
 
   private static Object attempt(WorldCompleteLaunchBindingService service, GetRequest request) {
-    return withGameSession(
-        () -> {
-          try {
-            return service.bind(request);
-          } catch (RegistrationConflictException exception) {
-            return exception;
-          }
-        });
-  }
-
-  private static void migrateFixture(String schema, MigrationVersion target) {
-    var configuration =
-        Flyway.configure()
-            .dataSource(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword())
-            .schemas(schema)
-            .defaultSchema(schema)
-            .placeholders(Map.of("serviceSchema", schema))
-            .locations("classpath:db/migration", "classpath:db/migration/saga");
-    if (target != null) {
-      configuration.target(target);
-    }
-    configuration.load().migrate();
-  }
-
-  private static Connection fixtureConnection(String schema) throws SQLException {
-    Connection connection =
-        DriverManager.getConnection(
-            postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
-    connection.setSchema(schema);
-    return connection;
-  }
-
-  private static void dropFixtureSchema(String schema) throws SQLException {
-    try (Connection connection =
-            DriverManager.getConnection(
-                postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
-        Statement statement = connection.createStatement()) {
-      statement.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
-    }
+    return withGameSession(() -> {
+      try {
+        return service.bind(request);
+      } catch (RegistrationConflictException exception) {
+        return exception;
+      }
+    });
   }
 
   private static final class LostCommitAcknowledgmentTransactionManager

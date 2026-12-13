@@ -334,11 +334,14 @@ public final class CanonicalGameplayAdmissionDecisionReadGrpcService
                 route.canonicalTenantId(),
                 route.realmId(),
                 route.canonicalGameInstanceId())
-            .orElseThrow(
-                () ->
-                    new CanonicalPublishedPlayerRouteReadService.StaleAuthorityException(
-                        "Current launch source is absent"));
+            .orElseThrow(() ->
+                new CanonicalPublishedPlayerRouteReadService.StaleAuthorityException(
+                    "Current launch source is absent"));
     var association = launch.association();
+    if (association.isRunOwnedFixture()) {
+      throw new CanonicalPublishedPlayerRouteReadService.InvalidAuthorityException(
+          "Run-owned fixture launch has no canonical publication evidence");
+    }
     if (!workloadNamespace.equals(association.targetNamespace())
         || !route.canonicalTenantId().equals(association.canonicalTenantId())
         || !route.realmId().equals(launch.realmId())

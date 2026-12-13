@@ -2,7 +2,13 @@ package net.firedevops.firemud.gamesession.client;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Answers.RETURNS_SELF;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.when;
 
+import io.grpc.Context;
+import io.grpc.Deadline;
 import io.grpc.Server;
 import io.grpc.ServerInterceptors;
 import io.grpc.Status;
@@ -13,8 +19,11 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.security.cert.CertificateEncodingException;
 import java.util.List;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongConsumer;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
@@ -27,12 +36,16 @@ import net.firedevops.firemud.entitymanagement.v1.PlayerCreatedActorOrigin;
 import net.firedevops.firemud.entitymanagement.v1.PlayerCreatedActorRuntimeReferenceRequest;
 import net.firedevops.firemud.entitymanagement.v1.PlayerCreatedActorRuntimeReferenceResponse;
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentExpectedTarget;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.test.util.ReflectionTestUtils;
 
 /** Controlled loopback transport proof; it does not establish Entity SQL ownership or custody. */
 @Timeout(60)
@@ -61,17 +74,166 @@ class CanonicalPlayerCreatedRuntimeReferenceClientMtlsTest {
   }
 
   @Test
-  void authenticatedExactResponseProducesReferenceAndMatchesStableSharedWorldSelectors()
+  void expiredValidRequestIsRefusedBeforeSelectingAnUninitializedStub() throws Exception {
+    try (var client = client(new ServiceEndpointsProperties())) {
+      var expired = Deadline.after(-1, TimeUnit.MILLISECONDS);
+      assertThatThrownBy(() -> client.read(request(), expired))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode())
+                      .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+    }
+  }
+
+  @Test
+  void exactResponseIsRefusedWhenTheSelectedRpcDeadlineExpires() throws Exception {
+    var request = request();
+    var elapsed = new AtomicLong();
+    var ticker =
+        new Deadline.Ticker() {
+          @Override
+          public long nanoTime() {
+            return elapsed.get();
+          }
+        };
+    var original = Deadline.after(60, TimeUnit.SECONDS, ticker);
+    var effective = Deadline.after(20, TimeUnit.SECONDS, ticker);
+    var stub =
+        mock(
+            CanonicalPlayerCreatedRuntimeReferenceServiceGrpc
+                .CanonicalPlayerCreatedRuntimeReferenceServiceBlockingStub.class,
+            RETURNS_SELF);
+    when(stub.readPlayerCreatedActorRuntimeReference(request))
+        .thenAnswer(ignored -> {
+          elapsed.set(TimeUnit.SECONDS.toNanos(20));
+          return response(request);
+        });
+    try (var client = client(new ServiceEndpointsProperties());
+        var cap = mockStatic(OperationDeadline.class)) {
+      client.init();
+      ReflectionTestUtils.setField(client, "stub", stub);
+      cap.when(() -> OperationDeadline.capGrpcDeadline(original, 20, TimeUnit.SECONDS))
+          .thenReturn(effective);
+      assertThatThrownBy(() -> client.read(request, original))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode())
+                      .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+      assertThat(original.isExpired()).isFalse();
+      assertThat(effective.isExpired()).isTrue();
+    }
+  }
+
+  @Test
+  void syntheticAmbientDeadlineIsRefusedAndSystemAmbientDeadlineBoundsRealTransport()
       throws Exception {
     var request = request();
     var response = response(request);
     var invocations = new AtomicInteger();
-    var service = service(invocations, response);
+    var receivedBudgetMillis = new AtomicLong();
+    var service = service(invocations, response, receivedBudgetMillis::set);
+    var server = server("entity-server", service);
+    var syntheticTicker =
+        new Deadline.Ticker() {
+          @Override
+          public long nanoTime() {
+            return 0;
+          }
+        };
+    try (var client = client(endpoints(server));
+        var scheduler = Executors.newSingleThreadScheduledExecutor()) {
+      client.init();
+      try (var caller =
+          Context.current()
+              .withDeadline(Deadline.after(5, TimeUnit.SECONDS, syntheticTicker), scheduler)) {
+        assertThatThrownBy(() -> caller.call(() -> client.read(request)))
+            .isInstanceOfSatisfying(
+                StatusRuntimeException.class,
+                failure ->
+                    assertThat(failure.getStatus().getCode())
+                        .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+      }
+      assertThat(invocations).hasValue(0);
+      try (var caller = Context.current().withDeadlineAfter(5, TimeUnit.SECONDS, scheduler)) {
+        var operation = Deadline.after(10, TimeUnit.SECONDS);
+        assertThat(caller.call(() -> client.read(request, operation)).canonicalEvidenceBytes())
+            .containsExactly(response.toByteArray());
+      }
+      assertThat(receivedBudgetMillis.get()).isPositive().isLessThanOrEqualTo(5_000);
+      assertThat(invocations).hasValue(1);
+    } finally {
+      stop(server);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void customCallerTickerBoundsTransportAndIsCheckedAfterAnExactReply(boolean expireAfterReply)
+      throws Exception {
+    var request = request();
+    var response = response(request);
+    var elapsed = new AtomicLong();
+    var ticker =
+        new Deadline.Ticker() {
+          @Override
+          public long nanoTime() {
+            return elapsed.get();
+          }
+        };
+    var budgetMillis = 5_000L;
+    var invocations = new AtomicInteger();
+    var receivedBudgetMillis = new AtomicLong();
+    var service =
+        service(
+            invocations,
+            response,
+            receivedBudgetMillis::set,
+            () -> {
+              if (expireAfterReply) elapsed.set(TimeUnit.MILLISECONDS.toNanos(budgetMillis + 1));
+            });
+    Server server = server("entity-server", service);
+    try (var client = client(endpoints(server))) {
+      client.init();
+      var deadline = Deadline.after(budgetMillis, TimeUnit.MILLISECONDS, ticker);
+      if (expireAfterReply) {
+        assertThatThrownBy(() -> client.read(request, deadline))
+            .isInstanceOfSatisfying(
+                StatusRuntimeException.class,
+                failure ->
+                    assertThat(failure.getStatus().getCode())
+                        .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+      } else {
+        assertThat(client.read(request, deadline).canonicalEvidenceBytes())
+            .containsExactly(response.toByteArray());
+      }
+      assertThat(receivedBudgetMillis.get()).isPositive().isLessThanOrEqualTo(budgetMillis);
+      assertThat(invocations).hasValue(1);
+    } finally {
+      stop(server);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = {0, 5_000, 60_000})
+  void authenticatedExactResponseProducesReferenceAndMatchesStableSharedWorldSelectors(
+      long callerBudgetMillis) throws Exception {
+    var request = request();
+    var response = response(request);
+    var invocations = new AtomicInteger();
+    var receivedBudgetMillis = new AtomicLong();
+    var service = service(invocations, response, receivedBudgetMillis::set);
     Server server = server("entity-server", service);
     var endpoints = endpoints(server);
     try (var client = client(endpoints)) {
       client.init();
-      var reference = client.read(request);
+      var reference =
+          callerBudgetMillis == 0
+              ? client.read(request)
+              : client.read(request, Deadline.after(callerBudgetMillis, TimeUnit.MILLISECONDS));
+      long expectedLimit = callerBudgetMillis == 0 ? 20_000 : Math.min(20_000, callerBudgetMillis);
+      assertThat(receivedBudgetMillis.get()).isPositive().isLessThanOrEqualTo(expectedLimit);
       assertThat(reference.workloadNamespace()).isEqualTo(NAMESPACE);
       assertThat(reference.runtimeEntityId().tenantId().toString())
           .isEqualTo(request.getTenantUuid());
@@ -172,6 +334,25 @@ class CanonicalPlayerCreatedRuntimeReferenceClientMtlsTest {
   private static CanonicalPlayerCreatedRuntimeReferenceServiceGrpc
           .CanonicalPlayerCreatedRuntimeReferenceServiceImplBase
       service(AtomicInteger invocations, PlayerCreatedActorRuntimeReferenceResponse response) {
+    return service(invocations, response, ignored -> {});
+  }
+
+  private static CanonicalPlayerCreatedRuntimeReferenceServiceGrpc
+          .CanonicalPlayerCreatedRuntimeReferenceServiceImplBase
+      service(
+          AtomicInteger invocations,
+          PlayerCreatedActorRuntimeReferenceResponse response,
+          LongConsumer observeBudgetMillis) {
+    return service(invocations, response, observeBudgetMillis, () -> {});
+  }
+
+  private static CanonicalPlayerCreatedRuntimeReferenceServiceGrpc
+          .CanonicalPlayerCreatedRuntimeReferenceServiceImplBase
+      service(
+          AtomicInteger invocations,
+          PlayerCreatedActorRuntimeReferenceResponse response,
+          LongConsumer observeBudgetMillis,
+          Runnable afterReplyMessage) {
     return new CanonicalPlayerCreatedRuntimeReferenceServiceGrpc
         .CanonicalPlayerCreatedRuntimeReferenceServiceImplBase() {
       @Override
@@ -184,7 +365,10 @@ class CanonicalPlayerCreatedRuntimeReferenceClientMtlsTest {
           observer.onError(Status.PERMISSION_DENIED.asRuntimeException());
           return;
         }
+        observeBudgetMillis.accept(
+            Context.current().getDeadline().timeRemaining(TimeUnit.MILLISECONDS));
         observer.onNext(response);
+        afterReplyMessage.run();
         observer.onCompleted();
       }
     };

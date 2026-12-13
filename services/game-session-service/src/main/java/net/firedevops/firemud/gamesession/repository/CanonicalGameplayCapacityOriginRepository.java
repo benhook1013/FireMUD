@@ -1,8 +1,11 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import java.time.Clock;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.UUID;
+import net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation;
 import net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import org.jooq.DSLContext;
@@ -20,64 +23,62 @@ final class CanonicalGameplayCapacityOriginRepository {
 
   /** Persist before Account RPC. A replay cannot replace the selected origin or gain dispatch. */
   Preparation prepare(CanonicalGameplayCapacityOrigin origin) {
-    return sql.transactionResult(
-        configuration -> {
-          var tx = DSL.using(configuration);
-          lockCurrent(tx, origin, origin.selectedOwnerId(), origin.selectedOwnerFence());
-          refuseFrozen(tx, origin);
-          Record old = find(tx, origin, true);
-          if (old != null) return new Preparation(exact(old, origin), false);
-          if (tx.fetchExists(
-              DSL.selectOne()
-                  .from("game_session_original_new_capacity_execution")
-                  .where(
-                      DSL.field("admission_attempt_id").eq(origin.request().admissionAttemptId()))
-                  .or(DSL.field("transition_id").eq(origin.transitionId())))) throw unavailable();
-          var candidate = origin.candidate();
-          Record transition =
-              tx.fetchOne(
-                  "SELECT status,original_new_candidate_bytes FROM game_session_canonical_binding_transition WHERE transition_id=? FOR UPDATE",
-                  origin.transitionId());
-          if (transition == null
-              || !"PROVISIONAL".equals(transition.get("status", String.class))
-              || !Arrays.equals(
-                  candidate.canonicalBytes(),
-                  transition.get("original_new_candidate_bytes", byte[].class))) {
-            throw unavailable();
-          }
-          var binding = candidate.bindingIdentity();
-          var policy =
-              net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation
-                  .preAccount(origin.request());
-          int inserted =
-              tx.execute(
-                  "INSERT INTO "
-                      + TABLE
-                      + " (tenant_id,request_id,admission_id,admission_attempt_id,capacity_rearm_fence,transition_id,game_instance_id,region_id,mutation_digest,canonical_request,canonical_candidate,canonical_origin,origin_digest,candidate_digest,tenant_gameplay_tag,selected_owner_id,selected_owner_fence,custody_owner_id,custody_owner_fence,recovery_deadline,recovery_max_observations,state) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?::timestamptz,?,'OPEN')",
-                  origin.request().identity().tenantId(),
-                  origin.request().identity().requestId(),
-                  origin.request().identity().admissionId(),
-                  origin.request().admissionAttemptId(),
-                  origin.request().capacityRearmFence(),
-                  origin.transitionId(),
-                  binding.gameInstanceId(),
-                  binding.regionId(),
-                  origin.request().mutationDigest(),
-                  CapacityAdmissionDigest.preimage(origin.request()),
-                  candidate.canonicalBytes(),
-                  origin.canonicalBytes(),
-                  origin.digest(),
-                  origin.candidateDigest(),
-                  origin.tenantGameplayTag(),
-                  origin.selectedOwnerId(),
-                  origin.selectedOwnerFence(),
-                  origin.selectedOwnerId(),
-                  origin.selectedOwnerFence(),
-                  policy.deadline().toString(),
-                  policy.maxObservations());
-          if (inserted != 1) throw unavailable();
-          return new Preparation(exact(find(tx, origin, true), origin), true);
-        });
+    return sql.transactionResult(configuration -> {
+      var tx = DSL.using(configuration);
+      lockCurrent(tx, origin, origin.selectedOwnerId(), origin.selectedOwnerFence());
+      refuseFrozen(tx, origin);
+      Record old = find(tx, origin, true);
+      if (old != null) return new Preparation(exact(old, origin), false);
+      if (tx.fetchExists(
+          DSL.selectOne()
+              .from("game_session_original_new_capacity_execution")
+              .where(DSL.field("admission_attempt_id").eq(origin.request().admissionAttemptId()))
+              .or(DSL.field("transition_id").eq(origin.transitionId())))) throw unavailable();
+      var candidate = origin.candidate();
+      Record transition =
+          tx.fetchOne(
+              "SELECT status,original_new_candidate_bytes FROM game_session_canonical_binding_transition WHERE transition_id=? FOR UPDATE",
+              origin.transitionId());
+      if (transition == null
+          || !"PROVISIONAL".equals(transition.get("status", String.class))
+          || !Arrays.equals(
+              candidate.canonicalBytes(),
+              transition.get("original_new_candidate_bytes", byte[].class))) {
+        throw unavailable();
+      }
+      var binding = candidate.bindingIdentity();
+      var policy =
+          net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation
+              .preAccount(origin.request());
+      int inserted =
+          tx.execute(
+              "INSERT INTO "
+                  + TABLE
+                  + " (tenant_id,request_id,admission_id,admission_attempt_id,capacity_rearm_fence,transition_id,game_instance_id,region_id,mutation_digest,canonical_request,canonical_candidate,canonical_origin,origin_digest,candidate_digest,tenant_gameplay_tag,selected_owner_id,selected_owner_fence,custody_owner_id,custody_owner_fence,recovery_deadline,recovery_max_observations,state) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?::timestamptz,?,'OPEN')",
+              origin.request().identity().tenantId(),
+              origin.request().identity().requestId(),
+              origin.request().identity().admissionId(),
+              origin.request().admissionAttemptId(),
+              origin.request().capacityRearmFence(),
+              origin.transitionId(),
+              binding.gameInstanceId(),
+              binding.regionId(),
+              origin.request().mutationDigest(),
+              CapacityAdmissionDigest.preimage(origin.request()),
+              candidate.canonicalBytes(),
+              origin.canonicalBytes(),
+              origin.digest(),
+              origin.candidateDigest(),
+              origin.tenantGameplayTag(),
+              origin.selectedOwnerId(),
+              origin.selectedOwnerFence(),
+              origin.selectedOwnerId(),
+              origin.selectedOwnerFence(),
+              policy.deadline().toString(),
+              policy.maxObservations());
+      if (inserted != 1) throw unavailable();
+      return new Preparation(exact(find(tx, origin, true), origin), true);
+    });
   }
 
   CanonicalGameplayCapacityOrigin readOrigin(
@@ -104,6 +105,19 @@ final class CanonicalGameplayCapacityOriginRepository {
 
   Retained read(CanonicalGameplayCapacityOrigin origin) {
     return exact(find(sql, origin, false), origin);
+  }
+
+  /** Records the inserter's exact first physical marker before any Account RPC can see it. */
+  void recordPhysicalMarker(CanonicalGameplayCapacityOrigin origin) {
+    int updated =
+        sql.execute(
+            "UPDATE "
+                + TABLE
+                + " SET physical_marker_installed=true WHERE admission_attempt_id=?"
+                + " AND origin_digest=? AND state='OPEN'",
+            origin.request().admissionAttemptId(),
+            origin.digest());
+    if (updated != 1) throw unavailable();
   }
 
   static void requireNoRetainedOrigin(DSLContext admittedSql, UUID admissionAttemptId) {
@@ -203,54 +217,61 @@ final class CanonicalGameplayCapacityOriginRepository {
   net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation.Permit
       admitObservation(
           CanonicalGameplayCapacityOrigin origin,
-          java.time.Instant now,
-          java.time.Instant callerDeadline) {
+          Clock clock,
+          Instant startedAt,
+          Instant callerDeadline,
+          DSLContext admissionSql,
+          java.util.function.Consumer<Instant> retainCommitCutoff) {
+    // The lock wait consumes the original observation window rather than renewing it.
+    var observationCutoff =
+        startedAt.plusSeconds(AccountCapacityOriginContinuation.OBSERVATION_SECONDS);
+    var cutoff = callerDeadline.isBefore(observationCutoff) ? callerDeadline : observationCutoff;
     var current = read(origin);
-    return sql.transactionResult(
-        configuration -> {
-          var tx = DSL.using(configuration);
-          lockCurrent(tx, origin, current.ownerId(), current.ownerFence());
-          refuseFrozen(tx, origin);
-          Record row = find(tx, origin, true);
-          var retained = exact(row, origin);
-          if (!retained.ownerId().equals(current.ownerId())
-              || retained.ownerFence() != current.ownerFence()) throw unavailable();
-          var lastDeadline = row.get("last_observation_deadline", java.time.OffsetDateTime.class);
-          Long issuingFence = row.get("last_observation_custody_fence", Long.class);
-          // Keep the live permit until expiry unless custody has advanced past its issuing fence.
-          if (lastDeadline != null
-              && now.isBefore(lastDeadline.toInstant())
-              && (issuingFence == null || issuingFence >= retained.ownerFence()))
-            throw unavailable();
-          var policy =
-              new net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation
-                  .Policy(
-                  row.get("recovery_deadline", java.time.OffsetDateTime.class).toInstant(),
-                  row.get("recovery_max_observations", Integer.class));
-          int consumed = row.get("recovery_observations", Integer.class);
-          var admission =
-              net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation
-                  .admit(policy, consumed, now, callerDeadline)
-                  .orElseThrow(CanonicalGameplayCapacityOriginRepository::unavailable);
-          if (tx.execute(
-                  "UPDATE "
-                      + TABLE
-                      + " SET recovery_observations=?,last_observation_deadline=?::timestamptz,last_observation_custody_fence=? WHERE admission_attempt_id=? AND recovery_observations=?",
-                  admission.ordinal(),
-                  admission.deadline().toString(),
-                  retained.ownerFence(),
-                  origin.request().admissionAttemptId(),
-                  consumed)
-              != 1) throw unavailable();
-          return new net.firedevops.firemud.common.account.capacity
-              .AccountCapacityOriginContinuation.Permit(
-              origin.request().mutationDigest(),
-              origin.digest(),
-              retained.ownerId(),
-              retained.ownerFence(),
+    return admissionSql.transactionResult(configuration -> {
+      var tx = DSL.using(configuration);
+      lockCurrent(tx, origin, current.ownerId(), current.ownerFence());
+      refuseFrozen(tx, origin);
+      Record row = find(tx, origin, true);
+      var retained = exact(row, origin);
+      if (!retained.ownerId().equals(current.ownerId())
+          || retained.ownerFence() != current.ownerFence()) throw unavailable();
+      var policy =
+          new net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation
+              .Policy(
+              row.get("recovery_deadline", java.time.OffsetDateTime.class).toInstant(),
+              row.get("recovery_max_observations", Integer.class));
+      int consumed = row.get("recovery_observations", Integer.class);
+      var now = clock.instant();
+      if (now.isBefore(startedAt)) now = startedAt;
+      var lastDeadline = row.get("last_observation_deadline", java.time.OffsetDateTime.class);
+      Long issuingFence = row.get("last_observation_custody_fence", Long.class);
+      // Keep the live permit until expiry unless custody has advanced past its issuing fence.
+      if (lastDeadline != null
+          && now.isBefore(lastDeadline.toInstant())
+          && (issuingFence == null || issuingFence >= retained.ownerFence())) throw unavailable();
+      var admission =
+          AccountCapacityOriginContinuation.admit(policy, consumed, now, cutoff)
+              .orElseThrow(CanonicalGameplayCapacityOriginRepository::unavailable);
+      if (tx.execute(
+              "UPDATE "
+                  + TABLE
+                  + " SET recovery_observations=?,last_observation_deadline=?::timestamptz,last_observation_custody_fence=? WHERE admission_attempt_id=? AND recovery_observations=?",
               admission.ordinal(),
-              admission.deadline());
-        });
+              admission.deadline().toString(),
+              retained.ownerFence(),
+              origin.request().admissionAttemptId(),
+              consumed)
+          != 1) throw unavailable();
+      retainCommitCutoff.accept(admission.deadline());
+      return new net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation
+          .Permit(
+          origin.request().mutationDigest(),
+          origin.digest(),
+          retained.ownerId(),
+          retained.ownerFence(),
+          admission.ordinal(),
+          admission.deadline());
+    });
   }
 
   static boolean requireObservationInTransaction(
@@ -317,6 +338,19 @@ final class CanonicalGameplayCapacityOriginRepository {
     if (runtime == null
         || !owner.equals(runtime.get("owner_instance_id", String.class))
         || fence != runtime.get("executor_fence", Long.class)) throw unavailable();
+  }
+
+  /**
+   * Proves, inside the caller's write transaction, that the retained custody still names the
+   * current unfrozen region owner. Locks in the same order as every other origin custody write.
+   */
+  static void requireCurrentCustody(
+      DSLContext tx, CanonicalGameplayCapacityOrigin origin, Retained custody) {
+    lockCurrent(tx, origin, custody.ownerId(), custody.ownerFence());
+    refuseFrozen(tx, origin);
+    Retained current = exact(find(tx, origin, false), origin);
+    if (!custody.ownerId().equals(current.ownerId())
+        || custody.ownerFence() != current.ownerFence()) throw unavailable();
   }
 
   private static void refuseFrozen(DSLContext tx, CanonicalGameplayCapacityOrigin origin) {

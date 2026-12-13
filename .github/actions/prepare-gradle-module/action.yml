@@ -1,0 +1,41 @@
+name: Prepare Gradle module validation
+description: Configure the pinned toolchain and dependency cache for one runner.
+inputs:
+  java-version:
+    description: Compiler and test toolchain version.
+    required: true
+  python-requirements:
+    description: Use the yaml Python dependencies when the module requires them.
+    required: false
+    default: none
+runs:
+  using: composite
+  steps:
+    - name: Set up Python for Gradle recovery and coverage verification
+      if: ${{ inputs.python-requirements != 'yaml' }}
+      uses: ./.github/actions/setup-python
+      with:
+        requirements: none
+
+    - name: Set up Python for installation inventory composition
+      if: ${{ inputs.python-requirements == 'yaml' }}
+      uses: ./.github/actions/setup-python
+      with:
+        requirements: yaml
+
+    - name: ⚙️ Set Up Java
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+      with:
+        distribution: 'temurin'
+        java-version: ${{ inputs.java-version }}
+
+    - name: Restore Gradle dependencies
+      uses: ./.github/actions/gradle-dependency-cache
+
+    - name: ⚙️ Set Up Gradle
+      uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+      with:
+        cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/develop' }}
+        build-scan-publish: true
+        build-scan-terms-of-use-url: 'https://gradle.com/help/legal-terms-of-use'
+        build-scan-terms-of-use-agree: 'yes'

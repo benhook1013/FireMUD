@@ -10,16 +10,16 @@ RUN_OWNED_COMPOSE_HELPER="$ROOT_DIR/dev-tools/smoke/run-owned-compose.sh"
 # The shared Smoke Compose stack consumes only the trusted, immutable MinIO
 # images. The PR-local workflow supplies its separately built images through
 # docker-compose.pr-local-minio.override.yml.
-grep -Fq 'image: ghcr.io/benhook1013/minio-server@sha256:a091800eb1c700ea662634c9ad5d9e4cf6980a1f61027a9b80aef0163e66c22a' "$ROOT_DIR/docker/docker-compose.yml"
+grep -Fq 'image: ghcr.io/benhook1013/minio-server@sha256:94ece65e582c8410b62f04d956119da50ce423f23c8c02a76ff3a342b5cd5485' "$ROOT_DIR/docker/docker-compose.yml"
 grep -Fq 'image: ghcr.io/benhook1013/minio-client@sha256:28c57b6c6564fa6b39bb99a68cd61b3494a730b08938c9d97be14c2b6c9f1dcf' "$ROOT_DIR/docker/docker-compose.yml"
-grep -Fq 'image: ghcr.io/benhook1013/minio-server@sha256:a091800eb1c700ea662634c9ad5d9e4cf6980a1f61027a9b80aef0163e66c22a' "$ROOT_DIR/k8s/helm/firemud/values-hosted-shared.example.yaml"
-grep -Fq '"ghcr.io/benhook1013/minio-server@sha256:a091800eb1c700ea662634c9ad5d9e4cf6980a1f61027a9b80aef0163e66c22a"' "$ROOT_DIR/dev-tools/hosted/preview/validate-preview-artifact.py"
+grep -Fq 'image: ghcr.io/benhook1013/minio-server@sha256:94ece65e582c8410b62f04d956119da50ce423f23c8c02a76ff3a342b5cd5485' "$ROOT_DIR/k8s/helm/firemud/values-hosted-shared.example.yaml"
+grep -Fq '"ghcr.io/benhook1013/minio-server@sha256:94ece65e582c8410b62f04d956119da50ce423f23c8c02a76ff3a342b5cd5485"' "$ROOT_DIR/dev-tools/hosted/preview/validate-preview-artifact.py"
 grep -Fq '"ghcr.io/benhook1013/minio-client@sha256:28c57b6c6564fa6b39bb99a68cd61b3494a730b08938c9d97be14c2b6c9f1dcf"' "$ROOT_DIR/dev-tools/hosted/preview/validate-preview-artifact.py"
 if grep -Fq 'quay.io/minio/' "$ROOT_DIR/dev-tools/hosted/preview/validate-preview-artifact.py"; then
     echo "preview validation must not allow Quay MinIO images" >&2
     exit 1
 fi
-grep -Fq '"ghcr.io/benhook1013/minio-server@sha256:a091800eb1c700ea662634c9ad5d9e4cf6980a1f61027a9b80aef0163e66c22a",' "$ROOT_DIR/dev-tools/hosted/preview/validate-preview-artifact.py"
+grep -Fq '"ghcr.io/benhook1013/minio-server@sha256:94ece65e582c8410b62f04d956119da50ce423f23c8c02a76ff3a342b5cd5485",' "$ROOT_DIR/dev-tools/hosted/preview/validate-preview-artifact.py"
 if grep -Eq 'image: quay\.io/minio/(minio|mc):' "$ROOT_DIR/docker/docker-compose.yml"; then
     echo "shared Smoke Compose must not pull MinIO from Quay" >&2
     exit 1
@@ -263,7 +263,7 @@ for status_code, headers, body in (
         raise AssertionError("missing or unexpected Gateway handshake result was accepted")
 
 gateway_probe_output = (
-    "SMOKE_GATEWAY_TRUST allow=true tls=false cidr0=172.16.0.0/12 extra_indexes=none\n"
+    "SMOKE_GATEWAY_TRUST allow=false tls=true cidr0=172.16.0.0/12 extra_indexes=none\n"
     "SMOKE_GATEWAY_RESULT local_ip=127.0.0.1 remote_ip=127.0.0.1 status=403 "
     "class=expected class_count=1 body_bytes=0 curl=ok headers=ok downloaded=0\n"
 )
@@ -280,10 +280,12 @@ for invalid_gateway_output in (
     gateway_probe_output.replace("class_count=1", "class_count=2"),
     gateway_probe_output.replace("body_bytes=0", "body_bytes=1"),
     gateway_probe_output.replace("extra_indexes=none", "extra_indexes=present"),
-    gateway_probe_output.replace("tls=false", "tls=unexpected"),
+    gateway_probe_output.replace("tls=true", "tls=unexpected"),
+    gateway_probe_output.replace("allow=false", "allow=true"),
+    gateway_probe_output.replace("tls=true", "tls=false"),
     gateway_probe_output.replace("downloaded=0", "downloaded=1"),
     gateway_probe_output.splitlines()[0] + "\n",
-    "SMOKE_GATEWAY_TRUST allow=true allow=true tls=false cidr0=172.16.0.0/12 extra_indexes=none\n"
+    "SMOKE_GATEWAY_TRUST allow=false allow=false tls=true cidr0=172.16.0.0/12 extra_indexes=none\n"
     + gateway_probe_output.splitlines()[1]
     + "\n",
     gateway_probe_output + "x" * held_admission.MAX_GATEWAY_PROBE_OUTPUT_BYTES,
@@ -334,7 +336,7 @@ trust_mismatch = subprocess.CompletedProcess(
     ["docker", "compose"],
     21,
     stdout=(
-        "SMOKE_GATEWAY_TRUST allow=true tls=false cidr0=unexpected extra_indexes=none\n"
+        "SMOKE_GATEWAY_TRUST allow=false tls=true cidr0=unexpected extra_indexes=none\n"
     ),
     stderr="",
 )
@@ -2021,6 +2023,23 @@ telnet_steps = smoke_common.authenticated_telnet_login_steps(
 )
 assert [step[2] for step in telnet_steps] == ["LOGIN", "PLAY"]
 assert telnet_steps[1][:2] == ("PLAY demo", ["ERROR ADMISSION_UNAVAILABLE"])
+for ending in ("\r\n", " Canonical admission held\r\n"):
+    chunks = iter(("ERROR ADMISSION_UNAVAILABLE", ending))
+    assert smoke_common.wait_for_incremental_response(
+        lambda: next(chunks, None),
+        [], 0, telnet_steps[1][1], 1, "".join,
+    ) == "ERROR ADMISSION_UNAVAILABLE" + ending
+
+fixture_steps = smoke_common.canonical_fixture_play_steps(
+    "demo@example.com", "swordfish", "demo", "OK WORLDS", "OK LOGIN", "OK PLAY", "OK LOOK"
+)
+assert [step[2] for step in fixture_steps] == ["WORLDS", "LOGIN", "WORLDS", "REALMS", "JOIN", "PLAY", "LOOK"]
+fixture_worlds = "OK WORLDS\nbuilder/sandbox\ndemo/demo"
+assert smoke_common.fixture_worlds_response_contains_selector(fixture_worlds, "demo")
+assert smoke_common.fixture_worlds_response_contains_selector(fixture_worlds, "builder/sandbox")
+assert not smoke_common.fixture_worlds_response_contains_selector(fixture_worlds, "sandbox")
+assert not smoke_common.worlds_response_contains_selector(fixture_worlds, "demo")
+assert smoke_common.worlds_response_contains_selector("OK WORLDS\nDemo World (demo)", "demo")
 
 
 item_steps = smoke_common.gameplay_item_container_equipment_steps(
@@ -2075,25 +2094,27 @@ for script in \
   "$ROOT_DIR/services/game-session-service/websocket-login-look-smoke.sh" \
   "$ROOT_DIR/services/tcp-proxy-service/telnet-login-look-smoke.sh"; do
   if [[ "$script" == *"tcp-proxy-service/telnet-login-look-smoke.sh" ]]; then
-    # Authenticated Telnet WORLDS/PLAY/LOOK is deferred to the canonical admission chain.
     grep -Fq 'discovery_selector = world' "$script" ||
       { echo "$script must gate the mutation extension on the configured WORLDS selector" >&2; exit 1; }
-    grep -Fq 'authenticated_telnet_login_steps(login_email, password, world, login_expect)' "$script" ||
-      { echo "$script baseline must use the authenticated Telnet LOGIN plan" >&2; exit 1; }
+    grep -Fq 'steps = login_play_look_steps(' "$script" ||
+      { echo "$script baseline must require successful Telnet PLAY and LOOK" >&2; exit 1; }
   else
     grep -Fq 'discovery_selector=world' "$script" ||
       { echo "$script must gate LOGIN on the configured WORLDS selector" >&2; exit 1; }
+    assert_command_rejects \
+      "refusing held-admission qualification." \
+      env FIREMUD_SMOKE_ADMISSION_QUALIFICATION=held SMOKE_MUTATION_EXTENSION=true bash "$script"
   fi
   assert_command_rejects \
     "SMOKE_MUTATION_EXTENSION must be boolean" \
-    env SMOKE_MUTATION_EXTENSION=invalid bash "$script"
+    env FIREMUD_SMOKE_ADMISSION_QUALIFICATION=baseline SMOKE_MUTATION_EXTENSION=invalid bash "$script"
   assert_command_rejects \
     "Mutation extension requires SMOKE_MUTATION_BOUNDARY=run-owned-compose" \
-    env SMOKE_MUTATION_EXTENSION=true bash "$script"
+    env FIREMUD_SMOKE_ADMISSION_QUALIFICATION=baseline SMOKE_MUTATION_EXTENSION=true bash "$script"
   for project_name in docker smoke-full firemud-smoke- smoke-full--1 smoke-full-1- smoke-full-1-1-extra; do
     assert_command_rejects \
       "COMPOSE_PROJECT_NAME must exactly match firemud-smoke-contract-local" \
-      env SMOKE_MUTATION_EXTENSION=true \
+      env FIREMUD_SMOKE_ADMISSION_QUALIFICATION=baseline SMOKE_MUTATION_EXTENSION=true \
       SMOKE_MUTATION_BOUNDARY=run-owned-compose \
       GITHUB_ACTIONS=false \
       FIREMUD_SMOKE_RUN_ID=contract-local \
@@ -2101,7 +2122,7 @@ for script in \
   done
   assert_command_rejects \
     "SMOKE_MUTATION_BOUNDARY=restricted-synthetic is unavailable" \
-    env SMOKE_MUTATION_EXTENSION=true \
+    env FIREMUD_SMOKE_ADMISSION_QUALIFICATION=baseline SMOKE_MUTATION_EXTENSION=true \
     SMOKE_MUTATION_BOUNDARY=restricted-synthetic \
     GITHUB_ACTIONS=false \
     COMPOSE_PROJECT_NAME=firemud-smoke-contract bash "$script"
@@ -2114,7 +2135,7 @@ for script in \
   grep -q 'SMOKE_MUTATION_BOUNDARY=.*' "$script"
   grep -q 'require_smoke_mutation_boundary' "$script"
   grep -q 'run-owned-compose' "$script"
-  [[ "$script" == *"tcp-proxy-service/telnet-login-look-smoke.sh" ]] || grep -Eq 'login_play_look_steps|websocket_fail_closed_play_steps' "$script"
+  [[ "$script" == *"tcp-proxy-service/telnet-login-look-smoke.sh" ]] || grep -q 'steps = login_play_look_steps(' "$script"
   grep -q 'gameplay_item_container_equipment_steps' "$script"
   if [[ "$script" == *"game-session-service/websocket-login-look-smoke.sh" ]]; then
     grep -Fq -- 'venv_directory = repo_root / ".venv-smoke"' "$script" ||
@@ -2144,7 +2165,7 @@ for script in \
   fi
   helper_source_line="$(grep -n 'run-owned-compose.sh' "$script" | head -1 | cut -d: -f1)"
   mutation_gate_line="$(grep -n '^[[:space:]]*require_smoke_mutation_boundary$' "$script" | head -1 | cut -d: -f1)"
-  endpoint_guard_line="$(grep -n 'Mutation mode requires' "$script" | head -1 | cut -d: -f1)"
+  endpoint_guard_line="$(grep -nF 'refusing endpoint override.' "$script" | head -1 | cut -d: -f1)"
   service_guard_line="$(grep -n '^[[:space:]]*require_run_owned_compose_service' "$script" | head -1 | cut -d: -f1)"
   # shellcheck disable=SC2016 # Match the literal shell variable in the target script.
   python_line="$(grep -n '\$PYTHON.*<<' "$script" | head -1 | cut -d: -f1)"
@@ -2156,6 +2177,14 @@ for script in \
     || "$service_guard_line" -ge "$python_line" ]]; then
     echo "executable shared mutation gate and transport consequences are not ordered before Python in $script" >&2
     exit 1
+  fi
+  if [[ "$script" == *"game-session-service/websocket-login-look-smoke.sh" ]]; then
+    held_guard_line="$(grep -nF 'refusing held-admission qualification.' "$script" | head -1 | cut -d: -f1)"
+    if [[ -z "$held_guard_line" || "$helper_source_line" -ge "$held_guard_line" \
+      || "$held_guard_line" -ge "$mutation_gate_line" ]]; then
+      echo "held WebSocket smoke must refuse mutations before Compose and Python in $script" >&2
+      exit 1
+    fi
   fi
   if grep -q '^[[:space:]]*require_run_owned_compose_project$' "$script"; then
     echo "transport-local mutation guard still calls the shared project gate directly in $script" >&2
@@ -2201,7 +2230,7 @@ for script in "$ROOT_DIR/dev-tools/verify-fresh-bootstrap.sh" "$ROOT_DIR/dev-too
   grep -Fq 'bash "$WS_SMOKE_SCRIPT"' "$script"
   grep -Fq 'public successful admission remains unproved' "$script"
 done
-grep -Fq 'FIREMUD_SMOKE_ADMISSION_QUALIFICATION: baseline' "$ROOT_DIR/.github/workflows/runtime-images.yml"
+grep -Fq 'FIREMUD_SMOKE_ADMISSION_QUALIFICATION: held' "$ROOT_DIR/.github/workflows/runtime-images.yml"
 grep -Fq 'does not prove host-published ingress' "$ROOT_DIR/dev-tools/smoke/held_admission_qualification.py"
 grep -Fq 'docker' "$ROOT_DIR/dev-tools/smoke/held_admission_qualification.py"
 grep -Fq 'Confirmed Telnet startup_unavailable denial and closed connection.' "$ROOT_DIR/dev-tools/smoke/held_admission_qualification.py"
@@ -2546,7 +2575,7 @@ run_owned_helper require_run_owned_compose_service tcp-proxy-service 2323 2323
 
 assert_command_rejects \
   "SMOKE_GAME_SESSION_WS_URL" \
-  env SMOKE_MUTATION_EXTENSION=true \
+  env FIREMUD_SMOKE_ADMISSION_QUALIFICATION=baseline SMOKE_MUTATION_EXTENSION=true \
   SMOKE_MUTATION_BOUNDARY=run-owned-compose \
   SMOKE_GAME_SESSION_WS_URL=ws://localhost:8085/ws \
   bash "$ROOT_DIR/services/game-session-service/websocket-login-look-smoke.sh"

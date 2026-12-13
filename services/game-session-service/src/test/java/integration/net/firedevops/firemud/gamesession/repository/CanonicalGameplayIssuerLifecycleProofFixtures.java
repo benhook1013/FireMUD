@@ -104,7 +104,7 @@ abstract class CanonicalGameplayIssuerLifecycleProofFixtures {
     if (username != null) builder.withAuthentication(username, password);
     RedisURI uri = builder.build();
     uri.setTimeout(Duration.ofSeconds(5));
-    RedisClient client = RedisClient.create(uri);
+    RedisClient client = PinnedRedisClient.create(uri);
     client.setOptions(
         ClientOptions.builder()
             .autoReconnect(false)
@@ -526,11 +526,9 @@ abstract class CanonicalGameplayIssuerLifecycleProofFixtures {
 
   protected static long capacityFieldCount(byte[] fieldSet) {
     return decodeFields(fieldSet).keySet().stream()
-        .filter(
-            field ->
-                field.startsWith(
-                    CanonicalGameplayIssuerBootstrapPartitionPhysicalCodec
-                        .RESERVATION_FIELD_PREFIX))
+        .filter(field ->
+            field.startsWith(
+                CanonicalGameplayIssuerBootstrapPartitionPhysicalCodec.RESERVATION_FIELD_PREFIX))
         .count();
   }
 

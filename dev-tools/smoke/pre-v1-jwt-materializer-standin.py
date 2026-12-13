@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pre-v1 stand-in for Account's interim mounted-key JWT signer materializer.
 
-Compose smoke only, under the pre-v1 gate waiver (ADR 0185). It polls Account's
+Compose smoke only; signer custody and readiness remain to be qualified. It polls Account's
 AccountJwtSignerMaterializationService over mTLS as spiffe://firemud/ns/dev/sa/account-jwt-materializer
 and keeps a directory standing in for the private Kubernetes Secret that Account mounts at
 /var/run/secrets/firemud/jwt. The "Secret" uid and resourceVersion live in that directory's
@@ -21,9 +21,6 @@ import sys
 import tempfile
 import time
 import uuid
-
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
 
 SCHEMA_VERSION = 1
 PROTO = "account/v1/jwt_signer_materialization.proto"
@@ -74,25 +71,114 @@ class SecretDir:
         return str(self.state["resourceVersion"])
 
     def _save(self):
-        fd, tmp = tempfile.mkstemp(dir=self.path)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(self.state, handle)
-        os.replace(tmp, self.state_file)
+        self._replace(self.state_file, json.dumps(self.state).encode("utf-8"), 0o600)
 
-    def write_slots(self, slots):
-        for name, data in slots.items():
-            target = os.path.join(self.path, f"{name}.key")
-            if data is None:
-                if os.path.exists(target):
-                    os.unlink(target)
-                continue
-            fd, tmp = tempfile.mkstemp(dir=self.path)
+    def _replace(self, target, data, mode):
+        fd, tmp = tempfile.mkstemp(dir=self.path)
+        try:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(data)
-            os.chmod(tmp, 0o444)
+                os.fchmod(handle.fileno(), mode)
+                handle.flush()
+                os.fsync(handle.fileno())
             os.replace(tmp, target)
-        self.state["resourceVersion"] += 1
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        self._sync_directory()
+
+    def _sync_directory(self):
+        fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def fingerprint(data):
+        return None if data is None else hashlib.sha256(data).hexdigest()
+
+    def stage(self, method, report, slots, promoted_kid=None):
+        if "pending_report" in self.state:
+            raise ValueError("a materializer report is already staged")
+        self.state["pending_report"] = {
+            "method": method,
+            "report": base64.b64encode(report.SerializeToString(deterministic=True)).decode("ascii"),
+            "prior": int(report.expected_prior_resource_version),
+            "observed": int(report.observed_resource_version),
+            "slots": {
+                name: {
+                    "prior_sha256": self.fingerprint(self.read_slot(name)),
+                    "result": None if data is None else base64.b64encode(data).decode("ascii"),
+                }
+                for name, data in slots.items()
+            },
+            "promoted_kid": promoted_kid,
+        }
         self._save()
+
+    def apply_staged_slots(self, staged):
+        prior, observed = staged["prior"], staged["observed"]
+        if observed != prior + 1 or int(self.resource_version) not in (prior, observed):
+            raise ValueError("staged materializer version does not match the retained Secret")
+        actions = []
+        for name, transition in staged["slots"].items():
+            if name not in ("current", "previous", "pending"):
+                raise ValueError("invalid staged materializer slot")
+            result = transition["result"]
+            result = None if result is None else base64.b64decode(result, validate=True)
+            actual = self.read_slot(name)
+            if actual == result:
+                continue
+            if int(self.resource_version) != prior or self.fingerprint(actual) != transition["prior_sha256"]:
+                raise ValueError("staged materializer slots do not match the retained Secret")
+            actions.append((name, result))
+        for name, result in actions:
+            target = os.path.join(self.path, f"{name}.key")
+            if result is None:
+                os.unlink(target)
+                self._sync_directory()
+            else:
+                self._replace(target, result, 0o444)
+        if int(self.resource_version) == prior:
+            self.state["resourceVersion"] = observed
+            self._save()
+
+    def acknowledge(self, staged, response):
+        if staged["promoted_kid"] is not None:
+            self.state["acknowledged_signer"] = {
+                "kid": staged["promoted_kid"],
+                "operation_id": response.promotion_operation_id,
+                "receipt_digest": response.public_receipt_digest,
+                "current_sha256": self.fingerprint(self.read_slot("current")),
+            }
+        del self.state["pending_report"]
+        self._save()
+
+    def hold_report(self):
+        if "pending_report" not in self.state:
+            raise ValueError("no staged materializer report to hold")
+        self.state["report_held"] = True
+        self._save()
+
+    def refresh_health(self, marker):
+        witness = self.state.get("acknowledged_signer")
+        pending_promotion = self.state.get("pending_report", {}).get("promoted_kid") is not None
+        if (not self.state.get("report_held") and not pending_promotion
+                and witness and witness["operation_id"]
+                and witness["receipt_digest"] and witness["current_sha256"] is not None
+                and self.fingerprint(self.read_slot("current")) == witness["current_sha256"]):
+            # The healthcheck tests presence only, so publish even the marker atomically.
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(marker))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(witness["kid"])
+                os.replace(tmp, marker)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+        elif os.path.exists(marker):
+            os.unlink(marker)
 
     def read_slot(self, name):
         target = os.path.join(self.path, f"{name}.key")
@@ -108,6 +194,10 @@ class SecretDir:
 
 
 def generate_bundle(request):
+    # State-only tooling and tests do not need the runtime key-generation dependencies.
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
     key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
     numbers = key.public_key().public_numbers()
     n, e = b64url(unsigned(numbers.n)), b64url(unsigned(numbers.e))
@@ -152,19 +242,95 @@ PROMOTED_MARKER = "/tmp/firemud-signer-promoted"
 CALL_TIMEOUT_SECONDS = 30.0
 
 
+class ReportRefused(Exception):
+    """Account refused the exact immutable report; operator reconciliation is required."""
+
+
 class TimedStub:
     """Bounds every Account call so a restarted Account cannot leave the stand-in waiting forever."""
 
-    def __init__(self, stub, timeout):
+    def __init__(self, stub, timeout, grpc):
         self._stub = stub
         self._timeout = timeout
+        self._grpc = grpc
 
     def __getattr__(self, name):
         method = getattr(self._stub, name)
-        return lambda request: method(request, timeout=self._timeout)
+
+        def call(request):
+            try:
+                return method(request, timeout=self._timeout)
+            except self._grpc.RpcError as failure:
+                # Account may have retained the private receipt before it could observe
+                # validator inventory. Only this exact promotion outcome can poll again;
+                # other FAILED_PRECONDITION outcomes still need reconciliation.
+                if (name == "RecordPrivatePromotionResult"
+                        and failure.code() == self._grpc.StatusCode.FAILED_PRECONDITION
+                        and failure.details() == "Account JWT signer bootstrap enrollment is quarantined: "
+                        "VALIDATOR_INVENTORY_UNAVAILABLE"):
+                    raise
+                if name in ("RecordGenerationResult", "RecordPrivatePromotionResult") and (
+                    failure.code() in (self._grpc.StatusCode.ALREADY_EXISTS,
+                                       self._grpc.StatusCode.FAILED_PRECONDITION)
+                ):
+                    raise ReportRefused() from None
+                raise
+
+        return call
 
 
-def reconcile(pb, stub, secret):
+def send_staged_report(pb, stub, secret, marker):
+    staged = secret.state["pending_report"]
+    method = staged["method"]
+    if method == "RecordGenerationResult":
+        request_type = pb.RecordGenerationResultRequest
+    elif method == "RecordPrivatePromotionResult":
+        request_type = pb.RecordPrivatePromotionResultRequest
+    else:
+        raise ValueError("unknown retained materializer report")
+    report = request_type.FromString(base64.b64decode(staged["report"], validate=True))
+    if (report.secret_uid != secret.uid
+            or report.expected_prior_resource_version != str(staged["prior"])
+            or report.observed_resource_version != str(staged["observed"])):
+        raise ValueError("retained materializer report no longer matches the Secret")
+    if method == "RecordPrivatePromotionResult" and os.path.exists(marker):
+        os.unlink(marker)
+    secret.apply_staged_slots(staged)
+    try:
+        response = getattr(stub, method)(report)
+    except ReportRefused:
+        # Account cannot confirm this operation. Keep its evidence and slots intact;
+        # deciding whether to abandon it is not authority granted to the stand-in.
+        secret.hold_report()
+        secret.refresh_health(marker)
+        print("materializer stand-in: retained report held for operator reconciliation",
+              file=sys.stderr, flush=True)
+        return False
+    if method == "RecordGenerationResult":
+        matched = (
+            response.operation_id == report.operation_id
+            and response.generation_request_digest == report.generation_request_digest
+            and response.secret_uid == report.secret_uid
+            and response.generation_receipt_digest
+        )
+    else:
+        matched = (
+            response.promotion_operation_id == report.promotion_operation_id
+            and response.generation_operation_id == report.generation_operation_id
+            and response.public_receipt_digest
+        )
+    if not matched or response.observed_resource_version != report.observed_resource_version:
+        raise ValueError("Account did not acknowledge the exact retained materializer report")
+    secret.acknowledge(staged, response)
+    secret.refresh_health(marker)
+    return True
+
+
+def reconcile(pb, stub, secret, marker=PROMOTED_MARKER):
+    if secret.state.get("report_held"):
+        return False
+    if "pending_report" in secret.state:
+        return send_staged_report(pb, stub, secret, marker)
     generation = stub.GetCurrentGenerationRequest(
         pb.GetCurrentGenerationRequestRequest(schema_version=SCHEMA_VERSION)
     )
@@ -179,63 +345,65 @@ def reconcile(pb, stub, secret):
             )
         )
         return True
+    prior = secret.resource_version
+    observed = str(int(prior) + 1)
     if generation.phase == PHASE_GENERATE:
-        prior = secret.resource_version
         bundle, jwk = generate_bundle(generation)
-        secret.write_slots({"pending": bundle})
-        stub.RecordGenerationResult(
+        secret.stage(
+            "RecordGenerationResult",
             pb.RecordGenerationResultRequest(
                 schema_version=SCHEMA_VERSION,
                 operation_id=generation.operation_id,
                 generation_request_digest=generation.generation_request_digest,
                 secret_uid=secret.uid,
                 expected_prior_resource_version=prior,
-                observed_resource_version=secret.resource_version,
+                observed_resource_version=observed,
                 public_jwk_json=jwk,
-            )
-        )
-        return True
-
-    promotion = stub.GetCurrentPromotionRequest(
-        pb.GetCurrentPromotionRequestRequest(schema_version=SCHEMA_VERSION)
-    )
-    if not promotion.promotion_operation_id:
-        return False
-    prior = secret.resource_version
-    pending, current = secret.read_slot("pending"), secret.read_slot("current")
-    if pending is None:
-        return False
-    secret.write_slots({"current": pending, "previous": current, "pending": None})
-    previous = None
-    if promotion.expected_previous_kid:
-        previous = pb.PromotionPublicKeyIdentity(
-            generation=promotion.expected_previous_generation,
-            kid=promotion.expected_previous_kid,
-            public_key_fingerprint=promotion.expected_previous_public_key_fingerprint,
-        )
-    stub.RecordPrivatePromotionResult(
-        pb.RecordPrivatePromotionResultRequest(
-            schema_version=SCHEMA_VERSION,
-            promotion_operation_id=promotion.promotion_operation_id,
-            promotion_request_digest=promotion.promotion_request_digest,
-            generation_operation_id=promotion.generation_operation_id,
-            generation_operation_digest=promotion.generation_operation_digest,
-            secret_uid=secret.uid,
-            expected_prior_resource_version=prior,
-            observed_resource_version=secret.resource_version,
-            current=pb.PromotionPublicKeyIdentity(
-                generation=promotion.target_generation,
-                kid=promotion.target_kid,
-                public_key_fingerprint=promotion.target_public_key_fingerprint,
             ),
-            previous=previous,
-            resulting_slots=secret.slots(),
+            {"pending": bundle},
         )
-    )
-    # The container healthcheck reads this marker; Game Session starts only once a signer is live.
-    with open(PROMOTED_MARKER, "w", encoding="utf-8") as marker:
-        marker.write(promotion.target_kid)
-    return True
+    else:
+        promotion = stub.GetCurrentPromotionRequest(
+            pb.GetCurrentPromotionRequestRequest(schema_version=SCHEMA_VERSION)
+        )
+        if not promotion.promotion_operation_id:
+            return False
+        pending, current = secret.read_slot("pending"), secret.read_slot("current")
+        if pending is None:
+            return False
+        slots = {"current": pending, "previous": current, "pending": None}
+        resulting_slots = set(secret.slots()) - slots.keys()
+        resulting_slots.update(name for name, data in slots.items() if data is not None)
+        previous = None
+        if promotion.expected_previous_kid:
+            previous = pb.PromotionPublicKeyIdentity(
+                generation=promotion.expected_previous_generation,
+                kid=promotion.expected_previous_kid,
+                public_key_fingerprint=promotion.expected_previous_public_key_fingerprint,
+            )
+        secret.stage(
+            "RecordPrivatePromotionResult",
+            pb.RecordPrivatePromotionResultRequest(
+                schema_version=SCHEMA_VERSION,
+                promotion_operation_id=promotion.promotion_operation_id,
+                promotion_request_digest=promotion.promotion_request_digest,
+                generation_operation_id=promotion.generation_operation_id,
+                generation_operation_digest=promotion.generation_operation_digest,
+                secret_uid=secret.uid,
+                expected_prior_resource_version=prior,
+                observed_resource_version=observed,
+                current=pb.PromotionPublicKeyIdentity(
+                    generation=promotion.target_generation,
+                    kid=promotion.target_kid,
+                    public_key_fingerprint=promotion.target_public_key_fingerprint,
+                ),
+                previous=previous,
+                resulting_slots=sorted(resulting_slots),
+            ),
+            slots,
+            promotion.target_kid,
+        )
+    return send_staged_report(pb, stub, secret, marker)
 
 
 def main():
@@ -252,18 +420,24 @@ def main():
     parser.add_argument("--interval", type=float, default=5.0)
     args = parser.parse_args()
 
+    secret = SecretDir(args.secret_dir)
+    secret.refresh_health(PROMOTED_MARKER)
     pb, pb_grpc = load_stubs(args.protos, tempfile.mkdtemp())
     with open(args.ca, "rb") as ca, open(args.key, "rb") as key, open(args.cert, "rb") as cert:
         credentials = grpc.ssl_channel_credentials(ca.read(), key.read(), cert.read())
     channel = grpc.secure_channel(
         args.account, credentials, options=[("grpc.ssl_target_name_override", args.server_name)]
     )
-    stub = TimedStub(pb_grpc.AccountJwtSignerMaterializationServiceStub(channel), CALL_TIMEOUT_SECONDS)
-    secret = SecretDir(args.secret_dir)
+    stub = TimedStub(
+        pb_grpc.AccountJwtSignerMaterializationServiceStub(channel), CALL_TIMEOUT_SECONDS, grpc
+    )
 
     enrolled = False
     while True:
         try:
+            if secret.state.get("report_held"):
+                time.sleep(args.interval)
+                continue
             if not enrolled:
                 stub.EnrollBootstrap(pb.EnrollBootstrapRequest(schema_version=SCHEMA_VERSION))
                 enrolled = True

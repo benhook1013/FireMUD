@@ -1,10 +1,13 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import io.grpc.Deadline;
+import java.time.Clock;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Supplier;
 import net.firedevops.firemud.entitymanagement.v1.PlayerCreatedActorRuntimeReferenceRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorRuntimeReferenceRequest;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayActorOrigins;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingRegionBridgeObligation;
 import net.firedevops.firemud.gamesession.client.CanonicalGameplayRuntimeActorReference;
@@ -120,7 +123,8 @@ final class CanonicalGameplayRegionBindingBridgeOwner {
             () ->
                 regionLeaseOwner.prepareBridge(
                     installation, beforeWritePreimage, beforeWriteReference));
-    regionLeaseOwner.applyRegionSessionBinding(installation, beforeWriteReference);
+    regionLeaseOwner.applyRegionSessionBinding(
+        installation, beforeWriteReference, prepared.worldSourceDigest());
 
     CanonicalGameplayRuntimeActorReference currentReference =
         readReference(installation.worldRequest);
@@ -142,14 +146,23 @@ final class CanonicalGameplayRegionBindingBridgeOwner {
     if (!sameReference(reference, afterReadbackReference)) throw unavailable();
     CanonicalGameplayRegionLeaseOwner.RegionBridgePreimage beforeAckPreimage =
         regionLeaseOwner.probeRegionSessionBinding(installation, afterReadbackReference);
-    if (!beforeReadbackPreimage.context().status().equals(beforeAckPreimage.context().status())) {
+    var beforeReadback = beforeReadbackPreimage.context();
+    var beforeAck = beforeAckPreimage.context();
+    if (!beforeReadback.source().equals(beforeAck.source())
+        || !beforeReadback.status().executorFence().equals(beforeAck.status().executorFence())
+        || !beforeReadback
+            .status()
+            .leaseTokenCorrelation()
+            .equals(beforeAck.status().leaseTokenCorrelation())) {
       throw unavailable();
     }
+    CanonicalGameplayRegionLeaseOwner.requireCurrentSuccessorOwnerStatus(
+        beforeReadback.source(), beforeReadback.status(), beforeAck.status());
     prepared =
         sqlPhaseRunner.run(
             SqlPhase.PREPARE,
             () ->
-                regionLeaseOwner.prepareBridge(
+                regionLeaseOwner.prepareBridgeAfterReadback(
                     installation, beforeAckPreimage, afterReadbackReference));
 
     CanonicalGameplayBindingRegionBridgeObligation acknowledgementPreparation = prepared;
@@ -167,31 +180,62 @@ final class CanonicalGameplayRegionBindingBridgeOwner {
   /**
    * Revalidates an original NEW binding through this private region owner and a fresh Entity read.
    */
-  CanonicalGameplayRegionLeaseOwner.OriginalNewFinalBindingCurrentProof
+  CanonicalGameplayRegionLeaseOwner.OriginalNewFinalBindingCurrentness
       revalidateOriginalNewFinalBinding(
           CanonicalGameplayRegionLeaseOwner.Installation installation,
           CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
               finalAdmissionSource) {
+    Clock clock = Clock.systemUTC();
+    return revalidateOriginalNewFinalBinding(
+        installation, finalAdmissionSource, OperationDeadline.start(clock, Long.MAX_VALUE), clock);
+  }
+
+  CanonicalGameplayRegionLeaseOwner.OriginalNewFinalBindingCurrentness
+      revalidateOriginalNewFinalBinding(
+          CanonicalGameplayRegionLeaseOwner.Installation installation,
+          CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
+              finalAdmissionSource,
+          OperationDeadline operation,
+          Clock clock) {
     Objects.requireNonNull(installation, "installation");
     Objects.requireNonNull(finalAdmissionSource, "finalAdmissionSource");
-    CanonicalGameplayRuntimeActorReference before = readReference(installation.worldRequest);
-    CanonicalGameplayRegionLeaseOwner.OriginalNewFinalBindingCurrentProof proof =
+    CanonicalGameplayRuntimeActorReference before =
+        readReference(installation.worldRequest, operation.toGrpcDeadline(clock));
+    var currentness =
         regionLeaseOwner.revalidateOriginalNewFinalBinding(
-            installation, finalAdmissionSource, before);
-    CanonicalGameplayRuntimeActorReference after = readReference(installation.worldRequest);
-    if (!sameReference(before, after) || !proof.matchesCurrentEntityReference(after)) {
+            installation, finalAdmissionSource, before, operation);
+    var freshness = currentness.grantDeadline();
+    OperationDeadline readback = freshness == null ? operation : operation.withLimit(freshness);
+    CanonicalGameplayRuntimeActorReference after =
+        readReference(installation.worldRequest, readback.toGrpcDeadline(clock));
+    if (!sameReference(before, after)
+        || !currentness.proof().matchesCurrentEntityReference(after)) {
       throw unavailable();
     }
-    return proof;
+    regionLeaseOwner.requireCurrentFinalBindingOwner(installation, currentness, readback);
+    return currentness;
+  }
+
+  OperationDeadline requireCurrentTransferredOriginal(
+      CanonicalGameplayRegionLeaseOwner.Installation installation,
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource original,
+      OperationDeadline operation) {
+    return regionLeaseOwner.requireCurrentTransferredOriginal(installation, original, operation);
   }
 
   private CanonicalGameplayRuntimeActorReference readReference(
       net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest request) {
+    return readReference(request, null);
+  }
+
+  private CanonicalGameplayRuntimeActorReference readReference(
+      net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest request,
+      Deadline operationDeadline) {
     var origin = CanonicalGameplayActorOrigins.fromWorldRequest(request);
     if (origin instanceof CanonicalGameplayRuntimeActorReference.CreationOrigin) {
       if (createdReferenceClient == null) throw unavailable();
       var target = request.getExpectedTarget();
-      return createdReferenceClient.read(
+      var entityRequest =
           PlayerCreatedActorRuntimeReferenceRequest.newBuilder()
               .setSchemaVersion(1)
               .setOrigin(request.getPlayerCreatedOrigin())
@@ -204,9 +248,15 @@ final class CanonicalGameplayRegionBindingBridgeOwner {
               .setRealmUuid(target.getRealmUuid())
               .setWorldSlug(target.getWorldSlug())
               .setRealmSlug(target.getRealmSlug())
-              .build());
+              .build();
+      return operationDeadline == null
+          ? createdReferenceClient.read(entityRequest)
+          : createdReferenceClient.read(entityRequest, operationDeadline);
     }
-    return entityReferenceClient.read(entityRequest(request));
+    var entityRequest = entityRequest(request);
+    return operationDeadline == null
+        ? entityReferenceClient.read(entityRequest)
+        : entityReferenceClient.read(entityRequest, operationDeadline);
   }
 
   private static ReadPreseededActorRuntimeReferenceRequest entityRequest(

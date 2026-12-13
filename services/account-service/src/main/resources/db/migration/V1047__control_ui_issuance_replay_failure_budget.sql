@@ -41,3 +41,9 @@ CREATE TRIGGER account_control_ui_issuance_replay_failures_no_truncate
     BEFORE TRUNCATE ON account_control_ui_issuance_replay_failures
     FOR EACH STATEMENT EXECUTE FUNCTION account_control_ui_response_immutable_guard();
 -- [jooq ignore stop]
+
+-- Keep the isolated revocation worker's one-item traversal independent of
+-- retained successful issuances. Rows do not enter until durable revocation intent.
+CREATE INDEX account_control_ui_issuance_revoking_scan
+    ON account_control_ui_issuance_operations (operation_id)
+    WHERE status = 'REVOKING' AND registry_cleanup_deadline_epoch_millis IS NOT NULL;

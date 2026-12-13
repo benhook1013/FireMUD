@@ -6,6 +6,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.validation.BindException;
 import org.springframework.validation.FieldError;
+import org.springframework.web.HttpMediaTypeNotSupportedException;
 import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingServletRequestParameterException;
@@ -78,6 +79,15 @@ public class GlobalExceptionHandler {
   public ResponseEntity<ApiResponse<ErrorDetail>> handleHttpMessageNotReadable(
       HttpMessageNotReadableException ex) {
     return invalidArgument("Request body is malformed");
+  }
+
+  @ExceptionHandler(HttpMediaTypeNotSupportedException.class)
+  public ResponseEntity<ApiResponse<ErrorDetail>> handleHttpMediaTypeNotSupported(
+      HttpMediaTypeNotSupportedException ex) {
+    ErrorDetail detail =
+        new ErrorDetail("UNSUPPORTED_MEDIA_TYPE", "Request media type is not supported");
+    return new ResponseEntity<>(
+        ApiResponse.error(detail), ex.getHeaders(), HttpStatus.UNSUPPORTED_MEDIA_TYPE);
   }
 
   @ExceptionHandler(HttpRequestMethodNotSupportedException.class)

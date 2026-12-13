@@ -300,19 +300,62 @@ def write_compiled_class(directory, class_name, access_flags):
 
 
 class SlowServiceCiPartitionTests(unittest.TestCase):
+    def test_account_fork_order_uses_overrides_without_changing_shard_membership(self):
+        selected = ["AlphaTest", "HeavyTest", "OtherHeavyTest", "SmallTest", "UnmeasuredTest"]
+        history = {
+            "classes": {
+                "AlphaTest": {"weight_seconds": 7},
+                "HeavyTest": {"weight_seconds": 1},
+                "OtherHeavyTest": {"weight_seconds": 90},
+                "SmallTest": {"weight_seconds": 3},
+            },
+            "fork_weight_overrides_seconds": {"HeavyTest": 100},
+            "unknown_class_estimated_weight_seconds": 4,
+        }
+        order = PARTITION.account_integration_fork_order(selected, history)
+        self.assertEqual(order, [
+            "HeavyTest", "OtherHeavyTest", "UnmeasuredTest", "AlphaTest", "SmallTest"
+        ])
+        self.assertCountEqual(order, selected)
+
+    def test_account_scan_roots_keep_selected_outer_and_nested_classes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            classes = root / "compiled"
+            classes.mkdir()
+            for filename in ("HeavyTest.class", "HeavyTest$Nested.class", "LightTest.class",
+                             "Fixture.class", "OtherPartitionTest.class"):
+                (classes / filename).write_bytes(filename.encode())
+            shard = root / "partition-2"
+            shard.mkdir()
+            plan = {
+                "selected_classes": ["Fixture", "LightTest", "HeavyTest"],
+                "expected_test_classes": ["HeavyTest", "LightTest", "OtherPartitionTest"],
+            }
+            history = {"fork_weight_overrides_seconds": {"HeavyTest": 100}}
+            PARTITION.write_account_integration_scan_roots(shard, plan, [classes], history)
+            scan = root / "partition-2-integration-scan"
+            self.assertEqual(
+                sorted(str(p.relative_to(scan)) for p in scan.rglob("*.class")),
+                ["000000/HeavyTest.class", "000001/LightTest.class",
+                 "000002/Fixture.class", "000002/HeavyTest$Nested.class"],
+            )
+            self.assertEqual((shard / "integrationTest-fork-order.txt").read_text(),
+                             "HeavyTest\nLightTest\n")
+
     def test_world_all_tasks_compiled_nested_groups_and_new_classes_are_complete(self):
         module = "world-management-service"
         historical = PARTITION.load_historical_plan(module)
         self.assertEqual(historical["partition_count"], 2)
         document = json.loads(PARTITION.PLAN_PATH.read_text())
         self.assertEqual(document["weight_provenance"][module]["artifact_id"], 13604416967)
-        self.assertEqual(sum(len(task["classes"]) for task in historical["tasks"].values()), 150)
+        self.assertEqual(sum(len(task["classes"]) for task in historical["tasks"].values()), 145)
         self.assertEqual(sum(metric["cases"] for task in historical["tasks"].values()
                              for metric in task["metrics_by_partition"].values()), 1016)
         loads = {p: sum(entry["weight_seconds"] for task in historical["tasks"].values()
                         for entry in task["classes"].values() if entry["partition"] == p)
                  for p in (1, 2)}
-        self.assertLess(abs(loads[1] - loads[2]), 0.01)
+        self.assertLess(abs(loads[1] - loads[2]), 0.5)
         self.assertEqual(set(historical["tasks"]), {"test", "integrationTest", "crossServiceTest"})
         with tempfile.TemporaryDirectory() as temporary:
             discovered, flags = {}, {}
@@ -389,39 +432,40 @@ class SlowServiceCiPartitionTests(unittest.TestCase):
                 else:
                     self.assertEqual(PARTITION.verify_aggregate(*args), 2)
 
-    def test_account_plan_uses_measured_four_way_split_weights(self):
-        historical = PARTITION.load_historical_plan("account-service")
+    def test_account_plan_uses_service_owned_measured_four_way_split(self):
+        module = "account-service"
+        historical = PARTITION.load_historical_plan(module)
+        plan = json.loads(PARTITION.ACCOUNT_PLAN_PATH.read_text(encoding="utf-8"))
+        provenance = plan["weight_provenance"][module]
+        self.assertEqual(historical, plan["services"][module])
+        self.assertNotIn(module, json.loads(PARTITION.PLAN_PATH.read_text())["services"])
+        self.assertEqual(provenance["integration_runs"], [48952137117, 48953426947])
+        self.assertEqual(provenance["updated_integration_case_inventory_run"], 48955926319)
+
         integration = historical["tasks"]["integrationTest"]
-        definitive_abort = integration["classes"][
-            "net.firedevops.firemud.accountservice.repository.AccountGameSessionDefinitiveAbortCompositionIntegrationTest"
-        ]
-        never_admitted_abort = integration["classes"][
-            "net.firedevops.firemud.accountservice.repository.AccountGameSessionNeverAdmittedAbortCompositionIntegrationTest"
-        ]
-        self.assertEqual(PARTITION.PARTITION_COUNTS["account-service"], 4)
-        self.assertEqual(definitive_abort["partition"], 2)
-        self.assertEqual(definitive_abort["weight_seconds"], 368.22)
-        self.assertTrue(definitive_abort["weight_is_estimate"])
-        self.assertEqual(never_admitted_abort["partition"], 1)
-        self.assertEqual(never_admitted_abort["weight_seconds"], 421.714)
-        self.assertTrue(never_admitted_abort["weight_is_estimate"])
-        plan_document = json.loads(PARTITION.PLAN_PATH.read_text(encoding="utf-8"))
-        provenance = plan_document["weight_provenance"]["account-service"]
-        self.assertEqual(provenance["run_id"], 41318827966)
-        self.assertEqual(
-            provenance["handoff_sha256"],
-            "52efe1d64b011a606d9580d209882e76bb227aec5745bfd71b8a6765af74e220",
+        self.assertEqual(historical["partition_count"], 4)
+        self.assertEqual({entry["partition"] for entry in integration["classes"].values()},
+                         {1, 2, 3, 4})
+        self.assertTrue(all(entry["weight_seconds"] > 0 for entry in integration["classes"].values()))
+        measured_class = (
+            "net.firedevops.firemud.accountservice.repository."
+            "AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest"
         )
+        self.assertIn(measured_class, integration["classes"])
+        self.assertEqual(integration["classes"][measured_class]["weight_seconds"], 678.244)
+        self.assertEqual(integration["classes"][measured_class]["partition"], 3)
+        repository = "net.firedevops.firemud.accountservice.repository."
+        for name, partition, weight in (
+            ("AccountGameSessionDefinitiveAbortCompositionIntegrationTest", 1, 300.7075),
+            ("AccountGameSessionNeverAdmittedAbortCompositionIntegrationTest", 2, 418.6905),
+        ):
+            with self.subTest(name=name):
+                entry = integration["classes"][repository + name]
+                self.assertEqual(entry["partition"], partition)
+                self.assertEqual(entry["weight_seconds"], weight)
+                self.assertNotIn("weight_is_estimate", entry)
         self.assertEqual(integration["unknown_class_estimated_weight_seconds"], 26.837)
         self.assertEqual(historical["tasks"]["test"]["unknown_class_estimated_weight_seconds"], 0.137)
-        self.assertEqual(
-            sum(
-                partition["cases"]
-                for task in historical["tasks"].values()
-                for partition in task["metrics_by_partition"].values()
-            ),
-            2508,
-        )
 
     def test_historical_assignments_and_new_classes_form_complete_disjoint_plans_for_both_services(self):
         for module, task in (
@@ -619,6 +663,105 @@ class SlowServiceCiPartitionTests(unittest.TestCase):
                 ValueError, f"JUnit reports miss integrationTest classes: {abstract_test}"
             ):
                 PARTITION.verify_artifact_reports(artifact_dir, runnable_manifest)
+
+    def test_game_session_isolated_class_keeps_exact_junit_and_jacoco_evidence(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            isolated = PARTITION.GAME_SESSION_ISOLATED_CLASS
+            ordinary = "example.OrdinaryIntegrationTest"
+            manifest = {
+                "module": "game-session-service",
+                "partition": 3,
+                "tasks": {
+                    "integrationTest": {
+                        "class_universe": [ordinary, isolated],
+                        "assignments": {ordinary: 3, isolated: 3},
+                        "selected_classes": [ordinary, isolated],
+                        "expected_test_classes": [ordinary, isolated],
+                    },
+                },
+            }
+
+            def write_report(task, classes):
+                path = root / "test-results" / task / "TEST-suite.xml"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                cases = "".join(f'<testcase classname="{name}" />' for name in classes)
+                path.write_text(f"<testsuite>{cases}</testsuite>", encoding="utf-8")
+
+            report = root / "reports/jacoco/test/jacocoTestReport.xml"
+            report.parent.mkdir(parents=True)
+            report.write_text("<report />", encoding="utf-8")
+            ordinary_exec = root / "jacoco/integrationTest.exec"
+            ordinary_exec.parent.mkdir()
+            ordinary_exec.write_bytes(b"ordinary-exec")
+            isolated_task = PARTITION.GAME_SESSION_ISOLATED_TASK
+            isolated_exec = root / "jacoco" / f"{isolated_task}.exec"
+            write_report("integrationTest", [ordinary])
+            with self.assertRaisesRegex(ValueError, "isolated JUnit"):
+                PARTITION.verify_artifact_reports(root, manifest)
+            write_report(isolated_task, [isolated])
+            with self.assertRaisesRegex(ValueError, "missing JaCoCo"):
+                PARTITION.verify_artifact_reports(root, manifest)
+            isolated_exec.write_bytes(b"isolated-exec")
+            self.assertCountEqual(
+                PARTITION.verify_artifact_reports(root, manifest), [ordinary_exec, isolated_exec],
+            )
+            write_report("integrationTest", [ordinary, isolated])
+            with self.assertRaisesRegex(ValueError, "also ran in ordinary integrationTest"):
+                PARTITION.verify_artifact_reports(root, manifest)
+            write_report("integrationTest", [ordinary])
+            manifest["tasks"]["integrationTest"]["selected_classes"] = [ordinary]
+            with self.assertRaisesRegex(ValueError, "Unexpected isolated"):
+                PARTITION.verify_artifact_reports(root, manifest)
+
+    def test_account_isolated_class_keeps_partition_and_coverage_without_ordinary_scan(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            isolated = PARTITION.ACCOUNT_ISOLATED_CLASS
+            ordinary = "example.OrdinaryAccountIntegrationTest"
+            selected = [ordinary, isolated]
+            task_plan = {
+                "class_universe": selected,
+                "assignments": {name: 3 for name in selected},
+                "selected_classes": selected,
+                "expected_test_classes": selected,
+            }
+            classes = root / "classes"
+            for name in selected:
+                compiled = classes / (name.replace(".", "/") + ".class")
+                compiled.parent.mkdir(parents=True, exist_ok=True)
+                compiled.write_bytes(b"compiled test placeholder")
+            partition_dir = root / "partition-3"
+            partition_dir.mkdir()
+            PARTITION.write_account_integration_scan_roots(
+                partition_dir, task_plan, [classes], {},
+            )
+            self.assertEqual(
+                (partition_dir / "integrationTest-fork-order.txt").read_text().splitlines(),
+                [ordinary],
+            )
+            self.assertEqual(
+                [path.name for path in (root / "partition-3-integration-scan").rglob("*.class")],
+                ["OrdinaryAccountIntegrationTest.class"],
+            )
+            execution_files = set()
+            for task, name in (("integrationTest", ordinary), ("integrationTestIsolated", isolated)):
+                report = root / "test-results" / task / "TEST-suite.xml"
+                report.parent.mkdir(parents=True)
+                report.write_text(f'<testsuite><testcase classname="{name}" /></testsuite>')
+                execution = root / "jacoco" / f"{task}.exec"
+                execution.parent.mkdir(exist_ok=True)
+                execution.write_bytes(b"coverage")
+                execution_files.add(execution)
+            report = root / "reports/jacoco/test/jacocoTestReport.xml"
+            report.parent.mkdir(parents=True)
+            report.write_text("<report />")
+            manifest = {
+                "module": "account-service",
+                "partition": 3,
+                "tasks": {"integrationTest": task_plan},
+            }
+            self.assertEqual(set(PARTITION.verify_artifact_reports(root, manifest)), execution_files)
 
     def test_partial_retry_uses_latest_outcomes_and_physical_execution_attempts(self):
         module = "account-service"

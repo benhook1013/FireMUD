@@ -15,6 +15,7 @@ import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAsso
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
 import net.firedevops.firemud.gamesession.v1.GetRunOwnedFixtureLaunchAssociationResponse;
 import net.firedevops.firemud.worldmanagement.data.RunOwnedCanonicalWorldLaunchEvidence;
+import net.firedevops.firemud.worldmanagement.data.RunOwnedWorldFixedPresetResources;
 import net.firedevops.firemud.worldmanagement.dto.PreparedWorldInstanceRequest;
 import org.jooq.DSLContext;
 import org.jooq.Field;
@@ -424,15 +425,14 @@ public final class WorldCanonicalInstanceAssociationRepository {
       PreparedWorldInstanceRequest gameSessionRequest) {
     Objects.requireNonNull(fixtureEvidence, "fixtureEvidence").requireFixedGameSessionPeer();
     requireWritableReadCommittedOwnerTransaction();
-    dsl.connection(
-        connection -> {
-          if (connection.getAutoCommit()
-              || connection.isReadOnly()
-              || connection.getTransactionIsolation() != Connection.TRANSACTION_READ_COMMITTED) {
-            throw new IllegalStateException(
-                "Run-owned World fixture locking requires a physical writable READ COMMITTED owner transaction");
-          }
-        });
+    dsl.connection(connection -> {
+      if (connection.getAutoCommit()
+          || connection.isReadOnly()
+          || connection.getTransactionIsolation() != Connection.TRANSACTION_READ_COMMITTED) {
+        throw new IllegalStateException(
+            "Run-owned World fixture locking requires a physical writable READ COMMITTED owner transaction");
+      }
+    });
     Record state =
         Objects.requireNonNull(
             dsl.fetchOne(
@@ -515,10 +515,9 @@ public final class WorldCanonicalInstanceAssociationRepository {
         sourceIntakeRepository
             .readInOwnerActivationTransaction(
                 sourceReceipt.targetNamespace(), sourceReceipt.intakeRequestId())
-            .orElseThrow(
-                () ->
-                    new InvalidAssociationEvidenceException(
-                        "Run-owned fixture lost its retained World source intake"));
+            .orElseThrow(() ->
+                new InvalidAssociationEvidenceException(
+                    "Run-owned fixture lost its retained World source intake"));
     WorldAuthoredVersionIdentityReceipt storedVersion =
         versionIdentityRepository
             .readByCanonicalVersionInOwnerActivationTransaction(
@@ -526,10 +525,9 @@ public final class WorldCanonicalInstanceAssociationRepository {
                 versionIdentity.canonicalTenantId(),
                 versionIdentity.worldSlug(),
                 versionIdentity.canonicalVersionId())
-            .orElseThrow(
-                () ->
-                    new InvalidAssociationEvidenceException(
-                        "Run-owned fixture lost its retained World Version identity"));
+            .orElseThrow(() ->
+                new InvalidAssociationEvidenceException(
+                    "Run-owned fixture lost its retained World Version identity"));
     if (!storedSource.equals(sourceReceipt) || !storedVersion.equals(versionIdentity)) {
       throw new InvalidAssociationEvidenceException(
           "Run-owned fixture World source or Version receipt changed before allocation");
@@ -537,6 +535,7 @@ public final class WorldCanonicalInstanceAssociationRepository {
 
     String fixtureOperationId = fixtureEvidence.capability().operationId();
 
+    // Lock any retained association before preparation can lock its World row, as activation does.
     Record existing =
         findFixtureConflict(
             gs.gameInstanceUuid(),
@@ -808,6 +807,8 @@ public final class WorldCanonicalInstanceAssociationRepository {
                         FIXTURE_PROVENANCE_DIGEST
                             .isNotNull()
                             .and(CONTROL_PLANE_REQUEST_ID.eq(fixtureOperationId))))
+            .orderBy(CANONICAL_GAME_INSTANCE_ID)
+            .forUpdate()
             .fetch();
     if (rows.size() > 1) {
       throw new RegistrationConflictException(
@@ -920,10 +921,9 @@ public final class WorldCanonicalInstanceAssociationRepository {
     }
     WorldCanonicalInstanceAssociation stored =
         readOwnerAssociation(gameSession.gameInstanceUuid())
-            .orElseThrow(
-                () ->
-                    new InvalidAssociationEvidenceException(
-                        "Run-owned World fixture association is not retained"));
+            .orElseThrow(() ->
+                new InvalidAssociationEvidenceException(
+                    "Run-owned World fixture association is not retained"));
     requireFixtureAssociationMatches(stored, evidence, originalGameSessionRequest);
     return stored;
   }
@@ -960,10 +960,9 @@ public final class WorldCanonicalInstanceAssociationRepository {
     }
     WorldCanonicalInstanceAssociation stored =
         readOwnerAssociation(gameSession.gameInstanceUuid(), true, true)
-            .orElseThrow(
-                () ->
-                    new InvalidAssociationEvidenceException(
-                        "Run-owned World fixture association is not retained"));
+            .orElseThrow(() ->
+                new InvalidAssociationEvidenceException(
+                    "Run-owned World fixture association is not retained"));
     requireFixtureAssociationMatches(stored, evidence, originalGameSessionRequest);
     return stored;
   }
@@ -1018,11 +1017,13 @@ public final class WorldCanonicalInstanceAssociationRepository {
                   preparingEpoch,
                   preparingEpoch + 1L)
               != null;
-      if (!retained
-          || lifecycleEpoch != preparingEpoch + 1L
-          || (expectedEpoch != preparingEpoch && expectedEpoch != lifecycleEpoch)) {
+      if (!retained || lifecycleEpoch != preparingEpoch + 1L) {
         throw new IllegalStateException(
             "LIFECYCLE_EPOCH_MISMATCH: fixture activation replay differs from the retained activation");
+      }
+      if (expectedEpoch != preparingEpoch && expectedEpoch != lifecycleEpoch) {
+        throw new FixtureActivationPreconditionException(
+            "Fixture activation replay requires the retained preparation or activation epoch");
       }
       return false;
     }
@@ -1030,9 +1031,20 @@ public final class WorldCanonicalInstanceAssociationRepository {
         || lifecycleEpoch != preparingEpoch
         || expectedEpoch != preparingEpoch
         || rowVersion != expectedRowVersion) {
-      throw new IllegalStateException(
-          "LIFECYCLE_EPOCH_MISMATCH: fixture activation requires the original PREPARING epoch");
+      throw new FixtureActivationPreconditionException(
+          "Fixture activation requires the original PREPARING epoch");
     }
+    // Preparation and activation both fence this World row. Reuse the exact
+    // owner readback while it is still PREPARING rather than trusting allocation.
+    if (dsl.fetchOne(
+            "SELECT 1 FROM world_canonical_instance_preparation WHERE world_instance_id = ?",
+            association.worldInstanceId())
+        == null) {
+      throw new IllegalStateException(
+          "RUN_OWNED_WORLD_FIXED_PRESET_RESULT_MISSING: fixture activation requires retained preparation");
+    }
+    RunOwnedWorldFixedPresetResources.readCommitted(
+        dsl, association, fixture.sourceIntakeReceipt(), association.versionIdentity());
     dsl.execute(
         "INSERT INTO world_run_owned_fixture_activation (world_instance_id, "
             + "canonical_game_instance_id, fixture_binding_sha256, expected_lifecycle_epoch, "
@@ -1054,10 +1066,17 @@ public final class WorldCanonicalInstanceAssociationRepository {
             preparingEpoch,
             rowVersion);
     if (updated != 1) {
-      throw new IllegalStateException(
-          "LIFECYCLE_EPOCH_MISMATCH: fixture World row changed during activation");
+      throw new FixtureActivationPreconditionException(
+          "Fixture World row changed during activation");
     }
     return true;
+  }
+
+  /** The verified fixture's lifecycle preconditions do not match this activation attempt. */
+  public static final class FixtureActivationPreconditionException extends IllegalStateException {
+    private FixtureActivationPreconditionException(String message) {
+      super(message);
+    }
   }
 
   private static void requireFixtureAssociationMatches(
@@ -1163,10 +1182,9 @@ public final class WorldCanonicalInstanceAssociationRepository {
                       ? launchBindingRepository.readInOwnerReadOnlyRepeatableRead(
                           namespace, tenantId, controlRequestId)
                       : launchBindingRepository.read(namespace, tenantId, controlRequestId))
-              .orElseThrow(
-                  () ->
-                      new InvalidAssociationEvidenceException(
-                          "World canonical association lost its immutable launch binding"));
+              .orElseThrow(() ->
+                  new InvalidAssociationEvidenceException(
+                      "World canonical association lost its immutable launch binding"));
       if (!storedBinding.operationId().equals(bindingOperationId)) {
         throw new InvalidAssociationEvidenceException(
             "World canonical association substituted its complete launch binding");
@@ -1179,10 +1197,9 @@ public final class WorldCanonicalInstanceAssociationRepository {
                       ? sourceIntakeRepository.readInOwnerReadOnlyRepeatableRead(
                           namespace, intakeRequestId)
                       : sourceIntakeRepository.read(namespace, intakeRequestId))
-              .orElseThrow(
-                  () ->
-                      new InvalidAssociationEvidenceException(
-                          "World canonical association lost its original source intake"));
+              .orElseThrow(() ->
+                  new InvalidAssociationEvidenceException(
+                      "World canonical association lost its original source intake"));
       WorldCompleteLaunchBindingReceipt completeBinding =
           launchBindingRepository.toReceipt(storedBinding, sourceReceipt);
       UUID canonicalVersionId = required(row, CANONICAL_VERSION_ID);
@@ -1196,10 +1213,9 @@ public final class WorldCanonicalInstanceAssociationRepository {
                               namespace, tenantId, worldSlug, canonicalVersionId)
                       : versionIdentityRepository.readByCanonicalVersion(
                           namespace, tenantId, worldSlug, canonicalVersionId))
-              .orElseThrow(
-                  () ->
-                      new InvalidAssociationEvidenceException(
-                          "World canonical association lost its UUID-to-private-Version receipt"));
+              .orElseThrow(() ->
+                  new InvalidAssociationEvidenceException(
+                      "World canonical association lost its UUID-to-private-Version receipt"));
       WorldCanonicalInstanceAssociation.CanonicalIdentity identity =
           new WorldCanonicalInstanceAssociation.CanonicalIdentity(
               required(row, CANONICAL_GAME_INSTANCE_ID),
@@ -1287,10 +1303,9 @@ public final class WorldCanonicalInstanceAssociationRepository {
                     ? sourceIntakeRepository.readInOwnerReadOnlyRepeatableRead(
                         namespace, required(row, INTAKE_REQUEST_ID))
                     : sourceIntakeRepository.read(namespace, required(row, INTAKE_REQUEST_ID)))
-            .orElseThrow(
-                () ->
-                    new InvalidAssociationEvidenceException(
-                        "Run-owned fixture association lost its exact World source intake"));
+            .orElseThrow(() ->
+                new InvalidAssociationEvidenceException(
+                    "Run-owned fixture association lost its exact World source intake"));
     WorldAuthoredVersionIdentityReceipt versionIdentity =
         (inActivationTransaction
                 ? versionIdentityRepository.readByCanonicalVersionInOwnerActivationTransaction(
@@ -1300,10 +1315,9 @@ public final class WorldCanonicalInstanceAssociationRepository {
                         namespace, canonicalTenantId, worldSlug, canonicalVersionId)
                     : versionIdentityRepository.readByCanonicalVersion(
                         namespace, canonicalTenantId, worldSlug, canonicalVersionId))
-            .orElseThrow(
-                () ->
-                    new InvalidAssociationEvidenceException(
-                        "Run-owned fixture association lost its exact World Version identity"));
+            .orElseThrow(() ->
+                new InvalidAssociationEvidenceException(
+                    "Run-owned fixture association lost its exact World Version identity"));
     WorldCanonicalInstanceAssociation.WorldPrivateKeys worldPrivateKeys =
         new WorldCanonicalInstanceAssociation.WorldPrivateKeys(
             required(row, LOCAL_TENANT_KEY),

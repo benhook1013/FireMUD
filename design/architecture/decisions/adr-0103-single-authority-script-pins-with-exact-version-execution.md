@@ -6,7 +6,7 @@ Accepted
 
 ## Implementation Status
 
-Game Session-authoritative per-instance script pins with exact-version execution and epoch fencing are target state. Current contracts contain tenant readiness, Game Session pin records, exact patch fields, and version fences, but they do not yet prove a per-instance `scriptPinEpoch` across every work boundary, prepare-before-commit behavior, immutable exact-version graph selection on every worker, or removal of the contradictory Automation-owned active/fallback model. The target permits optional, non-authoritative Automation preparation before pin commit with an attestation bound to the exact `(tenantId, gameInstanceId, controlPlaneRequestId, scriptPatchVersion, tenant-READY artifact digest, readiness revision, applicable policy revisions)`. Current implementation does not yet persist or enforce that attestation, and current Game Session implementation does not revalidate tenant `READY`/base/attestation as part of a pin transaction. These remain implementation and proof gaps; no cross-service transaction is implied.
+Per-instance pin epochs across every work boundary, prepare-before-commit attestation, commit-time revalidation, exact-version graph selection on every worker, and removal of the Automation active/fallback model are not yet implemented or proven. Status and proof: [Automation and scheduler runtime tracker](../../project-management/implementation-tracking/automation-and-scheduler-runtime.md).
 
 ## Canonical Design
 

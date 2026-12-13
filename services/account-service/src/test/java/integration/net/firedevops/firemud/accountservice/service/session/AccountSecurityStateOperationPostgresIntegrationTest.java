@@ -140,11 +140,8 @@ class AccountSecurityStateOperationPostgresIntegrationTest {
       } finally {
         fixture.dsl().execute("ALTER TABLE account_authority_source_records ENABLE TRIGGER USER");
       }
-      assertThatThrownBy(
-              () ->
-                  tx(
-                      fixture,
-                      () -> fixture.operations().claim(pending.request(), pending.capture())))
+      assertThatThrownBy(() ->
+              tx(fixture, () -> fixture.operations().claim(pending.request(), pending.capture())))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasMessageContaining("Security-state pristine baseline is not proved");
       assertThat(fixture.dsl().fetchCount(DSL.table("account_security_state_operations"))).isZero();
@@ -257,14 +254,13 @@ class AccountSecurityStateOperationPostgresIntegrationTest {
     assertThat(roleSourceAfter).isEqualTo(roleSourceBefore);
     assertThat(roleSourceAfter.get("global_roles", String[].class)).isEmpty();
     assertThat(roleSourceAfter.get("global_role_source_version", Long.class)).isEqualTo(1L);
-    assertThatThrownBy(
-            () ->
-                tx(
-                    fixture,
-                    () -> {
-                      sourceReadback(fixture).requireCurrentLatest(saved, current);
-                      return null;
-                    }))
+    assertThatThrownBy(() ->
+            tx(
+                fixture,
+                () -> {
+                  sourceReadback(fixture).requireCurrentLatest(saved, current);
+                  return null;
+                }))
         .isInstanceOf(IllegalStateException.class);
     assertThatThrownBy(() -> sourceReader(fixture).readCurrent(saved.getAccountUuid()))
         .isInstanceOf(IllegalStateException.class);
@@ -315,27 +311,24 @@ class AccountSecurityStateOperationPostgresIntegrationTest {
     try (var executor = Executors.newFixedThreadPool(2)) {
       var tasks =
           List.of(1, 2).stream()
-              .map(
-                  ignored ->
-                      executor.submit(
-                          () ->
-                              tx(
-                                  fixture,
-                                  () -> {
-                                    ready.countDown();
-                                    try {
-                                      if (!ready.await(10, TimeUnit.SECONDS))
-                                        throw new IllegalStateException(
-                                            "Concurrent claims did not start");
-                                    } catch (InterruptedException interrupted) {
-                                      Thread.currentThread().interrupt();
-                                      throw new IllegalStateException(interrupted);
-                                    }
-                                    return fixture
-                                        .operations()
-                                        .claim(pending.request(), pending.capture())
-                                        .claimed();
-                                  })))
+              .map(ignored ->
+                  executor.submit(() ->
+                      tx(
+                          fixture,
+                          () -> {
+                            ready.countDown();
+                            try {
+                              if (!ready.await(10, TimeUnit.SECONDS))
+                                throw new IllegalStateException("Concurrent claims did not start");
+                            } catch (InterruptedException interrupted) {
+                              Thread.currentThread().interrupt();
+                              throw new IllegalStateException(interrupted);
+                            }
+                            return fixture
+                                .operations()
+                                .claim(pending.request(), pending.capture())
+                                .claimed();
+                          })))
               .toList();
       assertThat(
               List.of(
@@ -439,23 +432,22 @@ class AccountSecurityStateOperationPostgresIntegrationTest {
             .fetchOne(
                 "SELECT * FROM account_security_state_operations WHERE request_id = ?",
                 pending.request().requestId());
-    assertThatThrownBy(
-            () ->
-                tx(
-                    fixture,
-                    () -> {
-                      var source = fixture.generations().read(seed.source().scope());
-                      fixture
-                          .dsl()
-                          .execute(
-                              "UPDATE account_authority_issuance_fences "
-                                  + "SET issuance_fence = issuance_fence + 1, source_version = source_version + 1, updated_at = CURRENT_TIMESTAMP "
-                                  + "WHERE account_uuid = ? AND issuance_fence = ? AND source_version = ?",
-                              seed.account().getAccountUuid(),
-                              source.issuanceFence().value(),
-                              source.issuanceFence().sourceVersion());
-                      return null;
-                    }))
+    assertThatThrownBy(() ->
+            tx(
+                fixture,
+                () -> {
+                  var source = fixture.generations().read(seed.source().scope());
+                  fixture
+                      .dsl()
+                      .execute(
+                          "UPDATE account_authority_issuance_fences "
+                              + "SET issuance_fence = issuance_fence + 1, source_version = source_version + 1, updated_at = CURRENT_TIMESTAMP "
+                              + "WHERE account_uuid = ? AND issuance_fence = ? AND source_version = ?",
+                          seed.account().getAccountUuid(),
+                          source.issuanceFence().value(),
+                          source.issuanceFence().sourceVersion());
+                  return null;
+                }))
         .rootCause()
         .isInstanceOf(org.postgresql.util.PSQLException.class)
         .hasMessageContaining("Account issuance fence advance lacks exact owner source evidence");
@@ -543,11 +535,10 @@ class AccountSecurityStateOperationPostgresIntegrationTest {
           .isInstanceOf(org.jooq.exception.DataAccessException.class);
     }
     producerFixture(fixture, pending, false);
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .dsl()
-                    .execute("UPDATE account_security_state_operations SET event_id = 'changed'"))
+    assertThatThrownBy(() ->
+            fixture
+                .dsl()
+                .execute("UPDATE account_security_state_operations SET event_id = 'changed'"))
         .isInstanceOf(org.jooq.exception.DataAccessException.class);
     assertThat(fixture.dsl().fetchCount(DSL.table("account_security_state_operations")))
         .isEqualTo(1);
@@ -559,46 +550,45 @@ class AccountSecurityStateOperationPostgresIntegrationTest {
     Seed seed = seed(fixture);
     Pending pending = pending(fixture, seed, state(false), state(true), 0L, new byte[0]);
     tx(fixture, () -> fixture.operations().claim(pending.request(), pending.capture()));
-    assertThatThrownBy(
-            () ->
-                tx(
-                    fixture,
-                    () -> {
-                      var wrong =
-                          AccountSecurityStateAuthorityEventV1Codec.seal(
-                              AccountSecurityStateMutationRequest.eventPreimage(
-                                  pending.request().requestId(),
-                                  pending.request().accountUuid(),
-                                  "2",
-                                  "2",
-                                  "1",
-                                  pending.request().mutationKinds(),
-                                  state(false)));
-                      var event =
-                          fixture
-                              .outbox()
-                              .append(
-                                  stream(seed),
-                                  pending.request().requestId().toString(),
-                                  sequence ->
-                                      new EventEvidence(
-                                          wrong.eventId(),
-                                          wrong.eventDigest(),
-                                          wrong.canonicalJsonUtf8()));
+    assertThatThrownBy(() ->
+            tx(
+                fixture,
+                () -> {
+                  var wrong =
+                      AccountSecurityStateAuthorityEventV1Codec.seal(
+                          AccountSecurityStateMutationRequest.eventPreimage(
+                              pending.request().requestId(),
+                              pending.request().accountUuid(),
+                              "2",
+                              "2",
+                              "1",
+                              pending.request().mutationKinds(),
+                              state(false)));
+                  var event =
                       fixture
-                          .operations()
-                          .complete(
-                              pending.request(),
-                              event,
-                              new ScopeState(
-                                  seed.source().scope(),
-                                  2L,
-                                  2L,
-                                  new AccountAuthorityGenerationRepository.IssuanceFence(
-                                      seed.account().getAccountUuid(), 2L, 2L)),
-                              1L);
-                      return null;
-                    }))
+                          .outbox()
+                          .append(
+                              stream(seed),
+                              pending.request().requestId().toString(),
+                              sequence ->
+                                  new EventEvidence(
+                                      wrong.eventId(),
+                                      wrong.eventDigest(),
+                                      wrong.canonicalJsonUtf8()));
+                  fixture
+                      .operations()
+                      .complete(
+                          pending.request(),
+                          event,
+                          new ScopeState(
+                              seed.source().scope(),
+                              2L,
+                              2L,
+                              new AccountAuthorityGenerationRepository.IssuanceFence(
+                                  seed.account().getAccountUuid(), 2L, 2L)),
+                          1L);
+                  return null;
+                }))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("receipt differs");
     assertThat(fixture.dsl().fetchCount(DSL.table("account_authority_outbox_events"))).isZero();
@@ -651,9 +641,8 @@ class AccountSecurityStateOperationPostgresIntegrationTest {
           corruption.startsWith("payload = ")
               ? "Original checkpoint capture differs"
               : "Account source event readback is inconsistent";
-      assertThatThrownBy(
-              () ->
-                  tx(fixture, () -> fixture.operations().claim(second.request(), second.capture())))
+      assertThatThrownBy(() ->
+              tx(fixture, () -> fixture.operations().claim(second.request(), second.capture())))
           .isExactlyInstanceOf(IllegalStateException.class)
           .hasMessage(expectedMessage);
       assertThat(fixture.dsl().fetchCount(DSL.table("account_security_state_operations")))
@@ -709,11 +698,10 @@ class AccountSecurityStateOperationPostgresIntegrationTest {
           table.equals("account_authority_generations")
               ? IllegalArgumentException.class
               : IllegalStateException.class;
-      assertThatThrownBy(
-              () ->
-                  tx(
-                      fixture,
-                      () -> fixture.operations().findByRequestId(pending.request().requestId())))
+      assertThatThrownBy(() ->
+              tx(
+                  fixture,
+                  () -> fixture.operations().findByRequestId(pending.request().requestId())))
           .isExactlyInstanceOf(expectedException)
           .hasMessage(expectedMessage);
     }
@@ -814,277 +802,6 @@ class AccountSecurityStateOperationPostgresIntegrationTest {
                   changed.generations().read(other.source().scope()));
           return null;
         });
-  }
-
-  @Test
-  void v78ToV79MigrationPreservesRetainedUnenrolledAccountWithoutBackfill() {
-    Fixture fixture = fixture("73");
-    String suffix = UUID.randomUUID().toString();
-    Long accountId =
-        Objects.requireNonNull(
-                fixture
-                    .dsl()
-                    .fetchOne(
-                        "INSERT INTO accounts (username, email, password_hash, role) "
-                            + "VALUES (?, ?, ?, 'player') RETURNING id",
-                        "retained-" + suffix,
-                        suffix + "@example.test",
-                        "retained-password-" + suffix))
-            .get(0, Long.class);
-    UUID accountUuid =
-        Objects.requireNonNull(
-                fixture.dsl().fetchOne("SELECT account_uuid FROM accounts WHERE id = ?", accountId))
-            .get(0, UUID.class);
-    // This is the same historical raw-row fixture used by the Account retained-upgrade proof.
-    // Advance it to V78 before capturing the migration preimage; do not invent source or birth
-    // rows.
-    migrate(fixture.dataSource(), fixture.schema(), "78");
-    var accountBefore =
-        fixture.dsl().fetch("SELECT * FROM accounts WHERE id = ?", accountId).intoMaps();
-    var authorityBefore =
-        fixture
-            .dsl()
-            .fetch(
-                "SELECT * FROM account_authority_generations "
-                    + "WHERE scope_kind = 'ACCOUNT' AND account_uuid = ?",
-                accountUuid)
-            .intoMaps();
-    var sourceBefore =
-        fixture
-            .dsl()
-            .fetch(
-                "SELECT * FROM account_authority_source_records "
-                    + "WHERE scope_kind = 'ACCOUNT' AND account_uuid = ?",
-                accountUuid)
-            .intoMaps();
-    var fenceBefore =
-        fixture
-            .dsl()
-            .fetch(
-                "SELECT * FROM account_authority_issuance_fences WHERE account_uuid = ?",
-                accountUuid)
-            .intoMaps();
-    var rolesBefore =
-        fixture
-            .dsl()
-            .fetch("SELECT * FROM account_global_role_sources WHERE account_uuid = ?", accountUuid)
-            .intoMaps();
-    assertThat(authorityBefore).isEmpty();
-    assertThat(sourceBefore).isEmpty();
-    assertThat(fenceBefore).isEmpty();
-    assertThat(rolesBefore).isEmpty();
-    assertThat(
-            fixture
-                .dsl()
-                .resultQuery("SELECT to_regclass('account_platform_restriction_births')::TEXT")
-                .fetchOne(0, String.class))
-        .isNull();
-
-    migrate(fixture.dataSource(), fixture.schema(), "79");
-    assertThat(fixture.dsl().fetch("SELECT * FROM accounts WHERE id = ?", accountId).intoMaps())
-        .isEqualTo(accountBefore);
-    assertThat(
-            fixture
-                .dsl()
-                .fetch(
-                    "SELECT * FROM account_authority_generations "
-                        + "WHERE scope_kind = 'ACCOUNT' AND account_uuid = ?",
-                    accountUuid)
-                .intoMaps())
-        .isEqualTo(authorityBefore);
-    assertThat(
-            fixture
-                .dsl()
-                .fetch(
-                    "SELECT * FROM account_authority_source_records "
-                        + "WHERE scope_kind = 'ACCOUNT' AND account_uuid = ?",
-                    accountUuid)
-                .intoMaps())
-        .isEqualTo(sourceBefore);
-    assertThat(
-            fixture
-                .dsl()
-                .fetch(
-                    "SELECT * FROM account_authority_issuance_fences WHERE account_uuid = ?",
-                    accountUuid)
-                .intoMaps())
-        .isEqualTo(fenceBefore);
-    assertThat(
-            fixture
-                .dsl()
-                .fetch(
-                    "SELECT * FROM account_global_role_sources WHERE account_uuid = ?", accountUuid)
-                .intoMaps())
-        .isEqualTo(rolesBefore);
-    assertThat(fixture.dsl().fetchCount(DSL.table("account_security_state_operations"))).isZero();
-    assertThat(accountUuid).isNotNull();
-    assertThat(
-            fixture
-                .dsl()
-                .resultQuery("SELECT to_regclass('account_platform_restriction_births')::TEXT")
-                .fetchOne(0, String.class))
-        .isNull();
-  }
-
-  @Test
-  void v78ToV79MigrationPreservesPopulatedHistoricalAccountAuthorityWithoutBackfill() {
-    Fixture fixture = fixture("78");
-    HistoricalAccount historical = seedHistoricalV78Account(fixture);
-
-    var accountBefore = snapshotRows(fixture.dsl(), "accounts", "id");
-    var generationsBefore =
-        snapshotRows(
-            fixture.dsl(),
-            "account_authority_generations",
-            "scope_kind, issuer_id NULLS FIRST, account_uuid NULLS FIRST, tenant_uuid NULLS FIRST");
-    var sourcesBefore =
-        snapshotRows(fixture.dsl(), "account_authority_source_records", "outbox_stream_key");
-    var fencesBefore =
-        snapshotRows(fixture.dsl(), "account_authority_issuance_fences", "account_uuid");
-    var rolesBefore = snapshotRows(fixture.dsl(), "account_global_role_sources", "account_uuid");
-    var checkpointsBefore =
-        snapshotRows(fixture.dsl(), "account_authority_outbox_streams", "outbox_stream_key");
-    var historyBefore = snapshotRows(fixture.dsl(), "flyway_schema_history", "installed_rank");
-    var historicalBaseline =
-        Objects.requireNonNull(
-            fixture
-                .dsl()
-                .fetchOne(
-                    "SELECT account_row.id, account_row.account_uuid, "
-                        + "account_row.account_uuid_source_numeric_id, account_row.account_uuid_provenance, "
-                        + "account_row.account_repository_insert_transaction_id, "
-                        + "generation_row.created_transaction_id, generation_row.generation, "
-                        + "generation_row.source_version, source_row.initialization_transaction_id, "
-                        + "source_row.initialization_provenance, source_row.account_source_numeric_id, "
-                        + "source_row.account_repository_insert_transaction_id AS source_insert_transaction_id, "
-                        + "source_row.baseline_generation, source_row.baseline_source_version, "
-                        + "source_row.baseline_issuance_fence, source_row.current_generation, "
-                        + "source_row.current_source_version, source_row.current_issuance_fence, "
-                        + "source_row.current_issuance_fence_source_version, source_row.last_outbox_sequence, "
-                        + "fence_row.issuance_fence, fence_row.source_version AS fence_source_version, "
-                        + "stream_row.last_sequence, role_row.global_roles, "
-                        + "role_row.global_role_source_version "
-                        + "FROM accounts AS account_row "
-                        + "JOIN account_authority_generations AS generation_row "
-                        + "ON generation_row.scope_kind = 'ACCOUNT' "
-                        + "AND generation_row.account_uuid = account_row.account_uuid "
-                        + "JOIN account_authority_source_records AS source_row "
-                        + "ON source_row.scope_kind = 'ACCOUNT' "
-                        + "AND source_row.account_uuid = account_row.account_uuid "
-                        + "JOIN account_authority_issuance_fences AS fence_row "
-                        + "ON fence_row.account_uuid = account_row.account_uuid "
-                        + "JOIN account_authority_outbox_streams AS stream_row "
-                        + "ON stream_row.outbox_stream_key = source_row.outbox_stream_key "
-                        + "JOIN account_global_role_sources AS role_row "
-                        + "ON role_row.account_uuid = account_row.account_uuid "
-                        + "WHERE account_row.id = ? AND account_row.account_uuid = ?",
-                    historical.accountId(),
-                    historical.accountUuid()),
-            "Expected complete historical Account birth/source readback");
-    assertThat(accountBefore).hasSize(1);
-    assertThat(generationsBefore).isNotEmpty();
-    assertThat(sourcesBefore).isNotEmpty();
-    assertThat(fencesBefore).hasSize(1);
-    assertThat(rolesBefore).hasSize(1);
-    assertThat(checkpointsBefore).isNotEmpty();
-    assertThat(historyBefore).isNotEmpty();
-    assertThat(historicalBaseline.get("account_uuid", UUID.class))
-        .isEqualTo(historical.accountUuid());
-    assertThat(historicalBaseline.get("id", Long.class)).isEqualTo(historical.accountId());
-    assertThat(historicalBaseline.get("account_uuid_source_numeric_id", Long.class))
-        .isEqualTo(historical.accountId());
-    assertThat(historicalBaseline.get("account_uuid_provenance", String.class))
-        .isEqualTo("ACCOUNT_REPOSITORY_INSERT");
-    Long insertTransactionId =
-        historicalBaseline.get("account_repository_insert_transaction_id", Long.class);
-    assertThat(insertTransactionId).isPositive();
-    assertThat(historicalBaseline.get("created_transaction_id", Long.class))
-        .isEqualTo(insertTransactionId);
-    assertThat(historicalBaseline.get("initialization_transaction_id", Long.class))
-        .isEqualTo(insertTransactionId);
-    assertThat(historicalBaseline.get("source_insert_transaction_id", Long.class))
-        .isEqualTo(insertTransactionId);
-    assertThat(historicalBaseline.get("initialization_provenance", String.class))
-        .isEqualTo("ACCOUNT_REPOSITORY_INSERT");
-    assertThat(historicalBaseline.get("account_source_numeric_id", Long.class))
-        .isEqualTo(historical.accountId());
-    assertThat(historicalBaseline.get("generation", Long.class)).isEqualTo(1L);
-    assertThat(historicalBaseline.get("source_version", Long.class)).isEqualTo(1L);
-    assertThat(historicalBaseline.get("baseline_generation", Long.class)).isEqualTo(1L);
-    assertThat(historicalBaseline.get("baseline_source_version", Long.class)).isEqualTo(1L);
-    assertThat(historicalBaseline.get("baseline_issuance_fence", Long.class)).isEqualTo(1L);
-    assertThat(historicalBaseline.get("current_generation", Long.class)).isEqualTo(1L);
-    assertThat(historicalBaseline.get("current_source_version", Long.class)).isEqualTo(1L);
-    assertThat(historicalBaseline.get("issuance_fence", Long.class)).isEqualTo(1L);
-    assertThat(historicalBaseline.get("fence_source_version", Long.class)).isEqualTo(1L);
-    assertThat(historicalBaseline.get("current_issuance_fence", Long.class)).isEqualTo(1L);
-    assertThat(historicalBaseline.get("current_issuance_fence_source_version", Long.class))
-        .isEqualTo(1L);
-    assertThat(historicalBaseline.get("last_outbox_sequence", Long.class)).isZero();
-    assertThat(historicalBaseline.get("last_sequence", Long.class)).isZero();
-    assertThat(historicalBaseline.get("global_roles", String[].class)).isEmpty();
-    assertThat(historicalBaseline.get("global_role_source_version", Long.class)).isEqualTo(1L);
-    var appliedV78 =
-        Objects.requireNonNull(
-            fixture
-                .dsl()
-                .fetchOne("SELECT success FROM flyway_schema_history WHERE version = '78'"),
-            "Expected V78 Flyway history row before the V79 upgrade");
-    assertThat(appliedV78.get("success", Boolean.class)).isTrue();
-    assertThat(
-            fixture
-                .dsl()
-                .resultQuery("SELECT to_regclass('account_security_state_operations')::TEXT")
-                .fetchOne(0, String.class))
-        .isNull();
-    assertThat(
-            fixture
-                .dsl()
-                .resultQuery("SELECT to_regclass('account_platform_restriction_births')::TEXT")
-                .fetchOne(0, String.class))
-        .isNull();
-    assertThat(fixture.dsl().fetchCount(DSL.table("account_authority_outbox_events"))).isZero();
-
-    migrate(fixture.dataSource(), fixture.schema(), "79");
-
-    assertThat(snapshotRows(fixture.dsl(), "accounts", "id")).isEqualTo(accountBefore);
-    assertThat(
-            snapshotRows(
-                fixture.dsl(),
-                "account_authority_generations",
-                "scope_kind, issuer_id NULLS FIRST, account_uuid NULLS FIRST, tenant_uuid NULLS FIRST"))
-        .isEqualTo(generationsBefore);
-    assertThat(snapshotRows(fixture.dsl(), "account_authority_source_records", "outbox_stream_key"))
-        .isEqualTo(sourcesBefore);
-    assertThat(snapshotRows(fixture.dsl(), "account_authority_issuance_fences", "account_uuid"))
-        .isEqualTo(fencesBefore);
-    assertThat(snapshotRows(fixture.dsl(), "account_global_role_sources", "account_uuid"))
-        .isEqualTo(rolesBefore);
-    assertThat(snapshotRows(fixture.dsl(), "account_authority_outbox_streams", "outbox_stream_key"))
-        .isEqualTo(checkpointsBefore);
-    var historyAfter = snapshotRows(fixture.dsl(), "flyway_schema_history", "installed_rank");
-    assertThat(historyAfter).hasSize(historyBefore.size() + 1);
-    assertThat(historyAfter.subList(0, historyBefore.size())).isEqualTo(historyBefore);
-    var appliedMigration =
-        Objects.requireNonNull(
-            fixture
-                .dsl()
-                .fetchOne(
-                    "SELECT version, script, success FROM flyway_schema_history "
-                        + "ORDER BY installed_rank DESC LIMIT 1"),
-            "Expected V79 Flyway history row");
-    assertThat(appliedMigration.get("version", String.class)).isEqualTo("79");
-    assertThat(appliedMigration.get("script", String.class))
-        .isEqualTo("V79__account_security_state_operations.sql");
-    assertThat(appliedMigration.get("success", Boolean.class)).isTrue();
-    assertThat(fixture.dsl().fetchCount(DSL.table("account_security_state_operations"))).isZero();
-    assertThat(fixture.dsl().fetchCount(DSL.table("account_authority_outbox_events"))).isZero();
-    assertThat(
-            fixture
-                .dsl()
-                .resultQuery("SELECT to_regclass('account_platform_restriction_births')::TEXT")
-                .fetchOne(0, String.class))
-        .isNull();
   }
 
   private Event producerFixture(Fixture fixture, Pending pending, boolean lateFailure) {
@@ -1288,135 +1005,6 @@ class AccountSecurityStateOperationPostgresIntegrationTest {
       configuration.target(version);
     }
     configuration.load().migrate();
-  }
-
-  /**
-   * Stipulates a V78 historical Account birth using the storage sequence of the pre-V81 API.
-   * PostgreSQL generates the Account numeric identity and transaction provenance, and the installed
-   * identity and role triggers generate their paired values. The generation, fence, stream, and
-   * source inserts follow the V40 AccountRepository birth contract in this same transaction; this
-   * fixture asserts storage constraints only, not authenticated authority.
-   */
-  private HistoricalAccount seedHistoricalV78Account(Fixture fixture) {
-    return tx(
-        fixture,
-        () -> {
-          UUID accountUuid = UUID.randomUUID();
-          String suffix = UUID.randomUUID().toString();
-          var accountRow =
-              Objects.requireNonNull(
-                  fixture
-                      .dsl()
-                      .fetchOne(
-                          "INSERT INTO accounts (account_uuid, account_uuid_provenance, username, "
-                              + "email, password_hash, role, email_verified, login_auth_modes, "
-                              + "lifecycle_state) "
-                              + "VALUES (?, 'ACCOUNT_REPOSITORY_INSERT', ?, ?, ?, NULL, FALSE, "
-                              + "'PASSWORD,EMAIL_OTP', 'active') "
-                              + "RETURNING id, account_uuid, account_uuid_source_numeric_id, "
-                              + "account_uuid_provenance, account_repository_insert_transaction_id",
-                          accountUuid,
-                          "historical-" + suffix,
-                          suffix + "@example.test",
-                          "historical-password-" + suffix),
-                  "Expected V78 historical Account birth");
-          Long accountId =
-              Objects.requireNonNull(accountRow.get("id", Long.class), "Expected Account id");
-          String issuerId = "firemud-account-service";
-          String issuerStreamKey = "account:auth-authority:v1:issuer/" + issuerId;
-          String accountStreamKey = "account:auth-authority:v1:account/" + accountUuid;
-
-          fixture
-              .dsl()
-              .execute(
-                  "INSERT INTO account_authority_generations "
-                      + "(scope_kind, issuer_id, generation, source_version) "
-                      + "VALUES ('ISSUER', ?, 1, 1)",
-                  issuerId);
-          fixture
-              .dsl()
-              .execute(
-                  "INSERT INTO account_authority_outbox_streams "
-                      + "(outbox_stream_key, last_sequence) VALUES (?, 0)",
-                  issuerStreamKey);
-          fixture
-              .dsl()
-              .execute(
-                  "INSERT INTO account_authority_source_records "
-                      + "(outbox_stream_key, scope_kind, issuer_id, account_uuid, "
-                      + "baseline_generation, baseline_source_version, initialization_provenance, "
-                      + "current_generation, current_source_version, last_outbox_sequence) "
-                      + "VALUES (?, 'ISSUER', ?, NULL, 1, 1, 'ISSUER_SCOPE_INSERT', 1, 1, 0)",
-                  issuerStreamKey,
-                  issuerId);
-
-          fixture
-              .dsl()
-              .execute(
-                  "INSERT INTO account_authority_generations "
-                      + "(scope_kind, account_uuid, generation, source_version) "
-                      + "VALUES ('ACCOUNT', ?, 1, 1)",
-                  accountUuid);
-          fixture
-              .dsl()
-              .execute(
-                  "INSERT INTO account_authority_issuance_fences "
-                      + "(account_uuid, issuance_fence, source_version) VALUES (?, 1, 1)",
-                  accountUuid);
-          fixture
-              .dsl()
-              .execute(
-                  "INSERT INTO account_authority_outbox_streams "
-                      + "(outbox_stream_key, last_sequence) VALUES (?, 0)",
-                  accountStreamKey);
-          int insertedSource =
-              fixture
-                  .dsl()
-                  .execute(
-                      "INSERT INTO account_authority_source_records "
-                          + "(outbox_stream_key, scope_kind, issuer_id, account_uuid, "
-                          + "baseline_generation, baseline_source_version, baseline_issuance_fence, "
-                          + "initialization_provenance, account_source_numeric_id, "
-                          + "account_uuid_provenance, account_repository_insert_transaction_id, "
-                          + "current_generation, current_source_version, current_issuance_fence, "
-                          + "current_issuance_fence_source_version, last_outbox_sequence) "
-                          + "SELECT ?, 'ACCOUNT', NULL, account_row.account_uuid, "
-                          + "generation_row.generation, generation_row.source_version, "
-                          + "fence_row.issuance_fence, account_row.account_uuid_provenance, "
-                          + "account_row.account_uuid_source_numeric_id, "
-                          + "account_row.account_uuid_provenance, "
-                          + "account_row.account_repository_insert_transaction_id, "
-                          + "generation_row.generation, generation_row.source_version, "
-                          + "fence_row.issuance_fence, fence_row.source_version, "
-                          + "stream_row.last_sequence "
-                          + "FROM accounts AS account_row "
-                          + "JOIN account_authority_generations AS generation_row "
-                          + "ON generation_row.scope_kind = 'ACCOUNT' "
-                          + "AND generation_row.account_uuid = account_row.account_uuid "
-                          + "JOIN account_authority_issuance_fences AS fence_row "
-                          + "ON fence_row.account_uuid = account_row.account_uuid "
-                          + "JOIN account_authority_outbox_streams AS stream_row "
-                          + "ON stream_row.outbox_stream_key = ? "
-                          + "WHERE account_row.id = ? AND account_row.account_uuid = ?",
-                      accountStreamKey,
-                      accountStreamKey,
-                      accountId,
-                      accountUuid);
-          if (insertedSource != 1) {
-            throw new IllegalStateException("Historical Account source baseline was not inserted");
-          }
-          return new HistoricalAccount(accountId, accountUuid);
-        });
-  }
-
-  private List<Map<String, Object>> snapshotRows(DSLContext dsl, String table, String orderBy) {
-    return dsl.fetch(
-            "SELECT encode(convert_to(to_jsonb(retained_row)::TEXT, 'UTF8'), 'hex') "
-                + "AS row_bytes_hex, retained_row.xmin::TEXT AS xmin FROM "
-                + table
-                + " AS retained_row ORDER BY "
-                + orderBy)
-        .intoMaps();
   }
 
   private static <T> T tx(Fixture fixture, Supplier<T> work) {

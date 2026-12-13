@@ -49,14 +49,12 @@ record CidrBlock(byte[] network, int prefixBits) {
   }
 
   static String normalizeIpLiteral(String value) {
-    if (value == null) {
-      return null;
-    }
-    String trimmed = value.trim();
-    if (trimmed.isEmpty()) {
-      return null;
-    }
-    byte[] addressBytes = parseIpLiteral(trimmed);
+    var address = ipLiteralAddress(value);
+    return address == null ? null : address.getHostAddress();
+  }
+
+  static InetAddress ipLiteralAddress(String value) {
+    byte[] addressBytes = parseIpLiteral(value);
     if (addressBytes == null) {
       return null;
     }
@@ -64,7 +62,7 @@ record CidrBlock(byte[] network, int prefixBits) {
       addressBytes = ipv4MappedAddressBytes(addressBytes);
     }
     try {
-      return InetAddress.getByAddress(addressBytes).getHostAddress();
+      return InetAddress.getByAddress(addressBytes);
     } catch (Exception ignored) {
       return null;
     }

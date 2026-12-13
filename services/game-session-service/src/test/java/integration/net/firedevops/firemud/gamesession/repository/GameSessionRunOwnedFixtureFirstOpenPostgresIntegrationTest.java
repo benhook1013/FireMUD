@@ -3,9 +3,7 @@ package integration.net.firedevops.firemud.gamesession.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
-import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.common.smoke.RunOwnedInitialAdmissionFixtureWireCodec;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest;
@@ -22,13 +20,10 @@ import net.firedevops.firemud.gamesession.repository.CanonicalGameInstanceLaunch
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerTestFixtures;
 import net.firedevops.firemud.gamesession.repository.CanonicalInitialAdmissionIntentRepository;
 import net.firedevops.firemud.gamesession.repository.CanonicalInitialAdmissionRepository;
-import net.firedevops.firemud.gamesession.repository.GameSessionAuthoredWorldSourceRepository;
-import net.firedevops.firemud.gamesession.repository.GameSessionAuthoredWorldSourceRepository.IntakeReceipt;
 import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalAdmissionPointerRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalInstanceLaunchRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalInstanceLaunchRepository.FixtureCanonicalInstanceLaunch;
 import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalRealmCatalogRepository;
-import net.firedevops.firemud.gamesession.repository.GameSessionFreshTenantAssociationRepository;
 import net.firedevops.firemud.gamesession.repository.GameplayAdmissionPointerEventRepository;
 import net.firedevops.firemud.gamesession.repository.RunOwnedFixtureRuntimeCompletionRepository;
 import net.firedevops.firemud.gamesession.service.CanonicalPlayerRouteReadService;
@@ -82,16 +77,14 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
     AuthoredWorldSourceEvidence source = source();
     RunOwnedInitialAdmissionLaunchEvidence evidence = launchEvidence(source);
     UUID fixtureOperationId = UUID.fromString(evidence.fixtureCapability().operationId());
-    IntakeReceipt receipt =
-        Objects.requireNonNull(
-            f.transactions.execute(status -> f.sources.register(fixtureOperationId, source)));
-    f.transactions.executeWithoutResult(
-        status ->
-            f.tenantAssociations.associateFresh(
-                associationOperationId(source), NAMESPACE, receipt, evidence.creationEvidence()));
+    // The fixed fixture launch owner must establish the intake and tenant
+    // association from the verified source on this fresh schema.
     FixtureCanonicalInstanceLaunch launch =
         f.instanceLaunches.createVerifiedFixtureStartingLaunch(evidence);
     var catalog = launch.catalog().snapshot();
+    assertThat(catalog.sourceIntakeReceipt().source()).isEqualTo(source);
+    assertThat(launch.catalog().association().sourceEvidence())
+        .isEqualTo(evidence.creationEvidence());
     var association =
         f.launches
             .readForInitialAdmission(
@@ -162,10 +155,9 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
     assertThat(intentReplay.holdRequest().canonicalRequestBytes())
         .isEqualTo(intent.holdRequest().canonicalRequestBytes());
     assertThat(intentReplay.sourceBinding()).isEqualTo(intent.sourceBinding());
-    assertThatThrownBy(
-            () ->
-                f.transactions.execute(
-                    status -> f.intents.reserveHumanStarting(holdRequest, lifecycleRequest)))
+    assertThatThrownBy(() ->
+            f.transactions.execute(
+                status -> f.intents.reserveHumanStarting(holdRequest, lifecycleRequest)))
         .isInstanceOf(IllegalStateException.class);
 
     var hold =
@@ -195,15 +187,13 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
         .containsEntry("status", "PENDING");
 
     // A raw STARTING -> RUNNING update without the retained fixture completion is refused.
-    assertThatThrownBy(
-            () ->
-                f.transactions.executeWithoutResult(
-                    status ->
-                        f.dsl.execute(
-                            "UPDATE game_instances SET status = 'RUNNING', "
-                                + "row_version = row_version + 1 WHERE tenant_id = ? AND id = ?",
-                            association.gameSessionTenantId(),
-                            launch.gameInstanceId())))
+    assertThatThrownBy(() ->
+            f.transactions.executeWithoutResult(status ->
+                f.dsl.execute(
+                    "UPDATE game_instances SET status = 'RUNNING', "
+                        + "row_version = row_version + 1 WHERE tenant_id = ? AND id = ?",
+                    association.gameSessionTenantId(),
+                    launch.gameInstanceId())))
         .hasStackTraceContaining("requires its exact retained runtime completion");
     assertThat(runtimeStatus(f, association.gameSessionTenantId(), launch.gameInstanceId()))
         .isEqualTo("STARTING");
@@ -386,12 +376,6 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
         controlledCapabilityInput, source);
   }
 
-  private static UUID associationOperationId(AuthoredWorldSourceEvidence source) {
-    return UUID.nameUUIDFromBytes(
-        ("test-only-gs-fresh-association:" + source.canonicalTenantId())
-            .getBytes(StandardCharsets.UTF_8));
-  }
-
   private static UUID uuid(int value) {
     return UUID.fromString(String.format("%08d-1111-4111-8111-111111111111", value));
   }
@@ -420,8 +404,6 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
     return new Fixture(
         dsl,
         transactions,
-        new GameSessionAuthoredWorldSourceRepository(dsl),
-        new GameSessionFreshTenantAssociationRepository(dsl),
         catalogs,
         new GameSessionCanonicalInstanceLaunchRepository(
             dsl, transactionManager, NAMESPACE, catalogs),
@@ -434,8 +416,6 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
   private record Fixture(
       DSLContext dsl,
       TransactionTemplate transactions,
-      GameSessionAuthoredWorldSourceRepository sources,
-      GameSessionFreshTenantAssociationRepository tenantAssociations,
       GameSessionCanonicalRealmCatalogRepository catalogs,
       GameSessionCanonicalInstanceLaunchRepository instanceLaunches,
       CanonicalGameInstanceLaunchAssociationRepository launches,

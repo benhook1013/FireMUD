@@ -30,6 +30,7 @@ The scripts here serve three different lanes:
 - `link-check.sh`
   - Runs the repository documentation link checker with Lychee.
   - This is the script behind the Gradle `linkCheck` task and docs-link validation workflows.
+  - Requires curl 7.71.0 or later when it downloads Lychee into an empty cache (it uses `--retry-all-errors`).
 
 ## Choosing The Right Tool
 

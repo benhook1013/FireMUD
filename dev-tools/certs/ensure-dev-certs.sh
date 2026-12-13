@@ -24,6 +24,64 @@ compose_certificate_matches_private_key() {
   [[ "$certificate_public_key" == "$private_key_public_key" ]]
 }
 
+# Read the verified leaf's typed SAN bytes rather than searching OpenSSL's
+# comma-formatted display text. Other GeneralNames (e.g. DNS aliases) do not
+# establish a workload's service identity.
+compose_workload_has_exact_uri_san() {
+  openssl x509 -in "$1" -outform DER | python3 -c '
+import sys
+
+
+def fields(data):
+    while data:
+        if len(data) < 2 or data[0] & 31 == 31:
+            raise ValueError
+        tag, size = data[:2]
+        start = 2
+        if size & 128:
+            width = size & 127
+            if not 1 <= width <= 3 or len(data) < start + width:
+                raise ValueError
+            size = int.from_bytes(data[start:start + width], "big")
+            start += width
+        end = start + size
+        if end > len(data):
+            raise ValueError
+        yield tag, data[start:end]
+        data = data[end:]
+
+
+try:
+    der = memoryview(sys.stdin.buffer.read(65537))
+    if len(der) > 65536:
+        raise ValueError
+    (certificate_tag, certificate), = fields(der)
+    (tbs_tag, tbs), _, _ = fields(certificate)
+    if (certificate_tag, tbs_tag) != (0x30, 0x30):
+        raise ValueError
+    extensions, = (body for tag, body in fields(tbs) if tag == 0xA3)
+    (extension_tag, extension_sequence), = fields(extensions)
+    if extension_tag != 0x30:
+        raise ValueError
+    # 2.5.29.17 is subjectAltName; [6] is the URI GeneralName.
+    san, = (
+        extension
+        for tag, body in fields(extension_sequence)
+        if tag == 0x30
+        and (extension := list(fields(body)))
+        and extension[0] == (0x06, b"\x55\x1d\x11")
+    )
+    if [tag for tag, _ in san] not in ([0x06, 0x04], [0x06, 0x01, 0x04]):
+        raise ValueError
+    (san_tag, names), = fields(san[-1][1])
+    uris = [uri for tag, uri in fields(names) if tag == 0x86]
+    valid = san_tag == 0x30 and uris == [sys.argv[1].encode("ascii")]
+except ValueError:
+    valid = False
+sys.exit(0 if valid else 1)
+' "$2"
+}
+
 migrate_legacy_world_management_leaf() {
   local requested_root="$1" authority_dir="$2" service_dir="$3"
   local staged_certificate staged_private_key san_output
@@ -64,14 +122,14 @@ migrate_legacy_world_management_leaf() {
 }
 
 ensure_compose_mtls_certs() {
-  local requested_root="$1"
+  local requested_root="$1" mode="$2"
   local ownership_helper="$SCRIPT_DIR/../smoke/run-owned-compose.sh"
   # The smoke wrappers claim/require the project before invoking this mode.
   # Re-derive the run-owned location here so an arbitrary host path cannot be
   # mounted into a Compose application container.
   # shellcheck disable=SC1090,SC1091 # The ownership helper is resolved relative to this script at runtime.
   source "$ownership_helper"
-  _firemud_smoke_prepare
+  _firemud_smoke_prepare "$mode" || return 1
 
   local expected_root="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls"
   if [[ "$requested_root" != "$expected_root" || "$requested_root" != /* ]]; then
@@ -86,6 +144,7 @@ ensure_compose_mtls_certs() {
     return 1
   fi
   if [[ ! -e "$requested_root" ]]; then
+    [[ "$mode" != reuse-only ]] || { echo "Retained Compose mTLS root is missing." >&2; return 1; }
     mkdir -m 700 -- "$requested_root"
   fi
   if [[ -L "$requested_root" || ! -d "$requested_root" || "$(stat -Lc '%u %a %F' "$requested_root")" != "$owner_id 700 directory" ]]; then
@@ -95,19 +154,22 @@ ensure_compose_mtls_certs() {
 
   authority_dir="$requested_root/authority"
   if [[ ! -e "$authority_dir" ]]; then
+    [[ "$mode" != reuse-only ]] || { echo "Retained Compose mTLS authority is missing." >&2; return 1; }
     mkdir -m 700 -- "$authority_dir"
   fi
   if [[ -L "$authority_dir" || ! -d "$authority_dir" ]]; then
     echo "Compose mTLS authority path must be a real directory." >&2
     return 1
   fi
-  chmod 700 "$authority_dir"
+  if [[ "$mode" != reuse-only ]]; then
+    chmod 700 "$authority_dir"
+  fi
   if [[ "$(stat -Lc '%u %a %F' "$authority_dir")" != "$owner_id 700 directory" ]]; then
     echo "Compose mTLS authority fixture must be an owner-only (0700) directory." >&2
     return 1
   fi
   if [[ ! -f "$authority_dir/ca.crt" || ! -f "$authority_dir/ca.key" || ! -f "$authority_dir/client.crt" || ! -f "$authority_dir/client.key" ]]; then
-    if [[ -n "$(find "$authority_dir" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+    if [[ "$mode" == reuse-only || -n "$(find "$authority_dir" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
       echo "Compose mTLS authority fixture is incomplete; refusing to replace existing material." >&2
       return 1
     fi
@@ -120,8 +182,17 @@ ensure_compose_mtls_certs() {
       return 1
     fi
   done
-  chmod 600 "$authority_dir/ca.key" "$authority_dir/client.key"
-  chmod 644 "$authority_dir/ca.crt" "$authority_dir/client.crt"
+  if [[ "$mode" == reuse-only ]]; then
+    for authority_file in ca.key client.key; do
+      if [[ "$(stat -Lc '%u %a' "$authority_dir/$authority_file")" != "$owner_id 600" ]]; then
+        echo "Retained Compose mTLS authority/$authority_file must already be owned by the invoking user and have mode 0600." >&2
+        return 1
+      fi
+    done
+  else
+    chmod 600 "$authority_dir/ca.key" "$authority_dir/client.key"
+    chmod 644 "$authority_dir/ca.crt" "$authority_dir/client.crt"
+  fi
   openssl verify -CAfile "$authority_dir/ca.crt" "$authority_dir/client.crt" >/dev/null
 
   workloads_dir="$requested_root/workloads"
@@ -138,6 +209,7 @@ ensure_compose_mtls_certs() {
       return 1
     fi
   else
+    [[ "$mode" != reuse-only ]] || { echo "Retained Compose mTLS workloads are missing." >&2; return 1; }
     COMPOSE_MTLS_STAGE_ROOT="$requested_root"
     COMPOSE_MTLS_STAGE_DIR="$(mktemp -d "$requested_root/.workloads.XXXXXX")"
     chmod 700 "$COMPOSE_MTLS_STAGE_DIR"
@@ -167,6 +239,7 @@ ensure_compose_mtls_certs() {
   fi
 
   if ((validate_workloads)); then
+    local identity_recovery="Start a new claimed smoke run to generate a fresh certificate fixture."
     if [[ -L "$workloads_dir" ]]; then
       echo "Compose mTLS workloads path must be a real directory." >&2
       return 1
@@ -194,7 +267,12 @@ ensure_compose_mtls_certs() {
         echo "Compose mTLS workload directory must contain only its leaf certificate, private key, and CA certificate: $service" >&2
         return 1
       fi
-      openssl verify -CAfile "$service_dir/ca.crt" "$service_dir/client.crt" >/dev/null
+      if ! cmp -s "$authority_dir/ca.crt" "$service_dir/ca.crt" \
+        || ! openssl verify -CAfile "$authority_dir/ca.crt" "$service_dir/client.crt" >/dev/null; then
+        echo "Compose mTLS workload does not match the claimed run CA: $service" >&2
+        echo "$identity_recovery" >&2
+        return 1
+      fi
       if ! compose_certificate_matches_private_key "$service_dir/client.crt" "$service_dir/client.key"; then
         echo "Compose mTLS workload certificate and private key do not match: $service" >&2
         return 1
@@ -213,11 +291,27 @@ ensure_compose_mtls_certs() {
       echo "Compose mTLS workload fixture contains an unexpected service directory." >&2
       return 1
     fi
-    if [[ "$(openssl x509 -in "$workloads_dir/gateway/client.crt" -noout -ext subjectAltName)" != *"URI:spiffe://firemud/ns/dev/sa/spring-cloud-gateway"* ]]; then
+    if ! compose_workload_has_exact_uri_san "$workloads_dir/gateway/client.crt" \
+      spiffe://firemud/ns/dev/sa/spring-cloud-gateway; then
       echo "Compose mTLS workload has the wrong SPIFFE identity: gateway" >&2
+      echo "$identity_recovery" >&2
       return 1
     fi
-    for service in account-service game-session-service entity-management-service world-management-service game-design-service game-logic-service tcp-proxy-service; do
+    if ! openssl verify -CAfile "$authority_dir/ca.crt" -purpose sslserver \
+      -verify_hostname gateway "$workloads_dir/gateway/client.crt" >/dev/null; then
+      echo "Compose mTLS workload has the wrong server certificate for hostname gateway." >&2
+      echo "$identity_recovery" >&2
+      return 1
+    fi
+    for service in tcp-proxy-service game-logic-service; do
+      if ! compose_workload_has_exact_uri_san "$workloads_dir/$service/client.crt" \
+        "spiffe://firemud/ns/dev/sa/$service"; then
+        echo "Compose mTLS workload has the wrong SPIFFE identity: $service" >&2
+        echo "$identity_recovery" >&2
+        return 1
+      fi
+    done
+    for service in account-service game-session-service entity-management-service world-management-service game-design-service; do
       local san_output
       san_output="$(openssl x509 -in "$workloads_dir/$service/client.crt" -noout -ext subjectAltName)"
       if [[ "$service" == game-design-service ]]; then
@@ -227,15 +321,17 @@ ensure_compose_mtls_certs() {
         if [[ "${#gds_uri_sans[@]}" -ne 1 \
           || "${gds_uri_sans[0]:-}" != URI:spiffe://firemud/ns/dev/sa/game-design-service ]]; then
           echo "Compose mTLS workload has the wrong SPIFFE identity: $service" >&2
+          echo "$identity_recovery" >&2
           return 1
         fi
         continue
       fi
       if [[ "$san_output" != *"URI:spiffe://firemud/ns/dev/sa/$service"* ]]; then
-        if [[ "$service" != world-management-service ]] \
+        if [[ "$mode" == reuse-only || "$service" != world-management-service ]] \
           || ! migrate_legacy_world_management_leaf \
             "$requested_root" "$authority_dir" "$workloads_dir/$service"; then
           echo "Compose mTLS workload has the wrong SPIFFE identity: $service" >&2
+          echo "$identity_recovery" >&2
           return 1
         fi
       fi
@@ -246,12 +342,12 @@ ensure_compose_mtls_certs() {
 }
 
 if [[ "${1:-}" == "--compose-mtls" ]]; then
-  if [[ $# -ne 2 ]]; then
-    echo "usage: $0 --compose-mtls <run-owned-fixture-root>" >&2
+  if [[ $# -lt 2 || $# -gt 3 || ( $# -eq 3 && "$3" != reuse-only ) ]]; then
+    echo "usage: $0 --compose-mtls <run-owned-fixture-root> [reuse-only]" >&2
     exit 2
   fi
   trap cleanup_compose_mtls_stage EXIT
-  ensure_compose_mtls_certs "$2"
+  ensure_compose_mtls_certs "$2" "${3:-create-or-verify}"
   exit $?
 fi
 

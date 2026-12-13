@@ -69,7 +69,10 @@ import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
 import net.firedevops.firemud.common.tenant.FreshTenantCreatorDigest;
 import net.firedevops.firemud.common.tenant.FreshTenantCreatorEvidence;
 import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.ConnectionSettings;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.Database;
 import org.flywaydb.core.Flyway;
+import org.flywaydb.core.api.configuration.FluentConfiguration;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
@@ -87,6 +90,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /** Real Account source/auth owners with explicitly stipulated upstream creator/legal inputs. */
 final class AccountControlUiOwnerSourcesFixture {
+  private static final String CURRENT_CLONE_SCHEMA = "control_ui_owner_current";
   private static final String NAMESPACE = "control-ui-owner-proof";
   private static final String CONTROLLED_POLICY_SOURCE_ROOT =
       "/controlled-test/owner-protected-mount";
@@ -201,9 +205,7 @@ final class AccountControlUiOwnerSourcesFixture {
         null);
   }
 
-  /**
-   * Supplies an explicit shared abuse policy only for a proof that must reach credential owners.
-   */
+  /** Supplies an explicit shared abuse policy only for a proof that reaches credential owners. */
   AccountControlUiOwnerSourcesFixture(
       String jdbcUrl,
       String username,
@@ -214,6 +216,53 @@ final class AccountControlUiOwnerSourcesFixture {
       String migrationTarget,
       boolean ownedCompositionConnections,
       FreshTenantCreationEvidence creationEvidence,
+      AccountCredentialAbuseService credentialAbuse)
+      throws Exception {
+    this(
+        new DriverManagerDataSource(jdbcUrl, username, password),
+        root,
+        installNegativeIssuer,
+        tenant,
+        migrationTarget,
+        ownedCompositionConnections,
+        creationEvidence,
+        false,
+        credentialAbuse);
+  }
+
+  static void migrateCurrentTemplate(ConnectionSettings settings) {
+    var dataSource = cloneDataSource(settings);
+    dataSource.setSchema(CURRENT_CLONE_SCHEMA);
+    migrationConfiguration(dataSource, CURRENT_CLONE_SCHEMA).load().migrate();
+  }
+
+  static AccountControlUiOwnerSourcesFixture fromCurrentClone(
+      Database clone, Path root, UUID tenant) throws Exception {
+    return new AccountControlUiOwnerSourcesFixture(
+        cloneDataSource(clone.connectionSettings()),
+        root,
+        false,
+        tenant,
+        null,
+        false,
+        defaultCreation(tenant),
+        true,
+        null);
+  }
+
+  private static DriverManagerDataSource cloneDataSource(ConnectionSettings settings) {
+    return new DriverManagerDataSource(settings.url(), settings.username(), settings.password());
+  }
+
+  private AccountControlUiOwnerSourcesFixture(
+      DriverManagerDataSource dataSource,
+      Path root,
+      boolean installNegativeIssuer,
+      UUID tenant,
+      String migrationTarget,
+      boolean ownedCompositionConnections,
+      FreshTenantCreationEvidence creationEvidence,
+      boolean currentClone,
       AccountCredentialAbuseService credentialAbuse)
       throws Exception {
     this.creationEvidence = Objects.requireNonNull(creationEvidence, "creationEvidence");
@@ -228,14 +277,18 @@ final class AccountControlUiOwnerSourcesFixture {
               + " is supported");
     }
     this.tenant = Objects.requireNonNull(tenant);
-    String schema = "control_ui_owner_" + UUID.randomUUID().toString().replace("-", "");
-    var dataSource = new DriverManagerDataSource(jdbcUrl, username, password);
+    String schema =
+        currentClone
+            ? CURRENT_CLONE_SCHEMA
+            : "control_ui_owner_" + UUID.randomUUID().toString().replace("-", "");
     dataSource.setSchema(schema);
     migrationSource = dataSource;
     migrationSchema = schema;
-    var migrations = migrationConfiguration();
-    if (migrationTarget != null) migrations.target(migrationTarget);
-    migrations.load().migrate();
+    if (!currentClone) {
+      var migrations = migrationConfiguration(migrationSource, migrationSchema);
+      if (migrationTarget != null) migrations.target(migrationTarget);
+      migrations.load().migrate();
+    }
     compositionPool = ownedCompositionConnections ? new com.zaxxer.hikari.HikariDataSource() : null;
     try {
       if (compositionPool != null) {
@@ -258,25 +311,23 @@ final class AccountControlUiOwnerSourcesFixture {
           new AccountPlatformRestrictionOperationRepository(
               dsl, generations, outbox, sourceEvidence, restrictionBirths);
       account =
-          tx(
-              () -> {
-                Account candidate = new Account();
-                String suffix = UUID.randomUUID().toString();
-                candidate.setUsername("owner-" + suffix);
-                candidate.setEmail(suffix + "@example.test");
-                candidate.setPasswordHash(hash("test-only-disabled-password"));
-                candidate.setLoginAuthModes("EMAIL_OTP");
-                return accounts.save(candidate);
-              });
+          tx(() -> {
+            Account candidate = new Account();
+            String suffix = UUID.randomUUID().toString();
+            candidate.setUsername("owner-" + suffix);
+            candidate.setEmail(suffix + "@example.test");
+            candidate.setPasswordHash(hash("test-only-disabled-password"));
+            candidate.setLoginAuthModes("EMAIL_OTP");
+            return accounts.save(candidate);
+          });
       var creator = testCreation(account.getAccountUuid(), creationEvidence);
       var fresh =
           new FreshTenantIdentityAssociationRepository(dsl, creationEvidence.targetNamespace());
-      tx(
-          () -> {
-            fresh.importVerified(creator.creationEvidence());
-            generations.initializeTenantIfAbsent(tenant);
-            return null;
-          });
+      tx(() -> {
+        fresh.importVerified(creator.creationEvidence());
+        generations.initializeTenantIfAbsent(tenant);
+        return null;
+      });
       var pairs = new AccountMembershipPairAuthorityRepository(dsl);
       var memberships = new AccountTenantMembershipRepository(dsl, accounts, fresh, pairs);
       var roles = new AccountTenantMembershipRoleSnapshotRepository(dsl);
@@ -407,18 +458,17 @@ final class AccountControlUiOwnerSourcesFixture {
               restrictionOperations,
               dsl);
       challenges = new AccountEmailLoginChallengeRepository(dsl);
-      tx(
-          () -> {
-            var challenge = new AccountEmailLoginChallenge();
-            var now = LocalDateTime.now().withNano(0);
-            challenge.setAccountId(account.getId());
-            challenge.setCodeHash(hash(OTP));
-            challenge.setExpiresAt(now.plusMinutes(5));
-            challenge.setResendAvailableAt(now.plusMinutes(1));
-            challenge.setCreatedAt(now);
-            challenge.setUpdatedAt(now);
-            return challenges.save(challenge);
-          });
+      tx(() -> {
+        var challenge = new AccountEmailLoginChallenge();
+        var now = LocalDateTime.now().withNano(0);
+        challenge.setAccountId(account.getId());
+        challenge.setCodeHash(hash(OTP));
+        challenge.setExpiresAt(now.plusMinutes(5));
+        challenge.setResendAvailableAt(now.plusMinutes(1));
+        challenge.setCreatedAt(now);
+        challenge.setUpdatedAt(now);
+        return challenges.save(challenge);
+      });
       var primaryTarget =
           new AccountServiceImpl(
               accounts,
@@ -533,17 +583,16 @@ final class AccountControlUiOwnerSourcesFixture {
 
   /** Fresh real Account/auth sources only; no tenant membership or current restriction is added. */
   Account createGlobalAccount(String password) {
-    return tx(
-        () -> {
-          Account candidate = new Account();
-          String suffix = UUID.randomUUID().toString();
-          candidate.setUsername("global-owner-" + suffix);
-          candidate.setEmail(suffix + "@example.test");
-          candidate.setPasswordHash(hash(password));
-          candidate.setEmailVerified(true);
-          candidate.setLoginAuthModes(AccountLoginAuthModes.DEFAULT_SERIALIZED);
-          return accounts.save(candidate);
-        });
+    return tx(() -> {
+      Account candidate = new Account();
+      String suffix = UUID.randomUUID().toString();
+      candidate.setUsername("global-owner-" + suffix);
+      candidate.setEmail(suffix + "@example.test");
+      candidate.setPasswordHash(hash(password));
+      candidate.setEmailVerified(true);
+      candidate.setLoginAuthModes(AccountLoginAuthModes.DEFAULT_SERIALIZED);
+      return accounts.save(candidate);
+    });
   }
 
   /**
@@ -552,30 +601,29 @@ final class AccountControlUiOwnerSourcesFixture {
    * The ordinary createGlobalAccount helper deliberately remains uncertified for negative proofs.
    */
   Account createCertifiedGlobalAccount(String password) {
-    return tx(
-        () -> {
-          for (Category category : Category.values()) {
-            ensureControlledFreshEnrollmentPolicy(category);
-          }
-          String suffix = UUID.randomUUID().toString();
-          var result =
-              new AccountFreshEnrollmentRepository(
-                      dsl,
-                      accounts,
-                      new AccountFreshEnrollmentPolicyRepository(dsl),
-                      restrictionOperations)
-                  .enroll(
-                      new AccountFreshEnrollmentRequest(
-                          UUID.randomUUID(),
-                          "global-" + suffix,
-                          suffix + "@example.test",
-                          hash(password),
-                          true,
-                          AccountLoginAuthModes.DEFAULT_SERIALIZED));
-          assertThat(result.accountSecurityLock().receipt()).isPresent();
-          assertThat(result.platformAccessBan().receipt()).isPresent();
-          return accounts.findById(result.accountId()).orElseThrow();
-        });
+    return tx(() -> {
+      for (Category category : Category.values()) {
+        ensureControlledFreshEnrollmentPolicy(category);
+      }
+      String suffix = UUID.randomUUID().toString();
+      var result =
+          new AccountFreshEnrollmentRepository(
+                  dsl,
+                  accounts,
+                  new AccountFreshEnrollmentPolicyRepository(dsl),
+                  restrictionOperations)
+              .enroll(
+                  new AccountFreshEnrollmentRequest(
+                      UUID.randomUUID(),
+                      "global-" + suffix,
+                      suffix + "@example.test",
+                      hash(password),
+                      true,
+                      AccountLoginAuthModes.DEFAULT_SERIALIZED));
+      assertThat(result.accountSecurityLock().receipt()).isPresent();
+      assertThat(result.platformAccessBan().receipt()).isPresent();
+      return accounts.findById(result.accountId()).orElseThrow();
+    });
   }
 
   private void ensureControlledFreshEnrollmentPolicy(Category category) {
@@ -698,22 +746,21 @@ final class AccountControlUiOwnerSourcesFixture {
 
   /** Stores an actual hashed email-OTP challenge for the separate Account's real primary path. */
   AccountEmailLoginChallenge installGlobalOtp(Account globalAccount, String otp) {
-    return tx(
-        () -> {
-          challenges.lockAccountChallenge(globalAccount.getId());
-          if (challenges.findByAccountId(globalAccount.getId()).isPresent()) {
-            throw new IllegalStateException("Global Account already has an email challenge");
-          }
-          var now = LocalDateTime.now().withNano(0);
-          var challenge = new AccountEmailLoginChallenge();
-          challenge.setAccountId(globalAccount.getId());
-          challenge.setCodeHash(hash(otp));
-          challenge.setExpiresAt(now.plusMinutes(5));
-          challenge.setResendAvailableAt(now.plusMinutes(1));
-          challenge.setCreatedAt(now);
-          challenge.setUpdatedAt(now);
-          return challenges.save(challenge);
-        });
+    return tx(() -> {
+      challenges.lockAccountChallenge(globalAccount.getId());
+      if (challenges.findByAccountId(globalAccount.getId()).isPresent()) {
+        throw new IllegalStateException("Global Account already has an email challenge");
+      }
+      var now = LocalDateTime.now().withNano(0);
+      var challenge = new AccountEmailLoginChallenge();
+      challenge.setAccountId(globalAccount.getId());
+      challenge.setCodeHash(hash(otp));
+      challenge.setExpiresAt(now.plusMinutes(5));
+      challenge.setResendAvailableAt(now.plusMinutes(1));
+      challenge.setCreatedAt(now);
+      challenge.setUpdatedAt(now);
+      return challenges.save(challenge);
+    });
   }
 
   <T> T tx(Supplier<T> action) {
@@ -843,10 +890,11 @@ final class AccountControlUiOwnerSourcesFixture {
 
   /** Applies only the remaining real migrations, without rewriting retained fixture rows. */
   void upgradeToCurrent() {
-    migrationConfiguration().load().migrate();
+    migrationConfiguration(migrationSource, migrationSchema).load().migrate();
   }
 
-  private org.flywaydb.core.api.configuration.FluentConfiguration migrationConfiguration() {
+  private static FluentConfiguration migrationConfiguration(
+      DriverManagerDataSource migrationSource, String migrationSchema) {
     return Flyway.configure()
         .dataSource(migrationSource)
         .schemas(migrationSchema)

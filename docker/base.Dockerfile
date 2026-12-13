@@ -1,9 +1,10 @@
 # Shared base image for FireMUD services
-FROM eclipse-temurin:25.0.5_8-jre@sha256:ecdc0adb37bde1a281c4d245a3cd535004b1fc8322d560f5b09463b248c81df0
+FROM eclipse-temurin:25.0.5.1_2-jre@sha256:4ed132f6832e9804b123e89a849a7b4502756ae64a4ee08ebab939d9d5d0a9fa
 LABEL org.opencontainers.image.source="https://github.com/benhook1013/FireMUD"
 RUN set -eu; \
     sources="/etc/apt/sources.list.d/ubuntu.sources"; \
     mirror_list="/etc/apt/ubuntu-archive-mirrors.txt"; \
+    security_mirror_list="/etc/apt/ubuntu-security-mirrors.txt"; \
     test -f "$sources"; \
     if { \
         grep -Eq '^URIs:[[:space:]]*https?://archive\.ubuntu\.com/ubuntu/?[[:space:]]*$' "$sources" && \
@@ -27,7 +28,15 @@ RUN set -eu; \
             'https://mirror.math.princeton.edu/pub/ubuntu/' \
             > "$mirror_list"; \
         mirror_uri="mirror+file:$mirror_list"; \
-        sed -i -E "s|^URIs:[[:space:]]*https://archive[.]ubuntu[.]com/ubuntu/?[[:space:]]*\$|URIs: $mirror_uri|" "$sources"; \
+        printf '%s\tpriority:1\n%s\tpriority:2\n' \
+            'https://security.ubuntu.com/ubuntu/' \
+            'https://archive.ubuntu.com/ubuntu/' \
+            > "$security_mirror_list"; \
+        security_mirror_uri="mirror+file:$security_mirror_list"; \
+        sed -i -E \
+            -e "s|^URIs:[[:space:]]*https://archive[.]ubuntu[.]com/ubuntu/?[[:space:]]*\$|URIs: $mirror_uri|" \
+            -e "s|^URIs:[[:space:]]*https://security[.]ubuntu[.]com/ubuntu/?[[:space:]]*\$|URIs: $security_mirror_uri|" \
+            "$sources"; \
     fi; \
     if grep -Eq '^URIs:[[:space:]]*http://(archive|security)\.ubuntu\.com/ubuntu/?[[:space:]]*$|^URIs:[[:space:]]*http://ports\.ubuntu\.com/ubuntu-ports/?[[:space:]]*$' "$sources"; then \
         echo "Ubuntu sources must use HTTPS." >&2; \

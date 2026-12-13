@@ -6,10 +6,7 @@ Accepted
 
 ## Implementation Status
 
-The machine-readable matrix and substantial static Gateway route/blocking tests exist, but the route inventory is incomplete, several Gateway routes remain broad families, and the matrix is not consumed by generated completeness checks or shared runtime middleware.
-
-- **Partial; focused static safeguard present, execution unrun here:** Production and test-profile Gateway configuration exposes only the curated route set and rejects coarse public catchall paths. Focused proof is recorded by [`GatewayRoutesConfigurationProdTest`](../../../services/spring-cloud-gateway/src/test/java/net/firedevops/firemud/springcloudgateway/config/GatewayRoutesConfigurationProdTest.java) (`publicRouteAllowlistExposesOnlyCuratedEdgeRoutes`, `prodProfileHasNoCoarsePublicCatchallRouteFallbacks`) and [`GatewayRoutesConfigurationTestProfileTest`](../../../services/spring-cloud-gateway/src/test/java/net/firedevops/firemud/springcloudgateway/config/GatewayRoutesConfigurationTestProfileTest.java) (`testProfileUsesCanonicalCuratedPublicRouteIds`, `testProfileHasNoCoarsePublicCatchallRouteFallbacks`).
-- **Unavailable/unproven complete safeguard:** Generated inventory comparison, shared route middleware, strict profile/audience enforcement, active issued-token registry enforcement, and universal runtime denial of unclassified protected routes are not currently proven. Current JWT middleware does not yet enforce the complete issued-token registry, route-class, token-profile, authority-generation, and cross-tenant distinctions documented here. Acceptance of this target makes no completion claim.
+Partially implemented: the route inventory is incomplete and the matrix does not drive generated completeness checks or shared runtime middleware, so runtime denial of unclassified routes and full token-profile enforcement are unproven. Status and proof: [Shared Runtime, Service Contracts, and Persistence tracker](../../project-management/implementation-tracking/shared-runtime-contracts-and-persistence.md).
 
 ## Decision Record
 

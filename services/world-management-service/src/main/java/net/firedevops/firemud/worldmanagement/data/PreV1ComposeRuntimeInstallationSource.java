@@ -8,10 +8,11 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationReg
 import net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationRegistry.RegistryUnavailableException;
 
 /**
- * Pre-v1 waiver (ADR 0185): Compose has no deployed installation controller, so the run-owned
- * fixture reads its runtime installation inventory from a root-owned, read-only file written by the
- * smoke wrapper. Holding re-reads the exact bytes; it cannot prevent a root change, which the
- * deployed controller must do before v1. Never used under the prod profile.
+ * Unqualified Compose smoke fixture: the run-owned fixture reads its runtime installation inventory
+ * from a root-owned, read-only file written by the smoke wrapper. Holding re-reads the exact bytes;
+ * it cannot prevent a root change as the deployed installation controller must. ADR 0185 covers
+ * data disposal only and does not authorize this substitute for the protected installation source.
+ * Never used under the prod profile.
  */
 public final class PreV1ComposeRuntimeInstallationSource
     implements WorldRuntimeInstallationRegistry.ProtectedInstallationSource {

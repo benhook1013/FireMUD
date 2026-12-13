@@ -44,15 +44,14 @@ class CanonicalGameplayCapacityOriginRecoveryReceiverTest {
         .withValue(
             GrpcPeerIdentity.CONTEXT_KEY,
             GrpcPeerIdentity.parseUri("spiffe://firemud/ns/other/sa/account-service").orElseThrow())
-        .run(
-            () -> {
-              assertThatThrownBy(() -> receiver.receiveExact(null, null, new Metadata()))
-                  .isInstanceOfSatisfying(
-                      StatusRuntimeException.class,
-                      e ->
-                          org.assertj.core.api.Assertions.assertThat(e.getStatus().getCode())
-                              .isEqualTo(Status.Code.PERMISSION_DENIED));
-            });
+        .run(() -> {
+          assertThatThrownBy(() -> receiver.receiveExact(null, null, new Metadata()))
+              .isInstanceOfSatisfying(
+                  StatusRuntimeException.class,
+                  e ->
+                      org.assertj.core.api.Assertions.assertThat(e.getStatus().getCode())
+                          .isEqualTo(Status.Code.PERMISSION_DENIED));
+        });
     verifyNoInteractions(owner);
   }
 
@@ -65,15 +64,14 @@ class CanonicalGameplayCapacityOriginRecoveryReceiverTest {
             GrpcPeerIdentity.CONTEXT_KEY,
             GrpcPeerIdentity.parseUri("spiffe://firemud/ns/" + NS + "/sa/account-service")
                 .orElseThrow())
-        .run(
-            () -> {
-              assertThatThrownBy(() -> receiver.receiveExact(null, null, headers))
-                  .isInstanceOfSatisfying(
-                      StatusRuntimeException.class,
-                      e ->
-                          org.assertj.core.api.Assertions.assertThat(e.getStatus().getCode())
-                              .isEqualTo(Status.Code.PERMISSION_DENIED));
-            });
+        .run(() -> {
+          assertThatThrownBy(() -> receiver.receiveExact(null, null, headers))
+              .isInstanceOfSatisfying(
+                  StatusRuntimeException.class,
+                  e ->
+                      org.assertj.core.api.Assertions.assertThat(e.getStatus().getCode())
+                          .isEqualTo(Status.Code.PERMISSION_DENIED));
+        });
     verifyNoInteractions(owner);
   }
 }

@@ -25,6 +25,11 @@ SMOKE_TIMEOUT_SECONDS=${SMOKE_TIMEOUT_SECONDS:-10}
 SMOKE_LOOK_TIMEOUT_SECONDS=${SMOKE_LOOK_TIMEOUT_SECONDS:-60}
 SMOKE_MUTATION_EXTENSION=${SMOKE_MUTATION_EXTENSION:-false}
 SMOKE_MUTATION_BOUNDARY=${SMOKE_MUTATION_BOUNDARY:-}
+if [[ "${FIREMUD_SMOKE_ADMISSION_QUALIFICATION:-baseline}" == held \
+    && ( "$SMOKE_MUTATION_EXTENSION" == true || "$SMOKE_MUTATION_EXTENSION" == 1 ) ]]; then
+  echo "Mutation mode requires admitted gameplay; refusing held-admission qualification." >&2
+  exit 1
+fi
 require_smoke_mutation_boundary
 if [[ "$SMOKE_MUTATION_EXTENSION" == "true" ]]; then
   if [[ "$SMOKE_GAME_SESSION_WS_URL" != "ws://localhost:8086/ws/game" ]]; then
@@ -82,8 +87,10 @@ sys.path.insert(0, str(repo_root / "dev-tools" / "smoke"))
 from smoke_common import (
     PlayEntitlementUnavailable,
     canonical_fixture_play_steps,
+    fixture_worlds_response_contains_selector,
+    worlds_response_contains_selector,
     gameplay_item_container_equipment_steps,
-    websocket_fail_closed_play_steps,
+    login_play_look_steps,
     run_websocket_smoke_session,
     verify_smoke_account,
     wait_for_account_schema,
@@ -155,12 +162,17 @@ elif fixture_mode:
         "check_hostname": True,
     }
 else:
-    steps = websocket_fail_closed_play_steps(
+    # Both wrappers require positive backend PLAY/LOOK. An entitlement refusal
+    # must reach the existing exit-86 classification, not count as admission.
+    steps = login_play_look_steps(
         login_email,
         password,
         world,
         worlds_expect,
         login_expect,
+        play_expect,
+        look_expect,
+        look_timeout=look_timeout_seconds,
     )
 if not fixture_mode:
     steps += [("LOGOUT", ["OK LOGOUT", "Logged out."], "LOGOUT")]
@@ -180,6 +192,10 @@ try:
         retriable_exceptions=(OSError, websocket.WebSocketException),
         session_label=f"WebSocket session {websocket_url}",
         discovery_selector=world,
+        discovery_response_contains_selector=(
+            fixture_worlds_response_contains_selector if fixture_mode
+            else worlds_response_contains_selector
+        ),
         step_results=[],
     )
 except PlayEntitlementUnavailable as exc:

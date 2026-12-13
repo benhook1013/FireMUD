@@ -20,8 +20,12 @@ import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleGrpcCodec;
 import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
+import net.firedevops.firemud.worldmanagement.service.RoomService;
+import net.firedevops.firemud.worldmanagement.service.impl.RunOwnedFixtureLookWorldGrpcService;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceLifecycleReadGrpcService;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceLifecycleReadRepository;
+import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureLookRoomRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureLookRoomResponse;
 import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureStartRoomRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureStartRoomResponse;
 import net.firedevops.firemud.worldmanagement.v1.ReadWorldCanonicalInstanceLifecycleRequest;
@@ -270,6 +274,54 @@ class WorldCanonicalInstanceLifecycleReadGrpcServiceTest {
                 read, admitted.value.getLifecycle()))
         .isEqualTo(evidence);
     verify(repository).readRunOwnedFixtureStartRoom(read);
+  }
+
+  @Test
+  void fixtureRoomReadsDistinguishInconsistentEvidenceFromUnavailableAndMissing() {
+    var repository = mock(WorldCanonicalInstanceLifecycleReadRepository.class);
+    var rooms = mock(RoomService.class);
+    var start = new WorldCanonicalInstanceLifecycleReadGrpcService(repository, "test");
+    var look = new RunOwnedFixtureLookWorldGrpcService(repository, rooms, "test");
+    var selector = request("test");
+    var lifecycleRequest = WorldCanonicalInstanceLifecycleGrpcCodec.toRequest(selector);
+    var startRequest =
+        ReadRunOwnedFixtureStartRoomRequest.newBuilder().setLifecycle(lifecycleRequest).build();
+    var lookRequest =
+        ReadRunOwnedFixtureLookRoomRequest.newBuilder()
+            .setLifecycle(lifecycleRequest)
+            .setExpectedRoomInstanceKey("R-37")
+            .setPreferredLocale("en")
+            .build();
+    var invalid =
+        new WorldCanonicalInstanceLifecycleReadRepository.InvalidLifecycleEvidenceException(
+            "private fixture evidence");
+    var unavailable = new DataAccessResourceFailureException("private fixture storage");
+    when(repository.readRunOwnedFixtureStartRoom(selector))
+        .thenThrow(invalid)
+        .thenThrow(unavailable)
+        .thenReturn(Optional.empty());
+    when(repository.readRunOwnedFixtureStartRoomView(selector, "R-37", "en", rooms))
+        .thenThrow(invalid)
+        .thenThrow(unavailable)
+        .thenReturn(Optional.empty());
+
+    for (var code :
+        List.of(Status.Code.FAILED_PRECONDITION, Status.Code.UNAVAILABLE, Status.Code.NOT_FOUND)) {
+      var startResult = new Collector<ReadRunOwnedFixtureStartRoomResponse>();
+      Context.current()
+          .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer("game-session-service", "test"))
+          .run(() -> start.readRunOwnedFixtureStartRoom(startRequest, startResult));
+      assertThat(startResult.error).isEqualTo(code);
+      assertThat(String.valueOf(startResult.description)).doesNotContain("private fixture");
+
+      var lookResult = new Collector<ReadRunOwnedFixtureLookRoomResponse>();
+      Context.current()
+          .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer("game-logic-service", "test"))
+          .run(() -> look.readRunOwnedFixtureLookRoom(lookRequest, lookResult));
+      assertThat(lookResult.error).isEqualTo(code);
+      assertThat(String.valueOf(lookResult.description)).doesNotContain("private fixture");
+    }
+    verifyNoInteractions(rooms);
   }
 
   private static Collector<ReadWorldCanonicalInstanceLifecycleResponse> call(

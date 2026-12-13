@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sourceable helper: prepares the pre-v1 (ADR 0185 gate waiver) Account JWT signer stand-in
+# Sourceable helper: prepares the pre-v1 Compose-only Account JWT signer stand-in
 # fixtures beside a run-owned Compose mTLS root and exports what
 # docker/docker-compose.pre-v1-login.override.yml needs.
 
@@ -7,17 +7,59 @@ prepare_pre_v1_signer_fixtures() {
   local cert_root="$1" root_dir out
   root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
   out="$cert_root.pre-v1-signer"
-  if [[ ! -f "$out/identity.json" ]]; then
-    rm -rf -- "$out"
-    python3 "$root_dir/dev-tools/smoke/pre-v1-signer-fixtures.py" "$out" "$cert_root/authority" \
-      --validator-leaf "$cert_root/workloads/game-session-service/client.crt" \
-      --validator-ip 172.30.0.20 \
-      --account-leaf "$cert_root/workloads/account-service/client.crt" || return 1
+  if [[ -f "$out/identity.json" ]]; then
+    reuse_pre_v1_signer_fixtures "$cert_root"
+    return
   fi
+  rm -rf -- "$out"
+  python3 "$root_dir/dev-tools/smoke/pre-v1-signer-fixtures.py" "$out" "$cert_root/authority" \
+    --compose-bind-mounts --validator-leaf "$cert_root/workloads/game-session-service/client.crt" \
+    --validator-ip 172.30.0.20 \
+    --account-leaf "$cert_root/workloads/account-service/client.crt" || return 1
+  _export_pre_v1_signer_fixtures "$out"
+}
+
+reuse_pre_v1_signer_fixtures() {
+  local cert_root="$1" out="$1.pre-v1-signer" part path root_dir
+  local -a files=(
+    identity.json kube/tls.crt kube/tls.key kube/token
+    account-jwt-api/binding.json account-jwt-api/serving-ca.pem
+    account-jwt-api/validator-inventory.json api-token/token
+    materializer/tls.crt materializer/tls.key materializer/ca.crt
+    materializer-binding/binding.properties readiness-binding/binding.properties
+    keyrings/request-digest/keyring keyrings/response-envelope/keyring
+  )
+  if [[ "$cert_root" != "$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls" ||
+        -L "$out" || ! -d "$out" || ! -O "$out" ]]; then
+    echo "Retained pre-v1 signer fixtures do not match the claimed project; start a fresh claimed run." >&2
+    return 1
+  fi
+  for path in "$out"/{kube,account-jwt-api,api-token,materializer,materializer-binding,readiness-binding,keyrings,keyrings/request-digest,keyrings/response-envelope}; do
+    if [[ -L "$path" || ! -d "$path" || ! -O "$path" ]]; then
+      echo "Retained pre-v1 signer fixtures are incomplete; start a fresh claimed run." >&2
+      return 1
+    fi
+  done
+  for part in "${files[@]}"; do
+    path="$out/$part"
+    if [[ -L "$path" || ! -f "$path" || ! -O "$path" || ! -r "$path" || ! -s "$path" ]]; then
+      echo "Retained pre-v1 signer fixtures are incomplete; start a fresh claimed run." >&2
+      return 1
+    fi
+  done
+  root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+  python3 "$root_dir/dev-tools/smoke/pre-v1-signer-fixtures.py" "$out" "$cert_root/authority" \
+    --check-retained --validator-leaf "$cert_root/workloads/game-session-service/client.crt" \
+    --account-leaf "$cert_root/workloads/account-service/client.crt" || return 1
+  _export_pre_v1_signer_fixtures "$out"
+}
+
+_export_pre_v1_signer_fixtures() {
+  local out="$1"
   FIREMUD_PRE_V1_SIGNER_FIXTURES="$out"
-  FIREMUD_PRE_V1_NAMESPACE_UID="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["expectedNamespaceUid"])' "$out/identity.json")"
-  FIREMUD_PRE_V1_CLUSTER_UID="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["expectedClusterIncarnationUid"])' "$out/identity.json")"
-  FIREMUD_PRE_V1_CONFIG_MAP_UID="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["configMapUid"])' "$out/identity.json")"
+  FIREMUD_PRE_V1_NAMESPACE_UID="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["expectedNamespaceUid"])' "$out/identity.json")" || return 1
+  FIREMUD_PRE_V1_CLUSTER_UID="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["expectedClusterIncarnationUid"])' "$out/identity.json")" || return 1
+  FIREMUD_PRE_V1_CONFIG_MAP_UID="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["configMapUid"])' "$out/identity.json")" || return 1
   export FIREMUD_PRE_V1_SIGNER_FIXTURES FIREMUD_PRE_V1_NAMESPACE_UID FIREMUD_PRE_V1_CLUSTER_UID \
     FIREMUD_PRE_V1_CONFIG_MAP_UID
   unset FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256

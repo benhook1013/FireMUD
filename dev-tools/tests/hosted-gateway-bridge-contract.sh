@@ -243,6 +243,9 @@ assert_restricted_workload(seed_job, 1000)
 gateway_deployment = named("Deployment", "spring-cloud-gateway")
 proxy_deployment = named("Deployment", "tcp-proxy-service")
 gateway, gateway_env = env_map(gateway_deployment)
+if not {"JAVA_TOOL_OPTIONS", "MALLOC_ARENA_MAX"} <= gateway_env.keys():
+    raise SystemExit("hosted Gateway render did not include both JVM footprint settings")
+validator._validate_gateway_container_environment(gateway, "pr-42")
 proxy, proxy_env = env_map(proxy_deployment)
 _, session_env = env_map(named("Deployment", "game-session-service"))
 if session_env.get("FIREMUD_GAMEPLAY_AUTHENTICATED_LISTENER_ENABLED") != "true" or session_env.get("FIREMUD_GAMEPLAY_AUTHENTICATED_LISTENER_PORT") != "8444":

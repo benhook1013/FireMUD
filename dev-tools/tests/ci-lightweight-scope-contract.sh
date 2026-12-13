@@ -11,6 +11,202 @@ MODULE_CHECK_WRAPPER="$ROOT_DIR/.github/scripts/run-gradle-module-checks.sh"
 
 node --test "$ROOT_DIR/.github/scripts/classify-change-scope.test.cjs"
 
+GITHUB_WORKSPACE="$ROOT_DIR" node - "$CI_WORKFLOW" "$CLASSIFIER" <<'JS_SCOPE'
+const assert = require("node:assert/strict");
+const {execFileSync} = require("node:child_process");
+const workflow = JSON.parse(execFileSync("python3", ["-c",
+  "import json,sys,yaml; print(json.dumps(yaml.safe_load(open(sys.argv[1]))))",
+  process.argv[2]], {encoding: "utf8"}));
+const compute = workflow.jobs.changes.steps.find(step => step.id === "compute").with.script;
+const classifier = require(process.argv[3]);
+const {ALL_MODULES, BOOTABLE_MODULES, classifyChangeScope} = classifier;
+const expectedClassifierPath = `${process.env.GITHUB_WORKSPACE}/.github/scripts/classify-change-scope.cjs`;
+assert.equal(process.argv[3], expectedClassifierPath, "test classifier must be the exact required workflow import");
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+const execute = new AsyncFunction("require", "github", "context", "core", compute);
+(async () => {
+  for (const [available, modules, compatible, classifierRunsAll = false] of [
+    [false, undefined, false],
+    [true, undefined, false],
+    [true, ALL_MODULES.filter(module => module !== "recovery-controller-service"), false],
+    [true, ALL_MODULES.filter(module => module !== "common-redis-contracts"), false],
+    [true, ALL_MODULES, true],
+    [true, ALL_MODULES, true, true],
+  ]) {
+    const outputs = {};
+    const githubClient = {};
+    const eventContext = {};
+    await execute(name => {
+      if (name === "node:fs") return {existsSync: () => available};
+      assert.equal(name, expectedClassifierPath, "workflow must not import an unexpected module");
+      return {
+        ALL_MODULES: modules,
+        classifyGithubChangeScope: async (githubArgument, contextArgument) => {
+          assert.equal(githubArgument, githubClient);
+          assert.equal(contextArgument, eventContext);
+          return {
+            runAll: classifierRunsAll,
+            affectedModules: classifierRunsAll ? ALL_MODULES : [],
+            bootableModules: classifierRunsAll ? [...BOOTABLE_MODULES] : [],
+            affectedServices: [], lightweightOnly: true,
+          };
+        },
+      };
+    }, githubClient, eventContext, {setOutput: (name, value) => outputs[name] = value, warning() {}});
+    const fullValidation = !compatible || classifierRunsAll;
+    assert.equal(outputs.run_all, String(fullValidation));
+    assert.equal(outputs.lightweight_only, String(!fullValidation));
+    assert.deepEqual(JSON.parse(outputs.affected_modules), fullValidation ? ALL_MODULES : []);
+    assert.deepEqual(JSON.parse(outputs.bootable_modules),
+      fullValidation ? [...BOOTABLE_MODULES] : []);
+    if (fullValidation) {
+      const otherModuleRows = JSON.parse(outputs.other_module_check_matrix);
+      for (const module of ["recovery-controller-service", "common-redis-contracts"]) {
+        assert.equal(otherModuleRows.filter(row => row.module === module && row.partition === "full").length, 1,
+          `fallback matrix must schedule exactly one full check for ${module}`);
+      }
+    }
+  }
+  const repo = {owner: "example", repo: "FireMUD"};
+  const base = "b".repeat(40);
+  const head = "a".repeat(40);
+  const otherCommit = "c".repeat(40);
+  const merge = "d".repeat(40);
+  async function runPullRequest({entries, scopeClassifier = classifier, count = entries.length,
+    response = {}, eventHead = head, eventBase = base, compareError = false,
+    checkout = {sha: merge, parents: [{sha: base}, {sha: head}]},
+    expectCheckout = true, expectCompare = expectCheckout}) {
+    const outputs = {};
+    const calls = [];
+    const githubClient = {
+      rest: {repos: {
+        async getCommit(options) {
+          calls.push(options);
+          return {data: checkout};
+        },
+        async compareCommitsWithBasehead(options) {
+          calls.push(options);
+          if (compareError) throw new Error("immutable comparison temporarily unavailable");
+          return {data: {
+            status: "ahead", base_commit: {sha: base}, merge_base_commit: {sha: base},
+            files: entries.map(entry => ({status: "modified", ...entry})),
+            ...response,
+          }};
+        },
+      }},
+    };
+    const eventContext = {eventName: "pull_request", repo, sha: merge,
+      payload: {pull_request: {number: 42, changed_files: count,
+        head: {sha: eventHead}, base: {sha: eventBase}}}};
+    await execute(name => {
+      if (name === "node:fs") return {existsSync: () => true};
+      assert.equal(name, expectedClassifierPath);
+      return scopeClassifier;
+    }, githubClient, eventContext,
+    {setOutput: (name, value) => outputs[name] = value, warning() {}});
+    assert.deepEqual(calls, [
+      ...(expectCheckout ? [{...repo, ref: merge}] : []),
+      ...(expectCompare ? [{...repo, basehead: base + "..." + head, per_page: 100}] : []),
+    ], "classification must prove the exact checkout before reading the event comparison");
+    return outputs;
+  }
+  function assertModuleScope(outputs, runAll, lightweightOnly, modules, bootableModules) {
+    assert.equal(outputs.run_all, String(runAll));
+    assert.equal(outputs.lightweight_only, String(lightweightOnly));
+    assert.deepEqual(JSON.parse(outputs.affected_modules), modules);
+    assert.deepEqual(JSON.parse(outputs.bootable_modules), bootableModules);
+  }
+  for (const [filename, runAll, lightweightOnly, expectedModules, expectedBootableModules] of [
+    ["services/account-service/README.md", false, true, [], []],
+    ["services/account-service/src/main/java/Example.java", false, false, ["account-service"], ["account-service"]],
+    ["services/new-service/README.md", true, false, ALL_MODULES, [...BOOTABLE_MODULES]],
+  ]) {
+    const outputs = await runPullRequest({entries: [{filename}]});
+    assertModuleScope(outputs, runAll, lightweightOnly, expectedModules, expectedBootableModules);
+  }
+  const legacyClassifier = {
+    ALL_MODULES: ALL_MODULES.filter(module => module !== "recovery-controller-service"),
+    classifyChangeScope() {
+      return {runAll: false, affectedServices: [], lightweightOnly: true,
+        docsChanged: true, frontendChanged: false, pythonChanged: false,
+        validationPythonChanged: false, designDocsChanged: false, postgresRuntimeProofChanged: false};
+    },
+  };
+  for (const [entries, qualified, expectsPython = false, expectsDesignDocs = false,
+    expectsPostgresProof = !qualified] of [
+    [[{filename: "design/README.md"}], true, false, true],
+    [[{filename: "README.md"}], true],
+    [[{filename: "services/account-service/README.md"}], true],
+    [[{filename: "AGENTS.md"}], true],
+    [[{filename: "DEVELOPER_SETUP.md"}], true],
+    [[{filename: "NOTICE.template.md"}], true],
+    [[{filename: "services/account-service/src/main/resources/runtime.md"}], false],
+    [[{filename: "DEVELOPER_SETUP.md", status: "renamed",
+      previous_filename: "services/account-service/src/main/resources/guide.md"}], false],
+    [[{filename: "README.md", status: "renamed", previous_filename: "design/guide.md"}], true, false, true],
+    [[{filename: "dev-tools/validation/check-flyway-versions.py"}], true, true],
+    [[{filename: "dev-tools/validation/test_validate_preview_artifact.py"}], true, true, false, true],
+    [[{filename: "dev-tools/validation/another_test.py", status: "renamed",
+      previous_filename: "dev-tools/validation/test_validate_preview_artifact.py"}], true, true, false, true],
+    [[{filename: "dev-tools/validation/gradle-run-supervisor.py"}], false],
+    [[{filename: "services/account-service/src/main/java/Example.java"}], false],
+    [[{filename: "services/recovery-controller-service/src/main/java/Example.java"}], false],
+    [[{filename: "README.md", status: "renamed", previous_filename: "services/new-service/Main.java"}], false],
+    [[{filename: "services/new-service/README.md"}], false],
+    [[{filename: "design/README.md", previous_filename: "services/new-service/Main.java"}], false],
+    [[{filename: "design/../services/Main.md"}], false],
+    [[{filename: "design/README.md", previous_filename: "docs/old.md"}], true, false, true],
+  ]) {
+    const outputs = await runPullRequest({entries, scopeClassifier: legacyClassifier});
+    assertModuleScope(outputs, !qualified, qualified, qualified ? [] : ALL_MODULES,
+      qualified ? [] : [...BOOTABLE_MODULES]);
+    assert.equal(outputs.validation_python_changed, String(!qualified || expectsPython));
+    assert.equal(outputs.python_changed, String(!qualified || expectsPython));
+    assert.equal(outputs.design_docs_changed, String(!qualified || expectsDesignDocs));
+    assert.equal(outputs.postgres_runtime_proof_changed, String(expectsPostgresProof),
+      "PostgreSQL proof must follow the exact path set and default to on without verified scope");
+  }
+  const legacyMarkdown = await runPullRequest({entries: [{filename: "README.md"}], scopeClassifier: legacyClassifier});
+  assert.equal(legacyMarkdown.docs_changed, "true",
+    "legacy lightweight Markdown classification must preserve docs_changed");
+  for (const scopeClassifier of [classifier, legacyClassifier]) {
+    const docs = [{filename: "design/README.md"}];
+    const diverged = await runPullRequest({entries: docs, scopeClassifier,
+      response: {status: "diverged", merge_base_commit: {sha: otherCommit}}});
+    assertModuleScope(diverged, true, false, ALL_MODULES, [...BOOTABLE_MODULES]);
+    assert.equal(diverged.postgres_runtime_proof_changed, "true",
+      "a diverged PR's old source path does not establish the merge checkout's scope");
+    for (const changes of [
+      {compareError: true},
+      {eventHead: null, eventBase: base, expectCheckout: false},
+      {eventHead: undefined, eventBase: "invalid", expectCheckout: false},
+      {count: 300, expectCheckout: false},
+      {checkout: {sha: merge, parents: [{sha: otherCommit}, {sha: head}]}, expectCompare: false},
+      {checkout: {sha: merge, parents: [{sha: head}, {sha: base}]}, expectCompare: false},
+      {checkout: {sha: otherCommit, parents: [{sha: base}, {sha: head}]}, expectCompare: false},
+      {count: 2},
+      {entries: [...docs, ...docs]},
+      {entries: [{...docs[0], status: "renamed"}]},
+      {response: {status: "behind"}},
+      {response: {base_commit: {sha: otherCommit}}},
+      {response: {merge_base_commit: {sha: otherCommit}}},
+      {response: {status: "diverged", merge_base_commit: {sha: head}}},
+      {response: {merge_base_commit: null}},
+    ]) {
+      const outputs = await runPullRequest({entries: docs, scopeClassifier, ...changes});
+      assertModuleScope(outputs, true, false, ALL_MODULES, [...BOOTABLE_MODULES]);
+      for (const gate of ["docs_changed", "frontend_changed", "python_changed", "design_docs_changed",
+        "validation_python_changed", "postgres_runtime_proof_changed"]) {
+        assert.equal(outputs[gate], "true", gate + " must run without verified scope");
+      }
+    }
+  }
+  const shared = classifyChangeScope(["services/common-redis-contracts/src/main/java/Example.java"]);
+  assert.deepEqual(shared.affectedModules, ALL_MODULES);
+  assert.ok(!shared.bootableModules.includes("common-redis-contracts"));
+})().catch(error => { console.error(error); process.exitCode = 1; });
+JS_SCOPE
+
 require_contains() {
   local path="$1"
   local expected="$2"
@@ -134,6 +330,23 @@ raise SystemExit(0)
             raise SystemExit(f"{module}/{partition} did not reach the complete module check")
         if "-PfullCheck" not in check or any(value not in check for value in expected_check_properties):
             raise SystemExit(f"{module}/{partition} lost its full-check selector arguments")
+        exclusions = [check[i + 1] for i, arg in enumerate(check) if arg == "-x"]
+        expected_exclusions = set()
+        if partition != "1":
+            suffixes = {"Main", "Test", "IntegrationTest"}
+            if module in ("account-service", "game-session-service"):
+                suffixes.add("TestFixtures")
+            if module in ("game-session-service", "world-management-service"):
+                suffixes.add("CrossServiceTest")
+            expected_exclusions = {
+                f":{module}:{tool}{suffix}"
+                for tool in ("checkstyle", "spotbugs")
+                for suffix in suffixes
+            } | {f":{module}:spotlessCheck"}
+        if set(exclusions) != expected_exclusions or len(exclusions) != len(expected_exclusions):
+            raise SystemExit(f"{module}/{partition} has unexpected static-check exclusions: {exclusions}")
+        if "-x" in prepare:
+            raise SystemExit(f"{module}/{partition} excluded tasks while preparing the source inventory")
 
     for module in ("account-service", "game-session-service", "world-management-service", "common-security"):
         result, entries = invoke(module, "full")
@@ -143,6 +356,8 @@ raise SystemExit(0)
         python_calls = [entry["args"] for entry in entries if entry["tool"] == "python3"]
         if len(bash_calls) != 1 or f":{module}:check" not in bash_calls[0]:
             raise SystemExit(f"full check entrypoint changed for {module}")
+        if "-x" in bash_calls[0]:
+            raise SystemExit(f"full check entrypoint skipped tasks for {module}")
         if "-PfullCheck" not in bash_calls[0] or any(
             call[0].endswith("slow_service_ci_test_partition.py") for call in python_calls
         ):
@@ -219,11 +434,12 @@ def evaluate_module_check_matrix(step, modules, output="module_check_matrix"):
     )
     if partition_set is None:
         raise SystemExit("ci workflow: slow-service partition allowlist is missing")
+    block_end = script.index("for (const [name, value] of Object.entries(outputs))", match.end())
     node_script = """
 const fs = require("node:fs");
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
 const outputs = { affected_modules: input.modules };
-const rows = new Function("outputs", `${input.partition_set}\n${input.assignment}\n${input.groups}\nreturn outputs[${JSON.stringify(input.output)}];`)(outputs);
+const rows = new Function("outputs", `${input.matrix_builder}\nreturn outputs[${JSON.stringify(input.output)}];`)(outputs);
 process.stdout.write(JSON.stringify(rows));
 """
     try:
@@ -234,9 +450,7 @@ process.stdout.write(JSON.stringify(rows));
             text=True,
             input=json.dumps({
                 "modules": modules,
-                "assignment": match.group(0).strip(),
-                "partition_set": partition_set.group(0).strip(),
-                "groups": "\n".join(re.findall(r"(?m)^.*outputs\.(?:other|account|game_session|world)_module_check_matrix = .*;$", script)),
+                "matrix_builder": script[partition_set.start():block_end],
                 "output": output,
             }),
         )
@@ -390,7 +604,6 @@ REMAINING_FULL_RUN_COMMANDS = (
     'bash ./dev-tools/tests/gradle-proof-tooling-contract.sh',
     'bash ./dev-tools/tests/testcontainers-disabled-contract.sh',
     'bash ./dev-tools/tests/pr-retarget-workflow-contract.sh',
-    'bash ./dev-tools/tests/static-analysis-summary-contract.sh',
     'bash ./dev-tools/tests/ci-validation-summary-contract.sh',
     'bash ./dev-tools/tests/security-summary-contract.sh',
     'bash ./dev-tools/tests/pr-runtime-image-publication-contract.sh',
@@ -405,6 +618,9 @@ REMAINING_FULL_RUN_COMMANDS = (
     'bash ./dev-tools/tests/hosted-gateway-bridge-contract.sh',
     'bash ./dev-tools/tests/postgres-runtime-upgrade-contract.sh',
     'bash ./dev-tools/tests/preview-runner-isolation-contract.sh',
+    'bash ./dev-tools/tests/privileged-workflow-policy-contract.sh',
+    'bash ./dev-tools/tests/required-gate-names-contract.sh',
+    'bash ./dev-tools/tests/play-waiver-guard-contract.sh',
     'bash ./dev-tools/tests/preview-standalone-transport-certificates-contract.sh',
     'bash ./dev-tools/tests/preview-ca-recovery-contract.sh',
     'bash ./dev-tools/tests/trust-bootstrap-rbac-contract.sh',
@@ -427,6 +643,7 @@ REMAINING_FULL_RUN_COMMANDS = (
     'bash ./dev-tools/tests/account-workload-namespace-contract.sh',
     'bash ./dev-tools/tests/preview-image-tag-contract.sh',
     'bash ./dev-tools/tests/preview-merge-image-tag-contract.sh',
+    'bash ./dev-tools/tests/wait-for-runtime-images-contract.sh',
     'bash ./dev-tools/tests/overlay-preflight-contract.sh',
     'bash ./dev-tools/tests/validate-external-credentials-contract.sh',
     'bash ./dev-tools/tests/observability-validator-contract.sh',
@@ -574,7 +791,7 @@ zap = load_workflow(sys.argv[4])
 ci_compute_step = find_step(ci, "changes", "Compute affected jobs", "ci workflow")
 module_action = load_workflow(str(Path(sys.argv[1]).parents[1] / "actions/check-gradle-module/action.yml"))
 require_equal(module_action, ("runs", "using"), "composite", "module action")
-if set(module_action["inputs"]) != {"module", "partition", "java-version", "bootable-modules"}:
+if set(module_action["inputs"]) != {"module", "partition", "java-version", "bootable-modules", "prepare-environment"}:
     raise SystemExit("Module recipe must declare its complete explicit input boundary")
 recipe_text = json.dumps(module_action["runs"]["steps"])
 if "matrix." in recipe_text or "needs." in recipe_text:
@@ -586,9 +803,20 @@ for step in module_action["runs"]["steps"]:
 # after substituting only its explicit caller-input boundary.
 normalized_recipe = recipe_text.replace("inputs.java-version", "matrix.java-version").replace("inputs.module", "matrix.module").replace("inputs.partition", "matrix.partition").replace("inputs.bootable-modules", "needs.changes.outputs.bootable_modules")
 module_ci = {"jobs": {"build-and-test": {"steps": json.loads(normalized_recipe)}}}
+prepare_action_path = Path(sys.argv[1]).parents[1] / "actions/prepare-gradle-module/action.yml"
+prepare_action = load_workflow(str(prepare_action_path))
+require_equal(prepare_action, ("runs", "using"), "composite", "shared Gradle environment")
+prepare_steps = json.dumps(prepare_action["runs"]["steps"]).replace("inputs.java-version", "matrix.java-version")
+module_ci["jobs"]["build-and-test"]["steps"].extend(json.loads(prepare_steps))
 codec_step = find_step(ci, "build-and-test", "Upload Coverage to Codecov", "ci workflow")
 require_equal(codec_step, ("continue-on-error",), "true", "native Codecov")
 require_equal(codec_step, ("timeout-minutes",), "2", "native Codecov")
+primary_report = codec_step["with"]["files"][4:-3]
+require_equal(
+    codec_step, ("if",),
+    "${{ !cancelled() && steps.validate-primary-module.outcome == 'success' && hashFiles("
+    + primary_report + ") != '' }}", "native Codecov",
+)
 module_ci["jobs"]["build-and-test"]["steps"].append(codec_step)
 groups = {
     "build-and-test": ("other_module_check_matrix", None),
@@ -600,7 +828,7 @@ for job_id, (output, module) in groups.items():
     job = ci["jobs"][job_id]
     name_module = module or "${{ matrix.module }}"
     require_equal(job, ("name",), "Build and Test (" + name_module + " / ${{ matrix.partition }})", job_id)
-    timeout = "60" if module in ("account-service", "world-management-service") else "90" if module == "game-session-service" else "${{ matrix.module == 'game-design-service' && 30 || 20 }}"
+    timeout = "60" if module in ("account-service", "world-management-service") else "90" if module == "game-session-service" else "${{ matrix.module == 'game-design-service' && 35 || 20 }}"
     require_equal(job, ("timeout-minutes",), timeout, job_id)
     require_equal(job, ("needs",), ["changes"], job_id)
     require_equal(job, ("strategy", "fail-fast"), "false", job_id)
@@ -609,18 +837,51 @@ for job_id, (output, module) in groups.items():
     require_equal(job, ("permissions",), {"contents": "read", "id-token": "write"}, job_id)
     call = find_step(ci, job_id, "Validate module and retain proof", "ci workflow")
     require_equal(call, ("uses",), "./.github/actions/check-gradle-module", job_id)
+    require_equal(call, ("id",), "validate-primary-module", job_id)
     # Enter after failures for proof retention, but never start Gradle after cancellation.
     # The composite's upload guards below retain their independent failure/cancellation policy.
-    require_equal(call, ("if",), "${{ !cancelled() }}", job_id)
-    require_equal(call, ("with",), {
+    condition = "${{ !cancelled() }}"
+    inputs = {
         "module": "${{ matrix.module }}", "partition": "${{ matrix.partition }}",
         "java-version": "${{ matrix.java-version }}",
         "bootable-modules": "${{ needs.changes.outputs.bootable_modules }}",
-    }, job_id)
+    }
+    if module is None:
+        condition = "${{ !cancelled() && (matrix.second == '' || steps.shared-gradle-environment.outcome == 'success') }}"
+        inputs["prepare-environment"] = "${{ matrix.second == '' && 'true' || 'false' }}"
+    require_equal(call, ("if",), condition, job_id)
+    require_equal(call, ("with",), inputs, job_id)
     if find_step(ci, job_id, "Upload Coverage to Codecov", job_id) != codec_step:
         raise SystemExit("All callers must share the same bounded optional Codecov upload")
     checkout = find_step(ci, job_id, "Checkout Code", job_id)
     require_equal(checkout, ("with",), {"fetch-depth": "2", "persist-credentials": "false"}, job_id)
+
+shared_prepare = find_step(ci, "build-and-test", "Prepare shared Gradle module environment", "ci workflow")
+require_equal(shared_prepare, ("uses",), "./.github/actions/prepare-gradle-module", "shared Gradle environment")
+require_equal(shared_prepare, ("if",), "${{ matrix.second != '' }}", "shared Gradle environment")
+for member in ("second", "third"):
+    selector = "${{ matrix." + member + " }}"
+    companion = find_step(ci, "build-and-test", f"Validate {selector} and retain proof", "ci workflow")
+    require_equal(companion, ("uses",), "./.github/actions/check-gradle-module", member)
+    require_equal(companion, ("id",), f"validate-{member}-module", member)
+    require_equal(companion, ("if",),
+                  "${{ !cancelled() && matrix." + member + " != '' && steps.shared-gradle-environment.outcome == 'success' }}",
+                  member)
+    require_equal(companion, ("with",), {
+        "module": selector, "partition": "full", "java-version": "${{ matrix.java-version }}",
+        "bootable-modules": "${{ needs.changes.outputs.bootable_modules }}", "prepare-environment": "false",
+    }, member)
+    upload = find_step(ci, "build-and-test", f"Upload {selector} coverage to Codecov", "ci workflow")
+    require_equal(
+        upload, ("if",),
+        "${{ !cancelled() && matrix." + member + " != '' && steps.validate-" + member
+        + "-module.outcome == 'success' && hashFiles(format('services/{0}/build/reports/jacoco/test/jacocoTestReport.xml', matrix."
+        + member + ")) != '' }}", member,
+    )
+    require_equal(upload, ("continue-on-error",), "true", member)
+    require_equal(upload, ("timeout-minutes",), "2", member)
+    require_equal(upload, ("continue-on-error",), "true", member)
+    require_equal(upload, ("with", "flags"), selector, member)
 
 
 module_checks_step = find_step(
@@ -628,9 +889,19 @@ module_checks_step = find_step(
 )
 require_equal(
     module_checks_step,
+    ("env",),
+    {"MODULE": "${{ matrix.module }}", "PARTITION": "${{ matrix.partition }}"},
+    "ci workflow",
+)
+require_equal(
+    module_checks_step,
     ("run",),
     "echo \"::group::Run Module Validation\"\n"
-    "bash ./.github/scripts/run-gradle-module-checks.sh '${{ matrix.module }}' '${{ matrix.partition }}'\n"
+    "check_command=(bash ./.github/scripts/run-gradle-module-checks.sh \"$MODULE\" \"$PARTITION\")\n"
+    "if [[ \"$MODULE\" == game-design-service ]]; then\n"
+    "  check_command=(timeout --kill-after=10s 30m \"${check_command[@]}\")\n"
+    "fi\n"
+    "\"${check_command[@]}\"\n"
     "echo \"::endgroup::\"\n",
     "ci workflow",
 )
@@ -688,29 +959,37 @@ for expected in (
 ):
     require_contains(ci_compute_step, ("with", "script"), expected, "ci workflow")
 all_modules = [
-    "common-data-runtime", "common-platform-core", "common-saga", "common-temporal", "common-security",
+    "common-data-runtime", "common-platform-core", "common-redis-contracts", "common-saga", "common-temporal", "common-security",
     "common-test-support", "common-web-support", "account-service", "automation-scripting-service",
     "entity-management-service", "game-design-service", "game-logic-service", "game-session-service",
     "logging-admin-service", "social-groups-service", "spring-cloud-gateway", "tcp-proxy-service",
-    "world-management-service", "hosted-environment-identity-controller", "load-testing",
+    "world-management-service", "hosted-environment-identity-controller", "recovery-controller-service", "load-testing",
 ]
 for selected in ([], ["account-service"], ["game-session-service"], ["world-management-service"],
-                 ["account-service", "game-session-service", "common-security"], all_modules):
+                 ["account-service", "game-session-service", "common-security"],
+                 ["common-web-support", "common-test-support"], ["common-test-support"], all_modules):
     complete = evaluate_module_check_matrix(ci_compute_step, selected)
     split = []
+    jobs = 0
     for _, (output, module) in groups.items():
         require_equal(ci, ("jobs", "changes", "outputs", output),
                       "${{ steps.compute.outputs." + output + " }}", "ci workflow")
         rows = evaluate_module_check_matrix(ci_compute_step, selected, output)
+        jobs += len(rows)
+        if module is None:
+            rows = [
+                {"module": name, "partition": row["partition"], "java-version": row["java-version"]}
+                for row in rows for name in (row["module"], row["second"], row["third"]) if name
+            ]
         expected = [row for row in complete if (row["module"] == module if module else row["module"] not in {"account-service", "game-session-service", "world-management-service"})]
-        if rows != expected:
+        if sorted(rows, key=lambda row: (row["module"], row["partition"])) != sorted(expected, key=lambda row: (row["module"], row["partition"])):
             raise SystemExit(f"Matrix group {output} changed existing partition identities")
         split.extend(rows)
     key = lambda row: (row["module"], row["partition"], row["java-version"])
     if sorted(map(key, split)) != sorted(map(key, complete)) or len(set(map(key, split))) != len(complete):
         raise SystemExit("Split matrices must preserve exactly the original disjoint work")
-    if selected == all_modules and len(split) != 27:
-        raise SystemExit("Complete selection must retain 4 Account + 4 GS + 2 World + 17 other jobs")
+    if selected == all_modules and jobs != len(complete) - 3:
+        raise SystemExit("Full selection must consolidate exactly three runner admissions")
 
 java_setup_step = find_step(module_ci, "build-and-test", "Set Up Java", "ci workflow")
 require_equal(
@@ -761,6 +1040,10 @@ require_equal(
 spotbugs_reports_step = find_step(
     module_ci, "build-and-test", "Upload SpotBugs Reports if Failed", "ci workflow"
 )
+gradle_checks_step = find_step(module_ci, "build-and-test", "Run Gradle Checks", "ci workflow")
+module_steps = module_ci["jobs"]["build-and-test"]["steps"]
+if module_steps.index(spotbugs_reports_step) <= module_steps.index(gradle_checks_step):
+    raise AssertionError("ci workflow: SpotBugs reports upload must follow Run Gradle Checks")
 require_equal(
     spotbugs_reports_step, ("if",), "${{ failure() || cancelled() }}", "ci workflow"
 )
@@ -1409,13 +1692,48 @@ require_equal(
 
 gradle_build = Path(sys.argv[6]).read_text(encoding="utf-8")
 root_configuration, subproject_configuration = gradle_build.split("subprojects {", 1)
-spotbugs_xml_report = re.search(
-    r'tasks\.withType<SpotBugsTask>\(\)\.configureEach\s*\{\s*'
-    r'enabled = fullCheck\s*reports\.create\("xml"\)\s*\{\s*'
-    r'required\.set\(true\)\s*\}',
-    re.sub(r"//[^\n]*", "", subproject_configuration),
-)
-if spotbugs_xml_report is None:
+def live_spotbugs_kotlin(source):
+    # Mask literals as non-syntax tokens, except the exact ordinary XML argument.
+    # Kotlin block comments can nest and are replaced with separating whitespace.
+    token = re.compile(r'"""[\s\S]*?"""|"(?:\\.|[^"\\])*"|//[^\n]*|/\*')
+    cursor = 0
+    output = []
+    while (match := token.search(source, cursor)) is not None:
+        output.append(source[cursor:match.start()])
+        cursor = match.end()
+        if match.group() == "/*":
+            depth = 1
+            while depth:
+                marker = re.search(r"/\*|\*/", source[cursor:])
+                if marker is None:
+                    raise AssertionError("Unterminated Kotlin block comment")
+                cursor += marker.end()
+                depth += 1 if marker.group() == "/*" else -1
+            output.append(" ")
+        elif match.group().startswith("//"):
+            output.append(" ")
+        else:
+            output.append(match.group() if match.group() == '"xml"' else "\x00")
+    output.append(source[cursor:])
+    return "".join(output)
+
+
+def has_spotbugs_xml_report(source):
+    return re.search(
+        r'tasks\.withType<SpotBugsTask>\(\)\.configureEach\s*\{\s*'
+        r'enabled = fullCheck\s*reports\.create\("xml"\)\s*\{\s*'
+        r'required\.set\(true\)\s*\}',
+        live_spotbugs_kotlin(source),
+    ) is not None
+
+
+spotbugs_fixture = 'tasks.withType<SpotBugsTask>().configureEach { enabled = fullCheck %s }'
+xml_fixture = 'reports.create("xml") { required.set(true) }'
+assert has_spotbugs_xml_report(spotbugs_fixture % xml_fixture)
+assert not has_spotbugs_xml_report(spotbugs_fixture % ("/* nested /* fixture */ " + xml_fixture + " */"))
+assert not has_spotbugs_xml_report('val example = """' + (spotbugs_fixture % xml_fixture) + '"""')
+assert not has_spotbugs_xml_report(spotbugs_fixture % ('"""' + xml_fixture + '"""'))
+if not has_spotbugs_xml_report(subproject_configuration):
     raise SystemExit("Module SpotBugs tasks must emit XML reports for failed CI diagnostics")
 game_session_build = (
     Path(sys.argv[6]).resolve().parent / "services/game-session-service/build.gradle.kts"
@@ -1425,14 +1743,14 @@ linux_integration_fork_policy = re.search(
     r'tasks\.named<Test>\("integrationTest"\)\s*\{\s*'
     r'if \(System\.getProperty\("os\.name"\)\.lowercase\(\)\.startsWith\("linux"\)\)\s*\{\s*'
     r'maxParallelForks = minOf\(2,\s*gradle\.startParameter\.maxWorkerCount\)\s*'
-    r'\}\s*\}',
+    r'\}\s*maxHeapSize = "1g"\s*\}',
     re.sub(r"//[^\n]*", "", game_session_build_text),
     re.DOTALL,
 )
 if linux_integration_fork_policy is None:
     raise SystemExit(
         "game-session-service/build.gradle.kts: integration forks must be Linux-only, "
-        "capped at two and Gradle workers, with serial methods"
+        "capped at two and Gradle workers, with serial methods and a 1g heap"
     )
 if re.findall(r"JavaLanguageVersion\.of\((\d+)\)", gradle_build) != ["25", "25", "25"]:
     raise SystemExit("build.gradle.kts: root, Buf, and subproject toolchains must all select Java 25")
@@ -1488,8 +1806,8 @@ if "showStandardStreams = true" in test_logging_settings:
 
 require_equal(
     ci,
-    ("jobs", "changes", "permissions", "pull-requests"),
-    "read",
+    ("jobs", "changes", "permissions"),
+    {"contents": "read"},
     "ci workflow",
 )
 ci_classifier_checkout = find_step(
@@ -1502,24 +1820,6 @@ require_equal(
     "ci workflow",
 )
 ci_compute_step = find_step(ci, "changes", "Compute affected jobs", "ci workflow")
-require_contains(
-    ci_compute_step,
-    ("with", "script"),
-    "const { classifyGithubChangeScope } = require(classifierPath)",
-    "ci workflow",
-)
-require_contains(
-    ci_compute_step,
-    ("with", "script"),
-    "await classifyGithubChangeScope(github, context)",
-    "ci workflow",
-)
-require_contains(
-    ci_compute_step,
-    ("with", "script"),
-    "Base revision predates the change classifier; using complete validation scope.",
-    "ci workflow",
-)
 classifier_inventories = load_classifier_module_inventories(sys.argv[5])
 for output_key, constant_name, inventory_key in (
     ("affected_modules", "completeModules", "allModules"),
@@ -1589,6 +1889,25 @@ require_equal(
     "bash ./dev-tools/tests/postgres-runtime-upgrade-contract.sh",
     "ci workflow",
 )
+postgres_runtime_fallback = find_step(
+    ci, "dev-tool-contract-checks", "Validate dev tool contracts", "ci workflow"
+)
+require_equal(
+    postgres_runtime_fallback,
+    ("env", "POSTGRES_RUNTIME_PROOF_CHANGED"),
+    "${{ needs.changes.outputs.postgres_runtime_proof_changed }}",
+    "ci workflow",
+)
+if not re.search(
+    r'^if \[\[ "\$POSTGRES_RUNTIME_PROOF_CHANGED" != "true" \]\]; then\n'
+    r"[ \t]+TIMEFORMAT='bash ./dev-tools/tests/postgres-runtime-upgrade-contract\.sh:[^\n]*\n"
+    r"[ \t]+time bash ./dev-tools/tests/postgres-runtime-upgrade-contract\.sh\nfi$",
+    postgres_runtime_fallback["run"],
+    re.M,
+):
+    raise SystemExit(
+        "ci workflow: deferred PostgreSQL contract must run only when the dedicated proof is skipped"
+    )
 validation_gate_needs = value_at(
     ci, ("jobs", "validation-gate", "needs"), "ci workflow"
 )
@@ -2134,7 +2453,7 @@ for path_item in (
 ):
     require_list_item(
         preview,
-        ("on", "pull_request_target", "paths-ignore"),
+        ("on", "pull_request", "paths-ignore"),
         path_item,
         "preview workflow",
     )

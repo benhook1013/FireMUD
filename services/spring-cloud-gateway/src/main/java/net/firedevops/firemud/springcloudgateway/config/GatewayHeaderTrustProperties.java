@@ -27,7 +27,21 @@ public class GatewayHeaderTrustProperties {
   }
 
   public static final class ForwardedClientIp {
+    public enum SourceHeader {
+      X_FORWARDED_FOR,
+      FORWARDED
+    }
+
+    private SourceHeader sourceHeader = SourceHeader.X_FORWARDED_FOR;
     private List<String> trustedProxyCidrs = new ArrayList<>();
+
+    public SourceHeader getSourceHeader() {
+      return sourceHeader;
+    }
+
+    public void setSourceHeader(SourceHeader sourceHeader) {
+      this.sourceHeader = java.util.Objects.requireNonNull(sourceHeader);
+    }
 
     @SuppressFBWarnings(
         value = "EI_EXPOSE_REP",

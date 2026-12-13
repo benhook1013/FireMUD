@@ -90,6 +90,7 @@ _firemud_smoke_context() {
 }
 
 _firemud_smoke_prepare() {
+  local preparation_mode="${1:-create-or-verify}"
   _firemud_smoke_require_platform || return 1
   _firemud_smoke_context || return 1
   if [[ "${COMPOSE_PROJECT_NAME:-}" != "$FIREMUD_SMOKE_EXPECTED_PROJECT" ]]; then
@@ -117,6 +118,10 @@ _firemud_smoke_prepare() {
     return 1
   fi
   if [[ ! -d "$dir" ]]; then
+    if [[ "$preparation_mode" == reuse-only ]]; then
+      _firemud_smoke_fail "ownership directory is unavailable."
+      return 1
+    fi
     local previous_umask mkdir_status
     previous_umask="$(umask)"
     umask 077

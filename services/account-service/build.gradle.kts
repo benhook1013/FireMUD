@@ -67,6 +67,7 @@ dependencies {
     compileOnly("com.google.code.gson:gson")
 
     testFixturesImplementation(platform(libs.spring.boot.dependencies))
+    testFixturesCompileOnly(libs.spotbugs.annotations)
     testFixturesImplementation(project(":common-platform-core"))
     testFixturesImplementation(project(":common-security"))
     testFixturesImplementation(project(":common-data-runtime"))
@@ -188,17 +189,12 @@ tasks.named<ProcessResources>("processIntegrationTestResources") {
     }
 }
 
-tasks.named<Test>("integrationTest") {
+fun Test.configureAccountIntegrationInputs() {
     // This JVM belongs to Account MVC. The checkout proof imports Gateway's explicit receiving
     // configuration, not SCG's foreign application/route auto-configuration (which rejects MVC).
     systemProperty("spring.cloud.gateway.server.webflux.enabled", "false")
     // SCG Redis auto-configuration has a separate switch and must also stay outside Account.
     systemProperty("spring.cloud.gateway.server.webflux.redis.enabled", "false")
-    // Isolate fixture statics in separate JVMs; JUnit methods remain serial within each suite.
-    // Keep other platforms' existing single-fork behavior and respect a one-worker invocation.
-    if (System.getProperty("os.name").lowercase().startsWith("linux")) {
-        maxParallelForks = minOf(2, gradle.startParameter.maxWorkerCount)
-    }
     // Composition fixtures load Game Session and Common Saga migrations directly from the filesystem.
     inputs.dir(project(":game-session-service").file("src/main/resources/db/migration"))
         .withPathSensitivity(PathSensitivity.RELATIVE)
@@ -214,6 +210,64 @@ tasks.named<Test>("integrationTest") {
     classpath = classpath.filter { it !in socialArtifacts } + files(extractSocialIntegrationTestClasses)
     val gatewayArtifacts = gatewayIntegrationTestArtifacts.artifactFiles
     classpath = classpath.filter { it !in gatewayArtifacts } + files(extractGatewayIntegrationTestClasses)
+}
+
+tasks.named<Test>("integrationTest") {
+    configureAccountIntegrationInputs()
+    // Isolate fixture statics in separate JVMs; JUnit methods remain serial within each suite.
+    // Keep other platforms' existing single-fork behavior and respect a one-worker invocation.
+    if (System.getProperty("os.name").lowercase().startsWith("linux")) {
+        maxParallelForks = minOf(2, gradle.startParameter.maxWorkerCount)
+    }
+    if (maxParallelForks == 2 && providers.gradleProperty("slowServiceCiPartitionModule").orNull == "account-service") {
+        val partition = providers.gradleProperty("slowServiceCiPartition").get()
+        val partitionPath = "slow-service-ci-partition/account-service/partition-$partition"
+        val scanDirectory = layout.buildDirectory.dir("$partitionPath-integration-scan").get().asFile
+        val forkOrder = layout.buildDirectory.file("$partitionPath/integrationTest-fork-order.txt").get().asFile
+        val scanRoots = scanDirectory.listFiles()?.filter { it.isDirectory }?.sortedBy { it.name }
+        require(forkOrder.isFile && !scanRoots.isNullOrEmpty()) {
+            "Account CI integration fork scan is missing for partition $partition"
+        }
+        // Gradle 9.9.2 visits these roots in order and dispatches matching classes round-robin.
+        // Leave the test runtime classpath and normal report and JaCoCo outputs on this same task.
+        testClassesDirs = files(scanRoots)
+        inputs.file(forkOrder).withPathSensitivity(PathSensitivity.NONE)
+    }
+}
+
+if (providers.gradleProperty("slowServiceCiPartitionModule").orNull == project.name) {
+    val partition = providers.gradleProperty("slowServiceCiPartition").get()
+    val selector = layout.buildDirectory.file(
+        "slow-service-ci-partition/${project.name}/partition-$partition/integrationTest.txt",
+    ).get().asFile
+    val isolatedClass = "net.firedevops.firemud.accountservice.repository." +
+        "AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest"
+    if (selector.isFile && isolatedClass in selector.readLines()) {
+        val ordinaryIntegration = tasks.named<Test>("integrationTest")
+        ordinaryIntegration.configure {
+            filter.excludeTestsMatching(isolatedClass)
+            filter.excludeTestsMatching("$isolatedClass${'$'}*")
+        }
+        val integrationSources = sourceSets["integrationTest"]
+        val isolatedIntegration = tasks.register<Test>("integrationTestIsolated") {
+            description = "Run the selected Account admission composition suite without another test JVM."
+            group = "verification"
+            testClassesDirs = integrationSources.output.classesDirs
+            classpath = integrationSources.runtimeClasspath
+            javaLauncher.set(javaToolchains.launcherFor(java.toolchain))
+            useJUnitPlatform()
+            configureAccountIntegrationInputs()
+            maxParallelForks = 1
+            filter.includeTestsMatching(isolatedClass)
+            filter.includeTestsMatching("$isolatedClass${'$'}*")
+            mustRunAfter(tasks.named("test"), ordinaryIntegration)
+        }
+        tasks.named("check") { dependsOn(isolatedIntegration) }
+        tasks.named<JacocoReport>("jacocoTestReport") {
+            dependsOn(isolatedIntegration)
+            executionData(isolatedIntegration.get())
+        }
+    }
 }
 
 // Owner proof exports classes and required registry/projection resources without Account application or

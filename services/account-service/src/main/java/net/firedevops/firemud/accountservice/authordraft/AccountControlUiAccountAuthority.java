@@ -70,8 +70,12 @@ public sealed class AccountControlUiAccountAuthority permits AccountControlUiAut
         || !authenticatedAccountId.equals(account.getAccountUuid())
         || !account.getId().equals(account.getAccountUuidSourceNumericId())
         || !AccountIdentityProvenance.isAccepted(account.getAccountUuidProvenance())
-        || account.getLifecycleState() != AccountLifecycleState.ACTIVE) {
+        || account.getLifecycleState() == null) {
       throw unavailable();
+    }
+    // A known lifecycle refusal follows the same owner-denial path as an access restriction.
+    if (account.getLifecycleState() != AccountLifecycleState.ACTIVE) {
+      throw new AccountRestrictionRefused();
     }
     var current =
         upstream.readCurrentIssuerAccountSources("firemud-account-service", authenticatedAccountId);
@@ -92,11 +96,13 @@ public sealed class AccountControlUiAccountAuthority permits AccountControlUiAut
     for (Category category :
         List.of(Category.ACCOUNT_SECURITY_LOCK, Category.PLATFORM_ACCESS_BAN)) {
       var restriction = restrictions.readCurrent(authenticatedAccountId, category);
-      if (!authenticatedAccountId.equals(restriction.accountUuid())
-          || restriction.category() != category
-          || restriction.state() != RestrictionState.NONRESTRICTED) {
+      if (restriction == null
+          || !authenticatedAccountId.equals(restriction.accountUuid())
+          || restriction.category() != category) {
         throw unavailable();
       }
+      if (restriction.state() == RestrictionState.RESTRICTED) throw new AccountRestrictionRefused();
+      if (restriction.state() != RestrictionState.NONRESTRICTED) throw unavailable();
       restrictionEvidence.add(
           Map.of(
               "category", category.name(),
@@ -128,11 +134,10 @@ public sealed class AccountControlUiAccountAuthority permits AccountControlUiAut
     }
     List<String> roles = Arrays.asList(roleValues.clone());
     if (roles.stream()
-            .anyMatch(
-                value ->
-                    value == null
-                        || !java.util.Set.of("platformAdmin", "billingAdmin", "support")
-                            .contains(value))
+            .anyMatch(value ->
+                value == null
+                    || !java.util.Set.of("platformAdmin", "billingAdmin", "support")
+                        .contains(value))
         || !roles.equals(roles.stream().distinct().sorted().toList())) {
       throw unavailable();
     }
@@ -144,14 +149,13 @@ public sealed class AccountControlUiAccountAuthority permits AccountControlUiAut
     authority.put("privateRealmGrantVersions", List.of());
     source
         .accountSecurityCutoff()
-        .ifPresent(
-            cutoff ->
-                authority.put(
-                    "accountSecurityCutoff",
-                    Map.of(
-                        "accountAuthorityGeneration", cutoff.accountAuthorityGeneration(),
-                        "outboxStreamKey", cutoff.outboxStreamKey(),
-                        "outboxSequence", cutoff.outboxSequence())));
+        .ifPresent(cutoff ->
+            authority.put(
+                "accountSecurityCutoff",
+                Map.of(
+                    "accountAuthorityGeneration", cutoff.accountAuthorityGeneration(),
+                    "outboxStreamKey", cutoff.outboxStreamKey(),
+                    "outboxSequence", cutoff.outboxSequence())));
     byte[] issuerBytes =
         current.canonicalIssuerProjection().toJson().getBytes(StandardCharsets.UTF_8);
     byte[] accountBytes =
@@ -260,17 +264,32 @@ public sealed class AccountControlUiAccountAuthority permits AccountControlUiAut
         || TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
       throw unavailable();
     }
-    dsl.connection(
-        connection -> {
-          if (connection.getAutoCommit()
-              || connection.isReadOnly()
-              || connection.getTransactionIsolation() != Connection.TRANSACTION_READ_COMMITTED) {
-            throw unavailable();
-          }
-        });
+    dsl.connection(connection -> {
+      if (connection.getAutoCommit()
+          || connection.isReadOnly()
+          || connection.getTransactionIsolation() != Connection.TRANSACTION_READ_COMMITTED) {
+        throw unavailable();
+      }
+    });
   }
 
-  private static IllegalStateException unavailable() {
-    return new IllegalStateException("Current Account-only control-ui authority is unavailable");
+  public static final class AccountRestrictionRefused extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    private AccountRestrictionRefused() {
+      super("Current Account authority refuses this credential");
+    }
+  }
+
+  public static final class AccountAuthorityUnavailable extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    private AccountAuthorityUnavailable() {
+      super("Current Account-only control-ui authority is unavailable");
+    }
+  }
+
+  private static AccountAuthorityUnavailable unavailable() {
+    return new AccountAuthorityUnavailable();
   }
 }

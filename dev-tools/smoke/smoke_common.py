@@ -233,7 +233,27 @@ def worlds_response_contains_selector(response, selector):
     return len(matches) == 1
 
 
-def wait_for_world_discovery(selector, expected_substrings, timeout_seconds, execute_worlds):
+def fixture_worlds_response_contains_selector(response, selector):
+    """Match the receiver's exact tenant/world selector or its unique tenant alias."""
+    if not isinstance(selector, str) or not selector.strip():
+        raise ValueError("World discovery selector must be a non-empty string")
+    normalized_selector = selector.strip().casefold()
+    matches = []
+    for line in response.splitlines():
+        row = line.strip().casefold()
+        if not re.fullmatch(r"[a-z0-9_-]+/[a-z0-9_-]+", row):
+            continue
+        if normalized_selector in (row, row.split("/", 1)[0]):
+            matches.append(row)
+    if len(matches) > 1:
+        raise ProbeOperationalFailure(f"Configured smoke world selector {selector!r} appears ambiguously in WORLDS")
+    return len(matches) == 1
+
+
+def wait_for_world_discovery(
+    selector, expected_substrings, timeout_seconds, execute_worlds,
+    response_contains_selector=worlds_response_contains_selector,
+):
     deadline = time.time() + timeout_seconds
     while True:
         remaining = deadline - time.time()
@@ -263,7 +283,7 @@ def wait_for_world_discovery(selector, expected_substrings, timeout_seconds, exe
                 f"Configured smoke world selector {selector!r} was not listed in "
                 f"WORLDS before the {timeout_seconds}s discovery deadline"
             )
-        if worlds_response_contains_selector(response, selector):
+        if response_contains_selector(response, selector):
             return response
         remaining = deadline - time.time()
         if remaining <= 0:
@@ -343,19 +363,6 @@ def run_transport_session(
             return result
 
 
-def websocket_fail_closed_play_steps(username, password, world, worlds_expect, login_expect):
-    """WebSocket steps until PLAY moves onto the canonical admission chain (#3481).
-
-    The run-owned fixture is canonical-only, so the retired numeric WebSocket PLAY must stay
-    fail-closed after a successful LOGIN; LOOK is proven once PLAY admits through the chain.
-    """
-    return [
-        ("WORLDS", [worlds_expect], "WORLDS"),
-        (f"LOGIN {username} {password}", [login_expect], "LOGIN"),
-        (f"PLAY {world}", ["ERROR ENTITLEMENT_UNAVAILABLE"], "PLAY"),
-    ]
-
-
 def login_play_look_steps(
     username,
     password,
@@ -405,6 +412,7 @@ def canonical_fixture_play_steps(
 ):
     """Run the canonical fixture lobby, PLAY, and LOOK on one live connection."""
     return [
+        ("WORLDS", [worlds_expect], "WORLDS"),
         (f"LOGIN {username} {password}", [login_expect], "LOGIN"),
         ("WORLDS", [worlds_expect], "WORLDS"),
         (f"REALMS {world}", ["OK REALMS"], "REALMS"),
@@ -478,7 +486,12 @@ def unexpected_explicit_failure_line(response, explicit_failure_prefixes, expect
             (
                 expected_index
                 for expected_index, expected in enumerate(expected_failures)
-                if expected_index not in accepted_expected_failures and stripped.startswith(expected)
+                if expected_index not in accepted_expected_failures
+                and (
+                    stripped.split(maxsplit=2)[:2] == expected.split()
+                    if expected == "ERROR ADMISSION_UNAVAILABLE"
+                    else stripped.startswith(expected)
+                )
             ),
             None,
         )
@@ -543,7 +556,16 @@ def wait_for_incremental_response(
                 sanitize_response,
                 retryable_upstream_prefixes,
             )
-            if all(substring in response for substring in expected_substrings):
+            if all(
+                any(
+                    line.endswith(("\n", "\r"))
+                    and line.split(maxsplit=2)[:2] == substring.split()
+                    for line in response.splitlines(keepends=True)
+                )
+                if substring == "ERROR ADMISSION_UNAVAILABLE"
+                else substring in response
+                for substring in expected_substrings
+            ):
                 if drain_remaining is not None:
                     trailing = drain_remaining()
                     if trailing:
@@ -732,6 +754,7 @@ def run_telnet_command_plan(
     default_drain_timeout=0.25,
     step_results=None,
     discovery_selector=None,
+    retry_login_upstream_failure=False,
 ):
     responses = []
 
@@ -745,7 +768,9 @@ def run_telnet_command_plan(
             timeout_seconds if timeout is None else timeout,
             play_drain_timeout if label == "PLAY" else default_drain_timeout,
             step_results,
-            retry_upstream_failure=discovery_selector is None,
+            retry_upstream_failure=(
+                discovery_selector is None or (retry_login_upstream_failure and label == "LOGIN")
+            ),
         )
 
     def send_discovery_worlds(command, expected, label, remaining):
@@ -833,6 +858,7 @@ def run_telnet_smoke_session(
     tls_server_hostname=None,
     tls_ca_file=None,
     discovery_selector=None,
+    retry_login_upstream_failure=False,
 ):
     return run_transport_session(
         open_session
@@ -854,6 +880,7 @@ def run_telnet_smoke_session(
             default_drain_timeout=default_drain_timeout,
             step_results=step_results,
             discovery_selector=discovery_selector,
+            retry_login_upstream_failure=retry_login_upstream_failure,
         ),
         f"Telnet session {host}:{port}",
         retry_window_seconds=retry_window_seconds,
@@ -960,7 +987,10 @@ def send_websocket_command_and_expect(
     return response
 
 
-def run_websocket_command_plan(ws, steps, timeout_seconds, step_results=None, discovery_selector=None):
+def run_websocket_command_plan(
+    ws, steps, timeout_seconds, step_results=None, discovery_selector=None,
+    discovery_response_contains_selector=worlds_response_contains_selector,
+):
     responses = []
 
     def execute(line, expected_substrings, label, timeout):
@@ -994,6 +1024,7 @@ def run_websocket_command_plan(ws, steps, timeout_seconds, step_results=None, di
             expected_substrings,
             timeout_seconds,
             send_discovery_worlds,
+            discovery_response_contains_selector,
         )
 
     run_command_plan(
@@ -1014,6 +1045,7 @@ def run_websocket_smoke_session(
     session_label="WebSocket session",
     step_results=None,
     discovery_selector=None,
+    discovery_response_contains_selector=worlds_response_contains_selector,
 ):
     return run_transport_session(
         open_session,
@@ -1023,6 +1055,7 @@ def run_websocket_smoke_session(
             timeout_seconds,
             step_results=step_results,
             discovery_selector=discovery_selector,
+            discovery_response_contains_selector=discovery_response_contains_selector,
         ),
         session_label,
         retry_window_seconds=retry_window_seconds,

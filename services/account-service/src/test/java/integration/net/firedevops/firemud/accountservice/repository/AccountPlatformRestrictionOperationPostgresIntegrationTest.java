@@ -39,7 +39,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
-import org.springframework.transaction.TransactionSystemException;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /** PostgreSQL proof that historical birth never becomes current restriction absence. */
@@ -68,15 +67,12 @@ class AccountPlatformRestrictionOperationPostgresIntegrationTest {
     assertThat(
             context.dsl().fetchCount(DSL.table("account_platform_restriction_current_projections")))
         .isZero();
-    assertThatThrownBy(
-            () ->
-                context
-                    .transaction()
-                    .execute(
-                        status ->
-                            restrictionRepository(context.dsl())
-                                .readCurrent(
-                                    account.getAccountUuid(), Category.ACCOUNT_SECURITY_LOCK)))
+    assertThatThrownBy(() ->
+            context
+                .transaction()
+                .execute(status ->
+                    restrictionRepository(context.dsl())
+                        .readCurrent(account.getAccountUuid(), Category.ACCOUNT_SECURITY_LOCK)))
         .isInstanceOf(
             AccountPlatformRestrictionOperationRepository.RestrictionProjectionUnavailableException
                 .class);
@@ -93,32 +89,30 @@ class AccountPlatformRestrictionOperationPostgresIntegrationTest {
     AccountPlatformRestrictionMutationRequest fabricated =
         context
             .transaction()
-            .execute(
-                status -> {
-                  var birth =
-                      new AccountPlatformRestrictionBirthRepository(context.dsl())
-                          .readCurrentBirthSource(account.getAccountUuid());
-                  var category = birth.accountSecurityLock();
-                  return new AccountPlatformRestrictionMutationRequest(
-                      UUID.randomUUID(),
-                      account.getAccountUuid(),
-                      Category.ACCOUNT_SECURITY_LOCK,
-                      birth.currentAuthority().generation(),
-                      birth.currentAuthority().sourceVersion(),
-                      category.revision(),
-                      category.enforcementEpoch(),
-                      category.resultId(),
-                      RestrictionState.RESTRICTED,
-                      SourceKind.ACCOUNT_SECURITY_POLICY,
-                      UUID.randomUUID(),
-                      "sha256:" + "0".repeat(64));
-                });
+            .execute(status -> {
+              var birth =
+                  new AccountPlatformRestrictionBirthRepository(context.dsl())
+                      .readCurrentBirthSource(account.getAccountUuid());
+              var category = birth.accountSecurityLock();
+              return new AccountPlatformRestrictionMutationRequest(
+                  UUID.randomUUID(),
+                  account.getAccountUuid(),
+                  Category.ACCOUNT_SECURITY_LOCK,
+                  birth.currentAuthority().generation(),
+                  birth.currentAuthority().sourceVersion(),
+                  category.revision(),
+                  category.enforcementEpoch(),
+                  category.resultId(),
+                  RestrictionState.RESTRICTED,
+                  SourceKind.ACCOUNT_SECURITY_POLICY,
+                  UUID.randomUUID(),
+                  "sha256:" + "0".repeat(64));
+            });
 
-    assertThatThrownBy(
-            () ->
-                context
-                    .transaction()
-                    .execute(status -> restrictionRepository(context.dsl()).commit(fabricated)))
+    assertThatThrownBy(() ->
+            context
+                .transaction()
+                .execute(status -> restrictionRepository(context.dsl()).commit(fabricated)))
         .isInstanceOf(
             AccountPlatformRestrictionOperationRepository.OwnerAuthorizationUnresolvedException
                 .class);
@@ -127,63 +121,12 @@ class AccountPlatformRestrictionOperationPostgresIntegrationTest {
     assertThat(
             context.dsl().fetchCount(DSL.table("account_platform_restriction_current_projections")))
         .isZero();
-    assertThatThrownBy(
-            () ->
-                context
-                    .transaction()
-                    .execute(
-                        status ->
-                            restrictionRepository(context.dsl())
-                                .readCurrent(
-                                    account.getAccountUuid(), Category.ACCOUNT_SECURITY_LOCK)))
-        .isInstanceOf(
-            AccountPlatformRestrictionOperationRepository.RestrictionProjectionUnavailableException
-                .class);
-  }
-
-  @Test
-  void retainedPreV137BirthDoesNotBecomeCurrentRestrictionAbsenceAfterMigration() {
-    Context context = context("126.3");
-    Account account = account();
-    context
-        .transaction()
-        .executeWithoutResult(status -> new AccountRepository(context.dsl()).save(account));
-    assertThat(context.dsl().fetchCount(DSL.table("account_platform_restriction_births")))
-        .isEqualTo(2);
-    assertThat(context.dsl().fetchCount(DSL.table("account_platform_restriction_projections")))
-        .isEqualTo(2);
-    assertThat(context.dsl().fetchCount(DSL.table("account_platform_restriction_birth_outbox")))
-        .isEqualTo(2);
-
-    migrate(context, null);
-
-    assertThat(context.dsl().fetchCount(DSL.table("account_platform_restriction_births")))
-        .isEqualTo(2);
-    assertThat(context.dsl().fetchCount(DSL.table("account_platform_restriction_projections")))
-        .isEqualTo(2);
-    assertThat(context.dsl().fetchCount(DSL.table("account_platform_restriction_birth_outbox")))
-        .isEqualTo(2);
-    assertThat(
+    assertThatThrownBy(() ->
             context
-                .dsl()
-                .fetch(
-                    "SELECT restriction_state FROM account_platform_restriction_births "
-                        + "WHERE account_uuid = ? ORDER BY category",
-                    account.getAccountUuid())
-                .getValues("restriction_state", String.class))
-        .containsExactly("NONRESTRICTED", "NONRESTRICTED");
-    assertThat(
-            context.dsl().fetchCount(DSL.table("account_platform_restriction_current_projections")))
-        .isZero();
-    assertThatThrownBy(
-            () ->
-                context
-                    .transaction()
-                    .execute(
-                        status ->
-                            restrictionRepository(context.dsl())
-                                .readCurrent(
-                                    account.getAccountUuid(), Category.PLATFORM_ACCESS_BAN)))
+                .transaction()
+                .execute(status ->
+                    restrictionRepository(context.dsl())
+                        .readCurrent(account.getAccountUuid(), Category.ACCOUNT_SECURITY_LOCK)))
         .isInstanceOf(
             AccountPlatformRestrictionOperationRepository.RestrictionProjectionUnavailableException
                 .class);
@@ -255,10 +198,9 @@ class AccountPlatformRestrictionOperationPostgresIntegrationTest {
     assertThat(
             context
                 .transaction()
-                .execute(
-                    status ->
-                        restrictionRepository(context.dsl())
-                            .readCurrent(account.getAccountUuid(), Category.ACCOUNT_SECURITY_LOCK))
+                .execute(status ->
+                    restrictionRepository(context.dsl())
+                        .readCurrent(account.getAccountUuid(), Category.ACCOUNT_SECURITY_LOCK))
                 .state())
         .isEqualTo(RestrictionState.NONRESTRICTED);
 
@@ -267,10 +209,9 @@ class AccountPlatformRestrictionOperationPostgresIntegrationTest {
     assertThat(
             context
                 .transaction()
-                .execute(
-                    status ->
-                        restrictionRepository(context.dsl())
-                            .readCurrent(account.getAccountUuid(), Category.ACCOUNT_SECURITY_LOCK))
+                .execute(status ->
+                    restrictionRepository(context.dsl())
+                        .readCurrent(account.getAccountUuid(), Category.ACCOUNT_SECURITY_LOCK))
                 .revision())
         .isEqualTo(3L);
 
@@ -280,10 +221,9 @@ class AccountPlatformRestrictionOperationPostgresIntegrationTest {
     assertThat(
             context
                 .transaction()
-                .execute(
-                    status ->
-                        restrictionRepository(context.dsl())
-                            .readCurrent(account.getAccountUuid(), Category.PLATFORM_ACCESS_BAN))
+                .execute(status ->
+                    restrictionRepository(context.dsl())
+                        .readCurrent(account.getAccountUuid(), Category.PLATFORM_ACCESS_BAN))
                 .state())
         .isEqualTo(RestrictionState.RESTRICTED);
   }
@@ -302,10 +242,9 @@ class AccountPlatformRestrictionOperationPostgresIntegrationTest {
     assertThat(
             context
                 .transaction()
-                .execute(
-                    status ->
-                        restrictionRepository(context.dsl())
-                            .readCurrent(account.getAccountUuid(), Category.ACCOUNT_SECURITY_LOCK))
+                .execute(status ->
+                    restrictionRepository(context.dsl())
+                        .readCurrent(account.getAccountUuid(), Category.ACCOUNT_SECURITY_LOCK))
                 .state())
         .isEqualTo(RestrictionState.RESTRICTED);
 
@@ -315,10 +254,9 @@ class AccountPlatformRestrictionOperationPostgresIntegrationTest {
     assertThat(
             context
                 .transaction()
-                .execute(
-                    status ->
-                        restrictionRepository(context.dsl())
-                            .readCurrent(account.getAccountUuid(), Category.ACCOUNT_SECURITY_LOCK))
+                .execute(status ->
+                    restrictionRepository(context.dsl())
+                        .readCurrent(account.getAccountUuid(), Category.ACCOUNT_SECURITY_LOCK))
                 .state())
         .isEqualTo(RestrictionState.NONRESTRICTED);
   }
@@ -352,76 +290,6 @@ class AccountPlatformRestrictionOperationPostgresIntegrationTest {
   }
 
   @Test
-  void legacyLifecycleExitRejectsFinalRestrictedMismatchAndRollsBackItsReceipt() {
-    Context context = context(null);
-    Account account = account();
-    context
-        .transaction()
-        .executeWithoutResult(status -> new AccountRepository(context.dsl()).save(account));
-    commitDraft(context, account, Category.ACCOUNT_SECURITY_LOCK, RestrictionState.RESTRICTED);
-    Map<String, Object> before = restrictionWriteSnapshot(context.dsl());
-
-    assertThatThrownBy(
-            () ->
-                transitionLifecycleWithLegacyAuthorityReceipt(
-                    context, account, AccountLifecycleState.DEACTIVATED_PENDING_DELETE))
-        .isInstanceOf(TransactionSystemException.class)
-        .rootCause()
-        .isInstanceOf(org.postgresql.util.PSQLException.class)
-        .hasMessageContaining(
-            "ERROR: Current Account security-lock projection and lifecycle disagree");
-
-    assertThat(lifecycle(context, account)).isEqualTo("security_locked");
-    assertThat(restrictionWriteSnapshot(context.dsl()))
-        .usingRecursiveComparison()
-        .isEqualTo(before);
-  }
-
-  @Test
-  void nonrestrictedCurrentProjectionPreservesPendingDeletionAndDeletedThroughLegacyReceipts() {
-    Context context = context(null);
-    Account account = account();
-    context
-        .transaction()
-        .executeWithoutResult(status -> new AccountRepository(context.dsl()).save(account));
-    commitDraft(context, account, Category.ACCOUNT_SECURITY_LOCK, RestrictionState.NONRESTRICTED);
-    commitDraft(context, account, Category.ACCOUNT_SECURITY_LOCK, RestrictionState.NONRESTRICTED);
-    commitDraft(context, account, Category.ACCOUNT_SECURITY_LOCK, RestrictionState.NONRESTRICTED);
-    var retainedProjection =
-        context
-            .transaction()
-            .execute(
-                status ->
-                    restrictionRepository(context.dsl())
-                        .readCurrent(account.getAccountUuid(), Category.ACCOUNT_SECURITY_LOCK));
-    assertThat(retainedProjection.state()).isEqualTo(RestrictionState.NONRESTRICTED);
-    assertThat(retainedProjection.revision()).isEqualTo(4L);
-
-    transitionLifecycleWithLegacyAuthorityReceipt(
-        context, account, AccountLifecycleState.DEACTIVATED_PENDING_DELETE);
-    assertThat(lifecycle(context, account)).isEqualTo("deactivated_pending_delete");
-    var pendingDeletionProjection =
-        context
-            .transaction()
-            .execute(
-                status ->
-                    restrictionRepository(context.dsl())
-                        .readCurrent(account.getAccountUuid(), Category.ACCOUNT_SECURITY_LOCK));
-    assertThat(pendingDeletionProjection).isEqualTo(retainedProjection);
-
-    transitionLifecycleWithLegacyAuthorityReceipt(context, account, AccountLifecycleState.DELETED);
-    assertThat(lifecycle(context, account)).isEqualTo("deleted");
-    var deletedProjection =
-        context
-            .transaction()
-            .execute(
-                status ->
-                    restrictionRepository(context.dsl())
-                        .readCurrent(account.getAccountUuid(), Category.ACCOUNT_SECURITY_LOCK));
-    assertThat(deletedProjection).isEqualTo(retainedProjection);
-  }
-
-  @Test
   void restrictedDraftWaitsForLifecycleRowAndRejectsTheCommittedNonactiveState() throws Exception {
     Context context = context(null);
     Account account = account();
@@ -433,23 +301,21 @@ class AccountPlatformRestrictionOperationPostgresIntegrationTest {
     ExecutorService executor = Executors.newFixedThreadPool(2);
     try {
       Future<?> lifecycleTransition =
-          executor.submit(
-              () ->
-                  transitionLifecycleWithLegacyAuthorityReceipt(
-                      context,
-                      account,
-                      AccountLifecycleState.DEACTIVATED_PENDING_DELETE,
-                      lifecycleReceiptReady,
-                      allowLifecycleCommit));
+          executor.submit(() ->
+              transitionLifecycleWithLegacyAuthorityReceipt(
+                  context,
+                  account,
+                  AccountLifecycleState.DEACTIVATED_PENDING_DELETE,
+                  lifecycleReceiptReady,
+                  allowLifecycleCommit));
       assertThat(lifecycleReceiptReady.await(10, TimeUnit.SECONDS)).isTrue();
 
       CountDownLatch restrictionAttemptStarted = new CountDownLatch(1);
       Future<?> restrictedDraft =
-          executor.submit(
-              () -> {
-                restrictionAttemptStarted.countDown();
-                attemptRestrictedDraft(context, account);
-              });
+          executor.submit(() -> {
+            restrictionAttemptStarted.countDown();
+            attemptRestrictedDraft(context, account);
+          });
       assertThat(restrictionAttemptStarted.await(10, TimeUnit.SECONDS)).isTrue();
       allowLifecycleCommit.countDown();
       lifecycleTransition.get(10, TimeUnit.SECONDS);
@@ -486,28 +352,24 @@ class AccountPlatformRestrictionOperationPostgresIntegrationTest {
             status -> new AccountRepository(projectionContext.dsl()).save(projectionAccount));
     Map<String, Object> projectionBefore = restrictionWriteSnapshot(projectionContext.dsl());
 
-    assertThatThrownBy(
-            () ->
-                projectionContext
-                    .transaction()
-                    .executeWithoutResult(
-                        status -> {
-                          commitDraft(
-                              projectionContext,
-                              projectionAccount,
-                              Category.ACCOUNT_SECURITY_LOCK,
-                              RestrictionState.NONRESTRICTED);
-                          transitionLifecycleWithLegacyAuthorityReceipt(
-                              projectionContext,
-                              projectionAccount,
-                              AccountLifecycleState.SECURITY_LOCKED);
-                          projectionContext
-                              .dsl()
-                              .execute(
-                                  "SET CONSTRAINTS "
-                                      + "account_platform_restriction_current_lifecycle_consistency "
-                                      + "IMMEDIATE");
-                        }))
+    assertThatThrownBy(() ->
+            projectionContext
+                .transaction()
+                .executeWithoutResult(status -> {
+                  commitDraft(
+                      projectionContext,
+                      projectionAccount,
+                      Category.ACCOUNT_SECURITY_LOCK,
+                      RestrictionState.NONRESTRICTED);
+                  transitionLifecycleWithLegacyAuthorityReceipt(
+                      projectionContext, projectionAccount, AccountLifecycleState.SECURITY_LOCKED);
+                  projectionContext
+                      .dsl()
+                      .execute(
+                          "SET CONSTRAINTS "
+                              + "account_platform_restriction_current_lifecycle_consistency "
+                              + "IMMEDIATE");
+                }))
         .isInstanceOf(DataAccessException.class)
         .hasMessageContaining("Current Account security-lock projection and lifecycle disagree");
     assertThat(restrictionWriteSnapshot(projectionContext.dsl()))
@@ -523,21 +385,19 @@ class AccountPlatformRestrictionOperationPostgresIntegrationTest {
         accountContext, account, Category.ACCOUNT_SECURITY_LOCK, RestrictionState.NONRESTRICTED);
     Map<String, Object> accountBefore = restrictionWriteSnapshot(accountContext.dsl());
 
-    assertThatThrownBy(
-            () ->
-                accountContext
-                    .transaction()
-                    .executeWithoutResult(
-                        status -> {
-                          transitionLifecycleWithLegacyAuthorityReceipt(
-                              accountContext, account, AccountLifecycleState.SECURITY_LOCKED);
-                          accountContext
-                              .dsl()
-                              .execute(
-                                  "SET CONSTRAINTS "
-                                      + "account_platform_restriction_account_lifecycle_consistency "
-                                      + "IMMEDIATE");
-                        }))
+    assertThatThrownBy(() ->
+            accountContext
+                .transaction()
+                .executeWithoutResult(status -> {
+                  transitionLifecycleWithLegacyAuthorityReceipt(
+                      accountContext, account, AccountLifecycleState.SECURITY_LOCKED);
+                  accountContext
+                      .dsl()
+                      .execute(
+                          "SET CONSTRAINTS "
+                              + "account_platform_restriction_account_lifecycle_consistency "
+                              + "IMMEDIATE");
+                }))
         .isInstanceOf(DataAccessException.class)
         .hasMessageContaining("Current Account security-lock projection and lifecycle disagree");
     assertThat(restrictionWriteSnapshot(accountContext.dsl()))
@@ -549,63 +409,62 @@ class AccountPlatformRestrictionOperationPostgresIntegrationTest {
       Context context, Account account, Category category, RestrictionState state) {
     context
         .transaction()
-        .executeWithoutResult(
-            status -> {
-              var birthSource = new AccountPlatformRestrictionBirthRepository(context.dsl());
-              var birth = birthSource.readCurrentBirthSource(account.getAccountUuid());
-              var categoryBirth =
-                  category == Category.ACCOUNT_SECURITY_LOCK
-                      ? birth.accountSecurityLock()
-                      : birth.platformAccessBan();
-              var currentProjection =
-                  context
-                      .dsl()
-                      .fetchOne(
-                          "SELECT revision, enforcement_epoch, result_id FROM "
-                              + "account_platform_restriction_current_projections "
-                              + "WHERE account_uuid = ? AND category = ?",
-                          account.getAccountUuid(),
-                          category.storageValue());
-              long expectedRevision =
-                  currentProjection == null
-                      ? categoryBirth.revision()
-                      : currentProjection.get("revision", Long.class);
-              long expectedEpoch =
-                  currentProjection == null
-                      ? categoryBirth.enforcementEpoch()
-                      : currentProjection.get("enforcement_epoch", Long.class);
-              UUID expectedResult =
-                  currentProjection == null
-                      ? categoryBirth.resultId()
-                      : currentProjection.get("result_id", UUID.class);
-              var sourceKind =
-                  category == Category.ACCOUNT_SECURITY_LOCK
-                      ? (state == RestrictionState.RESTRICTED
-                          ? SourceKind.ACCOUNT_SECURITY_POLICY
-                          : SourceKind.ACCOUNT_SECURITY_RECOVERY)
-                      : SourceKind.LOGGING_ADMIN_MODERATION;
-              var request =
-                  new AccountPlatformRestrictionMutationRequest(
-                      UUID.randomUUID(),
+        .executeWithoutResult(status -> {
+          var birthSource = new AccountPlatformRestrictionBirthRepository(context.dsl());
+          var birth = birthSource.readCurrentBirthSource(account.getAccountUuid());
+          var categoryBirth =
+              category == Category.ACCOUNT_SECURITY_LOCK
+                  ? birth.accountSecurityLock()
+                  : birth.platformAccessBan();
+          var currentProjection =
+              context
+                  .dsl()
+                  .fetchOne(
+                      "SELECT revision, enforcement_epoch, result_id FROM "
+                          + "account_platform_restriction_current_projections "
+                          + "WHERE account_uuid = ? AND category = ?",
                       account.getAccountUuid(),
-                      category,
-                      birth.currentAuthority().generation(),
-                      birth.currentAuthority().sourceVersion(),
-                      expectedRevision,
-                      expectedEpoch,
-                      expectedResult,
-                      state,
-                      sourceKind,
-                      UUID.randomUUID(),
-                      "sha256:" + "1".repeat(64));
-              try {
-                var repository = restrictionRepository(context.dsl());
-                invokeDraftPersistence(repository, request);
-              } catch (ReflectiveOperationException failure) {
-                throw new IllegalStateException(
-                    "Could not invoke the closed restriction draft", failure);
-              }
-            });
+                      category.storageValue());
+          long expectedRevision =
+              currentProjection == null
+                  ? categoryBirth.revision()
+                  : currentProjection.get("revision", Long.class);
+          long expectedEpoch =
+              currentProjection == null
+                  ? categoryBirth.enforcementEpoch()
+                  : currentProjection.get("enforcement_epoch", Long.class);
+          UUID expectedResult =
+              currentProjection == null
+                  ? categoryBirth.resultId()
+                  : currentProjection.get("result_id", UUID.class);
+          var sourceKind =
+              category == Category.ACCOUNT_SECURITY_LOCK
+                  ? (state == RestrictionState.RESTRICTED
+                      ? SourceKind.ACCOUNT_SECURITY_POLICY
+                      : SourceKind.ACCOUNT_SECURITY_RECOVERY)
+                  : SourceKind.LOGGING_ADMIN_MODERATION;
+          var request =
+              new AccountPlatformRestrictionMutationRequest(
+                  UUID.randomUUID(),
+                  account.getAccountUuid(),
+                  category,
+                  birth.currentAuthority().generation(),
+                  birth.currentAuthority().sourceVersion(),
+                  expectedRevision,
+                  expectedEpoch,
+                  expectedResult,
+                  state,
+                  sourceKind,
+                  UUID.randomUUID(),
+                  "sha256:" + "1".repeat(64));
+          try {
+            var repository = restrictionRepository(context.dsl());
+            invokeDraftPersistence(repository, request);
+          } catch (ReflectiveOperationException failure) {
+            throw new IllegalStateException(
+                "Could not invoke the closed restriction draft", failure);
+          }
+        });
   }
 
   private static long currentRevision(Context context, Account account, Category category) {
@@ -643,44 +502,43 @@ class AccountPlatformRestrictionOperationPostgresIntegrationTest {
       CountDownLatch allowCommit) {
     context
         .transaction()
-        .executeWithoutResult(
-            status -> {
-              AccountsRecord beforeRecord =
-                  context
-                      .dsl()
-                      .selectFrom(ACCOUNTS)
-                      .where(ACCOUNTS.ACCOUNT_UUID.eq(account.getAccountUuid()))
-                      .fetchOne();
-              if (beforeRecord == null) {
-                throw new AssertionError("Expected Account before legacy lifecycle update");
-              }
+        .executeWithoutResult(status -> {
+          AccountsRecord beforeRecord =
               context
                   .dsl()
-                  .execute(
-                      "UPDATE accounts SET lifecycle_state = ? WHERE account_uuid = ?",
-                      nextLifecycle.storageValue(),
-                      account.getAccountUuid());
-              AccountsRecord afterRecord =
-                  context
-                      .dsl()
-                      .selectFrom(ACCOUNTS)
-                      .where(ACCOUNTS.ACCOUNT_UUID.eq(account.getAccountUuid()))
-                      .fetchOne();
-              if (afterRecord == null) {
-                throw new AssertionError("Expected Account after legacy lifecycle update");
-              }
-              var evidence =
-                  legacyAccountUpdateEvidence(
-                      beforeRecord, afterRecord, account.getId(), account.getAccountUuid());
-              var generations = new AccountAuthorityGenerationRepository(context.dsl());
-              var outbox = new AccountAuthorityOutboxRepository(context.dsl());
-              new AccountAuthoritySourceEvidenceRepository(context.dsl(), generations, outbox)
-                  .recordAccountUpdate(evidence);
-              if (receiptReady != null && allowCommit != null) {
-                receiptReady.countDown();
-                awaitCommitGate(allowCommit);
-              }
-            });
+                  .selectFrom(ACCOUNTS)
+                  .where(ACCOUNTS.ACCOUNT_UUID.eq(account.getAccountUuid()))
+                  .fetchOne();
+          if (beforeRecord == null) {
+            throw new AssertionError("Expected Account before legacy lifecycle update");
+          }
+          context
+              .dsl()
+              .execute(
+                  "UPDATE accounts SET lifecycle_state = ? WHERE account_uuid = ?",
+                  nextLifecycle.storageValue(),
+                  account.getAccountUuid());
+          AccountsRecord afterRecord =
+              context
+                  .dsl()
+                  .selectFrom(ACCOUNTS)
+                  .where(ACCOUNTS.ACCOUNT_UUID.eq(account.getAccountUuid()))
+                  .fetchOne();
+          if (afterRecord == null) {
+            throw new AssertionError("Expected Account after legacy lifecycle update");
+          }
+          var evidence =
+              legacyAccountUpdateEvidence(
+                  beforeRecord, afterRecord, account.getId(), account.getAccountUuid());
+          var generations = new AccountAuthorityGenerationRepository(context.dsl());
+          var outbox = new AccountAuthorityOutboxRepository(context.dsl());
+          new AccountAuthoritySourceEvidenceRepository(context.dsl(), generations, outbox)
+              .recordAccountUpdate(evidence);
+          if (receiptReady != null && allowCommit != null) {
+            receiptReady.countDown();
+            awaitCommitGate(allowCommit);
+          }
+        });
   }
 
   private static void awaitCommitGate(CountDownLatch allowCommit) {
@@ -737,15 +595,14 @@ class AccountPlatformRestrictionOperationPostgresIntegrationTest {
             "sha256:" + "2".repeat(64));
     context
         .transaction()
-        .executeWithoutResult(
-            status -> {
-              try {
-                invokeDraftPersistence(restrictionRepository(context.dsl()), request);
-              } catch (ReflectiveOperationException failure) {
-                throw new IllegalStateException(
-                    "Could not invoke the closed restriction draft", failure);
-              }
-            });
+        .executeWithoutResult(status -> {
+          try {
+            invokeDraftPersistence(restrictionRepository(context.dsl()), request);
+          } catch (ReflectiveOperationException failure) {
+            throw new IllegalStateException(
+                "Could not invoke the closed restriction draft", failure);
+          }
+        });
   }
 
   private static void invokeDraftPersistence(

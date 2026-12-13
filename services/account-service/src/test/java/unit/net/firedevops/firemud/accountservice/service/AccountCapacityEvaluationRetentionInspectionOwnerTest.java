@@ -114,12 +114,11 @@ class AccountCapacityEvaluationRetentionInspectionOwnerTest {
     assertThat(observation.governanceBlocker())
         .isEqualTo(Blocker.POLICY_AND_HOLD_AUTHORITY_UNAVAILABLE);
     assertThat(observation.blockers().values())
-        .allSatisfy(
-            window -> {
-              assertThat(window.rows()).isZero();
-              assertThat(window.evidenceBytes()).isZero();
-              assertThat(window.oldestEvaluatedAt()).isEmpty();
-            });
+        .allSatisfy(window -> {
+          assertThat(window.rows()).isZero();
+          assertThat(window.evidenceBytes()).isZero();
+          assertThat(window.oldestEvaluatedAt()).isEmpty();
+        });
     verify(dsl).fetch(anyString(), eq(1001));
   }
 
@@ -148,15 +147,14 @@ class AccountCapacityEvaluationRetentionInspectionOwnerTest {
     when(payloads.iterator()).thenAnswer(ignored -> List.of(payloads.get(0)).iterator());
     doReturn(historyPayload(request)).when(payloads).get(0);
     when(dsl.fetch(anyString(), any(Object[].class)))
-        .thenAnswer(
-            invocation -> {
-              String query = invocation.getArgument(0);
-              if (query.contains("WITH sample AS MATERIALIZED")) return samples;
-              if (query.contains("WITH scopes(tenant_uuid")) return reservations;
-              if (query.contains("WITH reservations(tenant_uuid")) return historyKeys;
-              if (query.contains("WITH selected(tenant_uuid")) return payloads;
-              throw new AssertionError("Unexpected inspection query: " + query);
-            });
+        .thenAnswer(invocation -> {
+          String query = invocation.getArgument(0);
+          if (query.contains("WITH sample AS MATERIALIZED")) return samples;
+          if (query.contains("WITH scopes(tenant_uuid")) return reservations;
+          if (query.contains("WITH reservations(tenant_uuid")) return historyKeys;
+          if (query.contains("WITH selected(tenant_uuid")) return payloads;
+          throw new AssertionError("Unexpected inspection query: " + query);
+        });
 
     var observation =
         owner(dsl).observe(2, schedule(), safety(referencedIdentity, unrelatedIdentity));
@@ -171,34 +169,46 @@ class AccountCapacityEvaluationRetentionInspectionOwnerTest {
   void historyAbovePerScopeBoundFailsClosedWithoutReadingPayloads() {
     DSLContext dsl = mock(DSLContext.class);
     metadata(dsl);
-    TenantCapacityAdmission.Request request = CapacityAdmissionTestFixture.playerRequest();
+    UUID tenantId = UUID.randomUUID();
     Result<Record> samples = result();
     when(samples.size()).thenReturn(1);
-    doReturn(sample("sha256:" + "c".repeat(64), true, false, NOW.minusSeconds(10 * 86400L)))
+    doReturn(
+            sample(
+                "sha256:" + "c".repeat(64), tenantId, true, false, NOW.minusSeconds(10 * 86400L)))
         .when(samples)
         .get(0);
     Result<Record> reservations = result();
-    when(reservations.size()).thenReturn(1);
-    when(reservations.iterator()).thenAnswer(ignored -> List.of(reservations.get(0)).iterator());
-    doReturn(reservation(request)).when(reservations).get(0);
+    when(reservations.size()).thenReturn(2);
+    when(reservations.iterator())
+        .thenAnswer(ignored -> List.of(reservations.get(0), reservations.get(1)).iterator());
     Result<Record> historyKeys = result();
     when(historyKeys.size()).thenReturn(9);
     when(historyKeys.iterator())
-        .thenAnswer(
-            ignored ->
-                java.util.stream.IntStream.range(0, 9).mapToObj(historyKeys::get).iterator());
-    for (int index = 0; index < 9; index++) {
-      doReturn(historyKey(request, UUID.randomUUID())).when(historyKeys).get(index);
+        .thenAnswer(ignored ->
+            java.util.stream.IntStream.range(0, 9).mapToObj(historyKeys::get).iterator());
+    // Both reservation histories are complete on their own; only their combined scope is over cap.
+    int historyIndex = 0;
+    int[] priorAttempts = {5, 4};
+    for (int index = 0; index < priorAttempts.length; index++) {
+      UUID requestId = UUID.randomUUID();
+      UUID admissionId = UUID.randomUUID();
+      Record current = reservation(tenantId, requestId, admissionId);
+      when(current.get("capacity_rearm_fence", Long.class)).thenReturn(priorAttempts[index] + 1L);
+      doReturn(current).when(reservations).get(index);
+      for (long fence = 1; fence <= priorAttempts[index]; fence++) {
+        Record history = historyKey(tenantId, requestId, admissionId, UUID.randomUUID());
+        when(history.get("capacity_rearm_fence", Long.class)).thenReturn(fence);
+        doReturn(history).when(historyKeys).get(historyIndex++);
+      }
     }
     when(dsl.fetch(anyString(), any(Object[].class)))
-        .thenAnswer(
-            invocation -> {
-              String query = invocation.getArgument(0);
-              if (query.contains("WITH sample AS MATERIALIZED")) return samples;
-              if (query.contains("WITH scopes(tenant_uuid")) return reservations;
-              if (query.contains("WITH reservations(tenant_uuid")) return historyKeys;
-              throw new AssertionError("Over-limit lineage must not fetch payload bytes");
-            });
+        .thenAnswer(invocation -> {
+          String query = invocation.getArgument(0);
+          if (query.contains("WITH sample AS MATERIALIZED")) return samples;
+          if (query.contains("WITH scopes(tenant_uuid")) return reservations;
+          if (query.contains("WITH reservations(tenant_uuid")) return historyKeys;
+          throw new AssertionError("Over-limit lineage must not fetch payload bytes");
+        });
 
     var observation = owner(dsl).observe(1, schedule(), safety("sha256:" + "c".repeat(64)));
 
@@ -231,15 +241,14 @@ class AccountCapacityEvaluationRetentionInspectionOwnerTest {
     when(malformed.get("canonical_payload", byte[].class)).thenReturn(new byte[] {1});
     doReturn(malformed).when(payloads).get(0);
     when(dsl.fetch(anyString(), any(Object[].class)))
-        .thenAnswer(
-            invocation -> {
-              String query = invocation.getArgument(0);
-              if (query.contains("WITH sample AS MATERIALIZED")) return samples;
-              if (query.contains("WITH scopes(tenant_uuid")) return reservations;
-              if (query.contains("WITH reservations(tenant_uuid")) return historyKeys;
-              if (query.contains("WITH selected(tenant_uuid")) return payloads;
-              throw new AssertionError("Unexpected inspection query: " + query);
-            });
+        .thenAnswer(invocation -> {
+          String query = invocation.getArgument(0);
+          if (query.contains("WITH sample AS MATERIALIZED")) return samples;
+          if (query.contains("WITH scopes(tenant_uuid")) return reservations;
+          if (query.contains("WITH reservations(tenant_uuid")) return historyKeys;
+          if (query.contains("WITH selected(tenant_uuid")) return payloads;
+          throw new AssertionError("Unexpected inspection query: " + query);
+        });
 
     var observation = owner(dsl).observe(1, schedule(), safety("sha256:" + "c".repeat(64)));
 
@@ -266,15 +275,13 @@ class AccountCapacityEvaluationRetentionInspectionOwnerTest {
     when(historyKeys.iterator()).thenAnswer(ignored -> List.of(historyKeys.get(0)).iterator());
     doReturn(historyKey(request)).when(historyKeys).get(0);
     when(dsl.fetch(anyString(), any(Object[].class)))
-        .thenAnswer(
-            invocation -> {
-              String query = invocation.getArgument(0);
-              if (query.contains("WITH sample AS MATERIALIZED")) return samples;
-              if (query.contains("WITH scopes(tenant_uuid")) return reservations;
-              if (query.contains("WITH reservations(tenant_uuid")) return historyKeys;
-              throw new AssertionError(
-                  "A gap in the fence chain must be found before payload reads");
-            });
+        .thenAnswer(invocation -> {
+          String query = invocation.getArgument(0);
+          if (query.contains("WITH sample AS MATERIALIZED")) return samples;
+          if (query.contains("WITH scopes(tenant_uuid")) return reservations;
+          if (query.contains("WITH reservations(tenant_uuid")) return historyKeys;
+          throw new AssertionError("A gap in the fence chain must be found before payload reads");
+        });
 
     var observation = owner(dsl).observe(1, schedule(), safety("sha256:" + "c".repeat(64)));
 
@@ -289,18 +296,17 @@ class AccountCapacityEvaluationRetentionInspectionOwnerTest {
     Result<Record> samples = result();
     Result<Record> reservations = result();
     Result<Record> historyKeys = result();
-    int scopeCount = 4;
+    int[] historyCounts = {8, 8, 8, 8, 1};
+    int scopeCount = historyCounts.length;
     when(samples.size()).thenReturn(scopeCount);
     when(reservations.size()).thenReturn(scopeCount);
     when(reservations.iterator())
-        .thenAnswer(
-            ignored ->
-                java.util.stream.IntStream.range(0, scopeCount)
-                    .mapToObj(reservations::get)
-                    .iterator());
+        .thenAnswer(ignored ->
+            java.util.stream.IntStream.range(0, scopeCount).mapToObj(reservations::get).iterator());
     when(historyKeys.size()).thenReturn(33);
     Instant evaluated = NOW.minusSeconds(10 * 86400L);
     List<String> identities = new java.util.ArrayList<>();
+    int historyIndex = 0;
     for (int scopeIndex = 0; scopeIndex < scopeCount; scopeIndex++) {
       UUID tenantId = UUID.randomUUID();
       UUID requestId = UUID.randomUUID();
@@ -309,31 +315,27 @@ class AccountCapacityEvaluationRetentionInspectionOwnerTest {
       String identity = "sha256:" + evaluationId.toString().replace("-", "");
       identities.add(identity);
       doReturn(sample(identity, tenantId, true, false, evaluated)).when(samples).get(scopeIndex);
-      doReturn(reservation(tenantId, requestId, admissionId)).when(reservations).get(scopeIndex);
-    }
-    for (int index = 0; index < 33; index++) {
-      int scopeIndex = index % scopeCount;
-      Record reservation = reservations.get(scopeIndex);
-      doReturn(
-              historyKey(
-                  reservation.get("tenant_uuid", UUID.class),
-                  reservation.get("request_id", UUID.class),
-                  reservation.get("admission_id", UUID.class),
-                  UUID.randomUUID()))
-          .when(historyKeys)
-          .get(index);
+      Record reservation = reservation(tenantId, requestId, admissionId);
+      when(reservation.get("capacity_rearm_fence", Long.class))
+          .thenReturn(historyCounts[scopeIndex] + 1L);
+      doReturn(reservation).when(reservations).get(scopeIndex);
+      for (long fence = 1; fence <= historyCounts[scopeIndex]; fence++) {
+        Record history = historyKey(tenantId, requestId, admissionId, UUID.randomUUID());
+        when(history.get("capacity_rearm_fence", Long.class)).thenReturn(fence);
+        doReturn(history).when(historyKeys).get(historyIndex++);
+      }
     }
     when(dsl.fetch(anyString(), any(Object[].class)))
-        .thenAnswer(
-            invocation -> {
-              String query = invocation.getArgument(0);
-              if (query.contains("WITH sample AS MATERIALIZED")) return samples;
-              if (query.contains("WITH scopes(tenant_uuid")) return reservations;
-              if (query.contains("WITH reservations(tenant_uuid")) return historyKeys;
-              throw new AssertionError("Aggregate over-limit lineage must not fetch payload bytes");
-            });
+        .thenAnswer(invocation -> {
+          String query = invocation.getArgument(0);
+          if (query.contains("WITH sample AS MATERIALIZED")) return samples;
+          if (query.contains("WITH scopes(tenant_uuid")) return reservations;
+          if (query.contains("WITH reservations(tenant_uuid")) return historyKeys;
+          throw new AssertionError("Aggregate over-limit lineage must not fetch payload bytes");
+        });
 
-    var observation = owner(dsl).observe(4, schedule(), safety(identities.toArray(String[]::new)));
+    var observation =
+        owner(dsl).observe(scopeCount, schedule(), safety(identities.toArray(String[]::new)));
 
     assertThat(observation.candidates().rows()).isZero();
     assertThat(observation.blockers().get(Blocker.RETAINED_RESERVATION_SCOPE).rows())
