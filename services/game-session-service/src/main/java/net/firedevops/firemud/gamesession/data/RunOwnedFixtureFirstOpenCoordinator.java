@@ -4,6 +4,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
+import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAssociationReadEvidence.CurrentGameInstanceStatus;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold.HoldIdentity;
@@ -12,6 +13,7 @@ import net.firedevops.firemud.gamedesign.v1.LaunchDescriptor;
 import net.firedevops.firemud.gamesession.client.WorldCanonicalInitialAdmissionHoldClient;
 import net.firedevops.firemud.gamesession.client.WorldManagementClient;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameInstanceLaunchAssociation;
+import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionIntentSnapshot;
 import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionOwnerProof;
 import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionRequest;
 import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionWorldProof;
@@ -19,6 +21,7 @@ import net.firedevops.firemud.gamesession.repository.CanonicalGameInstanceLaunch
 import net.firedevops.firemud.gamesession.repository.CanonicalInitialAdmissionIntentRepository;
 import net.firedevops.firemud.gamesession.repository.CanonicalInitialAdmissionRepository;
 import net.firedevops.firemud.gamesession.repository.RunOwnedFixtureRuntimeCompletionRepository;
+import net.firedevops.firemud.gamesession.repository.RunOwnedFixtureRuntimeCompletionRepository.Completion;
 import net.firedevops.firemud.gamesession.service.CanonicalInitialAdmissionWorldVerifier;
 import net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleSnapshot;
 import net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleStatus;
@@ -82,21 +85,25 @@ public final class RunOwnedFixtureFirstOpenCoordinator {
   /** Runs or resumes the fixture to its committed first OPEN and returns the owner proof. */
   public CanonicalInitialAdmissionOwnerProof openFirstRealm() {
     requireNoAmbientTransaction();
+    var evidence = launchOwner.loadFixedVerifiedEvidence();
+    String requestId = "run-owned-fixture-" + evidence.fixtureCapability().operationId();
+    Optional<CanonicalInitialAdmissionOwnerProof> retained =
+        admissions.read(workloadNamespace, requestId);
+    if (retained.isPresent()) {
+      var proof = retained.orElseThrow();
+      Optional<Completion> completion = completions.read(workloadNamespace, requestId);
+      if (completion.isPresent()) {
+        return resumeRetainedCompletion(evidence, proof, completion.orElseThrow());
+      }
+      if (proof.outcome() != CanonicalInitialAdmissionOwnerProof.Outcome.PENDING) {
+        throw new IllegalStateException("Terminal fixture admission has no runtime completion");
+      }
+    }
+
     var prepared = launchOwner.prepareFixedVerifiedFixtureLaunch();
     var launch = prepared.launch();
     var catalog = launch.catalog().snapshot();
     long gameSessionTenantId = launch.catalog().association().gameSessionTenantId();
-    String requestId =
-        "run-owned-fixture-" + prepared.launchEvidence().fixtureCapability().operationId();
-
-    Optional<CanonicalInitialAdmissionOwnerProof> retained =
-        admissions.read(workloadNamespace, requestId);
-    if (retained.isPresent()
-        && retained.orElseThrow().outcome()
-            != CanonicalInitialAdmissionOwnerProof.Outcome.PENDING) {
-      return retained.orElseThrow();
-    }
-
     long activeEpoch =
         activateWorld(
             gameSessionTenantId,
@@ -146,61 +153,151 @@ public final class RunOwnedFixtureFirstOpenCoordinator {
             WorldCanonicalInitialAdmissionHold.InitialAdmissionOrigin.NO_PRIOR_POINTER,
             catalog.catalogRevision(),
             null);
+    // A committed intent is replayed byte-for-byte. Creating a new read UUID
+    // on a retry would conflict with the retained World lifecycle request.
     var lifecycleRequest =
-        new WorldCanonicalInstanceLifecycleEvidence.Request(
-            WorldCanonicalInstanceLifecycleEvidence.Request.SCHEMA_VERSION,
-            UUID.randomUUID(),
-            workloadNamespace,
-            catalog.tenantId(),
-            catalog.worldSlug(),
-            launch.gameInstanceUuid(),
-            catalog.playableStateNamespaceId(),
-            catalog.stateScope(),
-            true,
-            association.controlPlaneRequestId(),
-            canonicalVersionId,
-            association.descriptor().requestDigest(),
-            association.descriptor().resultDigest(),
-            association.attestationDigest());
+        intents
+            .read(workloadNamespace, requestId)
+            .map(CanonicalInitialAdmissionIntentSnapshot::lifecycleRequest)
+            .orElseGet(() ->
+                new WorldCanonicalInstanceLifecycleEvidence.Request(
+                    WorldCanonicalInstanceLifecycleEvidence.Request.SCHEMA_VERSION,
+                    UUID.randomUUID(),
+                    workloadNamespace,
+                    catalog.tenantId(),
+                    catalog.worldSlug(),
+                    launch.gameInstanceUuid(),
+                    catalog.playableStateNamespaceId(),
+                    catalog.stateScope(),
+                    true,
+                    association.controlPlaneRequestId(),
+                    canonicalVersionId,
+                    association.descriptor().requestDigest(),
+                    association.descriptor().resultDigest(),
+                    association.attestationDigest()));
 
     write(() -> intents.reserveFixtureStarting(holdRequest, lifecycleRequest));
     requireNoAmbientTransaction();
     HoldIdentity identity = holds.acquire(holdRequest, lifecycleRequest);
     write(() -> intents.attachFixtureStarting(holdRequest, identity));
 
-    var request =
-        new CanonicalInitialAdmissionRequest(
-            workloadNamespace,
-            catalog.tenantId(),
-            catalog.worldSlug(),
-            catalog.realmId(),
-            catalog.playableStateNamespaceId(),
-            catalog.stateScope(),
-            launch.gameInstanceUuid(),
-            canonicalVersionId,
-            activeEpoch,
-            catalog.catalogRevision(),
-            CanonicalInitialAdmissionRequest.OriginKind.NO_PRIOR_POINTER,
-            null,
-            requestId,
-            requestDigest,
-            identity.holdId(),
-            identity.holdFence(),
-            identity.holdBindingDigest());
+    var request = requestForHold(holdRequest, identity);
     write(() -> admissions.reserveFixtureStarting(request));
     requireNoAmbientTransaction();
     CanonicalInitialAdmissionWorldProof worldProof = verifier.verify(request);
     write(() -> completions.complete(request, worldProof));
-    write(() -> admissions.commitFixture(request, worldProof));
+    return commitAndRead(request, worldProof);
+  }
 
+  private CanonicalInitialAdmissionOwnerProof resumeRetainedCompletion(
+      RunOwnedInitialAdmissionLaunchEvidence evidence,
+      CanonicalInitialAdmissionOwnerProof proof,
+      Completion completion) {
+    var launch = launchOwner.readFixedFixtureLaunch(evidence);
+    var catalog = launch.catalog().snapshot();
+    var request = completion.request();
+    var intent =
+        intents
+            .read(request.targetNamespace(), request.initialAdmissionRequestId())
+            .orElseThrow(
+                () -> new IllegalStateException("Fixture completion has no retained intent"));
+    var expectedIntentState =
+        proof.provesCommit()
+            ? CanonicalInitialAdmissionIntentSnapshot.IntentState.TERMINAL
+            : CanonicalInitialAdmissionIntentSnapshot.IntentState.HOLD_ATTACHED;
+    if (intent.state() != expectedIntentState
+        || !request.equals(requestForHold(intent.holdRequest(), intent.holdIdentity()))
+        || !request.targetNamespace().equals(workloadNamespace)
+        || !request.canonicalTenantId().equals(catalog.tenantId())
+        || !request.worldSlug().equals(catalog.worldSlug())
+        || !request.realmId().equals(catalog.realmId())
+        || !request.playableStateNamespaceId().equals(catalog.playableStateNamespaceId())
+        || !request.playableStateScope().equals(catalog.stateScope())
+        || request.expectedCatalogRevision() != catalog.catalogRevision()
+        || request.originKind() != CanonicalInitialAdmissionRequest.OriginKind.NO_PRIOR_POINTER
+        || !request.canonicalGameInstanceId().equals(launch.gameInstanceUuid())
+        || completion.gameSessionTenantId() != launch.catalog().association().gameSessionTenantId()
+        || completion.gameInstanceId() != launch.gameInstanceId()
+        || !completion
+            .fixtureProvenanceDigest()
+            .equals(evidence.fixturePolicySeal().evidenceDigest())) {
+      throw new IllegalStateException(
+          "Fixture runtime completion differs from its verified launch");
+    }
+    requireExactProof(proof, request);
+    if (proof.provesCommit()) {
+      return proof;
+    }
+    if (proof.outcome() != CanonicalInitialAdmissionOwnerProof.Outcome.PENDING
+        || launch.status() != CurrentGameInstanceStatus.RUNNING
+        || completion.completedRunningRowVersion() > launch.rowVersion()) {
+      throw new IllegalStateException("Fixture completion has no current pending RUNNING launch");
+    }
+
+    // Readback is not authority: requalify the exact attached World hold
+    // outside SQL, then let the normal commit owner recheck all locked facts.
+    requireNoAmbientTransaction();
+    return commitAndRead(request, verifier.verify(request));
+  }
+
+  private CanonicalInitialAdmissionOwnerProof commitAndRead(
+      CanonicalInitialAdmissionRequest request, CanonicalInitialAdmissionWorldProof worldProof) {
+    write(() -> admissions.commitFixture(request, worldProof));
     CanonicalInitialAdmissionOwnerProof committed =
         admissions
-            .read(workloadNamespace, requestId)
+            .read(request.targetNamespace(), request.initialAdmissionRequestId())
             .orElseThrow(() -> new IllegalStateException("Fixture first OPEN was not retained"));
-    if (committed.outcome() != CanonicalInitialAdmissionOwnerProof.Outcome.COMMITTED) {
+    if (!committed.provesCommit()) {
       throw new IllegalStateException("Fixture first OPEN did not commit");
     }
+    requireExactProof(committed, request);
     return committed;
+  }
+
+  private static CanonicalInitialAdmissionRequest requestForHold(
+      WorldCanonicalInitialAdmissionHold.Request hold, HoldIdentity identity) {
+    return new CanonicalInitialAdmissionRequest(
+        hold.targetNamespace(),
+        hold.canonicalTenantId(),
+        hold.worldSlug(),
+        hold.realmId(),
+        hold.playableStateNamespaceId(),
+        hold.playableStateScope(),
+        hold.canonicalGameInstanceId(),
+        hold.canonicalVersionId(),
+        hold.activeLifecycleEpoch(),
+        hold.expectedCatalogRevision(),
+        CanonicalInitialAdmissionRequest.OriginKind.valueOf(hold.initialAdmissionOrigin().name()),
+        hold.expectedPriorPointerVersion(),
+        hold.initialAdmissionRequestId(),
+        hold.initialAdmissionRequestDigest(),
+        identity.holdId(),
+        identity.holdFence(),
+        identity.holdBindingDigest());
+  }
+
+  private static void requireExactProof(
+      CanonicalInitialAdmissionOwnerProof proof, CanonicalInitialAdmissionRequest request) {
+    if (!proof.initialAdmissionRequestId().equals(request.initialAdmissionRequestId())
+        || !proof.requestDigest().equals(request.requestDigest())
+        || !proof.targetNamespace().equals(request.targetNamespace())
+        || !proof.canonicalTenantId().equals(request.canonicalTenantId())
+        || !proof.worldSlug().equals(request.worldSlug())
+        || !proof.realmId().equals(request.realmId())
+        || !proof.playableStateNamespaceId().equals(request.playableStateNamespaceId())
+        || !proof.playableStateScope().equals(request.playableStateScope())
+        || !proof.canonicalGameInstanceId().equals(request.canonicalGameInstanceId())
+        || !proof.canonicalVersionId().equals(request.canonicalVersionId())
+        || proof.activeLifecycleEpoch() != request.activeLifecycleEpoch()
+        || proof.expectedCatalogRevision() != request.expectedCatalogRevision()
+        || proof.originKind() != request.originKind()
+        || !Objects.equals(
+            proof.expectedPriorPointerVersion(), request.expectedPriorPointerVersion())
+        || !proof.holdId().equals(request.holdId())
+        || !proof.holdFence().equals(request.holdFence())
+        || !proof.holdBindingDigest().equals(request.holdBindingDigest())) {
+      throw new IllegalStateException("Fixture owner proof differs from the exact request");
+    }
   }
 
   /** Prepares and activates the fixture World instance, returning its ACTIVE lifecycle epoch. */
