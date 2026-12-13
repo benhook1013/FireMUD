@@ -39,6 +39,18 @@ API_HOST = "pre-v1-kube-api"
 API_PORT = 6443
 ACCOUNT_MOUNTED_CA = "/etc/firemud/account-jwt-api/serving-ca.pem"
 
+# Exact output fields of this fixture and the corresponding Account digest inputs.
+API_BINDING_FIELDS = (
+    "version", "enabled", "configRevision", "environmentId", "clusterId", "apiServerUrl",
+    "tlsServerName", "servingCaPath", "servingCaSha256", "bearerTokenPath", "namespace",
+    "expectedClusterIncarnationUid", "expectedNamespaceUid", "expectedApiUsername",
+)
+MATERIALIZER_BINDING_VERSION = "account-jwt-signer-materializer-binding/v1"
+MATERIALIZER_DIGEST_FIELDS = (
+    "configRevision", "environmentId", "clusterId", "namespace", "expectedClusterIncarnationUid",
+    "expectedNamespaceUid", "expectedPeerUri", "peerSpkiSha256Pins",
+)
+
 
 def canonical_json(value):
     # RFC 8785 matches this form for the string-only and string-list objects hashed here.
@@ -47,6 +59,27 @@ def canonical_json(value):
 
 def sha256_hex(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def api_binding_digest(fields):
+    preimage = {name: fields.get(name) for name in API_BINDING_FIELDS}
+    if not all(isinstance(value, str) for value in preimage.values()):
+        raise ValueError("retained API binding fields are invalid")
+    return sha256_hex(canonical_json(preimage))
+
+
+def validate_api_binding_digest(binding):
+    if (not isinstance(binding, dict)
+            or set(binding) != set(API_BINDING_FIELDS) | {"bindingDigest"}
+            or binding["bindingDigest"] != api_binding_digest(binding)):
+        raise ValueError("retained API binding digest is invalid")
+
+
+def materializer_binding_digest(fields):
+    preimage = {"digestVersion": MATERIALIZER_BINDING_VERSION}
+    preimage.update((name, fields[name]) for name in MATERIALIZER_DIGEST_FIELDS)
+    preimage["peerSpkiSha256Pins"] = preimage["peerSpkiSha256Pins"].split(",")
+    return sha256_hex(canonical_json(preimage))
 
 
 def b64url_raw(data):
@@ -91,6 +124,7 @@ def validate_mounted_tls(out, authority_ca):
     """Check the exact TLS files mounted by the retained local Compose fixture."""
     api = out / "account-jwt-api"
     binding = json.loads((api / "binding.json").read_text())
+    validate_api_binding_digest(binding)
     validate_retained_api_identity(out, binding)
     if binding["tlsServerName"] != API_HOST:
         raise ValueError("retained API hostname mismatch")
@@ -165,12 +199,20 @@ def validate_login_keyring(path, header, *, request_digest, now_ms):
 
 def validate_materializer_pin(binding_path, leaf_pin):
     # The Compose generator writes one pin; rotation uses a fresh claimed run.
-    prefix = "peerSpkiSha256Pins="
-    pins = [line.removeprefix(prefix) for line in binding_path.read_text().splitlines()
-            if line.startswith(prefix)]
-    if pins != [leaf_pin]:
+    raw = read_bounded_fixture(binding_path, 16 * 1024).decode("utf-8")
+    fields = {}
+    for line in raw.removesuffix("\n").split("\n"):
+        name, sep, value = line.partition("=")
+        if not sep or not name or not value or name in fields:
+            raise ValueError("retained materializer binding fields are invalid")
+        fields[name] = value
+    if (set(fields) != set(MATERIALIZER_DIGEST_FIELDS) | {"enabled", "bindingDigest"}
+            or fields["enabled"] != "true"):
+        raise ValueError("retained materializer binding fields are invalid")
+    if fields["peerSpkiSha256Pins"] != leaf_pin:
         raise ValueError("retained materializer certificate pin mismatch")
-
+    if fields["bindingDigest"] != materializer_binding_digest(fields):
+        raise ValueError("retained materializer binding digest is invalid")
 
 def validate_retained_fixtures(out, ca_dir, account_leaf, validator_leaf):
     """Verify the frozen local Compose fixture without renewing it."""
@@ -371,15 +413,14 @@ def main():
         "expectedNamespaceUid": identity["expectedNamespaceUid"],
         "expectedApiUsername": identity["apiUsername"],
     }
-    api_binding["bindingDigest"] = sha256_hex(canonical_json(api_binding))
+    api_binding["bindingDigest"] = api_binding_digest(api_binding)
     (api / "binding.json").write_text(json.dumps(api_binding, indent=2) + "\n")
 
     materializer = out / "materializer"
     peer_uri = f"spiffe://firemud/ns/{NAMESPACE}/sa/{MATERIALIZER}"
     crt, _ = leaf(args.compose_ca_dir, materializer, MATERIALIZER, [f"URI:{peer_uri}"], client=True)
     (materializer / "ca.crt").write_bytes(ca_bytes)
-    trust = {
-        "digestVersion": "account-jwt-signer-materializer-binding/v1",
+    trust_file = {
         "configRevision": "pre-v1-compose-1",
         "environmentId": ENVIRONMENT_ID,
         "clusterId": CLUSTER_ID,
@@ -387,13 +428,10 @@ def main():
         "expectedClusterIncarnationUid": identity["expectedClusterIncarnationUid"],
         "expectedNamespaceUid": identity["expectedNamespaceUid"],
         "expectedPeerUri": peer_uri,
-        "peerSpkiSha256Pins": [spki_sha256(crt)],
+        "peerSpkiSha256Pins": spki_sha256(crt),
+        "enabled": "true",
     }
-    digest = sha256_hex(canonical_json(trust))
-    trust_file = {k: v for k, v in trust.items() if k != "digestVersion"}
-    trust_file["peerSpkiSha256Pins"] = ",".join(trust["peerSpkiSha256Pins"])
-    trust_file["enabled"] = "true"
-    trust_file["bindingDigest"] = digest
+    trust_file["bindingDigest"] = materializer_binding_digest(trust_file)
     binding_dir = out / "materializer-binding"
     binding_dir.mkdir(exist_ok=True)
     # AccountJwtSignerMaterializerTrustBinding reads one key=value field per line.

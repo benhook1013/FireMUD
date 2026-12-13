@@ -129,7 +129,19 @@ class SignerPreflightTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             binding = Path(root) / "binding.properties"
             pin = "a" * 64
-            binding.write_text(f"peerSpkiSha256Pins={pin}\n")
+            fields = {
+                "configRevision": "pre-v1-compose-1",
+                "environmentId": fixtures.ENVIRONMENT_ID,
+                "clusterId": fixtures.CLUSTER_ID,
+                "namespace": fixtures.NAMESPACE,
+                "expectedClusterIncarnationUid": "11111111-1111-4111-8111-111111111111",
+                "expectedNamespaceUid": "22222222-2222-4222-8222-222222222222",
+                "expectedPeerUri": f"spiffe://firemud/ns/{fixtures.NAMESPACE}/sa/{fixtures.MATERIALIZER}",
+                "peerSpkiSha256Pins": pin,
+                "enabled": "true",
+            }
+            fields["bindingDigest"] = fixtures.materializer_binding_digest(fields)
+            binding.write_bytes("".join(f"{key}={value}\n" for key, value in fields.items()).encode())
             fixtures.validate_materializer_pin(binding, pin)
             with self.assertRaisesRegex(ValueError, "pin mismatch"):
                 fixtures.validate_materializer_pin(binding, "b" * 64)

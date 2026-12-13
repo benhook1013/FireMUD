@@ -41,6 +41,24 @@ class ProjectionStartupTest(unittest.TestCase):
             self.assertEqual(restored.resource_version, 1)
             self.assertEqual(current.readlink(), generation)
 
+    def test_successive_publications_use_independent_staging_links(self):
+        with tempfile.TemporaryDirectory() as root:
+            state = seeded_state(root)
+            with patch.object(standin.os, "replace", wraps=standin.os.replace) as replace:
+                state.restore_or_seed()
+                current = Path(root) / "..data"
+                seed = current.readlink()
+                state.project(state.data, 2)
+
+            first, second = [call.args for call in replace.call_args_list]
+            self.assertNotEqual(first[0], second[0])
+            self.assertEqual((Path(first[1]), Path(second[1])), (current, current))
+            self.assertNotEqual(current.readlink(), seed)
+            restored = seeded_state(root)
+            restored.restore_or_seed()
+            self.assertEqual(restored.resource_version, 2)
+            self.assertEqual(restored.data, state.data)
+
     def test_first_seed_can_retry_after_an_ordinary_pointer_swap_failure(self):
         with tempfile.TemporaryDirectory() as root:
             first = seeded_state(root)
