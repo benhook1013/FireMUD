@@ -535,6 +535,7 @@ public final class WorldCanonicalInstanceAssociationRepository {
 
     String fixtureOperationId = fixtureEvidence.capability().operationId();
 
+    // Lock any retained association before preparation can lock its World row, as activation does.
     Record existing =
         findFixtureConflict(
             gs.gameInstanceUuid(),
@@ -806,6 +807,8 @@ public final class WorldCanonicalInstanceAssociationRepository {
                         FIXTURE_PROVENANCE_DIGEST
                             .isNotNull()
                             .and(CONTROL_PLANE_REQUEST_ID.eq(fixtureOperationId))))
+            .orderBy(CANONICAL_GAME_INSTANCE_ID)
+            .forUpdate()
             .fetch();
     if (rows.size() > 1) {
       throw new RegistrationConflictException(

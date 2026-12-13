@@ -567,37 +567,41 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
           }
           return association;
         });
-    WorldCanonicalInstanceAssociation committed =
-        owners
-            .associationRepository()
-            .readRunOwnedFixtureAssociation(fixtureEvidence, originalGameSessionRequest);
-    requireSameFixtureAllocation(allocated, committed);
-    WorldInstance materialized =
-        worldInstanceRepository
-            .findById(committed.worldInstanceId())
-            .orElseThrow(() ->
-                new IllegalStateException(
-                    "RUN_OWNED_WORLD_INSTANCE_MISSING: committed fixture World row is missing"));
-    var keys = committed.worldPrivateKeys();
-    boolean activeReplay = STATUS_ACTIVE.equals(materialized.getStatus());
-    if (activeReplay) {
-      var retainedPlan =
-          RunOwnedWorldFixedPresetResources.plan(
-              committed,
-              committed.runOwnedFixture().sourceIntakeReceipt(),
-              committed.versionIdentity());
-      boolean exact =
-          executeFixtureOwnerTransaction(() ->
+    var readback =
+        executeFixtureOwnerTransaction(() -> {
+          // Preserve the separate committed read, but hold the same association -> World order
+          // as activation while choosing and validating the lifecycle snapshot.
+          var committed =
+              owners
+                  .associationRepository()
+                  .readRunOwnedFixtureAssociationInActivationTransaction(
+                      fixtureEvidence, originalGameSessionRequest);
+          requireSameFixtureAllocation(allocated, committed);
+          var retainedPlan =
+              RunOwnedWorldFixedPresetResources.plan(
+                  committed,
+                  committed.runOwnedFixture().sourceIntakeReceipt(),
+                  committed.versionIdentity());
+          long gameInstanceKey = committed.worldPrivateKeys().gameInstanceId();
+          boolean activeReplay =
               RunOwnedWorldFixedPresetResources.hasExactActivePreparationReplay(
-                  dsl, retainedPlan, committed.worldInstanceId(), keys.gameInstanceId()));
-      if (!exact) throw fixtureEvidenceMismatch();
-    } else {
-      RunOwnedWorldFixedPresetResources.readCommitted(
-          dsl,
-          committed,
-          committed.runOwnedFixture().sourceIntakeReceipt(),
-          committed.versionIdentity());
-    }
+                  dsl, retainedPlan, committed.worldInstanceId(), gameInstanceKey);
+          if (!activeReplay) {
+            RunOwnedWorldFixedPresetResources.readCommitted(
+                dsl, retainedPlan, committed.worldInstanceId(), gameInstanceKey);
+          }
+          var materialized =
+              worldInstanceRepository
+                  .findById(committed.worldInstanceId())
+                  .orElseThrow(() ->
+                      new IllegalStateException(
+                          "RUN_OWNED_WORLD_INSTANCE_MISSING: committed fixture World row is missing"));
+          return new CommittedFixturePreparation(committed, materialized, activeReplay);
+        });
+    var committed = readback.association();
+    var materialized = readback.instance();
+    var keys = committed.worldPrivateKeys();
+    boolean activeReplay = readback.activeReplay();
     PreparedWorldInstanceRequest worldRequest =
         new PreparedWorldInstanceRequest(
             keys.tenantId(),
@@ -637,6 +641,11 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
     if (!activeReplay) prepareCounter.increment();
     return gameSessionSnapshot(originalGameSessionRequest, snapshot(materialized));
   }
+
+  private record CommittedFixturePreparation(
+      WorldCanonicalInstanceAssociation association,
+      WorldInstance instance,
+      boolean activeReplay) {}
 
   private <T> T executeFixtureOwnerTransaction(Supplier<T> operation) {
     if (fixtureTransactionOperations == null) throw fixtureEvidenceUnavailable();
