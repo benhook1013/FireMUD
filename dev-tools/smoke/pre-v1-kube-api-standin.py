@@ -242,7 +242,10 @@ class State:
         if retained["identity"] != self.identity() or type(version) is not int or version < 1 or not self.valid_data(data):
             raise ValueError("Unexpected projected ConfigMap state")
         for key, value in data.items():
-            with open(os.path.join(current, key), encoding="utf-8") as handle:
+            link = os.path.join(self.projection_dir, key)
+            if not os.path.islink(link) or os.readlink(link) != os.path.join("..data", key):
+                raise ValueError("Unexpected projected ConfigMap key link")
+            with open(link, encoding="utf-8") as handle:
                 if handle.read() != value:
                     raise ValueError("Projected ConfigMap data disagrees with retained state")
         self.data, self.resource_version = data, version

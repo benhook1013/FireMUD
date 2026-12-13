@@ -36,6 +36,7 @@ CLUSTER_ID = "compose-local"
 MATERIALIZER = "account-jwt-materializer"
 API_HOST = "pre-v1-kube-api"
 API_PORT = 6443
+ACCOUNT_MOUNTED_CA = "/etc/firemud/account-jwt-api/serving-ca.pem"
 
 
 def canonical_json(value):
@@ -85,6 +86,26 @@ def spki_sha256(cert):
     return sha256_hex(spki)
 
 
+def validate_mounted_tls(out, authority_ca):
+    """Check the exact TLS files mounted by the retained local Compose fixture."""
+    api = out / "account-jwt-api"
+    binding = json.loads((api / "binding.json").read_text())
+    mounted_ca = (api / "serving-ca.pem").read_bytes()
+    if (mounted_ca != authority_ca.read_bytes()
+            or binding["servingCaPath"] != ACCOUNT_MOUNTED_CA
+            or binding["servingCaSha256"] != sha256_hex(mounted_ca)
+            or (out / "materializer/ca.crt").read_bytes() != mounted_ca):
+        raise ValueError("retained mounted serving CA mismatch")
+    for name in ("kube", "materializer"):
+        cert, key = (out / name / filename for filename in ("tls.crt", "tls.key"))
+        public_der = subprocess.run(
+            ["openssl", "pkey", "-in", str(key), "-passin", "pass:", "-pubout", "-outform", "DER"],
+            check=True, stdin=subprocess.DEVNULL, capture_output=True,
+        ).stdout
+        if sha256_hex(public_der) != spki_sha256(cert):
+            raise ValueError("retained TLS certificate and key mismatch")
+
+
 def validate_retained_fixtures(out, ca_dir, account_leaf, validator_leaf):
     """Verify the frozen local Compose fixture without renewing it."""
     inventory_path = out / "account-jwt-api/validator-inventory.json"
@@ -100,6 +121,7 @@ def validate_retained_fixtures(out, ca_dir, account_leaf, validator_leaf):
     ca = ca_dir / "ca.crt"
     for purpose, cert in (("sslserver", out / "kube/tls.crt"), ("sslclient", out / "materializer/tls.crt")):
         run("openssl", "verify", "-purpose", purpose, "-CAfile", str(ca), str(cert))
+    validate_mounted_tls(out, ca)
 
 
 def create_output_directory(out, compose_bind_mounts):
@@ -175,7 +197,7 @@ def main():
         "clusterId": CLUSTER_ID,
         "apiServerUrl": identity["apiServerUrl"],
         "tlsServerName": API_HOST,
-        "servingCaPath": "/etc/firemud/account-jwt-api/serving-ca.pem",
+        "servingCaPath": ACCOUNT_MOUNTED_CA,
         "servingCaSha256": sha256_hex(ca_bytes),
         "bearerTokenPath": "/var/run/secrets/firemud/account-jwt-api-token/token",
         "namespace": NAMESPACE,

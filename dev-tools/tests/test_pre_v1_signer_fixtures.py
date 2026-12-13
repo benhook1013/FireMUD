@@ -12,6 +12,9 @@ SMOKE = Path(__file__).resolve().parents[1] / "smoke"
 SPEC = importlib.util.spec_from_file_location("signer_fixtures", SMOKE / "pre-v1-signer-fixtures.py")
 fixtures = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(fixtures)
+KUBE_SPEC = importlib.util.spec_from_file_location("kube_api", SMOKE / "pre-v1-kube-api-standin.py")
+kube_api = importlib.util.module_from_spec(KUBE_SPEC)
+KUBE_SPEC.loader.exec_module(kube_api)
 
 
 class SignerPreflightTest(unittest.TestCase):
@@ -31,7 +34,8 @@ class SignerPreflightTest(unittest.TestCase):
                                   (["regenerated", "session-pin"], False),
                                   (["account-pin", "regenerated"], False)]:
                 with self.subTest(pins=pins), patch.object(fixtures, "spki_sha256", side_effect=pins), \
-                        patch.object(fixtures, "run") as openssl:
+                        patch.object(fixtures, "run") as openssl, \
+                        patch.object(fixtures, "validate_mounted_tls") as mounted_tls:
                     if matches:
                         fixtures.validate_retained_fixtures(out, out, account, session)
                         self.assertEqual(
@@ -43,10 +47,12 @@ class SignerPreflightTest(unittest.TestCase):
                             [call.args[-1] for call in openssl.call_args_list],
                             [str(out / "kube/tls.crt"), str(out / "materializer/tls.crt")],
                         )
+                        mounted_tls.assert_called_once_with(out, out / "ca.crt")
                     else:
                         with self.assertRaisesRegex(ValueError, "pin mismatch"):
                             fixtures.validate_retained_fixtures(out, out, account, session)
                         openssl.assert_not_called()
+                        mounted_tls.assert_not_called()
             self.assertEqual(inventory.read_bytes(), original)
 
     def test_preflight_rejects_invalid_either_leaf_with_fresh_claim_guidance(self):
@@ -68,6 +74,53 @@ class SignerPreflightTest(unittest.TestCase):
                     fixtures.main()
                     self.assertEqual(exit_parser.call_args.args[0], 1)
                     self.assertIn("start a fresh claimed run", exit_parser.call_args.args[1])
+
+    def test_generated_local_tls_projection_passes_read_only_preflight(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            ca, out = root / "authority", root / "signer"
+            ca.mkdir(mode=0o700)
+            fixtures.run(
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-noenc", "-days", "2",
+                "-subj", "/CN=pre-v1 retained fixture test authority",
+                "-addext", "basicConstraints=critical,CA:TRUE",
+                "-keyout", str(ca / "ca.key"), "-out", str(ca / "ca.crt"),
+            )
+            account, _ = fixtures.leaf(ca, root / "account", "account-service",
+                                       ["DNS:account-service"], client=True)
+            session, _ = fixtures.leaf(ca, root / "session", "game-session-service",
+                                       ["DNS:game-session-service"], client=True)
+            shared = [str(out), str(ca), "--account-leaf", str(account), "--validator-leaf", str(session)]
+            with patch("sys.argv", ["fixtures", *shared, "--validator-ip", "172.30.0.20"]):
+                fixtures.main()
+            before = {p.relative_to(out): p.stat().st_mtime_ns for p in out.rglob("*") if p.is_file()}
+            with patch("sys.argv", ["fixtures", *shared, "--check-retained"]):
+                fixtures.main()
+            self.assertEqual(
+                {p.relative_to(out): p.stat().st_mtime_ns for p in out.rglob("*") if p.is_file()}, before,
+            )
+
+    def test_projected_configmap_restores_existing_consumer_links(self):
+        with tempfile.TemporaryDirectory() as root:
+            def state():
+                value = kube_api.State.__new__(kube_api.State)
+                value.projection_dir = root
+                value.cluster_uid = "cluster"
+                value.namespace_uid = "namespace-id"
+                value.namespace = "dev"
+                value.config_map_uid = "config-map"
+                return value
+
+            data = {"jwks.json": '{"keys":[]}', "jwt-generation.json": '{}'}
+            state().project(data, 2)
+            restored = state()
+            restored.restore_or_seed()
+            self.assertEqual(restored.data, data)
+            self.assertEqual(restored.resource_version, 2)
+            for key, content in data.items():
+                visible = Path(root) / key
+                self.assertEqual(visible.readlink(), Path("..data") / key)
+                self.assertEqual(visible.read_text(), content)
 
     def test_shell_requires_serving_ca_before_reusing_existing_fixtures(self):
         with tempfile.TemporaryDirectory() as owned:
