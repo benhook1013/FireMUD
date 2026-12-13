@@ -1454,10 +1454,6 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
       }
     }
 
-    @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
-        value = "VA_PRIMITIVE_ARRAY_PASSED_TO_OBJECT_VARARG",
-        justification =
-            "Lettuce uses byte[] as one binary key; the explicit byte[][] is a one-key varargs array.")
     void losePhysicalExecution(OriginalNewCapacityExecution original) {
       try (var connection = redis.connect(ByteArrayCodec.INSTANCE)) {
         assertThat(connection.sync().del(new byte[][] {physicalExecutionKey(original)}))
