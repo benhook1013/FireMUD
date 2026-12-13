@@ -6,6 +6,7 @@ import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Predicate;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold.HoldIdentity;
@@ -36,10 +37,34 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
 
   private final WorldCanonicalInitialAdmissionHoldOwner owner;
   private final String trustedNamespace;
+  private final Predicate<UUID> retainsAcquirableAssociation;
 
   public WorldCanonicalInitialAdmissionHoldGrpcService(
       WorldCanonicalInitialAdmissionHoldOwner owner,
       @Value("${firemud.grpc.workload-namespace:}") String trustedNamespace) {
+    this(owner, trustedNamespace, ignored -> true);
+  }
+
+  public static WorldCanonicalInitialAdmissionHoldGrpcService forRunOwnedFixture(
+      WorldCanonicalInitialAdmissionHoldOwner owner,
+      WorldCanonicalInstanceAssociationRepository associations,
+      String trustedNamespace) {
+    Objects.requireNonNull(associations, "associations");
+    return new WorldCanonicalInitialAdmissionHoldGrpcService(
+        owner,
+        trustedNamespace,
+        id ->
+            associations
+                .readOwnerAssociation(id)
+                .filter(WorldCanonicalInstanceAssociation::isRunOwnedFixture)
+                .isPresent());
+  }
+
+  private WorldCanonicalInitialAdmissionHoldGrpcService(
+      WorldCanonicalInitialAdmissionHoldOwner owner,
+      String trustedNamespace,
+      Predicate<UUID> retainsAcquirableAssociation) {
+    this.retainsAcquirableAssociation = retainsAcquirableAssociation;
     this.owner = Objects.requireNonNull(owner, "owner");
     if (!GrpcPeerIdentity.isValidNamespace(trustedNamespace)) {
       throw new IllegalArgumentException("World workload namespace is invalid");
@@ -71,6 +96,7 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
     }
 
     try {
+      requireAcquirableAssociation(holdRequest);
       HoldIdentity identity = owner.acquire(holdRequest, lifecycleRequest);
       responseObserver.onNext(
           AcquireCanonicalInitialAdmissionHoldResponse.newBuilder()
@@ -266,6 +292,15 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
           "Canonical World hold storage operation failed");
     } catch (RuntimeException failure) {
       fail(responseObserver, Status.INTERNAL, "Canonical World hold state read failed", failure);
+    }
+  }
+
+  private void requireAcquirableAssociation(Request request) {
+    // Classification comes from the immutable World-owned association, not
+    // the caller. The owner still validates all binding and lifecycle evidence.
+    if (!retainsAcquirableAssociation.test(request.canonicalGameInstanceId())) {
+      throw new WorldCanonicalInstanceAssociationRepository.InvalidAssociationEvidenceException(
+          "An eligible canonical World association is not retained");
     }
   }
 

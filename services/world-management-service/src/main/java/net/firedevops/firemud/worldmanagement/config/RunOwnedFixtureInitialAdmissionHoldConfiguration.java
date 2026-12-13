@@ -69,7 +69,6 @@ public class RunOwnedFixtureInitialAdmissionHoldConfiguration {
     };
   }
 
-
   @Bean(destroyMethod = "close")
   GrpcGameSessionCanonicalInitialAdmissionOwnerClient runOwnedFixtureGameSessionOwnerClient(
       ServiceEndpointsProperties endpoints,
@@ -134,7 +133,9 @@ public class RunOwnedFixtureInitialAdmissionHoldConfiguration {
     var holds =
         new WorldCanonicalInitialAdmissionHoldRepository(
             dsl, transactionManager, associations, lifecycle);
-    return new WorldCanonicalInitialAdmissionHoldGrpcService(
-        new WorldCanonicalInitialAdmissionHoldOwner(holds, gameSessionOwner), namespace);
+    return WorldCanonicalInitialAdmissionHoldGrpcService.forRunOwnedFixture(
+        new WorldCanonicalInitialAdmissionHoldOwner(holds, gameSessionOwner),
+        associations,
+        namespace);
   }
 }
