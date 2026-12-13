@@ -52,7 +52,7 @@ By default these entrypoints run the read-only `LOGIN` -> `PLAY` -> `LOOK` basel
 
 The owner-guarded `stop_run_owned_compose_project` helper in [`run-owned-compose.sh`](../dev-tools/smoke/run-owned-compose.sh) is the cleanup path. It requires the original run ID, Compose project name, and capability, plus the same Compose files (including the smoke-image override and matching tag for image smoke). It performs the guarded `down -v` and releases the marker only after project resources are absent. Do not remove the marker manually. The helper stores only a capability digest in its private marker; local runs derive that digest from the ownership token.
 
-Automated local chains that need a retained intermediate stack must run within one resource session, covering builds, startup, probes, and final cleanup. The same session admits nested Gradle without releasing its user-wide lock. With the run identity and token exported as above, run from the repository root. Cleanup reloads the retained fixture exports in the owning shell; the child wrappers do not export them back to it. Missing or mismatched retained inputs stop cleanup rather than generating replacements:
+Automated local chains that need a retained intermediate stack must run within one resource session, covering builds, startup, probes, and final cleanup. The same session admits nested Gradle without releasing its user-wide lock. With the run identity and token exported as above, run from the repository root. Cleanup reloads the retained fixture exports in the owning shell; the child wrappers do not export them back to it. If startup failed before creating any resources, the authenticated empty-claim release only removes the marker. For a populated project, missing or mismatched retained inputs stop cleanup rather than generating replacements:
 
 ```bash
 bash dev-tools/validation/run-locked-gradle.sh --resource-session bash -e -c '
@@ -63,6 +63,11 @@ bash dev-tools/validation/run-locked-gradle.sh --resource-session bash -e -c '
     trap - EXIT
     trap "" INT TERM HUP
     if ! (
+      # Release only a verified empty claim, with no Compose teardown. A
+      # subshell releases its lock before the populated-project fallback.
+      if (release_run_owned_compose_project 2>/dev/null); then
+        exit 0
+      fi
       require_run_owned_compose_project &&
       export FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls" &&
       ensure_run_owned_initial_admission_capability "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" reuse-only &&

@@ -26,6 +26,7 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
@@ -432,6 +433,8 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
                     .conservative()
                     .toEpochCutoff(Clock.fixed(wallProjection.instant(), ZoneOffset.UTC)));
       }
+    } catch (OperationDeadline.EpochCutoffUnavailable exhausted) {
+      throw new ObservationWindowExhausted(exhausted);
     } catch (ArithmeticException | IllegalStateException invalid) {
       throw new ObservationUnavailableException("Protected observation time window is invalid");
     }
@@ -1697,13 +1700,20 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     }
   }
 
-  static final class ObservationUnavailableException extends RuntimeException {
+  static class ObservationUnavailableException extends RuntimeException {
     ObservationUnavailableException(String message) {
       super(message);
     }
 
     ObservationUnavailableException(String message, Throwable cause) {
       super(message, cause);
+    }
+  }
+
+  /** No window could be encoded; no signed request or observation channel call was made. */
+  static final class ObservationWindowExhausted extends ObservationUnavailableException {
+    private ObservationWindowExhausted(OperationDeadline.EpochCutoffUnavailable cause) {
+      super("Protected observation time window is invalid", cause);
     }
   }
 
