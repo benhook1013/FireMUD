@@ -162,7 +162,7 @@ class MaterializerStateTest(unittest.TestCase):
                 )
                 retained = secret.state["pending_report"]
 
-                def refuse(report, timeout):
+                def refuse(report, timeout, *, promotion=promotion, status=status, detail=detail):
                     self.assertEqual(report, promotion)
                     self.assertEqual(timeout, 1.0)
                     raise RpcError(status, detail)
