@@ -317,6 +317,20 @@ public class GameInstanceRepository {
               expectedPinKind,
               expectedScriptPinEpoch);
 
+      if ("STARTING".equals(current.get(GAME_INSTANCES.STATUS))
+          && hasRunOwnedFixtureAssociation(tx, tenantId, gameInstanceId)) {
+        // Not a terminal operation: the request can be submitted after the launch progresses.
+        return new ScriptPinMutationResult(
+            previousPatch,
+            previousEpoch,
+            previousPatch,
+            previousEpoch,
+            controlPlaneRequestId,
+            "SCRIPT_PIN_FIXTURE_STARTING",
+            previousBaseVersionId,
+            previousBaseVersionId);
+      }
+
       Long lockedRuntimeVersionId =
           RuntimeVersionIdResolver.resolve(
               current.get(GAME_INSTANCES.VERSION_ID), current.get(GAME_INSTANCES.RUNTIME_VERSION));
@@ -460,6 +474,16 @@ public class GameInstanceRepository {
           result);
       return result;
     });
+  }
+
+  private static boolean hasRunOwnedFixtureAssociation(
+      DSLContext tx, long tenantId, long gameInstanceId) {
+    return tx.fetchExists(
+        DSL.selectOne()
+            .from(DSL.table(DSL.name("game_session_canonical_instance_launch")))
+            .where(DSL.field(DSL.name("game_session_tenant_id"), Long.class).eq(tenantId))
+            .and(DSL.field(DSL.name("game_instance_id"), Long.class).eq(gameInstanceId))
+            .and(DSL.field(DSL.name("fixture_policy_request_bytes"), byte[].class).isNotNull()));
   }
 
   /**
