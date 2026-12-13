@@ -1,0 +1,107 @@
+"""Read-only signer fixture preflight checks, without a Compose stack."""
+
+import importlib.util
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+SMOKE = Path(__file__).resolve().parents[1] / "smoke"
+SPEC = importlib.util.spec_from_file_location("signer_fixtures", SMOKE / "pre-v1-signer-fixtures.py")
+fixtures = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(fixtures)
+
+
+class SignerPreflightTest(unittest.TestCase):
+    def test_inventory_requires_both_current_workload_pins(self):
+        with tempfile.TemporaryDirectory() as root:
+            out = Path(root)
+            api = out / "account-jwt-api"
+            api.mkdir()
+            inventory = api / "validator-inventory.json"
+            inventory.write_text(json.dumps({"validators": [
+                {"validatorId": "account-service", "receiverPods": [{"leafSpkiSha256": "account-pin"}]},
+                {"validatorId": "game-session-service", "receiverPods": [{"leafSpkiSha256": "session-pin"}]},
+            ]}))
+            account, session = Path("account"), Path("session")
+            original = inventory.read_bytes()
+            for pins, matches in [(["account-pin", "session-pin"], True),
+                                  (["regenerated", "session-pin"], False),
+                                  (["account-pin", "regenerated"], False)]:
+                with self.subTest(pins=pins), patch.object(fixtures, "spki_sha256", side_effect=pins), \
+                        patch.object(fixtures, "run") as openssl:
+                    if matches:
+                        fixtures.validate_retained_fixtures(out, out, account, session)
+                        self.assertEqual(
+                            [call.args[:4] for call in openssl.call_args_list],
+                            [("openssl", "verify", "-purpose", "sslserver"),
+                             ("openssl", "verify", "-purpose", "sslclient")],
+                        )
+                        self.assertEqual(
+                            [call.args[-1] for call in openssl.call_args_list],
+                            [str(out / "kube/tls.crt"), str(out / "materializer/tls.crt")],
+                        )
+                    else:
+                        with self.assertRaisesRegex(ValueError, "pin mismatch"):
+                            fixtures.validate_retained_fixtures(out, out, account, session)
+                        openssl.assert_not_called()
+            self.assertEqual(inventory.read_bytes(), original)
+
+    def test_preflight_rejects_invalid_either_leaf_with_fresh_claim_guidance(self):
+        for statuses in ([subprocess.CalledProcessError(2, "openssl")],
+                         [None, subprocess.CalledProcessError(2, "openssl")]):
+            with self.subTest(checked_leaves=len(statuses)), tempfile.TemporaryDirectory() as root:
+                out = Path(root)
+                api = out / "account-jwt-api"
+                api.mkdir()
+                (api / "validator-inventory.json").write_text(json.dumps({"validators": [
+                    {"validatorId": unit, "receiverPods": [{"leafSpkiSha256": "expected"}]}
+                    for unit in ("account-service", "game-session-service")
+                ]}))
+                argv = ["fixtures", str(out), str(out), "--check-retained",
+                        "--account-leaf", "account", "--validator-leaf", "session"]
+                with patch("sys.argv", argv), patch.object(fixtures, "spki_sha256", return_value="expected"), \
+                        patch.object(fixtures, "run", side_effect=statuses), \
+                        patch.object(fixtures.argparse.ArgumentParser, "exit") as exit_parser:
+                    fixtures.main()
+                    self.assertEqual(exit_parser.call_args.args[0], 1)
+                    self.assertIn("start a fresh claimed run", exit_parser.call_args.args[1])
+
+    def test_shell_requires_serving_ca_before_reusing_existing_fixtures(self):
+        with tempfile.TemporaryDirectory() as owned:
+            cert_root = Path(owned) / "test.grpc-mtls"
+            out = Path(f"{cert_root}.pre-v1-signer")
+            for part in (
+                "identity.json", "kube/tls.crt", "kube/tls.key", "kube/token",
+                "account-jwt-api/binding.json", "account-jwt-api/validator-inventory.json", "api-token/token",
+                "materializer/tls.crt", "materializer/tls.key", "materializer/ca.crt",
+                "materializer-binding/binding.properties", "readiness-binding/binding.properties",
+                "keyrings/request-digest/keyring", "keyrings/response-envelope/keyring",
+            ):
+                path = out / part
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("synthetic, never consumed\n")
+
+            for operation in ("prepare", "reuse"):
+                with self.subTest(operation=operation):
+                    result = subprocess.run(
+                        ["bash", "-c", '''
+                            source "$1"
+                            FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED="$2"
+                            FIREMUD_SMOKE_PROJECT_KEY=test
+                            python3() { echo "unexpected fixture processing" >&2; return 99; }
+                            "${3}_pre_v1_signer_fixtures" "$4"
+                        ''', "fixture", str(SMOKE / "pre-v1-signer-fixtures.sh"), owned, operation, str(cert_root)],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("start a fresh claimed run", result.stderr)
+                    self.assertNotIn("unexpected fixture processing", result.stderr)
+            self.assertTrue((out / "identity.json").is_file())
+            self.assertFalse((out / "account-jwt-api/serving-ca.pem").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

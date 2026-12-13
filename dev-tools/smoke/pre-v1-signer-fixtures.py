@@ -85,6 +85,23 @@ def spki_sha256(cert):
     return sha256_hex(spki)
 
 
+def validate_retained_fixtures(out, ca_dir, account_leaf, validator_leaf):
+    """Verify the frozen local Compose fixture without renewing it."""
+    inventory_path = out / "account-jwt-api/validator-inventory.json"
+    inventory = json.loads(inventory_path.read_text())
+    for validator_id, cert in (("account-service", account_leaf), ("game-session-service", validator_leaf)):
+        matches = [item for item in inventory["validators"] if item["validatorId"] == validator_id]
+        pin = spki_sha256(cert)
+        if len(matches) != 1 or [pod["leafSpkiSha256"] for pod in matches[0]["receiverPods"]] != [pin]:
+            raise ValueError("retained workload certificate pin mismatch")
+
+    # Validate the actual certificates and their time windows against the
+    # claimed Compose authority, not the file timestamps or identity marker.
+    ca = ca_dir / "ca.crt"
+    for purpose, cert in (("sslserver", out / "kube/tls.crt"), ("sslclient", out / "materializer/tls.crt")):
+        run("openssl", "verify", "-purpose", purpose, "-CAfile", str(ca), str(cert))
+
+
 def create_output_directory(out, compose_bind_mounts):
     # Keep the whole standalone tree private before writing the first credential.
     # Compose can traverse a directly mounted child only under the runner's private parent.
@@ -106,12 +123,22 @@ def main():
     parser.add_argument("compose_ca_dir", type=Path, help="directory holding ca.crt and ca.key")
     parser.add_argument("--validator-leaf", type=Path, required=True,
                         help="Game Session mTLS leaf certificate (receiver Pod pin)")
-    parser.add_argument("--validator-ip", required=True, help="fixed Game Session container IP")
+    parser.add_argument("--validator-ip", help="fixed Game Session container IP (required when generating)")
+
     parser.add_argument("--account-leaf", type=Path, required=True,
                         help="Account mTLS leaf certificate (Account validator Pod pin)")
     parser.add_argument("--compose-bind-mounts", action="store_true",
                         help="allow container traversal only below a private claimed run directory")
+    parser.add_argument("--check-retained", action="store_true", help="read-only check of an existing Compose fixture")
     args = parser.parse_args()
+    if args.check_retained:
+        try:
+            validate_retained_fixtures(args.output_dir, args.compose_ca_dir, args.account_leaf, args.validator_leaf)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+            parser.exit(1, "Retained pre-v1 signer certificates or pins are invalid; start a fresh claimed run.\n")
+        return
+    if args.validator_ip is None:
+        parser.error("--validator-ip is required when generating fixtures")
     try:
         out = create_output_directory(args.output_dir, args.compose_bind_mounts)
     except (OSError, ValueError) as exc:
