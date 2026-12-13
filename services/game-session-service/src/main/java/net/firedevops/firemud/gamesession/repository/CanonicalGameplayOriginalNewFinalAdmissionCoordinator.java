@@ -46,6 +46,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
   private final Clock clock;
   private final AccountTenantCapacityClient capacityClient;
   private final CanonicalGameplayOriginalNewCapacityExecutionOwner capacityExecution;
+  private final boolean originReceiving;
 
   CanonicalGameplayOriginalNewFinalAdmissionCoordinator(
       CanonicalGameplayBindingInventoryRepository inventory,
@@ -58,6 +59,34 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
       Clock clock,
       AccountTenantCapacityClient capacityClient,
       CanonicalGameplayOriginalNewCapacityExecutionOwner capacityExecution) {
+    this(
+        inventory,
+        accountClient,
+        accountBarrier,
+        issuerBarrier,
+        regionBridge,
+        credentialVerifier,
+        finalRedis,
+        clock,
+        capacityClient,
+        capacityExecution,
+        false);
+  }
+
+  /** Explicit private receiving composition; no bean, default registration or live activation. */
+  CanonicalGameplayOriginalNewFinalAdmissionCoordinator(
+      CanonicalGameplayBindingInventoryRepository inventory,
+      AccountGameplayAdmissionLeaseClient accountClient,
+      CanonicalGameplayAccountInitialBarrierRedisOwner accountBarrier,
+      CanonicalGameplayIssuerAdmissionBarrierRedisOwner issuerBarrier,
+      CanonicalGameplayRegionBindingBridgeOwner regionBridge,
+      CanonicalGameplayOriginalNewBoundCredentialVerifier credentialVerifier,
+      CanonicalGameplayOriginalNewFinalAdmissionRedisOwner finalRedis,
+      Clock clock,
+      AccountTenantCapacityClient capacityClient,
+      CanonicalGameplayOriginalNewCapacityExecutionOwner capacityExecution,
+      boolean originReceiving) {
+    this.originReceiving = originReceiving;
     this.capacityClient =
         Objects.requireNonNull(capacityClient, "Account capacity client is required");
     this.capacityExecution =
@@ -112,6 +141,10 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
         throw unavailable();
       }
 
+      // Do not let transferred/retained early returns bypass the ordinary custody exclusion.
+      if (!originReceiving) {
+        capacityExecution.requireOrdinaryAdmission(capacityRequest, operation);
+      }
       CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source;
       CanonicalGameplayOriginalNewCapacityExecutionOwner.CurrentOwner selectedOwner;
       try {
@@ -163,7 +196,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
           }
         }
       }
-      if (priorCharge != null && priorCharge.possibleSend()) {
+      if (!originReceiving && priorCharge != null && priorCharge.possibleSend()) {
         try {
           // The authenticated read can settle a durable denial without waiting for Redis.
           // A positive result is only retained evidence until OPEN and currentness are proved.
@@ -276,6 +309,10 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
           }
           if (retainedCharge != null && retainedCharge.accountDenial() != null)
             throw CapacityRefusedException.retainedAdmissionDenial(retainedCharge.accountDenial());
+          var origin =
+              originReceiving
+                  ? capacityExecution.prepareOrigin(source, capacityRequest, creatingSendDeadline)
+                  : null;
           final TenantCapacityAdmission.Result reservation;
           try {
             if (recoveredConfirmation != null) {
@@ -291,20 +328,30 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                       creatingSendDeadline,
                       sendDeadline ->
                           capacityExecution.authorizeAccountSendOwned(
-                              sendSource, capacityRequest, selectedOwner, sendDeadline));
+                              sendSource, capacityRequest, selectedOwner, sendDeadline, origin));
             } else {
               reservation = capacityClient.commit(capacityRequest, operation);
             }
           } catch (CapacityRefusedException refusal) {
-            if (precharge
-                && refusal.code().supportsDurableDenial()
-                && refusal.durableDenialId() != null) {
-              settleAuthenticatedDenial(
-                  source,
-                  capacityRequest,
-                  selectedOwner,
-                  new Refusal(refusal.code(), refusal.durableDenialId()),
-                  operation);
+            if (refusal.code().supportsDurableDenial() && refusal.durableDenialId() != null) {
+              if (origin != null) {
+                try {
+                  capacityExecution.retireQuotaDeniedOrigin(
+                      origin, new Refusal(refusal.code(), refusal.durableDenialId()), operation);
+                } catch (RuntimeException retirementFailure) {
+                  // Keep the authenticated Account outcome; uncertain local custody stays held.
+                  LOG.warn("Original NEW Account denial received; origin retirement unconfirmed");
+                }
+                throw refusal;
+              }
+              if (precharge) {
+                settleAuthenticatedDenial(
+                    source,
+                    capacityRequest,
+                    selectedOwner,
+                    new Refusal(refusal.code(), refusal.durableDenialId()),
+                    operation);
+              }
             }
             throw refusal;
           } catch (RuntimeException sendFailure) {
@@ -324,21 +371,26 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
             throw unavailable();
           }
           try (var boundTemplate = template.bindCapacityExecution(execution)) {
-            capacityExecution.authorize(
+            capacityExecution.authorizeWithOrigin(
                 source,
                 boundTemplate,
                 beforeFinalCas.accountOpen,
                 beforeFinalCas.issuerOpen,
                 execution,
-                operation);
+                operation,
+                origin);
             // Account commitment and capacity installation may outlive the prior grant check.
             // Revalidate immediately before dispatch; durable execution custody excludes owner
             // replacement throughout the residual lease-loss race and result reconciliation.
             Currentness atDispatch = currentness(source, privateRegionInstallation, operation);
             requireSameCurrentness(beforeFinalCas, atDispatch);
             requireDeadline(operation);
+            var exactFinalOwner =
+                origin == null
+                    ? finalRedis
+                    : capacityExecution.bindFinalOwnerToOrigin(finalRedis, origin, operation);
             try (CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.Readback finalReadback =
-                finalRedis.finalizeOriginalNewOnce(
+                exactFinalOwner.finalizeOriginalNewOnce(
                     source,
                     boundTemplate,
                     requireAccountOpen(atDispatch.accountOpen, source.candidate()),

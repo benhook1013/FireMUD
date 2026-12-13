@@ -318,6 +318,7 @@ val gameSessionClassesProofJar by tasks.registering(Jar::class) {
         include("net/firedevops/firemud/gamesession/repository/CanonicalPublishedAdmissionActualOwnerCompositionFixture*.class")
         include("net/firedevops/firemud/gamesession/repository/CanonicalGameplayControlledInitialObservationFixture*.class")
         include("net/firedevops/firemud/gamesession/repository/CanonicalGameplayControlledRegionTransferObservationFixture*.class")
+        include("net/firedevops/firemud/gamesession/repository/CanonicalGameplayControlledOriginTransferObservationFixture*.class")
         include("net/firedevops/firemud/gamesession/repository/CanonicalGameplayOriginalNewFinalAdmissionTestFixture*.class")
         include("net/firedevops/firemud/gamesession/service/InitialGameplayLoginPhysicalCompositionFixture*.class")
     }
@@ -346,6 +347,9 @@ val gameSessionClassesProofJar by tasks.registering(Jar::class) {
         include("redis/scripts/game-session-original-new-candidate-close.json")
         include("redis/lua/game-session-original-new-final-admission.lua")
         include("redis/scripts/game-session-original-new-final-admission.json")
+        include("redis/lua/game-session-original-new-capacity-origin-custody.lua")
+        include("redis/scripts/game-session-original-new-capacity-origin-custody.json")
+        include("redis/scripts/game-session-original-new-origin-final-admission.json")
         include("redis/lua/game-session-region-transfer-receipt.lua")
         include("redis/scripts/game-session-region-transfer-receipt.json")
     }
