@@ -230,6 +230,12 @@ class State:
             return
         current = os.path.join(self.projection_dir, "..data")
         if not os.path.lexists(current):
+            with os.scandir(self.projection_dir) as entries:
+                if next(entries, None) is not None:
+                    raise ValueError(
+                        "Projected ConfigMap contains retained data without a current pointer; "
+                        "restore the projection before starting the stand-in"
+                    )
             self.project(self.data, self.resource_version)
             return
         generation = os.readlink(current)

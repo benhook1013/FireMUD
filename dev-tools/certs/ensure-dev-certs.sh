@@ -26,8 +26,8 @@ compose_certificate_matches_private_key() {
 
 # Read the verified leaf's typed SAN bytes rather than searching OpenSSL's
 # comma-formatted display text. Other GeneralNames (e.g. DNS aliases) do not
-# establish the Gateway's service identity.
-compose_gateway_has_exact_uri_san() {
+# establish a workload's service identity.
+compose_workload_has_exact_uri_san() {
   openssl x509 -in "$1" -outform DER | python3 -c '
 import sys
 
@@ -75,11 +75,11 @@ try:
         raise ValueError
     (san_tag, names), = fields(san[-1][1])
     uris = [uri for tag, uri in fields(names) if tag == 0x86]
-    valid = san_tag == 0x30 and uris == [b"spiffe://firemud/ns/dev/sa/spring-cloud-gateway"]
+    valid = san_tag == 0x30 and uris == [sys.argv[1].encode("ascii")]
 except ValueError:
     valid = False
 sys.exit(0 if valid else 1)
-'
+' "$2"
 }
 
 migrate_legacy_world_management_leaf() {
@@ -235,6 +235,7 @@ ensure_compose_mtls_certs() {
   fi
 
   if ((validate_workloads)); then
+    local identity_recovery="Start a new claimed smoke run to generate a fresh certificate fixture."
     if [[ -L "$workloads_dir" ]]; then
       echo "Compose mTLS workloads path must be a real directory." >&2
       return 1
@@ -262,7 +263,12 @@ ensure_compose_mtls_certs() {
         echo "Compose mTLS workload directory must contain only its leaf certificate, private key, and CA certificate: $service" >&2
         return 1
       fi
-      openssl verify -CAfile "$service_dir/ca.crt" "$service_dir/client.crt" >/dev/null
+      if ! cmp -s "$authority_dir/ca.crt" "$service_dir/ca.crt" \
+        || ! openssl verify -CAfile "$authority_dir/ca.crt" "$service_dir/client.crt" >/dev/null; then
+        echo "Compose mTLS workload does not match the claimed run CA: $service" >&2
+        echo "$identity_recovery" >&2
+        return 1
+      fi
       if ! compose_certificate_matches_private_key "$service_dir/client.crt" "$service_dir/client.key"; then
         echo "Compose mTLS workload certificate and private key do not match: $service" >&2
         return 1
@@ -281,13 +287,25 @@ ensure_compose_mtls_certs() {
       echo "Compose mTLS workload fixture contains an unexpected service directory." >&2
       return 1
     fi
-    local identity_recovery="Start a new claimed smoke run to generate a fresh certificate fixture."
-    if ! compose_gateway_has_exact_uri_san "$workloads_dir/gateway/client.crt"; then
+    if ! compose_workload_has_exact_uri_san "$workloads_dir/gateway/client.crt" \
+      spiffe://firemud/ns/dev/sa/spring-cloud-gateway; then
       echo "Compose mTLS workload has the wrong SPIFFE identity: gateway" >&2
       echo "$identity_recovery" >&2
       return 1
     fi
-    for service in account-service game-session-service entity-management-service world-management-service game-design-service game-logic-service tcp-proxy-service; do
+    if ! openssl verify -CAfile "$authority_dir/ca.crt" -purpose sslserver \
+      -verify_hostname gateway "$workloads_dir/gateway/client.crt" >/dev/null; then
+      echo "Compose mTLS workload has the wrong server certificate for hostname gateway." >&2
+      echo "$identity_recovery" >&2
+      return 1
+    fi
+    if ! compose_workload_has_exact_uri_san "$workloads_dir/tcp-proxy-service/client.crt" \
+      spiffe://firemud/ns/dev/sa/tcp-proxy-service; then
+      echo "Compose mTLS workload has the wrong SPIFFE identity: tcp-proxy-service" >&2
+      echo "$identity_recovery" >&2
+      return 1
+    fi
+    for service in account-service game-session-service entity-management-service world-management-service game-design-service game-logic-service; do
       local san_output
       san_output="$(openssl x509 -in "$workloads_dir/$service/client.crt" -noout -ext subjectAltName)"
       if [[ "$service" == game-design-service ]]; then

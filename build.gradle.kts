@@ -438,6 +438,11 @@ subprojects {
         }
     if (project.name == slowServiceCiPartitionModule) {
         tasks.withType<Test>().configureEach {
+            // Game Session registers this physical task only for the class selected
+            // by the integrationTest manifest. It applies its exact filter itself.
+            if (project.name == "game-session-service" && name == "integrationTestIsolated") {
+                return@configureEach
+            }
             val selectorFile = layout.buildDirectory.file(
                 "slow-service-ci-partition/" + project.name +
                     "/partition-$slowServiceCiPartition/$name.txt"

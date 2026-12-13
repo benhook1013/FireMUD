@@ -90,6 +90,7 @@ def validate_mounted_tls(out, authority_ca):
     """Check the exact TLS files mounted by the retained local Compose fixture."""
     api = out / "account-jwt-api"
     binding = json.loads((api / "binding.json").read_text())
+    validate_retained_api_identity(out, binding)
     if binding["tlsServerName"] != API_HOST:
         raise ValueError("retained API hostname mismatch")
     mounted_ca = (api / "serving-ca.pem").read_bytes()
@@ -109,6 +110,19 @@ def validate_mounted_tls(out, authority_ca):
             raise ValueError("retained TLS certificate and key mismatch")
         if name == "materializer":
             validate_materializer_pin(out / "materializer-binding/binding.properties", leaf_pin)
+
+
+def validate_retained_api_identity(out, binding):
+    """Check the shared fixture projections without exposing credential values."""
+    identity = json.loads((out / "identity.json").read_text())
+    for field in ("expectedNamespaceUid", "expectedClusterIncarnationUid"):
+        value = identity[field]
+        if not isinstance(value, str) or not value or value != binding[field]:
+            raise ValueError("retained API identity and Account binding disagree")
+    stand_in = (out / "kube/token").read_bytes()
+    account = (out / "api-token/token").read_bytes()
+    if not stand_in.strip() or not secrets.compare_digest(stand_in, account):
+        raise ValueError("retained API token projections disagree")
 
 
 def validate_materializer_pin(binding_path, leaf_pin):
@@ -260,7 +274,7 @@ def main():
             validate_retained_fixtures(args.output_dir, args.compose_ca_dir, args.account_leaf, args.validator_leaf)
             validate_retained_world_inventory(args.output_dir)
         except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
-            parser.exit(1, "Retained pre-v1 signer certificates, pins or World inventory are invalid; start a fresh claimed run.\n")
+            parser.exit(1, "Retained pre-v1 signer fixture projections or World inventory are invalid; start a fresh claimed run.\n")
         return
     if args.validator_ip is None:
         parser.error("--validator-ip is required when generating fixtures")
