@@ -90,6 +90,8 @@ def validate_mounted_tls(out, authority_ca):
     """Check the exact TLS files mounted by the retained local Compose fixture."""
     api = out / "account-jwt-api"
     binding = json.loads((api / "binding.json").read_text())
+    if binding["tlsServerName"] != API_HOST:
+        raise ValueError("retained API hostname mismatch")
     mounted_ca = (api / "serving-ca.pem").read_bytes()
     if (mounted_ca != authority_ca.read_bytes()
             or binding["servingCaPath"] != ACCOUNT_MOUNTED_CA
@@ -102,8 +104,20 @@ def validate_mounted_tls(out, authority_ca):
             ["openssl", "pkey", "-in", str(key), "-passin", "pass:", "-pubout", "-outform", "DER"],
             check=True, stdin=subprocess.DEVNULL, capture_output=True,
         ).stdout
-        if sha256_hex(public_der) != spki_sha256(cert):
+        leaf_pin = spki_sha256(cert)
+        if sha256_hex(public_der) != leaf_pin:
             raise ValueError("retained TLS certificate and key mismatch")
+        if name == "materializer":
+            validate_materializer_pin(out / "materializer-binding/binding.properties", leaf_pin)
+
+
+def validate_materializer_pin(binding_path, leaf_pin):
+    # The Compose generator writes one pin; rotation uses a fresh claimed run.
+    prefix = "peerSpkiSha256Pins="
+    pins = [line.removeprefix(prefix) for line in binding_path.read_text().splitlines()
+            if line.startswith(prefix)]
+    if pins != [leaf_pin]:
+        raise ValueError("retained materializer certificate pin mismatch")
 
 
 def validate_retained_fixtures(out, ca_dir, account_leaf, validator_leaf):
@@ -119,8 +133,10 @@ def validate_retained_fixtures(out, ca_dir, account_leaf, validator_leaf):
     # Validate the actual certificates and their time windows against the
     # claimed Compose authority, not the file timestamps or identity marker.
     ca = ca_dir / "ca.crt"
-    for purpose, cert in (("sslserver", out / "kube/tls.crt"), ("sslclient", out / "materializer/tls.crt")):
-        run("openssl", "verify", "-purpose", purpose, "-CAfile", str(ca), str(cert))
+    run("openssl", "verify", "-purpose", "sslserver", "-verify_hostname", API_HOST,
+        "-CAfile", str(ca), str(out / "kube/tls.crt"))
+    run("openssl", "verify", "-purpose", "sslclient", "-CAfile", str(ca),
+        str(out / "materializer/tls.crt"))
     validate_mounted_tls(out, ca)
 
 

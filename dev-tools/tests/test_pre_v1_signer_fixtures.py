@@ -8,7 +8,8 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from threading import Lock
+from unittest.mock import Mock, patch
 
 SMOKE = Path(__file__).resolve().parents[1] / "smoke"
 SPEC = importlib.util.spec_from_file_location("signer_fixtures", SMOKE / "pre-v1-signer-fixtures.py")
@@ -59,6 +60,10 @@ class SignerPreflightTest(unittest.TestCase):
                             [call.args[:4] for call in openssl.call_args_list],
                             [("openssl", "verify", "-purpose", "sslserver"),
                              ("openssl", "verify", "-purpose", "sslclient")],
+                        )
+                        self.assertEqual(
+                            openssl.call_args_list[0].args[4:6],
+                            ("-verify_hostname", "pre-v1-kube-api"),
                         )
                         self.assertEqual(
                             [call.args[-1] for call in openssl.call_args_list],
@@ -116,6 +121,43 @@ class SignerPreflightTest(unittest.TestCase):
             self.assertEqual(
                 {p.relative_to(out): p.stat().st_mtime_ns for p in out.rglob("*") if p.is_file()}, before,
             )
+
+    def test_materializer_retained_pin_requires_exact_public_fingerprint(self):
+        with tempfile.TemporaryDirectory() as root:
+            binding = Path(root) / "binding.properties"
+            pin = "a" * 64
+            binding.write_text(f"peerSpkiSha256Pins={pin}\n")
+            fixtures.validate_materializer_pin(binding, pin)
+            with self.assertRaisesRegex(ValueError, "pin mismatch"):
+                fixtures.validate_materializer_pin(binding, "b" * 64)
+
+    def test_configmap_patch_accepts_exact_resource_version(self):
+        state = kube_api.State.__new__(kube_api.State)
+        state.namespace = "fixture"
+        state.config_map_uid = "fixture-configmap"
+        state.resource_version = 6
+        state.data = {"jwks.json": '{"keys":[]}'}
+        state.lock = Lock()
+        state.project = Mock()
+        handler_type = kube_api.make_handler(state)
+        handler = handler_type.__new__(handler_type)
+        handler.authorized = Mock(return_value=True)
+        handler.path = f"/api/v1/namespaces/{state.namespace}/configmaps/{kube_api.CONFIG_MAP_NAME}"
+        handler.headers = {"Content-Type": "application/merge-patch+json"}
+        updates = {"jwt-generation.json": "{}"}
+        handler.body = Mock(return_value=json.dumps({
+            "metadata": {"uid": state.config_map_uid, "resourceVersion": "6"},
+            "data": updates,
+        }).encode())
+        handler.reply = Mock()
+
+        handler.do_PATCH()
+
+        expected = {"jwks.json": '{"keys":[]}', **updates}
+        state.project.assert_called_once_with(expected, 7)
+        self.assertEqual(state.data, expected)
+        self.assertEqual(state.resource_version, 7)
+        handler.reply.assert_called_once_with(200, state.config_map())
 
     def test_projected_configmap_restores_existing_consumer_links(self):
         with tempfile.TemporaryDirectory() as root:
