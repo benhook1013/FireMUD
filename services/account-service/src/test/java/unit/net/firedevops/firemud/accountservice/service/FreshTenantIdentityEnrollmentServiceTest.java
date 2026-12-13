@@ -138,7 +138,18 @@ class FreshTenantIdentityEnrollmentServiceTest {
     FreshTenantIdentityEnrollmentService service =
         new FreshTenantIdentityEnrollmentService(client, associations, generations, transaction);
 
-    assertThat(service.enroll(REQUEST_ID, REQUEST_DIGEST)).isEqualTo(evidence);
+    AtomicBoolean verifiedInsideTransaction = new AtomicBoolean();
+    assertThat(
+            service.enrollAndInitialize(
+                REQUEST_ID,
+                REQUEST_DIGEST,
+                verified -> {
+                  assertThat(transactionActive.get()).isTrue();
+                  assertThat(verified).isEqualTo(evidence);
+                  verifiedInsideTransaction.set(true);
+                }))
+        .isEqualTo(evidence);
+    assertThat(verifiedInsideTransaction.get()).isTrue();
     verify(client).resolveCreation(REQUEST_ID, REQUEST_DIGEST);
     verify(associations).importVerified(evidence);
     verify(associations).read(evidence.canonicalTenantId());

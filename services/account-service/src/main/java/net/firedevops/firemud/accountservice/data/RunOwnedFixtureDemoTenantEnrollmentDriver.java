@@ -94,7 +94,15 @@ public final class RunOwnedFixtureDemoTenantEnrollmentDriver {
     FreshTenantCreationEvidence located = Objects.requireNonNull(receipt.creationEvidence());
     // The receipt is an untrusted locator; the import uses Game Design's authenticated readback.
     FreshTenantCreationEvidence creation =
-        enrollment.enroll(located.creationRequestId(), located.requestDigest());
+        enrollment.enrollAndInitialize(
+            located.creationRequestId(),
+            located.requestDigest(),
+            verified -> {
+              if (!verified.equals(located)) {
+                throw new IllegalStateException(
+                    "Authenticated Game Design creation does not match the configured fixture");
+              }
+            });
     var request =
         new DemoTenantEntitlementRequest(
             UUID.nameUUIDFromBytes(
