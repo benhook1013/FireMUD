@@ -100,5 +100,27 @@ class MaterializerStateTest(unittest.TestCase):
             self.assertEqual(marker.read_text(), "fixture-kid")
 
 
+    def test_retained_hold_does_not_replay_or_publish_health(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker = root / "healthy"
+            secret = materializer.SecretDir(root)
+            report = Report(
+                secret_uid=secret.uid,
+                expected_prior_resource_version="1",
+                observed_resource_version="2",
+            )
+            secret.stage("RecordGenerationResult", report, {"pending": b"inert"})
+            retained = secret.state["pending_report"]
+            secret.hold_report()
+            restarted = materializer.SecretDir(root)
+            self.assertFalse(materializer.reconcile(None, None, restarted, marker))
+            restarted.refresh_health(marker)
+            self.assertFalse(marker.exists())
+            self.assertEqual(restarted.state["pending_report"], retained)
+            self.assertEqual(restarted.resource_version, "1")
+            self.assertIsNone(restarted.read_slot("pending"))
+
+
 if __name__ == "__main__":
     unittest.main()

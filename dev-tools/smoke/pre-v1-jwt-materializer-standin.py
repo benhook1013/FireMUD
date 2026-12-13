@@ -158,10 +158,17 @@ class SecretDir:
         del self.state["pending_report"]
         self._save()
 
+    def hold_report(self):
+        if "pending_report" not in self.state:
+            raise ValueError("no staged materializer report to hold")
+        self.state["report_held"] = True
+        self._save()
+
     def refresh_health(self, marker):
         witness = self.state.get("acknowledged_signer")
         pending_promotion = self.state.get("pending_report", {}).get("promoted_kid") is not None
-        if (not pending_promotion and witness and witness["operation_id"]
+        if (not self.state.get("report_held") and not pending_promotion
+                and witness and witness["operation_id"]
                 and witness["receipt_digest"] and witness["current_sha256"] is not None
                 and self.fingerprint(self.read_slot("current")) == witness["current_sha256"]):
             # The healthcheck tests presence only, so publish even the marker atomically.
@@ -234,16 +241,33 @@ PROMOTED_MARKER = "/tmp/firemud-signer-promoted"
 CALL_TIMEOUT_SECONDS = 30.0
 
 
+class ReportRefused(Exception):
+    """Account refused the exact immutable report; operator reconciliation is required."""
+
+
 class TimedStub:
     """Bounds every Account call so a restarted Account cannot leave the stand-in waiting forever."""
 
-    def __init__(self, stub, timeout):
+    def __init__(self, stub, timeout, grpc):
         self._stub = stub
         self._timeout = timeout
+        self._grpc = grpc
 
     def __getattr__(self, name):
         method = getattr(self._stub, name)
-        return lambda request: method(request, timeout=self._timeout)
+
+        def call(request):
+            try:
+                return method(request, timeout=self._timeout)
+            except self._grpc.RpcError as failure:
+                if name in ("RecordGenerationResult", "RecordPrivatePromotionResult") and (
+                    failure.code() in (self._grpc.StatusCode.ALREADY_EXISTS,
+                                       self._grpc.StatusCode.FAILED_PRECONDITION)
+                ):
+                    raise ReportRefused() from None
+                raise
+
+        return call
 
 
 def send_staged_report(pb, stub, secret, marker):
@@ -263,7 +287,16 @@ def send_staged_report(pb, stub, secret, marker):
     if method == "RecordPrivatePromotionResult" and os.path.exists(marker):
         os.unlink(marker)
     secret.apply_staged_slots(staged)
-    response = getattr(stub, method)(report)
+    try:
+        response = getattr(stub, method)(report)
+    except ReportRefused:
+        # Account cannot confirm this operation. Keep its evidence and slots intact;
+        # deciding whether to abandon it is not authority granted to the stand-in.
+        secret.hold_report()
+        secret.refresh_health(marker)
+        print("materializer stand-in: retained report held for operator reconciliation",
+              file=sys.stderr, flush=True)
+        return False
     if method == "RecordGenerationResult":
         matched = (
             response.operation_id == report.operation_id
@@ -281,12 +314,14 @@ def send_staged_report(pb, stub, secret, marker):
         raise ValueError("Account did not acknowledge the exact retained materializer report")
     secret.acknowledge(staged, response)
     secret.refresh_health(marker)
+    return True
 
 
 def reconcile(pb, stub, secret, marker=PROMOTED_MARKER):
+    if secret.state.get("report_held"):
+        return False
     if "pending_report" in secret.state:
-        send_staged_report(pb, stub, secret, marker)
-        return True
+        return send_staged_report(pb, stub, secret, marker)
     generation = stub.GetCurrentGenerationRequest(
         pb.GetCurrentGenerationRequestRequest(schema_version=SCHEMA_VERSION)
     )
@@ -359,8 +394,7 @@ def reconcile(pb, stub, secret, marker=PROMOTED_MARKER):
             slots,
             promotion.target_kid,
         )
-    send_staged_report(pb, stub, secret, marker)
-    return True
+    return send_staged_report(pb, stub, secret, marker)
 
 
 def main():
@@ -385,11 +419,16 @@ def main():
     channel = grpc.secure_channel(
         args.account, credentials, options=[("grpc.ssl_target_name_override", args.server_name)]
     )
-    stub = TimedStub(pb_grpc.AccountJwtSignerMaterializationServiceStub(channel), CALL_TIMEOUT_SECONDS)
+    stub = TimedStub(
+        pb_grpc.AccountJwtSignerMaterializationServiceStub(channel), CALL_TIMEOUT_SECONDS, grpc
+    )
 
     enrolled = False
     while True:
         try:
+            if secret.state.get("report_held"):
+                time.sleep(args.interval)
+                continue
             if not enrolled:
                 stub.EnrollBootstrap(pb.EnrollBootstrapRequest(schema_version=SCHEMA_VERSION))
                 enrolled = True
