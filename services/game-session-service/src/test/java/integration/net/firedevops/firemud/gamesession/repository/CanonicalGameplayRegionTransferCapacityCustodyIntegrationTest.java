@@ -34,6 +34,7 @@ import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecuti
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
+import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
@@ -892,6 +893,128 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
         assertThat(proof.itemImage(id)).doesNotContain("\"fence_readback\": null");
       }
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
+    }
+  }
+
+  @Test
+  void successorAdvanceRetainsExactExistingPhysicalFenceWithoutAnotherApply() throws Exception {
+    try (var proof = new TransferSqlProof();
+        var credential =
+            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(
+                proof.admission.candidate(), proof.clock);
+        var raw = credential.template();
+        var template = raw.bindCapacityExecution(proof.execution)) {
+      var account = proof.controlledAccountOpen();
+      var issuer = proof.issuerOpen();
+      assertThat(proof.authorizeAccountSend(proof.execution))
+          .isEqualTo(SendDisposition.AUTHORIZE_NEW);
+      proof
+          .capacity(proof.sql)
+          .authorize(
+              proof.admission, template, account, issuer, proof.execution, transferDeadline());
+      assertThat(proof.executionState(proof.execution)).isEqualTo("AUTHORIZED");
+
+      UUID id = proof.begin();
+      var item =
+          proof.transfers.within(
+              transferDeadline(), ignored -> proof.transfers.capture(id).getFirst());
+      var predecessor = proof.transfers.readCurrent(id, item.ordinal());
+      String originalExecutions = proof.originalImage();
+      var actions = new java.util.concurrent.ConcurrentLinkedQueue<ReceiptAction>();
+      var legacyFences = new AtomicInteger();
+      var observedRedis =
+          recordingTransferRedis(
+              proof.redis, (action, cutoff) -> actions.add(action), legacyFences::incrementAndGet);
+      var capacity =
+          new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+              proof.sql, observedRedis, proof.scripts, proof.clock, proof.tags);
+      var dispatchId = new AtomicReference<UUID>();
+      long initialDeadline = transferDeadline();
+      var physical =
+          proof.transfers.within(
+              initialDeadline,
+              budget -> {
+                var before =
+                    proof.receiver.observeForRegionOwnerTransfer(id, item.ordinal(), budget);
+                var dispatch = proof.transfers.fenceDispatch(item, before);
+                dispatchId.set(dispatch.receiptId());
+                // End the successful physical owner operation before the separate durable
+                // retention step. The normal Redis and SQL owners create all evidence.
+                return capacity
+                    .forTransferBudget(budget)
+                    .fenceForTransfer(item, dispatch, initialDeadline);
+              });
+      UUID originalDispatch = dispatchId.get();
+      assertThat(originalDispatch).isNotNull();
+      assertThat(physical.provesDispatchEnded(originalDispatch)).isTrue();
+      assertThat(proof.physicalExecutionState(proof.execution)).isEqualTo("FENCED_INDETERMINATE");
+      assertThat(proof.itemImage(id))
+          .contains(
+              originalDispatch.toString(),
+              "\"fence_apply_issued\": true",
+              "\"fence_readback\": null");
+      assertThat(actions.stream().filter(action -> action == ReceiptAction.APPLY).count())
+          .isEqualTo(1);
+      assertThat(legacyFences).hasValue(0);
+      actions.clear();
+
+      proof.recreateTransferOwners();
+      var successor =
+          new CanonicalGameplayRegionOwnerTransferCoordinator(
+              proof.sql, proof.clock, proof.transfers, capacity, proof.receiver);
+      var leases =
+          new CanonicalGameplayRegionLeaseRedisOwner(
+              proof.redis, proof.coordinationUri, proof.scripts);
+      var original = proof.region.installation();
+      leases.renew(original.grant, Duration.ofMillis(100));
+      try (var connection = proof.redis.connect(ByteArrayCodec.INSTANCE)) {
+        org.awaitility.Awaitility.await()
+            .atMost(Duration.ofSeconds(5))
+            .until(() -> connection.sync().pttl(ascii(original.grant.key())) == -2L);
+      }
+      var identity =
+          new RuntimeIdentity(
+              "game-session-service",
+              "retained-receipt-resume",
+              "localhost",
+              proof.clock.instant(),
+              "test",
+              "test",
+              "controlled-test-image");
+      var grant =
+          leases.acquire(proof.scope, proof.prior.regionEpoch(), Duration.ofSeconds(30), identity);
+      leases.requireGrantScope(grant, proof.scope, proof.prior.regionEpoch(), identity);
+      leases.verifyInitializedTimeline(grant, original.preparation);
+      leases.requireCurrent(grant);
+      assertThat(
+              successor.advanceWithSuccessorGrant(
+                  proof.scope,
+                  proof.prior,
+                  OperationDeadline.start(proof.clock, transferDeadline()),
+                  budget -> proof.requireCalibrationGrant(leases, grant, budget)))
+          .isEqualTo(id);
+
+      assertThat(actions).isNotEmpty().contains(ReceiptAction.OBSERVE);
+      assertThat(actions).doesNotContain(ReceiptAction.PREPARE, ReceiptAction.APPLY);
+      assertThat(legacyFences).hasValue(0);
+      var retained =
+          proof.sql.fetchSingle(
+              "SELECT execution_digest, fence_dispatch_id, fence_apply_issued, fence_readback,"
+                  + " verified_round FROM game_session_region_owner_transfer_item"
+                  + " WHERE transfer_id=? AND target_ordinal=?",
+              id,
+              item.ordinal());
+      assertThat(retained.get("execution_digest", String.class))
+          .isEqualTo(proof.execution.digest());
+      assertThat(retained.get("fence_dispatch_id", UUID.class)).isEqualTo(originalDispatch);
+      assertThat(retained.get("fence_apply_issued", Boolean.class)).isTrue();
+      assertThat(retained.get("fence_readback", byte[].class))
+          .isEqualTo(physical.canonicalReadback());
+      assertThat(retained.get("verified_round", UUID.class)).isNotNull();
+      assertThat(proof.transfers.readCurrent(id, item.ordinal())).isEqualTo(predecessor);
+      assertThat(proof.currentOwner()).isEqualTo(proof.prior);
+      assertThat(proof.originalImage()).isEqualTo(originalExecutions);
+      assertThat(proof.physicalExecutionState(proof.execution)).isEqualTo("FENCED_INDETERMINATE");
     }
   }
 
