@@ -2026,7 +2026,13 @@ assert telnet_steps[1][:2] == ("PLAY demo", ["ERROR ADMISSION_UNAVAILABLE"])
 fixture_steps = smoke_common.canonical_fixture_play_steps(
     "demo@example.com", "swordfish", "demo", "OK WORLDS", "OK LOGIN", "OK PLAY", "OK LOOK"
 )
-assert [step[2] for step in fixture_steps] == ["WORLDS", "LOGIN", "REALMS", "JOIN", "PLAY", "LOOK"]
+assert [step[2] for step in fixture_steps] == ["WORLDS", "LOGIN", "WORLDS", "REALMS", "JOIN", "PLAY", "LOOK"]
+fixture_worlds = "OK WORLDS\nbuilder/sandbox\ndemo/demo"
+assert smoke_common.fixture_worlds_response_contains_selector(fixture_worlds, "demo")
+assert smoke_common.fixture_worlds_response_contains_selector(fixture_worlds, "builder/sandbox")
+assert not smoke_common.fixture_worlds_response_contains_selector(fixture_worlds, "sandbox")
+assert not smoke_common.worlds_response_contains_selector(fixture_worlds, "demo")
+assert smoke_common.worlds_response_contains_selector("OK WORLDS\nDemo World (demo)", "demo")
 
 
 item_steps = smoke_common.gameplay_item_container_equipment_steps(

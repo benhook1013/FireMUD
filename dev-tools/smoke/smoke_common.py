@@ -233,7 +233,27 @@ def worlds_response_contains_selector(response, selector):
     return len(matches) == 1
 
 
-def wait_for_world_discovery(selector, expected_substrings, timeout_seconds, execute_worlds):
+def fixture_worlds_response_contains_selector(response, selector):
+    """Match the receiver's exact tenant/world selector or its unique tenant alias."""
+    if not isinstance(selector, str) or not selector.strip():
+        raise ValueError("World discovery selector must be a non-empty string")
+    normalized_selector = selector.strip().casefold()
+    matches = []
+    for line in response.splitlines():
+        row = line.strip().casefold()
+        if not re.fullmatch(r"[a-z0-9_-]+/[a-z0-9_-]+", row):
+            continue
+        if normalized_selector in (row, row.split("/", 1)[0]):
+            matches.append(row)
+    if len(matches) > 1:
+        raise ProbeOperationalFailure(f"Configured smoke world selector {selector!r} appears ambiguously in WORLDS")
+    return len(matches) == 1
+
+
+def wait_for_world_discovery(
+    selector, expected_substrings, timeout_seconds, execute_worlds,
+    response_contains_selector=worlds_response_contains_selector,
+):
     deadline = time.time() + timeout_seconds
     while True:
         remaining = deadline - time.time()
@@ -263,7 +283,7 @@ def wait_for_world_discovery(selector, expected_substrings, timeout_seconds, exe
                 f"Configured smoke world selector {selector!r} was not listed in "
                 f"WORLDS before the {timeout_seconds}s discovery deadline"
             )
-        if worlds_response_contains_selector(response, selector):
+        if response_contains_selector(response, selector):
             return response
         remaining = deadline - time.time()
         if remaining <= 0:
@@ -394,6 +414,7 @@ def canonical_fixture_play_steps(
     return [
         ("WORLDS", [worlds_expect], "WORLDS"),
         (f"LOGIN {username} {password}", [login_expect], "LOGIN"),
+        ("WORLDS", [worlds_expect], "WORLDS"),
         (f"REALMS {world}", ["OK REALMS"], "REALMS"),
         (f"JOIN {world}", ["OK JOIN"], "JOIN"),
         (f"PLAY {world}", [play_expect], "PLAY", 30),
@@ -952,7 +973,10 @@ def send_websocket_command_and_expect(
     return response
 
 
-def run_websocket_command_plan(ws, steps, timeout_seconds, step_results=None, discovery_selector=None):
+def run_websocket_command_plan(
+    ws, steps, timeout_seconds, step_results=None, discovery_selector=None,
+    discovery_response_contains_selector=worlds_response_contains_selector,
+):
     responses = []
 
     def execute(line, expected_substrings, label, timeout):
@@ -986,6 +1010,7 @@ def run_websocket_command_plan(ws, steps, timeout_seconds, step_results=None, di
             expected_substrings,
             timeout_seconds,
             send_discovery_worlds,
+            discovery_response_contains_selector,
         )
 
     run_command_plan(
@@ -1006,6 +1031,7 @@ def run_websocket_smoke_session(
     session_label="WebSocket session",
     step_results=None,
     discovery_selector=None,
+    discovery_response_contains_selector=worlds_response_contains_selector,
 ):
     return run_transport_session(
         open_session,
@@ -1015,6 +1041,7 @@ def run_websocket_smoke_session(
             timeout_seconds,
             step_results=step_results,
             discovery_selector=discovery_selector,
+            discovery_response_contains_selector=discovery_response_contains_selector,
         ),
         session_label,
         retry_window_seconds=retry_window_seconds,

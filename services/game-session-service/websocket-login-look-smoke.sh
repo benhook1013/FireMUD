@@ -82,6 +82,8 @@ sys.path.insert(0, str(repo_root / "dev-tools" / "smoke"))
 from smoke_common import (
     PlayEntitlementUnavailable,
     canonical_fixture_play_steps,
+    fixture_worlds_response_contains_selector,
+    worlds_response_contains_selector,
     gameplay_item_container_equipment_steps,
     login_play_look_steps,
     run_websocket_smoke_session,
@@ -183,6 +185,10 @@ try:
         retriable_exceptions=(OSError, websocket.WebSocketException),
         session_label=f"WebSocket session {websocket_url}",
         discovery_selector=world,
+        discovery_response_contains_selector=(
+            fixture_worlds_response_contains_selector if fixture_mode
+            else worlds_response_contains_selector
+        ),
         step_results=[],
     )
 except PlayEntitlementUnavailable as exc:
