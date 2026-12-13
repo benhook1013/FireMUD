@@ -22,6 +22,11 @@ ACCOUNT_PLAN_PATH = (
 )
 SERVICES = ("account-service", "game-session-service", "world-management-service")
 PARTITION_COUNTS = {"account-service": 4, "game-session-service": 4, "world-management-service": 2}
+GAME_SESSION_ISOLATED_CLASS = (
+    "net.firedevops.firemud.gamesession.repository."
+    "CanonicalGameplayRegionTransferMixedInventoryIntegrationTest"
+)
+GAME_SESSION_ISOLATED_TASK = "integrationTestIsolated"
 
 
 def partitions_for(module: str) -> range:
@@ -453,12 +458,31 @@ def verify_artifact_reports(
     artifact_dir: Path, manifest: dict[str, Any]
 ) -> list[Path]:
     execution_data = []
+    isolated_reports = junit_classes(artifact_dir, GAME_SESSION_ISOLATED_TASK)
+    isolated_exec = artifact_dir / "jacoco" / f"{GAME_SESSION_ISOLATED_TASK}.exec"
+    isolated_selected = (
+        manifest["module"] == "game-session-service"
+        and GAME_SESSION_ISOLATED_CLASS
+        in manifest["tasks"].get("integrationTest", {}).get("selected_classes", [])
+    )
+    if isolated_selected:
+        if isolated_reports != {GAME_SESSION_ISOLATED_CLASS}:
+            raise ValueError("Game Session isolated JUnit must report exactly the selected class")
+        if not isolated_exec.is_file() or isolated_exec.stat().st_size == 0:
+            raise ValueError("Game Session isolated class is missing JaCoCo execution data")
+        execution_data.append(isolated_exec)
+    elif isolated_reports or isolated_exec.exists():
+        raise ValueError("Unexpected isolated Game Session test evidence")
     for task, task_plan in manifest["tasks"].items():
         reported = junit_classes(artifact_dir, task)
         universe = set(task_plan["class_universe"])
         assigned = task_plan["assignments"]
         selected = set(task_plan["selected_classes"])
         expected = set(task_plan["expected_test_classes"]) & selected
+        if task == "integrationTest" and isolated_selected:
+            if GAME_SESSION_ISOLATED_CLASS in reported:
+                raise ValueError("Game Session isolated class also ran in ordinary integrationTest")
+            expected.remove(GAME_SESSION_ISOLATED_CLASS)
         missing = expected - reported
         if missing:
             raise ValueError(
