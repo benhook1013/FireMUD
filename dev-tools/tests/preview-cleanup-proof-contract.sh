@@ -95,7 +95,7 @@ elif args[:2] == ["get","namespace"]:
                 raise SystemExit(0)
             uid = env("MOCK_NAMESPACE_UID","uid-original")
             if count >= 2: uid = env("MOCK_HELPER_NAMESPACE_UID",uid)
-            obj = {"metadata":{"name":name,"uid":uid,
+            obj = {"metadata":{"name":name,"uid":uid,"resourceVersion":"7",
                 "labels":{"firemud.dev/preview":env("MOCK_PREVIEW_LABEL","true"),
                           "firemud.dev/pr-number":env("MOCK_PR_LABEL","42")},
                 "annotations":{"firemud.dev/cleanup-proof":env("MOCK_PROOF_MARKER","true")}}}
@@ -112,6 +112,8 @@ elif args[:2] == ["delete","--raw"]:
         raise SystemExit(1)
     if payload.get("preconditions",{}).get("uid") != env("MOCK_NAMESPACE_UID","uid-original"):
         raise SystemExit("unexpected DELETE UID precondition")
+    if payload["preconditions"].get("resourceVersion") != env("MOCK_LIVE_RESOURCE_VERSION","7"):
+        raise SystemExit("namespace changed after the proof marker read")
     (state / "deleted").write_text("yes")
 elif args[:2] == ["wait","--for=delete"]:
     pass
@@ -185,7 +187,10 @@ with tempfile.TemporaryDirectory(prefix="preview-cleanup-proof-contract-") as tm
     result,state=scenario("positive",runner={"MOCK_GET_SECRETS":"no"},should_delete=True)
     assert result.returncode == 0, (result.stdout,result.stderr)
     options=json.loads((state/"delete-options").read_text())
-    assert options["preconditions"]["uid"] == "uid-original"
+    assert options["preconditions"] == {"uid":"uid-original","resourceVersion":"7"}
+    result,conflict=scenario("marker-changed-before-delete",delete={"MOCK_LIVE_RESOURCE_VERSION":"8"},should_delete=True)
+    assert result.returncode != 0, "an update after the proof marker read must fail the delete"
+    assert not (conflict/"deleted").exists() or (conflict/"deleted").read_text() != "yes", "a rejected DELETE must leave the namespace"
     assert (state/"deleted").read_text() == "yes"
 
 print("Isolated preview cleanup proof workflow contract passed.")

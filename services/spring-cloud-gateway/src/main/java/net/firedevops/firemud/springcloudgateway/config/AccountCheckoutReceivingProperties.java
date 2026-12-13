@@ -17,6 +17,10 @@ public class AccountCheckoutReceivingProperties {
   private String accountCaCertPath;
   private int connectTimeoutMs = 2_000;
   private int responseTimeoutMs = 5_000;
+  // Confirmation can make an invoice read, intent read and a confirmation
+  // request, each with a five-second Account transport budget.
+  // Completion can include three sequential provider calls at up to 7 s each.
+  private int confirmationResponseTimeoutMs = 25_000;
   private int rateLimitDecisionTimeoutMs = 2_000;
 
   /** Rejects any enabled configuration that cannot establish a verified HTTPS upstream. */
@@ -31,7 +35,7 @@ public class AccountCheckoutReceivingProperties {
     } catch (RuntimeException malformed) {
       throw new IllegalStateException("Checkout receiving requires an HTTPS Account upstream");
     }
-    if (!"https".equals(upstream.getScheme())
+    if (!"https".equalsIgnoreCase(upstream.getScheme())
         || upstream.getHost() == null
         || upstream.getHost().isBlank()
         || upstream.getUserInfo() != null
@@ -65,6 +69,8 @@ public class AccountCheckoutReceivingProperties {
         || connectTimeoutMs > 30_000
         || responseTimeoutMs < 1
         || responseTimeoutMs > 30_000
+        || confirmationResponseTimeoutMs < 1
+        || confirmationResponseTimeoutMs > 30_000
         || rateLimitDecisionTimeoutMs < 1
         || rateLimitDecisionTimeoutMs > 30_000) {
       throw new IllegalStateException("Checkout receiving requires bounded positive timeouts");
@@ -72,7 +78,10 @@ public class AccountCheckoutReceivingProperties {
   }
 
   public URI accountHttpsBaseUri() {
-    return URI.create(accountHttpsBaseUrl);
+    URI upstream = URI.create(accountHttpsBaseUrl);
+    return "https".equalsIgnoreCase(upstream.getScheme())
+        ? URI.create("https:" + upstream.getRawSchemeSpecificPart())
+        : upstream;
   }
 
   public Path accountCaCertPathAsPath() {

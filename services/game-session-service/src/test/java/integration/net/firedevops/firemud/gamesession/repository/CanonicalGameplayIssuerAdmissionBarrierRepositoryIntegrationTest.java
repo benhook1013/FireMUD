@@ -9,6 +9,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
+import io.grpc.Deadline;
 import io.lettuce.core.AclSetuserArgs;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisClient;
@@ -21,7 +22,9 @@ import io.lettuce.core.protocol.CommandKeyword;
 import io.lettuce.core.protocol.CommandType;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -38,6 +41,7 @@ import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecis
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.Target;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
@@ -140,6 +144,213 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
     assertThat(state.repository().claimFirstCreatePermit(second)).isFalse();
     assertThat(state.owner().initializeAndRead(operationId).scriptOutcome()).isEqualTo(2L);
     assertThat(countReceipt(state, operationId)).isEqualTo(1L);
+  }
+
+  @Test
+  void confirmedInitializerRequiresItsExactRetainedOpenReceipt() {
+    FixtureState state = fixtureState();
+    UUID operationId = state.fixture().originalOperationId();
+    state.owner().initializeAndRead(operationId);
+    var prepared = state.repository().readPreparedInitializer(operationId);
+    state.repository().requireStillCurrent(prepared, true);
+
+    // This test's isolated schema represents a restored initializer with its receipt missing.
+    var dsl = state.fixture().dsl();
+    String table = EVIDENCE_PREFIX + "initializer_receipt";
+    String guard = "gs_issuer_admission_receipt_guard";
+    dsl.transaction(configuration -> {
+      var transaction = DSL.using(configuration);
+      transaction.execute("ALTER TABLE " + table + " DISABLE TRIGGER " + guard);
+      assertThat(
+              transaction.execute("DELETE FROM " + table + " WHERE operation_id = ?", operationId))
+          .isOne();
+      transaction.execute("ALTER TABLE " + table + " ENABLE TRIGGER " + guard);
+    });
+    assertThat(initializationState(state, operationId)).isEqualTo("OPEN_CONFIRMED");
+
+    assertThatThrownBy(() -> state.repository().requireStillCurrent(prepared, true))
+        .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
+        .hasMessageContaining("Original OPEN readback receipt conflicts");
+    assertThat(countReceipt(state, operationId)).isZero();
+  }
+
+  @Test
+  void boundedOpenPassesTheExactNativeDeadlineToEveryIssuerCurrentnessSource() {
+    FixtureState state = fixtureState();
+    UUID operationId = state.fixture().originalOperationId();
+    var sqlSourceDeadlines = new ArrayList<Deadline>();
+    var redisSourceDeadlines = new ArrayList<Deadline>();
+    CanonicalGameplayIssuerAdmissionBarrierRedisOwner.BudgetedCurrentIssuerStateSource sqlSource =
+        budget -> {
+          sqlSourceDeadlines.add(budget.operationDeadline());
+          return state.currentState().get();
+        };
+    CanonicalGameplayIssuerAdmissionBarrierRedisOwner.BudgetedCurrentIssuerStateSource redisSource =
+        budget -> {
+          redisSourceDeadlines.add(budget.operationDeadline());
+          return state.currentState().get();
+        };
+    DSLContext dsl = state.fixture().dsl();
+    var repository =
+        new CanonicalGameplayIssuerAdmissionBarrierRepository(
+            dsl,
+            new CanonicalGameplayTenantGameplayTagRepository(
+                dsl, state.fixture().target().targetNamespace(), 1),
+            sqlSource);
+    var owner =
+        CanonicalGameplayIssuerAdmissionBarrierRedisOwnerFactory.create(
+            ownerClient,
+            RedisScriptCatalog.fromContributions(
+                List.of(new CanonicalGameplayIssuerAdmissionBarrierRedisScriptContribution())),
+            repository,
+            redisSource);
+    Clock clock = Clock.systemUTC();
+    OperationDeadline operation =
+        OperationDeadline.start(clock, Long.MAX_VALUE)
+            .withLimit(Deadline.after(4, TimeUnit.SECONDS));
+
+    var opened = owner.initializeAndRead(operationId, clock, operation);
+
+    assertThat(opened.scriptOutcome()).isEqualTo(1L);
+    assertThat(initializationState(state, operationId)).isEqualTo("OPEN_CONFIRMED");
+    assertThat(countReceipt(state, operationId)).isEqualTo(1L);
+    assertThat(sqlSourceDeadlines)
+        .hasSize(8)
+        .allSatisfy(deadline -> assertThat(deadline).isSameAs(operation.toGrpcDeadline()));
+    assertThat(redisSourceDeadlines)
+        .hasSize(2)
+        .allSatisfy(deadline -> assertThat(deadline).isSameAs(operation.toGrpcDeadline()));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"LIVE", "MONOTONIC_EXPIRED", "WALL_EXPIRED"})
+  void acknowledgedFirstCreateSubmitsOnlyWhileItsCutoffsRemainCurrent(String cutoffState) {
+    FixtureState state = fixtureState();
+    UUID operationId = state.fixture().originalOperationId();
+    var prepared = state.repository().readPreparedInitializer(operationId);
+    var elapsedNanos = new java.util.concurrent.atomic.AtomicLong();
+    var wallTimeMillis = new java.util.concurrent.atomic.AtomicLong(Clock.systemUTC().millis());
+    long wallCutoff = wallTimeMillis.get() + OperationDeadline.MAX_MILLIS;
+    var clock = mock(Clock.class);
+    when(clock.millis()).thenAnswer(ignored -> wallTimeMillis.get());
+    when(clock.instant())
+        .thenAnswer(ignored -> java.time.Instant.ofEpochMilli(wallTimeMillis.get()));
+    var ticker =
+        new Deadline.Ticker() {
+          @Override
+          public long nanoTime() {
+            return elapsedNanos.get();
+          }
+        };
+    var operation =
+        java.util.Objects.requireNonNull(
+                org.springframework.test.util.ReflectionTestUtils.<OperationDeadline>invokeMethod(
+                    OperationDeadline.class, "testing", ticker))
+            .withWallLimit(clock, wallCutoff);
+    var initialized = new AtomicBoolean();
+    var trackClaim =
+        new DefaultExecuteListener() {
+          @Override
+          public void executeEnd(ExecuteContext context) {
+            String sql = context.sql();
+            if (sql != null && sql.contains("SET initialization_state = 'INITIALIZING'")) {
+              initialized.set(true);
+            }
+          }
+        };
+    org.jooq.TransactionListener expireAfterCommit =
+        new org.jooq.TransactionListener() {
+          @Override
+          public void commitEnd(org.jooq.TransactionContext context) {
+            if (initialized.get()) {
+              if ("MONOTONIC_EXPIRED".equals(cutoffState)) {
+                elapsedNanos.set(TimeUnit.MILLISECONDS.toNanos(OperationDeadline.MAX_MILLIS));
+              } else if ("WALL_EXPIRED".equals(cutoffState)) {
+                wallTimeMillis.set(wallCutoff);
+              }
+            }
+          }
+        };
+    var dsl =
+        DSL.using(
+            state.fixture().dsl().configuration().derive(trackClaim).derive(expireAfterCommit));
+    CanonicalGameplayIssuerAdmissionBarrierRedisOwner.BudgetedCurrentIssuerStateSource source =
+        budget -> state.currentState().get();
+    var repository =
+        new CanonicalGameplayIssuerAdmissionBarrierRepository(
+            dsl,
+            new CanonicalGameplayTenantGameplayTagRepository(
+                dsl, state.fixture().target().targetNamespace(), 1),
+            source);
+    var owner =
+        CanonicalGameplayIssuerAdmissionBarrierRedisOwnerFactory.create(
+            ownerClient,
+            RedisScriptCatalog.fromContributions(
+                List.of(new CanonicalGameplayIssuerAdmissionBarrierRedisScriptContribution())),
+            repository,
+            source);
+
+    var openCommands = new java.util.concurrent.CopyOnWriteArrayList<String>();
+    io.lettuce.core.event.command.CommandListener recorder =
+        new io.lettuce.core.event.command.CommandListener() {
+          @Override
+          public void commandStarted(io.lettuce.core.event.command.CommandStartedEvent event) {
+            if (event.getCommand().getType() != CommandType.EVALSHA) return;
+            String args = event.getCommand().getArgs().toCommandString();
+            String modeArgument = args.substring(args.lastIndexOf(' ') + 1);
+            openCommands.add(
+                switch (modeArgument) {
+                  case "value<CREATE_ONCE>" -> "CREATE_ONCE";
+                  case "value<REPLAY_ONLY>" -> "REPLAY_ONLY";
+                  default -> "UNEXPECTED_MODE";
+                });
+          }
+        };
+    ownerClient.addListener(recorder);
+    try {
+      if ("LIVE".equals(cutoffState)) {
+        assertThat(owner.initializeAndRead(operationId, clock, operation).scriptOutcome()).isOne();
+        assertThat(initialized).isTrue();
+        assertThat(initializationState(state, operationId)).isEqualTo("OPEN_CONFIRMED");
+        assertThat(countReceipt(state, operationId)).isOne();
+        assertThat(openCommands).containsExactly("CREATE_ONCE");
+        assertThat(state.owner().initializeAndRead(operationId).scriptOutcome()).isEqualTo(2L);
+        assertThat(countReceipt(state, operationId)).isOne();
+        assertThat(openCommands).containsExactly("CREATE_ONCE", "REPLAY_ONLY");
+      } else {
+        assertThatThrownBy(() -> owner.initializeAndRead(operationId, clock, operation))
+            .isInstanceOf(IllegalStateException.class);
+
+        var operationSlots =
+            (java.util.concurrent.Semaphore)
+                java.util.Objects.requireNonNull(
+                    org.springframework.test.util.ReflectionTestUtils.getField(
+                        CanonicalGameplayOriginalNewCapacityExecutionBudget.class, "OPERATIONS"));
+        // A caller whose monotonic budget expired can return before its worker stops.
+        org.awaitility.Awaitility.await()
+            .atMost(Duration.ofSeconds(5))
+            .untilAsserted(() ->
+                assertThat(operationSlots.availablePermits())
+                    .isEqualTo(
+                        CanonicalGameplayOriginalNewCapacityExecutionBudget
+                            .MAX_IN_FLIGHT_OPERATIONS));
+        assertThat(initialized).isTrue();
+        assertThat(operation.isExpired()).isEqualTo("MONOTONIC_EXPIRED".equals(cutoffState));
+        assertThat(operation.isExpiredIncludingWallCutoff(clock)).isTrue();
+        assertThat(initializationState(state, operationId)).isEqualTo("INITIALIZING");
+        assertThat(countReceipt(state, operationId)).isZero();
+        assertThat(administratorCommands.exists(bytes(prepared.key()))).isZero();
+        assertThat(openCommands).isEmpty();
+        assertThatThrownBy(() -> state.owner().initializeAndRead(operationId))
+            .isInstanceOf(IllegalStateException.class);
+        assertThat(openCommands).containsExactly("REPLAY_ONLY");
+        assertThat(administratorCommands.exists(bytes(prepared.key()))).isZero();
+        assertThat(initializationState(state, operationId)).isEqualTo("INITIALIZING");
+        assertThat(countReceipt(state, operationId)).isZero();
+      }
+    } finally {
+      ownerClient.removeListener(recorder);
+    }
   }
 
   @ParameterizedTest
@@ -380,14 +591,13 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
             target.closedValue().initializer());
     writePhysicalValue(target.key(), newerClosed);
     byte[] newerBytes = newerClosed.exactBytes();
-    assertThatThrownBy(
-            () ->
-                state
-                    .owner()
-                    .closeAndRead(
-                        cutoffOperationId,
-                        target.closedValue().tenantId(),
-                        target.closedValue().playableStateNamespaceId()))
+    assertThatThrownBy(() ->
+            state
+                .owner()
+                .closeAndRead(
+                    cutoffOperationId,
+                    target.closedValue().tenantId(),
+                    target.closedValue().playableStateNamespaceId()))
         .isInstanceOf(IllegalStateException.class);
     assertThat(administratorCommands.hget(bytes(target.key()), bytes("payload")))
         .containsExactly(newerBytes);
@@ -892,43 +1102,32 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
             ? "gs_issuer_admission_cohort_guard"
             : "gs_issuer_admission_cutoff_target_guard";
     RuntimeException rollback = new IllegalStateException("Controlled corruption rollback");
-    assertThatThrownBy(
-            () ->
-                dsl.transaction(
-                    configuration -> {
-                      var transaction = DSL.using(configuration);
-                      transaction.execute(
-                          "ALTER TABLE "
-                              + EVIDENCE_PREFIX
-                              + family
-                              + " DISABLE TRIGGER "
-                              + trigger);
-                      assertThat(transaction.execute(mutation, cutoffOperationId)).isPositive();
-                      String expectedMessage =
-                          switch (corruption) {
-                            case "SOURCE_BYTES" ->
-                                "cohort source digest differs from its stored JSON";
-                            case "MISSING_SOURCE" ->
-                                "cohort no longer matches its frozen complete digest";
-                            case "MISSING_TARGET" ->
-                                "target set differs from its complete frozen cohort";
-                            case "TARGET_DIGEST" ->
-                                "target differs from its immutable captured source";
-                            default -> throw new IllegalArgumentException(corruption);
-                          };
-                      assertThatThrownBy(
-                              () ->
-                                  new CanonicalGameplayIssuerAdmissionControlRepository(transaction)
-                                      .verifyCurrentCutoffTarget(
-                                          transaction,
-                                          pending,
-                                          target.closedValue().tenantId(),
-                                          target.closedValue().playableStateNamespaceId(),
-                                          target.closedValue().exactBytes()))
-                          .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
-                          .hasMessageContaining(expectedMessage);
-                      throw rollback;
-                    }))
+    assertThatThrownBy(() ->
+            dsl.transaction(configuration -> {
+              var transaction = DSL.using(configuration);
+              transaction.execute(
+                  "ALTER TABLE " + EVIDENCE_PREFIX + family + " DISABLE TRIGGER " + trigger);
+              assertThat(transaction.execute(mutation, cutoffOperationId)).isPositive();
+              String expectedMessage =
+                  switch (corruption) {
+                    case "SOURCE_BYTES" -> "cohort source digest differs from its stored JSON";
+                    case "MISSING_SOURCE" -> "cohort no longer matches its frozen complete digest";
+                    case "MISSING_TARGET" -> "target set differs from its complete frozen cohort";
+                    case "TARGET_DIGEST" -> "target differs from its immutable captured source";
+                    default -> throw new IllegalArgumentException(corruption);
+                  };
+              assertThatThrownBy(() ->
+                      new CanonicalGameplayIssuerAdmissionControlRepository(transaction)
+                          .verifyCurrentCutoffTarget(
+                              transaction,
+                              pending,
+                              target.closedValue().tenantId(),
+                              target.closedValue().playableStateNamespaceId(),
+                              target.closedValue().exactBytes()))
+                  .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
+                  .hasMessageContaining(expectedMessage);
+              throw rollback;
+            }))
         .isSameAs(rollback);
     assertThat(retainedEvidenceImage(dsl)).isEqualTo(before);
     assertThat(
@@ -1324,30 +1523,28 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
     var dsl = state.fixture().dsl();
     var before = liveControlEvidenceImage(dsl);
     AtomicBoolean allocationExecuted = new AtomicBoolean();
-    assertThatThrownBy(
-            () ->
-                dsl.transaction(
-                    configuration -> {
-                      DSLContext transaction = DSL.using(configuration);
-                      assertThat(
-                              transaction.execute(
-                                  "UPDATE "
-                                      + EVIDENCE_PREFIX
-                                      + "epoch_counter"
-                                      + " SET last_live_barrier_epoch = last_live_barrier_epoch + 1"))
-                          .isEqualTo(1);
-                      assertThat(
-                              transaction
-                                  .fetchSingle(
-                                      "SELECT counter.last_live_barrier_epoch - control.live_barrier_epoch FROM "
-                                          + EVIDENCE_PREFIX
-                                          + "epoch_counter counter JOIN "
-                                          + EVIDENCE_PREFIX
-                                          + "control control USING (issuer_id)")
-                                  .get(0, BigInteger.class))
-                          .isEqualTo(ONE);
-                      allocationExecuted.set(true);
-                    }))
+    assertThatThrownBy(() ->
+            dsl.transaction(configuration -> {
+              DSLContext transaction = DSL.using(configuration);
+              assertThat(
+                      transaction.execute(
+                          "UPDATE "
+                              + EVIDENCE_PREFIX
+                              + "epoch_counter"
+                              + " SET last_live_barrier_epoch = last_live_barrier_epoch + 1"))
+                  .isEqualTo(1);
+              assertThat(
+                      transaction
+                          .fetchSingle(
+                              "SELECT counter.last_live_barrier_epoch - control.live_barrier_epoch FROM "
+                                  + EVIDENCE_PREFIX
+                                  + "epoch_counter counter JOIN "
+                                  + EVIDENCE_PREFIX
+                                  + "control control USING (issuer_id)")
+                          .get(0, BigInteger.class))
+                  .isEqualTo(ONE);
+              allocationExecuted.set(true);
+            }))
         .hasStackTraceContaining("Live issuer admission epoch counter and control");
     assertThat(allocationExecuted).isTrue();
     assertThat(liveControlEvidenceImage(dsl)).isEqualTo(before);
@@ -1380,11 +1577,10 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
           }
           var before = liveControlEvidenceImage(dsl);
           var historyBefore = migrationHistoryImage(dsl);
-          assertThatThrownBy(
-                  () ->
-                      CanonicalGameplayAdmissionAbortCompositionFixture
-                          .upgradeWithDefaultGameSessionMigrations(
-                              MigrationVersion.fromVersion("1047.2"), dataSource))
+          assertThatThrownBy(() ->
+                  CanonicalGameplayAdmissionAbortCompositionFixture
+                      .upgradeWithDefaultGameSessionMigrations(
+                          MigrationVersion.fromVersion("1047.2"), dataSource))
               .hasStackTraceContaining("Live issuer admission epoch counter and control");
           assertThat(liveControlEvidenceImage(dsl)).isEqualTo(before);
           assertThat(migrationHistoryImage(dsl)).containsExactlyElementsOf(historyBefore);
@@ -1520,39 +1716,36 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
     var dsl = state.fixture().dsl();
     var current = state.currentState().get();
     var anchor =
-        dsl.transactionResult(
-            configuration -> {
-              var transaction = org.jooq.impl.DSL.using(configuration);
-              CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
-              return CanonicalGameplayIssuerBootstrapCoverageRepository
-                  .readInstalledAnchorForBindingPreparationInTransaction(transaction, current);
-            });
+        dsl.transactionResult(configuration -> {
+          var transaction = org.jooq.impl.DSL.using(configuration);
+          CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
+          return CanonicalGameplayIssuerBootstrapCoverageRepository
+              .readInstalledAnchorForBindingPreparationInTransaction(transaction, current);
+        });
     AtomicBoolean sourceCalled = new AtomicBoolean();
     CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerStateSource source =
         () -> {
           sourceCalled.set(true);
           return current;
         };
-    dsl.transaction(
-        configuration -> {
-          var transaction = org.jooq.impl.DSL.using(configuration);
-          var repository =
-              new CanonicalGameplayIssuerAdmissionBarrierRepository(
-                  transaction,
-                  new CanonicalGameplayTenantGameplayTagRepository(
-                      transaction, state.fixture().target().targetNamespace(), 1),
-                  source);
-          assertThatThrownBy(
-                  () -> repository.readPreparedInitializer(state.fixture().originalOperationId()))
-              .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
-              .hasMessageContaining("jOOQ transaction");
-          assertThatThrownBy(
-                  () ->
-                      new CanonicalGameplayIssuerAdmissionControlRepository(transaction)
-                          .installInitialOpen(anchor, source))
-              .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
-              .hasMessageContaining("jOOQ transaction");
-        });
+    dsl.transaction(configuration -> {
+      var transaction = org.jooq.impl.DSL.using(configuration);
+      var repository =
+          new CanonicalGameplayIssuerAdmissionBarrierRepository(
+              transaction,
+              new CanonicalGameplayTenantGameplayTagRepository(
+                  transaction, state.fixture().target().targetNamespace(), 1),
+              source);
+      assertThatThrownBy(
+              () -> repository.readPreparedInitializer(state.fixture().originalOperationId()))
+          .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
+          .hasMessageContaining("jOOQ transaction");
+      assertThatThrownBy(() ->
+              new CanonicalGameplayIssuerAdmissionControlRepository(transaction)
+                  .installInitialOpen(anchor, source))
+          .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
+          .hasMessageContaining("jOOQ transaction");
+    });
     assertThat(sourceCalled).isFalse();
     assertThat(
             dsl.fetchCount(
@@ -1685,13 +1878,12 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
   private static CanonicalGameplayIssuerInstalledAnchor readInstalledAnchor(
       DSLContext dsl,
       CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerState currentState) {
-    return dsl.transactionResult(
-        configuration -> {
-          DSLContext transaction = DSL.using(configuration);
-          CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
-          return CanonicalGameplayIssuerBootstrapCoverageRepository
-              .readInstalledAnchorForBindingPreparationInTransaction(transaction, currentState);
-        });
+    return dsl.transactionResult(configuration -> {
+      DSLContext transaction = DSL.using(configuration);
+      CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
+      return CanonicalGameplayIssuerBootstrapCoverageRepository
+          .readInstalledAnchorForBindingPreparationInTransaction(transaction, currentState);
+    });
   }
 
   private static List<String> migrationHistoryImage(DSLContext dsl) {
@@ -2025,7 +2217,7 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
     if (username != null) builder.withAuthentication(username, password);
     RedisURI uri = builder.build();
     uri.setTimeout(Duration.ofSeconds(5));
-    RedisClient client = RedisClient.create(uri);
+    RedisClient client = PinnedRedisClient.create(uri);
     client.setOptions(
         ClientOptions.builder()
             .autoReconnect(false)

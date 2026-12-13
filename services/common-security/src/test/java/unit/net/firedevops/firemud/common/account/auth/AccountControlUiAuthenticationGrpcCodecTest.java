@@ -30,33 +30,28 @@ class AccountControlUiAuthenticationGrpcCodecTest {
       assertThat(parsed.outcome()).isEqualTo(outcome);
       assertThat(parsed.retryAfterMillis()).isEqualTo(1501L);
       assertThat(parsed.authenticated()).isNull();
-      assertThatThrownBy(
-              () ->
-                  AccountControlUiAuthenticationGrpcCodec.requireResponse(
-                      request, wire.toBuilder().addRetryAfterMillis(2).build()))
+      assertThatThrownBy(() ->
+              AccountControlUiAuthenticationGrpcCodec.requireResponse(
+                  request, wire.toBuilder().addRetryAfterMillis(2).build()))
           .isInstanceOf(IllegalArgumentException.class);
-      assertThatThrownBy(
-              () ->
-                  AccountControlUiAuthenticationGrpcCodec.requireResponse(
-                      request, wire.toBuilder().addAccountId(ACCOUNT_ID.toString()).build()))
+      assertThatThrownBy(() ->
+              AccountControlUiAuthenticationGrpcCodec.requireResponse(
+                  request, wire.toBuilder().addAccountId(ACCOUNT_ID.toString()).build()))
           .isInstanceOf(IllegalArgumentException.class);
-      assertThatThrownBy(
-              () ->
-                  AccountControlUiAuthenticationGrpcCodec.requireResponse(
-                      request, wire.toBuilder().addAuthToken(TOKEN).build()))
+      assertThatThrownBy(() ->
+              AccountControlUiAuthenticationGrpcCodec.requireResponse(
+                  request, wire.toBuilder().addAuthToken(TOKEN).build()))
           .isInstanceOf(IllegalArgumentException.class);
       for (long invalid : new long[] {-1, 0, 9_007_199_254_740_992L}) {
-        assertThatThrownBy(
-                () ->
-                    AccountControlUiAuthenticationGrpcCodec.requireResponse(
-                        request, wire.toBuilder().setRetryAfterMillis(0, invalid).build()))
+        assertThatThrownBy(() ->
+                AccountControlUiAuthenticationGrpcCodec.requireResponse(
+                    request, wire.toBuilder().setRetryAfterMillis(0, invalid).build()))
             .isInstanceOf(IllegalArgumentException.class);
       }
     }
-    assertThatThrownBy(
-            () ->
-                AccountControlUiAuthenticationGrpcCodec.toRefusalResponse(
-                    request, Outcome.RETRY_LATER, null))
+    assertThatThrownBy(() ->
+            AccountControlUiAuthenticationGrpcCodec.toRefusalResponse(
+                request, Outcome.RETRY_LATER, null))
         .isInstanceOf(IllegalArgumentException.class);
     assertThat(
             AccountControlUiAuthenticationGrpcCodec.requireResponse(
@@ -66,10 +61,9 @@ class AccountControlUiAuthenticationGrpcCodecTest {
                 .retryAfterMillis())
         .isNull();
     var denied = AccountControlUiAuthenticationGrpcCodec.toResponse(request, null);
-    assertThatThrownBy(
-            () ->
-                AccountControlUiAuthenticationGrpcCodec.requireResponse(
-                    request, denied.toBuilder().addRetryAfterMillis(1).build()))
+    assertThatThrownBy(() ->
+            AccountControlUiAuthenticationGrpcCodec.requireResponse(
+                request, denied.toBuilder().addRetryAfterMillis(1).build()))
         .isInstanceOf(IllegalArgumentException.class);
   }
 
@@ -150,6 +144,11 @@ class AccountControlUiAuthenticationGrpcCodecTest {
         request.toBuilder().setRequestId(0, REQUEST_ID.toString().toUpperCase()).build());
     assertRejected(request.toBuilder().setTargetNamespace(0, "../namespace").build());
     assertRejected(request.toBuilder().setEmail(0, "not-an-email").build());
+    for (String email :
+        java.util.List.of(
+            "alice\u00a0@example.test", "alice\u2007@example.test", "alice\u202f@example.test")) {
+      assertRejected(request.toBuilder().setEmail(0, email).build());
+    }
     assertRejected(request.toBuilder().setSecret(0, "").build());
   }
 
@@ -202,6 +201,8 @@ class AccountControlUiAuthenticationGrpcCodecTest {
 
     assertResponseRejected(
         success.toBuilder().setCallerContextId(0, ACCOUNT_ID.toString()).build());
+    assertResponseRejected(success.toBuilder().setRequestId(0, ACCOUNT_ID.toString()).build());
+    assertResponseRejected(success.toBuilder().setTargetNamespace(0, "another-namespace").build());
     assertResponseRejected(success.toBuilder().addAuthToken(TOKEN).build());
     assertResponseRejected(success.toBuilder().setUnknownFields(unknown).build());
     assertResponseRejected(success.toBuilder().setAccountId(0, "not-a-uuid").build());
@@ -219,8 +220,13 @@ class AccountControlUiAuthenticationGrpcCodecTest {
     String maxToken = "a." + "b".repeat(16_380) + ".c";
     String oversizedToken = "a." + "b".repeat(16_381) + ".c";
 
-    assertThat(new Authenticated(ACCOUNT_ID, maxToken, 1_900_000_000L).authToken())
-        .hasSize(AccountControlUiAuthenticationGrpcCodec.MAX_COMPACT_AUTH_TOKEN_BYTES);
+    var request = request();
+    var max = new Authenticated(ACCOUNT_ID, maxToken, 1_900_000_000L);
+    var encoded = AccountControlUiAuthenticationGrpcCodec.toResponse(request, max);
+    assertThat(
+            AccountControlUiAuthenticationGrpcCodec.requireResponse(request, encoded)
+                .authenticated())
+        .isEqualTo(max);
     assertThatThrownBy(() -> new Authenticated(ACCOUNT_ID, oversizedToken, 1_900_000_000L))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessage("Exact bounded Control-UI authentication message required");

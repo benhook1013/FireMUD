@@ -208,6 +208,9 @@ class AccountControlUiAuthenticationClientMtlsTest {
       assertThat(result.get(5, TimeUnit.SECONDS).outcome()).isEqualTo(Outcome.SUCCESS);
       assertThat(handlers).hasValue(1);
       assertThat(selectedChannel.get().isShutdown()).isTrue();
+
+      assertThat(client.login(request()).outcome()).isEqualTo(Outcome.SUCCESS);
+      assertThat(handlers).hasValue(2);
     }
   }
 

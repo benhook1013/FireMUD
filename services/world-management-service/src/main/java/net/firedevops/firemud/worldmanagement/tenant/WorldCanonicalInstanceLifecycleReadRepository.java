@@ -110,11 +110,10 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
     Objects.requireNonNull(request, "request");
     requireNoActiveTransaction("World canonical lifecycle read");
     return Optional.ofNullable(
-        transaction.execute(
-            status -> {
-              requireReadOnlyRepeatableReadOwnerTransaction();
-              return readInCurrentOwnerTransaction(request, false);
-            }));
+        transaction.execute(status -> {
+          requireReadOnlyRepeatableReadOwnerTransaction();
+          return readInCurrentOwnerTransaction(request, false);
+        }));
   }
 
   /**
@@ -127,12 +126,11 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
     Objects.requireNonNull(request, "request");
     requireNoActiveTransaction("World run-owned fixture lifecycle read");
     return Optional.ofNullable(
-        transaction.execute(
-            status -> {
-              requireReadOnlyRepeatableReadOwnerTransaction();
-              var snapshot = readRunOwnedFixtureSnapshotInCurrentOwnerTransaction(request);
-              return snapshot == null ? null : snapshot.lifecycle();
-            }));
+        transaction.execute(status -> {
+          requireReadOnlyRepeatableReadOwnerTransaction();
+          var snapshot = readRunOwnedFixtureSnapshotInCurrentOwnerTransaction(request);
+          return snapshot == null ? null : snapshot.lifecycle();
+        }));
   }
 
   /**
@@ -145,16 +143,15 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
     Objects.requireNonNull(request, "request");
     requireNoActiveTransaction("World run-owned fixture start-room read");
     return Optional.ofNullable(
-        transaction.execute(
-            status -> {
-              requireReadOnlyRepeatableReadOwnerTransaction();
-              var snapshot = readRunOwnedFixtureSnapshotInCurrentOwnerTransaction(request);
-              if (snapshot == null || !"ACTIVE".equals(snapshot.lifecycle().lifecycleStatus())) {
-                return null;
-              }
-              long roomId = requireRunOwnedFixtureStartRoom(snapshot.association());
-              return new FixtureStartRoom(snapshot.lifecycle(), "R-" + roomId);
-            }));
+        transaction.execute(status -> {
+          requireReadOnlyRepeatableReadOwnerTransaction();
+          var snapshot = readRunOwnedFixtureSnapshotInCurrentOwnerTransaction(request);
+          if (snapshot == null || !"ACTIVE".equals(snapshot.lifecycle().lifecycleStatus())) {
+            return null;
+          }
+          long roomId = requireRunOwnedFixtureStartRoom(snapshot.association());
+          return new FixtureStartRoom(snapshot.lifecycle(), "R-" + roomId);
+        }));
   }
 
   public record FixtureStartRoom(WorldRunOwnedFixtureLifecycleEvidence lifecycle, String roomKey) {}
@@ -174,37 +171,36 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
     Objects.requireNonNull(rooms, "rooms");
     requireNoActiveTransaction("World run-owned fixture start-room view read");
     return Optional.ofNullable(
-        transaction.execute(
-            status -> {
-              requireReadOnlyRepeatableReadOwnerTransaction();
-              var fixture = readRunOwnedFixtureSnapshotInCurrentOwnerTransaction(request);
-              if (fixture == null || !"ACTIVE".equals(fixture.lifecycle().lifecycleStatus())) {
-                return null;
-              }
-              long roomId = requireRunOwnedFixtureStartRoom(fixture.association());
-              if (!("R-" + roomId).equals(expectedRoomKey)) {
-                return null;
-              }
-              if (!Boolean.FALSE.equals(
-                  dsl.fetchValue(
-                      "SELECT EXISTS (SELECT 1 FROM character_location"
-                          + " WHERE canonical_game_instance_id = ? AND runtime_room_instance_id = ?)",
-                      request.canonicalGameInstanceId(),
-                      roomId))) {
-                throw invalid("Run-owned starter LOOK does not support populated World occupancy");
-              }
-              var keys = fixture.association().runOwnedFixture().worldPrivateKeys();
-              RoomSnapshotDto snapshot =
-                  rooms.getRoomSnapshot(
-                      keys.tenantId(), keys.gameInstanceId(), roomId, preferredLocale);
-              if (snapshot == null
-                  || !Long.valueOf(roomId).equals(snapshot.roomInstanceRowId())
-                  || !Long.valueOf(keys.tenantId()).equals(snapshot.tenantId())
-                  || !Long.valueOf(keys.gameInstanceId()).equals(snapshot.gameInstanceId())) {
-                throw invalid("Run-owned fixture room snapshot differs from its mapped room scope");
-              }
-              return new FixtureStartRoomView(fixture.lifecycle(), snapshot);
-            }));
+        transaction.execute(status -> {
+          requireReadOnlyRepeatableReadOwnerTransaction();
+          var fixture = readRunOwnedFixtureSnapshotInCurrentOwnerTransaction(request);
+          if (fixture == null || !"ACTIVE".equals(fixture.lifecycle().lifecycleStatus())) {
+            return null;
+          }
+          long roomId = requireRunOwnedFixtureStartRoom(fixture.association());
+          if (!("R-" + roomId).equals(expectedRoomKey)) {
+            return null;
+          }
+          if (!Boolean.FALSE.equals(
+              dsl.fetchValue(
+                  "SELECT EXISTS (SELECT 1 FROM character_location"
+                      + " WHERE canonical_game_instance_id = ? AND runtime_room_instance_id = ?)",
+                  request.canonicalGameInstanceId(),
+                  roomId))) {
+            throw invalid("Run-owned starter LOOK does not support populated World occupancy");
+          }
+          var keys = fixture.association().runOwnedFixture().worldPrivateKeys();
+          RoomSnapshotDto snapshot =
+              rooms.getRoomSnapshot(
+                  keys.tenantId(), keys.gameInstanceId(), roomId, preferredLocale);
+          if (snapshot == null
+              || !Long.valueOf(roomId).equals(snapshot.roomInstanceRowId())
+              || !Long.valueOf(keys.tenantId()).equals(snapshot.tenantId())
+              || !Long.valueOf(keys.gameInstanceId()).equals(snapshot.gameInstanceId())) {
+            throw invalid("Run-owned fixture room snapshot differs from its mapped room scope");
+          }
+          return new FixtureStartRoomView(fixture.lifecycle(), snapshot);
+        }));
   }
 
   public record FixtureStartRoomView(
@@ -670,10 +666,9 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
         }
       }
       if (expectedCounts.entrySet().stream()
-              .anyMatch(
-                  entry ->
-                      actualCounts.getOrDefault(entry.getKey(), 0).intValue()
-                          != entry.getValue().intValue())
+              .anyMatch(entry ->
+                  actualCounts.getOrDefault(entry.getKey(), 0).intValue()
+                      != entry.getValue().intValue())
           || rows.size() != expectedCounts.values().stream().mapToInt(Integer::intValue).sum()
           || expectedRegionTemplates.size()
               != required(preparation, "region_count", Integer.class)) {

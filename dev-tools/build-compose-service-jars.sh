@@ -18,12 +18,12 @@ GRADLE_TASKS=(
 )
 
 echo "Building current boot jars for source-built Docker compose services."
-# Bound compiler memory for this all-module image build and avoid protobuf task cache-serialization failures.
+# Bound project concurrency during the all-module image build and avoid protobuf configuration-cache failures.
 BUILD_COMMAND=(bash "$ROOT_DIR/dev-tools/validation/run-gradle-with-dependency-recovery.sh"
   --runner "$ROOT_DIR/dev-tools/validation/run-locked-gradle.sh" -- \
   --no-configuration-cache \
-  --max-workers=1 \
-  --no-parallel \
+  --max-workers=2 \
+  --parallel \
   '-Dorg.gradle.jvmargs=-Xmx2560m -Dfile.encoding=UTF-8' \
   -PincludeLoadTesting=false \
   "${GRADLE_TASKS[@]}" --info --console=plain)

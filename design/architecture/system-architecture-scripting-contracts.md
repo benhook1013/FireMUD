@@ -8,7 +8,7 @@ The accepted script-transition decisions applied by this contract are [ADR 0103]
 
 ## Implementation Status
 
-The current evaluator supports a bounded emitted-command collection per work item, assigns each emitted command a local ordinal, and attempts handoff for each command independently. Output-count and per-entity limit failures persist `finalStage=DSL_EVAL`, `finalOutcome=sandbox_error`, and the exact bounded reason (`command_count_exceeded` or `per_entity_command_limit_exceeded`). The live Game Session handoff still omits `scriptPinEpoch`, `commandOrdinal`, and the complete Trigger/Command-Handoff Identity, so end-to-end per-command deduplication, fence proof, and independent progress remain unproved. The complete Command-Handoff Identity remains the target contract; `(automationDispatchId, commandOrdinal)` is only its final pair and is not a standalone identity.
+The current evaluator supports a bounded emitted-command collection per work item, assigns each emitted command a local ordinal, and attempts handoff for each command independently. Output-count and per-entity limit failures persist `finalStage=DSL_EVAL`, `finalOutcome=sandbox_error`, and the exact bounded reason (`command_count_exceeded` or `per_entity_command_limit_exceeded`). The live Game Session handoff still omits `commandOrdinal` and the complete Trigger/Command-Handoff Identity, so end-to-end per-command deduplication, fence proof, and independent progress remain unproved. The complete Command-Handoff Identity remains the target contract; `(automationDispatchId, commandOrdinal)` is only its final pair and is not a standalone identity.
 
 ## Contracts
 

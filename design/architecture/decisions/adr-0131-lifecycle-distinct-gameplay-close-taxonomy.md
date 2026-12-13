@@ -6,11 +6,7 @@ Accepted
 
 ## Implementation Status
 
-The current Gateway and TCP Proxy implementation and focused tests prove the displaced mapping: planned Gateway drain uses `1000/logout;subreason=gateway_restart`, takeover uses `1000/logout;subreason=takeover`, and TCP Proxy preserves those as Telnet `logout` outcomes. This ADR records a target-state change and does not claim that code or proof has been aligned.
-
-The target bounded typed Game Session → Gateway lifecycle-intent contract is not yet versioned or implemented. Current behavior infers lifecycle intent from upstream close/error behavior; this ADR does not invent a new internal Game Session → Gateway wire protocol or claim that the target intent contract is available. The client-visible WebSocket close values and equivalent Telnet reason tokens defined below are external transport outcomes, not that internal contract.
-
-Existing liveness gaps remain separate implementation obligations: the configured backend-unavailable limit must be enforced as a continuous elapsed-time cutoff no greater than 30 seconds, retry cadence must be bounded and jittered, recovery hysteresis and ping/pong behavior need focused proof, and stalled-input buffer exhaustion must produce an explicit `backend_unavailable` close rather than a silent drop. Current Gateway code instead uses a fixed attempt count/delay and can log a failed inbound buffer emission without closing the apparently healthy downstream connection.
+Not yet implemented: Gateway and TCP Proxy still emit the displaced `logout` subreason mapping, the typed Game Session → Gateway lifecycle-intent contract does not exist, and the backend-unavailable liveness obligations are unproven. Status and proof: [Platform Operations and Delivery tracker](../../project-management/implementation-tracking/platform-operations-and-delivery.md).
 
 ## Decision Record
 
@@ -59,6 +55,7 @@ When observations overlap, a close code or reason alone never proves lifecycle c
 - True logout remains unambiguously terminal, while takeover and maintenance no longer masquerade as logout.
 - WebSocket and Telnet clients receive equivalent explicit lifecycle categories even though their wire encodings differ; unattributed hard transport loss retains the documented observation-specific fallback.
 - Gateway remains the external translation authority; backend services signal typed internal intent and do not choose arbitrary client-facing categories.
+- The client-visible WebSocket close values and equivalent Telnet reason tokens are external transport outcomes, not the internal Game Session → Gateway lifecycle-intent contract; this ADR does not define that internal wire protocol, which needs its own bounded, versioned contract.
 - Operations may retain bounded subreason and bridge-shutdown labels for diagnosis without making them protocol authority.
 - Existing clients that recognize only the older taxonomy need updating before the new behavior is enabled. FireMUD is pre-v1, so the target converges directly without a permanent dual mapping.
 - The change does not introduce a shard-handoff signal or promise invisible recovery after an edge transport is actually lost.

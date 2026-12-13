@@ -5,12 +5,15 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.math.BigInteger;
 import java.time.Duration;
+import java.util.Base64;
+import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.UUID;
+import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.GenericContainer;
-import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
@@ -19,17 +22,8 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 class CanonicalGameplayOriginalNewRegionHandoffOriginRecoveryIntegrationTest
     extends CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSupport {
   @Container
-  static final PostgreSQLContainer<?> POSTGRES =
-      new PostgreSQLContainer<>(TestContainerImages.postgres());
-
-  @Container
   static final GenericContainer<?> REDIS =
       new GenericContainer<>(TestContainerImages.redis()).withExposedPorts(6379);
-
-  @Override
-  PostgreSQLContainer<?> postgresContainer() {
-    return POSTGRES;
-  }
 
   @Override
   GenericContainer<?> redisContainer() {
@@ -167,11 +161,10 @@ class CanonicalGameplayOriginalNewRegionHandoffOriginRecoveryIntegrationTest
             fixture
                 .dsl()
                 .fetchSingle("SELECT state,transfer_id FROM game_session_region_owner_transfer"))
-        .satisfies(
-            row -> {
-              assertThat(row.get("state", String.class)).isEqualTo("FROZEN");
-              assertThat(row.get("transfer_id", UUID.class)).isEqualTo(transferId);
-            });
+        .satisfies(row -> {
+          assertThat(row.get("state", String.class)).isEqualTo("FROZEN");
+          assertThat(row.get("transfer_id", UUID.class)).isEqualTo(transferId);
+        });
     long reservedFence =
         fixture
             .dsl()
@@ -209,8 +202,8 @@ class CanonicalGameplayOriginalNewRegionHandoffOriginRecoveryIntegrationTest
     var issuerOpen = issuerOpen();
     var assignment = tags.assignmentForTransition(fixture.transitionId());
     String executionKey = capacityKey(assignment);
-    var originalCandidateAndIndexes = physicalImage();
-    originalCandidateAndIndexes.remove(executionKey);
+    var binding = source.candidate().bindingIdentity();
+    var originalCandidateAndIndexes = candidateAndIndexesImage(assignment, binding);
 
     var interruptCapture = new java.util.concurrent.atomic.AtomicBoolean(true);
     var interruptConfirmation = new java.util.concurrent.atomic.AtomicBoolean(true);
@@ -236,8 +229,11 @@ class CanonicalGameplayOriginalNewRegionHandoffOriginRecoveryIntegrationTest
     var observationSource =
         new CanonicalGameplayRegionOwnerTransferObservationSource() {
           @Override
-          public Context readCurrent(UUID transferId, long targetOrdinal) {
-            var current = repository.readCurrent(transferId, targetOrdinal);
+          public Context readCurrent(
+              UUID transferId,
+              long targetOrdinal,
+              CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+            var current = repository.readCurrent(transferId, targetOrdinal, budget);
             if ("COMPLETED".equals(current.controlState())
                 && interruptConfirmation.getAndSet(false)) {
               throw new IllegalStateException("Controlled completed observation failure");
@@ -247,8 +243,10 @@ class CanonicalGameplayOriginalNewRegionHandoffOriginRecoveryIntegrationTest
 
           @Override
           public CanonicalGameplayTenantGameplayTagRepository.Assignment readAssignment(
-              UUID transitionId, CanonicalGameplayTenantGameplayTagRepository sourceTags) {
-            return repository.readAssignment(transitionId, sourceTags);
+              Context context,
+              CanonicalGameplayTenantGameplayTagRepository sourceTags,
+              CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+            return repository.readAssignment(context, sourceTags, budget);
           }
         };
     var receiver =
@@ -314,7 +312,12 @@ class CanonicalGameplayOriginalNewRegionHandoffOriginRecoveryIntegrationTest
         org.junit.jupiter.api.Assertions.assertThrows(
             CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed.class,
             () -> successor.resumeFrozenTransfer(interrupted, deadline()));
-    assertThat(interruptConfirmation).isFalse();
+    var completionCause = lostCompletion.getCause();
+    assertThat(interruptConfirmation)
+        .as(
+            "completion observer reached; cause type: %s",
+            completionCause == null ? "none" : completionCause.getClass().getSimpleName())
+        .isFalse();
     var completed = fixture.dsl().fetchSingle("SELECT * FROM game_session_region_owner_transfer");
     assertThat(completed.get("transfer_id", UUID.class)).isEqualTo(transferId);
     assertThat(completed.get("intent_digest", String.class))
@@ -363,22 +366,15 @@ class CanonicalGameplayOriginalNewRegionHandoffOriginRecoveryIntegrationTest
     try (var credential =
             new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
         var template = credential.template()) {
-      assertThatThrownBy(
-              () ->
-                  finalOwner()
-                      .finalizeOriginalNewOnce(
-                          source,
-                          template,
-                          accountOpen,
-                          issuerOpen,
-                          controlledCapacity,
-                          deadline()))
+      assertThatThrownBy(() ->
+              finalOwner()
+                  .finalizeOriginalNewOnce(
+                      source, template, accountOpen, issuerOpen, controlledCapacity, deadline()))
           .isInstanceOf(IllegalStateException.class);
     }
-    assertThatThrownBy(
-            () ->
-                capacityOwner()
-                    .readExact(controlledCapacity.request(), controlledCapacity.reservation()))
+    assertThatThrownBy(() ->
+            capacityOwner()
+                .readExact(controlledCapacity.request(), controlledCapacity.reservation()))
         .isInstanceOf(IllegalStateException.class);
     var transition =
         fixture
@@ -400,9 +396,29 @@ class CanonicalGameplayOriginalNewRegionHandoffOriginRecoveryIntegrationTest
                 controlledCapacity.digest());
     assertThat(execution.get("status", String.class)).isEqualTo("AUTHORIZED");
     assertThat(execution.get("terminal_readback", byte[].class)).isNull();
-    var candidateAndIndexes = physicalImage();
-    candidateAndIndexes.remove(executionKey);
-    assertThat(candidateAndIndexes).isEqualTo(originalCandidateAndIndexes);
+    assertThat(candidateAndIndexesImage(assignment, binding))
+        .isEqualTo(originalCandidateAndIndexes);
+  }
+
+  private Map<String, String> candidateAndIndexesImage(
+      CanonicalGameplayTenantGameplayTagRepository.Assignment assignment,
+      CanonicalGameplayBindingIdentity binding) {
+    var ref = binding.bindingRef();
+    Map<String, String> image = new TreeMap<>();
+    for (String key :
+        List.of(
+            CanonicalGameplaySessionRedisKeys.session(assignment, ref),
+            CanonicalGameplaySessionRedisKeys.characterIndex(assignment, ref),
+            CanonicalGameplaySessionRedisKeys.accountTenantIndex(assignment, ref),
+            CanonicalGameplaySessionRedisKeys.tenantIndex(assignment, ref))) {
+      image.put(
+          key,
+          Base64.getEncoder()
+              .encodeToString(
+                  CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(
+                      admin, ascii(key))));
+    }
+    return image;
   }
 
   private enum HandoffAbortPhase {

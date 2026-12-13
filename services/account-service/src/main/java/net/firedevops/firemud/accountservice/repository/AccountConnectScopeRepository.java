@@ -209,10 +209,9 @@ public class AccountConnectScopeRepository {
 
     CanonicalConnectScopeEvidence committed =
         readCanonicalEvidenceByTokenHash(tokenHash)
-            .orElseThrow(
-                () ->
-                    new IllegalStateException(
-                        "Canonical Account connect scope insert readback is absent"));
+            .orElseThrow(() ->
+                new IllegalStateException(
+                    "Canonical Account connect scope insert readback is absent"));
     if (!committed.equals(expected)) {
       throw new CanonicalScopeConflictException(
           "Canonical Account connect scope conflicts with immutable token-hash evidence");
@@ -223,6 +222,21 @@ public class AccountConnectScopeRepository {
   public Instant canonicalIssuanceTime() {
     requireWritableOwnerTransaction();
     return AccountTenantCapacityRepository.databaseNow(dsl);
+  }
+
+  /** Selects the Account pair to lock; the later full scope read still verifies authority. */
+  @Transactional(propagation = Propagation.MANDATORY)
+  public boolean matchesCanonicalLockScope(String connectScopeId, UUID accountId, UUID tenantId) {
+    requireWritableOwnerTransaction();
+    requireCanonicalDependencies();
+    return dsl.fetchOne(
+            "SELECT 1 FROM account_connect_scope_records WHERE scope_token_hash = ? "
+                + "AND scope_digest_version = 2 AND target_class = 'PUBLIC_PRODUCTION' "
+                + "AND account_uuid = ? AND tenant_uuid = ?",
+            AccountJoinDigest.tokenHash(connectScopeId),
+            accountId,
+            tenantId)
+        != null;
   }
 
   /** Resolves v2 only from a bearer whose exact immutable owner evidence is persisted. */
@@ -236,14 +250,13 @@ public class AccountConnectScopeRepository {
     }
     String tokenHash = AccountJoinDigest.tokenHash(connectScopeId);
     return readCanonicalEvidenceByTokenHash(tokenHash)
-        .map(
-            evidence -> {
-              CanonicalJoinScopeV2 scope = toCanonicalScope(evidence, connectScopeId);
-              if (!evidence.scopeDigest().equals(AccountJoinDigest.scopeV2(scope))) {
-                throw new IllegalStateException("Canonical JOIN scope digest mismatch");
-              }
-              return scope;
-            });
+        .map(evidence -> {
+          CanonicalJoinScopeV2 scope = toCanonicalScope(evidence, connectScopeId);
+          if (!evidence.scopeDigest().equals(AccountJoinDigest.scopeV2(scope))) {
+            throw new IllegalStateException("Canonical JOIN scope digest mismatch");
+          }
+          return scope;
+        });
   }
 
   /** Hash-only V2 evidence for operation cross-readback; it never reconstructs the bearer. */
@@ -318,10 +331,8 @@ public class AccountConnectScopeRepository {
       FreshTenantCreationEvidence association =
           freshTenantIdentities
               .read(expectedTenantUuid)
-              .orElseThrow(
-                  () ->
-                      new IllegalStateException(
-                          "Canonical JOIN scope fresh tenant source is absent"));
+              .orElseThrow(() ->
+                  new IllegalStateException("Canonical JOIN scope fresh tenant source is absent"));
       if (!expectedTenantUuid.equals(association.canonicalTenantId())
           || expectedProvenance.legacyTenantId() != null
           || !expectedProvenance.sourceOperationId().equals(association.operationId())

@@ -405,8 +405,8 @@ def canonical_fixture_play_steps(
 ):
     """Run the canonical fixture lobby, PLAY, and LOOK on one live connection."""
     return [
-        (f"LOGIN {username} {password}", [login_expect], "LOGIN"),
         ("WORLDS", [worlds_expect], "WORLDS"),
+        (f"LOGIN {username} {password}", [login_expect], "LOGIN"),
         (f"REALMS {world}", ["OK REALMS"], "REALMS"),
         (f"JOIN {world}", ["OK JOIN"], "JOIN"),
         (f"PLAY {world}", [play_expect], "PLAY", 30),
@@ -732,6 +732,7 @@ def run_telnet_command_plan(
     default_drain_timeout=0.25,
     step_results=None,
     discovery_selector=None,
+    retry_login_upstream_failure=False,
 ):
     responses = []
 
@@ -745,7 +746,9 @@ def run_telnet_command_plan(
             timeout_seconds if timeout is None else timeout,
             play_drain_timeout if label == "PLAY" else default_drain_timeout,
             step_results,
-            retry_upstream_failure=discovery_selector is None,
+            retry_upstream_failure=(
+                discovery_selector is None or (retry_login_upstream_failure and label == "LOGIN")
+            ),
         )
 
     def send_discovery_worlds(command, expected, label, remaining):
@@ -833,6 +836,7 @@ def run_telnet_smoke_session(
     tls_server_hostname=None,
     tls_ca_file=None,
     discovery_selector=None,
+    retry_login_upstream_failure=False,
 ):
     return run_transport_session(
         open_session
@@ -854,6 +858,7 @@ def run_telnet_smoke_session(
             default_drain_timeout=default_drain_timeout,
             step_results=step_results,
             discovery_selector=discovery_selector,
+            retry_login_upstream_failure=retry_login_upstream_failure,
         ),
         f"Telnet session {host}:{port}",
         retry_window_seconds=retry_window_seconds,

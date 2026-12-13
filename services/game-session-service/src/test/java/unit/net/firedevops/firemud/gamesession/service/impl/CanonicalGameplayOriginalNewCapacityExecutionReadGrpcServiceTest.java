@@ -38,11 +38,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionReadGrpcServiceTest {
     CanonicalGameplayOriginalNewCapacityExecutionOwner owner = mock();
     StreamObserver<ReadOriginalNewCapacityExecutionResponse> observer = mock();
     account()
-        .run(
-            () ->
-                service(owner)
-                    .readOriginalNewCapacityExecution(
-                        ReadOriginalNewCapacityExecutionRequest.getDefaultInstance(), observer));
+        .run(() ->
+            service(owner)
+                .readOriginalNewCapacityExecution(
+                    ReadOriginalNewCapacityExecutionRequest.getDefaultInstance(), observer));
     assertStatus(observer, Status.Code.INVALID_ARGUMENT);
     verifyNoInteractions(owner);
   }
@@ -55,11 +54,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionReadGrpcServiceTest {
         .thenThrow(new IllegalStateException("Controlled missing exact source"));
     StreamObserver<ReadOriginalNewCapacityExecutionResponse> observer = mock();
     account()
-        .run(
-            () ->
-                service(owner)
-                    .readOriginalNewCapacityExecution(
-                        OriginalNewCapacityExecutionReadGrpcCodec.toRequest(selector), observer));
+        .run(() ->
+            service(owner)
+                .readOriginalNewCapacityExecution(
+                    OriginalNewCapacityExecutionReadGrpcCodec.toRequest(selector), observer));
     assertStatus(observer, Status.Code.UNAVAILABLE);
     verify(owner).readExact(selector.request(), selector.reservation());
   }

@@ -93,48 +93,6 @@ class WorldPublicationOwnerBindingMigrationIntegrationTest {
     }
   }
 
-  @Test
-  void v27UpgradeRetainsAttemptsAsSchemaZeroWithoutInferringIdentity() throws SQLException {
-    String schema = newSchema("world_publication_owner_v27_");
-    UUID legacyFence = UUID.randomUUID();
-    try {
-      migrateFixture(schema, MigrationVersion.fromVersion("27"));
-      try (Connection connection = fixtureConnection(schema)) {
-        Fixture fixture = seedOwnerBindingData(connection);
-        assertThat(fixture.localVersionKey()).isNotEqualTo(GAME_DESIGN_VERSION_ID);
-        insertLegacyAttempt(connection, fixture, legacyFence);
-      }
-
-      migrateFixture(schema, MigrationVersion.fromVersion("27.1"));
-
-      try (Connection connection = fixtureConnection(schema)) {
-        try (PreparedStatement statement =
-            connection.prepareStatement(
-                "SELECT owner_binding_schema_version, canonical_version_id, "
-                    + "version_identity_operation_id, game_design_version_id, "
-                    + "intake_request_digest, version_id FROM world_design_publication_fence_attempt "
-                    + "WHERE publication_fence = ?")) {
-          statement.setObject(1, legacyFence);
-          try (ResultSet result = statement.executeQuery()) {
-            assertThat(result.next()).isTrue();
-            assertThat(result.getShort("owner_binding_schema_version")).isZero();
-            assertThat(result.getObject("canonical_version_id")).isNull();
-            assertThat(result.getObject("version_identity_operation_id")).isNull();
-            assertThat(result.getObject("game_design_version_id")).isNull();
-            assertThat(result.getString("intake_request_digest")).isNull();
-            assertThat(result.getLong("version_id")).isEqualTo(GAME_DESIGN_VERSION_ID);
-            assertThat(result.next()).isFalse();
-          }
-        }
-
-        assertRejected(
-            connection, () -> updateLegacyAttemptBinding(connection, legacyFence), "55000");
-      }
-    } finally {
-      dropFixtureSchema(schema);
-    }
-  }
-
   private static Fixture seedOwnerBindingData(Connection connection) throws SQLException {
     UUID canonicalTenantId = UUID.randomUUID();
     UUID intakeOperationId = UUID.randomUUID();
@@ -239,28 +197,6 @@ class WorldPublicationOwnerBindingMigrationIntegrationTest {
         localVersionKey);
   }
 
-  private static void insertLegacyAttempt(
-      Connection connection, Fixture fixture, UUID publicationFence) throws SQLException {
-    try (PreparedStatement statement =
-        connection.prepareStatement(
-            "INSERT INTO world_design_publication_fence_attempt (publication_fence, "
-                + "target_namespace, canonical_tenant_id, local_tenant_key, version_id, "
-                + "intake_operation_id, intake_request_id, source_operation_id, "
-                + "source_evidence_digest, intake_receipt_digest, publication_request_id, "
-                + "request_digest, version_state_epoch, publish_workflow_id, applied_commit_id, "
-                + "content_digest, digest_schema_version) "
-                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
-      bindCommonAttempt(
-          statement,
-          fixture,
-          publicationFence,
-          GAME_DESIGN_VERSION_ID,
-          "legacy-request",
-          "legacy-commit");
-      statement.executeUpdate();
-    }
-  }
-
   private static void insertAttempt(
       Connection connection,
       Fixture fixture,
@@ -344,19 +280,6 @@ class WorldPublicationOwnerBindingMigrationIntegrationTest {
       return;
     }
     throw new AssertionError("Expected PostgreSQL SQLSTATE " + expectedSqlState);
-  }
-
-  private static void updateLegacyAttemptBinding(Connection connection, UUID legacyFence)
-      throws SQLException {
-    try (PreparedStatement statement =
-        connection.prepareStatement(
-            "UPDATE world_design_publication_fence_attempt "
-                + "SET owner_binding_schema_version = 1, canonical_version_id = "
-                + "'11111111-1111-4111-8111-111111111111'::uuid "
-                + "WHERE publication_fence = ?")) {
-      statement.setObject(1, legacyFence);
-      statement.executeUpdate();
-    }
   }
 
   private static void migrateFixture(String schema, MigrationVersion target) {

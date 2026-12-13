@@ -114,8 +114,8 @@ public final class CanonicalGameplayOriginalNewCandidateRedisOwner {
       assignment =
           tenantTags.assignmentForTransition(source.evidence().transition().transitionId());
       requireAssignment(assignment, candidate);
-    } catch (RuntimeException unavailable) {
-      throw unavailable();
+    } catch (RuntimeException failure) {
+      throw unavailable(failure);
     }
     Keys keys = keys(assignment, candidate);
 
@@ -159,7 +159,7 @@ public final class CanonicalGameplayOriginalNewCandidateRedisOwner {
     try {
       connection = redisClient.connect(ByteArrayCodec.INSTANCE);
     } catch (RuntimeException failure) {
-      throw unavailable();
+      throw unavailable(failure);
     }
     try {
       RedisAsyncCommands<byte[], byte[]> commands = requireCommands(connection);
@@ -169,7 +169,7 @@ public final class CanonicalGameplayOriginalNewCandidateRedisOwner {
       return new PreparedCreate(connection, commands, loadedSha);
     } catch (RuntimeException failure) {
       connection.close();
-      throw unavailable();
+      throw unavailable(failure);
     }
   }
 
@@ -232,8 +232,8 @@ public final class CanonicalGameplayOriginalNewCandidateRedisOwner {
           || !persistentMember(commands, tenantKey, sessionMember)) {
         throw unavailable();
       }
-    } catch (RuntimeException unavailable) {
-      throw unavailable();
+    } catch (RuntimeException failure) {
+      throw unavailable(failure);
     }
     return new PhysicalReadback(candidate, assignment, keys, candidateBytes, characterBytes);
   }
@@ -271,7 +271,7 @@ public final class CanonicalGameplayOriginalNewCandidateRedisOwner {
       }
       return descriptor;
     } catch (RuntimeException failure) {
-      throw unavailable();
+      throw unavailable(failure);
     }
   }
 
@@ -287,7 +287,7 @@ public final class CanonicalGameplayOriginalNewCandidateRedisOwner {
       }
       return bytes;
     } catch (IOException | RuntimeException failure) {
-      throw unavailable();
+      throw unavailable(failure);
     }
   }
 
@@ -355,9 +355,9 @@ public final class CanonicalGameplayOriginalNewCandidateRedisOwner {
       return result;
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
-      throw unavailable();
+      throw unavailable(interrupted);
     } catch (ExecutionException | TimeoutException failure) {
-      throw unavailable();
+      throw unavailable(failure);
     }
   }
 
@@ -393,7 +393,15 @@ public final class CanonicalGameplayOriginalNewCandidateRedisOwner {
   }
 
   private static IllegalStateException unavailable() {
-    return new IllegalStateException("Original NEW candidate install/readback is unavailable");
+    return unavailable(null);
+  }
+
+  /**
+   * Keeps the driver or SQL failure as the cause so a refused install/readback can be diagnosed.
+   */
+  private static IllegalStateException unavailable(Throwable cause) {
+    return new IllegalStateException(
+        "Original NEW candidate install/readback is unavailable", cause);
   }
 
   private record PreparedCreate(

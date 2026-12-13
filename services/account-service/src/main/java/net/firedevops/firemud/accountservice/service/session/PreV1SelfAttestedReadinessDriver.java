@@ -118,20 +118,23 @@ public final class PreV1SelfAttestedReadinessDriver {
       return false;
     }
     var entries = plan.entries();
-    if (entries.stream().allMatch(entry -> entry.state() == ProbeState.PLANNED)) {
+    boolean ownsCurrentClaim = claimed != null && claimed.rotationOperationId().equals(operationId);
+    boolean hasUnissued = entries.stream().anyMatch(entry -> entry.state() == ProbeState.PLANNED);
+    boolean allUnissued = entries.stream().allMatch(entry -> entry.state() == ProbeState.PLANNED);
+    // Resume a partially issued plan only with the same one-shot claim held by this driver.
+    if (hasUnissued && (ownsCurrentClaim || allUnissued)) {
       var current = plan;
-      if (claimed == null || !claimed.rotationOperationId().equals(operationId)) {
+      if (!ownsCurrentClaim) {
         claimed =
-            transaction.execute(
-                status ->
-                    readinessRepository.claimSingleDelivery(
-                        binding,
-                        trust,
-                        current,
-                        readiness,
-                        new AccountJwtReadinessTrustBinding.PeerIdentity(
-                            readiness.expectedPeerUri(), readiness.peerSpkiSha256Pins().get(0)),
-                        Instant.ofEpochSecond(clock.instant().getEpochSecond())));
+            transaction.execute(status ->
+                readinessRepository.claimSingleDelivery(
+                    binding,
+                    trust,
+                    current,
+                    readiness,
+                    new AccountJwtReadinessTrustBinding.PeerIdentity(
+                        readiness.expectedPeerUri(), readiness.peerSpkiSha256Pins().get(0)),
+                    Instant.ofEpochSecond(clock.instant().getEpochSecond())));
       }
       entries =
           probes.issueCurrentPlan(binding, trust, operationId, claimed, (metadata, jwt) -> {});

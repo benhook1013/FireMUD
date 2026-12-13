@@ -108,9 +108,12 @@ if not isinstance(preview_jobs, dict) or not preview_jobs:
     raise AssertionError("preview.yml must define source jobs")
 if not isinstance(trusted_jobs, dict) or not trusted_jobs:
     raise AssertionError("hosted-identity-request.yml must define trusted jobs")
-if set(preview_triggers) != {"pull_request_target", "repository_dispatch"}:
+# pull_request runs PR-authored YAML; the reviewed workflow requests read-only
+# permissions (checked below), and trusted work happens only in default-branch
+# workflow_run and repository_dispatch consumers that treat PR artifacts as untrusted.
+if set(preview_triggers) != {"pull_request", "repository_dispatch"}:
     raise AssertionError(
-        "preview.yml must use only default-branch-owned pull_request_target and repository_dispatch triggers"
+        "preview.yml must use only pull_request and typed repository_dispatch triggers"
     )
 if preview_triggers["repository_dispatch"] != {"types": ["preview-deploy", "preview-destroy"]}:
     raise AssertionError("preview.yml must accept only typed preview deploy/destroy dispatches")
@@ -255,12 +258,10 @@ for path, job_names in protected_jobs.items():
                 f"{path.name}:{job_name} still consumes the legacy shared preview kubeconfig secret"
             )
 
-# The source workflow definition must not be selectable from a PR branch.
-# Typed repository dispatch and pull_request_target execute the default-branch
-# workflow; the source job may still check out an exact PR merge only on an
-# unprivileged GitHub-hosted runner.
+# Typed repository dispatch executes the default-branch workflow. The source
+# job may check out an exact PR merge only on an unprivileged GitHub-hosted runner.
 preview_source = preview_path.read_text(encoding="utf-8")
-if "workflow_dispatch" in preview_source or "on:\n  pull_request:" in preview_source:
+if "workflow_dispatch" in preview_source:
     raise AssertionError("preview.yml retains a branch-selectable source trigger")
 if '"$EVENT_NAME" == repository_dispatch && "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH"' not in preview_source:
     raise AssertionError("preview.yml dispatch lacks a default-branch ref guard")
@@ -298,6 +299,9 @@ def check_preview_source_permissions(job_name: str, job: dict[str, Any]) -> None
                 "preview-runtime-base-refresh must have exactly contents:write and pull-requests:read"
             )
         return
+    # An omitted block at both levels inherits the repository default token.
+    if job_permissions is None and preview.get("permissions") is None:
+        raise AssertionError(f"preview source job {job_name} has no explicit permissions")
     job_permissions_list = permissions(job_permissions)
     if any(permission.endswith(": write") for permission in job_permissions_list):
         raise AssertionError(
@@ -391,11 +395,19 @@ else:
 # The plan's local actions and scripts must come from the default branch; the
 # render's PR checkout is exact, unprivileged, and bound to the planned merge.
 plan_checkouts = checkouts(preview_jobs["preview-plan"])
-if len(plan_checkouts) != 1 or plan_checkouts[0].get("with", {}).get("ref") != "${{ github.event.repository.default_branch }}":
+if len(plan_checkouts) != 1 or plan_checkouts[0].get("with", {}).get("ref") != "${{ github.event.repository.default_branch }}" or \
+        plan_checkouts[0].get("with", {}).get("path", ".") not in (".", ""):
     raise AssertionError("preview plan must check out the trusted default branch")
 render_checkouts = checkouts(preview_jobs["preview-render"])
-if len(render_checkouts) != 1 or render_checkouts[0].get("with", {}).get("ref") != "refs/pull/${{ needs.preview-plan.outputs.pr_number }}/merge":
-    raise AssertionError("preview render must check out the exact PR merge ref")
+if [checkout.get("with", {}).get("ref") for checkout in render_checkouts] != [
+    "${{ github.event.repository.default_branch }}",
+    "refs/pull/${{ needs.preview-plan.outputs.pr_number }}/merge",
+] or render_checkouts[1].get("with", {}).get("path") != "candidate" or \
+        render_checkouts[0].get("with", {}).get("path", ".") not in (".", ""):
+    raise AssertionError("preview render must run default-branch tools against the exact PR merge as data")
+for checkout in (plan_checkouts[0], *render_checkouts):
+    if checkout.get("with", {}).get("repository", "${{ github.repository }}") != "${{ github.repository }}":
+        raise AssertionError("preview checkouts must stay in the current repository")
 for job_name, job in preview_jobs.items():
     for checkout in checkouts(job):
         if checkout.get("with", {}).get("persist-credentials") is not False:
@@ -405,12 +417,13 @@ trusted_target = next(
     if isinstance(step, dict) and step.get("id") == "target"
 )["run"]
 for required in (
-    "[[ \"$SOURCE_EVENT\" == pull_request_target || \"$SOURCE_EVENT\" == repository_dispatch ]]",
+    "[[ \"$SOURCE_EVENT\" == pull_request || \"$SOURCE_EVENT\" == repository_dispatch ]]",
     "require_source_field path '.github/workflows/preview.yml'",
     'require_source_field head "$WORKFLOW_RUN_HEAD_SHA"',
     'require_source_field head-branch "$DEFAULT_BRANCH"',
     "Ignoring source run without exactly one canonical preview artifact.",
-    '"$SOURCE_EVENT" == pull_request_target && "$ARTIFACT_KIND" != render',
+    '"$SOURCE_EVENT" == pull_request && "$ARTIFACT_KIND" != render',
+    "Ignoring artifact not bound to the source run pull request and head.",
     '[[ "$current_head_sha" == "$EXPECTED_HEAD_SHA" ]]',
 ):
     if required not in trusted_target:
@@ -567,3 +580,6 @@ with tempfile.TemporaryDirectory() as temporary:
 
 print("preview runner isolation contract checks passed")
 PY
+
+# The privileged observer reads only live API state; exercise its behaviour.
+node --test "$ROOT_DIR/dev-tools/tests/preview-runtime-refresh.test.cjs"

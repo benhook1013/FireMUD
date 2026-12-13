@@ -26,6 +26,8 @@ Evidence-scoped Lua compatibility is accepted target state. Registry coverage, c
 - Human review disposition: Revised
 - Review source: `REDIS-04`
 
+The historical decision below is amended by [ADR 0187](./adr-0187-redis-time-for-late-write-refusal-only.md) only for the pre-write late-refusal guard.
+
 ## Context
 
 Redis Lua scripts can observe stored values written by older deployments while being invoked by callers from a rolling set of application versions. Treating compatibility as an arbitrary permanent current-and-previous-version rule can retain obsolete behavior without proving that those versions actually coexist. Treating every script change as compatible can instead reinterpret stored data or partially mutate state before discovering an unsupported shape.
@@ -77,7 +79,7 @@ Rejected because syntactic acceptance does not prove equivalent fencing, idempot
 
 Maintain a registry for every coordination Lua script that records its immutable identity or upgrade relationship, mutation class, declared keys and arguments, explicit outcome set, supported caller versions, supported stored payload versions, versionless legacy rule when any, compatibility mode, and smallest required reset scope when coexistence is impossible.
 
-Proof must cover determinism; absence of time and randomness dependencies; every mutation-class outcome and its mutation/no-mutation meaning; validation before mutation; unknown-version non-mutating failure; proven and rejected versionless legacy payloads; every evidenced caller/payload coexistence combination; rolling upgrade and rollback; immutable old/new script selection where used; semantic fencing and idempotency preservation; incompatible coexistence detection; and the fenced smallest-scope reset and reconciliation path.
+Proof must cover determinism; absence of randomness and time dependencies outside the [ADR 0187](./adr-0187-redis-time-for-late-write-refusal-only.md) exception; for scripts using that exception, proof that `TIME` only refuses a late write before mutation and does not change the declared values on success; every mutation-class outcome and its mutation/no-mutation meaning; validation before mutation; unknown-version non-mutating failure; proven and rejected versionless legacy payloads; every evidenced caller/payload coexistence combination; rolling upgrade and rollback; immutable old/new script selection where used; semantic fencing and idempotency preservation; incompatible coexistence detection; and the fenced smallest-scope reset and reconciliation path.
 
 The current registry coverage, mutation-outcome standardization, caller and stored-version coexistence evidence, versionless legacy proof, reset-sensitivity declarations, and focused compatibility proof are incomplete and are not claimed by this decision.
 

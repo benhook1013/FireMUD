@@ -48,6 +48,7 @@ import net.firedevops.firemud.gamesession.command.text.GameplayWorldCatalog.Worl
 import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionOwnerProof.Outcome;
 import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionRequest.OriginKind;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
+import net.firedevops.firemud.gamesession.repository.PinnedRedisClient;
 import net.firedevops.firemud.gamesession.service.CanonicalPlayerRouteReadService;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.AfterAll;
@@ -198,11 +199,10 @@ class DirectTextWorldMenuRedisStoreIntegrationTest {
     var fixture = fixture(Clock.systemUTC());
     var reads = new AtomicInteger();
     var catalog =
-        GameplayWorldCatalog.forWorldSupplier(
-            () -> {
-              reads.incrementAndGet();
-              return List.of(world(fixture.targets().get(1)), world(fixture.targets().get(0)));
-            });
+        GameplayWorldCatalog.forWorldSupplier(() -> {
+          reads.incrementAndGet();
+          return List.of(world(fixture.targets().get(1)), world(fixture.targets().get(0)));
+        });
     var selection = new DirectTextWorldSelectionService(catalog, fixture.routes(), fixture.clock());
     var store = store(selection, fixture.clock());
     var transport = observation();
@@ -489,13 +489,12 @@ class DirectTextWorldMenuRedisStoreIntegrationTest {
                     return List.of(mismatched);
                   }
                 }));
-    assertThatThrownBy(
-            () ->
-                new DirectTextWorldMenuRedisStore(
-                    selection,
-                    fixture.clock(),
-                    () -> writer.connect(ByteArrayCodec.INSTANCE),
-                    badCatalog))
+    assertThatThrownBy(() ->
+            new DirectTextWorldMenuRedisStore(
+                selection,
+                fixture.clock(),
+                () -> writer.connect(ByteArrayCodec.INSTANCE),
+                badCatalog))
         .isInstanceOf(IllegalStateException.class);
     assertThat(admin.get(key(transport))).isNull();
   }
@@ -642,7 +641,7 @@ class DirectTextWorldMenuRedisStoreIntegrationTest {
   private static RedisClient client(String principal, String password) {
     var uri = RedisURI.builder().withHost(REDIS.getHost()).withPort(REDIS.getMappedPort(6379));
     if (principal != null) uri.withAuthentication(principal, password);
-    var client = RedisClient.create(uri.build());
+    var client = PinnedRedisClient.create(uri.build());
     client.setOptions(ClientOptions.builder().autoReconnect(false).build());
     return client;
   }

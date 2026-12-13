@@ -1,4 +1,5 @@
-import com.github.gradle.node.npm.task.NpxTask
+import com.github.gradle.node.npm.task.NpmTask
+import com.github.gradle.node.task.NodeTask
 import com.github.spotbugs.snom.SpotBugsTask
 import org.gradle.api.tasks.SourceSetContainer
 import org.gradle.api.plugins.quality.Checkstyle
@@ -17,11 +18,14 @@ import org.springframework.boot.gradle.tasks.run.BootRun
 import org.gradle.testing.jacoco.tasks.JacocoReport
 
 buildscript {
+    repositories {
+        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
+    }
     dependencies {
         // The Flyway Gradle plugin resolves database support from the buildscript classpath,
         // not from each service's runtime dependencies.
-        classpath("org.flywaydb:flyway-database-postgresql:13.12.0")
-        classpath("org.postgresql:postgresql:42.7.14")
+        classpath("org.flywaydb:flyway-database-postgresql:13.13.0")
+        classpath("org.postgresql:postgresql:42.7.15")
     }
 }
 
@@ -31,9 +35,9 @@ plugins {
     alias(libs.plugins.protobuf) apply false
     alias(libs.plugins.spring.boot) apply false
     alias(libs.plugins.flyway) apply false
-    id("com.diffplug.spotless") version "8.10.4"
+    id("com.diffplug.spotless") version "8.12.0"
     id("checkstyle")
-    id("com.github.spotbugs") version "6.5.13"
+    id("com.github.spotbugs") version "6.5.15"
     jacoco
 }
 
@@ -106,7 +110,7 @@ if (slowServiceCiPartitionModule != null) {
     }
 }
 
-val checkstyleToolVersion = "14.4.0"
+val checkstyleToolVersion = "14.5.0"
 val spotbugsToolVersion = "4.10.5"
 val platformSettingsMetadataFiles = listOf(
     file("services/game-session-service/src/main/resources/META-INF/additional-spring-configuration-metadata.json"),
@@ -119,6 +123,7 @@ val checkedInPlatformSettingsReference = file("design/architecture/generated/pla
 
 allprojects {
     repositories {
+        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
         mavenCentral()
     }
 }
@@ -328,7 +333,8 @@ subprojects {
 
     spotless {
         java {
-            googleJavaFormat()
+            // Keep formatter upgrades limited to layout; do not rewrite Java syntax.
+            googleJavaFormat(libs.findVersion("google-java-format").get().requiredVersion).cleanup(false)
             targetExclude("build/generated/**", "build/generated-src/**")
         }
     }
@@ -491,23 +497,29 @@ subprojects {
     }
 }
 
-tasks.register<NpxTask>("lintMarkdown") {
-    dependsOn(tasks.npmInstall)
-    command.set("markdownlint-cli2")
-    args.set(listOf(
-        "--config", "config/markdownlint/.markdownlint-cli2.jsonc",
-        "**/*.md"
-    ))
+// Reuse the checked-in npm authority instead of resolving a separate npx tool version.
+val openApiToolingDir = layout.projectDirectory.dir("config/openapi")
+val installMarkdownLint = tasks.register<NpmTask>("installMarkdownLint") {
+    workingDir.set(openApiToolingDir.asFile)
+    npmCommand.set(listOf("ci", "--include=dev", "--ignore-scripts", "--no-audit", "--no-fund"))
 }
 
-tasks.register<NpxTask>("lintMarkdownFix") {
-    dependsOn(tasks.npmInstall)
-    command.set("markdownlint-cli2")
-    args.set(listOf(
-        "--config", "config/markdownlint/.markdownlint-cli2.jsonc",
-        "--fix",
-        "**/*.md"
-    ))
+// Execute the installed package's declared bin directly, with no registry fallback.
+val markdownLintScript = openApiToolingDir.file("node_modules/markdownlint-cli2/markdownlint-cli2-bin.mjs")
+val markdownLintConfigArgs = listOf("--config", "config/markdownlint/.markdownlint-cli2.jsonc")
+
+tasks.register<NodeTask>("lintMarkdown") {
+    dependsOn(installMarkdownLint)
+    workingDir.set(layout.projectDirectory)
+    script.set(markdownLintScript)
+    args.set(markdownLintConfigArgs + "**/*.md")
+}
+
+tasks.register<NodeTask>("lintMarkdownFix") {
+    dependsOn(installMarkdownLint)
+    workingDir.set(layout.projectDirectory)
+    script.set(markdownLintScript)
+    args.set(markdownLintConfigArgs + listOf("--fix", "**/*.md"))
 }
 
 tasks.register<Exec>("linkCheck") {

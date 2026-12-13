@@ -11,7 +11,7 @@ This document is a short orientation note for the default architectural assumpti
 
 ## Technical Defaults
 
-- Backend: Java 21+, Spring Boot, gRPC, PostgreSQL, Redis.
+- Backend: Java 25, Spring Boot, gRPC, PostgreSQL, Redis.
 - Frontend: React and TypeScript.
 - Deployment: Docker and Kubernetes.
 - Internal service-to-service communication: gRPC secured with mTLS.

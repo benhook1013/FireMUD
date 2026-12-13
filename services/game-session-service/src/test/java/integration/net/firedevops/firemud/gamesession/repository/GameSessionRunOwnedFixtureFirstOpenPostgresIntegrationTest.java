@@ -85,10 +85,9 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
     IntakeReceipt receipt =
         Objects.requireNonNull(
             f.transactions.execute(status -> f.sources.register(fixtureOperationId, source)));
-    f.transactions.executeWithoutResult(
-        status ->
-            f.tenantAssociations.associateFresh(
-                associationOperationId(source), NAMESPACE, receipt, evidence.creationEvidence()));
+    f.transactions.executeWithoutResult(status ->
+        f.tenantAssociations.associateFresh(
+            associationOperationId(source), NAMESPACE, receipt, evidence.creationEvidence()));
     FixtureCanonicalInstanceLaunch launch =
         f.instanceLaunches.createVerifiedFixtureStartingLaunch(evidence);
     var catalog = launch.catalog().snapshot();
@@ -162,10 +161,9 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
     assertThat(intentReplay.holdRequest().canonicalRequestBytes())
         .isEqualTo(intent.holdRequest().canonicalRequestBytes());
     assertThat(intentReplay.sourceBinding()).isEqualTo(intent.sourceBinding());
-    assertThatThrownBy(
-            () ->
-                f.transactions.execute(
-                    status -> f.intents.reserveHumanStarting(holdRequest, lifecycleRequest)))
+    assertThatThrownBy(() ->
+            f.transactions.execute(
+                status -> f.intents.reserveHumanStarting(holdRequest, lifecycleRequest)))
         .isInstanceOf(IllegalStateException.class);
 
     var hold =
@@ -195,15 +193,13 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
         .containsEntry("status", "PENDING");
 
     // A raw STARTING -> RUNNING update without the retained fixture completion is refused.
-    assertThatThrownBy(
-            () ->
-                f.transactions.executeWithoutResult(
-                    status ->
-                        f.dsl.execute(
-                            "UPDATE game_instances SET status = 'RUNNING', "
-                                + "row_version = row_version + 1 WHERE tenant_id = ? AND id = ?",
-                            association.gameSessionTenantId(),
-                            launch.gameInstanceId())))
+    assertThatThrownBy(() ->
+            f.transactions.executeWithoutResult(status ->
+                f.dsl.execute(
+                    "UPDATE game_instances SET status = 'RUNNING', "
+                        + "row_version = row_version + 1 WHERE tenant_id = ? AND id = ?",
+                    association.gameSessionTenantId(),
+                    launch.gameInstanceId())))
         .hasStackTraceContaining("requires its exact retained runtime completion");
     assertThat(runtimeStatus(f, association.gameSessionTenantId(), launch.gameInstanceId()))
         .isEqualTo("STARTING");

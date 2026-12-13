@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pre-v1 Compose entrypoint for Account (ADR 0185 gate waiver). Runs as root only long enough to
+# Pre-v1 Compose-only smoke entrypoint for Account (not production qualification). Runs as root only long enough to
 # install the stand-in protected bindings with the ownership Account's protected readers require,
 # then drops to the firemud user for the ordinary service start. Owed before v1: real protected
 # mounts delivered by the cluster.
