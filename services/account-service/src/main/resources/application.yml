@@ -116,6 +116,8 @@ firemud:
         - account.v1.AccountService/IssueDirectTextConnectScope
         - account.v1.AccountService/JoinPublicProductionMembership
         - account.v1.AccountService/CommitTenantCapacityAdmission
+        - account.v1.AccountService/ReadTenantCapacityAdmissionOutcome
+        - account.v1.AccountService/ReadTenantCapacityAdmissionReservation
         - account.v1.AccountPlayerAdmissionEntitlementReadService/ReadPlayerAdmissionEntitlement
         - account.v1.AccountGameplayAdmissionLeaseService/AbortNeverAdmittedGameplayAdmissionLease
         - account.v1.AccountGameplayAdmissionLeaseService/AcquireGameplayAdmissionLease

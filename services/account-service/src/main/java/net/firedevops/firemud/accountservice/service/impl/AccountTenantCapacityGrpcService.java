@@ -1,6 +1,7 @@
 package net.firedevops.firemud.accountservice.service.impl;
 
 import io.grpc.Server;
+import io.grpc.ServerInterceptor;
 import io.grpc.ServerInterceptors;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
@@ -32,6 +33,10 @@ public final class AccountTenantCapacityGrpcService
   public AccountTenantCapacityGrpcService(AccountTenantCapacityOwner owner, String namespace) {
     this.owner = Objects.requireNonNull(owner);
     guard = new AccountTenantCapacityWorkloadGuard(namespace);
+  }
+
+  ServerInterceptor workloadInterceptor() {
+    return guard;
   }
 
   public Server createUnregisteredServer(

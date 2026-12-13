@@ -3,6 +3,7 @@ package net.firedevops.firemud.accountservice.service.impl;
 import com.google.protobuf.Any;
 import io.grpc.Server;
 import io.grpc.ServerInterceptors;
+import io.grpc.ServerServiceDefinition;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.TlsServerCredentials;
@@ -27,8 +28,8 @@ import net.firedevops.firemud.shared.v1.ErrorDetail;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
- * Unregistered Account owner receiver. No component annotation, capacity commit, World hold or
- * gameplay admission.
+ * Account entitlement owner receiver. Managed and standalone composition must use the protected
+ * binding; this read does not commit capacity, acquire a World hold or admit gameplay.
  */
 public final class AccountPlayerAdmissionEntitlementGrpcService
     extends AccountPlayerAdmissionEntitlementReadServiceGrpc
@@ -42,6 +43,11 @@ public final class AccountPlayerAdmissionEntitlementGrpcService
     this.owner = Objects.requireNonNull(owner);
     this.guard = new AccountPlayerAdmissionEntitlementWorkloadGuard(namespace);
     this.namespace = namespace;
+  }
+
+  /** Binds the only entitlement RPC with this receiver's own workload assertion producer. */
+  public ServerServiceDefinition bindProtectedService() {
+    return ServerInterceptors.interceptForward(this, guard);
   }
 
   /**
@@ -58,7 +64,7 @@ public final class AccountPlayerAdmissionEntitlementGrpcService
             TlsServerCredentials.ClientAuth.REQUIRE,
             GrpcRequestBytePolicy.ordinary(),
             RuntimePlayerAdmissionEntitlementGrpcCodec.MAX_REQUEST_WIRE_BYTES);
-    factory.addService(ServerInterceptors.interceptForward(this, guard));
+    factory.addService(bindProtectedService());
     return factory.createServer();
   }
 
