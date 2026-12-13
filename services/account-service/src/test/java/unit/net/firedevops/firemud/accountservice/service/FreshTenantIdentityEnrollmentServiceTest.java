@@ -8,6 +8,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import net.firedevops.firemud.accountservice.client.GameDesignFreshTenantIdentityClient;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository.AuthorityScope;
@@ -102,8 +103,7 @@ class FreshTenantIdentityEnrollmentServiceTest {
     TransactionTemplate transaction = mock(TransactionTemplate.class);
     net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence evidence =
         evidence(REQUEST_ID, REQUEST_DIGEST);
-    java.util.concurrent.atomic.AtomicBoolean transactionActive =
-        new java.util.concurrent.atomic.AtomicBoolean();
+    AtomicBoolean transactionActive = new AtomicBoolean();
     when(client.resolveCreation(REQUEST_ID, REQUEST_DIGEST)).thenReturn(evidence);
     when(associations.importVerified(evidence))
         .thenAnswer(invocation -> {
