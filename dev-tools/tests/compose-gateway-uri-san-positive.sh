@@ -17,9 +17,16 @@ fixture_root="$FIREMUD_SMOKE_OWNERSHIP_DIR/$project_key.grpc-mtls"
 
 bash "$ROOT_DIR/dev-tools/certs/ensure-dev-certs.sh" --compose-mtls "$fixture_root"
 gateway="$fixture_root/workloads/gateway/client.crt"
+tcp_proxy="$fixture_root/workloads/tcp-proxy-service/client.crt"
+authority="$fixture_root/authority/ca.crt"
 # The ordinary generated certificate has unrelated DNS SANs. Checking its
 # service identity must not strip those aliases or rewrite the retained leaf.
-openssl verify -CAfile "$fixture_root/authority/ca.crt" -verify_hostname gateway "$gateway" >/dev/null
-before="$(sha256sum "$gateway")"
+openssl verify -CAfile "$authority" -purpose sslserver -verify_hostname gateway "$gateway" >/dev/null
+openssl verify -CAfile "$authority" -purpose sslclient "$tcp_proxy" >/dev/null
+for ca in "$fixture_root"/workloads/*/ca.crt; do
+  cmp -s "$authority" "$ca"
+done
+before="$(sha256sum "$gateway" "$tcp_proxy")"
 bash "$ROOT_DIR/dev-tools/certs/ensure-dev-certs.sh" --compose-mtls "$fixture_root"
-[[ "$(sha256sum "$gateway")" == "$before" ]]
+bash "$ROOT_DIR/dev-tools/certs/ensure-dev-certs.sh" --compose-mtls "$fixture_root" reuse-only
+[[ "$(sha256sum "$gateway" "$tcp_proxy")" == "$before" ]]
