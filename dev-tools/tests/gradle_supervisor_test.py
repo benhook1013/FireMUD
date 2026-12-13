@@ -546,9 +546,29 @@ set -e
         checkout = wrapper.parents[2]
         helper = checkout / "dev-tools/smoke/run-owned-compose.sh"
         helper.parent.mkdir()
-        shutil.copy(ROOT / "dev-tools/smoke/run-owned-compose.sh", helper)
+        # This fixture exercises exact ownership, locking, and teardown. The
+        # mocked deployment leaves deterministic stand-ins for TLS and signer
+        # material, which are independently covered by the smoke fixture tests.
+        helper.write_text((ROOT / "dev-tools/smoke/run-owned-compose.sh").read_text() + """
+ensure_run_owned_initial_admission_capability() {
+  [[ "$2" == reuse-only &&
+     "$1" == "$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls" &&
+     -f "$1/mock-retained-capability" ]]
+}
+""")
+        (helper.parent / "pre-v1-signer-fixtures.sh").write_text("""
+reuse_pre_v1_signer_fixtures() {
+  [[ "$1" == "$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls" &&
+     -f "$1/mock-retained-signer" ]]
+}
+""")
         for name, claim in (("verify-fresh-bootstrap.sh", "claim_run_owned_compose_project"),
                             ("verify-restart-state.sh", "require_run_owned_compose_project")):
+            material = """
+cert_root="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls"
+mkdir -- "$cert_root"
+touch "$cert_root/mock-retained-capability" "$cert_root/mock-retained-signer"
+""" if name == "verify-fresh-bootstrap.sh" else ""
             (checkout / "dev-tools" / name).write_text(f"""#!/usr/bin/env bash
 set -euo pipefail
 ROOT_DIR='{checkout}'
@@ -557,6 +577,7 @@ initialize_run_owned_compose_proof "$@"
 COMPOSE_FILES=(-f docker/docker-compose.yml -f docker/docker-compose.override.yml -f docker/docker-compose.grpc-mtls.override.yml)
 install_run_owned_compose_proof_traps
 {claim}
+{material}
 FIREMUD_SMOKE_PROOF_CLAIMED=true
 docker compose "${{COMPOSE_FILES[@]}}" up -d
 set +e

@@ -111,7 +111,7 @@ class SignerPreflightTest(unittest.TestCase):
                             python3() { echo "unexpected fixture processing" >&2; return 99; }
                             "${3}_pre_v1_signer_fixtures" "$4"
                         ''', "fixture", str(SMOKE / "pre-v1-signer-fixtures.sh"), owned, operation, str(cert_root)],
-                        capture_output=True, text=True,
+                        check=False, capture_output=True, text=True,
                     )
                     self.assertEqual(result.returncode, 1, result.stderr)
                     self.assertIn("start a fresh claimed run", result.stderr)
