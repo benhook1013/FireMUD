@@ -1215,6 +1215,17 @@ class CanonicalInitialAdmissionRepositoryIntegrationTest {
         String v1011Guard = launchGuardProjection(predecessor, true);
         migration(predecessor, null).migrate();
         migration(predecessor, null).validate();
+        assertThat(
+                predecessor
+                    .dsl
+                    .fetchSingle(
+                        "SELECT fixture_provenance_digest IS NULL"
+                            + " FROM game_session_canonical_initial_admission_attempt"
+                            + " WHERE target_namespace = ? AND initial_admission_request_id = ?",
+                        NAMESPACE,
+                        request.initialAdmissionRequestId())
+                    .get(0, Boolean.class))
+            .isTrue();
         assertPrivateCatalogColumnsNull(predecessor, prepared.catalog().creationRequestId());
         assertV1013RetentionLaunchForeignKey(predecessor);
         assertV1040CompletionForeignKeyTriggers(predecessor);

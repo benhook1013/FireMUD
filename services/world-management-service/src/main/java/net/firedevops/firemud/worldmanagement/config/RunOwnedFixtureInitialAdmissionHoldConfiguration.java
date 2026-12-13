@@ -45,7 +45,7 @@ public class RunOwnedFixtureInitialAdmissionHoldConfiguration {
   private static final Metadata.Key<String> AUTHORIZATION =
       Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
 
-  /** Reject caller credentials on the tokenless lifecycle read; the handler still checks mTLS. */
+  /** Reject caller credentials on tokenless lifecycle reads; the handlers still check mTLS. */
   @Bean
   @GlobalServerInterceptor
   ServerInterceptor lifecycleReadWorkloadOnlyInterceptor() {
@@ -53,10 +53,15 @@ public class RunOwnedFixtureInitialAdmissionHoldConfiguration {
       @Override
       public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
           ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
-        if (WorldCanonicalInstanceLifecycleReadServiceGrpc
-                .getReadWorldCanonicalInstanceLifecycleMethod()
-                .getFullMethodName()
-                .equals(call.getMethodDescriptor().getFullMethodName())
+        String method = call.getMethodDescriptor().getFullMethodName();
+        if ((WorldCanonicalInstanceLifecycleReadServiceGrpc
+                    .getReadWorldCanonicalInstanceLifecycleMethod()
+                    .getFullMethodName()
+                    .equals(method)
+                || WorldCanonicalInstanceLifecycleReadServiceGrpc
+                    .getReadRunOwnedFixtureStartRoomMethod()
+                    .getFullMethodName()
+                    .equals(method))
             && headers.containsKey(AUTHORIZATION)) {
           call.close(
               Status.PERMISSION_DENIED.withDescription(
