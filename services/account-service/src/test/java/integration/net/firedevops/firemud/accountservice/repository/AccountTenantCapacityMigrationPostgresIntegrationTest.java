@@ -348,35 +348,30 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
       var retainedReadback =
           transaction.execute(status -> fixtures.read(retained.canonicalTenantId()));
       assertThat(retainedReadback).contains(retained);
-      assertThatThrownBy(
-              () ->
-                  transaction.executeWithoutResult(
-                      status -> {
-                        fixtures.importVerified(retained);
-                        insertFixtureBirth(dsl, retained, retained.creationRequestId());
-                      }))
+      assertThatThrownBy(() ->
+              transaction.executeWithoutResult(status -> {
+                fixtures.importVerified(retained);
+                insertFixtureBirth(dsl, retained, retained.creationRequestId());
+              }))
           .hasRootCauseInstanceOf(SQLException.class);
       assertThat(dsl.fetchCount(DSL.table("account_run_owned_fixture_capacity_birth"))).isZero();
       assertThat(dsl.fetchCount(DSL.table("account_tenant_capacity_usage"))).isZero();
 
       var fresh = source("dev");
-      assertThatThrownBy(
-              () ->
-                  transaction.executeWithoutResult(
-                      status -> {
-                        fixtures.importVerified(fresh);
-                        insertFixtureBirth(dsl, fresh, UUID.randomUUID());
-                      }))
+      assertThatThrownBy(() ->
+              transaction.executeWithoutResult(status -> {
+                fixtures.importVerified(fresh);
+                insertFixtureBirth(dsl, fresh, UUID.randomUUID());
+              }))
           .hasRootCauseInstanceOf(SQLException.class);
       var rolledBack = transaction.execute(status -> fixtures.read(fresh.canonicalTenantId()));
       assertThat(rolledBack).isEmpty();
 
       for (int attempt = 0; attempt < 2; attempt++) {
-        transaction.executeWithoutResult(
-            status -> {
-              fixtures.importVerified(fresh);
-              insertFixtureBirth(dsl, fresh, fresh.creationRequestId());
-            });
+        transaction.executeWithoutResult(status -> {
+          fixtures.importVerified(fresh);
+          insertFixtureBirth(dsl, fresh, fresh.creationRequestId());
+        });
       }
       assertThat(
               dsl.fetch(
@@ -394,10 +389,8 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
                   .map(Record::intoList))
           .containsExactly(List.of("game-session-service", 0L, 0L));
       assertThat(dsl.fetchCount(DSL.table("account_run_owned_fixture_capacity_birth"))).isOne();
-      assertThatThrownBy(
-              () ->
-                  dsl.execute(
-                      "UPDATE account_run_owned_fixture_capacity_birth SET run_id = run_id"))
+      assertThatThrownBy(() ->
+              dsl.execute("UPDATE account_run_owned_fixture_capacity_birth SET run_id = run_id"))
           .hasRootCauseInstanceOf(SQLException.class);
     } finally {
       admin.execute("DROP SCHEMA " + schema + " CASCADE");

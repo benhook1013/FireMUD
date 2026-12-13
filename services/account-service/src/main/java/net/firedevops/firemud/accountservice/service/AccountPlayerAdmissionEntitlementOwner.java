@@ -109,7 +109,8 @@ public final class AccountPlayerAdmissionEntitlementOwner {
     this.memberships = Objects.requireNonNull(memberships);
     this.scopes = Objects.requireNonNull(scopes);
     if ((hosting == null) != (observer == null)) {
-      throw new IllegalArgumentException("Paid hosting sources are composed together or not at all");
+      throw new IllegalArgumentException(
+          "Paid hosting sources are composed together or not at all");
     }
     // Null when checkout receiving is not composed; paid tenants then fail closed.
     this.hosting = hosting;
