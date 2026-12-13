@@ -289,7 +289,7 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
       LoggerFactory.getLogger(CanonicalGameplayRegionTransferMixedInventoryIntegrationTest.class);
 
   @Test
-  void dispatchesOneFreshFenceBeyondTheFirstRetainedPage() throws Exception {
+  void dispatchesTwoFreshFencesBeyondTheFirstRetainedPage() throws Exception {
     int pageSize = CanonicalGameplayRegionOwnerTransferRepository.PAGE_SIZE;
     try (var proof =
         new TransferSqlProof(
@@ -303,7 +303,7 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
       var original = proof.region.installation();
       // Use the normal authorization owner for each candidate while its Account and
       // issuer evidence is fresh; no injected dispatch or synthetic Redis fence.
-      for (int ordinal = 0; ordinal <= pageSize; ordinal++) {
+      for (int ordinal = 0; ordinal < pageSize + 2; ordinal++) {
         leases.renew(original.grant, Duration.ofSeconds(30));
         var selection = proof.newCalibrationSelection();
         var execution = selection.execution();
@@ -330,17 +330,19 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
       var remaining =
           proof.transfers.within(
               transferDeadline(), ignored -> proof.transfers.capture(transferId));
-      assertThat(remaining).hasSize(1);
-      var last = remaining.getFirst();
-      assertThat(last.ordinal()).isEqualTo(pageSize);
-      var before =
-          proof.sql.fetchSingle(
-              "SELECT fence_dispatch_id, fence_readback FROM game_session_region_owner_transfer_item"
-                  + " WHERE transfer_id=? AND target_ordinal=?",
-              transferId,
-              last.ordinal());
-      assertThat(before.get("fence_dispatch_id", UUID.class)).isNull();
-      assertThat(before.get("fence_readback", byte[].class)).isNull();
+      assertThat(remaining)
+          .extracting(item -> item.ordinal())
+          .containsExactly((long) pageSize, (long) pageSize + 1);
+      for (var item : remaining) {
+        var before =
+            proof.sql.fetchSingle(
+                "SELECT fence_dispatch_id, fence_readback FROM game_session_region_owner_transfer_item"
+                    + " WHERE transfer_id=? AND target_ordinal=?",
+                transferId,
+                item.ordinal());
+        assertThat(before.get("fence_dispatch_id", UUID.class)).isNull();
+        assertThat(before.get("fence_readback", byte[].class)).isNull();
+      }
       var firstPage =
           proof.sql.fetch(
               "SELECT fence_dispatch_id, encode(fence_readback,'hex')"
@@ -392,32 +394,37 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
             .hasMessage("Normal region handoff requires complete current transfer evidence");
       }
 
-      var receipt =
-          proof.sql.fetchSingle(
-              "SELECT execution_digest, fence_dispatch_id, fence_apply_issued, fence_readback,"
-                  + " fence_dispatch_incarnation, incarnation_digest"
-                  + " FROM game_session_region_owner_transfer_item WHERE transfer_id=? AND target_ordinal=?",
-              transferId,
-              last.ordinal());
-      assertThat(receipt.get("execution_digest", String.class))
-          .isEqualTo(last.execution().digest());
-      UUID dispatch = receipt.get("fence_dispatch_id", UUID.class);
-      assertThat(dispatch).isNotNull();
-      assertThat(receipt.get("fence_apply_issued", Boolean.class)).isTrue();
-      assertThat(receipt.get("incarnation_digest", String.class))
-          .isNotEmpty()
-          .isEqualTo(receipt.get("fence_dispatch_incarnation", String.class));
-      var physical = proof.capacity(proof.sql).readTransferFence(last, transferDeadline());
-      assertThat(physical.executionDigest()).isEqualTo(last.execution().digest());
-      assertThat(physical.provesDispatchEnded(dispatch)).isTrue();
-      assertThat(receipt.get("fence_readback", byte[].class))
-          .isEqualTo(physical.canonicalReadback());
-      assertThat(proof.physicalExecutionState(last.execution())).isEqualTo("FENCED_INDETERMINATE");
-      var retainedOwner = proof.transfers.readCurrent(transferId, last.ordinal());
-      assertThat(retainedOwner.oldRegionOwnerId()).isEqualTo(proof.prior.ownerInstanceId());
-      assertThat(retainedOwner.oldRegionOwnerFence())
-          .isEqualTo(proof.prior.executorFence().longValueExact());
-      assertThat(retainedOwner.controlState()).isEqualTo("FROZEN");
+      var dispatches = new java.util.HashSet<UUID>();
+      for (var item : remaining) {
+        var receipt =
+            proof.sql.fetchSingle(
+                "SELECT execution_digest, fence_dispatch_id, fence_apply_issued, fence_readback,"
+                    + " fence_dispatch_incarnation, incarnation_digest"
+                    + " FROM game_session_region_owner_transfer_item WHERE transfer_id=? AND target_ordinal=?",
+                transferId,
+                item.ordinal());
+        assertThat(receipt.get("execution_digest", String.class))
+            .isEqualTo(item.execution().digest());
+        UUID dispatch = receipt.get("fence_dispatch_id", UUID.class);
+        assertThat(dispatch).isNotNull();
+        assertThat(dispatches.add(dispatch)).isTrue();
+        assertThat(receipt.get("fence_apply_issued", Boolean.class)).isTrue();
+        assertThat(receipt.get("incarnation_digest", String.class))
+            .isNotEmpty()
+            .isEqualTo(receipt.get("fence_dispatch_incarnation", String.class));
+        var physical = proof.capacity(proof.sql).readTransferFence(item, transferDeadline());
+        assertThat(physical.executionDigest()).isEqualTo(item.execution().digest());
+        assertThat(physical.provesDispatchEnded(dispatch)).isTrue();
+        assertThat(receipt.get("fence_readback", byte[].class))
+            .isEqualTo(physical.canonicalReadback());
+        assertThat(proof.physicalExecutionState(item.execution()))
+            .isEqualTo("FENCED_INDETERMINATE");
+        var retainedOwner = proof.transfers.readCurrent(transferId, item.ordinal());
+        assertThat(retainedOwner.oldRegionOwnerId()).isEqualTo(proof.prior.ownerInstanceId());
+        assertThat(retainedOwner.oldRegionOwnerFence())
+            .isEqualTo(proof.prior.executorFence().longValueExact());
+        assertThat(retainedOwner.controlState()).isEqualTo("FROZEN");
+      }
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
       assertThat(proof.originalImage()).isEqualTo(originalReceipts);
       assertThat(
