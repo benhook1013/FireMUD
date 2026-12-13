@@ -3912,7 +3912,10 @@ class AccountServiceImplTest {
     AuthenticationException exception =
         assertThrows(
             AuthenticationException.class,
-            () -> service.getTenantEntitlementsForRuntime(7L, "req-current-entitlement"));
+            () ->
+                service.getTenantEntitlementsForRuntime(
+                    java.util.UUID.fromString("5b8d4c0e-3a1f-4f6e-9b2d-7c1e0a9f3d21"),
+                    "req-current-entitlement"));
 
     assertEquals("ENTITLEMENT_UNAVAILABLE", exception.getCode());
     verifyNoInteractions(retainedSubscriptionEvidenceRepository);

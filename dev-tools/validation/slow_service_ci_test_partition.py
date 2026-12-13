@@ -22,6 +22,20 @@ ACCOUNT_PLAN_PATH = (
 )
 SERVICES = ("account-service", "game-session-service", "world-management-service")
 PARTITION_COUNTS = {"account-service": 4, "game-session-service": 4, "world-management-service": 2}
+GAME_SESSION_ISOLATED_CLASS = (
+    "net.firedevops.firemud.gamesession.repository."
+    "CanonicalGameplayRegionTransferMixedInventoryIntegrationTest"
+)
+GAME_SESSION_ISOLATED_TASK = "integrationTestIsolated"
+ACCOUNT_ISOLATED_CLASS = (
+    "net.firedevops.firemud.accountservice.repository."
+    "AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest"
+)
+ISOLATED_INTEGRATION_CLASSES = {
+    "account-service": ACCOUNT_ISOLATED_CLASS,
+    "game-session-service": GAME_SESSION_ISOLATED_CLASS,
+}
+
 
 
 def partitions_for(module: str) -> range:
@@ -349,6 +363,8 @@ def write_account_integration_scan_roots(
     history: dict[str, Any],
 ) -> None:
     selected = set(integration_plan["selected_classes"])
+    # Keep the class in its logical partition/coverage manifest, not its ordinary fork scan.
+    selected.discard(ACCOUNT_ISOLATED_CLASS)
     expected = selected.intersection(integration_plan["expected_test_classes"])
     order = account_integration_fork_order(sorted(expected), history)
     scan_root = partition_dir.with_name(partition_dir.name + "-integration-scan")
@@ -453,12 +469,34 @@ def verify_artifact_reports(
     artifact_dir: Path, manifest: dict[str, Any]
 ) -> list[Path]:
     execution_data = []
+    isolated_reports = junit_classes(artifact_dir, GAME_SESSION_ISOLATED_TASK)
+    isolated_exec = artifact_dir / "jacoco" / f"{GAME_SESSION_ISOLATED_TASK}.exec"
+    isolated_class = ISOLATED_INTEGRATION_CLASSES.get(manifest["module"])
+    isolated_selected = isolated_class in manifest["tasks"].get("integrationTest", {}).get(
+        "selected_classes", []
+    )
+    isolated_label = {
+        "game-session-service": "Game Session",
+        "account-service": "Account",
+    }.get(manifest["module"], manifest["module"])
+    if isolated_selected:
+        if isolated_reports != {isolated_class}:
+            raise ValueError(f"{isolated_label} isolated JUnit must report exactly the selected class")
+        if not isolated_exec.is_file() or isolated_exec.stat().st_size == 0:
+            raise ValueError(f"{isolated_label} isolated class is missing JaCoCo execution data")
+        execution_data.append(isolated_exec)
+    elif isolated_reports or isolated_exec.exists():
+        raise ValueError(f"Unexpected isolated {isolated_label} test evidence")
     for task, task_plan in manifest["tasks"].items():
         reported = junit_classes(artifact_dir, task)
         universe = set(task_plan["class_universe"])
         assigned = task_plan["assignments"]
         selected = set(task_plan["selected_classes"])
         expected = set(task_plan["expected_test_classes"]) & selected
+        if task == "integrationTest" and isolated_selected:
+            if isolated_class in reported:
+                raise ValueError(f"{isolated_label} isolated class also ran in ordinary integrationTest")
+            expected.remove(isolated_class)
         missing = expected - reported
         if missing:
             raise ValueError(

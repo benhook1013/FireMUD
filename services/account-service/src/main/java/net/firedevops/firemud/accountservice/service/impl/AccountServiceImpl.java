@@ -1246,9 +1246,9 @@ public class AccountServiceImpl implements AccountService {
     }
   }
 
-  private RuntimeEntitlementsDto readTenantEntitlements(long tenantId, boolean lockSubscription) {
-    // Retained numeric rows cannot supply canonical identity, provider provenance, current-row
-    // selection, or a committed billing checkpoint. Deny before any historical evidence read.
+  private RuntimeEntitlementsDto readTenantEntitlements(UUID tenantId) {
+    // This flat tenant read carries no PLAYER_ADMISSION evidence bundle or caller, scope and
+    // target binding, so it is never gameplay admission authority. Deny before any source read.
     throw new AuthenticationException(
         "ENTITLEMENT_UNAVAILABLE",
         "Canonical tenant entitlement authority is unavailable; retry later");
@@ -1353,10 +1353,9 @@ public class AccountServiceImpl implements AccountService {
   }
 
   @Override
-  @Transactional(readOnly = true)
   @Timed(value = "account.runtime_entitlements")
-  public RuntimeEntitlementsDto getTenantEntitlementsForRuntime(Long tenantId, String requestId) {
-    return readTenantEntitlements(tenantId, false);
+  public RuntimeEntitlementsDto getTenantEntitlementsForRuntime(UUID tenantId, String requestId) {
+    return readTenantEntitlements(Objects.requireNonNull(tenantId, "tenantId"));
   }
 
   private BootstrapContext requireBootstrapContext(String bootstrapToken) {

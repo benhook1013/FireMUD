@@ -308,7 +308,15 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
             var dispatch = repository.fenceDispatch(item, before);
             var physical = owner.fenceForTransfer(item, dispatch, budget.deadline(), requireGrant);
             var after = observe(item, budget);
-            repository.retainFence(item, physical, before, after);
+            try {
+              repository.retainFence(item, physical, before, after);
+            } catch (
+                CanonicalGameplayRegionOwnerTransferRepository.RetainFencePrecommitRefusal
+                    refused) {
+              // The physical receipt exists, but this attempt did not commit it. A fresh owner
+              // attempt must re-read the same durable dispatch and Redis proof before retaining.
+              throw held();
+            }
           }
           // A verification round re-reads every retained marker, including older generations,
           // through bounded restartable pages. It never reinstalls a missing retained fence.
@@ -316,14 +324,28 @@ final class CanonicalGameplayRegionOwnerTransferCoordinator {
           List<CanonicalGameplayRegionOwnerTransferRepository.Item> page =
               repository.page(transfer, cursor);
           for (var item : page) {
-            var before = observe(item, budget);
-            var actual = owner.readTransferFence(item, budget.deadline());
-            var after = observe(item, budget);
-            repository.retainVerification(item, actual, before, after);
+            verifyRetainedFenceItem(item, budget, owner);
           }
           if (!repository.finishVerification(transfer)) throw held();
           return transfer;
         });
+  }
+
+  void verifyRetainedFenceItem(
+      CanonicalGameplayRegionOwnerTransferRepository.Item item,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
+      CanonicalGameplayOriginalNewCapacityExecutionOwner owner) {
+    var before = observe(item, budget);
+    var actual = owner.readTransferFence(item, budget.deadline());
+    CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation after;
+    try {
+      after = observe(item, budget);
+    } catch (CanonicalGameplayProtectedIncarnationReceiver.ObservationWindowExhausted exhausted) {
+      // Only read evidence exists for this item; don't retain it or advance the cursor.
+      // The caller may continue the existing page under a fresh admitted budget.
+      throw held();
+    }
+    repository.retainVerification(item, actual, before, after);
   }
 
   private UUID advanceFrozen(

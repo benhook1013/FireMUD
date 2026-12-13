@@ -2,7 +2,11 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.math.BigInteger;
@@ -130,6 +134,73 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
     // A fixed ticker makes the native cap and a tighter wall cutoff independently observable.
     assertThat(fixture.observe(NOW + 60_000L).expiresAtEpochMillis()).isEqualTo(NOW + 5_000L);
     assertThat(fixture.observe(NOW + 2_300L).expiresAtEpochMillis()).isEqualTo(NOW + 2_300L);
+  }
+
+  @Test
+  void subMillisecondObservationWindowFailsBeforeRequestingAttestation() {
+    var fixture = new Fixture();
+    fixture.onSourceRead =
+        () -> {
+          fixture.controlledTickerMillis.set(4_999L);
+          fixture.controlledTickerNanosOffset = 500_000L;
+        };
+    assertThatThrownBy(() -> fixture.observe(NOW + 5_000L))
+        .isInstanceOf(
+            CanonicalGameplayProtectedIncarnationReceiver.ObservationWindowExhausted.class)
+        .hasMessage("Protected observation time window is invalid");
+    assertThat(fixture.sourceReads).hasValue(1);
+    assertThat(fixture.channelCalls).hasValue(0);
+  }
+
+  @Test
+  void retainedFenceReadWithoutFollowupWindowHoldsWithoutRetainingVerification() {
+    var fixture = new Fixture();
+    var before = fixture.observe(NOW + 5_000L);
+    fixture.onSourceRead =
+        () -> {
+          fixture.controlledTickerMillis.set(4_999L);
+          fixture.controlledTickerNanosOffset = 500_000L;
+        };
+    var exhausted =
+        catchThrowableOfType(
+            () -> fixture.observe(NOW + 5_000L),
+            CanonicalGameplayProtectedIncarnationReceiver.ObservationWindowExhausted.class);
+    assertThat(exhausted).isNotNull();
+    var observations = mock(CanonicalGameplayProtectedIncarnationReceiver.class);
+    var repository = mock(CanonicalGameplayRegionOwnerTransferRepository.class);
+    var owner = mock(CanonicalGameplayOriginalNewCapacityExecutionOwner.class);
+    var budget = mock(CanonicalGameplayOriginalNewCapacityExecutionBudget.class);
+    var deadline =
+        net.firedevops.firemud.gamesession.OperationDeadline.start(fixture.clock, NOW + 5_000L);
+    when(budget.deadline()).thenReturn(deadline);
+    var item = mock(CanonicalGameplayRegionOwnerTransferRepository.Item.class);
+    UUID transfer = fixture.original.transferId();
+    long ordinal = fixture.original.targetOrdinal();
+    when(item.transferId()).thenReturn(transfer);
+    when(item.ordinal()).thenReturn(ordinal);
+    when(repository.readCurrent(transfer, ordinal)).thenReturn(fixture.original);
+    when(observations.observeForRegionOwnerTransfer(transfer, ordinal, budget))
+        .thenReturn(before)
+        .thenThrow(exhausted);
+    var coordinator =
+        new CanonicalGameplayRegionOwnerTransferCoordinator(
+            mock(org.jooq.DSLContext.class), fixture.clock, repository, owner, observations);
+    assertThatThrownBy(() -> coordinator.verifyRetainedFenceItem(item, budget, owner))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Normal region handoff requires complete current transfer evidence");
+    verify(owner).readTransferFence(item, deadline);
+    verify(repository, never()).retainVerification(any(), any(), any(), any());
+
+    var unavailable =
+        new CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException(
+            "Ordinary observation source unavailable");
+    org.mockito.Mockito.doReturn(before)
+        .doThrow(unavailable)
+        .when(observations)
+        .observeForRegionOwnerTransfer(transfer, ordinal, budget);
+    assertThatThrownBy(() -> coordinator.verifyRetainedFenceItem(item, budget, owner))
+        .isSameAs(unavailable);
+    verify(repository, never()).retainVerification(any(), any(), any(), any());
   }
 
   @ParameterizedTest
@@ -1015,6 +1086,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
     private final AtomicLong admittedCutoffMillis = new AtomicLong();
     private final AtomicReference<io.grpc.Deadline> readDeadline = new AtomicReference<>();
     private AtomicLong controlledTickerMillis = new AtomicLong();
+    private long controlledTickerNanosOffset;
     private Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> beforeObservation =
         ignored -> {};
     private final AtomicInteger channelCalls = new AtomicInteger();
@@ -1112,7 +1184,8 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
                     new io.grpc.Deadline.Ticker() {
                       @Override
                       public long nanoTime() {
-                        return TimeUnit.MILLISECONDS.toNanos(controlledTickerMillis.get());
+                        return TimeUnit.MILLISECONDS.toNanos(controlledTickerMillis.get())
+                            + controlledTickerNanosOffset;
                       }
                     };
                 var controlledDeadline =

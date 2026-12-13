@@ -438,6 +438,12 @@ subprojects {
         }
     if (project.name == slowServiceCiPartitionModule) {
         tasks.withType<Test>().configureEach {
+            // Physical isolation tasks apply the class chosen by the integrationTest manifest.
+            if (project.name in setOf("game-session-service", "account-service") &&
+                name == "integrationTestIsolated"
+            ) {
+                return@configureEach
+            }
             val selectorFile = layout.buildDirectory.file(
                 "slow-service-ci-partition/" + project.name +
                     "/partition-$slowServiceCiPartition/$name.txt"
