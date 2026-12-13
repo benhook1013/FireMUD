@@ -260,6 +260,14 @@ class TimedStub:
             try:
                 return method(request, timeout=self._timeout)
             except self._grpc.RpcError as failure:
+                # Account may have retained the private receipt before it could observe
+                # validator inventory. Only this exact promotion outcome can poll again;
+                # other FAILED_PRECONDITION outcomes still need reconciliation.
+                if (name == "RecordPrivatePromotionResult"
+                        and failure.code() == self._grpc.StatusCode.FAILED_PRECONDITION
+                        and failure.details() == "Account JWT signer bootstrap enrollment is quarantined: "
+                        "VALIDATOR_INVENTORY_UNAVAILABLE"):
+                    raise
                 if name in ("RecordGenerationResult", "RecordPrivatePromotionResult") and (
                     failure.code() in (self._grpc.StatusCode.ALREADY_EXISTS,
                                        self._grpc.StatusCode.FAILED_PRECONDITION)

@@ -23,6 +23,27 @@ class Report(SimpleNamespace):
         return cls(**json.loads(data))
 
 
+class RpcError(Exception):
+    def __init__(self, status, detail):
+        self.status = status
+        self.detail = detail
+
+    def code(self):
+        return self.status
+
+    def details(self):
+        return self.detail
+
+
+GRPC = SimpleNamespace(
+    RpcError=RpcError,
+    StatusCode=SimpleNamespace(
+        ALREADY_EXISTS="ALREADY_EXISTS",
+        FAILED_PRECONDITION="FAILED_PRECONDITION",
+    ),
+)
+
+
 def acknowledge_generation(report):
     return SimpleNamespace(
         **vars(report), generation_receipt_digest="recorded-generation"
@@ -83,15 +104,32 @@ class MaterializerStateTest(unittest.TestCase):
             secret.refresh_health(marker)
             self.assertFalse(marker.exists())
 
-            def promotion_ack(report):
+            def promotion_ack(report, timeout):
+                self.assertEqual(timeout, 1.0)
                 received.append(report)
+                if len(received) == 2:
+                    raise RpcError(
+                        GRPC.StatusCode.FAILED_PRECONDITION,
+                        "Account JWT signer bootstrap enrollment is quarantined: "
+                        "VALIDATOR_INVENTORY_UNAVAILABLE",
+                    )
                 return SimpleNamespace(
                     **vars(report), public_receipt_digest="recorded-promotion"
                 )
 
-            stub = SimpleNamespace(RecordPrivatePromotionResult=promotion_ack)
+            stub = materializer.TimedStub(
+                SimpleNamespace(RecordPrivatePromotionResult=promotion_ack), 1.0, GRPC
+            )
+            retained = secret.state["pending_report"]
+            with self.assertRaises(RpcError):
+                materializer.reconcile(pb, stub, secret, marker)
+            secret = materializer.SecretDir(root)
+            self.assertEqual(secret.state["pending_report"], retained)
+            self.assertNotIn("report_held", secret.state)
+            self.assertNotIn("acknowledged_signer", secret.state)
+            self.assertFalse(marker.exists())
             self.assertTrue(materializer.reconcile(pb, stub, secret, marker))
-            self.assertEqual(received, [generation, promotion])
+            self.assertEqual(received, [generation, promotion, promotion])
             self.assertEqual(secret.resource_version, "3")
             self.assertEqual(secret.read_slot("current"), key)
             self.assertEqual(marker.read_text(), "fixture-kid")
@@ -99,6 +137,45 @@ class MaterializerStateTest(unittest.TestCase):
             materializer.SecretDir(root).refresh_health(marker)
             self.assertEqual(marker.read_text(), "fixture-kid")
 
+
+    def test_promotion_conflict_and_other_precondition_stay_held(self):
+        pb = SimpleNamespace(RecordPrivatePromotionResultRequest=Report)
+        for status, detail in (
+            (GRPC.StatusCode.ALREADY_EXISTS,
+             "JWT materialization operation or public result conflicts with retained Account evidence"),
+            (GRPC.StatusCode.FAILED_PRECONDITION,
+             "No exact current Account JWT signer generation phase is available"),
+            (GRPC.StatusCode.FAILED_PRECONDITION,
+             "Account JWT signer bootstrap enrollment is quarantined: PUBLIC_CONFIG_MAP_UNAVAILABLE"),
+        ):
+            with self.subTest(status=status, detail=detail), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                marker = root / "healthy"
+                secret = materializer.SecretDir(root)
+                promotion = Report(
+                    secret_uid=secret.uid,
+                    expected_prior_resource_version="1",
+                    observed_resource_version="2",
+                )
+                secret.stage(
+                    "RecordPrivatePromotionResult", promotion, {"current": b"inert"}, "fixture-kid"
+                )
+                retained = secret.state["pending_report"]
+
+                def refuse(report, timeout):
+                    self.assertEqual(report, promotion)
+                    self.assertEqual(timeout, 1.0)
+                    raise RpcError(status, detail)
+
+                stub = materializer.TimedStub(
+                    SimpleNamespace(RecordPrivatePromotionResult=refuse), 1.0, GRPC
+                )
+                self.assertFalse(materializer.reconcile(pb, stub, secret, marker))
+                restarted = materializer.SecretDir(root)
+                self.assertTrue(restarted.state["report_held"])
+                self.assertEqual(restarted.state["pending_report"], retained)
+                self.assertFalse(materializer.reconcile(pb, None, restarted, marker))
+                self.assertFalse(marker.exists())
 
     def test_retained_hold_does_not_replay_or_publish_health(self):
         with tempfile.TemporaryDirectory() as tmp:
