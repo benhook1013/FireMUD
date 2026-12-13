@@ -117,6 +117,16 @@ def create_output_directory(out, compose_bind_mounts):
     return out
 
 
+def create_world_inventory_directory(out, compose_bind_mounts):
+    world = out / "world-runtime-installation"
+    world.mkdir(mode=0o700)
+    if compose_bind_mounts:
+        # World mounts only this non-secret inventory directory read-only.
+        # Its service UID needs traversal even under an owner-private umask.
+        world.chmod(0o755)
+    return world
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output_dir", type=Path)
@@ -325,8 +335,7 @@ def main():
 
     # Pre-v1 waiver: the World runtime installation inventory the run-owned fixture freezes its
     # launch owners against (PreV1ComposeRuntimeInstallationSource reads it read-only).
-    world = out / "world-runtime-installation"
-    world.mkdir(parents=True, exist_ok=True)
+    world = create_world_inventory_directory(out, args.compose_bind_mounts)
     world_inventory = {
         "schema": "firemud-runtime-installation-inventory/v1",
         "artifactId": "8d6a7f0e-2f0c-4f5e-9a51-0c7d3c2e9b11",

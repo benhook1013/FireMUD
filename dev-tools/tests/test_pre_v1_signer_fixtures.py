@@ -2,6 +2,8 @@
 
 import importlib.util
 import json
+import os
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -15,6 +17,21 @@ SPEC.loader.exec_module(fixtures)
 
 
 class SignerPreflightTest(unittest.TestCase):
+    def test_world_inventory_bind_allows_container_traversal_under_private_umask(self):
+        with tempfile.TemporaryDirectory() as root:
+            previous_umask = os.umask(0o077)
+            try:
+                for compose, expected in ((False, 0o700), (True, 0o755)):
+                    with self.subTest(compose=compose):
+                        out = fixtures.create_output_directory(Path(root) / str(compose), compose)
+                        private = out / "private-sibling"
+                        private.mkdir()
+                        world = fixtures.create_world_inventory_directory(out, compose)
+                        self.assertEqual(stat.S_IMODE(world.stat().st_mode), expected)
+                        self.assertEqual(stat.S_IMODE(private.stat().st_mode), 0o700)
+            finally:
+                os.umask(previous_umask)
+
     def test_inventory_requires_both_current_workload_pins(self):
         with tempfile.TemporaryDirectory() as root:
             out = Path(root)
