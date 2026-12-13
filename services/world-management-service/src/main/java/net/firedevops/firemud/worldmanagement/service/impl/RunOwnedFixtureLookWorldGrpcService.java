@@ -89,6 +89,14 @@ public final class RunOwnedFixtureLookWorldGrpcService
                   WorldManagementGrpcService.projectRoomSnapshot(
                       starter.snapshot(), tenant, game, tenant + ":" + game + ":" + room))
               .build();
+    } catch (
+        WorldCanonicalInstanceLifecycleReadRepository.InvalidLifecycleEvidenceException
+            invalidEvidence) {
+      observer.onError(
+          Status.FAILED_PRECONDITION
+              .withDescription("The run-owned fixture LOOK room evidence is inconsistent")
+              .asRuntimeException());
+      return;
     } catch (RuntimeException unavailable) {
       observer.onError(Status.UNAVAILABLE.asRuntimeException());
       return;

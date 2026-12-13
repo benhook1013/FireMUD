@@ -176,6 +176,14 @@ public final class WorldCanonicalInstanceLifecycleReadGrpcService
                       selector, startRoom.lifecycle()))
               .setRoomInstanceKey(startRoom.roomKey())
               .build();
+    } catch (
+        WorldCanonicalInstanceLifecycleReadRepository.InvalidLifecycleEvidenceException
+            invalidEvidence) {
+      observer.onError(
+          Status.FAILED_PRECONDITION
+              .withDescription("The run-owned fixture start room evidence is inconsistent")
+              .asRuntimeException());
+      return;
     } catch (RuntimeException unavailable) {
       observer.onError(
           Status.UNAVAILABLE
