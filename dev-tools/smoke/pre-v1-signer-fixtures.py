@@ -145,6 +145,8 @@ def validate_mounted_tls(out, authority_ca):
             raise ValueError("retained TLS certificate and key mismatch")
         if name == "materializer":
             validate_materializer_pin(out / "materializer-binding/binding.properties", leaf_pin)
+            validate_readiness_binding(out / "readiness-binding/binding.properties", leaf_pin,
+                                       time.time_ns() // 1_000_000_000)
 
 
 def validate_retained_api_identity(out, binding):
@@ -197,15 +199,20 @@ def validate_login_keyring(path, header, *, request_digest, now_ms):
                 raise ValueError(invalid)
 
 
-def validate_materializer_pin(binding_path, leaf_pin):
-    # The Compose generator writes one pin; rotation uses a fresh claimed run.
-    raw = read_bounded_fixture(binding_path, 16 * 1024).decode("utf-8")
+def read_binding_properties(binding_path, limit):
+    raw = read_bounded_fixture(binding_path, limit).decode("utf-8")
     fields = {}
     for line in raw.removesuffix("\n").split("\n"):
         name, sep, value = line.partition("=")
         if not sep or not name or not value or name in fields:
-            raise ValueError("retained materializer binding fields are invalid")
+            raise ValueError("retained binding properties are invalid")
         fields[name] = value
+    return fields
+
+
+def validate_materializer_pin(binding_path, leaf_pin):
+    # The Compose generator writes one pin; rotation uses a fresh claimed run.
+    fields = read_binding_properties(binding_path, 16 * 1024)
     if (set(fields) != set(MATERIALIZER_DIGEST_FIELDS) | {"enabled", "bindingDigest"}
             or fields["enabled"] != "true"):
         raise ValueError("retained materializer binding fields are invalid")
@@ -214,10 +221,82 @@ def validate_materializer_pin(binding_path, leaf_pin):
     if fields["bindingDigest"] != materializer_binding_digest(fields):
         raise ValueError("retained materializer binding digest is invalid")
 
+def unique_fixture_json_object(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("retained inventory fields are invalid")
+        out[key] = value
+    return out
+
+
+def is_inventory_digest_value(value):
+    # The Compose producer emits ASCII names and strings, safe integers,
+    # and arrays/objects of those types; json.dumps matches JCS on this subset.
+    if isinstance(value, dict):
+        return all(k.isascii() and is_inventory_digest_value(v) for k, v in value.items())
+    if isinstance(value, list):
+        return all(is_inventory_digest_value(v) for v in value)
+    if isinstance(value, str):
+        return value.isascii()
+    return type(value) is int and abs(value) <= (1 << 53) - 1
+
+
+def read_retained_inventory(path):
+    inventory = json.loads(read_bounded_fixture(path, 32 * 1024).decode("utf-8"),
+                           object_pairs_hook=unique_fixture_json_object)
+    fields = {
+        "version", "enabled", "configRevision", "environmentId", "clusterId",
+        "namespace", "expectedClusterIncarnationUid", "expectedNamespaceUid",
+        "apiBindingRevision", "apiBindingDigest", "validators", "bindingDigest",
+    }
+    if (not isinstance(inventory, dict) or set(inventory) != fields
+            or inventory["version"] != "account-jwt-validator-inventory-binding/v2"
+            or inventory["enabled"] != "true"
+            or not isinstance(inventory["validators"], list)
+            or not is_inventory_digest_value(inventory)):
+        raise ValueError("retained inventory fields are invalid")
+    preimage = {k: v for k, v in inventory.items() if k != "bindingDigest"}
+    if inventory["bindingDigest"] != sha256_hex(canonical_json(preimage)):
+        raise ValueError("retained inventory binding digest is invalid")
+    return inventory
+
+
+def validate_readiness_binding(path, leaf_pin, now_epoch_second):
+    fields = read_binding_properties(path, 8 * 1024)
+    expected = {
+        "configRevision": "pre-v1-compose-1",
+        "environmentId": ENVIRONMENT_ID,
+        "clusterId": CLUSTER_ID,
+        "namespace": NAMESPACE,
+        "expectedPeerUri": f"spiffe://firemud/ns/{NAMESPACE}/sa/account-jwt-readiness-harness",
+        "peerSpkiSha256Pins": leaf_pin,
+        "validatorId": "account-service",
+        "validatorInstanceId": "compose-account-service",
+        "enabled": "true",
+    }
+    uid_fields = ("expectedClusterIncarnationUid", "expectedNamespaceUid")
+    if (set(fields) != set(expected) | set(uid_fields) | {"validUntilEpochSecond", "bindingDigest"}
+            or any(fields[key] != value for key, value in expected.items())):
+        raise ValueError("retained readiness binding fields are invalid")
+    for name in uid_fields:
+        value = fields[name]
+        if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value):
+            raise ValueError("retained readiness binding UID is invalid")
+    until = fields["validUntilEpochSecond"]
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", until) or not 0 < now_epoch_second < int(until) <= (1 << 53) - 1:
+        raise ValueError("retained readiness binding validity is unavailable")
+    preimage = {key: value for key, value in fields.items() if key not in {"enabled", "bindingDigest"}}
+    preimage.update(digestVersion="account-jwt-readiness-trust-binding/v1",
+                    peerSpkiSha256Pins=[leaf_pin], validUntilEpochSecond=int(until))
+    if fields["bindingDigest"] != sha256_hex(canonical_json(preimage)):
+        raise ValueError("retained readiness binding digest is invalid")
+
+
 def validate_retained_fixtures(out, ca_dir, account_leaf, validator_leaf):
     """Verify the frozen local Compose fixture without renewing it."""
     inventory_path = out / "account-jwt-api/validator-inventory.json"
-    inventory = json.loads(inventory_path.read_text())
+    inventory = read_retained_inventory(inventory_path)
     for validator_id, cert in (("account-service", account_leaf), ("game-session-service", validator_leaf)):
         matches = [item for item in inventory["validators"] if item["validatorId"] == validator_id]
         pin = spki_sha256(cert)
