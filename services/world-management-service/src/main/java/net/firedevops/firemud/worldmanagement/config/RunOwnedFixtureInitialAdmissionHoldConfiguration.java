@@ -1,5 +1,10 @@
 package net.firedevops.firemud.worldmanagement.config;
 
+import io.grpc.Metadata;
+import io.grpc.ServerCall;
+import io.grpc.ServerCallHandler;
+import io.grpc.ServerInterceptor;
+import io.grpc.Status;
 import java.io.IOException;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
@@ -17,12 +22,14 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceAssoc
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceLifecycleReadGrpcService;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceLifecycleReadRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCompleteLaunchBindingRepository;
+import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInstanceLifecycleReadServiceGrpc;
 import org.jooq.DSLContext;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
+import org.springframework.grpc.server.GlobalServerInterceptor;
 import org.springframework.transaction.PlatformTransactionManager;
 
 /**
@@ -35,6 +42,33 @@ import org.springframework.transaction.PlatformTransactionManager;
     name = "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED",
     havingValue = "true")
 public class RunOwnedFixtureInitialAdmissionHoldConfiguration {
+  private static final Metadata.Key<String> AUTHORIZATION =
+      Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
+
+  /** Reject caller credentials on the tokenless lifecycle read; the handler still checks mTLS. */
+  @Bean
+  @GlobalServerInterceptor
+  ServerInterceptor lifecycleReadWorkloadOnlyInterceptor() {
+    return new ServerInterceptor() {
+      @Override
+      public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
+          ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+        if (WorldCanonicalInstanceLifecycleReadServiceGrpc
+                .getReadWorldCanonicalInstanceLifecycleMethod()
+                .getFullMethodName()
+                .equals(call.getMethodDescriptor().getFullMethodName())
+            && headers.containsKey(AUTHORIZATION)) {
+          call.close(
+              Status.PERMISSION_DENIED.withDescription(
+                  "World lifecycle read accepts only the authenticated workload identity"),
+              new Metadata());
+          return new ServerCall.Listener<>() {};
+        }
+        return next.startCall(call, headers);
+      }
+    };
+  }
+
 
   @Bean(destroyMethod = "close")
   GrpcGameSessionCanonicalInitialAdmissionOwnerClient runOwnedFixtureGameSessionOwnerClient(
