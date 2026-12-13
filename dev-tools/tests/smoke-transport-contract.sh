@@ -2023,6 +2023,13 @@ telnet_steps = smoke_common.authenticated_telnet_login_steps(
 )
 assert [step[2] for step in telnet_steps] == ["LOGIN", "PLAY"]
 assert telnet_steps[1][:2] == ("PLAY demo", ["ERROR ADMISSION_UNAVAILABLE"])
+for ending in ("\r\n", " Canonical admission held\r\n"):
+    chunks = iter(("ERROR ADMISSION_UNAVAILABLE", ending))
+    assert smoke_common.wait_for_incremental_response(
+        lambda: next(chunks, None),
+        [], 0, telnet_steps[1][1], 1, "".join,
+    ) == "ERROR ADMISSION_UNAVAILABLE" + ending
+
 fixture_steps = smoke_common.canonical_fixture_play_steps(
     "demo@example.com", "swordfish", "demo", "OK WORLDS", "OK LOGIN", "OK PLAY", "OK LOOK"
 )

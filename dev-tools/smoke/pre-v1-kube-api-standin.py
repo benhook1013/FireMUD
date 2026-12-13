@@ -394,7 +394,7 @@ def make_handler(state):
                 if metadata.get("uid") not in (None, state.config_map_uid):
                     return self.reply(409, {"kind": "Status", "code": 409})
                 expected = metadata.get("resourceVersion")
-                if expected is not None and expected != str(state.resource_version):
+                if expected != str(state.resource_version):
                     return self.reply(409, {"kind": "Status", "code": 409})
                 candidate = state.data | updates
                 if not state.valid_data(candidate):

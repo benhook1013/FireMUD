@@ -486,7 +486,12 @@ def unexpected_explicit_failure_line(response, explicit_failure_prefixes, expect
             (
                 expected_index
                 for expected_index, expected in enumerate(expected_failures)
-                if expected_index not in accepted_expected_failures and stripped.startswith(expected)
+                if expected_index not in accepted_expected_failures
+                and (
+                    stripped.split(maxsplit=2)[:2] == expected.split()
+                    if expected == "ERROR ADMISSION_UNAVAILABLE"
+                    else stripped.startswith(expected)
+                )
             ),
             None,
         )
@@ -551,7 +556,16 @@ def wait_for_incremental_response(
                 sanitize_response,
                 retryable_upstream_prefixes,
             )
-            if all(substring in response for substring in expected_substrings):
+            if all(
+                any(
+                    line.endswith(("\n", "\r"))
+                    and line.split(maxsplit=2)[:2] == substring.split()
+                    for line in response.splitlines(keepends=True)
+                )
+                if substring == "ERROR ADMISSION_UNAVAILABLE"
+                else substring in response
+                for substring in expected_substrings
+            ):
                 if drain_remaining is not None:
                     trailing = drain_remaining()
                     if trailing:
