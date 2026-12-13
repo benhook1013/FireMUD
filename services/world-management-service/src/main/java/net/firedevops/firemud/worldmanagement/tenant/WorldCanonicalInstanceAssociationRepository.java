@@ -15,6 +15,7 @@ import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAsso
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
 import net.firedevops.firemud.gamesession.v1.GetRunOwnedFixtureLaunchAssociationResponse;
 import net.firedevops.firemud.worldmanagement.data.RunOwnedCanonicalWorldLaunchEvidence;
+import net.firedevops.firemud.worldmanagement.data.RunOwnedWorldFixedPresetResources;
 import net.firedevops.firemud.worldmanagement.dto.PreparedWorldInstanceRequest;
 import org.jooq.DSLContext;
 import org.jooq.Field;
@@ -1028,6 +1029,17 @@ public final class WorldCanonicalInstanceAssociationRepository {
       throw new IllegalStateException(
           "LIFECYCLE_EPOCH_MISMATCH: fixture activation requires the original PREPARING epoch");
     }
+    // Preparation and activation both fence this World row. Reuse the exact
+    // owner readback while it is still PREPARING rather than trusting allocation.
+    if (dsl.fetchOne(
+            "SELECT 1 FROM world_canonical_instance_preparation WHERE world_instance_id = ?",
+            association.worldInstanceId())
+        == null) {
+      throw new IllegalStateException(
+          "RUN_OWNED_WORLD_FIXED_PRESET_RESULT_MISSING: fixture activation requires retained preparation");
+    }
+    RunOwnedWorldFixedPresetResources.readCommitted(
+        dsl, association, fixture.sourceIntakeReceipt(), association.versionIdentity());
     dsl.execute(
         "INSERT INTO world_run_owned_fixture_activation (world_instance_id, "
             + "canonical_game_instance_id, fixture_binding_sha256, expected_lifecycle_epoch, "

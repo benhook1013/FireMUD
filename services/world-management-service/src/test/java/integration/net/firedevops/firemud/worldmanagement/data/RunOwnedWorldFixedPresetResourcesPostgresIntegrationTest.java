@@ -756,6 +756,24 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     var fixtureAssociation =
         fixtureAssociations.readRunOwnedFixtureAssociation(evidence, fixtureRequest);
     var fixturePlan = RunOwnedWorldFixedPresetResources.plan(fixtureAssociation, intake, version);
+    assertThatThrownBy(() ->
+            ownerTransaction(evidence)
+                .execute(status ->
+                    fixtureAssociations.activateRunOwnedFixtureInOwnerTransaction(
+                        fixtureAssociation, 1L, 0L)))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("fixture activation requires retained preparation");
+    assertThat(
+            scalarLong(
+                "SELECT count(*) FROM world_run_owned_fixture_activation WHERE world_instance_id = ?",
+                allocatedFixture.worldInstanceId()))
+        .isZero();
+    assertThat(
+            dsl.fetchSingle(
+                    "SELECT status FROM world_instance WHERE id = ?",
+                    allocatedFixture.worldInstanceId())
+                .get(0, String.class))
+        .isEqualTo("PREPARING");
     var savepoint = new TransactionTemplate(transactionManager);
     savepoint.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
     savepoint.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);

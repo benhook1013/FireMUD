@@ -113,7 +113,7 @@ END;
 $migration$;
 
 -- Run-owned fixture associations may acquire a typed initial-admission hold through the World
--- owner (ACTIVE fixture row, exact association target). The V1040 refusal is removed; Human and
+-- owner (ACTIVE fixture row, exact association target, captured realm and catalog revision). The V1040 refusal is removed; Human and
 -- legacy acquisitions keep their existing validation.
 DO $migration$
 DECLARE
@@ -132,6 +132,11 @@ DECLARE
             USING ERRCODE = '23514';
     END IF;
 $anchor$;
+    binding_anchor TEXT := $anchor$        OR instance_row.lifecycle_epoch IS DISTINCT FROM NEW.active_lifecycle_epoch THEN$anchor$;
+    binding_replacement TEXT := $replacement$        OR instance_row.lifecycle_epoch IS DISTINCT FROM NEW.active_lifecycle_epoch
+        OR (association_row.canonical_authority_kind = 'RUN_OWNED_FIXTURE'
+            AND (association_row.canonical_realm_id IS DISTINCT FROM NEW.realm_uuid
+                OR association_row.catalog_revision IS DISTINCT FROM NEW.expected_catalog_revision)) THEN$replacement$;
 BEGIN
     SELECT pg_get_functiondef(
         '"${serviceSchema}".world_guard_canonical_initial_admission_hold()'::REGPROCEDURE)
@@ -139,7 +144,11 @@ BEGIN
     IF (length(original)-length(replace(original,anchor,'')))/length(anchor) <> 1 THEN
         RAISE EXCEPTION 'Expected exactly one run-owned fixture hold refusal';
     END IF;
-    EXECUTE replace(original, anchor, '');
+    original := replace(original, anchor, '');
+    IF (length(original)-length(replace(original,binding_anchor,'')))/length(binding_anchor) <> 1 THEN
+        RAISE EXCEPTION 'Expected exactly one typed World hold association guard';
+    END IF;
+    EXECUTE replace(original, binding_anchor, binding_replacement);
 END;
 $migration$;
 
