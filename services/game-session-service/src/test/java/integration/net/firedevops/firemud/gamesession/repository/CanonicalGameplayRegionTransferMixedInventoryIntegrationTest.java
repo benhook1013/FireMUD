@@ -371,6 +371,16 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
                     budget -> proof.requireCalibrationGrant(leases, grant, budget));
           } catch (CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable expired) {
             if (cohortSize == 3) throw expired;
+          } catch (
+              CanonicalGameplayProtectedIncarnationReceiver.ObservationRejectedException rejected) {
+            // A multi-page advance can exhaust its admitted budget during the owner readback.
+            // Retry only that expired attempt; the next call must obtain a fresh observation.
+            if (cohortSize == 3
+                || !attemptDeadline.isExpired()
+                || !"Protected observation is expired or out of window"
+                    .equals(rejected.getMessage())) {
+              throw rejected;
+            }
           } catch (IllegalStateException held) {
             boolean ordinaryHold =
                 List.of(
