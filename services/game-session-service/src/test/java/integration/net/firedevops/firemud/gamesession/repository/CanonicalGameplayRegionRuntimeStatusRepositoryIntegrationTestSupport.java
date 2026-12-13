@@ -1456,7 +1456,8 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
 
     void losePhysicalExecution(OriginalNewCapacityExecution original) {
       try (var connection = redis.connect(ByteArrayCodec.INSTANCE)) {
-        assertThat(connection.sync().del(new byte[][] {physicalExecutionKey(original)})).isEqualTo(1L);
+        assertThat(connection.sync().del(new byte[][] {physicalExecutionKey(original)}))
+            .isEqualTo(1L);
       }
     }
 
