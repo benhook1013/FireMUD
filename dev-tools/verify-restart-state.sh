@@ -6,6 +6,7 @@ COMPOSE_FILES=(
   -f "$ROOT_DIR/docker/docker-compose.yml"
   -f "$ROOT_DIR/docker/docker-compose.override.yml"
   -f "$ROOT_DIR/docker/docker-compose.grpc-mtls.override.yml"
+  -f "$ROOT_DIR/docker/docker-compose.pre-v1-login.override.yml"
 )
 TCP_SMOKE_SCRIPT="$ROOT_DIR/services/tcp-proxy-service/telnet-login-look-smoke.sh"
 WS_SMOKE_SCRIPT="$ROOT_DIR/services/game-session-service/websocket-login-look-smoke.sh"
@@ -15,6 +16,8 @@ ENSURE_CERTS_SCRIPT="$ROOT_DIR/dev-tools/certs/ensure-dev-certs.sh"
 ENSURE_ENV_SCRIPT="$ROOT_DIR/dev-tools/ensure-local-compose-env.sh"
 # shellcheck disable=SC1091 # The repository root is resolved at runtime.
 source "$ROOT_DIR/dev-tools/smoke/run-owned-compose.sh"
+# shellcheck source=dev-tools/smoke/pre-v1-signer-fixtures.sh
+source "$ROOT_DIR/dev-tools/smoke/pre-v1-signer-fixtures.sh"
 export FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED=false
 export FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_PATH=/app/run-owned-initial-admission-capability.json
 unset FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_HOST_PATH
@@ -44,13 +47,15 @@ echo "Restart-state proof: preserve local compose volumes, restart the stack, th
 echo "Local volumes are preserved during restart; default final proof cleanup disposes the run-owned deployment."
 
 require_run_owned_compose_project
-FIREMUD_SMOKE_PROOF_CLAIMED=true
 export FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls"
 bash "$ENSURE_ENV_SCRIPT"
-bash "$ENSURE_CERTS_SCRIPT" --compose-mtls "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT"
+bash "$ENSURE_CERTS_SCRIPT" --compose-mtls "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" reuse-only
 ensure_run_owned_initial_admission_capability "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" reuse-only
+reuse_pre_v1_signer_fixtures "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT"
+# Arm cleanup only after the retained fixture inputs are available.
+FIREMUD_SMOKE_PROOF_CLAIMED=true
 bash "$BUILD_JARS_SCRIPT"
-docker compose "${COMPOSE_FILES[@]}" up -d --build --remove-orphans
+docker compose "${COMPOSE_FILES[@]}" up -d --build
 docker compose "${COMPOSE_FILES[@]}" restart
 
 bash "$HEALTH_SCRIPT" "${COMPOSE_FILES[@]}"
