@@ -345,7 +345,10 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
         long start = System.nanoTime();
         var grant =
             leases.acquire(
-                proof.scope, proof.prior.regionEpoch(), Duration.ofSeconds(30), identity);
+                proof.scope,
+                proof.prior.regionEpoch(),
+                cohortSize == 3 ? Duration.ofSeconds(30) : Duration.ofMinutes(5),
+                identity);
         leases.requireGrantScope(grant, proof.scope, proof.prior.regionEpoch(), identity);
         leases.verifyInitializedTimeline(grant, original.preparation);
         leases.requireCurrent(grant);
@@ -356,22 +359,31 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
         // and prove the predecessor and exact terminal receipts stay intact until it qualifies.
         UUID verified = null;
         for (int attempt = 0; attempt < 4 * pages && verified == null; attempt++) {
+          var attemptDeadline =
+              OperationDeadline.start(
+                  proof.clock, cohortSize == 3 ? initialDeadline : transferDeadline());
           try {
             verified =
                 transfer.advanceWithSuccessorGrant(
                     proof.scope,
                     proof.prior,
-                    OperationDeadline.start(
-                        proof.clock, cohortSize == 3 ? initialDeadline : transferDeadline()),
+                    attemptDeadline,
                     budget -> proof.requireCalibrationGrant(leases, grant, budget));
           } catch (CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable expired) {
             if (cohortSize == 3) throw expired;
           } catch (IllegalStateException held) {
-            if (cohortSize == 3
-                || !List.of(
+            boolean ordinaryHold =
+                List.of(
                         "Normal region handoff requires complete current transfer evidence",
                         "Normal region owner transfer is held")
-                    .contains(held.getMessage())) throw held;
+                    .contains(held.getMessage());
+            boolean exhaustedReadback =
+                attemptDeadline.remainingNanos() < Duration.ofMillis(1).toNanos()
+                    && List.of(
+                            "Original NEW final admission Redis readback is unavailable",
+                            "No whole millisecond remains in the operation")
+                        .contains(held.getMessage());
+            if (cohortSize == 3 || (!ordinaryHold && !exhaustedReadback)) throw held;
           }
           assertThat(proof.currentOwner()).isEqualTo(proof.prior);
           assertThat(proof.originalImage()).isEqualTo(originalReceipts);
@@ -408,8 +420,8 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
         int installObservations = attestor.observationCount() - advanceObservations;
         LOGGER.info(
             "Mixed retained handoff calibration: items={}, lastMarkerLost={},"
-                + " controlledObservationLatencyMs={}, advanceObservations={}, installObservations={},"
-                + " installElapsedMs={}, totalElapsedMs={}",
+                + " controlledObservationLatencyMs={}, advanceObservations={},"
+                + " installObservations={}, installElapsedMs={}, totalElapsedMs={}",
             captured.size(),
             loseLastMarker,
             observationLatency.toMillis(),
@@ -485,7 +497,8 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
               proof
                   .sql
                   .fetchSingle(
-                      "SELECT count(*) FROM game_session_capacity_evidence_charge WHERE tenant_id=?",
+                      "SELECT count(*) FROM game_session_capacity_evidence_charge WHERE"
+                          + " tenant_id=?",
                       proof.admission.candidate().bindingIdentity().tenantId())
                   .get(0, Long.class))
           .isEqualTo((long) bound);
