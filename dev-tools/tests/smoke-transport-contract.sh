@@ -2101,17 +2101,20 @@ for script in \
   else
     grep -Fq 'discovery_selector=world' "$script" ||
       { echo "$script must gate LOGIN on the configured WORLDS selector" >&2; exit 1; }
+    assert_command_rejects \
+      "refusing held-admission qualification." \
+      env FIREMUD_SMOKE_ADMISSION_QUALIFICATION=held SMOKE_MUTATION_EXTENSION=true bash "$script"
   fi
   assert_command_rejects \
     "SMOKE_MUTATION_EXTENSION must be boolean" \
-    env SMOKE_MUTATION_EXTENSION=invalid bash "$script"
+    env FIREMUD_SMOKE_ADMISSION_QUALIFICATION=baseline SMOKE_MUTATION_EXTENSION=invalid bash "$script"
   assert_command_rejects \
     "Mutation extension requires SMOKE_MUTATION_BOUNDARY=run-owned-compose" \
-    env SMOKE_MUTATION_EXTENSION=true bash "$script"
+    env FIREMUD_SMOKE_ADMISSION_QUALIFICATION=baseline SMOKE_MUTATION_EXTENSION=true bash "$script"
   for project_name in docker smoke-full firemud-smoke- smoke-full--1 smoke-full-1- smoke-full-1-1-extra; do
     assert_command_rejects \
       "COMPOSE_PROJECT_NAME must exactly match firemud-smoke-contract-local" \
-      env SMOKE_MUTATION_EXTENSION=true \
+      env FIREMUD_SMOKE_ADMISSION_QUALIFICATION=baseline SMOKE_MUTATION_EXTENSION=true \
       SMOKE_MUTATION_BOUNDARY=run-owned-compose \
       GITHUB_ACTIONS=false \
       FIREMUD_SMOKE_RUN_ID=contract-local \
@@ -2119,7 +2122,7 @@ for script in \
   done
   assert_command_rejects \
     "SMOKE_MUTATION_BOUNDARY=restricted-synthetic is unavailable" \
-    env SMOKE_MUTATION_EXTENSION=true \
+    env FIREMUD_SMOKE_ADMISSION_QUALIFICATION=baseline SMOKE_MUTATION_EXTENSION=true \
     SMOKE_MUTATION_BOUNDARY=restricted-synthetic \
     GITHUB_ACTIONS=false \
     COMPOSE_PROJECT_NAME=firemud-smoke-contract bash "$script"
@@ -2572,7 +2575,7 @@ run_owned_helper require_run_owned_compose_service tcp-proxy-service 2323 2323
 
 assert_command_rejects \
   "SMOKE_GAME_SESSION_WS_URL" \
-  env SMOKE_MUTATION_EXTENSION=true \
+  env FIREMUD_SMOKE_ADMISSION_QUALIFICATION=baseline SMOKE_MUTATION_EXTENSION=true \
   SMOKE_MUTATION_BOUNDARY=run-owned-compose \
   SMOKE_GAME_SESSION_WS_URL=ws://localhost:8085/ws \
   bash "$ROOT_DIR/services/game-session-service/websocket-login-look-smoke.sh"

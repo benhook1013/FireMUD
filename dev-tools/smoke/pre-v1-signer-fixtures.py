@@ -165,6 +165,82 @@ def create_world_inventory_directory(out, compose_bind_mounts):
     return world
 
 
+def world_inventory_bytes():
+    """The frozen Compose-only inventory generated for this fixture."""
+    inventory = {
+        "schema": "firemud-runtime-installation-inventory/v1",
+        "artifactId": "8d6a7f0e-2f0c-4f5e-9a51-0c7d3c2e9b11",
+        "installationId": "1f3b9c4a-7e2d-4b8a-8f61-5d2e0a9c7b33",
+        "environment": "local-dev",
+        "generation": "pre-v1-compose-installation-v1",
+        "clusterUid": "compose",
+        "namespaceUid": "compose-dev",
+        "namespace": "dev",
+        "sourceCommit": "0" * 40,
+        "renderedManifestDigest": "sha256:" + sha256_hex(b"docker-compose.yml"),
+        "declarationsDigest": "sha256:" + sha256_hex(b"pre-v1-compose-declarations"),
+        "executor": {
+            "identity": "pre-v1-compose-fixtures/v1",
+            "versionDigest": "sha256:" + sha256_hex(b"pre-v1-signer-fixtures.py"),
+        },
+        "inputBindings": {
+            "migrations": [],
+            "configurations": [],
+            "mountedResources": [],
+            "secretContracts": [],
+            "externalBindings": [],
+        },
+        "members": [
+            {
+                "workloadApiVersion": "v1",
+                "workloadKind": "Pod",
+                "workloadNamespace": "dev",
+                "workloadName": "world-management-service",
+                "containerKind": "APPLICATION",
+                "containerName": "world-management-service",
+                "image": "firemud/world-management-service@sha256:" + sha256_hex(b"compose-world"),
+                "ownerId": "world-management-service",
+                "ownership": "RUNTIME_OWNER",
+                "catalogSources": [
+                    {
+                        "sourceId": "compose-world-sql",
+                        "contract": "firemud/world/catalog/v1",
+                        "epoch": "1",
+                        "digest": "sha256:" + sha256_hex(b"compose-world-sql"),
+                    }
+                ],
+                "families": [
+                    {
+                        "familyId": "compose-world-state",
+                        "catalogSourceId": "compose-world-sql",
+                        "replacementClass": "S3",
+                        "cleanupContract": {
+                            field: f"firemud/world/{field}/v1"
+                            for field in ("operation", "requestIdentity", "acknowledgement", "retention")
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    return json.dumps(inventory, separators=(",", ":")).encode("utf-8")
+
+
+def validate_retained_world_inventory(out):
+    world = out / "world-runtime-installation"
+    path = world / "inventory.json"
+    expected = world_inventory_bytes()
+    if not stat.S_ISDIR(world.lstat().st_mode):
+        raise ValueError("retained World inventory directory is invalid")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as value:
+        info = os.fstat(value.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o222
+                or info.st_mode & 0o444 != 0o444 or info.st_size != len(expected)
+                or value.read(len(expected) + 1) != expected):
+            raise ValueError("retained World inventory is not the generated read-only fixture")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output_dir", type=Path)
@@ -182,8 +258,9 @@ def main():
     if args.check_retained:
         try:
             validate_retained_fixtures(args.output_dir, args.compose_ca_dir, args.account_leaf, args.validator_leaf)
+            validate_retained_world_inventory(args.output_dir)
         except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
-            parser.exit(1, "Retained pre-v1 signer certificates or pins are invalid; start a fresh claimed run.\n")
+            parser.exit(1, "Retained pre-v1 signer certificates, pins or World inventory are invalid; start a fresh claimed run.\n")
         return
     if args.validator_ip is None:
         parser.error("--validator-ip is required when generating fixtures")
@@ -374,66 +451,10 @@ def main():
     # Pre-v1 waiver: the World runtime installation inventory the run-owned fixture freezes its
     # launch owners against (PreV1ComposeRuntimeInstallationSource reads it read-only).
     world = create_world_inventory_directory(out, args.compose_bind_mounts)
-    world_inventory = {
-        "schema": "firemud-runtime-installation-inventory/v1",
-        "artifactId": "8d6a7f0e-2f0c-4f5e-9a51-0c7d3c2e9b11",
-        "installationId": "1f3b9c4a-7e2d-4b8a-8f61-5d2e0a9c7b33",
-        "environment": "local-dev",
-        "generation": "pre-v1-compose-installation-v1",
-        "clusterUid": "compose",
-        "namespaceUid": "compose-dev",
-        "namespace": "dev",
-        "sourceCommit": "0" * 40,
-        "renderedManifestDigest": "sha256:" + sha256_hex(b"docker-compose.yml"),
-        "declarationsDigest": "sha256:" + sha256_hex(b"pre-v1-compose-declarations"),
-        "executor": {
-            "identity": "pre-v1-compose-fixtures/v1",
-            "versionDigest": "sha256:" + sha256_hex(b"pre-v1-signer-fixtures.py"),
-        },
-        "inputBindings": {
-            "migrations": [],
-            "configurations": [],
-            "mountedResources": [],
-            "secretContracts": [],
-            "externalBindings": [],
-        },
-        "members": [
-            {
-                "workloadApiVersion": "v1",
-                "workloadKind": "Pod",
-                "workloadNamespace": "dev",
-                "workloadName": "world-management-service",
-                "containerKind": "APPLICATION",
-                "containerName": "world-management-service",
-                "image": "firemud/world-management-service@sha256:" + sha256_hex(b"compose-world"),
-                "ownerId": "world-management-service",
-                "ownership": "RUNTIME_OWNER",
-                "catalogSources": [
-                    {
-                        "sourceId": "compose-world-sql",
-                        "contract": "firemud/world/catalog/v1",
-                        "epoch": "1",
-                        "digest": "sha256:" + sha256_hex(b"compose-world-sql"),
-                    }
-                ],
-                "families": [
-                    {
-                        "familyId": "compose-world-state",
-                        "catalogSourceId": "compose-world-sql",
-                        "replacementClass": "S3",
-                        "cleanupContract": {
-                            field: f"firemud/world/{field}/v1"
-                            for field in ("operation", "requestIdentity", "acknowledgement", "retention")
-                        },
-                    }
-                ],
-            }
-        ],
-    }
     inventory_path = world / "inventory.json"
     if inventory_path.exists():
         inventory_path.unlink()
-    inventory_path.write_text(json.dumps(world_inventory, separators=(",", ":")))
+    inventory_path.write_bytes(world_inventory_bytes())
     os.chmod(inventory_path, 0o444)
 
     (out / "identity.json").write_text(json.dumps(identity, indent=2) + "\n")

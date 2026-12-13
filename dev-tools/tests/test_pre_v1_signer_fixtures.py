@@ -115,6 +115,8 @@ class SignerPreflightTest(unittest.TestCase):
             shared = [str(out), str(ca), "--account-leaf", str(account), "--validator-leaf", str(session)]
             with patch("sys.argv", ["fixtures", *shared, "--validator-ip", "172.30.0.20"]):
                 fixtures.main()
+            world_inventory = out / "world-runtime-installation/inventory.json"
+            self.assertEqual(world_inventory.read_bytes(), fixtures.world_inventory_bytes())
             before = {p.relative_to(out): p.stat().st_mtime_ns for p in out.rglob("*") if p.is_file()}
             with patch("sys.argv", ["fixtures", *shared, "--check-retained"]):
                 fixtures.main()
