@@ -216,11 +216,15 @@ public final class CanonicalGameInstanceLaunchAssociationRepository {
     requireOutsideTransaction();
     requireRequestId(controlPlaneRequestId);
     return findByRequest(controlPlaneRequestId, false)
-        .map(row ->
-            new HumanLaunchAssociation(
-                toAssociation(row),
-                requiredUuid(row, "canonical_realm_id"),
-                requiredLong(row, "catalog_revision")));
+        .flatMap(row -> {
+          var association = toAssociation(row);
+          if (association.isRunOwnedFixture()) return Optional.empty();
+          return Optional.of(
+              new HumanLaunchAssociation(
+                  association,
+                  requiredUuid(row, "canonical_realm_id"),
+                  requiredLong(row, "catalog_revision")));
+        });
   }
 
   public record HumanLaunchAssociation(

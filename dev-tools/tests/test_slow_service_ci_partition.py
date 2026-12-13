@@ -714,6 +714,55 @@ class SlowServiceCiPartitionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Unexpected isolated"):
                 PARTITION.verify_artifact_reports(root, manifest)
 
+    def test_account_isolated_class_keeps_partition_and_coverage_without_ordinary_scan(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            isolated = PARTITION.ACCOUNT_ISOLATED_CLASS
+            ordinary = "example.OrdinaryAccountIntegrationTest"
+            selected = [ordinary, isolated]
+            task_plan = {
+                "class_universe": selected,
+                "assignments": {name: 3 for name in selected},
+                "selected_classes": selected,
+                "expected_test_classes": selected,
+            }
+            classes = root / "classes"
+            for name in selected:
+                compiled = classes / (name.replace(".", "/") + ".class")
+                compiled.parent.mkdir(parents=True, exist_ok=True)
+                compiled.write_bytes(b"compiled test placeholder")
+            partition_dir = root / "partition-3"
+            partition_dir.mkdir()
+            PARTITION.write_account_integration_scan_roots(
+                partition_dir, task_plan, [classes], {},
+            )
+            self.assertEqual(
+                (partition_dir / "integrationTest-fork-order.txt").read_text().splitlines(),
+                [ordinary],
+            )
+            self.assertEqual(
+                [path.name for path in (root / "partition-3-integration-scan").rglob("*.class")],
+                ["OrdinaryAccountIntegrationTest.class"],
+            )
+            execution_files = set()
+            for task, name in (("integrationTest", ordinary), ("integrationTestIsolated", isolated)):
+                report = root / "test-results" / task / "TEST-suite.xml"
+                report.parent.mkdir(parents=True)
+                report.write_text(f'<testsuite><testcase classname="{name}" /></testsuite>')
+                execution = root / "jacoco" / f"{task}.exec"
+                execution.parent.mkdir(exist_ok=True)
+                execution.write_bytes(b"coverage")
+                execution_files.add(execution)
+            report = root / "reports/jacoco/test/jacocoTestReport.xml"
+            report.parent.mkdir(parents=True)
+            report.write_text("<report />")
+            manifest = {
+                "module": "account-service",
+                "partition": 3,
+                "tasks": {"integrationTest": task_plan},
+            }
+            self.assertEqual(set(PARTITION.verify_artifact_reports(root, manifest)), execution_files)
+
     def test_partial_retry_uses_latest_outcomes_and_physical_execution_attempts(self):
         module = "account-service"
         provenance = make_provenance(module)

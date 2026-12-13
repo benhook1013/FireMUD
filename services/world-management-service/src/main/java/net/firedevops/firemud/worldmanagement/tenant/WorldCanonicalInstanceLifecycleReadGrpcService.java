@@ -184,10 +184,28 @@ public final class WorldCanonicalInstanceLifecycleReadGrpcService
               .withDescription("The run-owned fixture start room evidence is inconsistent")
               .asRuntimeException());
       return;
-    } catch (RuntimeException unavailable) {
+    } catch (CannotCreateTransactionException unavailable) {
       observer.onError(
           Status.UNAVAILABLE
-              .withDescription("The run-owned fixture start room is unavailable")
+              .withDescription("Run-owned fixture start-room storage is temporarily unavailable")
+              .asRuntimeException());
+      return;
+    } catch (TooManyRowsException inconsistent) {
+      observer.onError(
+          Status.FAILED_PRECONDITION
+              .withDescription("The run-owned fixture start room evidence is inconsistent")
+              .asRuntimeException());
+      return;
+    } catch (DataAccessException | org.springframework.dao.DataAccessException storageFailure) {
+      observer.onError(
+          Status.fromCode(WorldPreparationStorageFailureStatus.from(storageFailure))
+              .withDescription("Run-owned fixture start-room storage operation failed")
+              .asRuntimeException());
+      return;
+    } catch (RuntimeException failure) {
+      observer.onError(
+          Status.INTERNAL
+              .withDescription("Run-owned fixture start-room read failed")
               .asRuntimeException());
       return;
     }
