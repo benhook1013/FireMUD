@@ -106,6 +106,31 @@ public class GameInstanceRepository {
         .fetchOptional(this::toEntity);
   }
 
+  /**
+   * Locks the exact runtime before checking the same fixture provenance used by the
+   * first-completion guard. A completion receipt is not required to classify a runtime as a
+   * fixture.
+   */
+  @Transactional(propagation = Propagation.MANDATORY)
+  public boolean lockAndCheckRunOwnedFixtureForRestart(long tenantId, long gameInstanceId) {
+    boolean locked =
+        dsl.select(GAME_INSTANCES.ID)
+            .from(GAME_INSTANCES)
+            .where(GAME_INSTANCES.TENANT_ID.eq(tenantId).and(GAME_INSTANCES.ID.eq(gameInstanceId)))
+            .forUpdate()
+            .fetchOptional()
+            .isPresent();
+    if (!locked) {
+      throw new IllegalArgumentException("Session not found");
+    }
+    return dsl.fetchExists(
+        dsl.selectOne()
+            .from(DSL.table(DSL.name("game_session_canonical_instance_launch")))
+            .where(DSL.field(DSL.name("game_session_tenant_id"), Long.class).eq(tenantId))
+            .and(DSL.field(DSL.name("game_instance_id"), Long.class).eq(gameInstanceId))
+            .and(DSL.field(DSL.name("fixture_policy_request_bytes"), byte[].class).isNotNull()));
+  }
+
   public long count() {
     return dsl.fetchCount(GAME_INSTANCES);
   }

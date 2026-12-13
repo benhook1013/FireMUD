@@ -410,12 +410,17 @@ def world_inventory_bytes():
     return json.dumps(inventory, separators=(",", ":")).encode("utf-8")
 
 
-def validate_retained_world_inventory(out):
+def validate_retained_world_inventory(out, *, compose_bind_mounts=False):
     world = out / "world-runtime-installation"
     path = world / "inventory.json"
     expected = world_inventory_bytes()
-    if not stat.S_ISDIR(world.lstat().st_mode):
+    mode = world.lstat().st_mode
+    if not stat.S_ISDIR(mode):
         raise ValueError("retained World inventory directory is invalid")
+    # The bind mount preserves these permissions. The image's non-root
+    # service has no promised host UID or group match.
+    if compose_bind_mounts and (mode & 0o111 != 0o111 or mode & 0o022):
+        raise ValueError("retained World inventory directory is not suitable for the Compose reader")
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     with os.fdopen(os.open(path, flags), "rb") as value:
         info = os.fstat(value.fileno())
@@ -437,12 +442,12 @@ def main():
                         help="Account mTLS leaf certificate (Account validator Pod pin)")
     parser.add_argument("--compose-bind-mounts", action="store_true",
                         help="allow container traversal only below a private claimed run directory")
-    parser.add_argument("--check-retained", action="store_true", help="read-only check of an existing Compose fixture")
+    parser.add_argument("--check-retained", action="store_true", help="read-only check of an existing fixture")
     args = parser.parse_args()
     if args.check_retained:
         try:
             validate_retained_fixtures(args.output_dir, args.compose_ca_dir, args.account_leaf, args.validator_leaf)
-            validate_retained_world_inventory(args.output_dir)
+            validate_retained_world_inventory(args.output_dir, compose_bind_mounts=args.compose_bind_mounts)
         except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
             parser.exit(1, "Retained pre-v1 signer fixture projections or World inventory are invalid; start a fresh claimed run.\n")
         return
