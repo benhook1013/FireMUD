@@ -1315,8 +1315,16 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       var current = f.owner().capture(request());
       assertThat(current.catalog().catalogEpoch()).isEqualTo(14);
       assertThat(current.catalog().families())
-          .anyMatch(
-              item -> item.familyId().equals("game_session_run_owned_fixture_runtime_completion"));
+          .filteredOn(
+              item -> item.familyId().equals("game_session_run_owned_fixture_runtime_completion"))
+          .singleElement()
+          .satisfies(item -> {
+            assertThat(item.role()).isEqualTo(Role.PROVENANCE);
+            assertThat(item.stateClass()).isEqualTo(StateClass.NOT_PAYLOAD);
+            assertThat(item.freshDisposition()).isEqualTo(FreshDisposition.PROVENANCE_ONLY);
+            assertThat(item.retentionDisposition())
+                .isEqualTo(RetentionDisposition.OWNER_POLICY_RETAINED);
+          });
       assertThat(f.count("game_session_run_owned_fixture_runtime_completion")).isZero();
       assertThat(f.owner().readExact(current.request())).isEqualTo(current);
       migration(f.source, f.schema, f.history, "1070").validate();
