@@ -1246,6 +1246,7 @@ jobs:
           java-version: ${{ matrix.java-version }}
 
       - name: Validate module and retain proof
+        id: validate-primary-module
         if: ${{ !cancelled() && (matrix.second == '' || steps.shared-gradle-environment.outcome == 'success') }}
         uses: ./.github/actions/check-gradle-module
         with:
@@ -1256,6 +1257,7 @@ jobs:
           prepare-environment: ${{ matrix.second == '' && 'true' || 'false' }}
 
       - name: Validate ${{ matrix.second }} and retain proof
+        id: validate-second-module
         if: ${{ !cancelled() && matrix.second != '' && steps.shared-gradle-environment.outcome == 'success' }}
         uses: ./.github/actions/check-gradle-module
         with:
@@ -1266,6 +1268,7 @@ jobs:
           prepare-environment: 'false'
 
       - name: Validate ${{ matrix.third }} and retain proof
+        id: validate-third-module
         if: ${{ !cancelled() && matrix.third != '' && steps.shared-gradle-environment.outcome == 'success' }}
         uses: ./.github/actions/check-gradle-module
         with:
@@ -1277,6 +1280,7 @@ jobs:
 
       - &module-codecov
         name: ☂️ Upload Coverage to Codecov
+        if: ${{ !cancelled() && steps.validate-primary-module.outcome == 'success' && hashFiles(matrix.module == 'load-testing' && 'dev-tools/load-testing/build/reports/jacoco/test/jacocoTestReport.xml' || format('services/{0}/build/reports/jacoco/test/jacocoTestReport.xml', matrix.module)) != '' }}
         continue-on-error: true
         # Required proof artifacts are already retained before this bounded optional upload.
         timeout-minutes: 2
@@ -1292,7 +1296,7 @@ jobs:
           verbose: true
 
       - name: Upload ${{ matrix.second }} coverage to Codecov
-        if: ${{ matrix.second != '' }}
+        if: ${{ !cancelled() && matrix.second != '' && steps.validate-second-module.outcome == 'success' && hashFiles(format('services/{0}/build/reports/jacoco/test/jacocoTestReport.xml', matrix.second)) != '' }}
         continue-on-error: true
         timeout-minutes: 2
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
@@ -1307,7 +1311,7 @@ jobs:
           verbose: true
 
       - name: Upload ${{ matrix.third }} coverage to Codecov
-        if: ${{ matrix.third != '' }}
+        if: ${{ !cancelled() && matrix.third != '' && steps.validate-third-module.outcome == 'success' && hashFiles(format('services/{0}/build/reports/jacoco/test/jacocoTestReport.xml', matrix.third)) != '' }}
         continue-on-error: true
         timeout-minutes: 2
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
@@ -1351,6 +1355,7 @@ jobs:
           persist-credentials: false
 
       - name: Validate module and retain proof
+        id: validate-primary-module
         if: ${{ !cancelled() }}
         uses: ./.github/actions/check-gradle-module
         with:
@@ -1391,6 +1396,7 @@ jobs:
           persist-credentials: false
 
       - name: Validate module and retain proof
+        id: validate-primary-module
         if: ${{ !cancelled() }}
         uses: ./.github/actions/check-gradle-module
         with:
@@ -1431,6 +1437,7 @@ jobs:
           persist-credentials: false
 
       - name: Validate module and retain proof
+        id: validate-primary-module
         if: ${{ !cancelled() }}
         uses: ./.github/actions/check-gradle-module
         with:

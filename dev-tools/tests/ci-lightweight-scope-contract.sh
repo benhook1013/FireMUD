@@ -810,6 +810,12 @@ module_ci["jobs"]["build-and-test"]["steps"].extend(json.loads(prepare_steps))
 codec_step = find_step(ci, "build-and-test", "Upload Coverage to Codecov", "ci workflow")
 require_equal(codec_step, ("continue-on-error",), "true", "native Codecov")
 require_equal(codec_step, ("timeout-minutes",), "2", "native Codecov")
+primary_report = codec_step["with"]["files"][4:-3]
+require_equal(
+    codec_step, ("if",),
+    "${{ !cancelled() && steps.validate-primary-module.outcome == 'success' && hashFiles("
+    + primary_report + ") != '' }}", "native Codecov",
+)
 module_ci["jobs"]["build-and-test"]["steps"].append(codec_step)
 groups = {
     "build-and-test": ("other_module_check_matrix", None),
@@ -830,6 +836,7 @@ for job_id, (output, module) in groups.items():
     require_equal(job, ("permissions",), {"contents": "read", "id-token": "write"}, job_id)
     call = find_step(ci, job_id, "Validate module and retain proof", "ci workflow")
     require_equal(call, ("uses",), "./.github/actions/check-gradle-module", job_id)
+    require_equal(call, ("id",), "validate-primary-module", job_id)
     # Enter after failures for proof retention, but never start Gradle after cancellation.
     # The composite's upload guards below retain their independent failure/cancellation policy.
     condition = "${{ !cancelled() }}"
@@ -855,6 +862,7 @@ for member in ("second", "third"):
     selector = "${{ matrix." + member + " }}"
     companion = find_step(ci, "build-and-test", f"Validate {selector} and retain proof", "ci workflow")
     require_equal(companion, ("uses",), "./.github/actions/check-gradle-module", member)
+    require_equal(companion, ("id",), f"validate-{member}-module", member)
     require_equal(companion, ("if",),
                   "${{ !cancelled() && matrix." + member + " != '' && steps.shared-gradle-environment.outcome == 'success' }}",
                   member)
@@ -863,7 +871,13 @@ for member in ("second", "third"):
         "bootable-modules": "${{ needs.changes.outputs.bootable_modules }}", "prepare-environment": "false",
     }, member)
     upload = find_step(ci, "build-and-test", f"Upload {selector} coverage to Codecov", "ci workflow")
-    require_equal(upload, ("if",), "${{ matrix." + member + " != '' }}", member)
+    require_equal(
+        upload, ("if",),
+        "${{ !cancelled() && matrix." + member + " != '' && steps.validate-" + member
+        + "-module.outcome == 'success' && hashFiles(format('services/{0}/build/reports/jacoco/test/jacocoTestReport.xml', matrix."
+        + member + ")) != '' }}", member,
+    )
+    require_equal(upload, ("continue-on-error",), "true", member)
     require_equal(upload, ("timeout-minutes",), "2", member)
     require_equal(upload, ("continue-on-error",), "true", member)
     require_equal(upload, ("with", "flags"), selector, member)
