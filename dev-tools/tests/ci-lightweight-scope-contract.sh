@@ -651,6 +651,7 @@ REMAINING_FULL_RUN_COMMANDS = (
     'bash ./dev-tools/tests/ensure-local-compose-env-contract.sh',
     'bash ./dev-tools/tests/local-compose-mtls-contract.sh',
     'bash ./dev-tools/tests/dev-certs-retention-contract.sh',
+    'bash ./dev-tools/tests/compose-gateway-uri-san-positive.sh',
     'bash ./dev-tools/tests/smoke-image-env-contract.sh',
     'bash ./dev-tools/tests/minio-pr-smoke-bootstrap-contract.sh',
     'bash ./dev-tools/tests/architecture-doc-contracts.sh --defer-unit-tests',
