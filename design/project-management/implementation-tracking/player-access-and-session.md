@@ -32,15 +32,15 @@ The explicitly approved nonproduction canonical-cutover scope has a [bounded Smo
 
 No waiver grants gameplay admission or tenant entitlement: the Account runtime tenant entitlement read carries no PLAYER_ADMISSION evidence and always returns ENTITLEMENT_UNAVAILABLE. Numeric WebSocket PLAY stays fail-closed until it uses canonical admission.
 
-| Waived gate | Owed before v1 |
+| Current behavior or qualification gap | Owed before v1 |
 | --- | --- |
-| Gateway `gameplayRouteReadiness` reports ready | Canonical Account connect-context production, shared replay fencing and dedicated Gateway signing keys; restore required positive runtime smoke when this qualification passes |
+| Gateway `gameplayRouteReadiness` remains unqualified and reports `OUT_OF_SERVICE` | Canonical Account connect-context production, shared replay fencing and dedicated Gateway signing keys; restore required positive runtime smoke when this qualification passes |
 | Script-seeded preview tenants lack an Account tenant source; the legacy runtime entitlement read returns `ENTITLEMENT_UNAVAILABLE` | Seeded tenants created through the real Game Design to Account tenant-creation flow, giving each an Account demo or paid source |
 | Game Session and Account LOGIN Coordination Redis accept plaintext `redis://` | TLS (`rediss://`) Coordination with peer verification |
 | Game Session initial LOGIN uses a process-local qualification lease | External Coordination qualification authority excluding reset, restore and promotion |
 | Compose Account JWT signer uses a stand-in Kubernetes API (`dev-tools/smoke/pre-v1-kube-api-standin.py`) and materializer (`dev-tools/smoke/pre-v1-jwt-materializer-standin.py`) | Deployed materializer writing a real Secret, the real cluster API and RBAC for the `jwt-jwks` ConfigMap and validator inventory |
 | Account signer promotion uses self-attested validator readiness (`PreV1SelfAttestedReadinessDriver`) | A Pod-bound readiness receiver client and orchestrator that verifies each validator Pod's acceptance |
-| Direct-text PLAY runs on the existing direct LOGIN until the authenticated LOGIN, WORLDS, REALMS and JOIN receiver lands (stacked straight after UUID PLAY is green) | Deployed Account JWT signer materializer and public-JWKS API binding, protected Coordination Redis (TLS, ACL, AOF acknowledgement) and the external Coordination qualification authority, then PLAY moved onto the authenticated receiver |
+| The authenticated direct-text receiver handles `LOGIN`, `WORLDS`, `REALMS` and `JOIN`, but returns `ADMISSION_UNAVAILABLE` for `PLAY`. The existing direct LOGIN remains the baseline PLAY path; that is not proof of successful PLAY. | Deployed Account JWT signer materializer and public-JWKS API binding, protected Coordination Redis (TLS, ACL, AOF acknowledgement) and the external Coordination qualification authority, then PLAY moved onto the authenticated receiver |
 
 ### Direct-text scope and JOIN identifier cutover
 

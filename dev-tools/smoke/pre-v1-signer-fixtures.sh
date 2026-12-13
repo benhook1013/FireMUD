@@ -7,37 +7,50 @@ prepare_pre_v1_signer_fixtures() {
   local cert_root="$1" root_dir out
   root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
   out="$cert_root.pre-v1-signer"
-  if [[ ! -f "$out/identity.json" ]]; then
-    rm -rf -- "$out"
-    python3 "$root_dir/dev-tools/smoke/pre-v1-signer-fixtures.py" "$out" "$cert_root/authority" \
-      --compose-bind-mounts --validator-leaf "$cert_root/workloads/game-session-service/client.crt" \
-      --validator-ip 172.30.0.20 \
-      --account-leaf "$cert_root/workloads/account-service/client.crt" || return 1
+  if [[ -f "$out/identity.json" ]]; then
+    reuse_pre_v1_signer_fixtures "$cert_root"
+    return
   fi
+  rm -rf -- "$out"
+  python3 "$root_dir/dev-tools/smoke/pre-v1-signer-fixtures.py" "$out" "$cert_root/authority" \
+    --compose-bind-mounts --validator-leaf "$cert_root/workloads/game-session-service/client.crt" \
+    --validator-ip 172.30.0.20 \
+    --account-leaf "$cert_root/workloads/account-service/client.crt" || return 1
   _export_pre_v1_signer_fixtures "$out"
 }
 
 reuse_pre_v1_signer_fixtures() {
-  local cert_root="$1" out="$1.pre-v1-signer" part path
+  local cert_root="$1" out="$1.pre-v1-signer" part path root_dir
   local -a files=(
     identity.json kube/tls.crt kube/tls.key kube/token
-    account-jwt-api/binding.json account-jwt-api/validator-inventory.json api-token/token
+    account-jwt-api/binding.json account-jwt-api/serving-ca.pem
+    account-jwt-api/validator-inventory.json api-token/token
     materializer/tls.crt materializer/tls.key materializer/ca.crt
     materializer-binding/binding.properties readiness-binding/binding.properties
     keyrings/request-digest/keyring keyrings/response-envelope/keyring
   )
   if [[ "$cert_root" != "$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls" ||
         -L "$out" || ! -d "$out" || ! -O "$out" ]]; then
-    echo "Retained pre-v1 signer fixtures do not match the claimed project." >&2
+    echo "Retained pre-v1 signer fixtures do not match the claimed project; start a fresh claimed run." >&2
     return 1
   fi
   for path in "$out"/{kube,account-jwt-api,api-token,materializer,materializer-binding,readiness-binding,keyrings,keyrings/request-digest,keyrings/response-envelope}; do
-    [[ ! -L "$path" && -d "$path" && -O "$path" ]] || return 1
+    if [[ -L "$path" || ! -d "$path" || ! -O "$path" ]]; then
+      echo "Retained pre-v1 signer fixtures are incomplete; start a fresh claimed run." >&2
+      return 1
+    fi
   done
   for part in "${files[@]}"; do
     path="$out/$part"
-    [[ ! -L "$path" && -f "$path" && -O "$path" && -r "$path" && -s "$path" ]] || return 1
+    if [[ -L "$path" || ! -f "$path" || ! -O "$path" || ! -r "$path" || ! -s "$path" ]]; then
+      echo "Retained pre-v1 signer fixtures are incomplete; start a fresh claimed run." >&2
+      return 1
+    fi
   done
+  root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+  python3 "$root_dir/dev-tools/smoke/pre-v1-signer-fixtures.py" "$out" "$cert_root/authority" \
+    --check-retained --validator-leaf "$cert_root/workloads/game-session-service/client.crt" \
+    --account-leaf "$cert_root/workloads/account-service/client.crt" || return 1
   _export_pre_v1_signer_fixtures "$out"
 }
 

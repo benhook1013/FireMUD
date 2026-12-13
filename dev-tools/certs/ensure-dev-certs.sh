@@ -24,6 +24,64 @@ compose_certificate_matches_private_key() {
   [[ "$certificate_public_key" == "$private_key_public_key" ]]
 }
 
+# Read the verified leaf's typed SAN bytes rather than searching OpenSSL's
+# comma-formatted display text. Other GeneralNames (e.g. DNS aliases) do not
+# establish the Gateway's service identity.
+compose_gateway_has_exact_uri_san() {
+  openssl x509 -in "$1" -outform DER | python3 -c '
+import sys
+
+
+def fields(data):
+    while data:
+        if len(data) < 2 or data[0] & 31 == 31:
+            raise ValueError
+        tag, size = data[:2]
+        start = 2
+        if size & 128:
+            width = size & 127
+            if not 1 <= width <= 3 or len(data) < start + width:
+                raise ValueError
+            size = int.from_bytes(data[start:start + width], "big")
+            start += width
+        end = start + size
+        if end > len(data):
+            raise ValueError
+        yield tag, data[start:end]
+        data = data[end:]
+
+
+try:
+    der = memoryview(sys.stdin.buffer.read(65537))
+    if len(der) > 65536:
+        raise ValueError
+    (certificate_tag, certificate), = fields(der)
+    (tbs_tag, tbs), _, _ = fields(certificate)
+    if (certificate_tag, tbs_tag) != (0x30, 0x30):
+        raise ValueError
+    extensions, = (body for tag, body in fields(tbs) if tag == 0xA3)
+    (extension_tag, extension_sequence), = fields(extensions)
+    if extension_tag != 0x30:
+        raise ValueError
+    # 2.5.29.17 is subjectAltName; [6] is the URI GeneralName.
+    san, = (
+        extension
+        for tag, body in fields(extension_sequence)
+        if tag == 0x30
+        and (extension := list(fields(body)))
+        and extension[0] == (0x06, b"\x55\x1d\x11")
+    )
+    if [tag for tag, _ in san] not in ([0x06, 0x04], [0x06, 0x01, 0x04]):
+        raise ValueError
+    (san_tag, names), = fields(san[-1][1])
+    uris = [uri for tag, uri in fields(names) if tag == 0x86]
+    valid = san_tag == 0x30 and uris == [b"spiffe://firemud/ns/dev/sa/spring-cloud-gateway"]
+except ValueError:
+    valid = False
+sys.exit(0 if valid else 1)
+'
+}
+
 migrate_legacy_world_management_leaf() {
   local requested_root="$1" authority_dir="$2" service_dir="$3"
   local staged_certificate staged_private_key san_output
@@ -224,7 +282,7 @@ ensure_compose_mtls_certs() {
       return 1
     fi
     local identity_recovery="Start a new claimed smoke run to generate a fresh certificate fixture."
-    if [[ "$(openssl x509 -in "$workloads_dir/gateway/client.crt" -noout -ext subjectAltName)" != *"URI:spiffe://firemud/ns/dev/sa/spring-cloud-gateway"* ]]; then
+    if ! compose_gateway_has_exact_uri_san "$workloads_dir/gateway/client.crt"; then
       echo "Compose mTLS workload has the wrong SPIFFE identity: gateway" >&2
       echo "$identity_recovery" >&2
       return 1

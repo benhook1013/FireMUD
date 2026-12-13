@@ -16,6 +16,7 @@ import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import net.firedevops.firemud.test.TestContainerImages;
+import org.jooq.exception.DataAccessException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -48,6 +49,60 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
   @Override
   GenericContainer<?> redisContainer() {
     return REDIS;
+  }
+
+  private static boolean isSealObservationCommitRefusal(DataAccessException failure) {
+    if (!"Cannot commit transaction".equals(failure.getMessage())
+        || !(failure.getCause() instanceof IllegalStateException held)
+        || !"Normal region owner transfer is held".equals(held.getMessage())) {
+      return false;
+    }
+    var origin = held.getStackTrace();
+    String repository = CanonicalGameplayRegionOwnerTransferRepository.class.getName();
+    String connection =
+        CanonicalGameplayOriginalNewCapacityExecutionBudget.class.getName() + "$OwnedConnection";
+    // Deliberately match the repository's seal callback invoked by the owned connection
+    // before JDBC commit, not an arbitrary matching message from a later stage.
+    return origin.length >= 3
+        && origin[0].getClassName().equals(repository)
+        && origin[0].getMethodName().equals("unavailable")
+        && origin[1].getClassName().equals(repository)
+        && origin[1].getMethodName().startsWith("lambda$sealDispatch$")
+        && origin[2].getClassName().equals(connection)
+        && origin[2].getMethodName().startsWith("lambda$new$");
+  }
+
+  @Test
+  void onlyRecognizesAnExactPrecommitSealRefusal() {
+    var held = new IllegalStateException("Normal region owner transfer is held");
+    String repository = CanonicalGameplayRegionOwnerTransferRepository.class.getName();
+    String connection =
+        CanonicalGameplayOriginalNewCapacityExecutionBudget.class.getName() + "$OwnedConnection";
+    held.setStackTrace(
+        new StackTraceElement[] {
+          new StackTraceElement(repository, "unavailable", null, -1),
+          new StackTraceElement(repository, "lambda$sealDispatch$0", null, -1),
+          new StackTraceElement(connection, "lambda$new$0", null, -1)
+        });
+    assertThat(
+            isSealObservationCommitRefusal(
+                new DataAccessException("Cannot commit transaction", held)))
+        .isTrue();
+    assertThat(
+            isSealObservationCommitRefusal(
+                new DataAccessException("Cannot rollback transaction", held)))
+        .isFalse();
+    assertThat(
+            isSealObservationCommitRefusal(
+                new DataAccessException(
+                    "Cannot commit transaction",
+                    new java.sql.SQLException("commit acknowledgement unavailable"))))
+        .isFalse();
+    assertThat(
+            isSealObservationCommitRefusal(
+                new DataAccessException(
+                    "Cannot commit transaction", new IllegalStateException(held.getMessage()))))
+        .isFalse();
   }
 
   @ParameterizedTest
@@ -385,6 +440,12 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
                 || !"Protected observation is expired or out of window"
                     .equals(rejected.getMessage())) {
               throw rejected;
+            }
+          } catch (DataAccessException commitFailure) {
+            // jOOQ wraps the observation guard only when it rejects the commit boundary.
+            // Never retry a database error or an unknown commit outcome here.
+            if (cohortSize == 3 || !isSealObservationCommitRefusal(commitFailure)) {
+              throw commitFailure;
             }
           } catch (IllegalStateException held) {
             boolean ordinaryHold =
