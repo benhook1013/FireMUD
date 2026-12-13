@@ -22,9 +22,6 @@ import tempfile
 import time
 import uuid
 
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
-
 SCHEMA_VERSION = 1
 PROTO = "account/v1/jwt_signer_materialization.proto"
 PHASE_OBSERVE = 1
@@ -197,6 +194,10 @@ class SecretDir:
 
 
 def generate_bundle(request):
+    # State-only tooling and tests do not need the runtime key-generation dependencies.
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
     key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
     numbers = key.public_key().public_numbers()
     n, e = b64url(unsigned(numbers.n)), b64url(unsigned(numbers.e))
