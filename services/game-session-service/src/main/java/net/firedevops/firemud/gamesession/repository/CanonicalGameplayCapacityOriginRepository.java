@@ -219,13 +219,15 @@ final class CanonicalGameplayCapacityOriginRepository {
           CanonicalGameplayCapacityOrigin origin,
           Clock clock,
           Instant startedAt,
-          Instant callerDeadline) {
+          Instant callerDeadline,
+          DSLContext admissionSql,
+          java.util.function.Consumer<Instant> retainCommitCutoff) {
     // The lock wait consumes the original observation window rather than renewing it.
     var observationCutoff =
         startedAt.plusSeconds(AccountCapacityOriginContinuation.OBSERVATION_SECONDS);
     var cutoff = callerDeadline.isBefore(observationCutoff) ? callerDeadline : observationCutoff;
     var current = read(origin);
-    return sql.transactionResult(configuration -> {
+    return admissionSql.transactionResult(configuration -> {
       var tx = DSL.using(configuration);
       lockCurrent(tx, origin, current.ownerId(), current.ownerFence());
       refuseFrozen(tx, origin);
@@ -241,18 +243,26 @@ final class CanonicalGameplayCapacityOriginRepository {
       int consumed = row.get("recovery_observations", Integer.class);
       var now = clock.instant();
       if (now.isBefore(startedAt)) now = startedAt;
+      var lastDeadline = row.get("last_observation_deadline", java.time.OffsetDateTime.class);
+      Long issuingFence = row.get("last_observation_custody_fence", Long.class);
+      // Keep the live permit until expiry unless custody has advanced past its issuing fence.
+      if (lastDeadline != null
+          && now.isBefore(lastDeadline.toInstant())
+          && (issuingFence == null || issuingFence >= retained.ownerFence())) throw unavailable();
       var admission =
           AccountCapacityOriginContinuation.admit(policy, consumed, now, cutoff)
               .orElseThrow(CanonicalGameplayCapacityOriginRepository::unavailable);
       if (tx.execute(
               "UPDATE "
                   + TABLE
-                  + " SET recovery_observations=?,last_observation_deadline=?::timestamptz WHERE admission_attempt_id=? AND recovery_observations=?",
+                  + " SET recovery_observations=?,last_observation_deadline=?::timestamptz,last_observation_custody_fence=? WHERE admission_attempt_id=? AND recovery_observations=?",
               admission.ordinal(),
               admission.deadline().toString(),
+              retained.ownerFence(),
               origin.request().admissionAttemptId(),
               consumed)
           != 1) throw unavailable();
+      retainCommitCutoff.accept(admission.deadline());
       return new net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation
           .Permit(
           origin.request().mutationDigest(),
@@ -279,8 +289,11 @@ final class CanonicalGameplayCapacityOriginRepository {
     refuseFrozen(tx, origin);
     Record row = find(tx, origin, true);
     var retained = exact(row, origin);
+    Long issuingFence = row.get("last_observation_custody_fence", Long.class);
     if (!retained.ownerId().equals(permit.custodyOwner())
         || retained.ownerFence() != permit.custodyFence()
+        || issuingFence == null
+        || issuingFence != permit.custodyFence()
         || row.get("recovery_observations", Integer.class) != permit.ordinal()
         || !row.get("last_observation_deadline", java.time.OffsetDateTime.class)
             .toInstant()
@@ -325,6 +338,19 @@ final class CanonicalGameplayCapacityOriginRepository {
     if (runtime == null
         || !owner.equals(runtime.get("owner_instance_id", String.class))
         || fence != runtime.get("executor_fence", Long.class)) throw unavailable();
+  }
+
+  /**
+   * Proves, inside the caller's write transaction, that the retained custody still names the
+   * current unfrozen region owner. Locks in the same order as every other origin custody write.
+   */
+  static void requireCurrentCustody(
+      DSLContext tx, CanonicalGameplayCapacityOrigin origin, Retained custody) {
+    lockCurrent(tx, origin, custody.ownerId(), custody.ownerFence());
+    refuseFrozen(tx, origin);
+    Retained current = exact(find(tx, origin, false), origin);
+    if (!custody.ownerId().equals(current.ownerId())
+        || custody.ownerFence() != current.ownerFence()) throw unavailable();
   }
 
   private static void refuseFrozen(DSLContext tx, CanonicalGameplayCapacityOrigin origin) {
