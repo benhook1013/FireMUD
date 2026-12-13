@@ -831,21 +831,27 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
             prepared.getVersionStateEpoch(),
             prepared.getRemapSetId());
     long expectedRowVersion = prepared.getRowVersion();
-    boolean transitioned =
-        withFixtureLaunchOwners(
-            fixtureEvidence,
-            () ->
-                executeFixtureOwnerTransaction(() -> {
-                  WorldCanonicalInstanceAssociation association =
-                      owners
-                          .associationRepository()
-                          .readRunOwnedFixtureAssociationInActivationTransaction(
-                              fixtureEvidence, originalGameSessionRequest);
-                  return owners
-                      .associationRepository()
-                      .activateRunOwnedFixtureInOwnerTransaction(
-                          association, expectedLifecycleEpoch, expectedRowVersion);
-                }));
+    boolean transitioned;
+    try {
+      transitioned =
+          withFixtureLaunchOwners(
+              fixtureEvidence,
+              () ->
+                  executeFixtureOwnerTransaction(() -> {
+                    WorldCanonicalInstanceAssociation association =
+                        owners
+                            .associationRepository()
+                            .readRunOwnedFixtureAssociationInActivationTransaction(
+                                fixtureEvidence, originalGameSessionRequest);
+                    return owners
+                        .associationRepository()
+                        .activateRunOwnedFixtureInOwnerTransaction(
+                            association, expectedLifecycleEpoch, expectedRowVersion);
+                  }));
+    } catch (
+        WorldCanonicalInstanceAssociationRepository.FixtureActivationPreconditionException stale) {
+      throw lifecycleEpochMismatch();
+    }
     WorldInstance activated =
         worldInstanceRepository
             .findById(retained.worldInstanceId())

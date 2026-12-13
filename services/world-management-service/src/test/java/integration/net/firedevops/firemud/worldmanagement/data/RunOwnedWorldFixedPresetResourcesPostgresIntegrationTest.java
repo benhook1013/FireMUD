@@ -874,7 +874,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertThatThrownBy(() ->
             RunOwnedWorldFixtureLifecycleTestFactory.activate(
                 service, evidence, controlledInstallation, 3L))
-        .hasMessageStartingWith("LIFECYCLE_EPOCH_MISMATCH:");
+        .hasMessageStartingWith("WORLD_INSTANCE_LIFECYCLE_STALE:");
     assertSqlState(
         () ->
             dsl.execute(
