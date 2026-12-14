@@ -73,8 +73,17 @@ class MaterializerStateTest(unittest.TestCase):
             for key, value in numbers.items()
         }
 
+        scope = ("fixture", "fixture-cluster", "dev")
+        target_operation = "00000000-0000-4000-8000-000000000002"
+        previous_operation = "00000000-0000-4000-8000-000000000001"
+
         def bundle(key, generation, kid, declared_fingerprint=None):
             return json.dumps({
+                "version": 1,
+                "environmentId": scope[0],
+                "clusterId": scope[1],
+                "namespace": scope[2],
+                "operationId": previous_operation if generation == "1" else target_operation,
                 "generation": generation,
                 "kid": kid,
                 "algorithm": "RS256",
@@ -82,22 +91,36 @@ class MaterializerStateTest(unittest.TestCase):
                 "publicKeyFingerprint": declared_fingerprint or fingerprints[key],
             }).encode("utf-8")
 
-        expected_pending = bundle(new_bytes, "generation-2", "new-fixture")
-        expected_current = bundle(prior_bytes, "generation-1", "prior-fixture")
+        expected_pending = bundle(new_bytes, "2", "new-fixture")
+        expected_current = bundle(prior_bytes, "1", "prior-fixture")
+        def remove_version(raw):
+            value = json.loads(raw)
+            del value["version"]
+            return json.dumps(value).encode("utf-8")
+
+        def add_metadata(raw):
+            value = json.loads(raw)
+            value["unexpected"] = "fixture"
+            return json.dumps(value).encode("utf-8")
+
         cases = (
             ("matching slots", expected_pending, expected_current, True),
+            ("first promotion", expected_pending, None, True),
+            ("first promotion stray current", expected_pending, expected_current, False),
+            ("pending missing version", remove_version(expected_pending), expected_current, False),
+            ("prior unknown field", expected_pending, add_metadata(expected_current), False),
             ("resumes prepared", expected_pending, expected_current, True),
             ("stale Secret version", expected_pending, expected_current, False),
             ("pending different key bytes", bundle(
-                other_bytes, "generation-2", "new-fixture", fingerprints[new_bytes]
+                other_bytes, "2", "new-fixture", fingerprints[new_bytes]
             ), expected_current, False),
             ("pending matches manifest only", bundle(
-                other_bytes, "generation-2", "new-fixture"
+                other_bytes, "2", "new-fixture"
             ), expected_current, False),
-            ("pending wrong generation", bundle(new_bytes, "generation-3", "new-fixture"), expected_current, False),
-            ("pending wrong key ID", bundle(new_bytes, "generation-2", "wrong-fixture"), expected_current, False),
+            ("pending wrong generation", bundle(new_bytes, "3", "new-fixture"), expected_current, False),
+            ("pending wrong key ID", bundle(new_bytes, "2", "wrong-fixture"), expected_current, False),
             ("prior different key bytes", expected_pending, bundle(
-                other_bytes, "generation-1", "prior-fixture", fingerprints[prior_bytes]
+                other_bytes, "1", "prior-fixture", fingerprints[prior_bytes]
             ), False),
             ("prior slot absent", expected_pending, None, False),
         )
@@ -115,34 +138,42 @@ class MaterializerStateTest(unittest.TestCase):
                 (root / "pending.key").write_bytes(pending)
                 if current is not None:
                     (root / "current.key").write_bytes(current)
+                first_promotion = name.startswith("first promotion")
                 promotion = Report(
                     promotion_operation_id="fixture-promotion",
                     promotion_request_digest="fixture-promotion-digest",
-                    generation_operation_id="fixture-generation",
+                    generation_operation_id=target_operation,
+                    environment_id=scope[0],
+                    cluster_id=scope[1],
+                    namespace=scope[2],
                     generation_operation_digest="fixture-generation-digest",
-                    target_generation="generation-2",
+                    target_generation="2",
                     target_kid="new-fixture",
                     target_public_key_fingerprint=fingerprints[new_bytes],
                     expected_secret_uid=secret.uid,
                     expected_secret_resource_version=(
                         "9" if name == "stale Secret version" else secret.resource_version
                     ),
-                    expected_previous_generation="generation-1",
-                    expected_previous_kid="prior-fixture",
+                    expected_previous_generation="1",
+                    expected_previous_kid="" if first_promotion else "prior-fixture",
                     expected_previous_public_key_fingerprint=fingerprints[prior_bytes],
                 )
 
-                def acknowledge(report):
+                def acknowledge(report, first_promotion=first_promotion):
                     self.assertEqual(report.current, {
-                        "generation": "generation-2",
+                        "generation": "2",
                         "kid": "new-fixture",
                         "public_key_fingerprint": fingerprints[new_bytes],
                     })
-                    self.assertEqual(report.previous, {
-                        "generation": "generation-1",
-                        "kid": "prior-fixture",
-                        "public_key_fingerprint": fingerprints[prior_bytes],
-                    })
+                    if first_promotion:
+                        self.assertIsNone(report.previous)
+                        self.assertEqual(report.resulting_slots, ["current"])
+                    else:
+                        self.assertEqual(report.previous, {
+                            "generation": "1",
+                            "kid": "prior-fixture",
+                            "public_key_fingerprint": fingerprints[prior_bytes],
+                        })
                     return SimpleNamespace(**vars(report), public_receipt_digest="fixture-receipt")
 
                 stub = SimpleNamespace(
@@ -167,9 +198,12 @@ class MaterializerStateTest(unittest.TestCase):
                     self.assertFalse(marker.exists())
                     continue
                 stub.RecordPrivatePromotionResult.assert_called_once()
-                self.assertEqual(decoded.call_args_list, [mock.call(new_bytes), mock.call(prior_bytes)])
+                expected_reads = [mock.call(new_bytes)]
+                if not first_promotion:
+                    expected_reads.append(mock.call(prior_bytes))
+                self.assertEqual(decoded.call_args_list, expected_reads)
                 self.assertEqual(secret.read_slot("current"), expected_pending)
-                self.assertEqual(secret.read_slot("previous"), expected_current)
+                self.assertEqual(secret.read_slot("previous"), None if first_promotion else expected_current)
                 self.assertIsNone(secret.read_slot("pending"))
                 self.assertEqual(marker.read_text(), "new-fixture")
 
