@@ -203,7 +203,8 @@ CREATE TRIGGER gs_run_owned_fixture_runtime_completion_no_truncate
 BEFORE TRUNCATE ON game_session_run_owned_fixture_runtime_completion
 FOR EACH STATEMENT EXECUTE FUNCTION reject_gs_run_owned_fixture_runtime_completion_mutation();
 
--- A run-owned fixture runtime reaches RUNNING only with its exact retained completion row.
+-- First completion must match the STARTING compare-and-set exactly. Stop compensation
+-- can restore only a previously completed runtime with the same retained launch receipt.
 CREATE FUNCTION require_gs_run_owned_fixture_running_completion()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -228,9 +229,14 @@ BEGIN
          WHERE completion.game_session_tenant_id = NEW.tenant_id
            AND completion.game_instance_id = NEW.id
            AND completion.canonical_game_instance_id = NEW.game_instance_uuid
-           AND completion.captured_starting_row_version = OLD.row_version
-           AND completion.completed_running_row_version = NEW.row_version) THEN
-        RAISE EXCEPTION 'Run-owned fixture STARTING to RUNNING requires its exact retained runtime completion'
+           AND (
+               (OLD.status = 'STARTING'
+                AND completion.captured_starting_row_version = OLD.row_version
+                AND completion.completed_running_row_version = NEW.row_version)
+               OR (OLD.status = 'STOPPING'
+                   AND completion.completed_running_row_version < OLD.row_version
+                   AND NEW.row_version = OLD.row_version + 1))) THEN
+        RAISE EXCEPTION 'Run-owned fixture entry into RUNNING requires its exact retained runtime completion'
             USING ERRCODE = '23514',
                   CONSTRAINT = 'chk_gs_run_owned_fixture_running_completion_required';
     END IF;
@@ -242,7 +248,7 @@ CREATE CONSTRAINT TRIGGER game_instances_run_owned_fixture_running_completion
     AFTER UPDATE ON game_instances
     DEFERRABLE INITIALLY DEFERRED
     FOR EACH ROW
-    WHEN (OLD.status = 'STARTING' AND NEW.status = 'RUNNING')
+    WHEN (OLD.status IS DISTINCT FROM NEW.status AND NEW.status = 'RUNNING')
     EXECUTE FUNCTION require_gs_run_owned_fixture_running_completion();
 
 -- The fixture attempt guard mirrors the protected terminal guard with no Account protection; the

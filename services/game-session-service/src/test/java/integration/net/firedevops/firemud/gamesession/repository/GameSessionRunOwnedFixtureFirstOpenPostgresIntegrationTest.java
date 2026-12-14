@@ -277,6 +277,26 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
     assertThat(targets.get(0).realmId()).isEqualTo(catalog.realmId());
     assertThat(targets.get(0).initialAdmissionRequestId()).isEqualTo(requestId);
     assertThat(targets.get(0).activeWorldEpoch()).isEqualTo(ACTIVE_EPOCH);
+
+    // A failed stop before World termination can restore the previously completed runtime.
+    var instances = new GameInstanceRepository(f.dsl);
+    f.transactions.executeWithoutResult(status -> {
+      var running = instances.findById(launch.gameInstanceId()).orElseThrow();
+      assertThat(running.getStatus()).isEqualTo("RUNNING");
+      running.setStatus("STOPPING");
+      assertThat(instances.save(running).getRowVersion())
+          .isEqualTo(completion.completedRunningRowVersion() + 1);
+    });
+    f.transactions.executeWithoutResult(status -> {
+      var stopping = instances.findById(launch.gameInstanceId()).orElseThrow();
+      assertThat(stopping.getStatus()).isEqualTo("STOPPING");
+      stopping.setStatus("RUNNING");
+      assertThat(instances.save(stopping).getRowVersion())
+          .isEqualTo(completion.completedRunningRowVersion() + 2);
+    });
+    assertThat(runtimeStatus(f, association.gameSessionTenantId(), launch.gameInstanceId()))
+        .isEqualTo("RUNNING");
+    assertThat(replayCompletion(f, request, worldProof)).isEqualTo(completion);
   }
 
   @Test
