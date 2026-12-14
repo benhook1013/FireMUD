@@ -483,10 +483,9 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
         && origin[1].getClassName().equals(repository)
         && origin[1].getMethodName().equals("requireLiveObservation")
         && Arrays.stream(origin, 2, origin.length)
-            .anyMatch(
-                frame ->
-                    frame.getClassName().equals(repository)
-                        && frame.getMethodName().equals("retainVerification"));
+            .anyMatch(frame ->
+                frame.getClassName().equals(repository)
+                    && frame.getMethodName().equals("retainVerification"));
   }
 
   @ParameterizedTest
