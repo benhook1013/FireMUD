@@ -38,7 +38,14 @@ state_path = pathlib.Path(os.environ['MOCK_DOCKER_STATE'])
 all_state = json.loads(state_path.read_text())
 if arguments and arguments[0] == 'compose':
     project = os.environ['COMPOSE_PROJECT_NAME']
-    if 'down' in arguments: all_state.pop(project, None)
+    if 'down' in arguments:
+        if project == 'firemud-smoke-doc-chain':
+            assert arguments[1:3] == ['--project-name', project], arguments
+            assert arguments[-3:] == ['down', '-v', '--remove-orphans'], arguments
+            assert 'docker/docker-compose.pre-v1-login.override.yml' in arguments
+            assert os.environ['FIREMUD_PRE_V1_NAMESPACE_UID'] == 'config-only'
+            assert os.environ['FIREMUD_PRE_V1_SIGNER_FIXTURES'] == '/tmp/firemud-pre-v1-config-only'
+        all_state.pop(project, None)
     elif 'up' in arguments or 'restart' in arguments: all_state[project] = ['running']
     else: raise SystemExit('unexpected mock Compose command')
     state_path.write_text(json.dumps(all_state))
@@ -546,28 +553,19 @@ set -e
         checkout = wrapper.parents[2]
         helper = checkout / "dev-tools/smoke/run-owned-compose.sh"
         helper.parent.mkdir()
-        # This fixture exercises exact ownership, locking, and teardown. The
-        # mocked deployment leaves deterministic stand-ins for TLS and signer
-        # material, which are independently covered by the smoke fixture tests.
-        helper.write_text((ROOT / "dev-tools/smoke/run-owned-compose.sh").read_text() + """
-ensure_run_owned_initial_admission_capability() {
-  [[ "$2" == reuse-only &&
-     "$1" == "$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls" &&
-     -f "$1/mock-retained-capability" ]]
-}
-""")
-        (helper.parent / "pre-v1-signer-fixtures.sh").write_text("""
-reuse_pre_v1_signer_fixtures() {
-  [[ "$1" == "$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls" &&
-     -f "$1/mock-retained-signer" ]]
-}
-""")
+        # Keep the real ownership and teardown code; the fake Docker never
+        # launches a service or mounts the deliberately invalid signer input.
+        helper.write_text((ROOT / "dev-tools/smoke/run-owned-compose.sh").read_text())
+        signer_helper = "pre-v1-signer-fixtures.sh"
+        (helper.parent / signer_helper).write_text(
+            (ROOT / "dev-tools/smoke" / signer_helper).read_text()
+        )
         for name, claim in (("verify-fresh-bootstrap.sh", "claim_run_owned_compose_project"),
                             ("verify-restart-state.sh", "require_run_owned_compose_project")):
             material = """
 cert_root="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls"
-mkdir -- "$cert_root"
-touch "$cert_root/mock-retained-capability" "$cert_root/mock-retained-signer"
+mkdir -p -- "$cert_root.pre-v1-signer/keyrings/request-digest"
+printf 'not a valid keyring' > "$cert_root.pre-v1-signer/keyrings/request-digest/keyring"
 """ if name == "verify-fresh-bootstrap.sh" else ""
             (checkout / "dev-tools" / name).write_text(f"""#!/usr/bin/env bash
 set -euo pipefail
