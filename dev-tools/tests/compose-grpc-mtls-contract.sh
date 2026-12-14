@@ -18,7 +18,7 @@ ensure_compose_mtls_fixture() {
   FIREMUD_SMOKE_OWNERSHIP_DIR="$ownership_dir" \
   FIREMUD_SMOKE_RUN_ID="$run_id" \
   COMPOSE_PROJECT_NAME="$project_name" \
-    bash "$ROOT_DIR/dev-tools/certs/ensure-dev-certs.sh" --compose-mtls "$fixture_root"
+    bash "$ROOT_DIR/dev-tools/certs/ensure-dev-certs.sh" --compose-mtls "$fixture_root" "$@"
 }
 
 ensure_compose_mtls_fixture
@@ -71,6 +71,29 @@ file_digest() {
 fixture_material_digest() {
   find "$fixture_root" -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}'
 }
+
+# Existing leaves can still verify against the CA certificate when the retained
+# signing key no longer corresponds to it. Neither mode should report readiness
+# or change the retained material in that case.
+ensure_compose_mtls_fixture reuse-only
+ca_key="$fixture_root/authority/ca.key"
+cp -p -- "$ca_key" "$TEST_ROOT/original-ca.key"
+cp -- "$fixture_root/authority/client.key" "$ca_key"
+mismatched_ca_fixture_digest="$(fixture_material_digest)"
+for mode in create-or-verify reuse-only; do
+  mode_args=()
+  if [[ "$mode" == reuse-only ]]; then
+    mode_args+=(reuse-only)
+  fi
+  if ensure_compose_mtls_fixture "${mode_args[@]}" >"$TEST_ROOT/ca-key-mismatch-output" 2>&1; then
+    echo "Compose mTLS $mode accepted a mismatched retained CA key." >&2
+    exit 1
+  fi
+  rg -Fq 'Compose mTLS authority certificate and private key do not match' "$TEST_ROOT/ca-key-mismatch-output"
+  [[ "$(fixture_material_digest)" == "$mismatched_ca_fixture_digest" ]]
+done
+mv -f -- "$TEST_ROOT/original-ca.key" "$ca_key"
+ensure_compose_mtls_fixture reuse-only
 
 # World authenticates this exact server identity before releasing descriptor
 # requests. Verify the generated GDS leaf and reject retained invalid identities

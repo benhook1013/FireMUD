@@ -19,8 +19,8 @@ cleanup_compose_mtls_stage() {
 
 compose_certificate_matches_private_key() {
   local certificate="$1" private_key="$2" certificate_public_key private_key_public_key
-  certificate_public_key="$(openssl x509 -in "$certificate" -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum | awk '{print $1}')"
-  private_key_public_key="$(openssl pkey -in "$private_key" -pubout -outform DER | sha256sum | awk '{print $1}')"
+  certificate_public_key="$(openssl x509 -in "$certificate" -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum | awk '{print $1}')" || return 1
+  private_key_public_key="$(openssl pkey -in "$private_key" -passin pass: -pubout -outform DER | sha256sum | awk '{print $1}')" || return 1
   [[ "$certificate_public_key" == "$private_key_public_key" ]]
 }
 
@@ -196,6 +196,11 @@ ensure_compose_mtls_certs() {
   else
     chmod 600 "$authority_dir/ca.key" "$authority_dir/client.key"
     chmod 644 "$authority_dir/ca.crt" "$authority_dir/client.crt"
+  fi
+  if ! compose_certificate_matches_private_key "$authority_dir/ca.crt" "$authority_dir/ca.key" 2>/dev/null; then
+    echo "Compose mTLS authority certificate and private key do not match or could not be read." >&2
+    echo "Start a new claimed smoke run to generate a fresh certificate fixture." >&2
+    return 1
   fi
   openssl verify -trusted "$authority_dir/ca.crt" "$authority_dir/client.crt" >/dev/null
 
