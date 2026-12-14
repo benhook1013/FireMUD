@@ -20,6 +20,7 @@ volumes:
 services:
   # WAITAOF waits for the next fsync; everysec adds up to 1s per LOGIN write and overruns the
   # Game Session 3s Account LOGIN budget, so local Coordination fsyncs every write.
+  # Match the protected LOGIN clients, not all Coordination applications.
   redis-coord:
     command:
       - redis-server
@@ -28,18 +29,46 @@ services:
       - always
       - --user
       - account_coord_app
+      - reset
       - "on"
       - ">pre-v1-account-coordination"
-      - "~*"
-      - "&*"
-      - "+@all"
+      - resetchannels
+      - "~session:auth:token:*"
+      - "~session:auth:generation:issuer:*"
+      - "~session:auth:generation:account:*"
+      - "~session:auth:generation:tenant:*"
+      - "~session:auth:generation:membership:*"
+      - "+hello"
+      - "+ping"
+      - "+client|setinfo"
+      - "+acl|whoami"
+      - "+script|load"
+      - "+evalsha"
+      - "+get"
+      - "+set"
+      - "+pexpiretime"
+      - "+pttl"
+      - "+type"
+      - "+waitaof"
       - --user
       - gamesession_coord_app
+      - reset
       - "on"
       - ">pre-v1-game-session-coordination"
-      - "~*"
-      - "&*"
-      - "+@all"
+      - resetchannels
+      - "~session:game:initial-context:v1:*"
+      - "+hello"
+      - "+ping"
+      - "+client|setinfo"
+      - "+acl|whoami"
+      - "+script|load"
+      - "+evalsha"
+      - "+get"
+      - "+set"
+      - "+pexpiretime"
+      - "+pttl"
+      - "+type"
+      - "+waitaof"
 
   # Account LOGIN requires one replica AOF acknowledgement (WAITAOF), so Compose runs a replica.
   redis-coord-replica:
