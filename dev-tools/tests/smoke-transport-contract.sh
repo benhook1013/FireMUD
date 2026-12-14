@@ -2861,4 +2861,50 @@ for lifecycle_case in success failure signal cleanup-failure both-fail keep miss
     *) [[ ! -e "$marker_path" && ! -s "$FAKE_DOCKER_STATE/containers" ]] ;;
   esac
 done
+# Execute the exact tag-image EXIT trap with an inert stopper. The real
+# lifecycle gate must still decline unclaimed/explicitly retained projects.
+sed -n '/^cleanup() {$/,/^}$/p' "$ROOT_DIR/dev-tools/verify-smoke-images.sh" >"$TEST_ROOT/tag-image-cleanup-function.sh"
+cat >"$TEST_ROOT/tag-image-cleanup.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$1"
+source "$2/tag-image-cleanup-function.sh"
+mode="$3"
+COMPOSE_CONFIG_FILE=
+COMPOSE_START_ATTEMPTED=false
+DOCKER_ENV_FILE="$2/mock-docker-env"
+ROOT_ENV_FILE="$2/mock-root-env"
+ROOT_ENV_BACKUP=
+FIREMUD_SMOKE_PROOF_CLAIMED=true
+FIREMUD_SMOKE_KEEP_RUNNING=false
+FIREMUD_SMOKE_RUNTIME_DIGESTS=
+stop_run_owned_compose_project() { printf 'ordinary\n' >"$2"; }
+stop_run_owned_pre_v1_compose_project() {
+  [[ -z "${FIREMUD_PRE_V1_SIGNER_FIXTURES:-}" ]] || return 91
+  printf 'config-only\n' >"$2"
+}
+COMPOSE_FILES=(-f "$2/tag-image-stopper")
+unset FIREMUD_PRE_V1_SIGNER_FIXTURES
+case "$mode" in
+  digest) FIREMUD_SMOKE_RUNTIME_DIGESTS=synthetic-digest-set ;;
+  early) unset -f stop_run_owned_pre_v1_compose_project ;;
+  unclaimed) FIREMUD_SMOKE_PROOF_CLAIMED=false ;;
+  keep) FIREMUD_SMOKE_KEEP_RUNNING=true ;;
+esac
+trap cleanup EXIT
+exit 37
+EOF
+for image_cleanup_case in tag digest early unclaimed keep; do
+  rm -f "$TEST_ROOT/tag-image-stopper"
+  image_cleanup_status=0
+  bash "$TEST_ROOT/tag-image-cleanup.sh" "$RUN_OWNED_COMPOSE_HELPER" "$TEST_ROOT" "$image_cleanup_case" ||
+    image_cleanup_status=$?
+  [[ "$image_cleanup_status" == 37 ]]
+  case "$image_cleanup_case" in
+    tag) [[ "$(cat "$TEST_ROOT/tag-image-stopper")" == config-only ]] ;;
+    digest|early) [[ "$(cat "$TEST_ROOT/tag-image-stopper")" == ordinary ]] ;;
+    unclaimed|keep) [[ ! -e "$TEST_ROOT/tag-image-stopper" ]] ;;
+  esac
+done
+
 echo "smoke proof lifecycle contract checks passed"
