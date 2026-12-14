@@ -72,6 +72,37 @@ fixture_material_digest() {
   find "$fixture_root" -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}'
 }
 
+# The WSS server and both bridge clients use distinct keys and single-purpose
+# certificates; their colocated gRPC certificates keep their original roles.
+gateway_dir="$workloads_dir/gateway"
+proxy_dir="$workloads_dir/tcp-proxy-service"
+ca_crt="$fixture_root/authority/ca.crt"
+openssl verify -trusted "$ca_crt" -purpose sslserver -verify_hostname gateway "$gateway_dir/websocket-server.crt" >/dev/null
+if openssl verify -trusted "$ca_crt" -purpose sslclient "$gateway_dir/websocket-server.crt" >/dev/null 2>&1; then
+  echo "Gateway WSS server leaf verified as a client." >&2
+  exit 1
+fi
+for service_dir in "$gateway_dir" "$proxy_dir"; do
+  openssl verify -trusted "$ca_crt" -purpose sslclient "$service_dir/bridge-client.crt" >/dev/null
+  if openssl verify -trusted "$ca_crt" -purpose sslserver "$service_dir/bridge-client.crt" >/dev/null 2>&1; then
+    echo "Bridge client leaf verified as a server." >&2
+    exit 1
+  fi
+  [[ "$(public_key_digest "$service_dir/bridge-client.crt" certificate)" != "$(public_key_digest "$service_dir/client.crt" certificate)" ]]
+done
+[[ "$(public_key_digest "$gateway_dir/websocket-server.crt" certificate)" != "$(public_key_digest "$gateway_dir/bridge-client.crt" certificate)" ]]
+
+# An obsolete retained fixture must not be changed or declared ready.
+mv -- "$gateway_dir/websocket-server.key" "$TEST_ROOT/websocket-server.key"
+incomplete_transport_digest="$(fixture_material_digest)"
+if ensure_compose_mtls_fixture reuse-only >"$TEST_ROOT/missing-role-output" 2>&1; then
+  echo "Compose mTLS reuse accepted retained material missing the WSS key." >&2
+  exit 1
+fi
+rg -Fq 'Compose mTLS workload fixture is missing gateway/websocket-server.key.' "$TEST_ROOT/missing-role-output"
+[[ "$(fixture_material_digest)" == "$incomplete_transport_digest" ]]
+mv -- "$TEST_ROOT/websocket-server.key" "$gateway_dir/websocket-server.key"
+
 # Existing leaves can still verify against the CA certificate when the retained
 # signing key no longer corresponds to it. Neither mode should report readiness
 # or change the retained material in that case.
@@ -281,8 +312,13 @@ for service in "${services[@]}"; do
   echo "Checking Compose mTLS leaf: $service"
   service_dir="$workloads_dir/$service"
   [[ "$(stat -c '%a' "$service_dir")" == 755 ]]
-  [[ "$(find "$service_dir" -mindepth 1 -maxdepth 1 -type f | wc -l)" -eq 3 ]]
-  for file in ca.crt client.crt client.key; do
+  expected_files=(ca.crt client.crt client.key)
+  case "$service" in
+    gateway) expected_files+=(websocket-server.crt websocket-server.key bridge-client.crt bridge-client.key) ;;
+    tcp-proxy-service) expected_files+=(bridge-client.crt bridge-client.key) ;;
+  esac
+  [[ "$(find "$service_dir" -mindepth 1 -maxdepth 1 -type f | wc -l)" -eq "${#expected_files[@]}" ]]
+  for file in "${expected_files[@]}"; do
     [[ -f "$service_dir/$file" && ! -L "$service_dir/$file" ]]
     [[ "$(stat -c '%a' "$service_dir/$file")" == 444 ]]
   done
