@@ -162,6 +162,13 @@ public final class AccountJwtReadinessProbeService {
     return inTransaction(() -> repository.readCurrentExpectedPods(binding, trust, entry, snapshot));
   }
 
+  /** Recovers unfinished fixture Pod work without issuing new evidence for completed Pods. */
+  List<ExpectedPod> readCurrentPendingPods(Binding binding, TrustFence trust, ProbeEntry entry) {
+    AccountJwtValidatorInventorySource.InventorySnapshot snapshot =
+        observeCurrentInventory(binding, trust, entry.rotationOperationId());
+    return inTransaction(() -> repository.readCurrentPendingPods(binding, trust, entry, snapshot));
+  }
+
   /**
    * Reads one exact V2 receiver owner row after observing protected Kubernetes inventory outside
    * the short SQL transaction.

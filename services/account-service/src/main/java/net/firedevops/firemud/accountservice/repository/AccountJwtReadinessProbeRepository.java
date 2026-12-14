@@ -1331,6 +1331,22 @@ public class AccountJwtReadinessProbeRepository {
     return expectedPods;
   }
 
+  /** Returns only the exact current Pod targets that have no durable matching receipt yet. */
+  @Transactional(propagation = Propagation.MANDATORY)
+  public List<ExpectedPod> readCurrentPendingPods(
+      Binding binding,
+      TrustFence trust,
+      ProbeEntry expectedEntry,
+      InventorySnapshot liveInventory) {
+    List<ExpectedPod> expectedPods =
+        readCurrentExpectedPods(binding, trust, expectedEntry, liveInventory);
+    Map<String, PodReceipt> accepted =
+        validatePodReceiptSet(expectedEntry, expectedPods, selectPodReceipts(expectedEntry, true));
+    return expectedPods.stream()
+        .filter(pod -> !accepted.containsKey(pod.target().podUid()))
+        .toList();
+  }
+
   /**
    * Reads only the owner-retained coordinates and one Pod target for the authenticated V2 receiver
    * lookup. The caller's tuple is a selector: every returned coordinate is projected from locked
@@ -2047,11 +2063,8 @@ public class AccountJwtReadinessProbeRepository {
     return digest(value);
   }
 
-  private static VerificationReceipt podReceiptClosure(
-      ReadinessProbePlan plan,
-      ProbeEntry entry,
-      List<ExpectedPod> expectedPods,
-      List<PodReceipt> receipts) {
+  private static Map<String, PodReceipt> validatePodReceiptSet(
+      ProbeEntry entry, List<ExpectedPod> expectedPods, List<PodReceipt> receipts) {
     Map<String, ExpectedPod> expectedByUid = new LinkedHashMap<>();
     for (ExpectedPod expected : expectedPods) {
       if (expectedByUid.putIfAbsent(expected.target().podUid(), expected) != null) {
@@ -2091,9 +2104,18 @@ public class AccountJwtReadinessProbeRepository {
             "Readiness Pod receipt does not match its exact target");
       }
     }
-    if (expectedByUid.size() != receiptsByUid.size()
-        || expectedByUid.isEmpty()
-        || expectedByUid.size() > MAX_POD_RECEIPTS_PER_OPERATION) {
+    return receiptsByUid;
+  }
+
+  private static VerificationReceipt podReceiptClosure(
+      ReadinessProbePlan plan,
+      ProbeEntry entry,
+      List<ExpectedPod> expectedPods,
+      List<PodReceipt> receipts) {
+    Map<String, PodReceipt> receiptsByUid = validatePodReceiptSet(entry, expectedPods, receipts);
+    if (expectedPods.size() != receiptsByUid.size()
+        || expectedPods.isEmpty()
+        || expectedPods.size() > MAX_POD_RECEIPTS_PER_OPERATION) {
       throw new QuarantinedStateException("Readiness Pod receipt closure is incomplete");
     }
     ProbeExpectation expectedOutcome = null;
