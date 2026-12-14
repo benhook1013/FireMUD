@@ -193,17 +193,84 @@ class SecretDir:
         )
 
 
+def rsa_jwk_components(numbers):
+    n, e = b64url(unsigned(numbers.n)), b64url(unsigned(numbers.e))
+    # Account fingerprints the canonical public JWK thumbprint members only.
+    fingerprint = hashlib.sha256(
+        ('{"e":"' + e + '","kty":"RSA","n":"' + n + '"}').encode("ascii")
+    ).hexdigest()
+    return n, e, fingerprint
+
+
+def load_rsa_public_numbers(pkcs8):
+    from cryptography.exceptions import UnsupportedAlgorithm
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    try:
+        key = serialization.load_der_private_key(pkcs8, password=None)
+    except UnsupportedAlgorithm:
+        raise ValueError("unsupported materializer private key") from None
+    if not isinstance(key, rsa.RSAPrivateKey):
+        raise TypeError("materializer private key is not RSA")
+    if key.private_bytes(
+        serialization.Encoding.DER,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ) != pkcs8:
+        raise ValueError("materializer private key is not canonical PKCS8")
+    numbers = key.public_key().public_numbers()
+    if not 3072 <= numbers.n.bit_length() <= 16384 or numbers.n % 2 == 0 or numbers.e != 65537:
+        raise ValueError("materializer RSA public key is outside Account policy")
+    return numbers
+
+
+def unique_bundle_object(pairs):
+    bundle = dict(pairs)
+    if len(bundle) != len(pairs):
+        raise ValueError("duplicate materializer bundle field")
+    return bundle
+
+
+def verified_slot_identity(data):
+    if data is None:
+        return None
+    try:
+        bundle = json.loads(data, object_pairs_hook=unique_bundle_object)
+        if not isinstance(bundle, dict) or bundle.get("algorithm") != "RS256":
+            return None
+        generation, kid, encoded = (
+            bundle["generation"], bundle["kid"], bundle["privateKeyPkcs8"]
+        )
+        if (
+            not isinstance(generation, str)
+            or not generation
+            or not isinstance(kid, str)
+            or not kid
+            or not isinstance(encoded, str)
+            or len(encoded) > 24 * 1024
+        ):
+            return None
+        pkcs8 = base64.b64decode(
+            encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True
+        )
+        if b64url(pkcs8) != encoded:
+            return None
+        _, _, fingerprint = rsa_jwk_components(load_rsa_public_numbers(pkcs8))
+        if bundle.get("publicKeyFingerprint") != fingerprint:
+            return None
+    except (KeyError, ValueError, TypeError):
+        return None
+    return generation, kid, fingerprint
+
+
 def generate_bundle(request):
     # State-only tooling and tests do not need the runtime key-generation dependencies.
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
 
     key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
-    numbers = key.public_key().public_numbers()
-    n, e = b64url(unsigned(numbers.n)), b64url(unsigned(numbers.e))
-    fingerprint = hashlib.sha256(
-        ('{"e":"' + e + '","kty":"RSA","n":"' + n + '"}').encode("ascii")
-    ).hexdigest()
+    n, e, fingerprint = rsa_jwk_components(key.public_key().public_numbers())
     pkcs8 = key.private_bytes(
         serialization.Encoding.DER,
         serialization.PrivateFormat.PKCS8,
@@ -371,15 +438,31 @@ def reconcile(pb, stub, secret, marker=PROMOTED_MARKER):
         pending, current = secret.read_slot("pending"), secret.read_slot("current")
         if pending is None:
             return False
+        target_identity = verified_slot_identity(pending)
+        if target_identity != (
+            promotion.target_generation,
+            promotion.target_kid,
+            promotion.target_public_key_fingerprint,
+        ):
+            return False
+        previous_identity = None
+        if promotion.expected_previous_kid:
+            previous_identity = verified_slot_identity(current)
+            if previous_identity != (
+                promotion.expected_previous_generation,
+                promotion.expected_previous_kid,
+                promotion.expected_previous_public_key_fingerprint,
+            ):
+                return False
         slots = {"current": pending, "previous": current, "pending": None}
         resulting_slots = set(secret.slots()) - slots.keys()
         resulting_slots.update(name for name, data in slots.items() if data is not None)
         previous = None
-        if promotion.expected_previous_kid:
+        if previous_identity is not None:
             previous = pb.PromotionPublicKeyIdentity(
-                generation=promotion.expected_previous_generation,
-                kid=promotion.expected_previous_kid,
-                public_key_fingerprint=promotion.expected_previous_public_key_fingerprint,
+                generation=previous_identity[0],
+                kid=previous_identity[1],
+                public_key_fingerprint=previous_identity[2],
             )
         secret.stage(
             "RecordPrivatePromotionResult",
@@ -393,9 +476,9 @@ def reconcile(pb, stub, secret, marker=PROMOTED_MARKER):
                 expected_prior_resource_version=prior,
                 observed_resource_version=observed,
                 current=pb.PromotionPublicKeyIdentity(
-                    generation=promotion.target_generation,
-                    kid=promotion.target_kid,
-                    public_key_fingerprint=promotion.target_public_key_fingerprint,
+                    generation=target_identity[0],
+                    kid=target_identity[1],
+                    public_key_fingerprint=target_identity[2],
                 ),
                 previous=previous,
                 resulting_slots=sorted(resulting_slots),

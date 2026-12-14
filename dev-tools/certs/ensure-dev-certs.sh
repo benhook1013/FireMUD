@@ -105,7 +105,8 @@ migrate_legacy_world_management_leaf() {
     "$staged_certificate" "$staged_private_key" dev world-management-service || return 1
   chmod 444 "$staged_certificate" "$staged_private_key" || return 1
 
-  openssl verify -CAfile "$authority_dir/ca.crt" "$staged_certificate" >/dev/null || return 1
+  # -trusted uses only the supplied anchors, unlike -CAfile.
+  openssl verify -trusted "$authority_dir/ca.crt" "$staged_certificate" >/dev/null || return 1
   san_output="$(openssl x509 -in "$staged_certificate" -noout -ext subjectAltName)" || return 1
   if [[ "$san_output" != *"URI:spiffe://firemud/ns/dev/sa/world-management-service"* ]] \
     || ! compose_certificate_matches_private_key "$staged_certificate" "$staged_private_key"; then
@@ -117,7 +118,7 @@ migrate_legacy_world_management_leaf() {
   # atomically replaces only the corresponding WMS leaf file.
   mv -fT -- "$staged_certificate" "$service_dir/client.crt" || return 1
   mv -fT -- "$staged_private_key" "$service_dir/client.key" || return 1
-  openssl verify -CAfile "$service_dir/ca.crt" "$service_dir/client.crt" >/dev/null || return 1
+  openssl verify -trusted "$service_dir/ca.crt" "$service_dir/client.crt" >/dev/null || return 1
   compose_certificate_matches_private_key "$service_dir/client.crt" "$service_dir/client.key" || return 1
 }
 
@@ -193,7 +194,7 @@ ensure_compose_mtls_certs() {
     chmod 600 "$authority_dir/ca.key" "$authority_dir/client.key"
     chmod 644 "$authority_dir/ca.crt" "$authority_dir/client.crt"
   fi
-  openssl verify -CAfile "$authority_dir/ca.crt" "$authority_dir/client.crt" >/dev/null
+  openssl verify -trusted "$authority_dir/ca.crt" "$authority_dir/client.crt" >/dev/null
 
   workloads_dir="$requested_root/workloads"
   local -a services=(
@@ -268,7 +269,7 @@ ensure_compose_mtls_certs() {
         return 1
       fi
       if ! cmp -s "$authority_dir/ca.crt" "$service_dir/ca.crt" \
-        || ! openssl verify -CAfile "$authority_dir/ca.crt" "$service_dir/client.crt" >/dev/null; then
+        || ! openssl verify -trusted "$authority_dir/ca.crt" "$service_dir/client.crt" >/dev/null; then
         echo "Compose mTLS workload does not match the claimed run CA: $service" >&2
         echo "$identity_recovery" >&2
         return 1
@@ -297,7 +298,7 @@ ensure_compose_mtls_certs() {
       echo "$identity_recovery" >&2
       return 1
     fi
-    if ! openssl verify -CAfile "$authority_dir/ca.crt" -purpose sslserver \
+    if ! openssl verify -trusted "$authority_dir/ca.crt" -purpose sslserver \
       -verify_hostname gateway "$workloads_dir/gateway/client.crt" >/dev/null; then
       echo "Compose mTLS workload has the wrong server certificate for hostname gateway." >&2
       echo "$identity_recovery" >&2
@@ -315,7 +316,7 @@ ensure_compose_mtls_certs() {
       local leaf="$workloads_dir/$service/client.crt" eku_output
       if ! eku_output="$(LC_ALL=C openssl x509 -in "$leaf" -noout -ext extendedKeyUsage)" \
         || ! grep -Eq '(^|,)[[:space:]]*TLS Web Client Authentication[[:space:]]*(,|$)' <<<"$eku_output" \
-        || ! openssl verify -CAfile "$authority_dir/ca.crt" -purpose sslclient "$leaf" >/dev/null; then
+        || ! openssl verify -trusted "$authority_dir/ca.crt" -purpose sslclient "$leaf" >/dev/null; then
         echo "Compose mTLS workload has the wrong client certificate purpose: $service" >&2
         echo "$identity_recovery" >&2
         return 1
