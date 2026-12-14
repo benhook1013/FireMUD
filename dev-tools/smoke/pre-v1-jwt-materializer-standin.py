@@ -17,6 +17,7 @@ import importlib
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -604,7 +605,16 @@ def main():
 
     secret = SecretDir(args.secret_dir, reader_gid=SIGNER_READER_GID)
     secret.refresh_health(PROMOTED_MARKER)
-    pb, pb_grpc = load_stubs(args.protos, tempfile.mkdtemp())
+    with tempfile.TemporaryDirectory(prefix="firemud-signer-stubs-") as out_dir:
+        try:
+            pb, pb_grpc = load_stubs(args.protos, out_dir)
+            run_materializer(args, secret, pb, pb_grpc, grpc)
+        finally:
+            if out_dir in sys.path:
+                sys.path.remove(out_dir)
+
+
+def run_materializer(args, secret, pb, pb_grpc, grpc):
     with open(args.ca, "rb") as ca, open(args.key, "rb") as key, open(args.cert, "rb") as cert:
         credentials = grpc.ssl_channel_credentials(ca.read(), key.read(), cert.read())
     channel = grpc.secure_channel(
@@ -631,5 +641,11 @@ def main():
         time.sleep(args.interval)
 
 
+
+def stop_materializer(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, stop_materializer)
     main()
