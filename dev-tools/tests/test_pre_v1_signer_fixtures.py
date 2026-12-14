@@ -62,7 +62,7 @@ class SignerPreflightTest(unittest.TestCase):
                             [call.args[-1] for call in openssl.call_args_list],
                             [str(out / "kube/tls.crt"), str(out / "materializer/tls.crt")],
                         )
-                        mounted_tls.assert_called_once_with(out, out / "ca.crt")
+                        mounted_tls.assert_called_once_with(out, out / "ca.crt", parsed)
                     else:
                         with self.assertRaisesRegex(ValueError, "pin mismatch"):
                             fixtures.validate_retained_fixtures(out, out, account, session)
@@ -114,6 +114,23 @@ class SignerPreflightTest(unittest.TestCase):
             self.assertEqual(
                 {p.relative_to(out): p.stat().st_mtime_ns for p in out.rglob("*") if p.is_file()}, before,
             )
+
+    def test_inventory_must_match_mounted_api_revision_digest_and_scope(self):
+        binding = {
+            **{field: f"test-{field}" for field in fixtures.BINDING_SCOPE_FIELDS},
+            "configRevision": "test-api-revision",
+            "bindingDigest": "a" * 64,
+        }
+        inventory = {
+            **{field: binding[field] for field in fixtures.BINDING_SCOPE_FIELDS},
+            "apiBindingRevision": binding["configRevision"],
+            "apiBindingDigest": binding["bindingDigest"],
+        }
+        fixtures.validate_inventory_api_binding(inventory, binding)
+        for field in inventory:
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(ValueError, "inventory and API bindings disagree"):
+                    fixtures.validate_inventory_api_binding({**inventory, field: "different"}, binding)
 
     def test_materializer_retained_pin_requires_exact_public_fingerprint(self):
         with tempfile.TemporaryDirectory() as root:
