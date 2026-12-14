@@ -182,7 +182,11 @@ else:
     # Authenticated LOGIN answers UNAVAILABLE until the Account JWT signer is promoted, which the
     # pre-v1 stand-ins complete a few minutes after Account starts.
     login_wait_seconds = int(os.environ.get("SMOKE_TELNET_LOGIN_WAIT_SECONDS", "480"))
-    discovery_matcher = fixture_worlds_response_contains_selector
+    discovery_matcher = (
+        fixture_worlds_response_contains_selector
+        if os.environ.get("FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED") == "true"
+        else worlds_response_contains_selector
+    )
 run_telnet_smoke_session(
     host,
     port,

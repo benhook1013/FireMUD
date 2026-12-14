@@ -1,9 +1,8 @@
 # Canonical fresh/image/restart smoke profile. This deliberately overrides the
-# ordinary local plaintext profile. Account, Game Session, Entity Management,
-# World Management, and Game Design receive distinct dev-namespace SPIFFE leaves;
-# the other six local apps share the local client leaf. Each app gets only its scoped
-# read-only leaf mount and the public CA certificate under /app/certs. The CA
-# private key stays host-only and is never mounted into an app.
+# ordinary local plaintext profile. Gateway and TCP Proxy use dedicated
+# WebSocket leaves separate from their gRPC workload identities. Each app gets
+# only its scoped read-only leaf mount and the public CA certificate under
+# /app/certs. The CA private key stays host-only and is never mounted into an app.
 x-grpc-mtls-environment: &grpc-mtls-environment
   FIREMUD_GRPC_PLAINTEXT: "false"
   # Pre-v1 gate waivers (ADR 0185); listed in the player access and session tracker.
@@ -45,16 +44,16 @@ services:
       <<: *grpc-mtls-environment
       FIREMUD_GRPC_WORKLOAD_NAMESPACE: dev
       FIREMUD_GATEWAY_GAMEPLAY_BRIDGE_AUTHENTICATED_UPSTREAM_URL: wss://game-session-service:8444/ws/game/tcp
-      FIREMUD_GATEWAY_GAMEPLAY_BRIDGE_TLS_CERT_CHAIN_PATH: /app/certs/client.crt
-      FIREMUD_GATEWAY_GAMEPLAY_BRIDGE_TLS_PRIVATE_KEY_PATH: /app/certs/client.key
+      FIREMUD_GATEWAY_GAMEPLAY_BRIDGE_TLS_CERT_CHAIN_PATH: /app/certs/bridge-client.crt
+      FIREMUD_GATEWAY_GAMEPLAY_BRIDGE_TLS_PRIVATE_KEY_PATH: /app/certs/bridge-client.key
       FIREMUD_GATEWAY_GAMEPLAY_BRIDGE_TLS_CA_CERT_PATH: /app/certs/ca.crt
       # Authenticated Telnet: the TCP Proxy reaches Gateway only on the dedicated mTLS listener.
       FIREMUD_GATEWAY_HEADER_TRUST_TCP_PROXY_ALLOW_INSECURE_HEADERS_FROM_TRUSTED_CIDRS: "false"
       FIREMUD_GATEWAY_TCP_PROXY_TLS_ENABLED: "true"
       FIREMUD_GATEWAY_TCP_PROXY_TLS_BIND_ADDRESS: 0.0.0.0
       FIREMUD_GATEWAY_TCP_PROXY_TLS_PORT: "8443"
-      FIREMUD_GATEWAY_TCP_PROXY_TLS_CERT_CHAIN_PATH: /app/certs/client.crt
-      FIREMUD_GATEWAY_TCP_PROXY_TLS_PRIVATE_KEY_PATH: /app/certs/client.key
+      FIREMUD_GATEWAY_TCP_PROXY_TLS_CERT_CHAIN_PATH: /app/certs/websocket-server.crt
+      FIREMUD_GATEWAY_TCP_PROXY_TLS_PRIVATE_KEY_PATH: /app/certs/websocket-server.key
       FIREMUD_GATEWAY_TCP_PROXY_TLS_CLIENT_CA_PATH: /app/certs/ca.crt
       FIREMUD_GATEWAY_TCP_PROXY_TRUST_ENVIRONMENT: local-dev
       FIREMUD_GATEWAY_TCP_PROXY_TRUST_PROFILE: production_uri
@@ -186,8 +185,8 @@ services:
     environment:
       <<: *grpc-mtls-environment
       GATEWAY_WS_URL: wss://gateway:8443/ws/game
-      FIREMUD_GATEWAY_WS_CLIENT_CERT_CHAIN_PATH: /app/certs/client.crt
-      FIREMUD_GATEWAY_WS_CLIENT_PRIVATE_KEY_PATH: /app/certs/client.key
+      FIREMUD_GATEWAY_WS_CLIENT_CERT_CHAIN_PATH: /app/certs/bridge-client.crt
+      FIREMUD_GATEWAY_WS_CLIENT_PRIVATE_KEY_PATH: /app/certs/bridge-client.key
       FIREMUD_GATEWAY_WS_CA_CERT_PATH: /app/certs/ca.crt
     volumes:
       - ${FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT:?canonical smoke must set a run-owned mTLS certificate root}/workloads/tcp-proxy-service:/app/certs:ro

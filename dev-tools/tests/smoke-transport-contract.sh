@@ -2057,6 +2057,47 @@ assert not smoke_common.fixture_worlds_response_contains_selector(fixture_worlds
 assert not smoke_common.worlds_response_contains_selector(fixture_worlds, "demo")
 assert smoke_common.worlds_response_contains_selector("OK WORLDS\nDemo World (demo)", "demo")
 
+
+# Execute the production Telnet command plan with readiness and transport
+# mocked, so the script must actually select the matcher for each mode.
+telnet_script = root / "services/tcp-proxy-service/telnet-login-look-smoke.sh"
+telnet_plan = telnet_script.read_text().split("<<'PYTHON'\n", 1)[1].rsplit("\nPYTHON", 1)[0]
+telnet_plan = compile(telnet_plan, str(telnet_script), "exec")
+for admission_fixture, mutation, expected_matcher in (
+    (None, False, smoke_common.worlds_response_contains_selector),
+    ("false", False, smoke_common.worlds_response_contains_selector),
+    ("true", False, smoke_common.fixture_worlds_response_contains_selector),
+    ("true", True, smoke_common.worlds_response_contains_selector),
+):
+    telnet_env = {
+        "FIREMUD_REPO_ROOT": str(root),
+        "SMOKE_MUTATION_EXTENSION": str(mutation).lower(),
+        "DEMO_SMOKE_EMAIL": "fixture@example.invalid",
+        "DEMO_SMOKE_PASSWORD": "not-a-credential",
+        "DEMO_SMOKE_WORLD": "demo",
+    }
+    if admission_fixture is not None:
+        telnet_env["FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED"] = admission_fixture
+    with (
+        patch.dict("os.environ", telnet_env, clear=True),
+        patch.object(socket, "create_connection", side_effect=AssertionError("no network permitted")),
+        patch.object(smoke_common, "http_readiness_up", return_value=True),
+        patch.object(smoke_common, "wait_for_account_schema"),
+        patch.object(smoke_common, "wait_for_http_readiness"),
+        patch.object(smoke_common, "verify_smoke_account"),
+        patch.object(smoke_common, "run_telnet_smoke_session") as telnet,
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        exec(telnet_plan)
+    telnet.assert_called_once()
+    matcher = telnet.call_args.kwargs["discovery_response_contains_selector"]
+    assert matcher is expected_matcher
+    response = (
+        fixture_worlds if matcher is smoke_common.fixture_worlds_response_contains_selector
+        else "OK WORLDS\nDemo (demo)"
+    )
+    assert matcher(response, "demo")
+
 fixture_telnet = CommandResponseSession(
     [
         "OK WORLDS\r\nbuilder/sandbox\r\ndemo/demo\r\n",

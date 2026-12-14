@@ -20,6 +20,7 @@ volumes:
 services:
   # WAITAOF waits for the next fsync; everysec adds up to 1s per LOGIN write and overruns the
   # Game Session 3s Account LOGIN budget, so local Coordination fsyncs every write.
+  # Match the protected LOGIN clients, not all Coordination applications.
   redis-coord:
     command:
       - redis-server
@@ -28,18 +29,46 @@ services:
       - always
       - --user
       - account_coord_app
+      - reset
       - "on"
       - ">pre-v1-account-coordination"
-      - "~*"
-      - "&*"
-      - "+@all"
+      - resetchannels
+      - "~session:auth:token:*"
+      - "~session:auth:generation:issuer:*"
+      - "~session:auth:generation:account:*"
+      - "~session:auth:generation:tenant:*"
+      - "~session:auth:generation:membership:*"
+      - "+hello"
+      - "+ping"
+      - "+client|setinfo"
+      - "+acl|whoami"
+      - "+script|load"
+      - "+evalsha"
+      - "+get"
+      - "+set"
+      - "+pexpiretime"
+      - "+pttl"
+      - "+type"
+      - "+waitaof"
       - --user
       - gamesession_coord_app
+      - reset
       - "on"
       - ">pre-v1-game-session-coordination"
-      - "~*"
-      - "&*"
-      - "+@all"
+      - resetchannels
+      - "~session:game:initial-context:v1:*"
+      - "+hello"
+      - "+ping"
+      - "+client|setinfo"
+      - "+acl|whoami"
+      - "+script|load"
+      - "+evalsha"
+      - "+get"
+      - "+set"
+      - "+pexpiretime"
+      - "+pttl"
+      - "+type"
+      - "+waitaof"
 
   # Account LOGIN requires one replica AOF acknowledgement (WAITAOF), so Compose runs a replica.
   redis-coord-replica:
@@ -67,7 +96,18 @@ services:
       - --inventory=/fixtures/account-jwt-api/validator-inventory.json
     volumes:
       - ../dev-tools/smoke/pre-v1-kube-api-standin.py:/pre-v1/pre-v1-kube-api-standin.py:ro
-      - ${FIREMUD_PRE_V1_SIGNER_FIXTURES:?run the pre-v1 signer fixtures first}:/fixtures:ro
+      - type: bind
+        source: ${FIREMUD_PRE_V1_SIGNER_FIXTURES:?run the pre-v1 signer fixtures first}/kube
+        target: /fixtures/kube
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FIREMUD_PRE_V1_SIGNER_FIXTURES:?run the pre-v1 signer fixtures first}/account-jwt-api/validator-inventory.json
+        target: /fixtures/account-jwt-api/validator-inventory.json
+        read_only: true
+        bind:
+          create_host_path: false
       - pre-v1-jwks-projection:/projection
     networks:
       default:
@@ -86,7 +126,12 @@ services:
     volumes:
       - ../dev-tools/smoke/pre-v1-jwt-materializer-standin.py:/pre-v1/pre-v1-jwt-materializer-standin.py:ro
       - ../protos:/protos:ro
-      - ${FIREMUD_PRE_V1_SIGNER_FIXTURES:?run the pre-v1 signer fixtures first}:/fixtures:ro
+      - type: bind
+        source: ${FIREMUD_PRE_V1_SIGNER_FIXTURES:?run the pre-v1 signer fixtures first}/materializer
+        target: /fixtures/materializer
+        read_only: true
+        bind:
+          create_host_path: false
       - pre-v1-jwt-secret:/secret
     depends_on:
       account-service:
@@ -129,7 +174,36 @@ services:
       LOGGING_LEVEL_NET_FIREDEVOPS_FIREMUD_ACCOUNTSERVICE_CONFIG: DEBUG
     volumes:
       - ../dev-tools/smoke/pre-v1-account-entrypoint.sh:/pre-v1/pre-v1-account-entrypoint.sh:ro
-      - ${FIREMUD_PRE_V1_SIGNER_FIXTURES:?run the pre-v1 signer fixtures first}:/pre-v1-fixtures:ro
+      - type: bind
+        source: ${FIREMUD_PRE_V1_SIGNER_FIXTURES:?run the pre-v1 signer fixtures first}/account-jwt-api
+        target: /pre-v1-fixtures/account-jwt-api
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FIREMUD_PRE_V1_SIGNER_FIXTURES:?run the pre-v1 signer fixtures first}/materializer-binding
+        target: /pre-v1-fixtures/materializer-binding
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FIREMUD_PRE_V1_SIGNER_FIXTURES:?run the pre-v1 signer fixtures first}/readiness-binding
+        target: /pre-v1-fixtures/readiness-binding
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FIREMUD_PRE_V1_SIGNER_FIXTURES:?run the pre-v1 signer fixtures first}/api-token
+        target: /pre-v1-fixtures/api-token
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FIREMUD_PRE_V1_SIGNER_FIXTURES:?run the pre-v1 signer fixtures first}/keyrings
+        target: /pre-v1-fixtures/keyrings
+        read_only: true
+        bind:
+          create_host_path: false
       - pre-v1-jwt-secret:/var/run/secrets/firemud/jwt:ro
       - pre-v1-jwks-projection:/var/run/secrets/firemud/jwks:ro
 

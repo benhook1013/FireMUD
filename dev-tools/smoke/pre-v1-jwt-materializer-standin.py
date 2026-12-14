@@ -17,6 +17,7 @@ import importlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -28,6 +29,8 @@ PROTO = "account/v1/jwt_signer_materialization.proto"
 PHASE_OBSERVE = 1
 PHASE_GENERATE = 2
 PHASE_RECORDED = 3
+# Fixture-only cross-image identity; mirrored in pre-v1-account-entrypoint.sh.
+SIGNER_READER_GID = 27001
 PRIVATE_BUNDLE_FIELDS = {
     "version", "environmentId", "clusterId", "namespace", "operationId",
     "generation", "kid", "algorithm", "privateKeyPkcs8", "publicKeyFingerprint",
@@ -58,8 +61,11 @@ def load_stubs(protos, out_dir):
 class SecretDir:
     """Directory standing in for the private Secret; one key file per slot."""
 
-    def __init__(self, path):
+    def __init__(self, path, reader_gid=None):
         self.path = path
+        self.reader_gid = reader_gid
+        if self.reader_gid is not None:
+            self._restrict_retained_slots()
         self.state_file = os.path.join(path, ".standin-state.json")
         if os.path.exists(self.state_file):
             with open(self.state_file, encoding="utf-8") as handle:
@@ -79,11 +85,41 @@ class SecretDir:
     def _save(self):
         self._replace(self.state_file, json.dumps(self.state).encode("utf-8"), 0o600)
 
-    def _replace(self, target, data, mode):
+    def _restrict_retained_slots(self):
+        # Both containers mount this directory directly. Protect an existing
+        # volume before loading state, including slots written by an older fixture.
+        dir_fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if os.fstat(dir_fd).st_uid != os.geteuid():
+                raise ValueError("retained signer directory is not owned by the materializer")
+            os.fchown(dir_fd, -1, self.reader_gid)
+            os.fchmod(dir_fd, 0o750)
+            for name in ("pending.key", "current.key", "previous.key"):
+                try:
+                    slot_fd = os.open(
+                        name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd,
+                    )
+                except FileNotFoundError:
+                    continue
+                try:
+                    attrs = os.fstat(slot_fd)
+                    if (not stat.S_ISREG(attrs.st_mode) or attrs.st_nlink != 1
+                            or attrs.st_uid != os.geteuid()):
+                        raise ValueError("retained signer slot is not a private regular file")
+                    os.fchown(slot_fd, -1, self.reader_gid)
+                    os.fchmod(slot_fd, 0o440)
+                finally:
+                    os.close(slot_fd)
+        finally:
+            os.close(dir_fd)
+
+    def _replace(self, target, data, mode, group=None):
         fd, tmp = tempfile.mkstemp(dir=self.path)
         try:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(data)
+                if group is not None:
+                    os.fchown(handle.fileno(), -1, group)
                 os.fchmod(handle.fileno(), mode)
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -145,7 +181,10 @@ class SecretDir:
                 os.unlink(target)
                 self._sync_directory()
             else:
-                self._replace(target, result, 0o444)
+                self._replace(
+                    target, result, 0o400 if self.reader_gid is None else 0o440,
+                    group=self.reader_gid,
+                )
         if int(self.resource_version) == prior:
             self.state["resourceVersion"] = observed
             self._save()
@@ -563,7 +602,7 @@ def main():
     parser.add_argument("--interval", type=float, default=5.0)
     args = parser.parse_args()
 
-    secret = SecretDir(args.secret_dir)
+    secret = SecretDir(args.secret_dir, reader_gid=SIGNER_READER_GID)
     secret.refresh_health(PROMOTED_MARKER)
     pb, pb_grpc = load_stubs(args.protos, tempfile.mkdtemp())
     with open(args.ca, "rb") as ca, open(args.key, "rb") as key, open(args.cert, "rb") as cert:

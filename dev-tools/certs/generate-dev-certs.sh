@@ -37,8 +37,8 @@ certificate_matches_key() {
 
 if [[ "${1:-}" == "--workload" ]]; then
   umask 077
-  if [[ $# -ne 7 ]]; then
-    echo "usage: $0 --workload <ca.crt> <ca.key> <output.crt> <output.key> <runtime-namespace> <workload>" >&2
+  if [[ $# -lt 7 || $# -gt 8 ]]; then
+    echo "usage: $0 --workload <ca.crt> <ca.key> <output.crt> <output.key> <runtime-namespace> <workload> [smoke-wss-server|smoke-bridge-client]" >&2
     exit 1
   fi
 
@@ -85,6 +85,17 @@ if [[ "${1:-}" == "--workload" ]]; then
       ;;
   esac
 
+  local_purpose="${8:-grpc}"
+  case "$local_purpose:$runtime_namespace:$workload" in
+    grpc:*) workload_eku="serverAuth,clientAuth" ;;
+    smoke-wss-server:dev:spring-cloud-gateway) workload_eku="serverAuth" ;;
+    smoke-bridge-client:dev:spring-cloud-gateway|smoke-bridge-client:dev:tcp-proxy-service) workload_eku="clientAuth" ;;
+    *)
+      echo "Unsupported local smoke workload certificate purpose." >&2
+      exit 1
+      ;;
+  esac
+
   mkdir -p "$(dirname "$output_cert")" "$(dirname "$output_key")"
   workload_config="$(mktemp)"
   workload_request="$(mktemp)"
@@ -105,7 +116,7 @@ CN = firemud-grpc-${workload}
 [v3_req]
 basicConstraints = critical,CA:false
 keyUsage = critical,digitalSignature,keyEncipherment
-extendedKeyUsage = serverAuth,clientAuth
+extendedKeyUsage = ${workload_eku}
 subjectAltName = @alt_names
 
 [alt_names]

@@ -41,6 +41,47 @@ class ProjectionStartupTest(unittest.TestCase):
             self.assertEqual(restored.resource_version, 1)
             self.assertEqual(current.readlink(), generation)
 
+    def test_first_seed_recovers_with_an_empty_private_staging_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            staging = Path(tempfile.mkdtemp(prefix="..1_", dir=root))
+            restarted = seeded_state(root)
+            restarted.restore_or_seed()
+
+            current = Path(root) / "..data"
+            self.assertNotEqual(current.readlink(), Path(staging.name))
+            self.assertEqual(list(staging.iterdir()), [])
+            self.assertEqual(json.loads((Path(root) / "jwks.json").read_text()), {"keys": []})
+
+    def test_first_seed_refuses_ambiguous_artifacts_without_changing_them(self):
+        for artifact in ("populated", "published-mode", "symlink", "unknown"):
+            with self.subTest(artifact=artifact), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "projection"
+                root.mkdir()
+                staging = root / "..1_ab1234cd"
+                if artifact == "symlink":
+                    target = Path(tmp) / "outside"
+                    target.mkdir(mode=0o700)
+                    staging.symlink_to(target)
+                elif artifact == "unknown":
+                    staging = root / "unrelated"
+                    staging.mkdir(mode=0o700)
+                else:
+                    staging.mkdir(mode=0o700)
+                    if artifact == "populated":
+                        (staging / "jwks.json").write_text("retained", encoding="utf-8")
+                    else:
+                        staging.chmod(0o755)
+
+                with self.assertRaisesRegex(ValueError, "contains retained data"):
+                    seeded_state(root).restore_or_seed()
+
+                self.assertEqual(list(root.iterdir()), [staging])
+                if artifact == "populated":
+                    self.assertEqual((staging / "jwks.json").read_text(), "retained")
+                elif artifact == "symlink":
+                    self.assertEqual(staging.readlink(), target)
+                    self.assertEqual(list(target.iterdir()), [])
+
     def test_successive_publications_use_independent_staging_links(self):
         with tempfile.TemporaryDirectory() as root:
             state = seeded_state(root)

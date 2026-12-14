@@ -2,6 +2,8 @@
 
 import importlib.util
 import json
+import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -53,6 +55,28 @@ def acknowledge_generation(report):
 
 
 class MaterializerStateTest(unittest.TestCase):
+    def test_private_signer_slots_stay_group_read_only_after_restart_and_publish(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            current = root / "current.key"
+            current.write_bytes(b"inert retained fixture")
+            current.chmod(0o444)
+            reader_gid = os.getgid()
+            secret = materializer.SecretDir(root, reader_gid=reader_gid)
+            self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o750)
+            self.assertEqual(root.stat().st_gid, reader_gid)
+            self.assertEqual(stat.S_IMODE(current.stat().st_mode), 0o440)
+            self.assertEqual(secret.read_slot("current"), b"inert retained fixture")
+
+            report = Report(expected_prior_resource_version="1", observed_resource_version="2")
+            secret.stage("RecordPrivatePromotionResult", report, {"pending": b"inert pending"})
+            secret.apply_staged_slots(secret.state["pending_report"])
+            pending = root / "pending.key"
+            self.assertEqual(stat.S_IMODE(pending.stat().st_mode), 0o440)
+            self.assertEqual(pending.stat().st_gid, reader_gid)
+            self.assertEqual(secret.read_slot("pending"), b"inert pending")
+            self.assertEqual(stat.S_IMODE((root / ".standin-state.json").stat().st_mode), 0o600)
+
     def test_promotion_checks_exact_pending_and_previous_slot_identity_before_staging(self):
         pb = SimpleNamespace(
             GetCurrentGenerationRequestRequest=Report,

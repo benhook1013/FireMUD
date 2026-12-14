@@ -19,8 +19,8 @@ cleanup_compose_mtls_stage() {
 
 compose_certificate_matches_private_key() {
   local certificate="$1" private_key="$2" certificate_public_key private_key_public_key
-  certificate_public_key="$(openssl x509 -in "$certificate" -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum | awk '{print $1}')"
-  private_key_public_key="$(openssl pkey -in "$private_key" -pubout -outform DER | sha256sum | awk '{print $1}')"
+  certificate_public_key="$(openssl x509 -in "$certificate" -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum | awk '{print $1}')" || return 1
+  private_key_public_key="$(openssl pkey -in "$private_key" -passin pass: -pubout -outform DER | sha256sum | awk '{print $1}')" || return 1
   [[ "$certificate_public_key" == "$private_key_public_key" ]]
 }
 
@@ -80,6 +80,20 @@ except ValueError:
     valid = False
 sys.exit(0 if valid else 1)
 ' "$2"
+}
+
+compose_validate_transport_leaf() {
+  local authority="$1" directory="$2" role="$3" expected_service="$4" purpose="$5" wrong_purpose="$6"
+  local certificate="$directory/$role.crt" key="$directory/$role.key"
+  local -a verify_hostname=()
+  if [[ "$purpose" == sslserver ]]; then
+    verify_hostname=(-verify_hostname gateway)
+  fi
+  compose_certificate_matches_private_key "$certificate" "$key" \
+    && ! compose_certificate_matches_private_key "$certificate" "$directory/client.key" \
+    && compose_workload_has_exact_uri_san "$certificate" "spiffe://firemud/ns/dev/sa/$expected_service" \
+    && openssl verify -trusted "$authority" -purpose "$purpose" "${verify_hostname[@]}" "$certificate" >/dev/null \
+    && ! openssl verify -trusted "$authority" -purpose "$wrong_purpose" "$certificate" >/dev/null 2>&1
 }
 
 migrate_legacy_world_management_leaf() {
@@ -197,6 +211,11 @@ ensure_compose_mtls_certs() {
     chmod 600 "$authority_dir/ca.key" "$authority_dir/client.key"
     chmod 644 "$authority_dir/ca.crt" "$authority_dir/client.crt"
   fi
+  if ! compose_certificate_matches_private_key "$authority_dir/ca.crt" "$authority_dir/ca.key" 2>/dev/null; then
+    echo "Compose mTLS authority certificate and private key do not match or could not be read." >&2
+    echo "Start a new claimed smoke run to generate a fresh certificate fixture." >&2
+    return 1
+  fi
   openssl verify -trusted "$authority_dir/ca.crt" "$authority_dir/client.crt" >/dev/null
 
   workloads_dir="$requested_root/workloads"
@@ -233,8 +252,17 @@ ensure_compose_mtls_certs() {
         cp -- "$authority_dir/client.crt" "$service_dir/client.crt"
         cp -- "$authority_dir/client.key" "$service_dir/client.key"
       fi
+      if [[ "$service" == gateway ]]; then
+        "$GENERATOR" --workload "$authority_dir/ca.crt" "$authority_dir/ca.key" \
+          "$service_dir/websocket-server.crt" "$service_dir/websocket-server.key" dev spring-cloud-gateway smoke-wss-server
+        "$GENERATOR" --workload "$authority_dir/ca.crt" "$authority_dir/ca.key" \
+          "$service_dir/bridge-client.crt" "$service_dir/bridge-client.key" dev spring-cloud-gateway smoke-bridge-client
+      elif [[ "$service" == tcp-proxy-service ]]; then
+        "$GENERATOR" --workload "$authority_dir/ca.crt" "$authority_dir/ca.key" \
+          "$service_dir/bridge-client.crt" "$service_dir/bridge-client.key" dev tcp-proxy-service smoke-bridge-client
+      fi
       cp -- "$authority_dir/ca.crt" "$service_dir/ca.crt"
-      chmod 444 "$service_dir/client.crt" "$service_dir/client.key" "$service_dir/ca.crt"
+      chmod 444 "$service_dir"/*.crt "$service_dir"/*.key
     done
     chmod 755 "$COMPOSE_MTLS_STAGE_DIR"
     mv -- "$COMPOSE_MTLS_STAGE_DIR" "$workloads_dir"
@@ -258,17 +286,30 @@ ensure_compose_mtls_certs() {
         echo "Compose mTLS workload directory is missing or has unsafe permissions: $service" >&2
         return 1
       fi
-      local expected_count=0 file
+      local found_count=0 file
+      local -a expected_files=(client.crt client.key ca.crt)
+      if [[ "$service" == gateway ]]; then
+        expected_files+=(websocket-server.crt websocket-server.key bridge-client.crt bridge-client.key)
+      elif [[ "$service" == tcp-proxy-service ]]; then
+        expected_files+=(bridge-client.crt bridge-client.key)
+      fi
       for file in "$service_dir"/*; do
         [[ -e "$file" || -L "$file" ]] || continue
-        expected_count=$((expected_count + 1))
+        found_count=$((found_count + 1))
         if [[ -L "$file" || ! -f "$file" || "$(stat -Lc '%u %a %F' "$file")" != "$owner_id 444 regular file" ]]; then
           echo "Compose mTLS workload files must be regular, read-only, container-readable files: $service" >&2
           return 1
         fi
       done
-      if ((expected_count != 3)) || [[ ! -f "$service_dir/client.crt" || ! -f "$service_dir/client.key" || ! -f "$service_dir/ca.crt" ]]; then
-        echo "Compose mTLS workload directory must contain only its leaf certificate, private key, and CA certificate: $service" >&2
+      for file in "${expected_files[@]}"; do
+        if [[ ! -f "$service_dir/$file" ]]; then
+          echo "Compose mTLS workload fixture is missing $service/$file." >&2
+          echo "$identity_recovery" >&2
+          return 1
+        fi
+      done
+      if ((found_count != ${#expected_files[@]})); then
+        echo "Compose mTLS workload fixture contains unexpected files: $service" >&2
         return 1
       fi
       if ! cmp -s "$authority_dir/ca.crt" "$service_dir/ca.crt" \
@@ -304,6 +345,18 @@ ensure_compose_mtls_certs() {
     if ! openssl verify -trusted "$authority_dir/ca.crt" -purpose sslserver \
       -verify_hostname gateway "$workloads_dir/gateway/client.crt" >/dev/null; then
       echo "Compose mTLS workload has the wrong server certificate for hostname gateway." >&2
+      echo "$identity_recovery" >&2
+      return 1
+    fi
+    if ! compose_validate_transport_leaf "$authority_dir/ca.crt" "$workloads_dir/gateway" \
+        websocket-server spring-cloud-gateway sslserver sslclient \
+      || ! compose_validate_transport_leaf "$authority_dir/ca.crt" "$workloads_dir/gateway" \
+        bridge-client spring-cloud-gateway sslclient sslserver \
+      || ! compose_validate_transport_leaf "$authority_dir/ca.crt" "$workloads_dir/tcp-proxy-service" \
+        bridge-client tcp-proxy-service sslclient sslserver \
+      || compose_certificate_matches_private_key "$workloads_dir/gateway/websocket-server.crt" \
+        "$workloads_dir/gateway/bridge-client.key"; then
+      echo "Compose mTLS transport leaves must match their keys, claimed CA, and exact role." >&2
       echo "$identity_recovery" >&2
       return 1
     fi
