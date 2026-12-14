@@ -27,6 +27,22 @@ EXPECTED_KEYS = {
 }
 
 
+def isolated_compose_config(fixture, environ):
+    """Expose only an installed Compose executable, not user config or contexts."""
+    isolated = fixture / "docker-config"
+    isolated.mkdir()
+    config = environ.get("DOCKER_CONFIG")
+    home = environ.get("HOME")
+    source = Path(config) if config else (Path(home) / ".docker" if home else None)
+    if source is not None:
+        plugin = source / "cli-plugins" / "docker-compose"
+        if plugin.is_file() and os.access(plugin, os.X_OK):
+            destination = isolated / "cli-plugins"
+            destination.mkdir()
+            (destination / "docker-compose").symlink_to(plugin.resolve())
+    return isolated
+
+
 class PreV1NamedCoordinationAclRenderTest(unittest.TestCase):
     """Check declared rules for two named LOGIN principals in rendered Compose.
 
@@ -34,12 +50,33 @@ class PreV1NamedCoordinationAclRenderTest(unittest.TestCase):
     implicit default principal nor verifies any replica connection or credentials.
     """
 
+    def test_isolated_config_exposes_only_compose_executable(self):
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit), tempfile.TemporaryDirectory() as directory:
+                fixture = Path(directory)
+                home = fixture / "user"
+                config = fixture / "custom-config" if explicit else home / ".docker"
+                plugin = config / "cli-plugins" / "docker-compose"
+                plugin.parent.mkdir(parents=True)
+                plugin.write_text("#!/bin/sh\nexit 0\n")
+                plugin.chmod(0o700)
+                (config / "config.json").write_text("synthetic configuration, must not copy")
+                env = {"HOME": str(home)}
+                if explicit:
+                    env["DOCKER_CONFIG"] = str(config)
+                isolated = isolated_compose_config(fixture, env)
+                selected = isolated / "cli-plugins" / "docker-compose"
+                self.assertEqual(selected.resolve(), plugin.resolve())
+                self.assertTrue(os.access(selected, os.X_OK))
+                self.assertFalse((isolated / "config.json").exists())
+
     def test_render_declares_exact_rules_and_client_uris_for_two_named_login_principals(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = Path(directory)
             env = {
                 "PATH": os.environ["PATH"],
                 "HOME": directory,
+                "DOCKER_CONFIG": str(isolated_compose_config(fixture, os.environ)),
                 "FIREMUD_PRE_V1_SIGNER_FIXTURES": str(fixture / "signers"),
                 "FIREMUD_PRE_V1_NAMESPACE_UID": "fixture-namespace",
                 "FIREMUD_PRE_V1_CLUSTER_UID": "fixture-cluster",
