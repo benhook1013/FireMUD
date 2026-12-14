@@ -95,8 +95,14 @@ class PreV1NamedCoordinationAclRenderTest(unittest.TestCase):
                 "gamesession_coord_app",
             ),
         ):
-            uri = urlsplit(services[service]["environment"][variable])
-            self.assertEqual((principal, "redis-coord", "/0"), (uri.username, uri.hostname, uri.path))
+            try:
+                uri = urlsplit(services[service]["environment"][variable])
+                matches = (uri.scheme, uri.port, uri.username, uri.hostname, uri.path) == (
+                    "redis", 6379, principal, "redis-coord", "/0",
+                )
+            except ValueError:
+                matches = False
+            self.assertTrue(matches, f"{variable} must use its named principal and the local Coordination Redis endpoint")
 
 
 if __name__ == "__main__":

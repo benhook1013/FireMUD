@@ -2324,6 +2324,15 @@ restart_script="$ROOT_DIR/dev-tools/verify-restart-state.sh"
 grep -q 'run-owned-compose.sh' "$restart_script"
 restart_helper_source_line="$(grep -n 'run-owned-compose.sh' "$restart_script" | head -1 | cut -d: -f1)"
 restart_guard_line="$(grep -n '^[[:space:]]*require_run_owned_compose_project$' "$restart_script" | head -1 | cut -d: -f1)"
+restart_traps_line="$(grep -n '^install_run_owned_compose_proof_traps stop_run_owned_pre_v1_compose_project$' "$restart_script" | cut -d: -f1)"
+restart_claimed_line="$(grep -n '^FIREMUD_SMOKE_PROOF_CLAIMED=true$' "$restart_script" | cut -d: -f1)"
+restart_validation_line="$(grep -n '^bash "\$ENSURE_ENV_SCRIPT"$' "$restart_script" | cut -d: -f1)"
+if [[ -z "$restart_traps_line" || -z "$restart_guard_line" || -z "$restart_claimed_line" || -z "$restart_validation_line" \
+  || "$restart_traps_line" -ge "$restart_guard_line" || "$restart_guard_line" -ge "$restart_claimed_line" \
+  || "$restart_claimed_line" -ge "$restart_validation_line" ]]; then
+  echo "restart-state must arm config-only teardown after ownership and before fixture checks" >&2
+  exit 1
+fi
 restart_compose_line="$(grep -n '^[[:space:]]*docker compose' "$restart_script" | head -1 | cut -d: -f1)"
 if [[ -z "$restart_helper_source_line" || -z "$restart_guard_line" || -z "$restart_compose_line" \
   || "$restart_helper_source_line" -ge "$restart_guard_line" \
@@ -2821,7 +2830,8 @@ case "$mode" in
   both-fail) export FAKE_DOCKER_FAIL_RESOURCE_INSPECTION=true; exit 37 ;;
   missing-signer-ca)
     unset FIREMUD_PRE_V1_SIGNER_FIXTURES FIREMUD_PRE_V1_NAMESPACE_UID \
-      FIREMUD_PRE_V1_CLUSTER_UID FIREMUD_PRE_V1_CONFIG_MAP_UID
+      FIREMUD_PRE_V1_CLUSTER_UID FIREMUD_PRE_V1_CONFIG_MAP_UID \
+      FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH
     export FAKE_DOCKER_REQUIRE_PRE_V1_CONFIG=true
     cert_root="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls"
     fixtures="$cert_root.pre-v1-signer"

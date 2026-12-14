@@ -251,7 +251,8 @@ class State:
             link = os.path.join(self.projection_dir, key)
             if not os.path.islink(link) or os.readlink(link) != os.path.join("..data", key):
                 raise ValueError("Unexpected projected ConfigMap key link")
-            with open(link, encoding="utf-8") as handle:
+            # Compare the bytes projection actually represents, not universal-newline text.
+            with open(link, encoding="utf-8", newline="") as handle:
                 if handle.read() != value:
                     raise ValueError("Projected ConfigMap data disagrees with retained state")
         self.data, self.resource_version = data, version
@@ -331,7 +332,7 @@ class State:
         created_links = []
         try:
             for key, value in data.items():
-                with open(os.path.join(version, key), "w", encoding="utf-8") as handle:
+                with open(os.path.join(version, key), "w", encoding="utf-8", newline="") as handle:
                     handle.write(value)
                 os.chmod(os.path.join(version, key), 0o444)
             state_path = os.path.join(version, PROJECTION_STATE_FILE)

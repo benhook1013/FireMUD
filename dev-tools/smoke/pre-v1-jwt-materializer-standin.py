@@ -32,6 +32,8 @@ PHASE_GENERATE = 2
 PHASE_RECORDED = 3
 # Fixture-only cross-image identity; mirrored in pre-v1-account-entrypoint.sh.
 SIGNER_READER_GID = 27001
+STAGING_DIRECTORY = ".standin-staging"
+STAGING_NAME = re.compile(r"write-[0-9a-f]{32}")
 PRIVATE_BUNDLE_FIELDS = {
     "version", "environmentId", "clusterId", "namespace", "operationId",
     "generation", "kid", "algorithm", "privateKeyPkcs8", "publicKeyFingerprint",
@@ -67,6 +69,7 @@ class SecretDir:
         self.reader_gid = reader_gid
         if self.reader_gid is not None:
             self._restrict_retained_slots()
+        self._clean_staging()
         self.state_file = os.path.join(path, ".standin-state.json")
         if os.path.exists(self.state_file):
             with open(self.state_file, encoding="utf-8") as handle:
@@ -114,21 +117,67 @@ class SecretDir:
         finally:
             os.close(dir_fd)
 
-    def _replace(self, target, data, mode, group=None):
-        fd, tmp = tempfile.mkstemp(dir=self.path)
+    def _open_staging(self, *, create=False):
+        parent = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
-                if group is not None:
-                    os.fchown(handle.fileno(), -1, group)
-                os.fchmod(handle.fileno(), mode)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp, target)
+            root = os.fstat(parent)
+            if root.st_uid != os.geteuid():
+                raise ValueError("signer directory is not owned by the materializer")
+            if create:
+                try:
+                    os.mkdir(STAGING_DIRECTORY, 0o700, dir_fd=parent)
+                except FileExistsError:
+                    pass
+            staging = os.open(STAGING_DIRECTORY, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            attrs = os.fstat(staging)
+            if (attrs.st_uid != os.geteuid() or attrs.st_dev != root.st_dev
+                    or stat.S_IMODE(attrs.st_mode) != 0o700):
+                os.close(staging)
+                raise ValueError("signer staging directory is not private and local")
+            return staging
         finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
+            os.close(parent)
+
+    def _clean_staging(self):
+        staging = self._open_staging(create=True)
+        try:
+            names = os.listdir(staging)
+            for name in names:
+                attrs = os.stat(name, dir_fd=staging, follow_symlinks=False)
+                if (not STAGING_NAME.fullmatch(name) or not stat.S_ISREG(attrs.st_mode)
+                        or attrs.st_uid != os.geteuid() or attrs.st_nlink != 1):
+                    raise ValueError("unrecognized signer staging artifact")
+            # Verify every entry before removing any; ambiguity must stop startup.
+            for name in names:
+                os.unlink(name, dir_fd=staging)
+            os.fsync(staging)
+        finally:
+            os.close(staging)
         self._sync_directory()
+
+    def _replace(self, target, data, mode, group=None):
+        staging = self._open_staging()
+        name = f"write-{uuid.uuid4().hex}"
+        try:
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=staging)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                    if group is not None:
+                        os.fchown(handle.fileno(), -1, group)
+                    os.fchmod(handle.fileno(), mode)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(name, target, src_dir_fd=staging)
+            finally:
+                try:
+                    os.unlink(name, dir_fd=staging)
+                except FileNotFoundError:
+                    pass
+            os.fsync(staging)
+            self._sync_directory()
+        finally:
+            os.close(staging)
 
     def _sync_directory(self):
         fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)

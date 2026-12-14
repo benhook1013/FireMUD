@@ -43,6 +43,27 @@ class ProjectionStartupTest(unittest.TestCase):
             self.assertEqual(restored.resource_version, 1)
             self.assertEqual(current.readlink(), generation)
 
+    def test_restore_preserves_literal_crlf_and_rejects_newline_drift(self):
+        with tempfile.TemporaryDirectory() as root:
+            first = seeded_state(root)
+            value = '{\r\n  "keys": []\r\n}'
+            first.data["jwks.json"] = value
+            first.restore_or_seed()
+            projected = Path(root) / "jwks.json"
+            self.assertEqual(projected.read_bytes(), value.encode("utf-8"))
+
+            restored = seeded_state(root)
+            restored.restore_or_seed()
+            self.assertEqual(restored.data, first.data)
+            self.assertEqual(restored.resource_version, first.resource_version)
+
+            projected.chmod(0o644)
+            drift = value.replace("\r\n", "\n").encode("utf-8")
+            projected.write_bytes(drift)
+            with self.assertRaisesRegex(ValueError, "data disagrees with retained state"):
+                seeded_state(root).restore_or_seed()
+            self.assertEqual(projected.read_bytes(), drift)
+
     def test_first_seed_recovers_with_an_empty_private_staging_directory(self):
         with tempfile.TemporaryDirectory() as root:
             staging = Path(tempfile.mkdtemp(prefix="..1_", dir=root))
@@ -206,12 +227,15 @@ class FixtureTlsWorkerTest(unittest.TestCase):
             return secured
 
         context.wrap_socket.side_effect = wrap
-        with patch.object(standin.ThreadingHTTPServer, "process_request_thread") as serve:
-            server.process_request_thread(connection, address)
+        def delegate(wrapped_connection, client_address):
+            self.assertIs(wrapped_connection, secured)
+            self.assertEqual(client_address, address)
+            self.assertGreater(standin.HTTP_IO_TIMEOUT_SECONDS, 0)
+            secured.settimeout.assert_called_once_with(standin.HTTP_IO_TIMEOUT_SECONDS)
 
-        self.assertGreater(standin.HTTP_IO_TIMEOUT_SECONDS, 0)
-        secured.settimeout.assert_called_once_with(standin.HTTP_IO_TIMEOUT_SECONDS)
-        serve.assert_called_once_with(secured, address)
+        with patch.object(standin.ThreadingHTTPServer, "process_request_thread", side_effect=delegate) as serve:
+            server.process_request_thread(connection, address)
+            serve.assert_called_once_with(secured, address)
 
         with patch.object(standin.ThreadingHTTPServer, "process_request_thread") as serve:
             context.wrap_socket.side_effect = TimeoutError()
