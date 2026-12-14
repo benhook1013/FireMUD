@@ -2029,6 +2029,22 @@ for ending in ("\r\n", " Canonical admission held\r\n"):
         lambda: next(chunks, None),
         [], 0, telnet_steps[1][1], 1, "".join,
     ) == "ERROR ADMISSION_UNAVAILABLE" + ending
+for initial, drained in (
+    ("OK PLAY\r\nERROR ADMISSION_UNAVAILABLE\r\n", ""),
+    ("ERROR ADMISSION_UNAVAILABLE\r\nOK PLAY Already admitted\r\n", ""),
+    ("ERROR ADMISSION_UNAVAILABLE\r\n", "OK PLAY Already admitted\r\n"),
+):
+    chunks = iter((initial,))
+    try:
+        smoke_common.wait_for_incremental_response(
+            lambda: next(chunks, None),
+            [], 0, telnet_steps[1][1], 1, "".join,
+            drain_remaining=lambda: drained,
+        )
+    except smoke_common.ExplicitProtocolFailure as exc:
+        assert "OK PLAY" in exc.response
+    else:
+        raise AssertionError("Mixed successful PLAY and denial incorrectly passed the proof")
 
 fixture_steps = smoke_common.canonical_fixture_play_steps(
     "demo@example.com", "swordfish", "demo", "OK WORLDS", "OK LOGIN", "OK PLAY", "OK LOOK"
@@ -2698,7 +2714,7 @@ reset_command=(
 )
 assert_command_rejects "authenticated project name" "${reset_command[@]}" --project-name=other
 [[ -e "$FAKE_DOCKER_STATE/containers" && -e "$receipt_dir/source-receipt.json" ]]
-rm -f "$FAKE_DOCKER_STATE/compose-down"
+rm -f "$FAKE_DOCKER_STATE/compose-down" "$FAKE_DOCKER_STATE/compose-down-project"
 assert_command_rejects "could not prove the claimed project is empty" \
   env FAKE_DOCKER_FAIL_INSPECTION_AFTER_DOWN=true "${reset_command[@]}"
 [[ -e "$marker_path" && -e "$receipt_dir/source-receipt.json" ]]

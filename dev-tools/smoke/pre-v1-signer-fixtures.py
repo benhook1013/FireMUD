@@ -163,13 +163,11 @@ def validate_retained_api_identity(out, binding):
         if not isinstance(value, str) or not value or value != binding[field]:
             raise ValueError("retained API identity and Account binding disagree")
     config_map_uid = identity.get("configMapUid")
-    invalid_config_map_uid = "retained ConfigMap UID is not a canonical nonzero UUID"
-    try:
-        parsed_uid = uuid.UUID(config_map_uid if isinstance(config_map_uid, str) else "")
-    except ValueError as exc:
-        raise ValueError(invalid_config_map_uid) from exc
-    if not parsed_uid.int or str(parsed_uid) != config_map_uid:
-        raise ValueError(invalid_config_map_uid)
+    # Match AccountJwtJwksApiBinding.validUid for ConfigMap metadata.
+    if not isinstance(config_map_uid, str) or not re.fullmatch(
+        r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", config_map_uid
+    ):
+        raise ValueError("retained ConfigMap UID does not match Account's UUID grammar")
     stand_in = read_bounded_fixture(out / "kube/token", 16 * 1024)
     account = read_bounded_fixture(out / "api-token/token", 16 * 1024)
     # Match AccountJwtJwksApiBinding's protected bearer syntax before comparing projections.

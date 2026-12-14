@@ -76,12 +76,11 @@ class ProjectionStartupTest(unittest.TestCase):
 
 
 class FixtureTlsWorkerTest(unittest.TestCase):
-    def test_listener_dispatches_before_handshake_and_worker_restores_request_timeout(self):
+    def test_listener_dispatches_before_handshake_and_worker_bounds_request_io(self):
         self.assertIs(standin.TlsThreadingHTTPServer.get_request, standin.ThreadingHTTPServer.get_request)
         server = standin.TlsThreadingHTTPServer.__new__(standin.TlsThreadingHTTPServer)
         connection, secured, context = Mock(), Mock(), Mock()
         address = ("127.0.0.1", 1)
-        connection.gettimeout.return_value = None
         server.tls_context = context
 
         def wrap(connection_to_wrap, *, server_side):
@@ -94,7 +93,8 @@ class FixtureTlsWorkerTest(unittest.TestCase):
         with patch.object(standin.ThreadingHTTPServer, "process_request_thread") as serve:
             server.process_request_thread(connection, address)
 
-        secured.settimeout.assert_called_once_with(None)
+        self.assertGreater(standin.HTTP_IO_TIMEOUT_SECONDS, 0)
+        secured.settimeout.assert_called_once_with(standin.HTTP_IO_TIMEOUT_SECONDS)
         serve.assert_called_once_with(secured, address)
 
         with patch.object(standin.ThreadingHTTPServer, "process_request_thread") as serve:

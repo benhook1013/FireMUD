@@ -107,6 +107,20 @@ class FixtureWebSocketTransportTest(unittest.TestCase):
             self.assertEqual(0, reused.returncode, reused.stderr)
             self.assertEqual(created.stdout, reused.stdout)
 
+            # Only this test's generated key is read and replaced, never a real fixture.
+            key = cert.with_suffix(".key")
+            encrypted_key = subprocess.check_output(
+                ["openssl", "pkey", "-in", str(key), "-aes-256-cbc", "-passout", "pass:synthetic-test"],
+                timeout=5,
+            )
+            key.write_bytes(encrypted_key)
+            rejected = configure("reuse-only")
+            self.assertNotEqual(0, rejected.returncode)
+            self.assertEqual(b"", rejected.stdout)
+            self.assertIn(b"fixture client key is unusable", rejected.stderr)
+            self.assertNotIn(b"pass phrase", rejected.stderr)
+            self.assertEqual(encrypted_key, key.read_bytes())
+
     def test_compose_projection_is_loopback_only_and_explicit(self):
         source = (ROOT / "docker" / "docker-compose.pre-v1-login.override.yml").read_text()
         stanza = source.split("\n  game-session-service:\n", 1)[1].split("\n  tcp-proxy-service:", 1)[0]
