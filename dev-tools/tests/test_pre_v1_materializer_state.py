@@ -41,6 +41,7 @@ GRPC = SimpleNamespace(
     StatusCode=SimpleNamespace(
         ALREADY_EXISTS="ALREADY_EXISTS",
         FAILED_PRECONDITION="FAILED_PRECONDITION",
+        NOT_FOUND="NOT_FOUND",
     ),
 )
 
@@ -85,6 +86,8 @@ class MaterializerStateTest(unittest.TestCase):
         expected_current = bundle(prior_bytes, "generation-1", "prior-fixture")
         cases = (
             ("matching slots", expected_pending, expected_current, True),
+            ("resumes prepared", expected_pending, expected_current, True),
+            ("stale Secret version", expected_pending, expected_current, False),
             ("pending different key bytes", bundle(
                 other_bytes, "generation-2", "new-fixture", fingerprints[new_bytes]
             ), expected_current, False),
@@ -120,6 +123,10 @@ class MaterializerStateTest(unittest.TestCase):
                     target_generation="generation-2",
                     target_kid="new-fixture",
                     target_public_key_fingerprint=fingerprints[new_bytes],
+                    expected_secret_uid=secret.uid,
+                    expected_secret_resource_version=(
+                        "9" if name == "stale Secret version" else secret.resource_version
+                    ),
                     expected_previous_generation="generation-1",
                     expected_previous_kid="prior-fixture",
                     expected_previous_public_key_fingerprint=fingerprints[prior_bytes],
@@ -139,10 +146,16 @@ class MaterializerStateTest(unittest.TestCase):
                     return SimpleNamespace(**vars(report), public_receipt_digest="fixture-receipt")
 
                 stub = SimpleNamespace(
-                    GetCurrentGenerationRequest=mock.Mock(return_value=Report(phase=0)),
+                    GetCurrentGenerationRequest=mock.Mock(
+                        return_value=Report(phase=materializer.PHASE_RECORDED)
+                    ),
                     GetCurrentPromotionRequest=mock.Mock(return_value=promotion),
                     RecordPrivatePromotionResult=mock.Mock(side_effect=acknowledge),
                 )
+                if name == "resumes prepared":
+                    stub.GetCurrentGenerationRequest.side_effect = (
+                        materializer.GenerationPhaseUnavailable()
+                    )
                 before = (root / ".standin-state.json").read_bytes()
                 self.assertEqual(allowed, materializer.reconcile(pb, stub, secret, marker))
                 if not allowed:
