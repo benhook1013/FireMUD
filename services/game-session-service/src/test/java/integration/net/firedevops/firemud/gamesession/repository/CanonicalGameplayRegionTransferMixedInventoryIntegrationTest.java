@@ -451,6 +451,28 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
         loseLastMarker, 2 * CanonicalGameplayRegionOwnerTransferRepository.PAGE_SIZE + 1);
   }
 
+  @Test
+  void pagedRetryRequiresProvenExpiryAndExactFailure() {
+    String expiry = "Protected observation is expired or out of window";
+    assertThat(mayRetryObservationRejection(true, true, expiry)).isTrue();
+    assertThat(mayRetryObservationRejection(true, false, expiry)).isFalse();
+    assertThat(mayRetryObservationRejection(false, true, expiry)).isFalse();
+    assertThat(
+            mayRetryObservationRejection(true, true, "Protected observation owner context changed"))
+        .isFalse();
+    assertThat(
+            mayRetryObservationRejection(
+                true, true, "Original NEW capacity execution is indeterminate"))
+        .isFalse();
+  }
+
+  private static boolean mayRetryObservationRejection(
+      boolean paged, boolean expiryProven, String reason) {
+    return paged
+        && expiryProven
+        && "Protected observation is expired or out of window".equals(reason);
+  }
+
   private void calibrateMixedRetainedExecutionHandoff(boolean loseLastMarker, int cohortSize)
       throws Exception {
     try (var proof =
@@ -596,10 +618,7 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
             // this attempt; the next call must obtain a fresh observation.
             boolean provenExpiry =
                 attemptDeadline.isExpired() || observationAttempt.signedWindowElapsed();
-            if (cohortSize == 3
-                || !provenExpiry
-                || !"Protected observation is expired or out of window"
-                    .equals(rejected.getMessage())) {
+            if (!mayRetryObservationRejection(pages > 1, provenExpiry, rejected.getMessage())) {
               throw rejected;
             }
           } catch (DataAccessException commitFailure) {

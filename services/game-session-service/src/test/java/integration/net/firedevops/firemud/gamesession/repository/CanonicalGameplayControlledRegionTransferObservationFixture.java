@@ -35,7 +35,6 @@ final class CanonicalGameplayControlledRegionTransferObservationFixture {
   private final Duration observationLatency;
   private final AtomicInteger observationCount = new AtomicInteger();
 
-
   CanonicalGameplayControlledRegionTransferObservationFixture() throws Exception {
     this(Clock.systemUTC());
   }
