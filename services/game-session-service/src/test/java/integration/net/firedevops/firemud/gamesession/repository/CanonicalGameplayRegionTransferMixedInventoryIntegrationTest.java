@@ -409,11 +409,14 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
         boolean provenExpiry =
             attemptDeadline.isExpired() || observationAttempt.signedWindowElapsed();
         if (!isProvenObservationExpiry(provenExpiry, rejected.getMessage())) throw rejected;
-      } catch (IllegalStateException awaitingAnotherVerificationPage) {
-        // Dispatch precedes verification. A single advance can verify only
-        // the first retained page; its ordinary hold does not undo dispatch.
-        assertThat(awaitingAnotherVerificationPage)
-            .hasMessage("Normal region handoff requires complete current transfer evidence");
+      } catch (IllegalStateException held) {
+        // The ordinary paged hold or an exact freshness refusal during verification leaves the
+        // completed dispatches intact. Neither replaces the SQL and Redis receipt checks below.
+        if (!"Normal region handoff requires complete current transfer evidence"
+                .equals(held.getMessage())
+            && !isVerificationObservationExpiry(held)) {
+          throw held;
+        }
       }
 
       assertThat(
@@ -467,6 +470,19 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
                   pageSize))
           .isEqualTo(firstPage);
     }
+  }
+
+  private static boolean isVerificationObservationExpiry(IllegalStateException held) {
+    var origin = held.getStackTrace();
+    String repository = CanonicalGameplayRegionOwnerTransferRepository.class.getName();
+    return "Normal region owner transfer is held".equals(held.getMessage())
+        && origin.length >= 3
+        && origin[0].getClassName().equals(repository)
+        && origin[0].getMethodName().equals("unavailable")
+        && origin[1].getClassName().equals(repository)
+        && origin[1].getMethodName().equals("requireLiveObservation")
+        && origin[2].getClassName().equals(repository)
+        && origin[2].getMethodName().startsWith("lambda$retainVerification$");
   }
 
   @ParameterizedTest
