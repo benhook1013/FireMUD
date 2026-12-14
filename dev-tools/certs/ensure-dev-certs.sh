@@ -167,24 +167,30 @@ ensure_compose_mtls_certs() {
     return 1
   fi
 
+  workloads_dir="$requested_root/workloads"
+  if [[ -L "$workloads_dir" || ( -e "$workloads_dir" && ! -d "$workloads_dir" ) ]]; then
+    echo "Compose mTLS workloads path must be a real directory." >&2
+    return 1
+  fi
   authority_dir="$requested_root/authority"
   if [[ ! -e "$authority_dir" ]]; then
-    [[ "$mode" != reuse-only ]] || { echo "Retained Compose mTLS authority is missing." >&2; return 1; }
+    if [[ "$mode" == reuse-only || -e "$workloads_dir" ]]; then
+      echo "Retained Compose mTLS authority is missing." >&2
+      echo "Start a new claimed smoke run to generate a fresh certificate fixture." >&2
+      return 1
+    fi
     mkdir -m 700 -- "$authority_dir"
   fi
   if [[ -L "$authority_dir" || ! -d "$authority_dir" ]]; then
     echo "Compose mTLS authority path must be a real directory." >&2
     return 1
   fi
-  if [[ "$mode" != reuse-only ]]; then
-    chmod 700 "$authority_dir"
-  fi
   if [[ "$(stat -Lc '%u %a %F' "$authority_dir")" != "$owner_id 700 directory" ]]; then
     echo "Compose mTLS authority fixture must be an owner-only (0700) directory." >&2
     return 1
   fi
   if [[ ! -f "$authority_dir/ca.crt" || ! -f "$authority_dir/ca.key" || ! -f "$authority_dir/client.crt" || ! -f "$authority_dir/client.key" ]]; then
-    if [[ "$mode" == reuse-only || -n "$(find "$authority_dir" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+    if [[ "$mode" == reuse-only || -e "$workloads_dir" || -n "$(find "$authority_dir" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
       echo "Compose mTLS authority fixture is incomplete; refusing to replace existing material." >&2
       return 1
     fi
@@ -192,6 +198,8 @@ ensure_compose_mtls_certs() {
     # The general-purpose generator makes its output directory traversable.
     # Restore this run-owned authority's private mode before reuse can see it.
     chmod 700 -- "$authority_dir" || return 1
+    chmod 600 -- "$authority_dir/ca.key" "$authority_dir/client.key" || return 1
+    chmod 644 -- "$authority_dir/ca.crt" "$authority_dir/client.crt" || return 1
   fi
   local authority_file
   for authority_file in ca.crt ca.key client.crt client.key; do
@@ -200,17 +208,13 @@ ensure_compose_mtls_certs() {
       return 1
     fi
   done
-  if [[ "$mode" == reuse-only ]]; then
-    for authority_file in ca.key client.key; do
-      if [[ "$(stat -Lc '%u %a' "$authority_dir/$authority_file")" != "$owner_id 600" ]]; then
-        echo "Retained Compose mTLS authority/$authority_file must already be owned by the invoking user and have mode 0600." >&2
-        return 1
-      fi
-    done
-  else
-    chmod 600 "$authority_dir/ca.key" "$authority_dir/client.key"
-    chmod 644 "$authority_dir/ca.crt" "$authority_dir/client.crt"
-  fi
+  for authority_file in ca.key client.key; do
+    if [[ "$(stat -Lc '%u %a' "$authority_dir/$authority_file")" != "$owner_id 600" ]]; then
+      echo "Retained Compose mTLS authority/$authority_file must already be owned by the invoking user and have mode 0600." >&2
+      echo "Start a new claimed smoke run to generate a fresh certificate fixture." >&2
+      return 1
+    fi
+  done
   if ! compose_certificate_matches_private_key "$authority_dir/ca.crt" "$authority_dir/ca.key" 2>/dev/null; then
     echo "Compose mTLS authority certificate and private key do not match or could not be read." >&2
     echo "Start a new claimed smoke run to generate a fresh certificate fixture." >&2
@@ -218,7 +222,6 @@ ensure_compose_mtls_certs() {
   fi
   openssl verify -trusted "$authority_dir/ca.crt" "$authority_dir/client.crt" >/dev/null
 
-  workloads_dir="$requested_root/workloads"
   local -a services=(
     account-service gateway automation-scripting-service entity-management-service
     game-design-service game-logic-service game-session-service logging-admin-service
