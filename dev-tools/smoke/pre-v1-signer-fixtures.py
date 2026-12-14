@@ -144,7 +144,7 @@ def validate_mounted_tls(out, authority_ca):
         if sha256_hex(public_der) != leaf_pin:
             raise ValueError("retained TLS certificate and key mismatch")
         if name == "materializer":
-            validate_materializer_pin(out / "materializer-binding/binding.properties", leaf_pin)
+            validate_materializer_pin(out / "materializer-binding/binding.properties", leaf_pin, binding)
             validate_readiness_binding(out / "readiness-binding/binding.properties", leaf_pin,
                                        time.time_ns() // 1_000_000_000)
 
@@ -210,7 +210,7 @@ def read_binding_properties(binding_path, limit):
     return fields
 
 
-def validate_materializer_pin(binding_path, leaf_pin):
+def validate_materializer_pin(binding_path, leaf_pin, api_binding):
     # The Compose generator writes one pin; rotation uses a fresh claimed run.
     fields = read_binding_properties(binding_path, 16 * 1024)
     if (set(fields) != set(MATERIALIZER_DIGEST_FIELDS) | {"enabled", "bindingDigest"}
@@ -220,6 +220,11 @@ def validate_materializer_pin(binding_path, leaf_pin):
         raise ValueError("retained materializer certificate pin mismatch")
     if fields["bindingDigest"] != materializer_binding_digest(fields):
         raise ValueError("retained materializer binding digest is invalid")
+    shared_fields = ("environmentId", "clusterId", "namespace",
+                     "expectedClusterIncarnationUid", "expectedNamespaceUid")
+    if any(fields[field] != api_binding[field] for field in shared_fields):
+        raise ValueError("retained materializer and API bindings disagree")
+
 
 def unique_fixture_json_object(pairs):
     out = {}
