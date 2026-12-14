@@ -21,6 +21,7 @@ and a deployed materializer are owed before v1.
 import argparse
 import base64
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -35,10 +36,24 @@ NAMESPACE = "dev"
 ENVIRONMENT_ID = "compose"
 CLUSTER_ID = "compose-local"
 MATERIALIZER = "account-jwt-materializer"
+MATERIALIZER_URI = f"spiffe://firemud/ns/{NAMESPACE}/sa/{MATERIALIZER}"
 API_HOST = "pre-v1-kube-api"
 API_PORT = 6443
 ACCOUNT_MOUNTED_CA = "/etc/firemud/account-jwt-api/serving-ca.pem"
 ACCOUNT_MOUNTED_BEARER = "/var/run/secrets/firemud/account-jwt-api-token/token"
+ACCOUNT_BINDING_MAX_BYTES = 16 * 1024
+COMPOSE_API_PROFILE = {
+    "version": "account-jwt-jwks-api-binding/v1",
+    "enabled": "true",
+    "environmentId": ENVIRONMENT_ID,
+    "clusterId": CLUSTER_ID,
+    "namespace": NAMESPACE,
+    "apiServerUrl": f"https://{API_HOST}:{API_PORT}",
+    "tlsServerName": API_HOST,
+    "expectedApiUsername": f"system:serviceaccount:{NAMESPACE}:account-service",
+}
+RECEIVER_PORT = 6565
+ACCOUNT_RECEIVER_IP = "172.30.0.21"
 BINDING_SCOPE_FIELDS = ("environmentId", "clusterId", "namespace",
                         "expectedClusterIncarnationUid", "expectedNamespaceUid")
 
@@ -93,6 +108,12 @@ def run(*args):
     subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def write_private_fixture(path, text):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(text)
+
+
 def leaf(ca_dir, out_dir, name, sans, client):
     out_dir.mkdir(parents=True, exist_ok=True)
     key, csr, crt, ext = (out_dir / n for n in ("tls.key", "tls.csr", "tls.crt", "ext.cnf"))
@@ -123,17 +144,23 @@ def spki_sha256(cert):
     return sha256_hex(spki)
 
 
+def read_retained_api_binding(path):
+    binding = json.loads(read_bounded_fixture(path, ACCOUNT_BINDING_MAX_BYTES).decode("utf-8"),
+                         object_pairs_hook=unique_fixture_json_object)
+    validate_api_binding_digest(binding)
+    if any(binding[field] != value for field, value in COMPOSE_API_PROFILE.items()):
+        raise ValueError("retained API binding does not match the supported Compose profile")
+    return binding
+
+
 def validate_mounted_tls(out, authority_ca, inventory):
     """Check the exact TLS files mounted by the retained local Compose fixture."""
     api = out / "account-jwt-api"
-    binding = json.loads((api / "binding.json").read_text(), object_pairs_hook=unique_fixture_json_object)
-    validate_api_binding_digest(binding)
+    binding = read_retained_api_binding(api / "binding.json")
     if binding["bearerTokenPath"] != ACCOUNT_MOUNTED_BEARER:
         raise ValueError("retained mounted bearer path mismatch")
     validate_inventory_api_binding(inventory, binding)
     validate_retained_api_identity(out, binding)
-    if binding["tlsServerName"] != API_HOST:
-        raise ValueError("retained API hostname mismatch")
     mounted_ca = (api / "serving-ca.pem").read_bytes()
     if (mounted_ca != authority_ca.read_bytes()
             or binding["servingCaPath"] != ACCOUNT_MOUNTED_CA
@@ -150,6 +177,7 @@ def validate_mounted_tls(out, authority_ca, inventory):
         if sha256_hex(public_der) != leaf_pin:
             raise ValueError("retained TLS certificate and key mismatch")
         if name == "materializer":
+            validate_materializer_uri(cert)
             validate_materializer_pin(out / "materializer-binding/binding.properties", leaf_pin, binding)
             validate_readiness_binding(out / "readiness-binding/binding.properties", leaf_pin,
                                        time.time_ns() // 1_000_000_000, binding)
@@ -222,12 +250,25 @@ def read_binding_properties(binding_path, limit):
     return fields
 
 
+def validate_materializer_uri(cert):
+    result = subprocess.run(
+        ["openssl", "x509", "-in", str(cert), "-noout", "-ext", "subjectAltName"],
+        check=True, capture_output=True, text=True,
+    )
+    san_lines = result.stdout.strip().splitlines()
+    # This fixture issues exactly one SAN: the URI in the protected binding.
+    if len(san_lines) != 2 or san_lines[1].strip() != f"URI:{MATERIALIZER_URI}":
+        raise ValueError("retained materializer certificate URI SAN mismatch")
+
+
 def validate_materializer_pin(binding_path, leaf_pin, api_binding):
     # The Compose generator writes one pin; rotation uses a fresh claimed run.
     fields = read_binding_properties(binding_path, 16 * 1024)
     if (set(fields) != set(MATERIALIZER_DIGEST_FIELDS) | {"enabled", "bindingDigest"}
             or fields["enabled"] != "true"):
         raise ValueError("retained materializer binding fields are invalid")
+    if fields["expectedPeerUri"] != MATERIALIZER_URI:
+        raise ValueError("retained materializer binding URI does not match the Compose profile")
     if fields["peerSpkiSha256Pins"] != leaf_pin:
         raise ValueError("retained materializer certificate pin mismatch")
     if fields["bindingDigest"] != materializer_binding_digest(fields):
@@ -257,6 +298,70 @@ def is_inventory_digest_value(value):
     return type(value) is int and abs(value) <= (1 << 53) - 1
 
 
+def compose_validator_fields(validator_id):
+    profiles = [{"tokenProfile": "game-session-account-delegation", "audience": "account-service"}]
+    if validator_id == "account-service":
+        profiles = [
+            {"tokenProfile": "control-ui", "audience": "control-ui"},
+            {"tokenProfile": "player-bootstrap", "audience": "player-bootstrap"},
+            *profiles,
+        ]
+    digest_end = {"account-service": "2", "game-session-service": "1"}[validator_id]
+    return {
+        "validatorId": validator_id,
+        "deploymentName": validator_id,
+        "selector": {"app": validator_id},
+        "replicas": 1,
+        "containerName": validator_id,
+        # Compose has no registry digest; the stand-in API reports this value.
+        "image": f"firemud/{validator_id}@sha256:" + "0" * 63 + digest_end,
+        "jwksUri": "https://account-service/.well-known/jwks.json",
+        "maxCacheAgeSeconds": 60,
+        "profiles": profiles,
+        "receiverServiceUri": f"spiffe://firemud/ns/{NAMESPACE}/sa/{validator_id}",
+        "receiverPort": RECEIVER_PORT,
+    }
+
+
+def valid_compose_inventory_uid(value):
+    return (isinstance(value, str) and not value.startswith("00000000-")
+            and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+                             value) is not None)
+
+
+def validate_compose_inventory_schema(inventory):
+    validators = inventory["validators"]
+    expected_ids = {"account-service", "game-session-service"}
+    pod_uids, pod_ips, pod_pins = set(), set(), set()
+    for item in validators:
+        if (not isinstance(item, dict) or not isinstance(item.get("validatorId"), str)
+                or item["validatorId"] not in expected_ids):
+            raise ValueError("retained Compose inventory validator is invalid")
+        validator_id = item["validatorId"]
+        expected_ids.remove(validator_id)
+        fields = compose_validator_fields(validator_id)
+        if (set(item) != fields.keys() | {"deploymentUid", "receiverPods"}
+                or any(item[key] != value for key, value in fields.items())
+                or not valid_compose_inventory_uid(item["deploymentUid"])):
+            raise ValueError("retained Compose inventory validator fields are invalid")
+        pods = item["receiverPods"]
+        if not isinstance(pods, list) or len(pods) != 1 or not isinstance(pods[0], dict):
+            raise ValueError("retained Compose inventory receiver pod is invalid")
+        pod = pods[0]
+        if set(pod) != {"podUid", "podIp", "leafSpkiSha256"}:
+            raise ValueError("retained Compose inventory receiver pod fields are invalid")
+        uid, ip, pin = pod["podUid"], pod["podIp"], pod["leafSpkiSha256"]
+        if (not valid_compose_inventory_uid(uid) or uid in pod_uids
+                or not isinstance(ip, str) or ip != str(ipaddress.IPv4Address(ip)) or ip in pod_ips
+                or not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{64}", pin) or pin in pod_pins):
+            raise ValueError("retained Compose inventory receiver identity is invalid")
+        pod_uids.add(uid)
+        pod_ips.add(ip)
+        pod_pins.add(pin)
+    if expected_ids:
+        raise ValueError("retained Compose inventory is missing a required validator")
+
+
 def read_retained_inventory(path):
     inventory = json.loads(read_bounded_fixture(path, 32 * 1024).decode("utf-8"),
                            object_pairs_hook=unique_fixture_json_object)
@@ -274,6 +379,11 @@ def read_retained_inventory(path):
     preimage = {k: v for k, v in inventory.items() if k != "bindingDigest"}
     if inventory["bindingDigest"] != sha256_hex(canonical_json(preimage)):
         raise ValueError("retained inventory binding digest is invalid")
+    if any(not valid_compose_inventory_uid(inventory[field]) for field in (
+        "expectedClusterIncarnationUid", "expectedNamespaceUid"
+    )):
+        raise ValueError("retained Compose inventory scope identity is invalid")
+    validate_compose_inventory_schema(inventory)
     return inventory
 
 
@@ -321,10 +431,28 @@ def validate_retained_fixtures(out, ca_dir, account_leaf, validator_leaf):
     """Verify the frozen local Compose fixture without renewing it."""
     inventory_path = out / "account-jwt-api/validator-inventory.json"
     inventory = read_retained_inventory(inventory_path)
-    for validator_id, cert in (("account-service", account_leaf), ("game-session-service", validator_leaf)):
-        matches = [item for item in inventory["validators"] if item["validatorId"] == validator_id]
-        pin = spki_sha256(cert)
-        if len(matches) != 1 or [pod["leafSpkiSha256"] for pod in matches[0]["receiverPods"]] != [pin]:
+    certs = {"account-service": account_leaf, "game-session-service": validator_leaf}
+    validators = inventory["validators"]
+    if (len(validators) != len(certs) or any(
+        not isinstance(item, dict) or not isinstance(item.get("validatorId"), str) for item in validators
+    ) or {item["validatorId"] for item in validators} != set(certs)):
+        raise ValueError("retained inventory does not match the Compose validator list")
+    receiver_ips = set()
+    for item in validators:
+        validator_id = item["validatorId"]
+        pods = item.get("receiverPods")
+        if (type(item.get("replicas")) is not int or item["replicas"] != 1
+                or item.get("receiverServiceUri") != f"spiffe://firemud/ns/{NAMESPACE}/sa/{validator_id}"
+                or item.get("receiverPort") != RECEIVER_PORT
+                or not isinstance(pods, list) or len(pods) != 1 or not isinstance(pods[0], dict)):
+            raise ValueError("retained inventory does not match the Compose receiver topology")
+        pod_ip = pods[0].get("podIp")
+        if not isinstance(pod_ip, str) or not pod_ip or pod_ip in receiver_ips:
+            raise ValueError("retained inventory requires distinct Compose receiver IPs")
+        receiver_ips.add(pod_ip)
+    for item in validators:
+        validator_id = item["validatorId"]
+        if item["receiverPods"][0].get("leafSpkiSha256") != spki_sha256(certs[validator_id]):
             raise ValueError("retained workload certificate pin mismatch")
 
     # Validate the actual certificates and their time windows against the
@@ -478,6 +606,14 @@ def main():
     if args.validator_ip is None:
         parser.error("--validator-ip is required when generating fixtures")
     try:
+        canonical_validator_ip = str(ipaddress.IPv4Address(args.validator_ip))
+    except ValueError:
+        parser.error("--validator-ip must be a canonical IPv4 address")
+    if args.validator_ip != canonical_validator_ip:
+        parser.error("--validator-ip must be a canonical IPv4 address")
+    if args.validator_ip == ACCOUNT_RECEIVER_IP:
+        parser.error("--validator-ip must differ from the Account receiver IP")
+    try:
         out = create_output_directory(args.output_dir, args.compose_bind_mounts)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
@@ -496,36 +632,29 @@ def main():
     kube = out / "kube"
     leaf(args.compose_ca_dir, kube, API_HOST, [f"DNS:{API_HOST}"], client=False)
     token = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
-    (kube / "token").write_text(token)
+    write_private_fixture(kube / "token", token)
     api_token = out / "api-token"
     api_token.mkdir(exist_ok=True)
-    (api_token / "token").write_text(token)
+    write_private_fixture(api_token / "token", token)
 
     api = out / "account-jwt-api"
     api.mkdir(exist_ok=True)
     ca_bytes = (args.compose_ca_dir / "ca.crt").read_bytes()
     (api / "serving-ca.pem").write_bytes(ca_bytes)
     api_binding = {
-        "version": "account-jwt-jwks-api-binding/v1",
-        "enabled": "true",
+        **COMPOSE_API_PROFILE,
         "configRevision": "pre-v1-compose-1",
-        "environmentId": ENVIRONMENT_ID,
-        "clusterId": CLUSTER_ID,
-        "apiServerUrl": identity["apiServerUrl"],
-        "tlsServerName": API_HOST,
         "servingCaPath": ACCOUNT_MOUNTED_CA,
         "servingCaSha256": sha256_hex(ca_bytes),
         "bearerTokenPath": ACCOUNT_MOUNTED_BEARER,
-        "namespace": NAMESPACE,
         "expectedClusterIncarnationUid": identity["expectedClusterIncarnationUid"],
         "expectedNamespaceUid": identity["expectedNamespaceUid"],
-        "expectedApiUsername": identity["apiUsername"],
     }
     api_binding["bindingDigest"] = api_binding_digest(api_binding)
     (api / "binding.json").write_text(json.dumps(api_binding, indent=2) + "\n")
 
     materializer = out / "materializer"
-    peer_uri = f"spiffe://firemud/ns/{NAMESPACE}/sa/{MATERIALIZER}"
+    peer_uri = MATERIALIZER_URI
     crt, _ = leaf(args.compose_ca_dir, materializer, MATERIALIZER, [f"URI:{peer_uri}"], client=True)
     (materializer / "ca.crt").write_bytes(ca_bytes)
     trust_file = {
@@ -590,54 +719,18 @@ def main():
         # self-attested in this fixture, so the Account Pod IP is a placeholder.
         "validators": [
             {
-                "validatorId": "account-service",
-                "deploymentName": "account-service",
+                **compose_validator_fields(validator_id),
                 "deploymentUid": str(uuid.uuid4()),
-                "selector": {"app": "account-service"},
-                "replicas": 1,
-                "containerName": "account-service",
-                "image": "firemud/account-service@sha256:" + "0" * 63 + "2",
-                "jwksUri": "https://account-service/.well-known/jwks.json",
-                "maxCacheAgeSeconds": 60,
-                "profiles": [
-                    {"tokenProfile": "control-ui", "audience": "control-ui"},
-                    {"tokenProfile": "player-bootstrap", "audience": "player-bootstrap"},
-                    {"tokenProfile": "game-session-account-delegation", "audience": "account-service"},
-                ],
-                "receiverServiceUri": f"spiffe://firemud/ns/{NAMESPACE}/sa/account-service",
-                "receiverPort": 6565,
-                "receiverPods": [
-                    {
-                        "podUid": str(uuid.uuid4()),
-                        "podIp": "172.30.0.21",
-                        "leafSpkiSha256": spki_sha256(args.account_leaf),
-                    }
-                ],
-            },
-            {
-                "validatorId": "game-session-service",
-                "deploymentName": "game-session-service",
-                "deploymentUid": str(uuid.uuid4()),
-                "selector": {"app": "game-session-service"},
-                "replicas": 1,
-                "containerName": "game-session-service",
-                # Compose builds have no registry digest; the stand-in API reports this one.
-                "image": "firemud/game-session-service@sha256:" + "0" * 63 + "1",
-                "jwksUri": "https://account-service/.well-known/jwks.json",
-                "maxCacheAgeSeconds": 60,
-                "profiles": [
-                    {"tokenProfile": "game-session-account-delegation", "audience": "account-service"}
-                ],
-                "receiverServiceUri": f"spiffe://firemud/ns/{NAMESPACE}/sa/game-session-service",
-                "receiverPort": 6565,
-                "receiverPods": [
-                    {
-                        "podUid": str(uuid.uuid4()),
-                        "podIp": args.validator_ip,
-                        "leafSpkiSha256": spki_sha256(args.validator_leaf),
-                    }
-                ],
+                "receiverPods": [{
+                    "podUid": str(uuid.uuid4()),
+                    "podIp": receiver_ip,
+                    "leafSpkiSha256": spki_sha256(leaf),
+                }],
             }
+            for validator_id, receiver_ip, leaf in (
+                ("account-service", ACCOUNT_RECEIVER_IP, args.account_leaf),
+                ("game-session-service", args.validator_ip, args.validator_leaf),
+            )
         ],
     }
     inventory["bindingDigest"] = sha256_hex(canonical_json(inventory))
@@ -649,11 +742,11 @@ def main():
         (keyrings / name).mkdir(parents=True, exist_ok=True)
     key = lambda: b64url_raw(secrets.token_bytes(32))
     retained_until = (int(time.time()) + 30 * 24 * 3600) * 1000
-    (keyrings / "request-digest" / "keyring").write_text(
+    write_private_fixture(keyrings / "request-digest" / "keyring",
         "firemud-account-credential-request-digest-keyring-v1\n"
         f"active compose-1 {retained_until} {key()}\n"
     )
-    (keyrings / "response-envelope" / "keyring").write_text(
+    write_private_fixture(keyrings / "response-envelope" / "keyring",
         "firemud-account-response-envelope-keyring-v1\n" f"active compose-1 {key()}\n"
     )
 

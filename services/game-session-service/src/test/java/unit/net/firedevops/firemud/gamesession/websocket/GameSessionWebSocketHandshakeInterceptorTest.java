@@ -14,11 +14,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
+import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import net.firedevops.firemud.gamesession.command.text.ObservedDirectTextTransport;
+import net.firedevops.firemud.gamesession.data.RunOwnedCanonicalLaunchPreparationOwner;
+import net.firedevops.firemud.gamesession.data.RunOwnedInitialAdmissionLaunchEvidence;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.server.ServerHttpResponse;
 import org.springframework.http.server.ServletServerHttpRequest;
 import org.springframework.http.server.ServletServerHttpResponse;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 
@@ -28,12 +33,37 @@ class GameSessionWebSocketHandshakeInterceptorTest {
       new GameSessionWebSocketHandshakeInterceptor();
 
   @Test
-  void claimedFixtureWebSocketUsesItsOwnPinnedCertificateAndServerCoordinates() throws Exception {
+  void environmentConstructorRefusesFixtureUnlessExplicitlyEnabled() throws Exception {
     byte[] leaf = {1, 2, 3};
-    Runnable verifyFixture = mock(Runnable.class);
+    @SuppressWarnings("unchecked")
+    ObjectProvider<RunOwnedCanonicalLaunchPreparationOwner> fixture = mock(ObjectProvider.class);
     var configured =
         new GameSessionWebSocketHandshakeInterceptor(
-            true, 8444, "test", certificateDigest(leaf), verifyFixture);
+            true, 8444, "test", certificateDigest(leaf), new MockEnvironment(), fixture);
+    var attributes = new HashMap<String, Object>();
+    var response = new MockHttpServletResponse();
+
+    assertThat(
+            fixtureHandshake(configured, fixtureWebSocketRequest(8444, leaf), attributes, response))
+        .isFalse();
+    assertThat(response.getStatus()).isEqualTo(403);
+    assertThat(attributes).doesNotContainKey(AuthenticatedDirectTextIngress.ATTRIBUTE);
+    verifyNoInteractions(fixture);
+  }
+
+  @Test
+  void claimedFixtureWebSocketUsesItsOwnPinnedCertificateAndServerCoordinates() throws Exception {
+    byte[] leaf = {1, 2, 3};
+    @SuppressWarnings("unchecked")
+    ObjectProvider<RunOwnedCanonicalLaunchPreparationOwner> fixture = mock(ObjectProvider.class);
+    var preparation = mock(RunOwnedCanonicalLaunchPreparationOwner.class);
+    var evidence = mock(RunOwnedInitialAdmissionLaunchEvidence.class);
+    when(fixture.getObject()).thenReturn(preparation);
+    when(preparation.loadFixedVerifiedEvidence()).thenReturn(evidence);
+    var environment = new MockEnvironment().withProperty(PreV1GateWaivers.PROPERTY, "true");
+    var configured =
+        new GameSessionWebSocketHandshakeInterceptor(
+            true, 8444, "test", certificateDigest(leaf), environment, fixture);
     var request = fixtureWebSocketRequest(8444, leaf);
     request.addHeader(GameSessionWebSocketHandshakeInterceptor.TRANSPORT_SESSION_HEADER, "12345");
     request.addHeader(GameSessionWebSocketHandshakeInterceptor.CONNECT_CONTEXT_HEADER, "untrusted");
@@ -43,7 +73,8 @@ class GameSessionWebSocketHandshakeInterceptorTest {
     assertThat(fixtureHandshake(configured, request, attributes, new MockHttpServletResponse()))
         .isTrue();
 
-    verify(verifyFixture).run();
+    verify(preparation).loadFixedVerifiedEvidence();
+    verify(evidence).requireVerifiedFixture();
     var ingress =
         (AuthenticatedDirectTextIngress) attributes.get(AuthenticatedDirectTextIngress.ATTRIBUTE);
     assertThat(ingress.loginTransport())

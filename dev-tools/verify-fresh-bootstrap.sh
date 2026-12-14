@@ -19,6 +19,8 @@ ENSURE_ENV_SCRIPT="$ROOT_DIR/dev-tools/ensure-local-compose-env.sh"
 source "$ROOT_DIR/dev-tools/smoke/run-owned-compose.sh"
 # shellcheck source=dev-tools/smoke/held-admission-qualification.sh
 source "$HELD_ADMISSION_QUALIFICATION_SCRIPT"
+# shellcheck source=dev-tools/smoke/pre-v1-signer-fixtures.sh
+source "$ROOT_DIR/dev-tools/smoke/pre-v1-signer-fixtures.sh"
 export FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED=false
 export FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_PATH=/app/run-owned-initial-admission-capability.json
 unset FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_HOST_PATH
@@ -59,7 +61,8 @@ case "$FIREMUD_SMOKE_ADMISSION_QUALIFICATION" in
 esac
 
 initialize_run_owned_compose_proof "$@"
-install_run_owned_compose_proof_traps
+# Cleanup must parse the pre-v1 overlay even if fixture preparation failed.
+install_run_owned_compose_proof_traps stop_run_owned_pre_v1_compose_project
 
 bash "$ENSURE_ENV_SCRIPT"
 COMPOSE_SERVICES=()
@@ -123,8 +126,6 @@ FIREMUD_SMOKE_PROOF_CLAIMED=true
 export FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls"
 bash "$ENSURE_CERTS_SCRIPT" --compose-mtls "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT"
 ensure_run_owned_initial_admission_capability "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" create-or-verify
-# shellcheck source=dev-tools/smoke/pre-v1-signer-fixtures.sh
-source "$ROOT_DIR/dev-tools/smoke/pre-v1-signer-fixtures.sh"
 prepare_pre_v1_signer_fixtures "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT"
 configure_run_owned_websocket_client "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" create-or-verify
 docker compose "${COMPOSE_FILES[@]}" down -v --remove-orphans

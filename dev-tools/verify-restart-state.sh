@@ -41,20 +41,20 @@ case "$SMOKE_MUTATION_EXTENSION" in
 esac
 
 initialize_run_owned_compose_proof "$@"
-install_run_owned_compose_proof_traps
+install_run_owned_compose_proof_traps stop_run_owned_pre_v1_compose_project
 
 echo "Restart-state proof: preserve local compose volumes, restart the stack, then run WebSocket/Telnet LOGIN -> PLAY -> LOOK baseline proofs."
 echo "Local volumes are preserved during restart; default final proof cleanup disposes the run-owned deployment."
 
 require_run_owned_compose_project
+# Once ownership is proven, fixture validation failures must also clean up.
+FIREMUD_SMOKE_PROOF_CLAIMED=true
 export FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls"
 bash "$ENSURE_ENV_SCRIPT"
 bash "$ENSURE_CERTS_SCRIPT" --compose-mtls "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" reuse-only
 ensure_run_owned_initial_admission_capability "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" reuse-only
 reuse_pre_v1_signer_fixtures "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT"
 configure_run_owned_websocket_client "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" reuse-only
-# Arm cleanup only after the retained fixture inputs are available.
-FIREMUD_SMOKE_PROOF_CLAIMED=true
 bash "$BUILD_JARS_SCRIPT"
 docker compose "${COMPOSE_FILES[@]}" up -d --build
 docker compose "${COMPOSE_FILES[@]}" restart

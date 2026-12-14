@@ -31,4 +31,21 @@ for keyring in request-digest response-envelope; do
     "/var/run/secrets/firemud/$keyring/keyring"
 done
 
-exec setpriv --reuid=firemud --regid=firemud --init-groups /usr/local/bin/start-service.sh "$@"
+# Use a dedicated numeric reader group shared with the Compose signer writer.
+# Preserve firemud's existing supplementary groups; this group grants only
+# read/search access to the fixture's read-only private slot volume.
+signer_reader_gid=27001 # mirrored in pre-v1-jwt-materializer-standin.py
+if getent group "$signer_reader_gid" >/dev/null; then
+  echo "The Compose signer reader group is already in use." >&2
+  exit 1
+else
+  # Only getent's "key not found" status proves the group is not assigned.
+  group_lookup_status=$?
+  if (( group_lookup_status != 2 )); then
+    echo "Could not check the Compose signer reader group." >&2
+    exit 1
+  fi
+fi
+firemud_groups=$(id -G firemud | tr ' ' ',')
+exec setpriv --reuid=firemud --regid=firemud --groups="${firemud_groups},${signer_reader_gid}" \
+  /usr/local/bin/start-service.sh "$@"

@@ -1,6 +1,7 @@
 package net.firedevops.firemud.gamesession.data;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -122,20 +123,7 @@ class RunOwnedFixtureFirstOpenCoordinatorTest {
 
   @Test
   void resumesRetainedRunningCompletionWithFreshWorldVerificationAndNoPreparation() {
-    var f = new Fixture();
-    var running =
-        new FixtureCanonicalInstanceLaunch(
-            INSTANCE_ROW, INSTANCE, f.catalog, CurrentGameInstanceStatus.RUNNING, 1);
-    when(f.launchOwner.readFixedFixtureLaunch(f.evidence)).thenReturn(running);
-    when(f.evidence.fixturePolicySeal().evidenceDigest()).thenReturn(SEAL);
-    var intent = mock(CanonicalInitialAdmissionIntentSnapshot.class);
-    when(intent.state()).thenReturn(IntentState.HOLD_ATTACHED);
-    when(intent.holdRequest()).thenReturn(f.hold);
-    when(intent.holdIdentity()).thenReturn(f.identity);
-    when(f.intents.read(NS, REQUEST_ID)).thenReturn(Optional.of(intent));
-    when(f.completions.read(NS, REQUEST_ID))
-        .thenReturn(
-            Optional.of(new Completion(f.request, TENANT_ROW, INSTANCE_ROW, 0, 1, SEAL, NOW)));
+    var f = retainedRunningFixture();
     when(f.admissions.read(NS, REQUEST_ID))
         .thenReturn(Optional.of(f.proof(Outcome.PENDING)), Optional.of(f.proof(Outcome.COMMITTED)));
 
@@ -153,6 +141,38 @@ class RunOwnedFixtureFirstOpenCoordinatorTest {
     calls.verify(f.intents).read(NS, REQUEST_ID);
     calls.verify(f.verifier).verify(f.request);
     calls.verify(f.admissions).commitFixture(f.request, f.worldProof);
+  }
+
+  @Test
+  void doesNotCommitRetainedRunningCompletionWithoutFreshWorldVerification() {
+    var f = retainedRunningFixture();
+    var failure = new IllegalStateException("World verification failed");
+    when(f.admissions.read(NS, REQUEST_ID)).thenReturn(Optional.of(f.proof(Outcome.PENDING)));
+    when(f.verifier.verify(f.request)).thenThrow(failure);
+
+    assertThatThrownBy(() -> f.coordinator.openFirstRealm()).isSameAs(failure);
+
+    verify(f.verifier).verify(f.request);
+    verify(f.admissions, never()).commitFixture(any(), any());
+    verify(f.completions, never()).complete(any(), any());
+  }
+
+  private static Fixture retainedRunningFixture() {
+    var f = new Fixture();
+    var running =
+        new FixtureCanonicalInstanceLaunch(
+            INSTANCE_ROW, INSTANCE, f.catalog, CurrentGameInstanceStatus.RUNNING, 1);
+    when(f.launchOwner.readFixedFixtureLaunch(f.evidence)).thenReturn(running);
+    when(f.evidence.fixturePolicySeal().evidenceDigest()).thenReturn(SEAL);
+    var intent = mock(CanonicalInitialAdmissionIntentSnapshot.class);
+    when(intent.state()).thenReturn(IntentState.HOLD_ATTACHED);
+    when(intent.holdRequest()).thenReturn(f.hold);
+    when(intent.holdIdentity()).thenReturn(f.identity);
+    when(f.intents.read(NS, REQUEST_ID)).thenReturn(Optional.of(intent));
+    when(f.completions.read(NS, REQUEST_ID))
+        .thenReturn(
+            Optional.of(new Completion(f.request, TENANT_ROW, INSTANCE_ROW, 0, 1, SEAL, NOW)));
+    return f;
   }
 
   private static final class Fixture {

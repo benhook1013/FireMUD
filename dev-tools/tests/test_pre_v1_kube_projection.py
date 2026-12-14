@@ -4,7 +4,9 @@ import importlib.util
 import json
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from unittest.mock import Mock, patch
 
 MODULE = Path(__file__).resolve().parents[1] / "smoke/pre-v1-kube-api-standin.py"
@@ -41,6 +43,88 @@ class ProjectionStartupTest(unittest.TestCase):
             self.assertEqual(restored.resource_version, 1)
             self.assertEqual(current.readlink(), generation)
 
+    def test_restore_preserves_literal_crlf_and_rejects_newline_drift(self):
+        with tempfile.TemporaryDirectory() as root:
+            first = seeded_state(root)
+            value = '{\r\n  "keys": []\r\n}'
+            first.data["jwks.json"] = value
+            first.restore_or_seed()
+            projected = Path(root) / "jwks.json"
+            self.assertEqual(projected.read_bytes(), value.encode("utf-8"))
+
+            restored = seeded_state(root)
+            restored.restore_or_seed()
+            self.assertEqual(restored.data, first.data)
+            self.assertEqual(restored.resource_version, first.resource_version)
+
+            projected.chmod(0o644)
+            drift = value.replace("\r\n", "\n").encode("utf-8")
+            projected.write_bytes(drift)
+            with self.assertRaisesRegex(ValueError, "data disagrees with retained state"):
+                seeded_state(root).restore_or_seed()
+            self.assertEqual(projected.read_bytes(), drift)
+
+    def test_first_seed_recovers_with_an_empty_private_staging_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            staging = Path(tempfile.mkdtemp(prefix="..1_", dir=root))
+            restarted = seeded_state(root)
+            restarted.restore_or_seed()
+
+            current = Path(root) / "..data"
+            self.assertNotEqual(current.readlink(), Path(staging.name))
+            self.assertEqual(list(staging.iterdir()), [])
+            self.assertEqual(json.loads((Path(root) / "jwks.json").read_text()), {"keys": []})
+
+    def test_first_seed_recovers_after_interruption_before_first_write(self):
+        class Interrupted(BaseException):
+            pass
+
+        with tempfile.TemporaryDirectory() as root:
+            with (
+                patch.object(standin, "open", create=True, side_effect=Interrupted),
+                self.assertRaises(Interrupted),
+            ):
+                seeded_state(root).restore_or_seed()
+            (staging,) = Path(root).iterdir()
+            self.assertEqual(list(staging.iterdir()), [])
+
+            seeded_state(root).restore_or_seed()
+
+            current = Path(root) / "..data"
+            self.assertNotEqual(current.readlink(), Path(staging.name))
+            self.assertEqual(list(staging.iterdir()), [])
+            self.assertEqual(json.loads((Path(root) / "jwks.json").read_text()), {"keys": []})
+
+    def test_first_seed_refuses_ambiguous_artifacts_without_changing_them(self):
+        for artifact in ("populated", "published-mode", "symlink", "unknown"):
+            with self.subTest(artifact=artifact), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "projection"
+                root.mkdir()
+                staging = root / "..1_ab1234cd"
+                if artifact == "symlink":
+                    target = Path(tmp) / "outside"
+                    target.mkdir(mode=0o700)
+                    staging.symlink_to(target)
+                elif artifact == "unknown":
+                    staging = root / "unrelated"
+                    staging.mkdir(mode=0o700)
+                else:
+                    staging.mkdir(mode=0o700)
+                    if artifact == "populated":
+                        (staging / "jwks.json").write_text("retained", encoding="utf-8")
+                    else:
+                        staging.chmod(0o755)
+
+                with self.assertRaisesRegex(ValueError, "contains retained data"):
+                    seeded_state(root).restore_or_seed()
+
+                self.assertEqual(list(root.iterdir()), [staging])
+                if artifact == "populated":
+                    self.assertEqual((staging / "jwks.json").read_text(), "retained")
+                elif artifact == "symlink":
+                    self.assertEqual(staging.readlink(), target)
+                    self.assertEqual(list(target.iterdir()), [])
+
     def test_successive_publications_use_independent_staging_links(self):
         with tempfile.TemporaryDirectory() as root:
             state = seeded_state(root)
@@ -58,6 +142,59 @@ class ProjectionStartupTest(unittest.TestCase):
             restored.restore_or_seed()
             self.assertEqual(restored.resource_version, 2)
             self.assertEqual(restored.data, state.data)
+
+    def test_resolved_reader_survives_swap_and_restart_prunes_only_older_generation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = seeded_state(root)
+            state.restore_or_seed()
+            pointer = root / "..data"
+            first = pointer.resolve()
+            resolved, swapped = Event(), Event()
+
+            def read_generation():
+                concrete = pointer.resolve(strict=True)
+                resolved.set()
+                if not swapped.wait(5):
+                    raise TimeoutError("publisher did not swap the generation")
+                return json.loads((concrete / "jwks.json").read_text())
+
+            second_data = {"jwks.json": '{"keys":[{"kid":"fixture"}]}'}
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                read = executor.submit(read_generation)
+                try:
+                    self.assertTrue(resolved.wait(5))
+                    state.project(second_data, 2)
+                finally:
+                    swapped.set()
+                self.assertEqual(read.result(timeout=5), {"keys": []})
+            second = pointer.resolve()
+            self.assertEqual((second / "jwks.json").read_text(), second_data["jwks.json"])
+
+            restarted = seeded_state(root)
+            restarted.restore_or_seed()
+            restarted.project(second_data, 3)
+            self.assertFalse(first.exists())
+            self.assertTrue(second.is_dir())
+            self.assertTrue(pointer.resolve().is_dir())
+
+    def test_cleanup_preserves_replaced_generation_even_with_copied_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = seeded_state(root)
+            state.restore_or_seed()
+            first = (root / "..data").resolve()
+            state.project(state.data, 2)
+            displaced = root / "preserved"
+            first.rename(displaced)
+            first.mkdir(mode=0o755)
+            for entry in displaced.iterdir():
+                (first / entry.name).write_bytes(entry.read_bytes())
+
+            state.project(state.data, 3)
+
+            self.assertTrue(first.is_dir())
+            self.assertTrue(displaced.is_dir())
 
     def test_first_seed_can_retry_after_an_ordinary_pointer_swap_failure(self):
         with tempfile.TemporaryDirectory() as root:
@@ -90,12 +227,15 @@ class FixtureTlsWorkerTest(unittest.TestCase):
             return secured
 
         context.wrap_socket.side_effect = wrap
-        with patch.object(standin.ThreadingHTTPServer, "process_request_thread") as serve:
-            server.process_request_thread(connection, address)
+        def delegate(wrapped_connection, client_address):
+            self.assertIs(wrapped_connection, secured)
+            self.assertEqual(client_address, address)
+            self.assertGreater(standin.HTTP_IO_TIMEOUT_SECONDS, 0)
+            secured.settimeout.assert_called_once_with(standin.HTTP_IO_TIMEOUT_SECONDS)
 
-        self.assertGreater(standin.HTTP_IO_TIMEOUT_SECONDS, 0)
-        secured.settimeout.assert_called_once_with(standin.HTTP_IO_TIMEOUT_SECONDS)
-        serve.assert_called_once_with(secured, address)
+        with patch.object(standin.ThreadingHTTPServer, "process_request_thread", side_effect=delegate) as serve:
+            server.process_request_thread(connection, address)
+            serve.assert_called_once_with(secured, address)
 
         with patch.object(standin.ThreadingHTTPServer, "process_request_thread") as serve:
             context.wrap_socket.side_effect = TimeoutError()

@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import ssl
+import stat
 import tempfile
 import threading
 import urllib.parse
@@ -230,12 +231,11 @@ class State:
             return
         current = os.path.join(self.projection_dir, "..data")
         if not os.path.lexists(current):
-            with os.scandir(self.projection_dir) as entries:
-                if next(entries, None) is not None:
-                    raise ValueError(
-                        "Projected ConfigMap contains retained data without a current pointer; "
-                        "restore the projection before starting the stand-in"
-                    )
+            if not self._can_seed_projection():
+                raise ValueError(
+                    "Projected ConfigMap contains retained data without a current pointer; "
+                    "restore the projection before starting the stand-in"
+                )
             self.project(self.data, self.resource_version)
             return
         generation = os.readlink(current)
@@ -251,10 +251,69 @@ class State:
             link = os.path.join(self.projection_dir, key)
             if not os.path.islink(link) or os.readlink(link) != os.path.join("..data", key):
                 raise ValueError("Unexpected projected ConfigMap key link")
-            with open(link, encoding="utf-8") as handle:
+            # Compare the bytes projection actually represents, not universal-newline text.
+            with open(link, encoding="utf-8", newline="") as handle:
                 if handle.read() != value:
                     raise ValueError("Projected ConfigMap data disagrees with retained state")
         self.data, self.resource_version = data, version
+
+    def _can_seed_projection(self):
+        # mkdtemp creates a private directory before the first publication
+        # writes anything. A crash in that window may leave the empty
+        # directory behind. Ignore it without removing or traversing links.
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        root = os.open(self.projection_dir, flags)
+        try:
+            with os.scandir(root) as entries:
+                for entry in entries:
+                    if not re.fullmatch(r"\.\.1_[a-z0-9_]{8}", entry.name) or not entry.is_dir(
+                        follow_symlinks=False
+                    ):
+                        return False
+                    directory = os.open(entry.name, flags, dir_fd=root)
+                    try:
+                        info = os.fstat(directory)
+                        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                            return False
+                        with os.scandir(directory) as children:
+                            if next(children, None) is not None:
+                                return False
+                    finally:
+                        os.close(directory)
+            return True
+        finally:
+            os.close(root)
+
+    def _owned_projection(self, root, name):
+        if not isinstance(name, str) or not re.fullmatch(r"\.\.[1-9][0-9]*_[a-z0-9_]+", name):
+            return None
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        try:
+            directory = os.open(os.path.join(root, name), flags)
+            try:
+                info = os.fstat(directory)
+                if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o755:
+                    return None
+                fd = os.open(PROJECTION_STATE_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                with os.fdopen(fd, encoding="utf-8") as handle:
+                    state_info = os.fstat(handle.fileno())
+                    if not stat.S_ISREG(state_info.st_mode) or state_info.st_uid != os.geteuid():
+                        return None
+                    retained = json.load(handle)
+                if (
+                    not isinstance(retained, dict)
+                    or retained.get("identity") != self.identity()
+                    or str(retained.get("version")) != name[2:].split("_", 1)[0]
+                    or not self.valid_data(retained.get("data"))
+                ):
+                    return None
+                if set(os.listdir(directory)) != {PROJECTION_STATE_FILE, *retained["data"]}:
+                    return None
+                return retained, [name, info.st_dev, info.st_ino]
+            finally:
+                os.close(directory)
+        except (OSError, ValueError):
+            return None
 
     def project(self, data, resource_version):
         """Publish public files and retained CAS state with one AtomicWriter symlink swap."""
@@ -265,20 +324,31 @@ class State:
         previous = os.readlink(current) if os.path.lexists(current) else None
         if previous is not None and not re.fullmatch(r"\.\.[1-9][0-9]*_[a-z0-9_]+", previous):
             raise ValueError("Unexpected projected ConfigMap generation")
+        prior = self._owned_projection(root, previous)
+        expired = prior[0].get("previous") if prior else None
         version = tempfile.mkdtemp(prefix=f"..{resource_version}_", dir=root)
         generation = os.path.basename(version)
         data_tmp = os.path.join(root, f"..data_tmp_{generation.removeprefix('..')}")
         created_links = []
         try:
-            os.chmod(version, 0o755)
             for key, value in data.items():
-                with open(os.path.join(version, key), "w", encoding="utf-8") as handle:
+                with open(os.path.join(version, key), "w", encoding="utf-8", newline="") as handle:
                     handle.write(value)
                 os.chmod(os.path.join(version, key), 0o444)
             state_path = os.path.join(version, PROJECTION_STATE_FILE)
             with open(state_path, "w", encoding="utf-8") as handle:
-                json.dump({"identity": self.identity(), "version": resource_version, "data": data}, handle)
+                json.dump(
+                    {
+                        "identity": self.identity(),
+                        "version": resource_version,
+                        "data": data,
+                        "previous": prior[1] if prior else None,
+                    },
+                    handle,
+                )
             os.chmod(state_path, 0o600)
+            # Do not leave a readable empty generation if interrupted before the first write.
+            os.chmod(version, 0o755)
             for key in data:
                 link = os.path.join(root, key)
                 target = os.path.join("..data", key)
@@ -310,8 +380,16 @@ class State:
                         pass
                 shutil.rmtree(version, ignore_errors=True)
             raise
-        if previous:
-            shutil.rmtree(os.path.join(root, previous), ignore_errors=True)
+        # A reader may have resolved ..data immediately before its swap.
+        # Keep that entire generation; prune only our recorded older one.
+        if isinstance(expired, list) and len(expired) == 3 and expired[0] not in (previous, generation):
+            owned = self._owned_projection(root, expired[0])
+            try:
+                still_current = os.readlink(current) == generation
+            except OSError:
+                still_current = False
+            if still_current and owned is not None and owned[1] == expired:
+                shutil.rmtree(os.path.join(root, expired[0]), ignore_errors=True)
 
     def config_map(self):
         return {
