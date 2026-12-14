@@ -117,6 +117,20 @@ class SignerPreflightTest(unittest.TestCase):
                 {p.relative_to(out): p.stat().st_mtime_ns for p in out.rglob("*") if p.is_file()}, before,
             )
 
+    def test_retained_config_map_uid_requires_canonical_nonzero_uuid(self):
+        with tempfile.TemporaryDirectory() as root:
+            out = Path(root)
+            identity_path = out / "identity.json"
+            binding = {"expectedNamespaceUid": "namespace", "expectedClusterIncarnationUid": "cluster"}
+            for malformed in (None, 123, "not-a-uid", "00000000-0000-0000-0000-000000000000",
+                              "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"):
+                with self.subTest(uid=malformed):
+                    identity_path.write_text(json.dumps({**binding, "configMapUid": malformed}))
+                    before = identity_path.read_bytes()
+                    with self.assertRaisesRegex(ValueError, "retained ConfigMap UID"):
+                        fixtures.validate_retained_api_identity(out, binding)
+                    self.assertEqual(identity_path.read_bytes(), before)
+
     def test_inventory_must_match_mounted_api_revision_digest_and_scope(self):
         binding = {
             **{field: f"test-{field}" for field in fixtures.BINDING_SCOPE_FIELDS},
@@ -181,8 +195,13 @@ class SignerPreflightTest(unittest.TestCase):
             "metadata": {"uid": state.config_map_uid, "resourceVersion": "6"},
             "data": updates,
         }).encode())
-        handler.reply = Mock()
+        def assert_reply_unlocked(_status, _response):
+            self.assertFalse(state.lock.locked())
 
+        handler.reply = Mock(side_effect=assert_reply_unlocked)
+        handler.do_GET()
+        handler.reply.assert_called_once_with(200, state.config_map())
+        handler.reply.reset_mock()
         handler.do_PATCH()
 
         expected = {"jwks.json": '{"keys":[]}', **updates}
@@ -190,6 +209,11 @@ class SignerPreflightTest(unittest.TestCase):
         self.assertEqual(state.data, expected)
         self.assertEqual(state.resource_version, 7)
         handler.reply.assert_called_once_with(200, state.config_map())
+
+        handler.reply.reset_mock()
+        handler.do_PATCH()
+        handler.reply.assert_called_once_with(409, {"kind": "Status", "code": 409})
+        state.project.assert_called_once_with(expected, 7)
 
     def test_projected_configmap_restores_existing_consumer_links(self):
         with tempfile.TemporaryDirectory() as root:
