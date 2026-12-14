@@ -668,10 +668,14 @@ PY
   export FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED
 }
 
-require_run_owned_compose_project() {
+_firemud_smoke_require_claim() {
   _firemud_smoke_prepare || return 1
   _firemud_smoke_lock || return 1
-  _firemud_smoke_verify_marker || return 1
+  _firemud_smoke_verify_marker
+}
+
+require_run_owned_compose_project() {
+  _firemud_smoke_require_claim || return 1
 
   local status=0
   _firemud_smoke_resource_status "$FIREMUD_SMOKE_EXPECTED_PROJECT" || status=$?
@@ -806,7 +810,7 @@ release_run_owned_compose_project() {
   esac
 }
 
-_firemud_smoke_down_owned_project() {
+_firemud_smoke_validate_down_arguments() {
   local argument
   for argument in "$@"; do
     case "$argument" in
@@ -816,6 +820,10 @@ _firemud_smoke_down_owned_project() {
         ;;
     esac
   done
+}
+
+_firemud_smoke_down_owned_project() {
+  _firemud_smoke_validate_down_arguments "$@" || return 1
   docker compose --project-name "$FIREMUD_SMOKE_EXPECTED_PROJECT" "$@" down -v --remove-orphans
 }
 
@@ -860,7 +868,8 @@ reset_run_owned_fixture_for_next_transport() {
     _firemud_smoke_fail "transport reset requires the verified initial-admission fixture."
     return 1
   fi
-  require_run_owned_compose_project || return 1
+  _firemud_smoke_require_claim || return 1
+  _firemud_smoke_validate_down_arguments "$@" || return 1
   _firemud_smoke_prepare_authored_world_source_receipt_directory reuse-only || return 1
   local receipt="$FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH/source-receipt.json"
   if [[ -L "$receipt" || ! -f "$receipt" ]]; then
@@ -868,9 +877,12 @@ reset_run_owned_fixture_for_next_transport() {
     return 1
   fi
 
-  _firemud_smoke_down_owned_project "$@" || return 1
   local status=0
   _firemud_smoke_resource_status "$FIREMUD_SMOKE_EXPECTED_PROJECT" || status=$?
+  if ((status == 0)); then
+    _firemud_smoke_down_owned_project "$@" || return 1
+    _firemud_smoke_resource_status "$FIREMUD_SMOKE_EXPECTED_PROJECT" || status=$?
+  fi
   if ((status != 1)); then
     _firemud_smoke_fail "could not prove the claimed project is empty before the second transport."
     return 1

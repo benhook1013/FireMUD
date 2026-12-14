@@ -443,17 +443,19 @@ class TlsThreadingHTTPServer(ThreadingHTTPServer):
         self.tls_context = tls_context
         super().__init__(server_address, request_handler)
 
-    def get_request(self):
-        connection, address = super().get_request()
+    def process_request_thread(self, request, client_address):
+        # Accept the raw connection in the listener; the bounded TLS handshake
+        # belongs to this request's worker and cannot delay the next accept.
+        connection = request
         try:
-            request_timeout = connection.gettimeout()
-            connection.settimeout(HANDSHAKE_TIMEOUT_SECONDS)
-            connection = self.tls_context.wrap_socket(connection, server_side=True)
+            request_timeout = request.gettimeout()
+            request.settimeout(HANDSHAKE_TIMEOUT_SECONDS)
+            connection = self.tls_context.wrap_socket(request, server_side=True)
             connection.settimeout(request_timeout)
-            return connection, address
         except OSError:
             connection.close()
-            raise
+            return
+        super().process_request_thread(connection, client_address)
 
 
 def main():

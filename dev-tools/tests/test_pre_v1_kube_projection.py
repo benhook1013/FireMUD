@@ -5,7 +5,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 MODULE = Path(__file__).resolve().parents[1] / "smoke/pre-v1-kube-api-standin.py"
 SPEC = importlib.util.spec_from_file_location("pre_v1_kube_projection", MODULE)
@@ -73,3 +73,33 @@ class ProjectionStartupTest(unittest.TestCase):
             restarted.restore_or_seed()
             self.assertTrue((Path(root) / "..data").is_symlink())
             self.assertEqual(json.loads((Path(root) / "jwks.json").read_text()), {"keys": []})
+
+
+class FixtureTlsWorkerTest(unittest.TestCase):
+    def test_listener_dispatches_before_handshake_and_worker_restores_request_timeout(self):
+        self.assertIs(standin.TlsThreadingHTTPServer.get_request, standin.ThreadingHTTPServer.get_request)
+        server = standin.TlsThreadingHTTPServer.__new__(standin.TlsThreadingHTTPServer)
+        connection, secured, context = Mock(), Mock(), Mock()
+        address = ("127.0.0.1", 1)
+        connection.gettimeout.return_value = None
+        server.tls_context = context
+
+        def wrap(connection_to_wrap, *, server_side):
+            self.assertIs(connection_to_wrap, connection)
+            self.assertTrue(server_side)
+            connection.settimeout.assert_called_once_with(standin.HANDSHAKE_TIMEOUT_SECONDS)
+            return secured
+
+        context.wrap_socket.side_effect = wrap
+        with patch.object(standin.ThreadingHTTPServer, "process_request_thread") as serve:
+            server.process_request_thread(connection, address)
+
+        secured.settimeout.assert_called_once_with(None)
+        serve.assert_called_once_with(secured, address)
+
+        with patch.object(standin.ThreadingHTTPServer, "process_request_thread") as serve:
+            context.wrap_socket.side_effect = TimeoutError()
+            server.process_request_thread(connection, address)
+            serve.assert_not_called()
+
+        connection.close.assert_called_once_with()
