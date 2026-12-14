@@ -7,6 +7,7 @@ import io.lettuce.core.codec.ByteArrayCodec;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -481,8 +482,11 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
         && origin[0].getMethodName().equals("unavailable")
         && origin[1].getClassName().equals(repository)
         && origin[1].getMethodName().equals("requireLiveObservation")
-        && origin[2].getClassName().equals(repository)
-        && origin[2].getMethodName().startsWith("lambda$retainVerification$");
+        && Arrays.stream(origin, 2, origin.length)
+            .anyMatch(
+                frame ->
+                    frame.getClassName().equals(repository)
+                        && frame.getMethodName().equals("retainVerification"));
   }
 
   @ParameterizedTest
