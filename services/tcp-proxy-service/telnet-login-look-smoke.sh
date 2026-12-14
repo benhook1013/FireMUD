@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Telnet -> Gateway -> Game Session smoke test over TCP Proxy and the authenticated Gateway listener.
-# Baseline proves LOGIN and fail-closed PLAY only: Telnet WORLDS/PLAY/LOOK is deferred until the
-# canonical admission chain has a runtime owner. WebSocket keeps the LOGIN -> PLAY -> LOOK proof.
+# The ordinary baseline requires successful WORLDS, LOGIN, PLAY and LOOK. Held admission
+# denial is qualified separately by the run-owned held-admission wrapper.
 set -euo pipefail
 
 FIREMUD_REPO_ROOT=${FIREMUD_REPO_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}

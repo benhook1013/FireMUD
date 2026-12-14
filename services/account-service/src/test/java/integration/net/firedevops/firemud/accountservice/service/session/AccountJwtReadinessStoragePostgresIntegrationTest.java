@@ -930,6 +930,18 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
         .isEqualTo(partial);
     assertThat(count(context, "account_jwt_readiness_pod_receipts")).isEqualTo(1L);
 
+    // A later fixture pass reads the durable first-Pod receipt and resumes the second Pod.
+    AccountJwtReadinessProbeRepository retryRepository =
+        new AccountJwtReadinessProbeRepository(
+            context.dsl(), owner.desired(), owner.publication(), owner.inventory());
+    assertThat(
+            inTransaction(
+                context,
+                () ->
+                    retryRepository.readCurrentPendingPods(
+                        BINDING, owner.trust(), partial, refreshedInventory)))
+        .containsExactly(expectedPods.get(1));
+
     AuthenticatedAcceptance mismatchedDuplicate =
         testAcceptance(
             issuedEntry,

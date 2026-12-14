@@ -379,14 +379,18 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
       leases.requireGrantScope(grant, proof.scope, proof.prior.regionEpoch(), identity);
       leases.verifyInitializedTimeline(grant, original.preparation);
       leases.requireCurrent(grant);
+      var attemptDeadline = OperationDeadline.start(proof.clock, transferDeadline());
       try {
-        assertThat(
-                proof.coordinator.advanceWithSuccessorGrant(
-                    proof.scope,
-                    proof.prior,
-                    OperationDeadline.start(proof.clock, transferDeadline()),
-                    budget -> proof.requireCalibrationGrant(leases, grant, budget)))
-            .isEqualTo(transferId);
+        proof.coordinator.advanceWithSuccessorGrant(
+            proof.scope,
+            proof.prior,
+            attemptDeadline,
+            budget -> proof.requireCalibrationGrant(leases, grant, budget));
+        org.assertj.core.api.Assertions.fail("One advance must not verify both transfer pages");
+      } catch (CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable expired) {
+        if (!attemptDeadline.isExpired()) throw expired;
+        // Expiry does not prove dispatch. The exact retained SQL and Redis receipts
+        // below must still prove it completed; do not retry a potentially issued fence.
       } catch (IllegalStateException awaitingAnotherVerificationPage) {
         // Dispatch precedes verification. A single advance can verify only
         // the first retained page; its ordinary hold does not undo dispatch.
@@ -394,6 +398,15 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
             .hasMessage("Normal region handoff requires complete current transfer evidence");
       }
 
+      assertThat(
+              proof
+                  .sql
+                  .fetchSingle(
+                      "SELECT verification_complete FROM game_session_region_owner_transfer"
+                          + " WHERE transfer_id=?",
+                      transferId)
+                  .get("verification_complete", Boolean.class))
+          .isFalse();
       var dispatches = new java.util.HashSet<UUID>();
       for (var item : remaining) {
         var receipt =
@@ -443,6 +456,28 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
   void qualifiesMixedRetainedInventoryAcrossThreePages(boolean loseLastMarker) throws Exception {
     calibrateMixedRetainedExecutionHandoff(
         loseLastMarker, 2 * CanonicalGameplayRegionOwnerTransferRepository.PAGE_SIZE + 1);
+  }
+
+  @Test
+  void pagedRetryRequiresProvenExpiryAndExactFailure() {
+    String expiry = "Protected observation is expired or out of window";
+    assertThat(mayRetryObservationRejection(true, true, expiry)).isTrue();
+    assertThat(mayRetryObservationRejection(true, false, expiry)).isFalse();
+    assertThat(mayRetryObservationRejection(false, true, expiry)).isFalse();
+    assertThat(
+            mayRetryObservationRejection(true, true, "Protected observation owner context changed"))
+        .isFalse();
+    assertThat(
+            mayRetryObservationRejection(
+                true, true, "Original NEW capacity execution is indeterminate"))
+        .isFalse();
+  }
+
+  private static boolean mayRetryObservationRejection(
+      boolean paged, boolean expiryProven, String reason) {
+    return paged
+        && expiryProven
+        && "Protected observation is expired or out of window".equals(reason);
   }
 
   private void calibrateMixedRetainedExecutionHandoff(boolean loseLastMarker, int cohortSize)
@@ -572,23 +607,25 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
           var attemptDeadline =
               OperationDeadline.start(
                   proof.clock, cohortSize == 3 ? initialDeadline : transferDeadline());
+          var observationAttempt = attestor.newObservationAttempt();
           try {
             verified =
-                transfer.advanceWithSuccessorGrant(
-                    proof.scope,
-                    proof.prior,
-                    attemptDeadline,
-                    budget -> proof.requireCalibrationGrant(leases, grant, budget));
+                observationAttempt.call(() ->
+                    transfer.advanceWithSuccessorGrant(
+                        proof.scope,
+                        proof.prior,
+                        attemptDeadline,
+                        budget -> proof.requireCalibrationGrant(leases, grant, budget)));
           } catch (CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable expired) {
             if (cohortSize == 3) throw expired;
           } catch (
               CanonicalGameplayProtectedIncarnationReceiver.ObservationRejectedException rejected) {
-            // A multi-page advance can exhaust its admitted budget during the owner readback.
-            // Retry only that expired attempt; the next call must obtain a fresh observation.
-            if (cohortSize == 3
-                || !attemptDeadline.isExpired()
-                || !"Protected observation is expired or out of window"
-                    .equals(rejected.getMessage())) {
+            // A bounded advance can reach the signed observation's whole-millisecond cutoff
+            // before its enclosing monotonic deadline expires. Retry only a proven expiry in
+            // this attempt; the next call must obtain a fresh observation.
+            boolean provenExpiry =
+                attemptDeadline.isExpired() || observationAttempt.signedWindowElapsed();
+            if (!mayRetryObservationRejection(pages > 1, provenExpiry, rejected.getMessage())) {
               throw rejected;
             }
           } catch (DataAccessException commitFailure) {

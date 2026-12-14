@@ -203,7 +203,8 @@ CREATE TRIGGER gs_run_owned_fixture_runtime_completion_no_truncate
 BEFORE TRUNCATE ON game_session_run_owned_fixture_runtime_completion
 FOR EACH STATEMENT EXECUTE FUNCTION reject_gs_run_owned_fixture_runtime_completion_mutation();
 
--- A run-owned fixture runtime reaches RUNNING only with its exact retained completion row.
+-- First completion must match the STARTING compare-and-set exactly. Stop compensation
+-- can restore only a previously completed runtime with the same retained launch receipt.
 CREATE FUNCTION require_gs_run_owned_fixture_running_completion()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -228,9 +229,14 @@ BEGIN
          WHERE completion.game_session_tenant_id = NEW.tenant_id
            AND completion.game_instance_id = NEW.id
            AND completion.canonical_game_instance_id = NEW.game_instance_uuid
-           AND completion.captured_starting_row_version = OLD.row_version
-           AND completion.completed_running_row_version = NEW.row_version) THEN
-        RAISE EXCEPTION 'Run-owned fixture STARTING to RUNNING requires its exact retained runtime completion'
+           AND (
+               (OLD.status = 'STARTING'
+                AND completion.captured_starting_row_version = OLD.row_version
+                AND completion.completed_running_row_version = NEW.row_version)
+               OR (OLD.status = 'STOPPING'
+                   AND completion.completed_running_row_version < OLD.row_version
+                   AND NEW.row_version = OLD.row_version + 1))) THEN
+        RAISE EXCEPTION 'Run-owned fixture entry into RUNNING requires its exact retained runtime completion'
             USING ERRCODE = '23514',
                   CONSTRAINT = 'chk_gs_run_owned_fixture_running_completion_required';
     END IF;
@@ -242,7 +248,7 @@ CREATE CONSTRAINT TRIGGER game_instances_run_owned_fixture_running_completion
     AFTER UPDATE ON game_instances
     DEFERRABLE INITIALLY DEFERRED
     FOR EACH ROW
-    WHEN (OLD.status = 'STARTING' AND NEW.status = 'RUNNING')
+    WHEN (OLD.status IS DISTINCT FROM NEW.status AND NEW.status = 'RUNNING')
     EXECUTE FUNCTION require_gs_run_owned_fixture_running_completion();
 
 -- The fixture attempt guard mirrors the protected terminal guard with no Account protection; the
@@ -362,8 +368,19 @@ BEGIN
        OR hold_json ->> 'holdId' IS DISTINCT FROM p_new.hold_id::TEXT
        OR hold_json ->> 'holdFence' IS DISTINCT FROM p_new.hold_fence::TEXT
        OR hold_json ->> 'holdBindingDigest' IS DISTINCT FROM p_new.hold_binding_digest
-       OR decode(hold_json ->> 'requestBytesBase64', 'base64')
-            IS DISTINCT FROM selected_intent.canonical_hold_request_bytes
+       -- World prefixes the digest string, not the canonical request bytes.
+       OR p_new.hold_binding_digest IS DISTINCT FROM
+            'sha256:' || encode(sha256(selected_intent.canonical_hold_request_bytes), 'hex')
+       -- The identity envelope has only fixed ASCII, UUID, digest and Base64
+       -- values. Rebuild World HoldIdentity's RFC 8785 outer encoding in key
+       -- order, using the exact retained request bytes (not JSONB rendering).
+       OR selected_intent.hold_identity_bytes IS DISTINCT FROM convert_to(
+            '{"holdBindingDigest":"' || p_new.hold_binding_digest
+            || '","holdFence":"' || p_new.hold_fence::TEXT
+            || '","holdId":"' || p_new.hold_id::TEXT
+            || '","requestBytesBase64":"'
+            || replace(encode(selected_intent.canonical_hold_request_bytes, 'base64'), E'\n', '')
+            || '","schema":"world-canonical-initial-admission-hold-identity/v1"}', 'UTF8')
     THEN
         RAISE EXCEPTION 'Fixture admission differs from its attached World hold identity'
             USING ERRCODE = '23514';
@@ -494,16 +511,26 @@ $replacement$ || original;
     definition := replace(definition,original,replacement);
     EXECUTE definition;
 
-    -- Atomic pointer/audit evidence: the fixture binds its canonical version through its completion.
+    -- Atomic pointer/audit evidence: the fixture binds its canonical version through its completion
+    -- and must terminalize the exact attached intent in the same transaction.
     SELECT pg_get_functiondef((quote_ident(current_schema())
         ||'.require_game_session_canonical_initial_admission_atomic_evidence()')::regprocedure)
         INTO STRICT definition;
     original := $needle$         AND launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
              = attempt.canonical_version_id::text$needle$;
-    replacement := $replacement$         AND (launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
-             = attempt.canonical_version_id::text
+    replacement := $replacement$         AND ((launch.fixture_policy_request_bytes IS NULL
+               AND launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
+                   = attempt.canonical_version_id::text)
               OR (launch.fixture_policy_request_bytes IS NOT NULL
                   AND attempt.fixture_provenance_digest = launch.fixture_policy_seal_evidence_digest
+                  AND EXISTS (
+                      SELECT 1 FROM game_session_canonical_initial_admission_intent intent
+                       WHERE intent.target_namespace = attempt.target_namespace
+                         AND intent.initial_admission_request_id = attempt.initial_admission_request_id
+                         AND intent.request_digest = attempt.request_digest
+                         AND intent.release_attestation_digest = attempt.fixture_provenance_digest
+                         AND intent.state = 'TERMINAL'
+                         AND intent.terminal_at = attempt.terminal_at)
                   AND EXISTS (
                       SELECT 1 FROM game_session_run_owned_fixture_runtime_completion completion
                        WHERE completion.target_namespace = attempt.target_namespace
@@ -521,8 +548,9 @@ $replacement$ || original;
         INTO STRICT definition;
     original := $needle$         AND launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
              = NEW.canonical_version_id::text$needle$;
-    replacement := $replacement$         AND (launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
-             = NEW.canonical_version_id::text
+    replacement := $replacement$         AND ((launch.fixture_policy_request_bytes IS NULL
+               AND launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
+                   = NEW.canonical_version_id::text)
               OR (launch.fixture_policy_request_bytes IS NOT NULL
                   AND EXISTS (
                       SELECT 1 FROM game_session_run_owned_fixture_runtime_completion completion
@@ -542,8 +570,9 @@ $replacement$ || original;
         INTO STRICT definition;
     original := $needle$              AND launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
                   = attempt.canonical_version_id::text$needle$;
-    replacement := $replacement$              AND (launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
-                  = attempt.canonical_version_id::text
+    replacement := $replacement$              AND ((launch.fixture_policy_request_bytes IS NULL
+                    AND launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
+                        = attempt.canonical_version_id::text)
                    OR (launch.fixture_policy_request_bytes IS NOT NULL
                        AND attempt.fixture_provenance_digest = launch.fixture_policy_seal_evidence_digest
                        AND EXISTS (

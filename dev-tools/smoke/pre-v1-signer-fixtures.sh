@@ -65,15 +65,37 @@ _export_pre_v1_signer_fixtures() {
   unset FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256
 }
 
+# Only an explicit, verified baseline fixture can use the dedicated WebSocket client.
+# Ordinary smoke stays on its established transport while admission is held.
+# Never forward a caller-supplied fingerprint into a new or excluded stack.
+configure_run_owned_websocket_client() {
+  local cert_root="$1" mode="$2"
+  unset FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256
+  if [[ "${FIREMUD_SMOKE_CANONICAL_TRANSPORT_FIXTURE_ENABLED:-false}" == true &&
+        "${FIREMUD_SMOKE_ADMISSION_QUALIFICATION:-baseline}" == baseline &&
+        "${FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED:-false}" == true &&
+        -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
+    prepare_run_owned_websocket_client "$cert_root" "$mode"
+  fi
+}
+
 prepare_run_owned_websocket_client() {
-  local cert_root="$1" directory stage cert key ca certificate_public_key private_public_key digest serial
+  local cert_root="$1" mode="${2:-create-or-verify}" directory stage cert key ca certificate_public_key private_public_key digest serial eku_output
   if [[ "$cert_root" != "$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls" ]]; then
     echo "WebSocket fixture certificate root does not match the claimed project." >&2
     return 1
   fi
   directory="$cert_root/websocket-client"
   ca="$cert_root/authority/ca.crt"
+  case "$mode" in
+    create-or-verify|reuse-only) ;;
+    *) return 1 ;;
+  esac
   if [[ ! -e "$directory" && ! -L "$directory" ]]; then
+    if [[ "$mode" == reuse-only ]]; then
+      echo "Restart requires the matching retained WebSocket fixture client." >&2
+      return 1
+    fi
     serial="$(openssl rand -hex 16)" || return 1
     stage="$(mktemp -d "$cert_root/.websocket-client.XXXXXX")" || return 1
     (
@@ -100,11 +122,18 @@ EXT
     echo "The claimed WebSocket fixture client files are unavailable." >&2
     return 1
   fi
-  openssl verify -purpose sslclient -CAfile "$ca" "$cert" >/dev/null || return 1
+  eku_output="$(LC_ALL=C openssl x509 -in "$cert" -noout -ext extendedKeyUsage)" || return 1
+  if ! grep -Eq '(^|,)[[:space:]]*TLS Web Client Authentication[[:space:]]*(,|$)' <<<"$eku_output" \
+    || ! openssl verify -purpose sslclient -trusted "$ca" "$cert" >/dev/null; then
+    echo "WebSocket fixture leaf is not a valid client certificate for the run CA." >&2
+    return 1
+  fi
   certificate_public_key="$(openssl x509 -in "$cert" -noout -pubkey)" || return 1
   private_public_key="$(openssl pkey -in "$key" -pubout)" || return 1
   [[ "$certificate_public_key" == "$private_public_key" ]] || return 1
   digest="$(openssl x509 -in "$cert" -outform DER | sha256sum)" || return 1
-  FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256="${digest%% *}"
+  digest="${digest%% *}"
+  [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || return 1
+  FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256="$digest"
   export FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256
 }

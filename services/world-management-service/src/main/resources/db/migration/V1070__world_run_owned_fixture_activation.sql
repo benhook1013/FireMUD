@@ -1,6 +1,6 @@
 -- Canonical run-owned fixture activation. The World lifecycle owner retains one immutable activation
 -- row per fixture instance and, in the same transaction, moves the World row from its original
--- PREPARING epoch to ACTIVE. The storage guard admits only that exact CAS with its matching row;
+-- PREPARING epoch to ACTIVE. The storage guard admits only that exact CAS with its matching activation and preparation rows;
 -- every other fixture row mutation stays refused. Human activation guards are unchanged.
 -- [jooq ignore start]
 CREATE TABLE world_run_owned_fixture_activation (
@@ -54,6 +54,9 @@ DECLARE
             AND (to_jsonb(OLD) - ARRAY['status', 'lifecycle_epoch', 'row_version'])
                 = (to_jsonb(NEW) - ARRAY['status', 'lifecycle_epoch', 'row_version'])
             AND EXISTS (
+                SELECT 1 FROM "${serviceSchema}".world_canonical_instance_preparation p
+                WHERE p.world_instance_id = OLD.id)
+            AND EXISTS (
                 SELECT 1 FROM "${serviceSchema}".world_run_owned_fixture_activation a
                 WHERE a.world_instance_id = OLD.id
                     AND a.canonical_game_instance_id = OLD.canonical_game_instance_id
@@ -97,6 +100,8 @@ BEGIN
             AND old_row->>'status' = 'PREPARING' AND new_row->>'status' = 'ACTIVE'
             AND (old_row - ARRAY['status', 'lifecycle_epoch', 'row_version'])
                 = (new_row - ARRAY['status', 'lifecycle_epoch', 'row_version'])
+            AND EXISTS (SELECT 1 FROM "${serviceSchema}".world_canonical_instance_preparation p
+                WHERE p.world_instance_id = (old_row->>'id')::BIGINT)
             AND EXISTS (SELECT 1 FROM "${serviceSchema}".world_run_owned_fixture_activation a
                 WHERE a.world_instance_id = (old_row->>'id')::BIGINT
                     AND a.canonical_game_instance_id::TEXT = old_row->>'canonical_game_instance_id'

@@ -114,7 +114,17 @@ public final class PreV1SelfAttestedReadinessDriver {
     } catch (RuntimeException absent) {
       plan = probes.planCurrent(binding, trust);
     }
-    if (clock.instant().getEpochSecond() < plan.notBeforeEpochSecond()) {
+    if (!operationId.equals(plan.operationId())) {
+      return false;
+    }
+    long now = clock.instant().getEpochSecond();
+    if (now >= plan.expiresAtEpochSecond()) {
+      // An all-issued plan never enters issueCurrentPlan's expiry path.
+      // The Account service rechecks the current trust fence and bounds cleanup to this operation.
+      probes.expireAndClean(binding, trust, operationId);
+      return false;
+    }
+    if (now < plan.notBeforeEpochSecond()) {
       return false;
     }
     var entries = plan.entries();
@@ -146,7 +156,7 @@ public final class PreV1SelfAttestedReadinessDriver {
         complete &= entry.verificationReceipt().isPresent();
         continue;
       }
-      for (var pod : probes.readCurrentExpectedPods(binding, trust, entry)) {
+      for (var pod : probes.readCurrentPendingPods(binding, trust, entry)) {
         var target = pod.target();
         var acceptance =
             AccountJwtReadinessReceiverInvocationPort.authenticatedAcceptance(

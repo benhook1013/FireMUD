@@ -38,6 +38,9 @@ MATERIALIZER = "account-jwt-materializer"
 API_HOST = "pre-v1-kube-api"
 API_PORT = 6443
 ACCOUNT_MOUNTED_CA = "/etc/firemud/account-jwt-api/serving-ca.pem"
+ACCOUNT_MOUNTED_BEARER = "/var/run/secrets/firemud/account-jwt-api-token/token"
+BINDING_SCOPE_FIELDS = ("environmentId", "clusterId", "namespace",
+                        "expectedClusterIncarnationUid", "expectedNamespaceUid")
 
 # Exact output fields of this fixture and the corresponding Account digest inputs.
 API_BINDING_FIELDS = (
@@ -120,11 +123,14 @@ def spki_sha256(cert):
     return sha256_hex(spki)
 
 
-def validate_mounted_tls(out, authority_ca):
+def validate_mounted_tls(out, authority_ca, inventory):
     """Check the exact TLS files mounted by the retained local Compose fixture."""
     api = out / "account-jwt-api"
     binding = json.loads((api / "binding.json").read_text())
     validate_api_binding_digest(binding)
+    if binding["bearerTokenPath"] != ACCOUNT_MOUNTED_BEARER:
+        raise ValueError("retained mounted bearer path mismatch")
+    validate_inventory_api_binding(inventory, binding)
     validate_retained_api_identity(out, binding)
     if binding["tlsServerName"] != API_HOST:
         raise ValueError("retained API hostname mismatch")
@@ -144,9 +150,9 @@ def validate_mounted_tls(out, authority_ca):
         if sha256_hex(public_der) != leaf_pin:
             raise ValueError("retained TLS certificate and key mismatch")
         if name == "materializer":
-            validate_materializer_pin(out / "materializer-binding/binding.properties", leaf_pin)
+            validate_materializer_pin(out / "materializer-binding/binding.properties", leaf_pin, binding)
             validate_readiness_binding(out / "readiness-binding/binding.properties", leaf_pin,
-                                       time.time_ns() // 1_000_000_000)
+                                       time.time_ns() // 1_000_000_000, binding)
 
 
 def validate_retained_api_identity(out, binding):
@@ -210,7 +216,7 @@ def read_binding_properties(binding_path, limit):
     return fields
 
 
-def validate_materializer_pin(binding_path, leaf_pin):
+def validate_materializer_pin(binding_path, leaf_pin, api_binding):
     # The Compose generator writes one pin; rotation uses a fresh claimed run.
     fields = read_binding_properties(binding_path, 16 * 1024)
     if (set(fields) != set(MATERIALIZER_DIGEST_FIELDS) | {"enabled", "bindingDigest"}
@@ -220,6 +226,9 @@ def validate_materializer_pin(binding_path, leaf_pin):
         raise ValueError("retained materializer certificate pin mismatch")
     if fields["bindingDigest"] != materializer_binding_digest(fields):
         raise ValueError("retained materializer binding digest is invalid")
+    if any(fields[field] != api_binding[field] for field in BINDING_SCOPE_FIELDS):
+        raise ValueError("retained materializer and API bindings disagree")
+
 
 def unique_fixture_json_object(pairs):
     out = {}
@@ -262,7 +271,14 @@ def read_retained_inventory(path):
     return inventory
 
 
-def validate_readiness_binding(path, leaf_pin, now_epoch_second):
+def validate_inventory_api_binding(inventory, api_binding):
+    if (inventory["apiBindingRevision"] != api_binding["configRevision"]
+            or inventory["apiBindingDigest"] != api_binding["bindingDigest"]
+            or any(inventory[field] != api_binding[field] for field in BINDING_SCOPE_FIELDS)):
+        raise ValueError("retained inventory and API bindings disagree")
+
+
+def validate_readiness_binding(path, leaf_pin, now_epoch_second, api_binding):
     fields = read_binding_properties(path, 8 * 1024)
     expected = {
         "configRevision": "pre-v1-compose-1",
@@ -283,6 +299,8 @@ def validate_readiness_binding(path, leaf_pin, now_epoch_second):
         value = fields[name]
         if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value):
             raise ValueError("retained readiness binding UID is invalid")
+        if value != api_binding[name]:
+            raise ValueError("retained readiness and API binding UIDs disagree")
     until = fields["validUntilEpochSecond"]
     if not re.fullmatch(r"[1-9][0-9]{0,18}", until) or not 0 < now_epoch_second < int(until) <= (1 << 53) - 1:
         raise ValueError("retained readiness binding validity is unavailable")
@@ -307,10 +325,10 @@ def validate_retained_fixtures(out, ca_dir, account_leaf, validator_leaf):
     # claimed Compose authority, not the file timestamps or identity marker.
     ca = ca_dir / "ca.crt"
     run("openssl", "verify", "-purpose", "sslserver", "-verify_hostname", API_HOST,
-        "-CAfile", str(ca), str(out / "kube/tls.crt"))
-    run("openssl", "verify", "-purpose", "sslclient", "-CAfile", str(ca),
+        "-trusted", str(ca), str(out / "kube/tls.crt"))
+    run("openssl", "verify", "-purpose", "sslclient", "-trusted", str(ca),
         str(out / "materializer/tls.crt"))
-    validate_mounted_tls(out, ca)
+    validate_mounted_tls(out, ca, inventory)
     now_ms = time.time_ns() // 1_000_000
     validate_login_keyring(
         out / "keyrings/request-digest/keyring",
@@ -491,7 +509,7 @@ def main():
         "tlsServerName": API_HOST,
         "servingCaPath": ACCOUNT_MOUNTED_CA,
         "servingCaSha256": sha256_hex(ca_bytes),
-        "bearerTokenPath": "/var/run/secrets/firemud/account-jwt-api-token/token",
+        "bearerTokenPath": ACCOUNT_MOUNTED_BEARER,
         "namespace": NAMESPACE,
         "expectedClusterIncarnationUid": identity["expectedClusterIncarnationUid"],
         "expectedNamespaceUid": identity["expectedNamespaceUid"],

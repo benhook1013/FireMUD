@@ -177,7 +177,7 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
     assertThat(
             f.dsl
                 .fetchSingle(
-                    "SELECT account_protection_id, fixture_provenance_digest, status "
+                    "SELECT account_protection_id, fixture_provenance_digest, status, hold_binding_digest "
                         + "FROM game_session_canonical_initial_admission_attempt "
                         + "WHERE target_namespace = ? AND initial_admission_request_id = ?",
                     NAMESPACE,
@@ -185,6 +185,7 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
                 .intoMap())
         .containsEntry("account_protection_id", null)
         .containsEntry("fixture_provenance_digest", provenance)
+        .containsEntry("hold_binding_digest", hold.holdBindingDigest())
         .containsEntry("status", "PENDING");
 
     // A raw STARTING -> RUNNING update without the retained fixture completion is refused.
@@ -206,6 +207,33 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
     assertThat(replayCompletion(f, request, worldProof)).isEqualTo(completion);
     assertThat(runtimeStatus(f, association.gameSessionTenantId(), launch.gameInstanceId()))
         .isEqualTo("RUNNING");
+
+    assertThatThrownBy(() ->
+            f.transactions.executeWithoutResult(status -> {
+              // Simulate a writer that omits the final state change. The test trigger
+              // leaves production guards enabled and reports one matched row to the writer.
+              f.dsl.execute(
+                  """
+                  CREATE FUNCTION keep_test_fixture_intent_attached()
+                  RETURNS TRIGGER LANGUAGE plpgsql AS $$
+                  BEGIN
+                    RETURN OLD;
+                  END;
+                  $$
+                  """);
+              f.dsl.execute(
+                  """
+                  CREATE TRIGGER zz_test_keep_fixture_intent_attached
+                  BEFORE UPDATE ON game_session_canonical_initial_admission_intent
+                  FOR EACH ROW WHEN (NEW.state = 'TERMINAL')
+                  EXECUTE FUNCTION keep_test_fixture_intent_attached()
+                  """);
+              assertThat(f.admissions.commitFixture(request, worldProof)).isTrue();
+            }))
+        .hasStackTraceContaining("lacks matching atomic pointer/audit or fenced abort evidence");
+    assertThat(f.admissions.read(NAMESPACE, requestId).orElseThrow().outcome())
+        .isEqualTo(CanonicalInitialAdmissionOwnerProof.Outcome.PENDING);
+    assertThat(f.dsl.fetchCount(DSL.table(DSL.name("gameplay_admission_pointer")))).isZero();
 
     assertThat(flag(f, () -> f.admissions.commitFixture(request, worldProof))).isTrue();
     assertThat(flag(f, () -> f.admissions.commitFixture(request, worldProof))).isFalse();
@@ -250,6 +278,26 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
     assertThat(targets.get(0).realmId()).isEqualTo(catalog.realmId());
     assertThat(targets.get(0).initialAdmissionRequestId()).isEqualTo(requestId);
     assertThat(targets.get(0).activeWorldEpoch()).isEqualTo(ACTIVE_EPOCH);
+
+    // A failed stop before World termination can restore the previously completed runtime.
+    var instances = new GameInstanceRepository(f.dsl);
+    f.transactions.executeWithoutResult(status -> {
+      var running = instances.findById(launch.gameInstanceId()).orElseThrow();
+      assertThat(running.getStatus()).isEqualTo("RUNNING");
+      running.setStatus("STOPPING");
+      assertThat(instances.save(running).getRowVersion())
+          .isEqualTo(completion.completedRunningRowVersion() + 1);
+    });
+    f.transactions.executeWithoutResult(status -> {
+      var stopping = instances.findById(launch.gameInstanceId()).orElseThrow();
+      assertThat(stopping.getStatus()).isEqualTo("STOPPING");
+      stopping.setStatus("RUNNING");
+      assertThat(instances.save(stopping).getRowVersion())
+          .isEqualTo(completion.completedRunningRowVersion() + 2);
+    });
+    assertThat(runtimeStatus(f, association.gameSessionTenantId(), launch.gameInstanceId()))
+        .isEqualTo("RUNNING");
+    assertThat(replayCompletion(f, request, worldProof)).isEqualTo(completion);
   }
 
   @Test
