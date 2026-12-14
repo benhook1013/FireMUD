@@ -164,10 +164,8 @@ def validate_retained_api_identity(out, binding):
             raise ValueError("retained API identity and Account binding disagree")
     config_map_uid = identity.get("configMapUid")
     invalid_config_map_uid = "retained ConfigMap UID is not a canonical nonzero UUID"
-    if not isinstance(config_map_uid, str):
-        raise ValueError(invalid_config_map_uid)
     try:
-        parsed_uid = uuid.UUID(config_map_uid)
+        parsed_uid = uuid.UUID(config_map_uid if isinstance(config_map_uid, str) else "")
     except ValueError as exc:
         raise ValueError(invalid_config_map_uid) from exc
     if not parsed_uid.int or str(parsed_uid) != config_map_uid:
