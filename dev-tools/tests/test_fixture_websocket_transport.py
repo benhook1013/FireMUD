@@ -97,7 +97,10 @@ class FixtureWebSocketTransportTest(unittest.TestCase):
                 self.assertEqual(0, result.returncode, result.stderr)
                 self.assertEqual(b"", result.stdout)
                 self.assertFalse((cert_root / "websocket-client").exists())
-            self.assertNotEqual(0, configure("reuse-only").returncode)
+            missing = configure("reuse-only")
+            self.assertNotEqual(0, missing.returncode)
+            self.assertEqual(b"", missing.stdout)
+            self.assertFalse((cert_root / "websocket-client").exists())
             created = configure("create-or-verify")
             self.assertEqual(0, created.returncode, created.stderr)
             cert = cert_root / "websocket-client" / "client.crt"
@@ -122,8 +125,6 @@ class FixtureWebSocketTransportTest(unittest.TestCase):
             self.assertEqual(encrypted_key, key.read_bytes())
 
     def test_compose_projection_is_loopback_only_and_explicit(self):
-        source = (ROOT / "docker" / "docker-compose.pre-v1-login.override.yml").read_text()
-        stanza = source.split("\n  game-session-service:\n", 1)[1].split("\n  tcp-proxy-service:", 1)[0]
         with tempfile.TemporaryDirectory() as directory:
             fixture = Path(directory)
             overlays = (
@@ -145,19 +146,25 @@ class FixtureWebSocketTransportTest(unittest.TestCase):
             args = ["docker", "compose", "--env-file", str(ROOT / ".env.sample")]
             for overlay in overlays:
                 args.extend(("-f", str(ROOT / "docker" / overlay)))
-            rendered = subprocess.check_output(
-                [*args, "config", "--no-env-resolution", "--format", "json"],
-                cwd=ROOT,
-                env=env,
-                timeout=20,
-            )
-        ports = json.loads(rendered)["services"]["game-session-service"]["ports"]
-        listener_mappings = [
-            (port.get("host_ip"), port["published"], port["protocol"]) for port in ports if port["target"] == 8444
-        ]
-        self.assertEqual([("127.0.0.1", "18444", "tcp")], listener_mappings)
-        pin = "FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256"
-        self.assertIn(f'      {pin}: "${{{pin}:-}}"\n', stanza)
+            pin = "FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256"
+            env.pop(pin, None)
+            synthetic_pin = "ab" * 32
+            for pin_env, expected in ((env, ""), (env | {pin: synthetic_pin}, synthetic_pin)):
+                with self.subTest(pin_configured=bool(expected)):
+                    rendered = subprocess.check_output(
+                        [*args, "config", "--no-env-resolution", "--format", "json"],
+                        cwd=ROOT,
+                        env=pin_env,
+                        timeout=20,
+                    )
+                    session = json.loads(rendered)["services"]["game-session-service"]
+                    listener_mappings = [
+                        (port.get("host_ip"), port["published"], port["protocol"])
+                        for port in session["ports"]
+                        if port["target"] == 8444
+                    ]
+                    self.assertEqual([("127.0.0.1", "18444", "tcp")], listener_mappings)
+                    self.assertEqual(expected, session["environment"][pin])
 
 
 class GateWaiverConfigurationScanTest(unittest.TestCase):
