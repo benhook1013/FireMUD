@@ -1342,6 +1342,11 @@ public class AccountJwtReadinessProbeRepository {
         readCurrentExpectedPods(binding, trust, expectedEntry, liveInventory);
     Map<String, PodReceipt> accepted =
         validatePodReceiptSet(expectedEntry, expectedPods, selectPodReceipts(expectedEntry, true));
+    if (accepted.size() == expectedPods.size()) {
+      // The final acceptance and VERIFIED closure normally commit together. Do not
+      // treat a complete set beside an ISSUED row as a successful fixture pass.
+      throw new QuarantinedStateException("Complete readiness Pod receipts lack VERIFIED closure");
+    }
     return expectedPods.stream()
         .filter(pod -> !accepted.containsKey(pod.target().podUid()))
         .toList();
