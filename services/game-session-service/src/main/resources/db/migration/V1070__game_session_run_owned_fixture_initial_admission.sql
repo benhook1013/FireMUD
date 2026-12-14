@@ -371,8 +371,16 @@ BEGIN
        -- World prefixes the digest string, not the canonical request bytes.
        OR p_new.hold_binding_digest IS DISTINCT FROM
             'sha256:' || encode(sha256(selected_intent.canonical_hold_request_bytes), 'hex')
-       OR decode(hold_json ->> 'requestBytesBase64', 'base64')
-            IS DISTINCT FROM selected_intent.canonical_hold_request_bytes
+       -- The identity envelope has only fixed ASCII, UUID, digest and Base64
+       -- values. Rebuild World HoldIdentity's RFC 8785 outer encoding in key
+       -- order, using the exact retained request bytes (not JSONB rendering).
+       OR selected_intent.hold_identity_bytes IS DISTINCT FROM convert_to(
+            '{"holdBindingDigest":"' || p_new.hold_binding_digest
+            || '","holdFence":"' || p_new.hold_fence::TEXT
+            || '","holdId":"' || p_new.hold_id::TEXT
+            || '","requestBytesBase64":"'
+            || replace(encode(selected_intent.canonical_hold_request_bytes, 'base64'), E'\n', '')
+            || '","schema":"world-canonical-initial-admission-hold-identity/v1"}', 'UTF8')
     THEN
         RAISE EXCEPTION 'Fixture admission differs from its attached World hold identity'
             USING ERRCODE = '23514';
@@ -510,8 +518,9 @@ $replacement$ || original;
         INTO STRICT definition;
     original := $needle$         AND launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
              = attempt.canonical_version_id::text$needle$;
-    replacement := $replacement$         AND (launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
-             = attempt.canonical_version_id::text
+    replacement := $replacement$         AND ((launch.fixture_policy_request_bytes IS NULL
+               AND launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
+                   = attempt.canonical_version_id::text)
               OR (launch.fixture_policy_request_bytes IS NOT NULL
                   AND attempt.fixture_provenance_digest = launch.fixture_policy_seal_evidence_digest
                   AND EXISTS (
@@ -539,8 +548,9 @@ $replacement$ || original;
         INTO STRICT definition;
     original := $needle$         AND launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
              = NEW.canonical_version_id::text$needle$;
-    replacement := $replacement$         AND (launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
-             = NEW.canonical_version_id::text
+    replacement := $replacement$         AND ((launch.fixture_policy_request_bytes IS NULL
+               AND launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
+                   = NEW.canonical_version_id::text)
               OR (launch.fixture_policy_request_bytes IS NOT NULL
                   AND EXISTS (
                       SELECT 1 FROM game_session_run_owned_fixture_runtime_completion completion
@@ -560,8 +570,9 @@ $replacement$ || original;
         INTO STRICT definition;
     original := $needle$              AND launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
                   = attempt.canonical_version_id::text$needle$;
-    replacement := $replacement$              AND (launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
-                  = attempt.canonical_version_id::text
+    replacement := $replacement$              AND ((launch.fixture_policy_request_bytes IS NULL
+                    AND launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
+                        = attempt.canonical_version_id::text)
                    OR (launch.fixture_policy_request_bytes IS NOT NULL
                        AND attempt.fixture_provenance_digest = launch.fixture_policy_seal_evidence_digest
                        AND EXISTS (
