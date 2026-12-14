@@ -34,8 +34,10 @@ if [[ "$SMOKE_MUTATION_EXTENSION" == "true" ]]; then
   require_run_owned_compose_service game-session-service 8080 8086
 fi
 SMOKE_WS_FIXTURE_MODE=false
-if [[ "${FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED:-false}" == true \
+if [[ "${FIREMUD_SMOKE_CANONICAL_TRANSPORT_FIXTURE_ENABLED:-false}" == true \
+    && "${FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED:-false}" == true \
     && "${FIREMUD_SMOKE_ADMISSION_QUALIFICATION:-baseline}" == baseline \
+    && -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" \
     && -n "${FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256:-}" \
     && "$SMOKE_MUTATION_EXTENSION" != true ]]; then
   fixture_url=wss://127.0.0.1:18444/ws/game/run-owned-fixture
@@ -146,6 +148,7 @@ if os.environ["SMOKE_MUTATION_EXTENSION"] == "true":
 elif fixture_mode:
     steps = canonical_fixture_play_steps(
         login_email, password, world, worlds_expect, login_expect, play_expect, look_expect,
+        look_timeout=look_timeout_seconds,
     )
     fixture_root = Path(os.environ["FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT"])
     connection_options["sslopt"] = {

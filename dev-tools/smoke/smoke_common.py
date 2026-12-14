@@ -408,7 +408,7 @@ def authenticated_telnet_login_steps(username, password, world, login_expect):
 
 
 def canonical_fixture_play_steps(
-    username, password, world, worlds_expect, login_expect, play_expect, look_expect
+    username, password, world, worlds_expect, login_expect, play_expect, look_expect, look_timeout=30
 ):
     """Run the canonical fixture lobby, PLAY, and LOOK on one live connection."""
     return [
@@ -418,7 +418,7 @@ def canonical_fixture_play_steps(
         (f"REALMS {world}", ["OK REALMS"], "REALMS"),
         (f"JOIN {world}", ["OK JOIN"], "JOIN"),
         (f"PLAY {world}", [play_expect], "PLAY", 30),
-        ("LOOK", [look_expect, "Candle-lit Antechamber"], "LOOK", 30),
+        ("LOOK", [look_expect, "Candle-lit Antechamber"], "LOOK", look_timeout),
     ]
 
 
