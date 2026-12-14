@@ -39,6 +39,18 @@ API_HOST = "pre-v1-kube-api"
 API_PORT = 6443
 ACCOUNT_MOUNTED_CA = "/etc/firemud/account-jwt-api/serving-ca.pem"
 ACCOUNT_MOUNTED_BEARER = "/var/run/secrets/firemud/account-jwt-api-token/token"
+ACCOUNT_BINDING_MAX_BYTES = 16 * 1024
+COMPOSE_API_PROFILE = {
+    "version": "account-jwt-jwks-api-binding/v1",
+    "enabled": "true",
+    "environmentId": ENVIRONMENT_ID,
+    "clusterId": CLUSTER_ID,
+    "namespace": NAMESPACE,
+    "apiServerUrl": f"https://{API_HOST}:{API_PORT}",
+    "tlsServerName": API_HOST,
+    "expectedApiUsername": f"system:serviceaccount:{NAMESPACE}:account-service",
+}
+RECEIVER_PORT = 6565
 BINDING_SCOPE_FIELDS = ("environmentId", "clusterId", "namespace",
                         "expectedClusterIncarnationUid", "expectedNamespaceUid")
 
@@ -123,17 +135,23 @@ def spki_sha256(cert):
     return sha256_hex(spki)
 
 
+def read_retained_api_binding(path):
+    binding = json.loads(read_bounded_fixture(path, ACCOUNT_BINDING_MAX_BYTES).decode("utf-8"),
+                         object_pairs_hook=unique_fixture_json_object)
+    validate_api_binding_digest(binding)
+    if any(binding[field] != value for field, value in COMPOSE_API_PROFILE.items()):
+        raise ValueError("retained API binding does not match the supported Compose profile")
+    return binding
+
+
 def validate_mounted_tls(out, authority_ca, inventory):
     """Check the exact TLS files mounted by the retained local Compose fixture."""
     api = out / "account-jwt-api"
-    binding = json.loads((api / "binding.json").read_text(), object_pairs_hook=unique_fixture_json_object)
-    validate_api_binding_digest(binding)
+    binding = read_retained_api_binding(api / "binding.json")
     if binding["bearerTokenPath"] != ACCOUNT_MOUNTED_BEARER:
         raise ValueError("retained mounted bearer path mismatch")
     validate_inventory_api_binding(inventory, binding)
     validate_retained_api_identity(out, binding)
-    if binding["tlsServerName"] != API_HOST:
-        raise ValueError("retained API hostname mismatch")
     mounted_ca = (api / "serving-ca.pem").read_bytes()
     if (mounted_ca != authority_ca.read_bytes()
             or binding["servingCaPath"] != ACCOUNT_MOUNTED_CA
@@ -321,10 +339,21 @@ def validate_retained_fixtures(out, ca_dir, account_leaf, validator_leaf):
     """Verify the frozen local Compose fixture without renewing it."""
     inventory_path = out / "account-jwt-api/validator-inventory.json"
     inventory = read_retained_inventory(inventory_path)
-    for validator_id, cert in (("account-service", account_leaf), ("game-session-service", validator_leaf)):
-        matches = [item for item in inventory["validators"] if item["validatorId"] == validator_id]
-        pin = spki_sha256(cert)
-        if len(matches) != 1 or [pod["leafSpkiSha256"] for pod in matches[0]["receiverPods"]] != [pin]:
+    certs = {"account-service": account_leaf, "game-session-service": validator_leaf}
+    validators = inventory["validators"]
+    if (len(validators) != len(certs) or any(
+        not isinstance(item, dict) or not isinstance(item.get("validatorId"), str) for item in validators
+    ) or {item["validatorId"] for item in validators} != set(certs)):
+        raise ValueError("retained inventory does not match the Compose validator list")
+    for item in validators:
+        validator_id = item["validatorId"]
+        pods = item.get("receiverPods")
+        if (type(item.get("replicas")) is not int or item["replicas"] != 1
+                or item.get("receiverServiceUri") != f"spiffe://firemud/ns/{NAMESPACE}/sa/{validator_id}"
+                or item.get("receiverPort") != RECEIVER_PORT
+                or not isinstance(pods, list) or len(pods) != 1 or not isinstance(pods[0], dict)):
+            raise ValueError("retained inventory does not match the Compose receiver topology")
+        if pods[0].get("leafSpkiSha256") != spki_sha256(certs[validator_id]):
             raise ValueError("retained workload certificate pin mismatch")
 
     # Validate the actual certificates and their time windows against the
@@ -414,20 +443,13 @@ def main():
     ca_bytes = (args.compose_ca_dir / "ca.crt").read_bytes()
     (api / "serving-ca.pem").write_bytes(ca_bytes)
     api_binding = {
-        "version": "account-jwt-jwks-api-binding/v1",
-        "enabled": "true",
+        **COMPOSE_API_PROFILE,
         "configRevision": "pre-v1-compose-1",
-        "environmentId": ENVIRONMENT_ID,
-        "clusterId": CLUSTER_ID,
-        "apiServerUrl": identity["apiServerUrl"],
-        "tlsServerName": API_HOST,
         "servingCaPath": ACCOUNT_MOUNTED_CA,
         "servingCaSha256": sha256_hex(ca_bytes),
         "bearerTokenPath": ACCOUNT_MOUNTED_BEARER,
-        "namespace": NAMESPACE,
         "expectedClusterIncarnationUid": identity["expectedClusterIncarnationUid"],
         "expectedNamespaceUid": identity["expectedNamespaceUid"],
-        "expectedApiUsername": identity["apiUsername"],
     }
     api_binding["bindingDigest"] = api_binding_digest(api_binding)
     (api / "binding.json").write_text(json.dumps(api_binding, indent=2) + "\n")
@@ -513,7 +535,7 @@ def main():
                     {"tokenProfile": "game-session-account-delegation", "audience": "account-service"},
                 ],
                 "receiverServiceUri": f"spiffe://firemud/ns/{NAMESPACE}/sa/account-service",
-                "receiverPort": 6565,
+                "receiverPort": RECEIVER_PORT,
                 "receiverPods": [
                     {
                         "podUid": str(uuid.uuid4()),
@@ -537,7 +559,7 @@ def main():
                     {"tokenProfile": "game-session-account-delegation", "audience": "account-service"}
                 ],
                 "receiverServiceUri": f"spiffe://firemud/ns/{NAMESPACE}/sa/game-session-service",
-                "receiverPort": 6565,
+                "receiverPort": RECEIVER_PORT,
                 "receiverPods": [
                     {
                         "podUid": str(uuid.uuid4()),

@@ -18,6 +18,16 @@ kube_api = importlib.util.module_from_spec(KUBE_SPEC)
 KUBE_SPEC.loader.exec_module(kube_api)
 
 
+def receiver(validator_id, pin):
+    return {
+        "validatorId": validator_id,
+        "replicas": 1,
+        "receiverServiceUri": f"spiffe://firemud/ns/dev/sa/{validator_id}",
+        "receiverPort": 6565,
+        "receiverPods": [{"leafSpkiSha256": pin}],
+    }
+
+
 class SignerPreflightTest(unittest.TestCase):
     def test_inventory_accepts_both_current_workload_pins(self):
         self.check_inventory_pins([(["account-pin", "session-pin"], True)])
@@ -35,8 +45,8 @@ class SignerPreflightTest(unittest.TestCase):
             inventory.write_text("parser seam placeholder\n")
             # The generated-fixture integration test exercises the real v2 parser.
             parsed = {"validators": [
-                {"validatorId": "account-service", "receiverPods": [{"leafSpkiSha256": "account-pin"}]},
-                {"validatorId": "game-session-service", "receiverPods": [{"leafSpkiSha256": "session-pin"}]},
+                receiver("account-service", "account-pin"),
+                receiver("game-session-service", "session-pin"),
             ]}
             account, session = Path("account"), Path("session")
             original = inventory.read_bytes()
@@ -72,13 +82,33 @@ class SignerPreflightTest(unittest.TestCase):
                         mounted_tls.assert_not_called()
             self.assertEqual(inventory.read_bytes(), original)
 
+    def test_inventory_requires_exact_compose_receiver_topology(self):
+        account = receiver("account-service", "account-pin")
+        session = receiver("game-session-service", "session-pin")
+        for validators, message in (
+            ([account], "validator list"),
+            ([account, session, receiver("extra", "extra-pin")], "validator list"),
+            ([account, account], "validator list"),
+            ([account, {**session, "replicas": 2}], "receiver topology"),
+            ([account, {**session, "receiverPods": []}], "receiver topology"),
+            ([account, {**session, "receiverPort": 6566}], "receiver topology"),
+            ([account, {**session, "receiverServiceUri": account["receiverServiceUri"]}], "receiver topology"),
+        ):
+            with self.subTest(message=message), \
+                    patch.object(fixtures, "read_retained_inventory", return_value={"validators": validators}), \
+                    patch.object(fixtures, "spki_sha256", return_value="account-pin"), \
+                    patch.object(fixtures, "run") as openssl, \
+                    self.assertRaisesRegex(ValueError, message):
+                fixtures.validate_retained_fixtures(Path("."), Path("."), Path("account"), Path("session"))
+            openssl.assert_not_called()
+
     def test_preflight_rejects_invalid_either_leaf_with_fresh_claim_guidance(self):
         for statuses in ([subprocess.CalledProcessError(2, "openssl")],
                          [None, subprocess.CalledProcessError(2, "openssl")]):
             with self.subTest(checked_leaves=len(statuses)), tempfile.TemporaryDirectory() as root:
                 out = Path(root)
                 parsed = {"validators": [
-                    {"validatorId": unit, "receiverPods": [{"leafSpkiSha256": "expected"}]}
+                    receiver(unit, "expected")
                     for unit in ("account-service", "game-session-service")
                 ]}
                 argv = ["fixtures", str(out), str(out), "--check-retained",
@@ -119,6 +149,23 @@ class SignerPreflightTest(unittest.TestCase):
 
             binding_path = out / "account-jwt-api/binding.json"
             original = binding_path.read_text()
+            binding = json.loads(original)
+            for field in fixtures.COMPOSE_API_PROFILE:
+                with self.subTest(field=field):
+                    alternate = {**binding, field: "unsupported-compose-value"}
+                    alternate["bindingDigest"] = fixtures.api_binding_digest(alternate)
+                    binding_path.write_text(json.dumps(alternate))
+                    with self.assertRaisesRegex(ValueError, "supported Compose profile"):
+                        fixtures.read_retained_api_binding(binding_path)
+            data = original.encode()
+            limit = fixtures.ACCOUNT_BINDING_MAX_BYTES
+            binding_path.write_bytes(data.ljust(limit, b" "))
+            self.assertEqual(fixtures.read_retained_api_binding(binding_path), binding)
+            binding_path.write_bytes(data.ljust(limit + 1, b" "))
+            with patch.object(fixtures.json, "loads") as parser, self.assertRaisesRegex(ValueError, "invalid size"):
+                fixtures.read_retained_api_binding(binding_path)
+            parser.assert_not_called()
+
             enabled = json.dumps(json.loads(original)["enabled"])
             duplicate = original.rstrip()[:-1] + ',\n  "enabled": ' + enabled + '\n}\n'
             binding_path.write_text(duplicate)
