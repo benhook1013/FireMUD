@@ -26,6 +26,7 @@ SCHEMA_VERSION = 1
 PROTO = "account/v1/jwt_signer_materialization.proto"
 PHASE_OBSERVE = 1
 PHASE_GENERATE = 2
+PHASE_RECORDED = 3
 
 
 def b64url(data):
@@ -313,6 +314,14 @@ class ReportRefused(Exception):
     """Account refused the exact immutable report; operator reconciliation is required."""
 
 
+class GenerationPhaseUnavailable(Exception):
+    """Account's ordinary generation endpoint did not expose a current phase."""
+
+
+class NoPendingPromotion(Exception):
+    """Account does not have an authorized promotion to dispatch."""
+
+
 class TimedStub:
     """Bounds every Account call so a restarted Account cannot leave the stand-in waiting forever."""
 
@@ -328,6 +337,15 @@ class TimedStub:
             try:
                 return method(request, timeout=self._timeout)
             except self._grpc.RpcError as failure:
+                if (name == "GetCurrentGenerationRequest"
+                        and failure.code() == self._grpc.StatusCode.FAILED_PRECONDITION
+                        and failure.details()
+                        == "No exact current Account JWT signer generation phase is available"):
+                    raise GenerationPhaseUnavailable() from failure
+                if (name == "GetCurrentPromotionRequest"
+                        and failure.code() == self._grpc.StatusCode.NOT_FOUND
+                        and failure.details() == "No Account-authorized signer promotion is pending"):
+                    raise NoPendingPromotion() from failure
                 # Account may have retained the private receipt before it could observe
                 # validator inventory. Only this exact promotion outcome can poll again;
                 # other FAILED_PRECONDITION outcomes still need reconciliation.
@@ -398,10 +416,15 @@ def reconcile(pb, stub, secret, marker=PROMOTED_MARKER):
         return False
     if "pending_report" in secret.state:
         return send_staged_report(pb, stub, secret, marker)
-    generation = stub.GetCurrentGenerationRequest(
-        pb.GetCurrentGenerationRequestRequest(schema_version=SCHEMA_VERSION)
-    )
-    if generation.phase == PHASE_OBSERVE:
+    try:
+        generation = stub.GetCurrentGenerationRequest(
+            pb.GetCurrentGenerationRequestRequest(schema_version=SCHEMA_VERSION)
+        )
+    except GenerationPhaseUnavailable:
+        # PREPARED intentionally quarantines the ordinary generation read. Only the
+        # independent Account promotion endpoint may reauthorize dispatch.
+        generation = None
+    if generation is not None and generation.phase == PHASE_OBSERVE:
         stub.RecordSecretObservation(
             pb.RecordSecretObservationRequest(
                 schema_version=SCHEMA_VERSION,
@@ -414,7 +437,10 @@ def reconcile(pb, stub, secret, marker=PROMOTED_MARKER):
         return True
     prior = secret.resource_version
     observed = str(int(prior) + 1)
-    if generation.phase == PHASE_GENERATE:
+    if generation is not None and generation.phase == PHASE_GENERATE:
+        if (generation.secret_uid != secret.uid
+                or generation.expected_secret_resource_version != prior):
+            return False
         bundle, jwk = generate_bundle(generation)
         secret.stage(
             "RecordGenerationResult",
@@ -430,10 +456,16 @@ def reconcile(pb, stub, secret, marker=PROMOTED_MARKER):
             {"pending": bundle},
         )
     else:
-        promotion = stub.GetCurrentPromotionRequest(
-            pb.GetCurrentPromotionRequestRequest(schema_version=SCHEMA_VERSION)
-        )
-        if not promotion.promotion_operation_id:
+        if generation is not None and generation.phase != PHASE_RECORDED:
+            return False
+        try:
+            promotion = stub.GetCurrentPromotionRequest(
+                pb.GetCurrentPromotionRequestRequest(schema_version=SCHEMA_VERSION)
+            )
+        except NoPendingPromotion:
+            return False
+        if (not promotion.promotion_operation_id or promotion.expected_secret_uid != secret.uid
+                or promotion.expected_secret_resource_version != prior):
             return False
         pending, current = secret.read_slot("pending"), secret.read_slot("current")
         if pending is None:

@@ -174,7 +174,10 @@ ensure_compose_mtls_certs() {
       echo "Compose mTLS authority fixture is incomplete; refusing to replace existing material." >&2
       return 1
     fi
-    (umask 077; "$GENERATOR" "$authority_dir")
+    (umask 077; "$GENERATOR" "$authority_dir") || return 1
+    # The general-purpose generator makes its output directory traversable.
+    # Restore this run-owned authority's private mode before reuse can see it.
+    chmod 700 -- "$authority_dir" || return 1
   fi
   local authority_file
   for authority_file in ca.crt ca.key client.crt client.key; do

@@ -2552,6 +2552,20 @@ assert_command_rejects \
 rm -f "$FAKE_DOCKER_STATE/containers"
 run_owned_helper claim_run_owned_compose_project
 
+compose_cert_project_key="$(printf '%s' "$COMPOSE_PROJECT_NAME" | sha256sum | cut -d' ' -f1)"
+compose_cert_fixture="$OWNERSHIP_TEST_DIR/$compose_cert_project_key.grpc-mtls"
+bash "$ROOT_DIR/dev-tools/certs/ensure-dev-certs.sh" --compose-mtls "$compose_cert_fixture" >/dev/null
+[[ "$(stat -c '%a' -- "$compose_cert_fixture/authority")" == 700 ]]
+bash "$ROOT_DIR/dev-tools/certs/ensure-dev-certs.sh" --compose-mtls "$compose_cert_fixture" reuse-only >/dev/null
+
+printf 'game-session|%s|game-session-service|running|8444/tcp=127.0.0.1:18444\n' "$COMPOSE_PROJECT_NAME" >"$FAKE_DOCKER_STATE/containers"
+run_owned_helper require_run_owned_compose_service game-session-service 8444 18444 127.0.0.1
+printf 'game-session|%s|game-session-service|running|8444/tcp=127.0.0.1:18444,8444/tcp=0.0.0.0:18444\n' "$COMPOSE_PROJECT_NAME" >"$FAKE_DOCKER_STATE/containers"
+assert_command_rejects \
+  "must publish 8444/tcp only on 127.0.0.1:18444" \
+  run_owned_helper require_run_owned_compose_service game-session-service 8444 18444 127.0.0.1
+run_owned_helper require_run_owned_compose_service game-session-service 8444 18444
+
 printf 'game-session|%s|game-session-service|running|8080/tcp=0.0.0.0:8086\n' "$COMPOSE_PROJECT_NAME" >"$FAKE_DOCKER_STATE/containers"
 printf 'network|%s\n' "$COMPOSE_PROJECT_NAME" >"$FAKE_DOCKER_STATE/networks"
 printf 'volume|%s\n' "$COMPOSE_PROJECT_NAME" >"$FAKE_DOCKER_STATE/volumes"
