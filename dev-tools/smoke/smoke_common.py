@@ -480,6 +480,13 @@ def unexpected_explicit_failure_line(response, explicit_failure_prefixes, expect
     response_lines = response.splitlines()
     for index, line in enumerate(response_lines):
         stripped = line.strip()
+        # A held-admission proof cannot accept a positive PLAY response,
+        # even if a denial line is also present in the same step.
+        if (
+            "ERROR ADMISSION_UNAVAILABLE" in expected_failures
+            and stripped.split(maxsplit=2)[:2] == ["OK", "PLAY"]
+        ):
+            return stripped
         if not any(stripped.startswith(prefix) for prefix in explicit_failure_prefixes):
             continue
         matching_expected_failure = next(
