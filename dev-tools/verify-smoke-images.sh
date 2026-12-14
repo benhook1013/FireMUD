@@ -146,6 +146,7 @@ cleanup() {
   local capture_failed=false
   local capture_file
   local service
+  local stop_project=stop_run_owned_compose_project
   trap - EXIT
   trap '' INT TERM HUP
   if [[ "$COMPOSE_START_ATTEMPTED" == true && -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
@@ -173,7 +174,10 @@ cleanup() {
       echo "Could not capture run-owned smoke service logs." >&2
     fi
   fi
-  finish_run_owned_compose_proof "$exit_status" || exit_status=$?
+  if [[ -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]] && declare -F stop_run_owned_pre_v1_compose_project >/dev/null; then
+    stop_project=stop_run_owned_pre_v1_compose_project
+  fi
+  finish_run_owned_compose_proof "$exit_status" "$stop_project" || exit_status=$?
   if [[ -n "$COMPOSE_CONFIG_FILE" ]] &&
     { [[ -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]] ||
       [[ ! -e "${FIREMUD_SMOKE_MARKER_PATH:-}" && ! -L "${FIREMUD_SMOKE_MARKER_PATH:-}" ]]; }; then

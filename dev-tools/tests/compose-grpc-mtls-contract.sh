@@ -108,13 +108,22 @@ rg -Fq 'Unsupported local smoke workload certificate purpose.' "$TEST_ROOT/empty
 
 # An obsolete retained fixture must not be changed or declared ready.
 mv -- "$gateway_dir/websocket-server.key" "$TEST_ROOT/websocket-server.key"
+authority_ca="$fixture_root/authority/ca.crt"
+chmod 444 "$authority_ca"
 incomplete_transport_digest="$(fixture_material_digest)"
-if ensure_compose_mtls_fixture reuse-only >"$TEST_ROOT/missing-role-output" 2>&1; then
-  echo "Compose mTLS reuse accepted retained material missing the WSS key." >&2
-  exit 1
-fi
-rg -Fq 'Compose mTLS workload fixture is missing gateway/websocket-server.key.' "$TEST_ROOT/missing-role-output"
-[[ "$(fixture_material_digest)" == "$incomplete_transport_digest" ]]
+for mode in create-or-verify reuse-only; do
+  mode_args=()
+  if [[ "$mode" == reuse-only ]]; then
+    mode_args+=(reuse-only)
+  fi
+  if ensure_compose_mtls_fixture "${mode_args[@]}" >"$TEST_ROOT/missing-role-output" 2>&1; then
+    echo "Compose mTLS $mode accepted retained material missing the WSS key." >&2
+    exit 1
+  fi
+  rg -Fq 'Compose mTLS workload fixture is missing gateway/websocket-server.key.' "$TEST_ROOT/missing-role-output"
+  [[ "$(fixture_material_digest)" == "$incomplete_transport_digest" ]]
+  [[ "$(stat -c '%a' "$authority_ca")" == 444 ]]
+done
 mv -- "$TEST_ROOT/websocket-server.key" "$gateway_dir/websocket-server.key"
 
 # Existing leaves can still verify against the CA certificate when the retained

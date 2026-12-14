@@ -42,9 +42,11 @@ API_PORT = 6443
 ACCOUNT_MOUNTED_CA = "/etc/firemud/account-jwt-api/serving-ca.pem"
 ACCOUNT_MOUNTED_BEARER = "/var/run/secrets/firemud/account-jwt-api-token/token"
 ACCOUNT_BINDING_MAX_BYTES = 16 * 1024
+COMPOSE_BINDING_REVISION = "pre-v1-compose-1"
 COMPOSE_API_PROFILE = {
     "version": "account-jwt-jwks-api-binding/v1",
     "enabled": "true",
+    "configRevision": COMPOSE_BINDING_REVISION,
     "environmentId": ENVIRONMENT_ID,
     "clusterId": CLUSTER_ID,
     "namespace": NAMESPACE,
@@ -267,6 +269,8 @@ def validate_materializer_pin(binding_path, leaf_pin, api_binding):
     if (set(fields) != set(MATERIALIZER_DIGEST_FIELDS) | {"enabled", "bindingDigest"}
             or fields["enabled"] != "true"):
         raise ValueError("retained materializer binding fields are invalid")
+    if fields["configRevision"] != COMPOSE_BINDING_REVISION:
+        raise ValueError("retained materializer binding revision does not match the Compose profile")
     if fields["expectedPeerUri"] != MATERIALIZER_URI:
         raise ValueError("retained materializer binding URI does not match the Compose profile")
     if fields["peerSpkiSha256Pins"] != leaf_pin:
@@ -373,6 +377,7 @@ def read_retained_inventory(path):
     if (not isinstance(inventory, dict) or set(inventory) != fields
             or inventory["version"] != "account-jwt-validator-inventory-binding/v2"
             or inventory["enabled"] != "true"
+            or inventory["configRevision"] != COMPOSE_BINDING_REVISION
             or not isinstance(inventory["validators"], list)
             or not is_inventory_digest_value(inventory)):
         raise ValueError("retained inventory fields are invalid")
@@ -397,7 +402,7 @@ def validate_inventory_api_binding(inventory, api_binding):
 def validate_readiness_binding(path, leaf_pin, now_epoch_second, api_binding):
     fields = read_binding_properties(path, 8 * 1024)
     expected = {
-        "configRevision": "pre-v1-compose-1",
+        "configRevision": COMPOSE_BINDING_REVISION,
         "environmentId": ENVIRONMENT_ID,
         "clusterId": CLUSTER_ID,
         "namespace": NAMESPACE,
@@ -432,25 +437,7 @@ def validate_retained_fixtures(out, ca_dir, account_leaf, validator_leaf):
     inventory_path = out / "account-jwt-api/validator-inventory.json"
     inventory = read_retained_inventory(inventory_path)
     certs = {"account-service": account_leaf, "game-session-service": validator_leaf}
-    validators = inventory["validators"]
-    if (len(validators) != len(certs) or any(
-        not isinstance(item, dict) or not isinstance(item.get("validatorId"), str) for item in validators
-    ) or {item["validatorId"] for item in validators} != set(certs)):
-        raise ValueError("retained inventory does not match the Compose validator list")
-    receiver_ips = set()
-    for item in validators:
-        validator_id = item["validatorId"]
-        pods = item.get("receiverPods")
-        if (type(item.get("replicas")) is not int or item["replicas"] != 1
-                or item.get("receiverServiceUri") != f"spiffe://firemud/ns/{NAMESPACE}/sa/{validator_id}"
-                or item.get("receiverPort") != RECEIVER_PORT
-                or not isinstance(pods, list) or len(pods) != 1 or not isinstance(pods[0], dict)):
-            raise ValueError("retained inventory does not match the Compose receiver topology")
-        pod_ip = pods[0].get("podIp")
-        if not isinstance(pod_ip, str) or not pod_ip or pod_ip in receiver_ips:
-            raise ValueError("retained inventory requires distinct Compose receiver IPs")
-        receiver_ips.add(pod_ip)
-    for item in validators:
+    for item in inventory["validators"]:
         validator_id = item["validatorId"]
         if item["receiverPods"][0].get("leafSpkiSha256") != spki_sha256(certs[validator_id]):
             raise ValueError("retained workload certificate pin mismatch")
@@ -600,7 +587,7 @@ def main():
         try:
             validate_retained_fixtures(args.output_dir, args.compose_ca_dir, args.account_leaf, args.validator_leaf)
             validate_retained_world_inventory(args.output_dir, compose_bind_mounts=args.compose_bind_mounts)
-        except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+        except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.CalledProcessError):
             parser.exit(1, "Retained pre-v1 signer fixture projections or World inventory are invalid; start a fresh claimed run.\n")
         return
     if args.validator_ip is None:
@@ -643,7 +630,7 @@ def main():
     (api / "serving-ca.pem").write_bytes(ca_bytes)
     api_binding = {
         **COMPOSE_API_PROFILE,
-        "configRevision": "pre-v1-compose-1",
+        "configRevision": COMPOSE_BINDING_REVISION,
         "servingCaPath": ACCOUNT_MOUNTED_CA,
         "servingCaSha256": sha256_hex(ca_bytes),
         "bearerTokenPath": ACCOUNT_MOUNTED_BEARER,
@@ -658,7 +645,7 @@ def main():
     crt, _ = leaf(args.compose_ca_dir, materializer, MATERIALIZER, [f"URI:{peer_uri}"], client=True)
     (materializer / "ca.crt").write_bytes(ca_bytes)
     trust_file = {
-        "configRevision": "pre-v1-compose-1",
+        "configRevision": COMPOSE_BINDING_REVISION,
         "environmentId": ENVIRONMENT_ID,
         "clusterId": CLUSTER_ID,
         "namespace": NAMESPACE,
@@ -679,7 +666,7 @@ def main():
     harness_uri = f"spiffe://firemud/ns/{NAMESPACE}/sa/account-jwt-readiness-harness"
     readiness = {
         "digestVersion": "account-jwt-readiness-trust-binding/v1",
-        "configRevision": "pre-v1-compose-1",
+        "configRevision": COMPOSE_BINDING_REVISION,
         "environmentId": ENVIRONMENT_ID,
         "clusterId": CLUSTER_ID,
         "namespace": NAMESPACE,
@@ -706,7 +693,7 @@ def main():
     inventory = {
         "version": "account-jwt-validator-inventory-binding/v2",
         "enabled": "true",
-        "configRevision": "pre-v1-compose-1",
+        "configRevision": COMPOSE_BINDING_REVISION,
         "environmentId": ENVIRONMENT_ID,
         "clusterId": CLUSTER_ID,
         "namespace": NAMESPACE,
