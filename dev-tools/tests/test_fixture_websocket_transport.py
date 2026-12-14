@@ -1,11 +1,12 @@
 """Inert compose/plan checks and a local, verified fixture-client certificate."""
+
 import hashlib
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "dev-tools" / "smoke"))
@@ -15,8 +16,7 @@ from smoke_common import canonical_fixture_play_steps
 
 class FixtureWebSocketTransportTest(unittest.TestCase):
     def test_only_look_uses_the_configured_budget(self):
-        arguments = ("fixture-user", "fixture-secret", "1", "OK WORLDS",
-                     "OK LOGIN", "OK PLAY", "OK LOOK")
+        arguments = ("fixture-user", "fixture-secret", "1", "OK WORLDS", "OK LOGIN", "OK PLAY", "OK LOOK")
         default = canonical_fixture_play_steps(*arguments)
         configured = canonical_fixture_play_steps(*arguments, look_timeout=60)
         self.assertEqual(default[:-1], configured[:-1])
@@ -29,11 +29,28 @@ class FixtureWebSocketTransportTest(unittest.TestCase):
             cert_root = claim / "fixture.grpc-mtls"
             authority = cert_root / "authority"
             authority.mkdir(parents=True)
-            subprocess.run([
-                "openssl", "req", "-new", "-x509", "-newkey", "rsa:2048", "-noenc",
-                "-days", "1", "-subj", "/CN=isolated-fixture-test-ca",
-                "-keyout", str(authority / "ca.key"), "-out", str(authority / "ca.crt"),
-            ], check=True, capture_output=True, timeout=20)
+            subprocess.run(
+                [
+                    "openssl",
+                    "req",
+                    "-new",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-noenc",
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=isolated-fixture-test-ca",
+                    "-keyout",
+                    str(authority / "ca.key"),
+                    "-out",
+                    str(authority / "ca.crt"),
+                ],
+                check=True,
+                capture_output=True,
+                timeout=20,
+            )
             env = {
                 **os.environ,
                 "FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED": str(claim),
@@ -47,12 +64,26 @@ class FixtureWebSocketTransportTest(unittest.TestCase):
             helper = ROOT / "dev-tools" / "smoke" / "pre-v1-signer-fixtures.sh"
 
             def configure(mode, **overrides):
-                return subprocess.run([
-                    "bash", "-euo", "pipefail", "-c",
-                    'source "$1"; configure_run_owned_websocket_client "$2" "$3"; '
-                    'bash -c \'printf "%s" "${FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256:-}"\'',
-                    "fixture-test", str(helper), str(cert_root), mode,
-                ], env=env | overrides, capture_output=True, timeout=20)
+                return subprocess.run(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        (
+                            'source "$1"; configure_run_owned_websocket_client "$2" "$3"; '
+                            'bash -c \'printf "%s" "${FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256:-}"\''
+                        ),
+                        "fixture-test",
+                        str(helper),
+                        str(cert_root),
+                        mode,
+                    ],
+                    check=False,
+                    env=env | overrides,
+                    capture_output=True,
+                    timeout=20,
+                )
 
             for settings in (
                 {"FIREMUD_SMOKE_CANONICAL_TRANSPORT_FIXTURE_ENABLED": "false"},
@@ -68,8 +99,7 @@ class FixtureWebSocketTransportTest(unittest.TestCase):
             created = configure("create-or-verify")
             self.assertEqual(0, created.returncode, created.stderr)
             cert = cert_root / "websocket-client" / "client.crt"
-            der = subprocess.check_output(
-                ["openssl", "x509", "-in", str(cert), "-outform", "DER"], timeout=5)
+            der = subprocess.check_output(["openssl", "x509", "-in", str(cert), "-outform", "DER"], timeout=5)
             self.assertEqual(hashlib.sha256(der).hexdigest().encode(), created.stdout)
             reused = configure("reuse-only")
             self.assertEqual(0, reused.returncode, reused.stderr)
