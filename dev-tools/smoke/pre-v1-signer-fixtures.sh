@@ -6,12 +6,12 @@
 # Compose needs these values to parse the files for down, but never mounts
 # the bind sources. Scope them to the teardown call, never startup or restart.
 stop_run_owned_pre_v1_compose_project() (
-  export FIREMUD_PRE_V1_SIGNER_FIXTURES=/tmp/firemud-pre-v1-config-only
-  export FIREMUD_PRE_V1_NAMESPACE_UID=config-only
-  export FIREMUD_PRE_V1_CLUSTER_UID=config-only
-  export FIREMUD_PRE_V1_CONFIG_MAP_UID=config-only
-  export FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT=/tmp/firemud-compose-grpc-mtls-config-only
-  export FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH=/tmp/firemud-compose-authored-world-source-config-only
+  FIREMUD_PRE_V1_SIGNER_FIXTURES=/tmp/firemud-pre-v1-config-only \
+  FIREMUD_PRE_V1_NAMESPACE_UID=config-only \
+  FIREMUD_PRE_V1_CLUSTER_UID=config-only \
+  FIREMUD_PRE_V1_CONFIG_MAP_UID=config-only \
+  FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT=/tmp/firemud-compose-grpc-mtls-config-only \
+  FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH=/tmp/firemud-compose-authored-world-source-config-only \
   stop_run_owned_compose_project "$@"
 )
 
