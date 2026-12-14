@@ -494,7 +494,8 @@ $replacement$ || original;
     definition := replace(definition,original,replacement);
     EXECUTE definition;
 
-    -- Atomic pointer/audit evidence: the fixture binds its canonical version through its completion.
+    -- Atomic pointer/audit evidence: the fixture binds its canonical version through its completion
+    -- and must terminalize the exact attached intent in the same transaction.
     SELECT pg_get_functiondef((quote_ident(current_schema())
         ||'.require_game_session_canonical_initial_admission_atomic_evidence()')::regprocedure)
         INTO STRICT definition;
@@ -504,6 +505,14 @@ $replacement$ || original;
              = attempt.canonical_version_id::text
               OR (launch.fixture_policy_request_bytes IS NOT NULL
                   AND attempt.fixture_provenance_digest = launch.fixture_policy_seal_evidence_digest
+                  AND EXISTS (
+                      SELECT 1 FROM game_session_canonical_initial_admission_intent intent
+                       WHERE intent.target_namespace = attempt.target_namespace
+                         AND intent.initial_admission_request_id = attempt.initial_admission_request_id
+                         AND intent.request_digest = attempt.request_digest
+                         AND intent.release_attestation_digest = attempt.fixture_provenance_digest
+                         AND intent.state = 'TERMINAL'
+                         AND intent.terminal_at = attempt.terminal_at)
                   AND EXISTS (
                       SELECT 1 FROM game_session_run_owned_fixture_runtime_completion completion
                        WHERE completion.target_namespace = attempt.target_namespace

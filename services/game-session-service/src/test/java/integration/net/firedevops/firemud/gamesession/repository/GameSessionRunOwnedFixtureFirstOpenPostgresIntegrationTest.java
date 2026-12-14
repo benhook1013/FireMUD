@@ -207,6 +207,33 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
     assertThat(runtimeStatus(f, association.gameSessionTenantId(), launch.gameInstanceId()))
         .isEqualTo("RUNNING");
 
+    assertThatThrownBy(() ->
+            f.transactions.executeWithoutResult(status -> {
+              // Simulate a writer that omits the final state change. The test trigger
+              // leaves production guards enabled and reports one matched row to the writer.
+              f.dsl.execute(
+                  """
+                  CREATE FUNCTION keep_test_fixture_intent_attached()
+                  RETURNS TRIGGER LANGUAGE plpgsql AS $$
+                  BEGIN
+                    RETURN OLD;
+                  END;
+                  $$
+                  """);
+              f.dsl.execute(
+                  """
+                  CREATE TRIGGER zz_test_keep_fixture_intent_attached
+                  BEFORE UPDATE ON game_session_canonical_initial_admission_intent
+                  FOR EACH ROW WHEN (NEW.state = 'TERMINAL')
+                  EXECUTE FUNCTION keep_test_fixture_intent_attached()
+                  """);
+              assertThat(f.admissions.commitFixture(request, worldProof)).isTrue();
+            }))
+        .hasStackTraceContaining("lacks matching atomic pointer/audit or fenced abort evidence");
+    assertThat(f.admissions.read(NAMESPACE, requestId).orElseThrow().outcome())
+        .isEqualTo(CanonicalInitialAdmissionOwnerProof.Outcome.PENDING);
+    assertThat(f.dsl.fetchCount(DSL.table(DSL.name("gameplay_admission_pointer")))).isZero();
+
     assertThat(flag(f, () -> f.admissions.commitFixture(request, worldProof))).isTrue();
     assertThat(flag(f, () -> f.admissions.commitFixture(request, worldProof))).isFalse();
     assertThat(flag(f, () -> f.admissions.reserveFixtureStarting(request))).isFalse();
