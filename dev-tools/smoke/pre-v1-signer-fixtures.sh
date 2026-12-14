@@ -129,7 +129,10 @@ EXT
     return 1
   fi
   certificate_public_key="$(openssl x509 -in "$cert" -noout -pubkey)" || return 1
-  private_public_key="$(openssl pkey -in "$key" -pubout)" || return 1
+  if ! private_public_key="$(openssl pkey -in "$key" -passin pass: -pubout </dev/null 2>/dev/null)"; then
+    echo "The claimed WebSocket fixture client key is unusable." >&2
+    return 1
+  fi
   [[ "$certificate_public_key" == "$private_public_key" ]] || return 1
   digest="$(openssl x509 -in "$cert" -outform DER | sha256sum)" || return 1
   digest="${digest%% *}"

@@ -126,13 +126,21 @@ class SignerPreflightTest(unittest.TestCase):
                 fixtures.validate_retained_fixtures(out, ca, account, session)
             self.assertEqual(binding_path.read_text(), duplicate)
 
-    def test_retained_config_map_uid_requires_canonical_nonzero_uuid(self):
+    def test_retained_config_map_uid_uses_account_uuid_grammar(self):
         with tempfile.TemporaryDirectory() as root:
             out = Path(root)
             identity_path = out / "identity.json"
             binding = {"expectedNamespaceUid": "namespace", "expectedClusterIncarnationUid": "cluster"}
-            for malformed in (None, 123, "not-a-uid", "00000000-0000-0000-0000-000000000000",
-                              "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"):
+            for malformed in (
+                None,
+                123,
+                "not-a-uid",
+                "00000000-0000-0000-0000-000000000000",
+                "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA",
+                "aaaaaaaa-aaaa-0aaa-8aaa-aaaaaaaaaaaa",
+                "aaaaaaaa-aaaa-9aaa-8aaa-aaaaaaaaaaaa",
+                "aaaaaaaa-aaaa-4aaa-7aaa-aaaaaaaaaaaa",
+            ):
                 with self.subTest(uid=malformed):
                     identity_path.write_text(json.dumps({**binding, "configMapUid": malformed}))
                     before = identity_path.read_bytes()
