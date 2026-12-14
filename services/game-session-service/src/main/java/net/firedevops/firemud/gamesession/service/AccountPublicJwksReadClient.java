@@ -5,6 +5,9 @@ import io.grpc.Channel;
 import io.grpc.ClientCall;
 import io.grpc.ClientInterceptor;
 import io.grpc.ClientInterceptors;
+import io.grpc.ConnectivityState;
+import io.grpc.Context;
+import io.grpc.Deadline;
 import io.grpc.ForwardingClientCall.SimpleForwardingClientCall;
 import io.grpc.ForwardingClientCallListener.SimpleForwardingClientCallListener;
 import io.grpc.Grpc;
@@ -14,6 +17,7 @@ import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.util.Objects;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.account.v1.AccountPublicJwksReadServiceGrpc;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
@@ -33,7 +37,7 @@ public final class AccountPublicJwksReadClient {
   private static final org.slf4j.Logger LOG =
       org.slf4j.LoggerFactory.getLogger(AccountPublicJwksReadClient.class);
   private static final long DEADLINE_SECONDS = 3L;
-  // Connection setup (DNS, TCP, mTLS handshake) in a cold JVM is bounded separately, so the RPC
+  // Outside a caller deadline, cold connection setup has a separate limit so the RPC
   // deadline measures only the read itself.
   private static final long CONNECT_SECONDS = 15L;
   private final ServiceEndpointsProperties endpoints;
@@ -66,8 +70,10 @@ public final class AccountPublicJwksReadClient {
     }
     ManagedChannel channel = null;
     try {
+      Context caller = Context.current();
+      requireActive(caller);
       channel = channels.buildChannel(endpoints.getAccountService(), ACCOUNT_PORT, tls, false);
-      awaitConnected(channel);
+      awaitConnected(channel, caller);
       var authenticated =
           ClientInterceptors.intercept(
               channel,
@@ -106,24 +112,40 @@ public final class AccountPublicJwksReadClient {
    * Waits while the channel is still connecting. A transient connection failure (including a TLS
    * failure) proceeds to the RPC, so its status keeps the existing outage/invalid classification.
    */
-  private static void awaitConnected(ManagedChannel channel) {
-    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(CONNECT_SECONDS);
-    io.grpc.ConnectivityState state = channel.getState(true);
-    while (state == io.grpc.ConnectivityState.IDLE
-        || state == io.grpc.ConnectivityState.CONNECTING) {
-      long remaining = deadline - System.nanoTime();
+  private static void awaitConnected(ManagedChannel channel, Context caller) {
+    Deadline deadline = Deadline.after(CONNECT_SECONDS, TimeUnit.SECONDS);
+    if (caller.getDeadline() != null) {
+      deadline = deadline.minimum(caller.getDeadline());
+    }
+    requireActive(caller);
+    ConnectivityState state = channel.getState(true);
+    while (state == ConnectivityState.IDLE || state == ConnectivityState.CONNECTING) {
+      long remaining = deadline.timeRemaining(TimeUnit.NANOSECONDS);
       if (remaining <= 0) {
         throw new SourceUnavailableException();
       }
-      var changed = new java.util.concurrent.CountDownLatch(1);
-      channel.notifyWhenStateChanged(state, changed::countDown);
+      var changed = new CountDownLatch(1);
+      Context.CancellationListener cancelled = ignored -> changed.countDown();
+      caller.addListener(cancelled, Runnable::run);
       try {
-        changed.await(remaining, TimeUnit.NANOSECONDS);
+        channel.notifyWhenStateChanged(state, changed::countDown);
+        if (!changed.await(remaining, TimeUnit.NANOSECONDS)) {
+          throw new SourceUnavailableException();
+        }
       } catch (InterruptedException interrupted) {
         Thread.currentThread().interrupt();
         throw new SourceUnavailableException();
+      } finally {
+        caller.removeListener(cancelled);
       }
+      requireActive(caller);
       state = channel.getState(false);
+    }
+  }
+
+  private static void requireActive(Context caller) {
+    if (caller.isCancelled()) {
+      throw new SourceUnavailableException();
     }
   }
 
