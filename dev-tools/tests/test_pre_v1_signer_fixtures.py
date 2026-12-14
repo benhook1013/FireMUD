@@ -1,6 +1,8 @@
 """Read-only signer fixture preflight checks, without a Compose stack."""
 
+import contextlib
 import importlib.util
+import io
 import json
 import stat
 import subprocess
@@ -25,7 +27,10 @@ def receiver(validator_id, pin):
         "replicas": 1,
         "receiverServiceUri": f"spiffe://firemud/ns/dev/sa/{validator_id}",
         "receiverPort": 6565,
-        "receiverPods": [{"leafSpkiSha256": pin}],
+        "receiverPods": [{
+            "leafSpkiSha256": pin,
+            "podIp": "172.30.0.21" if validator_id == "account-service" else "172.30.0.20",
+        }],
     }
 
 
@@ -102,6 +107,31 @@ class SignerPreflightTest(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, message):
                 fixtures.validate_retained_fixtures(Path("."), Path("."), Path("account"), Path("session"))
             openssl.assert_not_called()
+
+    def test_generation_rejects_duplicate_receiver_ip_before_outputs(self):
+        with tempfile.TemporaryDirectory() as root:
+            out = Path(root) / "signer"
+            argv = ["fixtures", str(out), "sentinel-ca", "--account-leaf", "sentinel-account",
+                    "--validator-leaf", "sentinel-session", "--validator-ip", "172.30.0.21"]
+            stderr = io.StringIO()
+            with patch("sys.argv", argv), contextlib.redirect_stderr(stderr), \
+                    patch.object(fixtures, "leaf") as leaf, self.assertRaises(SystemExit) as failure:
+                fixtures.main()
+            self.assertEqual(failure.exception.code, 2)
+            self.assertIn("must differ from the Account receiver IP", stderr.getvalue())
+            leaf.assert_not_called()
+            self.assertFalse(out.exists())
+
+    def test_retained_preflight_rejects_duplicate_receiver_ip_before_certificate_reads(self):
+        account = receiver("account-service", "account-pin")
+        session = receiver("game-session-service", "session-pin")
+        session["receiverPods"][0]["podIp"] = account["receiverPods"][0]["podIp"]
+        with patch.object(fixtures, "read_retained_inventory", return_value={"validators": [account, session]}), \
+                patch.object(fixtures, "spki_sha256") as pin, patch.object(fixtures, "run") as openssl, \
+                self.assertRaisesRegex(ValueError, "distinct Compose receiver IPs"):
+            fixtures.validate_retained_fixtures(Path("."), Path("."), Path("account"), Path("session"))
+        pin.assert_not_called()
+        openssl.assert_not_called()
 
     def test_preflight_rejects_invalid_either_leaf_with_fresh_claim_guidance(self):
         for statuses in ([subprocess.CalledProcessError(2, "openssl")],

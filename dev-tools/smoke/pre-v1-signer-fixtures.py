@@ -52,6 +52,7 @@ COMPOSE_API_PROFILE = {
     "expectedApiUsername": f"system:serviceaccount:{NAMESPACE}:account-service",
 }
 RECEIVER_PORT = 6565
+ACCOUNT_RECEIVER_IP = "172.30.0.21"
 BINDING_SCOPE_FIELDS = ("environmentId", "clusterId", "namespace",
                         "expectedClusterIncarnationUid", "expectedNamespaceUid")
 
@@ -366,6 +367,7 @@ def validate_retained_fixtures(out, ca_dir, account_leaf, validator_leaf):
         not isinstance(item, dict) or not isinstance(item.get("validatorId"), str) for item in validators
     ) or {item["validatorId"] for item in validators} != set(certs)):
         raise ValueError("retained inventory does not match the Compose validator list")
+    receiver_ips = set()
     for item in validators:
         validator_id = item["validatorId"]
         pods = item.get("receiverPods")
@@ -374,7 +376,13 @@ def validate_retained_fixtures(out, ca_dir, account_leaf, validator_leaf):
                 or item.get("receiverPort") != RECEIVER_PORT
                 or not isinstance(pods, list) or len(pods) != 1 or not isinstance(pods[0], dict)):
             raise ValueError("retained inventory does not match the Compose receiver topology")
-        if pods[0].get("leafSpkiSha256") != spki_sha256(certs[validator_id]):
+        pod_ip = pods[0].get("podIp")
+        if not isinstance(pod_ip, str) or not pod_ip or pod_ip in receiver_ips:
+            raise ValueError("retained inventory requires distinct Compose receiver IPs")
+        receiver_ips.add(pod_ip)
+    for item in validators:
+        validator_id = item["validatorId"]
+        if item["receiverPods"][0].get("leafSpkiSha256") != spki_sha256(certs[validator_id]):
             raise ValueError("retained workload certificate pin mismatch")
 
     # Validate the actual certificates and their time windows against the
@@ -435,6 +443,8 @@ def main():
         return
     if args.validator_ip is None:
         parser.error("--validator-ip is required when generating fixtures")
+    if args.validator_ip == ACCOUNT_RECEIVER_IP:
+        parser.error("--validator-ip must differ from the Account receiver IP")
     try:
         out = create_output_directory(args.output_dir, args.compose_bind_mounts)
     except (OSError, ValueError) as exc:
@@ -560,7 +570,7 @@ def main():
                 "receiverPods": [
                     {
                         "podUid": str(uuid.uuid4()),
-                        "podIp": "172.30.0.21",
+                        "podIp": ACCOUNT_RECEIVER_IP,
                         "leafSpkiSha256": spki_sha256(args.account_leaf),
                     }
                 ],
