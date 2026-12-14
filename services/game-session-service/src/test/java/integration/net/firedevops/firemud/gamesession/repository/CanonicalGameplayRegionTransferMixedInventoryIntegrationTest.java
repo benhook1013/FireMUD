@@ -379,18 +379,36 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
       leases.requireGrantScope(grant, proof.scope, proof.prior.regionEpoch(), identity);
       leases.verifyInitializedTimeline(grant, original.preparation);
       leases.requireCurrent(grant);
+      var attestor = new CanonicalGameplayControlledRegionTransferObservationFixture(proof.clock);
+      var transfer =
+          new CanonicalGameplayRegionOwnerTransferCoordinator(
+              proof.sql,
+              proof.clock,
+              proof.transfers,
+              proof.capacity(proof.sql),
+              attestor.receiver(proof.transfers, proof.tags));
       var attemptDeadline = OperationDeadline.start(proof.clock, transferDeadline());
+      var observationAttempt = attestor.newObservationAttempt();
       try {
-        proof.coordinator.advanceWithSuccessorGrant(
-            proof.scope,
-            proof.prior,
-            attemptDeadline,
-            budget -> proof.requireCalibrationGrant(leases, grant, budget));
+        observationAttempt.call(() ->
+            transfer.advanceWithSuccessorGrant(
+                proof.scope,
+                proof.prior,
+                attemptDeadline,
+                budget -> proof.requireCalibrationGrant(leases, grant, budget)));
         org.assertj.core.api.Assertions.fail("One advance must not verify both transfer pages");
       } catch (CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable expired) {
         if (!attemptDeadline.isExpired()) throw expired;
         // Expiry does not prove dispatch. The exact retained SQL and Redis receipts
         // below must still prove it completed; do not retry a potentially issued fence.
+      } catch (
+          CanonicalGameplayProtectedIncarnationReceiver.ObservationRejectedException rejected) {
+        // The signed whole-millisecond cutoff may elapse before the monotonic deadline.
+        // Accept only a proven expiry from this advance; the exact SQL and Redis receipts
+        // below must still prove both later-page dispatches without repeating the call.
+        boolean provenExpiry =
+            attemptDeadline.isExpired() || observationAttempt.signedWindowElapsed();
+        if (!isProvenObservationExpiry(provenExpiry, rejected.getMessage())) throw rejected;
       } catch (IllegalStateException awaitingAnotherVerificationPage) {
         // Dispatch precedes verification. A single advance can verify only
         // the first retained page; its ordinary hold does not undo dispatch.
@@ -475,9 +493,11 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
 
   private static boolean mayRetryObservationRejection(
       boolean paged, boolean expiryProven, String reason) {
-    return paged
-        && expiryProven
-        && "Protected observation is expired or out of window".equals(reason);
+    return paged && isProvenObservationExpiry(expiryProven, reason);
+  }
+
+  private static boolean isProvenObservationExpiry(boolean expiryProven, String reason) {
+    return expiryProven && "Protected observation is expired or out of window".equals(reason);
   }
 
   private void calibrateMixedRetainedExecutionHandoff(boolean loseLastMarker, int cohortSize)
