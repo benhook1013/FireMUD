@@ -64,9 +64,9 @@ class MaterializerStateTest(unittest.TestCase):
                 def load(_protos, path, output=output, load_fails=load_fails):
                     output.append(path)
                     Path(path, "generated.py").touch()
-                    if load_fails:
-                        raise RuntimeError("inert protoc failure")
                     sys.path.insert(0, path)
+                    if load_fails:
+                        raise RuntimeError("inert generated import failure")
                     return None, None
 
                 def run(*_args, output=output):
@@ -87,6 +87,49 @@ class MaterializerStateTest(unittest.TestCase):
                 self.assertEqual(runtime.call_count, int(not load_fails))
                 self.assertFalse(Path(output[0]).exists())
                 self.assertNotIn(output[0], sys.path)
+
+    def test_restart_cleans_only_owned_staging_artifacts_before_journal_replay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secret = materializer.SecretDir(root)
+            current = root / "current.key"
+            current.write_bytes(b"inert published slot")
+            report = Report(expected_prior_resource_version="1", observed_resource_version="2")
+            secret.stage("RecordPrivatePromotionResult", report, {"pending": b"inert pending"})
+            journal = (root / ".standin-state.json").read_bytes()
+            stage_dir = root / materializer.STAGING_DIRECTORY
+            self.assertEqual(stat.S_IMODE(stage_dir.stat().st_mode), 0o700)
+            for index, mode in ((1, 0o440), (2, 0o600)):
+                abandoned = stage_dir / f"write-{index:032x}"
+                abandoned.write_bytes(b"inert abandoned")
+                abandoned.chmod(mode)
+            unrelated = root / "unrelated"
+            unrelated.touch()
+            reopened = materializer.SecretDir(root)
+            self.assertEqual(list(stage_dir.iterdir()), [])
+            self.assertEqual(current.read_bytes(), b"inert published slot")
+            self.assertEqual((root / ".standin-state.json").read_bytes(), journal)
+            self.assertTrue(unrelated.exists())
+            reopened.apply_staged_slots(reopened.state["pending_report"])
+            self.assertEqual(reopened.read_slot("pending"), b"inert pending")
+
+    def test_restart_refuses_ambiguous_staging_without_removing_any_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            materializer.SecretDir(root)
+            stage_dir = root / materializer.STAGING_DIRECTORY
+            retained = stage_dir / ("write-" + "1" * 32)
+            retained.touch()
+            outside = root / "outside"
+            outside.touch()
+            ambiguous = stage_dir / ("write-" + "2" * 32)
+            for make in (lambda: ambiguous.symlink_to(outside), lambda: os.link(outside, ambiguous)):
+                make()
+                with self.assertRaisesRegex(ValueError, "unrecognized signer staging artifact"):
+                    materializer.SecretDir(root)
+                self.assertTrue(retained.exists())
+                self.assertTrue(outside.exists())
+                ambiguous.unlink()
 
     def test_private_signer_slots_stay_group_read_only_after_restart_and_publish(self):
         with tempfile.TemporaryDirectory() as tmp:
