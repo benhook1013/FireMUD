@@ -138,6 +138,44 @@ class WorldCanonicalInitialAdmissionHoldGrpcServiceTest {
   }
 
   @Test
+  void authenticatedFixtureAcquireRefusesMissingAssociation() {
+    assertFixtureAcquireRefused(Optional.empty());
+  }
+
+  @Test
+  void authenticatedFixtureAcquireRefusesOrdinaryAssociation() {
+    var ordinary = mock(WorldCanonicalInstanceAssociation.class);
+    when(ordinary.isRunOwnedFixture()).thenReturn(false);
+    assertFixtureAcquireRefused(Optional.of(ordinary));
+  }
+
+  private static void assertFixtureAcquireRefused(
+      Optional<WorldCanonicalInstanceAssociation> association) {
+    var owner = mock(WorldCanonicalInitialAdmissionHoldOwner.class);
+    var associations = mock(WorldCanonicalInstanceAssociationRepository.class);
+    when(associations.readOwnerAssociation(GAME_INSTANCE)).thenReturn(association);
+    var service =
+        WorldCanonicalInitialAdmissionHoldGrpcService.forRunOwnedFixture(
+            owner, associations, NAMESPACE);
+    var hold = holdRequest(NAMESPACE);
+    var lifecycle = lifecycleRequest(hold, uuid("88888888-8888-4888-8888-888888888888"));
+    var request =
+        AcquireCanonicalInitialAdmissionHoldRequest.newBuilder()
+            .setCanonicalHoldRequestBytes(ByteString.copyFrom(hold.canonicalRequestBytes()))
+            .setCanonicalLifecycleReadRequestBytes(
+                ByteString.copyFrom(lifecycle.canonicalBytes()))
+            .build();
+
+    var result = callAcquire(service, request, peer("game-session-service", NAMESPACE));
+
+    assertThat(result.error).isEqualTo(Status.Code.FAILED_PRECONDITION);
+    assertThat(result.completed).isFalse();
+    assertThat(result.value).isNull();
+    verify(associations).readOwnerAssociation(GAME_INSTANCE);
+    verifyNoInteractions(owner);
+  }
+
+  @Test
   void identityAbsenceAndStateReadsRemainObservationalNotSettlement() {
     var owner = mock(WorldCanonicalInitialAdmissionHoldOwner.class);
     var service = new WorldCanonicalInitialAdmissionHoldGrpcService(owner, NAMESPACE);
