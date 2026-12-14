@@ -513,6 +513,12 @@ def main():
         return
     if args.validator_ip is None:
         parser.error("--validator-ip is required when generating fixtures")
+    try:
+        canonical_validator_ip = str(ipaddress.IPv4Address(args.validator_ip))
+    except ValueError:
+        parser.error("--validator-ip must be a canonical IPv4 address")
+    if args.validator_ip != canonical_validator_ip:
+        parser.error("--validator-ip must be a canonical IPv4 address")
     if args.validator_ip == ACCOUNT_RECEIVER_IP:
         parser.error("--validator-ip must differ from the Account receiver IP")
     try:

@@ -164,6 +164,21 @@ class SignerPreflightTest(unittest.TestCase):
                 fixtures.validate_retained_fixtures(Path("."), Path("."), Path("account"), Path("session"))
             openssl.assert_not_called()
 
+    def test_generation_rejects_noncanonical_ipv4_before_outputs(self):
+        for invalid in ("172.30.0.2000", "172.30.00.20", "::ffff:172.30.0.20", "172.30.0", " 172.30.0.20"):
+            with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as root:
+                out = Path(root) / "signer"
+                argv = ["fixtures", str(out), "sentinel-ca", "--account-leaf", "sentinel-account",
+                        "--validator-leaf", "sentinel-session", "--validator-ip", invalid]
+                stderr = io.StringIO()
+                with patch("sys.argv", argv), contextlib.redirect_stderr(stderr), \
+                        patch.object(fixtures, "leaf") as leaf, self.assertRaises(SystemExit) as failure:
+                    fixtures.main()
+                self.assertEqual(failure.exception.code, 2)
+                self.assertIn("must be a canonical IPv4 address", stderr.getvalue())
+                leaf.assert_not_called()
+                self.assertFalse(out.exists())
+
     def test_generation_rejects_duplicate_receiver_ip_before_outputs(self):
         with tempfile.TemporaryDirectory() as root:
             out = Path(root) / "signer"
@@ -227,12 +242,17 @@ class SignerPreflightTest(unittest.TestCase):
             shared = [str(out), str(ca), "--account-leaf", str(account), "--validator-leaf", str(session)]
             with patch("sys.argv", ["fixtures", *shared, "--validator-ip", "172.30.0.20"]):
                 fixtures.main()
-            before = {p.relative_to(out): p.stat().st_mtime_ns for p in out.rglob("*") if p.is_file()}
+            def snapshot():
+                return {
+                    path.relative_to(out): (info.st_mtime_ns, stat.S_IMODE(info.st_mode))
+                    for path in out.rglob("*")
+                    if stat.S_ISREG((info := path.lstat()).st_mode)
+                }
+
+            before = snapshot()
             with patch("sys.argv", ["fixtures", *shared, "--check-retained"]):
                 fixtures.main()
-            self.assertEqual(
-                {p.relative_to(out): p.stat().st_mtime_ns for p in out.rglob("*") if p.is_file()}, before,
-            )
+            self.assertEqual(snapshot(), before)
 
             for relative in ("kube/token", "api-token/token", "keyrings/request-digest/keyring",
                              "keyrings/response-envelope/keyring", "kube/tls.key", "materializer/tls.key"):
