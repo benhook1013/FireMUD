@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -146,6 +147,29 @@ class SignerPreflightTest(unittest.TestCase):
             self.assertEqual(
                 {p.relative_to(out): p.stat().st_mtime_ns for p in out.rglob("*") if p.is_file()}, before,
             )
+
+            for relative in ("kube/token", "api-token/token", "keyrings/request-digest/keyring",
+                             "keyrings/response-envelope/keyring", "kube/tls.key", "materializer/tls.key"):
+                self.assertEqual(stat.S_IMODE((out / relative).stat().st_mode), 0o600, relative)
+
+            # Reissue the synthetic leaf without changing its key, client purpose or CA.
+            cert, key = out / "materializer/tls.crt", out / "materializer/tls.key"
+            original_cert = cert.read_bytes()
+            original_pin = fixtures.spki_sha256(cert)
+            csr, extensions = root / "client.csr", root / "extensions.cnf"
+            fixtures.run("openssl", "req", "-new", "-key", str(key), "-subj", "/CN=synthetic-materializer",
+                         "-out", str(csr))
+            for san in ("", "subjectAltName=URI:spiffe://firemud/ns/dev/sa/other\n",
+                        f"subjectAltName=URI:{fixtures.MATERIALIZER_URI},URI:spiffe://firemud/ns/dev/sa/other\n"):
+                with self.subTest(san=san):
+                    extensions.write_text("basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n" + san)
+                    fixtures.run("openssl", "x509", "-req", "-in", str(csr), "-CA", str(ca / "ca.crt"),
+                                 "-CAkey", str(ca / "ca.key"), "-CAcreateserial", "-out", str(cert),
+                                 "-days", "2", "-extfile", str(extensions))
+                    self.assertEqual(fixtures.spki_sha256(cert), original_pin)
+                    with self.assertRaisesRegex(ValueError, "certificate URI SAN mismatch"):
+                        fixtures.validate_retained_fixtures(out, ca, account, session)
+            cert.write_bytes(original_cert)
 
             binding_path = out / "account-jwt-api/binding.json"
             original = binding_path.read_text()

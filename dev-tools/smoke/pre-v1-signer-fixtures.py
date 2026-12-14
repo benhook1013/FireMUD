@@ -35,6 +35,7 @@ NAMESPACE = "dev"
 ENVIRONMENT_ID = "compose"
 CLUSTER_ID = "compose-local"
 MATERIALIZER = "account-jwt-materializer"
+MATERIALIZER_URI = f"spiffe://firemud/ns/{NAMESPACE}/sa/{MATERIALIZER}"
 API_HOST = "pre-v1-kube-api"
 API_PORT = 6443
 ACCOUNT_MOUNTED_CA = "/etc/firemud/account-jwt-api/serving-ca.pem"
@@ -105,6 +106,12 @@ def run(*args):
     subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def write_private_fixture(path, text):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(text)
+
+
 def leaf(ca_dir, out_dir, name, sans, client):
     out_dir.mkdir(parents=True, exist_ok=True)
     key, csr, crt, ext = (out_dir / n for n in ("tls.key", "tls.csr", "tls.crt", "ext.cnf"))
@@ -168,6 +175,7 @@ def validate_mounted_tls(out, authority_ca, inventory):
         if sha256_hex(public_der) != leaf_pin:
             raise ValueError("retained TLS certificate and key mismatch")
         if name == "materializer":
+            validate_materializer_uri(cert)
             validate_materializer_pin(out / "materializer-binding/binding.properties", leaf_pin, binding)
             validate_readiness_binding(out / "readiness-binding/binding.properties", leaf_pin,
                                        time.time_ns() // 1_000_000_000, binding)
@@ -240,12 +248,25 @@ def read_binding_properties(binding_path, limit):
     return fields
 
 
+def validate_materializer_uri(cert):
+    result = subprocess.run(
+        ["openssl", "x509", "-in", str(cert), "-noout", "-ext", "subjectAltName"],
+        check=True, capture_output=True, text=True,
+    )
+    san_lines = result.stdout.strip().splitlines()
+    # This fixture issues exactly one SAN: the URI in the protected binding.
+    if len(san_lines) != 2 or san_lines[1].strip() != f"URI:{MATERIALIZER_URI}":
+        raise ValueError("retained materializer certificate URI SAN mismatch")
+
+
 def validate_materializer_pin(binding_path, leaf_pin, api_binding):
     # The Compose generator writes one pin; rotation uses a fresh claimed run.
     fields = read_binding_properties(binding_path, 16 * 1024)
     if (set(fields) != set(MATERIALIZER_DIGEST_FIELDS) | {"enabled", "bindingDigest"}
             or fields["enabled"] != "true"):
         raise ValueError("retained materializer binding fields are invalid")
+    if fields["expectedPeerUri"] != MATERIALIZER_URI:
+        raise ValueError("retained materializer binding URI does not match the Compose profile")
     if fields["peerSpkiSha256Pins"] != leaf_pin:
         raise ValueError("retained materializer certificate pin mismatch")
     if fields["bindingDigest"] != materializer_binding_digest(fields):
@@ -433,10 +454,10 @@ def main():
     kube = out / "kube"
     leaf(args.compose_ca_dir, kube, API_HOST, [f"DNS:{API_HOST}"], client=False)
     token = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
-    (kube / "token").write_text(token)
+    write_private_fixture(kube / "token", token)
     api_token = out / "api-token"
     api_token.mkdir(exist_ok=True)
-    (api_token / "token").write_text(token)
+    write_private_fixture(api_token / "token", token)
 
     api = out / "account-jwt-api"
     api.mkdir(exist_ok=True)
@@ -455,7 +476,7 @@ def main():
     (api / "binding.json").write_text(json.dumps(api_binding, indent=2) + "\n")
 
     materializer = out / "materializer"
-    peer_uri = f"spiffe://firemud/ns/{NAMESPACE}/sa/{MATERIALIZER}"
+    peer_uri = MATERIALIZER_URI
     crt, _ = leaf(args.compose_ca_dir, materializer, MATERIALIZER, [f"URI:{peer_uri}"], client=True)
     (materializer / "ca.crt").write_bytes(ca_bytes)
     trust_file = {
@@ -579,11 +600,11 @@ def main():
         (keyrings / name).mkdir(parents=True, exist_ok=True)
     key = lambda: b64url_raw(secrets.token_bytes(32))
     retained_until = (int(time.time()) + 30 * 24 * 3600) * 1000
-    (keyrings / "request-digest" / "keyring").write_text(
+    write_private_fixture(keyrings / "request-digest" / "keyring",
         "firemud-account-credential-request-digest-keyring-v1\n"
         f"active compose-1 {retained_until} {key()}\n"
     )
-    (keyrings / "response-envelope" / "keyring").write_text(
+    write_private_fixture(keyrings / "response-envelope" / "keyring",
         "firemud-account-response-envelope-keyring-v1\n" f"active compose-1 {key()}\n"
     )
 
