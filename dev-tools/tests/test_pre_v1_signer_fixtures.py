@@ -72,7 +72,17 @@ class SignerPreflightTest(unittest.TestCase):
                 return fixtures.read_retained_inventory(path)
 
             self.assertEqual(read(inventory)["validators"], inventory["validators"])
+            with self.assertRaisesRegex(ValueError, "retained inventory fields"):
+                read({**inventory, "configRevision": "bad revision"})
             for change in (
+                lambda items: items.pop(),
+                lambda items: items.append({**items[1], "validatorId": "extra"}),
+                lambda items: items.__setitem__(1, items[0]),
+                lambda items: items[1].update(replicas=2),
+                lambda items: items[1].update(receiverPods=[]),
+                lambda items: items[1].update(receiverPort=6566),
+                lambda items: items[1].update(receiverServiceUri=items[0]["receiverServiceUri"]),
+                lambda items: items[1]["receiverPods"][0].update(podIp=items[0]["receiverPods"][0]["podIp"]),
                 lambda items: items[0]["profiles"].pop(),
                 lambda items: items[1]["profiles"][0].update(audience="incorrect"),
                 lambda items: items[0].pop("deploymentUid"),
@@ -144,26 +154,6 @@ class SignerPreflightTest(unittest.TestCase):
                         mounted_tls.assert_not_called()
             self.assertEqual(inventory.read_bytes(), original)
 
-    def test_inventory_requires_exact_compose_receiver_topology(self):
-        account = receiver("account-service", "account-pin")
-        session = receiver("game-session-service", "session-pin")
-        for validators, message in (
-            ([account], "validator list"),
-            ([account, session, receiver("extra", "extra-pin")], "validator list"),
-            ([account, account], "validator list"),
-            ([account, {**session, "replicas": 2}], "receiver topology"),
-            ([account, {**session, "receiverPods": []}], "receiver topology"),
-            ([account, {**session, "receiverPort": 6566}], "receiver topology"),
-            ([account, {**session, "receiverServiceUri": account["receiverServiceUri"]}], "receiver topology"),
-        ):
-            with self.subTest(message=message), \
-                    patch.object(fixtures, "read_retained_inventory", return_value={"validators": validators}), \
-                    patch.object(fixtures, "spki_sha256", return_value="account-pin"), \
-                    patch.object(fixtures, "run") as openssl, \
-                    self.assertRaisesRegex(ValueError, message):
-                fixtures.validate_retained_fixtures(Path("."), Path("."), Path("account"), Path("session"))
-            openssl.assert_not_called()
-
     def test_generation_rejects_noncanonical_ipv4_before_outputs(self):
         for invalid in ("172.30.0.2000", "172.30.00.20", "::ffff:172.30.0.20", "172.30.0", " 172.30.0.20"):
             with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as root:
@@ -193,16 +183,20 @@ class SignerPreflightTest(unittest.TestCase):
             leaf.assert_not_called()
             self.assertFalse(out.exists())
 
-    def test_retained_preflight_rejects_duplicate_receiver_ip_before_certificate_reads(self):
-        account = receiver("account-service", "account-pin")
-        session = receiver("game-session-service", "session-pin")
-        session["receiverPods"][0]["podIp"] = account["receiverPods"][0]["podIp"]
-        with patch.object(fixtures, "read_retained_inventory", return_value={"validators": [account, session]}), \
-                patch.object(fixtures, "spki_sha256") as pin, patch.object(fixtures, "run") as openssl, \
-                self.assertRaisesRegex(ValueError, "distinct Compose receiver IPs"):
-            fixtures.validate_retained_fixtures(Path("."), Path("."), Path("account"), Path("session"))
-        pin.assert_not_called()
-        openssl.assert_not_called()
+    def test_retained_json_recursion_failure_uses_fresh_claim_guidance(self):
+        argv = ["fixtures", "synthetic-output", "synthetic-ca", "--account-leaf", "synthetic-account",
+                "--validator-leaf", "synthetic-session", "--check-retained"]
+        stderr = io.StringIO()
+        with patch("sys.argv", argv), contextlib.redirect_stderr(stderr), \
+                patch.object(fixtures, "read_bounded_fixture", return_value=b"{}"), \
+                patch.object(fixtures.json, "loads", side_effect=RecursionError("synthetic parse failure")), \
+                patch.object(fixtures, "create_output_directory") as create, \
+                self.assertRaises(SystemExit) as failure:
+            fixtures.main()
+        self.assertEqual(failure.exception.code, 1)
+        self.assertIn("start a fresh claimed run", stderr.getvalue())
+        self.assertNotIn("synthetic parse failure", stderr.getvalue())
+        create.assert_not_called()
 
     def test_preflight_rejects_invalid_either_leaf_with_fresh_claim_guidance(self):
         for statuses in ([subprocess.CalledProcessError(2, "openssl")],
@@ -362,6 +356,15 @@ class SignerPreflightTest(unittest.TestCase):
             fields["bindingDigest"] = fixtures.materializer_binding_digest(fields)
             binding.write_bytes("".join(f"{key}={value}\n" for key, value in fields.items()).encode())
             fixtures.validate_materializer_pin(binding, pin, fields)
+            invalid = {**fields, "configRevision": "bad revision"}
+            invalid["bindingDigest"] = fixtures.materializer_binding_digest(invalid)
+            original = binding.read_bytes()
+            malformed = "".join(f"{key}={value}\n" for key, value in invalid.items())
+            binding.write_text(malformed)
+            with self.assertRaisesRegex(ValueError, "materializer binding revision"):
+                fixtures.validate_materializer_pin(binding, pin, fields)
+            self.assertEqual(binding.read_text(), malformed)
+            binding.write_bytes(original)
             with self.assertRaisesRegex(ValueError, "pin mismatch"):
                 fixtures.validate_materializer_pin(binding, "b" * 64, fields)
             other_namespace = {**fields, "expectedNamespaceUid": "33333333-3333-4333-8333-333333333333"}
