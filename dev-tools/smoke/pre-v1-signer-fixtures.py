@@ -325,8 +325,8 @@ def validate_retained_fixtures(out, ca_dir, account_leaf, validator_leaf):
     # claimed Compose authority, not the file timestamps or identity marker.
     ca = ca_dir / "ca.crt"
     run("openssl", "verify", "-purpose", "sslserver", "-verify_hostname", API_HOST,
-        "-CAfile", str(ca), str(out / "kube/tls.crt"))
-    run("openssl", "verify", "-purpose", "sslclient", "-CAfile", str(ca),
+        "-trusted", str(ca), str(out / "kube/tls.crt"))
+    run("openssl", "verify", "-purpose", "sslclient", "-trusted", str(ca),
         str(out / "materializer/tls.crt"))
     validate_mounted_tls(out, ca, inventory)
     now_ms = time.time_ns() // 1_000_000

@@ -58,6 +58,8 @@ class SignerPreflightTest(unittest.TestCase):
                             openssl.call_args_list[0].args[4:6],
                             ("-verify_hostname", "pre-v1-kube-api"),
                         )
+                        for call in openssl.call_args_list:
+                            self.assertEqual(call.args[-3:-1], ("-trusted", str(out / "ca.crt")))
                         self.assertEqual(
                             [call.args[-1] for call in openssl.call_args_list],
                             [str(out / "kube/tls.crt"), str(out / "materializer/tls.crt")],

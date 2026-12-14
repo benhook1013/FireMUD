@@ -80,7 +80,7 @@ configure_run_owned_websocket_client() {
 }
 
 prepare_run_owned_websocket_client() {
-  local cert_root="$1" mode="${2:-create-or-verify}" directory stage cert key ca certificate_public_key private_public_key digest serial
+  local cert_root="$1" mode="${2:-create-or-verify}" directory stage cert key ca certificate_public_key private_public_key digest serial eku_output
   if [[ "$cert_root" != "$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls" ]]; then
     echo "WebSocket fixture certificate root does not match the claimed project." >&2
     return 1
@@ -122,7 +122,12 @@ EXT
     echo "The claimed WebSocket fixture client files are unavailable." >&2
     return 1
   fi
-  openssl verify -purpose sslclient -CAfile "$ca" "$cert" >/dev/null || return 1
+  eku_output="$(LC_ALL=C openssl x509 -in "$cert" -noout -ext extendedKeyUsage)" || return 1
+  if ! grep -Eq '(^|,)[[:space:]]*TLS Web Client Authentication[[:space:]]*(,|$)' <<<"$eku_output" \
+    || ! openssl verify -purpose sslclient -trusted "$ca" "$cert" >/dev/null; then
+    echo "WebSocket fixture leaf is not a valid client certificate for the run CA." >&2
+    return 1
+  fi
   certificate_public_key="$(openssl x509 -in "$cert" -noout -pubkey)" || return 1
   private_public_key="$(openssl pkey -in "$key" -pubout)" || return 1
   [[ "$certificate_public_key" == "$private_public_key" ]] || return 1
