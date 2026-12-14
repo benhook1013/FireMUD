@@ -467,7 +467,44 @@ BEGIN
     original := $needle$            IF NEW.original_start_session_tuple IS NULL
                OR octet_length(NEW.original_start_session_tuple) NOT BETWEEN 1 AND 262144
                OR selected_launch.target_namespace IS NULL$needle$;
-    replacement := $replacement$            IF (CASE WHEN selected_launch.fixture_policy_request_bytes IS NOT NULL
+    replacement := $replacement$            IF selected_launch.fixture_policy_request_bytes IS NOT NULL THEN
+                DECLARE
+                    lifecycle_request_json JSONB;
+                    lifecycle_read_request_id TEXT;
+                BEGIN
+                    lifecycle_request_json := convert_from(NEW.canonical_lifecycle_request_bytes, 'UTF8')::JSONB;
+                    lifecycle_read_request_id := lifecycle_request_json -> 'request' ->> 'readRequestId';
+                    IF lifecycle_read_request_id IS NULL
+                       OR lifecycle_read_request_id !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                       OR lifecycle_read_request_id = '00000000-0000-0000-0000-000000000000'
+                       OR lifecycle_request_json IS DISTINCT FROM jsonb_build_object(
+                           'schema', 'world-canonical-instance-lifecycle-read-request/v1',
+                           'request', jsonb_build_object(
+                               'schemaVersion', 1,
+                               'readRequestId', lifecycle_read_request_id,
+                               'targetNamespace', NEW.target_namespace,
+                               'canonicalTenantId', NEW.canonical_tenant_id::TEXT,
+                               'worldSlug', NEW.world_slug,
+                               'canonicalGameInstanceId', NEW.canonical_game_instance_id::TEXT,
+                               'playableStateNamespaceId', NEW.playable_state_namespace_id::TEXT,
+                               'playableStateScope', NEW.playable_state_scope,
+                               'publicProduction', TRUE,
+                               'controlPlaneRequestId', NEW.control_plane_request_id,
+                               'canonicalVersionId', NEW.canonical_version_id::TEXT,
+                               'expectedDescriptorRequestDigest', NEW.descriptor_request_digest,
+                               'expectedDescriptorResultDigest', NEW.descriptor_result_digest,
+                               'expectedReleaseAttestationDigest', selected_launch.fixture_policy_seal_evidence_digest))
+                    THEN
+                        RAISE EXCEPTION 'Fixture initial-admission intent must retain the exact lifecycle selector'
+                            USING ERRCODE = '23514';
+                    END IF;
+                EXCEPTION WHEN data_exception THEN
+                    RAISE EXCEPTION 'Fixture initial-admission intent lifecycle bytes are not structurally readable'
+                        USING ERRCODE = '23514';
+                END;
+            END IF;
+
+            IF (CASE WHEN selected_launch.fixture_policy_request_bytes IS NOT NULL
                      THEN NEW.original_start_session_tuple IS NOT NULL
                      ELSE NEW.original_start_session_tuple IS NULL
                           OR octet_length(NEW.original_start_session_tuple) NOT BETWEEN 1 AND 262144

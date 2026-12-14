@@ -155,6 +155,8 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
             status -> f.intents.reserveFixtureStarting(holdRequest, lifecycleRequest));
     assertThat(intentReplay.holdRequest().canonicalRequestBytes())
         .isEqualTo(intent.holdRequest().canonicalRequestBytes());
+    assertThat(intentReplay.lifecycleRequest().canonicalBytes())
+        .isEqualTo(lifecycleRequest.canonicalBytes());
     assertThat(intentReplay.sourceBinding()).isEqualTo(intent.sourceBinding());
     assertThatThrownBy(() ->
             f.transactions.execute(
