@@ -21,6 +21,7 @@ and a deployed materializer are owed before v1.
 import argparse
 import base64
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -297,6 +298,70 @@ def is_inventory_digest_value(value):
     return type(value) is int and abs(value) <= (1 << 53) - 1
 
 
+def compose_validator_fields(validator_id):
+    profiles = [{"tokenProfile": "game-session-account-delegation", "audience": "account-service"}]
+    if validator_id == "account-service":
+        profiles = [
+            {"tokenProfile": "control-ui", "audience": "control-ui"},
+            {"tokenProfile": "player-bootstrap", "audience": "player-bootstrap"},
+            *profiles,
+        ]
+    digest_end = {"account-service": "2", "game-session-service": "1"}[validator_id]
+    return {
+        "validatorId": validator_id,
+        "deploymentName": validator_id,
+        "selector": {"app": validator_id},
+        "replicas": 1,
+        "containerName": validator_id,
+        # Compose has no registry digest; the stand-in API reports this value.
+        "image": f"firemud/{validator_id}@sha256:" + "0" * 63 + digest_end,
+        "jwksUri": "https://account-service/.well-known/jwks.json",
+        "maxCacheAgeSeconds": 60,
+        "profiles": profiles,
+        "receiverServiceUri": f"spiffe://firemud/ns/{NAMESPACE}/sa/{validator_id}",
+        "receiverPort": RECEIVER_PORT,
+    }
+
+
+def valid_compose_inventory_uid(value):
+    return (isinstance(value, str) and not value.startswith("00000000-")
+            and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+                             value) is not None)
+
+
+def validate_compose_inventory_schema(inventory):
+    validators = inventory["validators"]
+    expected_ids = {"account-service", "game-session-service"}
+    pod_uids, pod_ips, pod_pins = set(), set(), set()
+    for item in validators:
+        if (not isinstance(item, dict) or not isinstance(item.get("validatorId"), str)
+                or item["validatorId"] not in expected_ids):
+            raise ValueError("retained Compose inventory validator is invalid")
+        validator_id = item["validatorId"]
+        expected_ids.remove(validator_id)
+        fields = compose_validator_fields(validator_id)
+        if (set(item) != fields.keys() | {"deploymentUid", "receiverPods"}
+                or any(item[key] != value for key, value in fields.items())
+                or not valid_compose_inventory_uid(item["deploymentUid"])):
+            raise ValueError("retained Compose inventory validator fields are invalid")
+        pods = item["receiverPods"]
+        if not isinstance(pods, list) or len(pods) != 1 or not isinstance(pods[0], dict):
+            raise ValueError("retained Compose inventory receiver pod is invalid")
+        pod = pods[0]
+        if set(pod) != {"podUid", "podIp", "leafSpkiSha256"}:
+            raise ValueError("retained Compose inventory receiver pod fields are invalid")
+        uid, ip, pin = pod["podUid"], pod["podIp"], pod["leafSpkiSha256"]
+        if (not valid_compose_inventory_uid(uid) or uid in pod_uids
+                or not isinstance(ip, str) or ip != str(ipaddress.IPv4Address(ip)) or ip in pod_ips
+                or not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{64}", pin) or pin in pod_pins):
+            raise ValueError("retained Compose inventory receiver identity is invalid")
+        pod_uids.add(uid)
+        pod_ips.add(ip)
+        pod_pins.add(pin)
+    if expected_ids:
+        raise ValueError("retained Compose inventory is missing a required validator")
+
+
 def read_retained_inventory(path):
     inventory = json.loads(read_bounded_fixture(path, 32 * 1024).decode("utf-8"),
                            object_pairs_hook=unique_fixture_json_object)
@@ -314,6 +379,11 @@ def read_retained_inventory(path):
     preimage = {k: v for k, v in inventory.items() if k != "bindingDigest"}
     if inventory["bindingDigest"] != sha256_hex(canonical_json(preimage)):
         raise ValueError("retained inventory binding digest is invalid")
+    if any(not valid_compose_inventory_uid(inventory[field]) for field in (
+        "expectedClusterIncarnationUid", "expectedNamespaceUid"
+    )):
+        raise ValueError("retained Compose inventory scope identity is invalid")
+    validate_compose_inventory_schema(inventory)
     return inventory
 
 
@@ -643,54 +713,18 @@ def main():
         # self-attested in this fixture, so the Account Pod IP is a placeholder.
         "validators": [
             {
-                "validatorId": "account-service",
-                "deploymentName": "account-service",
+                **compose_validator_fields(validator_id),
                 "deploymentUid": str(uuid.uuid4()),
-                "selector": {"app": "account-service"},
-                "replicas": 1,
-                "containerName": "account-service",
-                "image": "firemud/account-service@sha256:" + "0" * 63 + "2",
-                "jwksUri": "https://account-service/.well-known/jwks.json",
-                "maxCacheAgeSeconds": 60,
-                "profiles": [
-                    {"tokenProfile": "control-ui", "audience": "control-ui"},
-                    {"tokenProfile": "player-bootstrap", "audience": "player-bootstrap"},
-                    {"tokenProfile": "game-session-account-delegation", "audience": "account-service"},
-                ],
-                "receiverServiceUri": f"spiffe://firemud/ns/{NAMESPACE}/sa/account-service",
-                "receiverPort": RECEIVER_PORT,
-                "receiverPods": [
-                    {
-                        "podUid": str(uuid.uuid4()),
-                        "podIp": ACCOUNT_RECEIVER_IP,
-                        "leafSpkiSha256": spki_sha256(args.account_leaf),
-                    }
-                ],
-            },
-            {
-                "validatorId": "game-session-service",
-                "deploymentName": "game-session-service",
-                "deploymentUid": str(uuid.uuid4()),
-                "selector": {"app": "game-session-service"},
-                "replicas": 1,
-                "containerName": "game-session-service",
-                # Compose builds have no registry digest; the stand-in API reports this one.
-                "image": "firemud/game-session-service@sha256:" + "0" * 63 + "1",
-                "jwksUri": "https://account-service/.well-known/jwks.json",
-                "maxCacheAgeSeconds": 60,
-                "profiles": [
-                    {"tokenProfile": "game-session-account-delegation", "audience": "account-service"}
-                ],
-                "receiverServiceUri": f"spiffe://firemud/ns/{NAMESPACE}/sa/game-session-service",
-                "receiverPort": RECEIVER_PORT,
-                "receiverPods": [
-                    {
-                        "podUid": str(uuid.uuid4()),
-                        "podIp": args.validator_ip,
-                        "leafSpkiSha256": spki_sha256(args.validator_leaf),
-                    }
-                ],
+                "receiverPods": [{
+                    "podUid": str(uuid.uuid4()),
+                    "podIp": receiver_ip,
+                    "leafSpkiSha256": spki_sha256(leaf),
+                }],
             }
+            for validator_id, receiver_ip, leaf in (
+                ("account-service", ACCOUNT_RECEIVER_IP, args.account_leaf),
+                ("game-session-service", args.validator_ip, args.validator_leaf),
+            )
         ],
     }
     inventory["bindingDigest"] = sha256_hex(canonical_json(inventory))

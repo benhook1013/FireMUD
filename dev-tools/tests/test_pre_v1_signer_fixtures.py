@@ -1,6 +1,7 @@
 """Read-only signer fixture preflight checks, without a Compose stack."""
 
 import contextlib
+import copy
 import importlib.util
 import io
 import json
@@ -50,6 +51,61 @@ class SignerPreflightTest(unittest.TestCase):
                         self.assertEqual(stat.S_IMODE(private.stat().st_mode), 0o700)
             finally:
                 os.umask(previous_umask)
+
+    def test_retained_inventory_requires_complete_compose_matrix(self):
+        uids = [f"{n:08d}-0000-4000-8000-000000000000" for n in range(1, 7)]
+        inventory = {
+            "version": "account-jwt-validator-inventory-binding/v2",
+            "enabled": "true",
+            "configRevision": "pre-v1-compose-1",
+            "environmentId": fixtures.ENVIRONMENT_ID,
+            "clusterId": fixtures.CLUSTER_ID,
+            "namespace": fixtures.NAMESPACE,
+            "expectedClusterIncarnationUid": uids[0],
+            "expectedNamespaceUid": uids[1],
+            "apiBindingRevision": "pre-v1-compose-1",
+            "apiBindingDigest": "e" * 64,
+            "validators": [
+                {
+                    **fixtures.compose_validator_fields(validator_id),
+                    "deploymentUid": uids[n + 2],
+                    "receiverPods": [{
+                        "podUid": uids[n + 4],
+                        "podIp": f"172.30.0.{21 - n}",
+                        "leafSpkiSha256": str(n + 1) * 64,
+                    }],
+                }
+                for n, validator_id in enumerate(("account-service", "game-session-service"))
+            ],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "inventory.json"
+
+            def read(value):
+                path.write_text(json.dumps({
+                    **value, "bindingDigest": fixtures.sha256_hex(fixtures.canonical_json(value))
+                }))
+                return fixtures.read_retained_inventory(path)
+
+            self.assertEqual(read(inventory)["validators"], inventory["validators"])
+            for change in (
+                lambda items: items[0]["profiles"].pop(),
+                lambda items: items[1]["profiles"][0].update(audience="incorrect"),
+                lambda items: items[0].pop("deploymentUid"),
+                lambda items: items[1].update(selector={}),
+                lambda items: items[1]["receiverPods"][0].pop("podUid"),
+                lambda items: items[1]["receiverPods"][0].update(podIp="not-an-address"),
+                lambda items: items[1]["receiverPods"][0].update(
+                    podUid=items[0]["receiverPods"][0]["podUid"]
+                ),
+                lambda items: items[1]["receiverPods"][0].update(
+                    leafSpkiSha256=items[0]["receiverPods"][0]["leafSpkiSha256"]
+                ),
+            ):
+                invalid = copy.deepcopy(inventory)
+                change(invalid["validators"])
+                with self.assertRaises(ValueError):
+                    read(invalid)
 
     def test_inventory_accepts_both_current_workload_pins(self):
         self.check_inventory_pins([(["account-pin", "session-pin"], True)])
