@@ -377,14 +377,18 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
       leases.requireGrantScope(grant, proof.scope, proof.prior.regionEpoch(), identity);
       leases.verifyInitializedTimeline(grant, original.preparation);
       leases.requireCurrent(grant);
+      var attemptDeadline = OperationDeadline.start(proof.clock, transferDeadline());
       try {
-        assertThat(
-                proof.coordinator.advanceWithSuccessorGrant(
-                    proof.scope,
-                    proof.prior,
-                    OperationDeadline.start(proof.clock, transferDeadline()),
-                    budget -> proof.requireCalibrationGrant(leases, grant, budget)))
-            .isEqualTo(transferId);
+        proof.coordinator.advanceWithSuccessorGrant(
+            proof.scope,
+            proof.prior,
+            attemptDeadline,
+            budget -> proof.requireCalibrationGrant(leases, grant, budget));
+        org.assertj.core.api.Assertions.fail("One advance must not verify both transfer pages");
+      } catch (CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable expired) {
+        if (!attemptDeadline.isExpired()) throw expired;
+        // Expiry does not prove dispatch. The exact retained SQL and Redis receipts
+        // below must still prove it completed; do not retry a potentially issued fence.
       } catch (IllegalStateException awaitingAnotherVerificationPage) {
         // Dispatch precedes verification. A single advance can verify only
         // the first retained page; its ordinary hold does not undo dispatch.
@@ -392,6 +396,15 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
             .hasMessage("Normal region handoff requires complete current transfer evidence");
       }
 
+      assertThat(
+              proof
+                  .sql
+                  .fetchSingle(
+                      "SELECT verification_complete FROM game_session_region_owner_transfer"
+                          + " WHERE transfer_id=?",
+                      transferId)
+                  .get("verification_complete", Boolean.class))
+          .isFalse();
       var receipt =
           proof.sql.fetchSingle(
               "SELECT execution_digest, fence_dispatch_id, fence_apply_issued, fence_readback,"
