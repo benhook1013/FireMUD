@@ -177,7 +177,7 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
     assertThat(
             f.dsl
                 .fetchSingle(
-                    "SELECT account_protection_id, fixture_provenance_digest, status "
+                    "SELECT account_protection_id, fixture_provenance_digest, status, hold_binding_digest "
                         + "FROM game_session_canonical_initial_admission_attempt "
                         + "WHERE target_namespace = ? AND initial_admission_request_id = ?",
                     NAMESPACE,
@@ -185,6 +185,7 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
                 .intoMap())
         .containsEntry("account_protection_id", null)
         .containsEntry("fixture_provenance_digest", provenance)
+        .containsEntry("hold_binding_digest", hold.holdBindingDigest())
         .containsEntry("status", "PENDING");
 
     // A raw STARTING -> RUNNING update without the retained fixture completion is refused.

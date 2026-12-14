@@ -368,6 +368,9 @@ BEGIN
        OR hold_json ->> 'holdId' IS DISTINCT FROM p_new.hold_id::TEXT
        OR hold_json ->> 'holdFence' IS DISTINCT FROM p_new.hold_fence::TEXT
        OR hold_json ->> 'holdBindingDigest' IS DISTINCT FROM p_new.hold_binding_digest
+       -- World prefixes the digest string, not the canonical request bytes.
+       OR p_new.hold_binding_digest IS DISTINCT FROM
+            'sha256:' || encode(sha256(selected_intent.canonical_hold_request_bytes), 'hex')
        OR decode(hold_json ->> 'requestBytesBase64', 'base64')
             IS DISTINCT FROM selected_intent.canonical_hold_request_bytes
     THEN

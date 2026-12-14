@@ -662,6 +662,9 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
       validatePrepareRequest(request);
       RunOwnedCanonicalWorldLaunchEvidence fixtureEvidence =
           runOwnedCanonicalWorldLaunchEvidenceProvider.requireAuthenticatedEvidence();
+      // Verify the exact authenticated allocation before freezing its launch owners.
+      fixtureEvidence.requireFixedGameSessionPeer();
+      fixtureEvidence.requireMatches(request);
       return withFixtureLaunchOwners(
           fixtureEvidence, () -> prepareRunOwnedFixture(request, fixtureEvidence));
     }
