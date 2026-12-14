@@ -2088,7 +2088,8 @@ for admission_fixture, mutation, expected_matcher in (
         patch.object(smoke_common, "run_telnet_smoke_session") as telnet,
         contextlib.redirect_stdout(io.StringIO()),
     ):
-        exec(telnet_plan)
+        # Keep the script's mocked imports out of the harness globals.
+        exec(telnet_plan, {})
     telnet.assert_called_once()
     matcher = telnet.call_args.kwargs["discovery_response_contains_selector"]
     assert matcher is expected_matcher
