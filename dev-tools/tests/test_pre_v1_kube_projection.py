@@ -4,7 +4,9 @@ import importlib.util
 import json
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from unittest.mock import Mock, patch
 
 MODULE = Path(__file__).resolve().parents[1] / "smoke/pre-v1-kube-api-standin.py"
@@ -119,6 +121,59 @@ class ProjectionStartupTest(unittest.TestCase):
             restored.restore_or_seed()
             self.assertEqual(restored.resource_version, 2)
             self.assertEqual(restored.data, state.data)
+
+    def test_resolved_reader_survives_swap_and_restart_prunes_only_older_generation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = seeded_state(root)
+            state.restore_or_seed()
+            pointer = root / "..data"
+            first = pointer.resolve()
+            resolved, swapped = Event(), Event()
+
+            def read_generation():
+                concrete = pointer.resolve(strict=True)
+                resolved.set()
+                if not swapped.wait(5):
+                    raise TimeoutError("publisher did not swap the generation")
+                return json.loads((concrete / "jwks.json").read_text())
+
+            second_data = {"jwks.json": '{"keys":[{"kid":"fixture"}]}'}
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                read = executor.submit(read_generation)
+                try:
+                    self.assertTrue(resolved.wait(5))
+                    state.project(second_data, 2)
+                finally:
+                    swapped.set()
+                self.assertEqual(read.result(timeout=5), {"keys": []})
+            second = pointer.resolve()
+            self.assertEqual((second / "jwks.json").read_text(), second_data["jwks.json"])
+
+            restarted = seeded_state(root)
+            restarted.restore_or_seed()
+            restarted.project(second_data, 3)
+            self.assertFalse(first.exists())
+            self.assertTrue(second.is_dir())
+            self.assertTrue(pointer.resolve().is_dir())
+
+    def test_cleanup_preserves_replaced_generation_even_with_copied_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = seeded_state(root)
+            state.restore_or_seed()
+            first = (root / "..data").resolve()
+            state.project(state.data, 2)
+            displaced = root / "preserved"
+            first.rename(displaced)
+            first.mkdir(mode=0o755)
+            for entry in displaced.iterdir():
+                (first / entry.name).write_bytes(entry.read_bytes())
+
+            state.project(state.data, 3)
+
+            self.assertTrue(first.is_dir())
+            self.assertTrue(displaced.is_dir())
 
     def test_first_seed_can_retry_after_an_ordinary_pointer_swap_failure(self):
         with tempfile.TemporaryDirectory() as root:
