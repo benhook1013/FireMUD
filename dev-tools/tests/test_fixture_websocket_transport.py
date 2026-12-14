@@ -1,7 +1,9 @@
 """Inert compose/plan checks and a local, verified fixture-client certificate."""
 
 import hashlib
+import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -108,10 +110,59 @@ class FixtureWebSocketTransportTest(unittest.TestCase):
     def test_compose_projection_is_loopback_only_and_explicit(self):
         source = (ROOT / "docker" / "docker-compose.pre-v1-login.override.yml").read_text()
         stanza = source.split("\n  game-session-service:\n", 1)[1].split("\n  tcp-proxy-service:", 1)[0]
-        self.assertIn('      - "127.0.0.1:18444:8444"\n', stanza)
-        self.assertNotIn('      - "18444:8444"\n', stanza)
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory)
+            overlays = (
+                "docker-compose.yml",
+                "docker-compose.override.yml",
+                "docker-compose.grpc-mtls.override.yml",
+                "docker-compose.pre-v1-login.override.yml",
+            )
+            env = {
+                **os.environ,
+                "FIREMUD_PRE_V1_SIGNER_FIXTURES": str(fixture / "signers"),
+                "FIREMUD_PRE_V1_NAMESPACE_UID": "fixture-namespace",
+                "FIREMUD_PRE_V1_CLUSTER_UID": "fixture-cluster",
+                "FIREMUD_PRE_V1_CONFIG_MAP_UID": "fixture-config-map",
+                "FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT": str(fixture / "certs"),
+                "FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_HOST_PATH": str(fixture / "capability"),
+                "FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH": str(fixture / "receipts"),
+            }
+            args = ["docker", "compose", "--env-file", str(ROOT / ".env.sample")]
+            for overlay in overlays:
+                args.extend(("-f", str(ROOT / "docker" / overlay)))
+            rendered = subprocess.check_output(
+                [*args, "config", "--no-env-resolution", "--format", "json"],
+                cwd=ROOT,
+                env=env,
+                timeout=20,
+            )
+        ports = json.loads(rendered)["services"]["game-session-service"]["ports"]
+        listener_mappings = [
+            (port.get("host_ip"), port["published"], port["protocol"]) for port in ports if port["target"] == 8444
+        ]
+        self.assertEqual([("127.0.0.1", "18444", "tcp")], listener_mappings)
         pin = "FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256"
         self.assertIn(f'      {pin}: "${{{pin}:-}}"\n', stanza)
+
+
+class GateWaiverConfigurationScanTest(unittest.TestCase):
+    def test_rejects_waiver_in_shared_and_production_properties(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            script = Path("dev-tools/tests/pre-v1-gate-waivers-contract.sh")
+            resources = repo / "services/synthetic/src/main/resources"
+            for entry in (repo / "k8s", repo / "charts", repo / "dev-tools/release", (repo / script).parent, resources):
+                entry.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / script, repo / script)
+            for name in ("application.properties", "application-prod.properties"):
+                with self.subTest(name=name):
+                    config = resources / name
+                    config.write_text("firemud.pre-v1.gate-waivers.enabled=true\n")
+                    result = subprocess.run(["bash", str(repo / script)], check=False, capture_output=True, timeout=5)
+                    self.assertEqual(1, result.returncode, result.stderr)
+                    self.assertIn(name.encode(), result.stderr)
+                    config.unlink()
 
 
 if __name__ == "__main__":

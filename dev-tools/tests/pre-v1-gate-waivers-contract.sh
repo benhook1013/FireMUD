@@ -13,7 +13,8 @@ if ! hits="$(grep -rnIE -- "$pattern" k8s charts dev-tools/release || [[ $? -eq 
 fi
 if ! service_hits="$(find services -type f \
   \( -path '*/src/main/resources/application.yml' -o -path '*/src/main/resources/application.yaml' \
-     -o -path '*/src/main/resources/application-prod.yml' -o -path '*/src/main/resources/application-prod.yaml' \) \
+     -o -path '*/src/main/resources/application-prod.yml' -o -path '*/src/main/resources/application-prod.yaml' \
+     -o -path '*/src/main/resources/application.properties' -o -path '*/src/main/resources/application-prod.properties' \) \
   -exec bash -c 'grep -nIEH -- "$@" || [[ $? -eq 1 ]]' _ "$pattern" {} +)"; then
   echo "Could not scan shared and production service configuration for pre-v1 gate waivers." >&2
   exit 1
