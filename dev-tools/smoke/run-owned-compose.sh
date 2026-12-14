@@ -834,6 +834,7 @@ _firemud_smoke_down_owned_project() {
 }
 
 stop_run_owned_compose_project() {
+  _firemud_smoke_validate_down_arguments "$@" || return 1
   _firemud_smoke_prepare || return 1
   _firemud_smoke_lock || return 1
   if ! _firemud_smoke_verify_marker; then
@@ -925,7 +926,7 @@ initialize_run_owned_compose_proof() {
 }
 
 finish_run_owned_compose_proof() {
-  local proof_status="$1"
+  local proof_status="$1" stop_project="${2:-stop_run_owned_compose_project}"
   if [[ "${FIREMUD_SMOKE_PROOF_CLAIMED:-false}" != true ]]; then
     return "$proof_status"
   fi
@@ -933,7 +934,7 @@ finish_run_owned_compose_proof() {
     echo "Run-owned stack retained explicitly; caller owns authenticated teardown with the original capability." >&2
     return "$proof_status"
   fi
-  if ! stop_run_owned_compose_project "${COMPOSE_FILES[@]}"; then
+  if ! "$stop_project" "${COMPOSE_FILES[@]}"; then
     echo "Run-owned proof cleanup failed or remains unknown; ownership was not proven released." >&2
     ((proof_status != 0)) || proof_status=1
   fi
@@ -944,12 +945,15 @@ cleanup_run_owned_compose_proof() {
   local proof_status=$?
   trap - EXIT
   trap '' INT TERM HUP
-  finish_run_owned_compose_proof "$proof_status" || proof_status=$?
+  finish_run_owned_compose_proof "$proof_status" "$@" || proof_status=$?
   exit "$proof_status"
 }
 
 install_run_owned_compose_proof_traps() {
-  trap cleanup_run_owned_compose_proof EXIT
+  local cleanup_command
+  printf -v cleanup_command "cleanup_run_owned_compose_proof %q" "${1:-stop_run_owned_compose_project}"
+  # shellcheck disable=SC2064 # Capture the trusted cleanup function before it goes out of scope.
+  trap "$cleanup_command" EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
   trap 'exit 129' HUP

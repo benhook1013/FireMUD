@@ -2088,7 +2088,8 @@ for admission_fixture, mutation, expected_matcher in (
         patch.object(smoke_common, "run_telnet_smoke_session") as telnet,
         contextlib.redirect_stdout(io.StringIO()),
     ):
-        exec(telnet_plan)
+        # Keep the script's mocked imports out of the harness globals.
+        exec(telnet_plan, {})
     telnet.assert_called_once()
     matcher = telnet.call_args.kwargs["discovery_response_contains_selector"]
     assert matcher is expected_matcher
@@ -2468,6 +2469,12 @@ case "$command_name" in
       [[ "$argument" != down ]] || saw_down=true
     done
     [[ "$saw_down" == true ]] || exit 99
+    if [[ "${FAKE_DOCKER_REQUIRE_PRE_V1_CONFIG:-false}" == true ]]; then
+      [[ "${FIREMUD_PRE_V1_SIGNER_FIXTURES:-}" == /tmp/firemud-pre-v1-config-only &&
+         "${FIREMUD_PRE_V1_NAMESPACE_UID:-}" == config-only &&
+         "${FIREMUD_PRE_V1_CLUSTER_UID:-}" == config-only &&
+         "${FIREMUD_PRE_V1_CONFIG_MAP_UID:-}" == config-only ]] || exit 98
+    fi
     : >"$state_dir/compose-down"
     rm -f "$state_dir/containers" "$state_dir/networks" "$state_dir/volumes"
     ;;
@@ -2717,6 +2724,13 @@ assert_command_rejects \
   bash -c "$RUN_OWNED_CHILD_BASH" _ \
   "$RUN_OWNED_COMPOSE_HELPER" stop_run_owned_compose_project -f docker-compose.yml
 [[ -e "$marker_path" ]]
+# Overrides must be rejected before Docker inspection or any change to the claim.
+for override in --project-name --project-name=other -p -pother; do
+  assert_command_rejects "uses only the authenticated project name" \
+    env FAKE_DOCKER_FAIL_RESOURCE_INSPECTION=true bash -c "$RUN_OWNED_CHILD_BASH" _ \
+    "$RUN_OWNED_COMPOSE_HELPER" stop_run_owned_compose_project -f docker-compose.yml "$override"
+  [[ -e "$marker_path" && ! -e "$FAKE_DOCKER_STATE/compose-down" ]]
+done
 run_owned_helper stop_run_owned_compose_project -f docker-compose.yml
 [[ ! -e "$marker_path" ]]
 [[ ! -e "$FAKE_DOCKER_STATE/compose-down" ]]
@@ -2734,6 +2748,9 @@ assert_command_rejects \
 # Existing project resources continue through the normal guarded Compose
 # teardown before the marker is released.
 printf 'game-session|%s|game-session-service|exited|\n' "$COMPOSE_PROJECT_NAME" >"$FAKE_DOCKER_STATE/containers"
+assert_command_rejects "uses only the authenticated project name" \
+  run_owned_helper stop_run_owned_compose_project -f docker-compose.yml --project-name other
+[[ -e "$marker_path" && -s "$FAKE_DOCKER_STATE/containers" && ! -e "$FAKE_DOCKER_STATE/compose-down" ]]
 run_owned_helper stop_run_owned_compose_project -f docker-compose.yml
 [[ ! -e "$marker_path" ]]
 [[ -e "$FAKE_DOCKER_STATE/compose-down" ]]
@@ -2787,7 +2804,12 @@ else
   initialize_run_owned_compose_proof
 fi
 COMPOSE_FILES=(-f docker-compose.yml)
-install_run_owned_compose_proof_traps
+if [[ "$mode" == missing-signer-ca ]]; then
+  source "$ROOT_DIR/dev-tools/smoke/pre-v1-signer-fixtures.sh"
+  install_run_owned_compose_proof_traps stop_run_owned_pre_v1_compose_project
+else
+  install_run_owned_compose_proof_traps
+fi
 claim_run_owned_compose_project
 FIREMUD_SMOKE_PROOF_CLAIMED=true
 printf 'game-session|%s|game-session-service|running|\n' "$COMPOSE_PROJECT_NAME" >"$FAKE_DOCKER_STATE/containers"
@@ -2797,20 +2819,41 @@ case "$mode" in
   signal) kill -TERM "$$" ;;
   cleanup-failure) export FAKE_DOCKER_FAIL_RESOURCE_INSPECTION=true; exit 0 ;;
   both-fail) export FAKE_DOCKER_FAIL_RESOURCE_INSPECTION=true; exit 37 ;;
+  missing-signer-ca)
+    unset FIREMUD_PRE_V1_SIGNER_FIXTURES FIREMUD_PRE_V1_NAMESPACE_UID \
+      FIREMUD_PRE_V1_CLUSTER_UID FIREMUD_PRE_V1_CONFIG_MAP_UID
+    export FAKE_DOCKER_REQUIRE_PRE_V1_CONFIG=true
+    cert_root="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls"
+    fixtures="$cert_root.pre-v1-signer"
+    mkdir -p "$fixtures"/{kube,account-jwt-api,api-token,materializer,materializer-binding,readiness-binding,keyrings/request-digest,keyrings/response-envelope}
+    for file in identity.json kube/tls.crt kube/tls.key kube/token \
+        account-jwt-api/binding.json account-jwt-api/validator-inventory.json api-token/token \
+        materializer/tls.crt materializer/tls.key materializer/ca.crt \
+        materializer-binding/binding.properties readiness-binding/binding.properties \
+        keyrings/request-digest/keyring keyrings/response-envelope/keyring; do
+      printf 'synthetic\n' >"$fixtures/$file"
+    done
+    prepare_pre_v1_signer_fixtures "$cert_root"
+    ;;
 esac
 EOF
-for lifecycle_case in success failure signal cleanup-failure both-fail keep; do
+for lifecycle_case in success failure signal cleanup-failure both-fail keep missing-signer-ca; do
   case "$lifecycle_case" in
     success|keep) expected_status=0 ;;
     failure|both-fail) expected_status=37 ;;
     signal) expected_status=143 ;;
-    cleanup-failure) expected_status=1 ;;
+    cleanup-failure|missing-signer-ca) expected_status=1 ;;
   esac
   actual_status=0
   CI=true bash "$TEST_ROOT/proof-lifecycle.sh" "$ROOT_DIR" "$lifecycle_case" \
     >"$TEST_ROOT/lifecycle.out" 2>"$TEST_ROOT/lifecycle.err" || actual_status=$?
   [[ "$actual_status" == "$expected_status" ]]
   case "$lifecycle_case" in
+    missing-signer-ca)
+      grep -Fq "Retained pre-v1 signer fixtures are incomplete" "$TEST_ROOT/lifecycle.err"
+      [[ ! -e "$marker_path" && ! -s "$FAKE_DOCKER_STATE/containers" ]]
+      [[ "$(cat "$FAKE_DOCKER_STATE/compose-down-project")" == "$COMPOSE_PROJECT_NAME" ]]
+      ;;
     cleanup-failure|both-fail|keep)
       [[ -e "$marker_path" && -e "$FAKE_DOCKER_STATE/containers" ]]
       run_owned_helper stop_run_owned_compose_project -f docker-compose.yml

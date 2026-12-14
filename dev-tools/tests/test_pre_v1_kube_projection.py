@@ -52,6 +52,26 @@ class ProjectionStartupTest(unittest.TestCase):
             self.assertEqual(list(staging.iterdir()), [])
             self.assertEqual(json.loads((Path(root) / "jwks.json").read_text()), {"keys": []})
 
+    def test_first_seed_recovers_after_interruption_before_first_write(self):
+        class Interrupted(BaseException):
+            pass
+
+        with tempfile.TemporaryDirectory() as root:
+            with (
+                patch.object(standin, "open", create=True, side_effect=Interrupted),
+                self.assertRaises(Interrupted),
+            ):
+                seeded_state(root).restore_or_seed()
+            (staging,) = Path(root).iterdir()
+            self.assertEqual(list(staging.iterdir()), [])
+
+            seeded_state(root).restore_or_seed()
+
+            current = Path(root) / "..data"
+            self.assertNotEqual(current.readlink(), Path(staging.name))
+            self.assertEqual(list(staging.iterdir()), [])
+            self.assertEqual(json.loads((Path(root) / "jwks.json").read_text()), {"keys": []})
+
     def test_first_seed_refuses_ambiguous_artifacts_without_changing_them(self):
         for artifact in ("populated", "published-mode", "symlink", "unknown"):
             with self.subTest(artifact=artifact), tempfile.TemporaryDirectory() as tmp:

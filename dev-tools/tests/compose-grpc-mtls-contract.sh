@@ -91,6 +91,20 @@ for service_dir in "$gateway_dir" "$proxy_dir"; do
   [[ "$(public_key_digest "$service_dir/bridge-client.crt" certificate)" != "$(public_key_digest "$service_dir/client.crt" certificate)" ]]
 done
 [[ "$(public_key_digest "$gateway_dir/websocket-server.crt" certificate)" != "$(public_key_digest "$gateway_dir/bridge-client.crt" certificate)" ]]
+[[ "$(public_key_digest "$gateway_dir/websocket-server.key" key)" != "$(public_key_digest "$gateway_dir/client.key" key)" ]]
+
+# An explicit empty purpose is not the legacy omitted-purpose default.
+empty_purpose_dir="$TEST_ROOT/empty-purpose"
+if bash "$ROOT_DIR/dev-tools/certs/generate-dev-certs.sh" --workload \
+  "$fixture_root/authority/ca.crt" "$fixture_root/authority/ca.key" \
+  "$empty_purpose_dir/client.crt" "$empty_purpose_dir/client.key" dev spring-cloud-gateway "" \
+  >"$TEST_ROOT/empty-purpose-output" 2>&1; then
+  echo "Workload generation accepted an explicitly empty certificate purpose." >&2
+  exit 1
+fi
+rg -Fq 'Unsupported local smoke workload certificate purpose.' "$TEST_ROOT/empty-purpose-output"
+[[ ! -e "$empty_purpose_dir" ]]
+
 
 # An obsolete retained fixture must not be changed or declared ready.
 mv -- "$gateway_dir/websocket-server.key" "$TEST_ROOT/websocket-server.key"

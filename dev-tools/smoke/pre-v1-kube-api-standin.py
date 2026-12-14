@@ -297,7 +297,6 @@ class State:
         data_tmp = os.path.join(root, f"..data_tmp_{generation.removeprefix('..')}")
         created_links = []
         try:
-            os.chmod(version, 0o755)
             for key, value in data.items():
                 with open(os.path.join(version, key), "w", encoding="utf-8") as handle:
                     handle.write(value)
@@ -306,6 +305,8 @@ class State:
             with open(state_path, "w", encoding="utf-8") as handle:
                 json.dump({"identity": self.identity(), "version": resource_version, "data": data}, handle)
             os.chmod(state_path, 0o600)
+            # Do not leave a readable empty generation if interrupted before the first write.
+            os.chmod(version, 0o755)
             for key in data:
                 link = os.path.join(root, key)
                 target = os.path.join("..data", key)
