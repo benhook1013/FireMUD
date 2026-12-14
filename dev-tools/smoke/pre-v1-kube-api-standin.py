@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import ssl
+import stat
 import tempfile
 import threading
 import urllib.parse
@@ -230,12 +231,11 @@ class State:
             return
         current = os.path.join(self.projection_dir, "..data")
         if not os.path.lexists(current):
-            with os.scandir(self.projection_dir) as entries:
-                if next(entries, None) is not None:
-                    raise ValueError(
-                        "Projected ConfigMap contains retained data without a current pointer; "
-                        "restore the projection before starting the stand-in"
-                    )
+            if not self._can_seed_projection():
+                raise ValueError(
+                    "Projected ConfigMap contains retained data without a current pointer; "
+                    "restore the projection before starting the stand-in"
+                )
             self.project(self.data, self.resource_version)
             return
         generation = os.readlink(current)
@@ -255,6 +255,33 @@ class State:
                 if handle.read() != value:
                     raise ValueError("Projected ConfigMap data disagrees with retained state")
         self.data, self.resource_version = data, version
+
+    def _can_seed_projection(self):
+        # mkdtemp creates a private directory before the first publication
+        # writes anything. A crash in that window may leave the empty
+        # directory behind. Ignore it without removing or traversing links.
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        root = os.open(self.projection_dir, flags)
+        try:
+            with os.scandir(root) as entries:
+                for entry in entries:
+                    if not re.fullmatch(r"\.\.1_[a-z0-9_]{8}", entry.name) or not entry.is_dir(
+                        follow_symlinks=False
+                    ):
+                        return False
+                    directory = os.open(entry.name, flags, dir_fd=root)
+                    try:
+                        info = os.fstat(directory)
+                        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                            return False
+                        with os.scandir(directory) as children:
+                            if next(children, None) is not None:
+                                return False
+                    finally:
+                        os.close(directory)
+            return True
+        finally:
+            os.close(root)
 
     def project(self, data, resource_version):
         """Publish public files and retained CAS state with one AtomicWriter symlink swap."""
