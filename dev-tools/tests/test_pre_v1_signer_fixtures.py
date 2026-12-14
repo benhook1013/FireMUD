@@ -130,9 +130,11 @@ class SignerPreflightTest(unittest.TestCase):
         }
         fixtures.validate_inventory_api_binding(inventory, binding)
         for field in inventory:
-            with self.subTest(field=field):
-                with self.assertRaisesRegex(ValueError, "inventory and API bindings disagree"):
-                    fixtures.validate_inventory_api_binding({**inventory, field: "different"}, binding)
+            with (
+                self.subTest(field=field),
+                self.assertRaisesRegex(ValueError, "inventory and API bindings disagree"),
+            ):
+                fixtures.validate_inventory_api_binding({**inventory, field: "different"}, binding)
 
     def test_materializer_retained_pin_requires_exact_public_fingerprint(self):
         with tempfile.TemporaryDirectory() as root:
