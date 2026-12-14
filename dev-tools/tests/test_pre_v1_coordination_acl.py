@@ -27,8 +27,14 @@ EXPECTED_KEYS = {
 }
 
 
-class ProtectedLoginCoordinationAclTest(unittest.TestCase):
-    def test_local_compose_principals_are_dedicated_to_their_login_keys(self):
+class PreV1NamedCoordinationAclRenderTest(unittest.TestCase):
+    """Check declared rules for two named LOGIN principals in rendered Compose.
+
+    This does not establish effective Redis access policy; it neither checks the
+    implicit default principal nor verifies any replica connection or credentials.
+    """
+
+    def test_render_declares_exact_rules_and_client_uris_for_two_named_login_principals(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = Path(directory)
             env = {
