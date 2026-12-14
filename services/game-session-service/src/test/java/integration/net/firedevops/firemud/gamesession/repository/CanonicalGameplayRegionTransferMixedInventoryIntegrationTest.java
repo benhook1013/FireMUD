@@ -578,21 +578,26 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
           var attemptDeadline =
               OperationDeadline.start(
                   proof.clock, cohortSize == 3 ? initialDeadline : transferDeadline());
+          var observationAttempt = attestor.newObservationAttempt();
           try {
             verified =
-                transfer.advanceWithSuccessorGrant(
-                    proof.scope,
-                    proof.prior,
-                    attemptDeadline,
-                    budget -> proof.requireCalibrationGrant(leases, grant, budget));
+                observationAttempt.call(() ->
+                    transfer.advanceWithSuccessorGrant(
+                        proof.scope,
+                        proof.prior,
+                        attemptDeadline,
+                        budget -> proof.requireCalibrationGrant(leases, grant, budget)));
           } catch (CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable expired) {
             if (cohortSize == 3) throw expired;
           } catch (
               CanonicalGameplayProtectedIncarnationReceiver.ObservationRejectedException rejected) {
-            // A multi-page advance can exhaust its admitted budget during the owner readback.
-            // Retry only that expired attempt; the next call must obtain a fresh observation.
+            // A bounded advance can reach the signed observation's whole-millisecond cutoff
+            // before its enclosing monotonic deadline expires. Retry only a proven expiry in
+            // this attempt; the next call must obtain a fresh observation.
+            boolean provenExpiry =
+                attemptDeadline.isExpired() || observationAttempt.signedWindowElapsed();
             if (cohortSize == 3
-                || !attemptDeadline.isExpired()
+                || !provenExpiry
                 || !"Protected observation is expired or out of window"
                     .equals(rejected.getMessage())) {
               throw rejected;
