@@ -68,6 +68,7 @@ repo_root = Path(os.environ["FIREMUD_REPO_ROOT"])
 sys.path.insert(0, str(repo_root / "dev-tools" / "smoke"))
 
 from smoke_common import (
+    fixture_worlds_response_contains_selector,
     gameplay_item_container_equipment_steps,
     http_readiness_up,
     is_localhost_equivalent,
@@ -77,6 +78,7 @@ from smoke_common import (
     verify_smoke_account,
     wait_for_account_schema,
     wait_for_http_readiness,
+    worlds_response_contains_selector,
 )
 
 host = os.environ.get("SMOKE_TELNET_HOST", "localhost")
@@ -171,6 +173,7 @@ if os.environ["SMOKE_MUTATION_EXTENSION"] == "true":
     )
     discovery_selector = world
     login_wait_seconds = 0
+    discovery_matcher = worlds_response_contains_selector
 else:
     steps = login_play_look_steps(
         login_email, password, world, worlds_expect, login_expect, play_expect, look_expect,
@@ -179,6 +182,7 @@ else:
     # Authenticated LOGIN answers UNAVAILABLE until the Account JWT signer is promoted, which the
     # pre-v1 stand-ins complete a few minutes after Account starts.
     login_wait_seconds = int(os.environ.get("SMOKE_TELNET_LOGIN_WAIT_SECONDS", "480"))
+    discovery_matcher = fixture_worlds_response_contains_selector
 run_telnet_smoke_session(
     host,
     port,
@@ -188,6 +192,7 @@ run_telnet_smoke_session(
     retry_interval_seconds=15,
     tls_enabled=False,
     discovery_selector=discovery_selector,
+    discovery_response_contains_selector=discovery_matcher,
     retry_login_upstream_failure=login_wait_seconds > 0,
 )
 
