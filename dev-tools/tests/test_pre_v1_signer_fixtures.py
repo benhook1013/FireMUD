@@ -136,6 +136,15 @@ class SignerPreflightTest(unittest.TestCase):
                 {p.relative_to(out): p.stat().st_mtime_ns for p in out.rglob("*") if p.is_file()}, before,
             )
 
+            binding_path = out / "account-jwt-api/binding.json"
+            original = binding_path.read_text()
+            enabled = json.dumps(json.loads(original)["enabled"])
+            duplicate = original.rstrip()[:-1] + ',\n  "enabled": ' + enabled + '\n}\n'
+            binding_path.write_text(duplicate)
+            with self.assertRaisesRegex(ValueError, "duplicate fields"):
+                fixtures.validate_retained_fixtures(out, ca, account, session)
+            self.assertEqual(binding_path.read_text(), duplicate)
+
     def test_retained_config_map_uid_requires_canonical_nonzero_uuid(self):
         with tempfile.TemporaryDirectory() as root:
             out = Path(root)
