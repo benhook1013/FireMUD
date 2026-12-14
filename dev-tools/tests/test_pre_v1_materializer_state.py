@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 MODULE = Path(__file__).resolve().parents[1] / "smoke/pre-v1-jwt-materializer-standin.py"
 SPEC = importlib.util.spec_from_file_location("materializer", MODULE)
@@ -51,6 +52,114 @@ def acknowledge_generation(report):
 
 
 class MaterializerStateTest(unittest.TestCase):
+    def test_promotion_checks_exact_pending_and_previous_slot_identity_before_staging(self):
+        pb = SimpleNamespace(
+            GetCurrentGenerationRequestRequest=Report,
+            GetCurrentPromotionRequestRequest=Report,
+            PromotionPublicKeyIdentity=dict,
+            RecordPrivatePromotionResultRequest=Report,
+        )
+        # Inert bytes and independently supplied public-number fixtures keep
+        # this test independent of runtime key-generation dependencies.
+        new_bytes, prior_bytes, other_bytes = b"new fixture", b"prior fixture", b"other fixture"
+        numbers = {
+            new_bytes: SimpleNamespace(n=123457, e=65537),
+            prior_bytes: SimpleNamespace(n=234569, e=65537),
+            other_bytes: SimpleNamespace(n=345679, e=65537),
+        }
+        fingerprints = {
+            key: materializer.rsa_jwk_components(value)[2]
+            for key, value in numbers.items()
+        }
+
+        def bundle(key, generation, kid, declared_fingerprint=None):
+            return json.dumps({
+                "generation": generation,
+                "kid": kid,
+                "algorithm": "RS256",
+                "privateKeyPkcs8": materializer.b64url(key),
+                "publicKeyFingerprint": declared_fingerprint or fingerprints[key],
+            }).encode("utf-8")
+
+        expected_pending = bundle(new_bytes, "generation-2", "new-fixture")
+        expected_current = bundle(prior_bytes, "generation-1", "prior-fixture")
+        cases = (
+            ("matching slots", expected_pending, expected_current, True),
+            ("pending different key bytes", bundle(
+                other_bytes, "generation-2", "new-fixture", fingerprints[new_bytes]
+            ), expected_current, False),
+            ("pending matches manifest only", bundle(
+                other_bytes, "generation-2", "new-fixture"
+            ), expected_current, False),
+            ("pending wrong generation", bundle(new_bytes, "generation-3", "new-fixture"), expected_current, False),
+            ("pending wrong key ID", bundle(new_bytes, "generation-2", "wrong-fixture"), expected_current, False),
+            ("prior different key bytes", expected_pending, bundle(
+                other_bytes, "generation-1", "prior-fixture", fingerprints[prior_bytes]
+            ), False),
+            ("prior slot absent", expected_pending, None, False),
+        )
+        for name, pending, current, allowed in cases:
+            with (
+                self.subTest(name=name),
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch.object(
+                    materializer, "load_rsa_public_numbers", side_effect=numbers.__getitem__
+                ) as decoded,
+            ):
+                root = Path(tmp)
+                marker = root / "healthy"
+                secret = materializer.SecretDir(root)
+                (root / "pending.key").write_bytes(pending)
+                if current is not None:
+                    (root / "current.key").write_bytes(current)
+                promotion = Report(
+                    promotion_operation_id="fixture-promotion",
+                    promotion_request_digest="fixture-promotion-digest",
+                    generation_operation_id="fixture-generation",
+                    generation_operation_digest="fixture-generation-digest",
+                    target_generation="generation-2",
+                    target_kid="new-fixture",
+                    target_public_key_fingerprint=fingerprints[new_bytes],
+                    expected_previous_generation="generation-1",
+                    expected_previous_kid="prior-fixture",
+                    expected_previous_public_key_fingerprint=fingerprints[prior_bytes],
+                )
+
+                def acknowledge(report):
+                    self.assertEqual(report.current, {
+                        "generation": "generation-2",
+                        "kid": "new-fixture",
+                        "public_key_fingerprint": fingerprints[new_bytes],
+                    })
+                    self.assertEqual(report.previous, {
+                        "generation": "generation-1",
+                        "kid": "prior-fixture",
+                        "public_key_fingerprint": fingerprints[prior_bytes],
+                    })
+                    return SimpleNamespace(**vars(report), public_receipt_digest="fixture-receipt")
+
+                stub = SimpleNamespace(
+                    GetCurrentGenerationRequest=mock.Mock(return_value=Report(phase=0)),
+                    GetCurrentPromotionRequest=mock.Mock(return_value=promotion),
+                    RecordPrivatePromotionResult=mock.Mock(side_effect=acknowledge),
+                )
+                before = (root / ".standin-state.json").read_bytes()
+                self.assertEqual(allowed, materializer.reconcile(pb, stub, secret, marker))
+                if not allowed:
+                    stub.RecordPrivatePromotionResult.assert_not_called()
+                    self.assertEqual(before, (root / ".standin-state.json").read_bytes())
+                    self.assertEqual(pending, secret.read_slot("pending"))
+                    self.assertEqual(current, secret.read_slot("current"))
+                    self.assertIsNone(secret.read_slot("previous"))
+                    self.assertFalse(marker.exists())
+                    continue
+                stub.RecordPrivatePromotionResult.assert_called_once()
+                self.assertEqual(decoded.call_args_list, [mock.call(new_bytes), mock.call(prior_bytes)])
+                self.assertEqual(secret.read_slot("current"), expected_pending)
+                self.assertEqual(secret.read_slot("previous"), expected_current)
+                self.assertIsNone(secret.read_slot("pending"))
+                self.assertEqual(marker.read_text(), "new-fixture")
+
     def test_staged_generation_and_promotion_keep_exact_reports_and_restore_health(self):
         pb = SimpleNamespace(
             RecordGenerationResultRequest=Report,
