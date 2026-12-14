@@ -2091,6 +2091,7 @@ for admission_fixture, mutation, expected_matcher in (
         # Keep the script's mocked imports out of the harness globals.
         exec(telnet_plan, {})
     telnet.assert_called_once()
+    assert telnet.call_args.kwargs["discovery_selector"] == "demo"
     matcher = telnet.call_args.kwargs["discovery_response_contains_selector"]
     assert matcher is expected_matcher
     response = (
