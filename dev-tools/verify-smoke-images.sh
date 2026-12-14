@@ -335,6 +335,7 @@ source "$SMOKE_TOOLS_ROOT/dev-tools/smoke/pre-v1-signer-fixtures.sh"
 if [[ -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
   # Only the tag-only pre-v1 LOGIN override consumes these fixtures.
   prepare_pre_v1_signer_fixtures "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT"
+  configure_run_owned_websocket_client "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" create-or-verify
 else
   # Keep the inherited-fingerprint reset the fixture helper does on the tag-only path.
   unset FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256

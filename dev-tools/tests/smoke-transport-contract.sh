@@ -2294,6 +2294,9 @@ field_matches() {
 case "$command_name" in
   ps)
     [[ "${FAKE_DOCKER_FAIL_RESOURCE_INSPECTION:-false}" != true ]] || exit 42
+    if [[ "${FAKE_DOCKER_FAIL_INSPECTION_AFTER_DOWN:-false}" == true && -e "$state_dir/compose-down" ]]; then
+      exit 43
+    fi
     project=""
     service=""
     status=""
@@ -2657,10 +2660,20 @@ reset_command=(
 )
 assert_command_rejects "authenticated project name" "${reset_command[@]}" --project-name=other
 [[ -e "$FAKE_DOCKER_STATE/containers" && -e "$receipt_dir/source-receipt.json" ]]
-"${reset_command[@]}"
-[[ -e "$marker_path" && ! -e "$receipt_dir/source-receipt.json" && -e "$receipt_dir/other-file" ]]
+rm -f "$FAKE_DOCKER_STATE/compose-down"
+assert_command_rejects "could not prove the claimed project is empty" \
+  env FAKE_DOCKER_FAIL_INSPECTION_AFTER_DOWN=true "${reset_command[@]}"
+[[ -e "$marker_path" && -e "$receipt_dir/source-receipt.json" ]]
 [[ ! -e "$FAKE_DOCKER_STATE/containers" ]]
 [[ "$(cat "$FAKE_DOCKER_STATE/compose-down-project")" == "$COMPOSE_PROJECT_NAME" ]]
+assert_command_rejects "ownership marker does not match" \
+  env FIREMUD_SMOKE_OWNERSHIP_TOKEN=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff \
+  "${reset_command[@]}"
+[[ -e "$marker_path" && -e "$receipt_dir/source-receipt.json" ]]
+rm -f "$FAKE_DOCKER_STATE/compose-down"
+"${reset_command[@]}"
+[[ -e "$marker_path" && ! -e "$receipt_dir/source-receipt.json" && -e "$receipt_dir/other-file" ]]
+[[ ! -e "$FAKE_DOCKER_STATE/compose-down" ]]
 run_owned_helper release_run_owned_compose_project
 
 echo "smoke script boundary contract checks passed"

@@ -146,7 +146,7 @@ public final class PreV1SelfAttestedReadinessDriver {
         complete &= entry.verificationReceipt().isPresent();
         continue;
       }
-      for (var pod : probes.readCurrentExpectedPods(binding, trust, entry)) {
+      for (var pod : probes.readCurrentPendingPods(binding, trust, entry)) {
         var target = pod.target();
         var acceptance =
             AccountJwtReadinessReceiverInvocationPort.authenticatedAcceptance(

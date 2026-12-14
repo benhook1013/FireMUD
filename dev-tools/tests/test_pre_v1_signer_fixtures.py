@@ -151,9 +151,15 @@ class SignerPreflightTest(unittest.TestCase):
             }
             fields["bindingDigest"] = fixtures.materializer_binding_digest(fields)
             binding.write_bytes("".join(f"{key}={value}\n" for key, value in fields.items()).encode())
-            fixtures.validate_materializer_pin(binding, pin)
+            fixtures.validate_materializer_pin(binding, pin, fields)
             with self.assertRaisesRegex(ValueError, "pin mismatch"):
-                fixtures.validate_materializer_pin(binding, "b" * 64)
+                fixtures.validate_materializer_pin(binding, "b" * 64, fields)
+            other_namespace = {**fields, "expectedNamespaceUid": "33333333-3333-4333-8333-333333333333"}
+            original = binding.read_bytes()
+            with self.assertRaisesRegex(ValueError, "bindings disagree"):
+                fixtures.validate_materializer_pin(binding, pin, other_namespace)
+            self.assertEqual(binding.read_bytes(), original)
+
 
     def test_configmap_patch_accepts_exact_resource_version(self):
         state = kube_api.State.__new__(kube_api.State)
