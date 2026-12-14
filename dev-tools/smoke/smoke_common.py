@@ -755,6 +755,7 @@ def run_telnet_command_plan(
     step_results=None,
     discovery_selector=None,
     retry_login_upstream_failure=False,
+    discovery_response_contains_selector=worlds_response_contains_selector,
 ):
     responses = []
 
@@ -793,6 +794,7 @@ def run_telnet_command_plan(
             expected_substrings,
             timeout_seconds,
             send_discovery_worlds,
+            discovery_response_contains_selector,
         )
 
     run_command_plan(
@@ -859,6 +861,7 @@ def run_telnet_smoke_session(
     tls_ca_file=None,
     discovery_selector=None,
     retry_login_upstream_failure=False,
+    discovery_response_contains_selector=worlds_response_contains_selector,
 ):
     return run_transport_session(
         open_session
@@ -881,6 +884,7 @@ def run_telnet_smoke_session(
             step_results=step_results,
             discovery_selector=discovery_selector,
             retry_login_upstream_failure=retry_login_upstream_failure,
+            discovery_response_contains_selector=discovery_response_contains_selector,
         ),
         f"Telnet session {host}:{port}",
         retry_window_seconds=retry_window_seconds,

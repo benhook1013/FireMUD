@@ -2041,6 +2041,30 @@ assert not smoke_common.fixture_worlds_response_contains_selector(fixture_worlds
 assert not smoke_common.worlds_response_contains_selector(fixture_worlds, "demo")
 assert smoke_common.worlds_response_contains_selector("OK WORLDS\nDemo World (demo)", "demo")
 
+fixture_telnet = CommandResponseSession(
+    [
+        "OK WORLDS\r\nbuilder/sandbox\r\ndemo/demo\r\n",
+        "OK LOGIN\r\n",
+        "OK PLAY\r\n",
+        "OK LOOK\r\n",
+    ],
+)
+run_telnet_smoke_session(
+    "localhost",
+    2323,
+    smoke_common.login_play_look_steps(
+        "demo@example.com", "swordfish", "demo", "OK WORLDS", "OK LOGIN", "OK PLAY", "OK LOOK",
+    ),
+    1,
+    open_session=lambda: fixture_telnet,
+    tls_enabled=False,
+    discovery_selector="demo",
+    discovery_response_contains_selector=smoke_common.fixture_worlds_response_contains_selector,
+)
+assert fixture_telnet.sent == [
+    "WORLDS\r\n", "LOGIN demo@example.com swordfish\r\n", "PLAY demo\r\n", "LOOK\r\n",
+]
+
 
 item_steps = smoke_common.gameplay_item_container_equipment_steps(
     "demo@example.com",

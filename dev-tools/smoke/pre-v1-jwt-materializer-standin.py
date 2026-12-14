@@ -16,6 +16,7 @@ import hashlib
 import importlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,10 @@ PROTO = "account/v1/jwt_signer_materialization.proto"
 PHASE_OBSERVE = 1
 PHASE_GENERATE = 2
 PHASE_RECORDED = 3
+PRIVATE_BUNDLE_FIELDS = {
+    "version", "environmentId", "clusterId", "namespace", "operationId",
+    "generation", "kid", "algorithm", "privateKeyPkcs8", "publicKeyFingerprint",
+}
 
 
 def b64url(data):
@@ -233,29 +238,48 @@ def unique_bundle_object(pairs):
     return bundle
 
 
-def verified_slot_identity(data):
-    if data is None:
+def verified_slot_identity(data, expected_scope, expected_operation_id=None):
+    # Mirror AccountMountedJwtSignerBundle's schema and identity checks before slot mutation.
+    if not data or len(data) > 64 * 1024:
         return None
     try:
-        bundle = json.loads(data, object_pairs_hook=unique_bundle_object)
-        if not isinstance(bundle, dict) or bundle.get("algorithm") != "RS256":
+        bundle = json.loads(data.decode("utf-8"), object_pairs_hook=unique_bundle_object)
+        if (not isinstance(bundle, dict) or bundle.keys() != PRIVATE_BUNDLE_FIELDS
+                or type(bundle["version"]) is not int or bundle["version"] != 1
+                or bundle["algorithm"] != "RS256"):
+            return None
+        scope = tuple(bundle[name] for name in ("environmentId", "clusterId", "namespace"))
+        if scope != expected_scope or any(
+            not isinstance(value, str) or not value.strip()
+            or len(value.encode("utf-16-le")) > 256
+            or any(ord(character) < 32 or 127 <= ord(character) <= 159 for character in value)
+            for value in scope
+        ):
+            return None
+        operation = bundle["operationId"]
+        if not isinstance(operation, str) or len(operation) != 36:
+            return None
+        operation_uuid = uuid.UUID(operation)
+        if (str(operation_uuid) != operation or operation_uuid.version != 4
+                or (expected_operation_id is not None and operation != expected_operation_id)):
             return None
         generation, kid, encoded = (
             bundle["generation"], bundle["kid"], bundle["privateKeyPkcs8"]
         )
         if (
             not isinstance(generation, str)
-            or not generation
+            or not re.fullmatch(r"[1-9][0-9]{0,63}", generation)
             or not isinstance(kid, str)
-            or not kid
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", kid)
             or not isinstance(encoded, str)
+            or not encoded
             or len(encoded) > 24 * 1024
         ):
             return None
         pkcs8 = base64.b64decode(
             encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True
         )
-        if b64url(pkcs8) != encoded:
+        if len(pkcs8) > 16 * 1024 or b64url(pkcs8) != encoded:
             return None
         _, _, fingerprint = rsa_jwk_components(load_rsa_public_numbers(pkcs8))
         if bundle.get("publicKeyFingerprint") != fingerprint:
@@ -470,7 +494,8 @@ def reconcile(pb, stub, secret, marker=PROMOTED_MARKER):
         pending, current = secret.read_slot("pending"), secret.read_slot("current")
         if pending is None:
             return False
-        target_identity = verified_slot_identity(pending)
+        scope = (promotion.environment_id, promotion.cluster_id, promotion.namespace)
+        target_identity = verified_slot_identity(pending, scope, promotion.generation_operation_id)
         if target_identity != (
             promotion.target_generation,
             promotion.target_kid,
@@ -479,7 +504,7 @@ def reconcile(pb, stub, secret, marker=PROMOTED_MARKER):
             return False
         previous_identity = None
         if promotion.expected_previous_kid:
-            previous_identity = verified_slot_identity(current)
+            previous_identity = verified_slot_identity(current, scope)
             if previous_identity != (
                 promotion.expected_previous_generation,
                 promotion.expected_previous_kid,
@@ -489,6 +514,9 @@ def reconcile(pb, stub, secret, marker=PROMOTED_MARKER):
         slots = {"current": pending, "previous": current, "pending": None}
         resulting_slots = set(secret.slots()) - slots.keys()
         resulting_slots.update(name for name, data in slots.items() if data is not None)
+        expected_slots = {"current", "previous"} if previous_identity is not None else {"current"}
+        if resulting_slots != expected_slots:
+            return False
         previous = None
         if previous_identity is not None:
             previous = pb.PromotionPublicKeyIdentity(
