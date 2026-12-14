@@ -9,9 +9,13 @@ import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEviden
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleGrpcCodec;
 import net.firedevops.firemud.worldmanagement.service.RoomService;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceLifecycleReadRepository;
+import net.firedevops.firemud.worldmanagement.tenant.WorldPreparationStorageFailureStatus;
 import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureLookRoomRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureLookRoomResponse;
 import net.firedevops.firemud.worldmanagement.v1.RunOwnedFixtureLookWorldServiceGrpc;
+import org.jooq.exception.DataAccessException;
+import org.jooq.exception.TooManyRowsException;
+import org.springframework.transaction.CannotCreateTransactionException;
 
 /** Reads actual World-owned topology and prose for the active run-owned fixture. */
 public final class RunOwnedFixtureLookWorldGrpcService
@@ -89,16 +93,30 @@ public final class RunOwnedFixtureLookWorldGrpcService
                   WorldManagementGrpcService.projectRoomSnapshot(
                       starter.snapshot(), tenant, game, tenant + ":" + game + ":" + room))
               .build();
-    } catch (
-        WorldCanonicalInstanceLifecycleReadRepository.InvalidLifecycleEvidenceException
-            invalidEvidence) {
+    } catch (WorldCanonicalInstanceLifecycleReadRepository.InvalidLifecycleEvidenceException
+        | TooManyRowsException invalidEvidence) {
       observer.onError(
           Status.FAILED_PRECONDITION
               .withDescription("The run-owned fixture LOOK room evidence is inconsistent")
               .asRuntimeException());
       return;
-    } catch (RuntimeException unavailable) {
-      observer.onError(Status.UNAVAILABLE.asRuntimeException());
+    } catch (CannotCreateTransactionException unavailable) {
+      observer.onError(
+          Status.UNAVAILABLE
+              .withDescription("Run-owned fixture LOOK storage is temporarily unavailable")
+              .asRuntimeException());
+      return;
+    } catch (DataAccessException | org.springframework.dao.DataAccessException storageFailure) {
+      observer.onError(
+          Status.fromCode(WorldPreparationStorageFailureStatus.from(storageFailure))
+              .withDescription("Run-owned fixture LOOK storage operation failed")
+              .asRuntimeException());
+      return;
+    } catch (RuntimeException failure) {
+      observer.onError(
+          Status.INTERNAL
+              .withDescription("Run-owned fixture LOOK room read failed")
+              .asRuntimeException());
       return;
     }
     observer.onNext(response);

@@ -7,11 +7,11 @@ import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.TransientDataAccessException;
 
-/** Narrow SQL failure classification for the standalone canonical preparation owner adapters. */
-final class WorldPreparationStorageFailureStatus {
+/** Narrow SQL failure classification for canonical World owner storage operations. */
+public final class WorldPreparationStorageFailureStatus {
   private WorldPreparationStorageFailureStatus() {}
 
-  static Status.Code from(Throwable failure) {
+  public static Status.Code from(Throwable failure) {
     Objects.requireNonNull(failure, "failure");
     for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
       if (cause instanceof SQLException sqlException) {
