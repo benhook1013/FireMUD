@@ -442,6 +442,7 @@ def make_handler(state):
 
 
 HANDSHAKE_TIMEOUT_SECONDS = 5
+HTTP_IO_TIMEOUT_SECONDS = 5
 
 
 class TlsThreadingHTTPServer(ThreadingHTTPServer):
@@ -454,10 +455,10 @@ class TlsThreadingHTTPServer(ThreadingHTTPServer):
         # belongs to this request's worker and cannot delay the next accept.
         connection = request
         try:
-            request_timeout = request.gettimeout()
             request.settimeout(HANDSHAKE_TIMEOUT_SECONDS)
             connection = self.tls_context.wrap_socket(request, server_side=True)
-            connection.settimeout(request_timeout)
+            # Bound fixture HTTP request/response I/O after TLS, too.
+            connection.settimeout(HTTP_IO_TIMEOUT_SECONDS)
         except OSError:
             connection.close()
             return
