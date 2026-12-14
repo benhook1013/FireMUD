@@ -295,18 +295,31 @@ class WorldCanonicalInstanceLifecycleReadGrpcServiceTest {
     var invalid =
         new WorldCanonicalInstanceLifecycleReadRepository.InvalidLifecycleEvidenceException(
             "private fixture evidence");
-    var unavailable = new DataAccessResourceFailureException("private fixture storage");
+    var unavailable = new CannotCreateTransactionException("private fixture transaction");
+    var transientStorage =
+        new org.jooq.exception.DataAccessException(
+            "private fixture storage", new SQLException("private fixture connection", "08006"));
+    var permanentStorage =
+        new org.jooq.exception.DataAccessException(
+            "private fixture storage", new SQLException("private fixture schema", "42703"));
+    var duplicate = new org.jooq.exception.TooManyRowsException("private fixture rows");
+    var unexpected = new IllegalStateException("private fixture implementation");
     when(repository.readRunOwnedFixtureStartRoom(selector))
-        .thenThrow(invalid)
-        .thenThrow(unavailable)
+        .thenThrow(invalid, unavailable, transientStorage, permanentStorage, duplicate, unexpected)
         .thenReturn(Optional.empty());
     when(repository.readRunOwnedFixtureStartRoomView(selector, "R-37", "en", rooms))
-        .thenThrow(invalid)
-        .thenThrow(unavailable)
+        .thenThrow(invalid, unavailable, transientStorage, permanentStorage, duplicate, unexpected)
         .thenReturn(Optional.empty());
 
     for (var code :
-        List.of(Status.Code.FAILED_PRECONDITION, Status.Code.UNAVAILABLE, Status.Code.NOT_FOUND)) {
+        List.of(
+            Status.Code.FAILED_PRECONDITION,
+            Status.Code.UNAVAILABLE,
+            Status.Code.UNAVAILABLE,
+            Status.Code.INTERNAL,
+            Status.Code.FAILED_PRECONDITION,
+            Status.Code.INTERNAL,
+            Status.Code.NOT_FOUND)) {
       var startResult = new Collector<ReadRunOwnedFixtureStartRoomResponse>();
       Context.current()
           .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer("game-session-service", "test"))

@@ -368,7 +368,8 @@ def make_handler(state):
                 return self.reply(200, namespace_body(state.namespace, state.namespace_uid))
             if self.path == f"/api/v1/namespaces/{state.namespace}/configmaps/{CONFIG_MAP_NAME}":
                 with state.lock:
-                    return self.reply(200, state.config_map())
+                    snapshot = state.config_map()
+                return self.reply(200, snapshot)
             apps = f"/apis/apps/v1/namespaces/{state.namespace}/"
             found = None
             if self.path.startswith(apps + "deployments/"):
@@ -416,21 +417,26 @@ def make_handler(state):
                     or not updates or not updates.keys() <= CONFIG_MAP_DATA_KEYS):
                 return self.reply(400, {"kind": "Status", "code": 400})
             with state.lock:
-                if metadata.get("uid") not in (None, state.config_map_uid):
-                    return self.reply(409, {"kind": "Status", "code": 409})
-                expected = metadata.get("resourceVersion")
-                if expected != str(state.resource_version):
-                    return self.reply(409, {"kind": "Status", "code": 409})
-                candidate = state.data | updates
-                if not state.valid_data(candidate):
-                    return self.reply(400, {"kind": "Status", "code": 400})
-                version = state.resource_version + 1
-                try:
-                    state.project(candidate, version)
-                except (OSError, ValueError):
-                    return self.reply(500, {"kind": "Status", "code": 500})
-                state.data, state.resource_version = candidate, version
-                return self.reply(200, state.config_map())
+                status, response = self.apply_config_map_patch(metadata, updates)
+            return self.reply(status, response)
+
+        def apply_config_map_patch(self, metadata, updates):
+            """Build a response while holding the ConfigMap state lock."""
+            if metadata.get("uid") not in (None, state.config_map_uid):
+                return 409, {"kind": "Status", "code": 409}
+            expected = metadata.get("resourceVersion")
+            if expected != str(state.resource_version):
+                return 409, {"kind": "Status", "code": 409}
+            candidate = state.data | updates
+            if not state.valid_data(candidate):
+                return 400, {"kind": "Status", "code": 400}
+            version = state.resource_version + 1
+            try:
+                state.project(candidate, version)
+            except (OSError, ValueError):
+                return 500, {"kind": "Status", "code": 500}
+            state.data, state.resource_version = candidate, version
+            return 200, state.config_map()
 
     return Handler
 

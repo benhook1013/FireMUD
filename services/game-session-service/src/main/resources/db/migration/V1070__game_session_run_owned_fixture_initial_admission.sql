@@ -312,6 +312,8 @@ BEGIN
        OR selected_launch.fixture_policy_request_bytes IS NULL
        OR selected_launch.original_start_session_tuple IS NOT NULL
        OR selected_intent.original_start_session_tuple IS NOT NULL
+       OR selected_intent.catalog_source_intake_operation_id IS NULL
+       OR selected_intent.catalog_source_intake_request_id IS NULL
        OR selected_launch.fixture_policy_seal_evidence_digest IS DISTINCT FROM p_new.fixture_provenance_digest
        OR selected_intent.release_attestation_digest IS DISTINCT FROM p_new.fixture_provenance_digest
        OR selected_launch.game_instance_uuid IS DISTINCT FROM p_new.canonical_game_instance_id
@@ -337,12 +339,12 @@ BEGIN
        OR selected_launch.complete_launch_binding_evidence -> 'descriptor' ->> 'resultDigest'
             IS DISTINCT FROM selected_intent.descriptor_result_digest
        OR selected_intent.tenant_association_operation_id <> selected_launch.tenant_association_operation_id
-       OR selected_intent.catalog_source_intake_operation_id <> selected_launch.catalog_source_intake_operation_id
-       OR selected_intent.catalog_source_intake_request_id <> selected_launch.catalog_source_intake_request_id
+       OR selected_intent.catalog_source_intake_operation_id IS DISTINCT FROM selected_launch.catalog_source_intake_operation_id
+       OR selected_intent.catalog_source_intake_request_id IS DISTINCT FROM selected_launch.catalog_source_intake_request_id
        OR selected_catalog.creation_request_id <> selected_intent.catalog_creation_request_id
        OR selected_catalog.catalog_revision <> selected_intent.catalog_revision
-       OR selected_catalog.source_intake_operation_id <> selected_intent.catalog_source_intake_operation_id
-       OR selected_catalog.source_intake_request_id <> selected_intent.catalog_source_intake_request_id
+       OR selected_catalog.source_intake_operation_id IS DISTINCT FROM selected_intent.catalog_source_intake_operation_id
+       OR selected_catalog.source_intake_request_id IS DISTINCT FROM selected_intent.catalog_source_intake_request_id
        OR selected_catalog.request_digest <> selected_intent.catalog_request_digest
        OR selected_catalog.receipt_digest <> selected_intent.catalog_receipt_digest
        OR selected_catalog.fixture_policy_seal_evidence_digest IS DISTINCT FROM p_new.fixture_provenance_digest

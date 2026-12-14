@@ -739,9 +739,15 @@ require_run_owned_compose_service() {
     _firemud_smoke_fail "could not inspect published port for Compose service $service."
     return 1
   }
+  if [[ -n "$host_address" ]]; then
+    if [[ "$bindings" == "$host_address:$host_port" ]]; then
+      return 0
+    fi
+    _firemud_smoke_fail "Compose service $service must publish ${container_port}/tcp only on $host_address:$host_port."
+    return 1
+  fi
   while IFS= read -r binding; do
-    if [[ "$binding" == *":$host_port" \
-        && ( -z "$host_address" || "$binding" == "$host_address:$host_port" ) ]]; then
+    if [[ "$binding" == *":$host_port" ]]; then
       return 0
     fi
   done <<<"$bindings"

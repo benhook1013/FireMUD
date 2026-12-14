@@ -291,7 +291,7 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
     return roomId;
   }
 
-  private boolean matchesFixtureRequest(
+  boolean matchesFixtureRequest(
       WorldCanonicalInstanceLifecycleEvidence.Request request,
       WorldCanonicalInstanceAssociation association) {
     var identity = association.identity();
