@@ -15,10 +15,13 @@ import java.util.Map;
 import java.util.UUID;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
 import net.firedevops.firemud.gamesession.command.text.ObservedDirectTextTransport;
+import net.firedevops.firemud.gamesession.data.RunOwnedCanonicalLaunchPreparationOwner;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.server.ServerHttpResponse;
 import org.springframework.http.server.ServletServerHttpRequest;
 import org.springframework.http.server.ServletServerHttpResponse;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 
@@ -26,6 +29,25 @@ class GameSessionWebSocketHandshakeInterceptorTest {
 
   private final GameSessionWebSocketHandshakeInterceptor interceptor =
       new GameSessionWebSocketHandshakeInterceptor();
+
+  @Test
+  void environmentConstructorRefusesFixtureUnlessExplicitlyEnabled() throws Exception {
+    byte[] leaf = {1, 2, 3};
+    @SuppressWarnings("unchecked")
+    ObjectProvider<RunOwnedCanonicalLaunchPreparationOwner> fixture = mock(ObjectProvider.class);
+    var configured =
+        new GameSessionWebSocketHandshakeInterceptor(
+            true, 8444, "test", certificateDigest(leaf), new MockEnvironment(), fixture);
+    var attributes = new HashMap<String, Object>();
+    var response = new MockHttpServletResponse();
+
+    assertThat(
+            fixtureHandshake(configured, fixtureWebSocketRequest(8444, leaf), attributes, response))
+        .isFalse();
+    assertThat(response.getStatus()).isEqualTo(403);
+    assertThat(attributes).doesNotContainKey(AuthenticatedDirectTextIngress.ATTRIBUTE);
+    verifyNoInteractions(fixture);
+  }
 
   @Test
   void claimedFixtureWebSocketUsesItsOwnPinnedCertificateAndServerCoordinates() throws Exception {
