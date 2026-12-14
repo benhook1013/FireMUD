@@ -126,7 +126,7 @@ def spki_sha256(cert):
 def validate_mounted_tls(out, authority_ca, inventory):
     """Check the exact TLS files mounted by the retained local Compose fixture."""
     api = out / "account-jwt-api"
-    binding = json.loads((api / "binding.json").read_text())
+    binding = json.loads((api / "binding.json").read_text(), object_pairs_hook=unique_fixture_json_object)
     validate_api_binding_digest(binding)
     if binding["bearerTokenPath"] != ACCOUNT_MOUNTED_BEARER:
         raise ValueError("retained mounted bearer path mismatch")
@@ -244,7 +244,7 @@ def unique_fixture_json_object(pairs):
     out = {}
     for key, value in pairs:
         if key in out:
-            raise ValueError("retained inventory fields are invalid")
+            raise ValueError("retained fixture JSON contains duplicate fields")
         out[key] = value
     return out
 
