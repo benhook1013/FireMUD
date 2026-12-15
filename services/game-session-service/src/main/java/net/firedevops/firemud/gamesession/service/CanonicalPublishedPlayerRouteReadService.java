@@ -412,8 +412,7 @@ public final class CanonicalPublishedPlayerRouteReadService {
       CanonicalInitialAdmissionLaunchTarget launch) {
     CanonicalGameInstanceLaunchAssociation association = launch.association();
     if (association.isRunOwnedFixture()) {
-      throw new InvalidAuthorityException(
-          "Published player routes require a Human launch binding");
+      throw new InvalidAuthorityException("Published player routes require a Human launch binding");
     }
     var source = catalog.sourceIntakeReceipt().source();
     var descriptor = association.launchBindingEvidence().descriptor();
