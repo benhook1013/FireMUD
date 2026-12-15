@@ -13,6 +13,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.LoggingUtil;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
@@ -59,6 +61,7 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldCompleteLaunchBindingR
 import net.firedevops.firemud.worldmanagement.tenant.WorldDesignPublicationFenceEvidence.OwnerBinding;
 import net.firedevops.firemud.worldmanagement.tenant.WorldDesignPublicationFenceRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationRegistry;
+import net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationRegistry.RegistryUnavailableException;
 import org.jooq.DSLContext;
 import org.slf4j.Logger;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -835,46 +838,43 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
             prepared.getRemapSetId());
     long expectedRowVersion = prepared.getRowVersion();
     boolean transitioned;
+    AtomicBoolean ownerEntered = new AtomicBoolean();
     try {
       if (STATUS_ACTIVE.equals(prepared.getStatus())) {
-        var replay =
-            executeFixtureOwnerTransaction(() -> {
-              var association =
-                  owners
-                      .associationRepository()
-                      .readRunOwnedFixtureAssociationInActivationTransaction(
-                          fixtureEvidence, originalGameSessionRequest);
-              if (!owners
-                  .associationRepository()
-                  .hasRetainedFixtureActivationInOwnerTransaction(
-                      association, expectedLifecycleEpoch)) {
-                throw lifecycleEpochMismatch();
-              }
-              var current =
-                  worldInstanceRepository
-                      .findById(association.worldInstanceId())
-                      .orElseThrow(() ->
-                          new IllegalStateException(
-                              "RUN_OWNED_WORLD_INSTANCE_MISSING: fixture World row is missing"));
-              return gameSessionSnapshot(originalGameSessionRequest, snapshot(current));
-            });
-        return replay;
+        return readRetainedFixtureActivation(
+                owners, fixtureEvidence, originalGameSessionRequest, expectedLifecycleEpoch)
+            .orElseThrow(WorldLifecycleCommandServiceImpl::lifecycleEpochMismatch);
       }
       transitioned =
           withFixtureLaunchOwners(
               fixtureEvidence,
-              () ->
-                  executeFixtureOwnerTransaction(() -> {
-                    WorldCanonicalInstanceAssociation association =
-                        owners
-                            .associationRepository()
-                            .readRunOwnedFixtureAssociationInActivationTransaction(
-                                fixtureEvidence, originalGameSessionRequest);
-                    return owners
-                        .associationRepository()
-                        .activateRunOwnedFixtureInOwnerTransaction(
-                            association, expectedLifecycleEpoch, expectedRowVersion);
-                  }));
+              () -> {
+                ownerEntered.set(true);
+                return executeFixtureOwnerTransaction(() -> {
+                  WorldCanonicalInstanceAssociation association =
+                      owners
+                          .associationRepository()
+                          .readRunOwnedFixtureAssociationInActivationTransaction(
+                              fixtureEvidence, originalGameSessionRequest);
+                  return owners
+                      .associationRepository()
+                      .activateRunOwnedFixtureInOwnerTransaction(
+                          association, expectedLifecycleEpoch, expectedRowVersion);
+                });
+              });
+    } catch (RegistryUnavailableException unavailable) {
+      // Recover only a concurrently committed exact result when installation
+      // qualification failed before this call could enter the mutation owner.
+      if (ownerEntered.get()) throw unavailable;
+      try {
+        return readRetainedFixtureActivation(
+                owners, fixtureEvidence, originalGameSessionRequest, expectedLifecycleEpoch)
+            .orElseThrow(() -> unavailable);
+      } catch (WorldCanonicalInstanceAssociationRepository.FixtureActivationPreconditionException
+          | WorldCanonicalInstanceAssociationRepository.InvalidAssociationEvidenceException
+          | WorldCanonicalInstanceAssociationRepository.RegistrationConflictException unconfirmed) {
+        throw unavailable;
+      }
     } catch (
         WorldCanonicalInstanceAssociationRepository.FixtureActivationPreconditionException stale) {
       throw lifecycleEpochMismatch();
@@ -894,6 +894,32 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
           activated.getLifecycleEpoch());
     }
     return gameSessionSnapshot(originalGameSessionRequest, snapshot(activated));
+  }
+
+  private Optional<WorldInstanceLifecycleSnapshotDto> readRetainedFixtureActivation(
+      RunOwnedWorldFixtureOwners owners,
+      RunOwnedCanonicalWorldLaunchEvidence fixtureEvidence,
+      PreparedWorldInstanceRequest originalGameSessionRequest,
+      long expectedLifecycleEpoch) {
+    return executeFixtureOwnerTransaction(() -> {
+      var association =
+          owners
+              .associationRepository()
+              .readRunOwnedFixtureAssociationInActivationTransaction(
+                  fixtureEvidence, originalGameSessionRequest);
+      if (!owners
+          .associationRepository()
+          .hasRetainedFixtureActivationInOwnerTransaction(association, expectedLifecycleEpoch)) {
+        return Optional.empty();
+      }
+      var current =
+          worldInstanceRepository
+              .findById(association.worldInstanceId())
+              .orElseThrow(() ->
+                  new IllegalStateException(
+                      "RUN_OWNED_WORLD_INSTANCE_MISSING: fixture World row is missing"));
+      return Optional.of(gameSessionSnapshot(originalGameSessionRequest, snapshot(current)));
+    });
   }
 
   private static WorldInstanceLifecycleSnapshotDto gameSessionSnapshot(

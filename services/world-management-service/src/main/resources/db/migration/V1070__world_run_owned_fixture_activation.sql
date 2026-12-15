@@ -12,6 +12,7 @@ CREATE TABLE world_run_owned_fixture_activation (
     result_lifecycle_epoch BIGINT NOT NULL,
     result_row_version BIGINT NOT NULL,
     activated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    activation_inserted_full_xid xid8 NOT NULL,
     CHECK (result_lifecycle_epoch = expected_lifecycle_epoch + 1),
     CHECK (result_row_version = expected_row_version + 1)
 );
@@ -35,6 +36,52 @@ CREATE TRIGGER trg_world_run_owned_fixture_activation_immutable
 CREATE TRIGGER trg_world_run_owned_fixture_activation_no_truncate
     BEFORE TRUNCATE ON world_run_owned_fixture_activation
     FOR EACH STATEMENT EXECUTE FUNCTION world_run_owned_fixture_activation_immutable();
+
+-- The stored full XID is always assigned by PostgreSQL, including inside
+-- owner savepoints where the row's physical xmin is a subtransaction ID.
+CREATE FUNCTION world_stamp_run_owned_fixture_activation_full_xid()
+RETURNS TRIGGER
+LANGUAGE plpgsql SET search_path = pg_catalog, "${serviceSchema}"
+AS $$
+BEGIN
+    NEW.activation_inserted_full_xid := pg_current_xact_id();
+    RETURN NEW;
+END;
+$$;
+REVOKE ALL ON FUNCTION world_stamp_run_owned_fixture_activation_full_xid() FROM PUBLIC;
+CREATE TRIGGER trg_world_run_owned_fixture_activation_full_xid
+    BEFORE INSERT ON world_run_owned_fixture_activation
+    FOR EACH ROW EXECUTE FUNCTION world_stamp_run_owned_fixture_activation_full_xid();
+
+-- The owner inserts evidence before its guarded CAS. Check the final row at
+-- commit so neither half can survive alone.
+CREATE FUNCTION world_require_run_owned_fixture_activation_result()
+RETURNS TRIGGER
+LANGUAGE plpgsql SET search_path = pg_catalog, "${serviceSchema}"
+AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM "${serviceSchema}".world_instance w
+        WHERE w.id = NEW.world_instance_id
+            AND w.canonical_authority_kind = 'RUN_OWNED_FIXTURE'
+            AND w.canonical_game_instance_id = NEW.canonical_game_instance_id
+            AND w.run_owned_fixture_binding_sha256 = NEW.fixture_binding_sha256
+            AND w.run_owned_fixture_preparing_lifecycle_epoch = NEW.expected_lifecycle_epoch
+            AND w.status = 'ACTIVE'
+            AND w.lifecycle_epoch = NEW.result_lifecycle_epoch
+            AND w.row_version = NEW.result_row_version
+    ) THEN
+        RAISE EXCEPTION 'Run-owned fixture activation requires its committed World transition'
+            USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+REVOKE ALL ON FUNCTION world_require_run_owned_fixture_activation_result() FROM PUBLIC;
+CREATE CONSTRAINT TRIGGER trg_world_run_owned_fixture_activation_result
+    AFTER INSERT ON world_run_owned_fixture_activation
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION world_require_run_owned_fixture_activation_result();
 
 DO $migration$
 DECLARE
@@ -64,7 +111,8 @@ DECLARE
                     AND a.expected_lifecycle_epoch = OLD.lifecycle_epoch
                     AND a.expected_row_version = OLD.row_version
                     AND a.result_lifecycle_epoch = NEW.lifecycle_epoch
-                    AND a.result_row_version = NEW.row_version) THEN
+                    AND a.result_row_version = NEW.row_version
+                    AND a.activation_inserted_full_xid = pg_current_xact_id()) THEN
             RETURN NEW;
         END IF;
         RAISE EXCEPTION 'Run-owned fixture World row mutations are disabled'
@@ -109,7 +157,7 @@ BEGIN
                     AND a.expected_row_version = (old_row->>'row_version')::BIGINT
                     AND a.result_lifecycle_epoch = (new_row->>'lifecycle_epoch')::BIGINT
                     AND a.result_row_version = (new_row->>'row_version')::BIGINT
-                    AND a.xmin::TEXT = (txid_current() % 4294967296)::TEXT) THEN
+                    AND a.activation_inserted_full_xid = pg_current_xact_id()) THEN
             RETURN NEW;
         END IF;
 $replacement$ || anchor);

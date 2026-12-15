@@ -248,6 +248,77 @@ class CanonicalGameInstanceLaunchAssociationReadGrpcServiceTest {
   }
 
   @Test
+  void pendingWorldLaunchVerificationPreservesTransientOwnerStorageFailure() {
+    var fixture = fixture();
+    var request = accountRequest(fixture, UUID.randomUUID(), OWNER_ATTEMPT, 8L);
+    when(repository.readOriginalStartSessionAssociation(request))
+        .thenThrow(new TransientDataAccessResourceException("test-only temporary owner outage"));
+    assertThat(
+            pendingWorldLaunchVerificationFailure(
+                CanonicalGameInstanceLaunchAssociationReadGrpcCodec.toRequest(request)))
+        .isEqualTo(Status.Code.UNAVAILABLE);
+    verify(repository).readOriginalStartSessionAssociation(request);
+    verifyNoMoreInteractions(repository);
+  }
+
+  @Test
+  void pendingWorldLaunchVerificationRequiresTheOriginalOperationBeforeReading() {
+    assertThat(pendingWorldLaunchVerificationFailure(fixture().wireRequest()))
+        .isEqualTo(Status.Code.INVALID_ARGUMENT);
+    verifyNoInteractions(repository);
+  }
+
+  @Test
+  void pendingWorldLaunchVerificationRefusesACompletedOwnerAssociation() {
+    var fixture =
+        fixture(
+            810L,
+            810L,
+            CanonicalGameInstanceLaunchAssociation.CurrentGameInstanceStatus.RUNNING,
+            INSTANCE);
+    var request = accountRequest(fixture, UUID.randomUUID(), OWNER_ATTEMPT, 8L);
+    when(repository.readOriginalStartSessionAssociation(request))
+        .thenReturn(Optional.of(fixture.original()));
+    assertThat(
+            pendingWorldLaunchVerificationFailure(
+                CanonicalGameInstanceLaunchAssociationReadGrpcCodec.toRequest(request)))
+        .isEqualTo(Status.Code.FAILED_PRECONDITION);
+    verify(repository).readOriginalStartSessionAssociation(request);
+    verifyNoMoreInteractions(repository);
+  }
+
+  private Status.Code pendingWorldLaunchVerificationFailure(
+      GetCanonicalGameInstanceLaunchAssociationRequest request) {
+    var peer =
+        GrpcPeerIdentity.parseUri("spiffe://firemud/ns/" + NAMESPACE + "/sa/game-design-service")
+            .orElseThrow();
+    java.util.concurrent.atomic.AtomicReference<Throwable> failure =
+        new java.util.concurrent.atomic.AtomicReference<>();
+    StreamObserver<VerifyPendingWorldLaunchReadResponse> observer =
+        new StreamObserver<>() {
+          @Override
+          public void onNext(VerifyPendingWorldLaunchReadResponse value) {
+            throw new AssertionError("A refused owner read must not return verification evidence");
+          }
+
+          @Override
+          public void onError(Throwable error) {
+            failure.set(error);
+          }
+
+          @Override
+          public void onCompleted() {
+            throw new AssertionError("A refused owner read must not complete successfully");
+          }
+        };
+    Context.current()
+        .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer)
+        .run(() -> service.verifyPendingWorldLaunchRead(request, observer));
+    assertThat(failure.get()).isNotNull();
+    return Status.fromThrowable(failure.get()).getCode();
+  }
+
+  @Test
   void exactAccountOperationReturnsTheActualCurrentOwnerSnapshot() {
     var fixture = fixture();
     var request = accountRequest(fixture, UUID.randomUUID(), OWNER_ATTEMPT, 8L);
