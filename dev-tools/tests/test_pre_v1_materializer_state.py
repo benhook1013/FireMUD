@@ -78,12 +78,14 @@ class MaterializerStateTest(unittest.TestCase):
                 with (
                     mock.patch.dict(sys.modules, {"grpc": SimpleNamespace()}),
                     mock.patch.object(sys, "argv", argv),
-                    mock.patch.object(materializer, "SecretDir"),
+                    mock.patch.dict(os.environ, {"FIREMUD_PRE_V1_SIGNER_READER_GID": "27002"}),
+                    mock.patch.object(materializer, "SecretDir") as secret_dir,
                     mock.patch.object(materializer, "load_stubs", side_effect=load),
                     mock.patch.object(materializer, "run_materializer", side_effect=run) as runtime,
                     self.assertRaises(RuntimeError if load_fails else SystemExit),
                 ):
                     materializer.main()
+                secret_dir.assert_called_once_with("s", reader_gid=27002)
                 self.assertEqual(runtime.call_count, int(not load_fails))
                 self.assertFalse(Path(output[0]).exists())
                 self.assertNotIn(output[0], sys.path)

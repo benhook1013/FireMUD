@@ -30,8 +30,6 @@ PROTO = "account/v1/jwt_signer_materialization.proto"
 PHASE_OBSERVE = 1
 PHASE_GENERATE = 2
 PHASE_RECORDED = 3
-# Fixture-only cross-image identity; mirrored in pre-v1-account-entrypoint.sh.
-SIGNER_READER_GID = 27001
 STAGING_DIRECTORY = ".standin-staging"
 STAGING_NAME = re.compile(r"write-[0-9a-f]{32}")
 PRIVATE_BUNDLE_FIELDS = {
@@ -655,7 +653,10 @@ def main():
     parser.add_argument("--interval", type=float, default=5.0)
     args = parser.parse_args()
 
-    secret = SecretDir(args.secret_dir, reader_gid=SIGNER_READER_GID)
+    reader_gid = os.environ.get("FIREMUD_PRE_V1_SIGNER_READER_GID", "")
+    if not re.fullmatch(r"[1-9][0-9]{0,8}", reader_gid):
+        parser.error("Missing or invalid Compose signer reader group.")
+    secret = SecretDir(args.secret_dir, reader_gid=int(reader_gid))
     secret.refresh_health(PROMOTED_MARKER)
     with tempfile.TemporaryDirectory(prefix="firemud-signer-stubs-") as out_dir:
         try:
