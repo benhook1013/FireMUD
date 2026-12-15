@@ -16,6 +16,7 @@ import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionOwnerTransferRepository.VerificationObservationExpiredException;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.exception.DataAccessException;
 import org.junit.jupiter.api.Test;
@@ -497,9 +498,7 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
   private static boolean isVerificationObservationExpiry(IllegalStateException held) {
     var origin = held.getStackTrace();
     String repository = CanonicalGameplayRegionOwnerTransferRepository.class.getName();
-    if (held
-        instanceof
-            CanonicalGameplayRegionOwnerTransferRepository.VerificationObservationExpiredException) {
+    if (held instanceof VerificationObservationExpiredException) {
       return Arrays.stream(origin)
           .anyMatch(frame ->
               frame.getClassName().equals(repository)
