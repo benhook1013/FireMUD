@@ -68,6 +68,7 @@ public final class CanonicalGameplayRunOwnedFixtureSourceEvidence {
   private final String admissionPointerSnapshotDigest;
   private final GameSessionCanonicalInitialAdmissionOwnerProof gameSessionOwnerProof;
   private final byte[] fixturePolicyRequestBytes;
+  private final byte[] canonicalBytes;
   private final UUID fixturePolicySealOperationId;
   private final String fixturePolicySealRequestDigest;
   private final String fixturePolicySealEvidenceDigest;
@@ -88,6 +89,11 @@ public final class CanonicalGameplayRunOwnedFixtureSourceEvidence {
           "Admission pointer snapshot digest must be raw lowercase 64-character SHA-256 hex");
     }
     this.admissionPointerSnapshotDigest = admissionPointerSnapshotDigest;
+    Objects.requireNonNull(fixturePolicyRequestBytes, "fixturePolicyRequestBytes");
+    long policyBase64Size = base64EncodedSize(fixturePolicyRequestBytes.length);
+    if (policyBase64Size > MAX_CANONICAL_BYTES) {
+      throw new IllegalArgumentException("Run-owned fixture source evidence exceeds its limit");
+    }
     Objects.requireNonNull(gameSessionOwnerProof, "gameSessionOwnerProof");
     byte[] proofBytes =
         GameSessionCanonicalInitialAdmissionOwnerProofCodec.canonicalBytes(gameSessionOwnerProof);
@@ -99,7 +105,9 @@ public final class CanonicalGameplayRunOwnedFixtureSourceEvidence {
     CanonicalGameplayRosterOwnerReadEvidence.requireProofMatches(
         request, this.gameSessionOwnerProof);
 
-    Objects.requireNonNull(fixturePolicyRequestBytes, "fixturePolicyRequestBytes");
+    if (policyBase64Size + base64EncodedSize(proofBytes.length) > MAX_CANONICAL_BYTES) {
+      throw new IllegalArgumentException("Run-owned fixture source evidence exceeds its limit");
+    }
     this.fixturePolicyRequestBytes = fixturePolicyRequestBytes.clone();
     if (fixturePolicySealOperationId == null || NIL_UUID.equals(fixturePolicySealOperationId)) {
       throw new IllegalArgumentException("Fixture policy seal operation id must be non-nil");
@@ -125,6 +133,11 @@ public final class CanonicalGameplayRunOwnedFixtureSourceEvidence {
       throw new IllegalArgumentException(
           "Run-owned fixture policy seal differs from its exact retained policy request");
     }
+    this.canonicalBytes = encodeCanonicalBytes(proofBytes);
+  }
+
+  private static long base64EncodedSize(int inputBytes) {
+    return ((inputBytes + 2L) / 3L) * 4L;
   }
 
   /**
@@ -198,6 +211,10 @@ public final class CanonicalGameplayRunOwnedFixtureSourceEvidence {
   }
 
   public byte[] canonicalBytes() {
+    return canonicalBytes.clone();
+  }
+
+  private byte[] encodeCanonicalBytes(byte[] proofBytes) {
     Map<String, Object> value = new LinkedHashMap<>();
     value.put("schema", SCHEMA);
     value.put("requestUuid", request.requestUuid().toString());
@@ -215,12 +232,7 @@ public final class CanonicalGameplayRunOwnedFixtureSourceEvidence {
     value.put("expectedPointerVersion", Long.toString(request.expectedPointerVersion()));
     value.put("expectedActiveWorldEpoch", Long.toString(request.expectedActiveWorldEpoch()));
     value.put("admissionPointerSnapshotDigest", admissionPointerSnapshotDigest);
-    value.put(
-        "ownerProofBase64",
-        Base64.getEncoder()
-            .encodeToString(
-                GameSessionCanonicalInitialAdmissionOwnerProofCodec.canonicalBytes(
-                    gameSessionOwnerProof)));
+    value.put("ownerProofBase64", Base64.getEncoder().encodeToString(proofBytes));
     value.put(
         "fixturePolicyRequestBase64",
         Base64.getEncoder().encodeToString(fixturePolicyRequestBytes));
@@ -294,12 +306,12 @@ public final class CanonicalGameplayRunOwnedFixtureSourceEvidence {
   @Override
   public boolean equals(Object other) {
     return other instanceof CanonicalGameplayRunOwnedFixtureSourceEvidence that
-        && Arrays.equals(canonicalBytes(), that.canonicalBytes());
+        && Arrays.equals(canonicalBytes, that.canonicalBytes);
   }
 
   @Override
   public int hashCode() {
-    return Arrays.hashCode(canonicalBytes());
+    return Arrays.hashCode(canonicalBytes);
   }
 
   @Override
