@@ -1,0 +1,184 @@
+package net.firedevops.firemud.worldmanagement.tenant;
+
+import static java.nio.charset.StandardCharsets.US_ASCII;
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.net.StandardProtocolFamily;
+import java.net.UnixDomainSocketAddress;
+import java.nio.channels.Channels;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog;
+import net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationRegistry.RegistryUnavailableException;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+/** Exercises transport framing and failures with a simulated owner. */
+@EnabledOnOs(OS.LINUX)
+class LocalKindProtectedInstallationSourceIntegrationTest {
+  private static final byte[] ARTIFACT = "{ \"example\": \"é\" }\n".getBytes(UTF_8);
+  private static final String PIN = WorldRuntimeFamilyCatalog.sha256(ARTIFACT);
+
+  @TempDir Path runDir;
+
+  @Test
+  void returnsPinnedExactBytesAndUsesANewConnectionForEachHold() throws Exception {
+    runWithOwner(
+        server -> {
+          for (int i = 0; i < 2; i++) {
+            try (var connection = server.accept()) {
+              var input = input(connection);
+              assertThat(input.readLine()).isEqualTo("ACQUIRE");
+              sendArtifact(connection);
+              assertThat(input.readLine()).isEqualTo("CURRENT");
+              send(connection, "OK\n");
+              assertThat(input.readLine()).isEqualTo("CLOSE");
+              send(connection, "OK\n");
+              assertThat(input.readLine()).isNull();
+            }
+          }
+        },
+        path -> {
+          var source = new LocalKindProtectedInstallationSource(path, PIN);
+          for (int i = 0; i < 2; i++) {
+            try (var held = source.acquireCurrent()) {
+              byte[] copy = held.exactArtifactBytes();
+              assertThat(copy).isEqualTo(ARTIFACT);
+              copy[0] = 0;
+              assertThat(held.exactArtifactBytes()).isEqualTo(ARTIFACT);
+              held.requireCurrent();
+            }
+          }
+        });
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"OK\n", "OK 4194305\n", "OK 2\nx", "OK 1\nx"})
+  void rejectsInvalidLengthTruncationAndWrongDigest(String reply) throws Exception {
+    runWithOwner(
+        server -> {
+          try (var connection = server.accept()) {
+            assertThat(input(connection).readLine()).isEqualTo("ACQUIRE");
+            send(connection, reply);
+          }
+        },
+        path ->
+            assertThatThrownBy(new LocalKindProtectedInstallationSource(path, PIN)::acquireCurrent)
+                .isInstanceOf(RegistryUnavailableException.class));
+  }
+
+  @Test
+  void disconnectFailsCurrencyAndInvalidatesTheHold() throws Exception {
+    runWithOwner(
+        server -> {
+          try (var connection = server.accept()) {
+            var input = input(connection);
+            assertThat(input.readLine()).isEqualTo("ACQUIRE");
+            sendArtifact(connection);
+            assertThat(input.readLine()).isEqualTo("CURRENT");
+          }
+        },
+        path -> {
+          try (var held = new LocalKindProtectedInstallationSource(path, PIN).acquireCurrent()) {
+            assertThatThrownBy(held::requireCurrent)
+                .isInstanceOf(RegistryUnavailableException.class);
+            assertThatThrownBy(held::exactArtifactBytes)
+                .isInstanceOf(RegistryUnavailableException.class);
+          }
+        });
+  }
+
+  @Test
+  void invalidCloseAcknowledgementFails() throws Exception {
+    runWithOwner(
+        server -> {
+          try (var connection = server.accept()) {
+            var input = input(connection);
+            assertThat(input.readLine()).isEqualTo("ACQUIRE");
+            sendArtifact(connection);
+            assertThat(input.readLine()).isEqualTo("CLOSE");
+            send(connection, "ERROR\n");
+            assertThat(input.readLine()).isNull();
+          }
+        },
+        path -> {
+          var held = new LocalKindProtectedInstallationSource(path, PIN).acquireCurrent();
+          assertThatThrownBy(held::close).isInstanceOf(RegistryUnavailableException.class);
+        });
+  }
+
+  @Test
+  void rejectsSymlinksAndNonprivateSocketDirectories() throws Exception {
+    Path path = runDir.resolve("owner.sock");
+    try (var server = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
+      server.bind(UnixDomainSocketAddress.of(path));
+      Path alias = Files.createSymbolicLink(runDir.resolve("alias.sock"), path);
+      assertThatThrownBy(new LocalKindProtectedInstallationSource(alias, PIN)::acquireCurrent)
+          .isInstanceOf(RegistryUnavailableException.class);
+      Path dirAlias = Files.createSymbolicLink(runDir.resolve("dir-alias"), runDir);
+      assertThatThrownBy(
+              new LocalKindProtectedInstallationSource(dirAlias.resolve("owner.sock"), PIN)
+                  ::acquireCurrent)
+          .isInstanceOf(RegistryUnavailableException.class);
+      Files.setPosixFilePermissions(runDir, PosixFilePermissions.fromString("rwxr-x---"));
+      assertThatThrownBy(new LocalKindProtectedInstallationSource(path, PIN)::acquireCurrent)
+          .isInstanceOf(RegistryUnavailableException.class);
+    }
+  }
+
+  private void runWithOwner(Owner owner, Client client) throws Exception {
+    Path path = runDir.resolve("owner.sock");
+    try (var executor = Executors.newVirtualThreadPerTaskExecutor();
+        var server = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
+      server.bind(UnixDomainSocketAddress.of(path));
+      var completed =
+          executor.submit(() -> {
+            owner.run(server);
+            return null;
+          });
+      try {
+        client.run(path);
+        completed.get(10, TimeUnit.SECONDS);
+      } finally {
+        completed.cancel(true);
+      }
+    }
+  }
+
+  private static BufferedReader input(SocketChannel connection) {
+    return new BufferedReader(new InputStreamReader(Channels.newInputStream(connection), US_ASCII));
+  }
+
+  private static void sendArtifact(SocketChannel connection) throws IOException {
+    send(connection, "OK " + ARTIFACT.length + "\n");
+    Channels.newOutputStream(connection).write(ARTIFACT);
+  }
+
+  private static void send(SocketChannel connection, String message) throws IOException {
+    Channels.newOutputStream(connection).write(message.getBytes(US_ASCII));
+  }
+
+  @FunctionalInterface
+  private interface Owner {
+    void run(ServerSocketChannel server) throws IOException;
+  }
+
+  @FunctionalInterface
+  private interface Client {
+    void run(Path path) throws Exception;
+  }
+}
