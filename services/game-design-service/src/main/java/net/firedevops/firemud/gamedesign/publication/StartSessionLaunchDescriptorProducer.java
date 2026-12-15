@@ -701,13 +701,18 @@ public final class StartSessionLaunchDescriptorProducer {
     descriptor.setVersionStateEpoch(evidence.versionStateEpoch());
     descriptor.setReleaseBundleId(evidence.releaseBundleId());
     descriptor.setPublishedReleaseBundleRef(evidence.publishedReleaseBundleRef());
+    descriptor.setOutcomeStatus(LaunchDescriptor.OUTCOME_SUCCESS);
     descriptor.setRemapSetId(null);
     descriptor.setDescriptorSchemaVersion(evidence.schemaVersion());
     descriptor.setTargetNamespace(evidence.targetNamespace());
     descriptor.setCanonicalTenantId(evidence.canonicalTenantId().toString());
+    descriptor.setAuthoredWorldSourceTenantSlug(source.tenantSlug());
     descriptor.setWorldSlug(evidence.worldSlug());
     descriptor.setAuthoredWorldSourceOperationId(
         evidence.authoredWorldSourceOperationId().toString());
+    descriptor.setAuthoredWorldSourceGameRowId(source.sourceGameRowId());
+    descriptor.setAuthoredWorldSourceGameTenantKey(source.sourceGameTenantKey());
+    descriptor.setAuthoredWorldSourceProvenanceKind(source.provenanceKind());
     descriptor.setAuthoredWorldSourceEvidenceDigest(evidence.authoredWorldSourceEvidenceDigest());
     descriptor.setRequestDigest(evidence.requestDigest());
     descriptor.setResultDigest(evidence.resultDigest());
