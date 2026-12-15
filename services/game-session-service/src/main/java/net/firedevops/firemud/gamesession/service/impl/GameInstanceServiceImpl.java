@@ -460,8 +460,16 @@ public class GameInstanceServiceImpl implements GameInstanceService {
       if (existingRunningState != null) {
         GameInstance existingRunning =
             repository
-                .findById(existingRunningState.id())
+                .findByTenantIdAndGameInstanceIdForUpdate(
+                    request.tenantId(), existingRunningState.id())
                 .orElseThrow(() -> new IllegalArgumentException("Session not found"));
+        if (!STATUS_RUNNING.equals(existingRunning.getStatus())
+            || !Objects.equals(request.ownerAccountId(), existingRunning.getOwnerAccountId())) {
+          throw new LifecycleOutcomeException(
+              "SESSION_REPLACEMENT_CHANGED", "the previous running session changed");
+        }
+        requireNoPendingFixtureAdmission(existingRunning);
+        existingRunningState = snapshot(existingRunning);
         existingRunning.setStatus(STATUS_STOPPING);
         repository.save(existingRunning);
       }
@@ -508,9 +516,18 @@ public class GameInstanceServiceImpl implements GameInstanceService {
     if (STATUS_STOPPING.equals(runningState.status())) {
       return runningState;
     }
+    requireNoPendingFixtureAdmission(instance);
     instance.setStatus(STATUS_STOPPING);
     repository.save(instance);
     return runningState;
+  }
+
+  private void requireNoPendingFixtureAdmission(GameInstance instance) {
+    if (repository.hasPendingRunOwnedFixtureAdmission(instance.getTenantId(), instance.getId())) {
+      throw new LifecycleOutcomeException(
+          "SESSION_INITIAL_ADMISSION_PENDING",
+          "the run-owned fixture must finish first admission before stopping");
+    }
   }
 
   private GameInstanceDto finalizeStoppedSession(long sessionId) {
