@@ -497,6 +497,14 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
   private static boolean isVerificationObservationExpiry(IllegalStateException held) {
     var origin = held.getStackTrace();
     String repository = CanonicalGameplayRegionOwnerTransferRepository.class.getName();
+    if (held
+        instanceof CanonicalGameplayRegionOwnerTransferRepository
+            .VerificationObservationExpiredException) {
+      return Arrays.stream(origin)
+          .anyMatch(frame ->
+              frame.getClassName().equals(repository)
+                  && frame.getMethodName().equals("retainVerification"));
+    }
     return "Normal region owner transfer is held".equals(held.getMessage())
         && origin.length >= 3
         && origin[0].getClassName().equals(repository)
