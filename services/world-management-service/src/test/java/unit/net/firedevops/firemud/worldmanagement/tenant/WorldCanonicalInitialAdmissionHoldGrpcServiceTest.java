@@ -163,7 +163,8 @@ class WorldCanonicalInitialAdmissionHoldGrpcServiceTest {
     var stateResult = callState(service, stateRead, peer("game-session-service", NAMESPACE));
     assertThat(stateResult.error).isNull();
     assertThat(stateResult.completed).isTrue();
-    assertThat(stateResult.value.getReadRequestId()).isEqualTo(lifecycle.readRequestId().toString());
+    assertThat(stateResult.value.getReadRequestId())
+        .isEqualTo(lifecycle.readRequestId().toString());
     assertThat(stateResult.value.getHoldStateBytes().toByteArray()).isEqualTo(retainedState);
 
     verify(associations, times(3)).readOwnerAssociation(GAME_INSTANCE);

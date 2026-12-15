@@ -4,7 +4,7 @@
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
-pattern="PRE_V1_GATE_WAIVERS|pre-v1\.gate-waivers|(pre-v1|\"pre-v1\"|'pre-v1')[[:space:]]*:"
+pattern="PRE_?V1_?GATE_?WAIVERS|pre-v1\.gate-waivers|(pre-v1|\"pre-v1\"|'pre-v1')[[:space:]]*:"
 # grep status 1 means no matches; anything else means we could not establish
 # the contract. Keep diagnostics and fail instead of treating an error as clean.
 if ! hits="$(grep -rniIE -- "$pattern" k8s charts dev-tools/release || [[ $? -eq 1 ]])"; then

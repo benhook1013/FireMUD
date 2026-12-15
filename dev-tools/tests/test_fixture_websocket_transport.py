@@ -221,6 +221,12 @@ class GateWaiverConfigurationScanTest(unittest.TestCase):
                     self.assertIn(name.encode(), result.stderr)
                     config.unlink()
 
+            config = repo / "k8s/synthetic.yaml"
+            config.write_text('FIREMUD_PREV1_GATEWAIVERS_ENABLED: "true"\n')
+            result = subprocess.run(["bash", str(repo / script)], check=False, capture_output=True, timeout=5)
+            self.assertEqual(1, result.returncode, result.stderr)
+            self.assertIn(b"k8s/synthetic.yaml", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
