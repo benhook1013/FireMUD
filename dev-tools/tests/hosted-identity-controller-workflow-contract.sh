@@ -341,7 +341,7 @@ assert "if" not in build_runtime_step
 # A passed held-login milestone or bounded transition exception cannot export preview images.
 artifact_gate = (
     "${{ success() && (needs.image-meta.outputs.runtime_smoke_required == 'false' "
-    "|| (steps.runtime-smoke.outcome == 'success' && steps.runtime-smoke.outputs.held_play_phase == '')) "
+    "|| (steps.runtime-smoke.outcome == 'success' && steps.runtime-smoke.outputs.preview_artifact_qualified == 'true')) "
     # A recomputed retarget merge cannot be selected by the publisher.
     "&& (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}"
 )

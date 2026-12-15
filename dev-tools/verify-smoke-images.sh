@@ -314,7 +314,7 @@ compose_up_with_retry() {
   done
 }
 
-echo "Smoke image proof: destroy this run-owned compose project's state, resolve smoke-image tags via docker/.env, start the stack, then run WebSocket and Telnet LOGIN -> PLAY -> LOOK baseline proofs."
+echo "Smoke image proof: destroy this run-owned compose project's state, resolve smoke-image tags via docker/.env, start the stack, then run the selected admission qualification."
 if [[ "${SMOKE_IMAGE_LOCAL_ONLY:-false}" == "true" ]]; then
   echo "Local-only mode enabled: compose will reuse matching local FireMUD images while pulling missing dependencies."
 fi
@@ -461,4 +461,10 @@ else
   if [[ -n "$FIREMUD_SMOKE_HELD_PLAY_PHASE" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     echo "Held PLAY phase \`$FIREMUD_SMOKE_HELD_PLAY_PHASE\` passed. Backend gameplay admission and LOOK remain unqualified." >> "$GITHUB_STEP_SUMMARY"
   fi
+fi
+
+# Publication requires affirmative proof, not the absence of a diagnostic output.
+# Held-only milestones and config-only paths never qualify.
+if [[ -z "$FIREMUD_SMOKE_HELD_PLAY_PHASE" && -n "${GITHUB_OUTPUT:-}" ]]; then
+  echo "preview_artifact_qualified=true" >> "$GITHUB_OUTPUT"
 fi

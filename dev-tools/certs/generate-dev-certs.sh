@@ -87,7 +87,7 @@ if [[ "${1:-}" == "--workload" ]]; then
 
   local_purpose="${8-grpc}"
   case "$local_purpose:$runtime_namespace:$workload" in
-    grpc:*) workload_eku="serverAuth,clientAuth" ;;
+    "grpc:$runtime_namespace:$workload") workload_eku="serverAuth,clientAuth" ;;
     smoke-wss-server:dev:spring-cloud-gateway) workload_eku="serverAuth" ;;
     smoke-bridge-client:dev:spring-cloud-gateway|smoke-bridge-client:dev:tcp-proxy-service) workload_eku="clientAuth" ;;
     *)

@@ -1,5 +1,6 @@
 package net.firedevops.firemud.worldmanagement.service.impl;
 
+import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import io.micrometer.core.annotation.Timed;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -29,6 +30,7 @@ import net.firedevops.firemud.worldmanagement.service.WorldInstanceActivationSer
 import net.firedevops.firemud.worldmanagement.service.WorldUpgradeValidationService;
 import net.firedevops.firemud.worldmanagement.v1.AcquireInitialAdmissionBindHoldRequest;
 import net.firedevops.firemud.worldmanagement.v1.AcquireInitialAdmissionBindHoldResponse;
+import net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationRegistry.RegistryUnavailableException;
 import net.firedevops.firemud.worldmanagement.v1.ActivatePreparedWorldInstanceRequest;
 import net.firedevops.firemud.worldmanagement.v1.ActivatePreparedWorldInstanceResponse;
 import net.firedevops.firemud.worldmanagement.v1.ApplyWorldDesignMutationRequest;
@@ -193,6 +195,11 @@ public class WorldManagementGrpcService
                   request.getVersionStateEpoch(),
                   request.getRemapSetId().isBlank() ? null : request.getRemapSetId()));
       builder.setWorldInstance(toProto(snapshot));
+    } catch (RegistryUnavailableException unavailable) {
+      responseObserver.onError(
+          Status.UNAVAILABLE.withDescription("World runtime installation registry unavailable")
+              .asRuntimeException());
+      return;
     } catch (IllegalArgumentException ex) {
       builder.setError(
           GrpcAppErrors.error(
@@ -219,6 +226,11 @@ public class WorldManagementGrpcService
                   request.getGameInstanceId(), "gameInstanceId"),
               request.getExpectedLifecycleEpoch());
       builder.setWorldInstance(toProto(snapshot));
+    } catch (RegistryUnavailableException unavailable) {
+      responseObserver.onError(
+          Status.UNAVAILABLE.withDescription("World runtime installation registry unavailable")
+              .asRuntimeException());
+      return;
     } catch (IllegalArgumentException ex) {
       builder.setError(
           GrpcAppErrors.error(

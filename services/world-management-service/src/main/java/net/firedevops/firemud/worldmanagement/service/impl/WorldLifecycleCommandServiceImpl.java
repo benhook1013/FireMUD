@@ -836,6 +836,30 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
     long expectedRowVersion = prepared.getRowVersion();
     boolean transitioned;
     try {
+      if (STATUS_ACTIVE.equals(prepared.getStatus())) {
+        var replay =
+            executeFixtureOwnerTransaction(() -> {
+              var association =
+                  owners
+                      .associationRepository()
+                      .readRunOwnedFixtureAssociationInActivationTransaction(
+                          fixtureEvidence, originalGameSessionRequest);
+              if (!owners
+                  .associationRepository()
+                  .hasRetainedFixtureActivationInOwnerTransaction(
+                      association, expectedLifecycleEpoch)) {
+                throw lifecycleEpochMismatch();
+              }
+              var current =
+                  worldInstanceRepository
+                      .findById(association.worldInstanceId())
+                      .orElseThrow(() ->
+                          new IllegalStateException(
+                              "RUN_OWNED_WORLD_INSTANCE_MISSING: fixture World row is missing"));
+              return gameSessionSnapshot(originalGameSessionRequest, snapshot(current));
+            });
+        return replay;
+      }
       transitioned =
           withFixtureLaunchOwners(
               fixtureEvidence,
