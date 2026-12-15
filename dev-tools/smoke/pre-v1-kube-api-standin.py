@@ -421,11 +421,14 @@ def make_handler(state):
         def log_message(self, fmt, *args):
             return
 
-        def reply(self, status, body):
+        def reply(self, status, body, *, close=False):
             raw = json.dumps(body).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
+            if close:
+                self.close_connection = True
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(raw)
 
@@ -463,7 +466,7 @@ def make_handler(state):
 
         def do_POST(self):
             if not self.authorized():
-                return self.reply(401, {"kind": "Status", "code": 401})
+                return self.reply(401, {"kind": "Status", "code": 401}, close=True)
             self.body()
             if self.path == "/apis/authentication.k8s.io/v1/selfsubjectreviews":
                 return self.reply(
@@ -478,11 +481,11 @@ def make_handler(state):
 
         def do_PATCH(self):
             if not self.authorized():
-                return self.reply(401, {"kind": "Status", "code": 401})
+                return self.reply(401, {"kind": "Status", "code": 401}, close=True)
             if self.path != f"/api/v1/namespaces/{state.namespace}/configmaps/{CONFIG_MAP_NAME}":
-                return self.reply(404, {"kind": "Status", "code": 404})
+                return self.reply(404, {"kind": "Status", "code": 404}, close=True)
             if self.headers.get("Content-Type") != "application/merge-patch+json":
-                return self.reply(415, {"kind": "Status", "code": 415})
+                return self.reply(415, {"kind": "Status", "code": 415}, close=True)
             try:
                 patch = json.loads(self.body())
             except ValueError:
