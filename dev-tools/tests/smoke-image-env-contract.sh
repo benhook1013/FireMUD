@@ -174,7 +174,17 @@ docker() {
             return 95
           fi
         elif [[ "$operation" == down ]]; then
-          if [[ -e "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources" ]]; then
+          if [[ -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" &&
+            ( "${FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT:-}" == /tmp/firemud-compose-grpc-mtls-config-only || "${FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH:-}" == /tmp/firemud-compose-authored-world-source-config-only ) ]]; then
+            # Tag-only automatic teardown renders with inert values after fixture cleanup.
+            [[ "$explicit_project" == true &&
+              "${FIREMUD_PRE_V1_SIGNER_FIXTURES:-}" == /tmp/firemud-pre-v1-config-only &&
+              "${FIREMUD_PRE_V1_NAMESPACE_UID:-}" == config-only &&
+              "${FIREMUD_PRE_V1_CLUSTER_UID:-}" == config-only &&
+              "${FIREMUD_PRE_V1_CONFIG_MAP_UID:-}" == config-only &&
+              "${FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT:-}" == /tmp/firemud-compose-grpc-mtls-config-only &&
+              "${FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH:-}" == /tmp/firemud-compose-authored-world-source-config-only ]] || return 96
+          elif [[ -e "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources" ]]; then
             [[ -n "${FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT:-}" &&
               -n "${FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH:-}" &&
               "$(printf '%s\n' "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" \

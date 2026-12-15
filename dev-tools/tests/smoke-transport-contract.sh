@@ -2327,7 +2327,7 @@ restart_helper_source_line="$(grep -n 'run-owned-compose.sh' "$restart_script" |
 restart_guard_line="$(grep -n '^[[:space:]]*require_run_owned_compose_project$' "$restart_script" | head -1 | cut -d: -f1)"
 restart_traps_line="$(grep -n '^install_run_owned_compose_proof_traps stop_run_owned_pre_v1_compose_project$' "$restart_script" | cut -d: -f1)"
 restart_claimed_line="$(grep -n '^FIREMUD_SMOKE_PROOF_CLAIMED=true$' "$restart_script" | cut -d: -f1)"
-restart_validation_line="$(grep -n '^bash "\$ENSURE_ENV_SCRIPT"$' "$restart_script" | cut -d: -f1)"
+restart_validation_line="$(grep -nFx "bash \"\$ENSURE_ENV_SCRIPT\"" "$restart_script" | cut -d: -f1)"
 if [[ -z "$restart_traps_line" || -z "$restart_guard_line" || -z "$restart_claimed_line" || -z "$restart_validation_line" \
   || "$restart_traps_line" -ge "$restart_guard_line" || "$restart_guard_line" -ge "$restart_claimed_line" \
   || "$restart_claimed_line" -ge "$restart_validation_line" ]]; then
