@@ -15,6 +15,7 @@ import net.firedevops.firemud.common.security.RequestIdValidation;
 import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.shared.v1.RoomInstanceRef;
+import net.firedevops.firemud.worldmanagement.data.RunOwnedCanonicalWorldLaunchEvidenceProvider.RetryableFixtureOwnerReadException;
 import net.firedevops.firemud.worldmanagement.dto.InitialAdmissionBindHoldDto;
 import net.firedevops.firemud.worldmanagement.dto.InitialAdmissionBindHoldRequest;
 import net.firedevops.firemud.worldmanagement.dto.PreparedWorldInstanceRequest;
@@ -196,6 +197,12 @@ public class WorldManagementGrpcService
                   request.getVersionStateEpoch(),
                   request.getRemapSetId().isBlank() ? null : request.getRemapSetId()));
       builder.setWorldInstance(toProto(snapshot));
+    } catch (RetryableFixtureOwnerReadException unavailable) {
+      responseObserver.onError(
+          Status.fromCode(unavailable.code())
+              .withDescription("World fixture owner read temporarily unavailable")
+              .asRuntimeException());
+      return;
     } catch (RegistryUnavailableException | CannotCreateTransactionException unavailable) {
       responseObserver.onError(
           Status.UNAVAILABLE
@@ -228,6 +235,12 @@ public class WorldManagementGrpcService
                   request.getGameInstanceId(), "gameInstanceId"),
               request.getExpectedLifecycleEpoch());
       builder.setWorldInstance(toProto(snapshot));
+    } catch (RetryableFixtureOwnerReadException unavailable) {
+      responseObserver.onError(
+          Status.fromCode(unavailable.code())
+              .withDescription("World fixture owner read temporarily unavailable")
+              .asRuntimeException());
+      return;
     } catch (RegistryUnavailableException | CannotCreateTransactionException unavailable) {
       responseObserver.onError(
           Status.UNAVAILABLE
