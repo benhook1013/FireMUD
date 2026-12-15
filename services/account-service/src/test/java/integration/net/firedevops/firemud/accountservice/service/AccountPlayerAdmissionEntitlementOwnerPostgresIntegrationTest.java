@@ -1436,12 +1436,11 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
                 when(read.fixtureLifecycleEvidence()).thenReturn(lifecycle);
               }
               when(targets.readPublishedRealmAdmissionOwner(strict))
-                  .thenAnswer(
-                      readCall -> {
-                        assertThat(TransactionSynchronizationManager.isActualTransactionActive())
-                            .isFalse();
-                        return read;
-                      });
+                  .thenAnswer(readCall -> {
+                    assertThat(TransactionSynchronizationManager.isActualTransactionActive())
+                        .isFalse();
+                    return read;
+                  });
               return resolved;
             })
         .when(targets)
