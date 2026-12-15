@@ -20,6 +20,23 @@ class CanonicalGameplayRosterOwnerReadEvidenceTest {
   private static final Instant TERMINAL_AT = Instant.parse("2026-10-08T03:04:05Z");
 
   @Test
+  void rejectsFixtureSourceWhosePolicyCannotFitAfterBase64Encoding() throws Exception {
+    var ordinary = fixture();
+    byte[] policy = new byte[50 * 1024];
+    assertThatThrownBy(() ->
+            new CanonicalGameplayRunOwnedFixtureSourceEvidence(
+                ordinary.request(),
+                "a".repeat(64),
+                ordinary.gameSessionOwnerProof(),
+                policy,
+                INSTANCE,
+                "sha256:" + "b".repeat(64),
+                "sha256:" + "c".repeat(64)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Run-owned fixture source evidence exceeds its limit");
+  }
+
+  @Test
   void acceptsExactCommittedWorldHoldAndCompletePreseededPolicySet() throws Exception {
     var expected = fixture();
     assertThat(expected.gameSessionOwnerProof().outcome())

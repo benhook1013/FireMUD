@@ -870,7 +870,9 @@ public final class CanonicalGameplayAdmissionDecisionReadGrpcCodec {
       WorldRunOwnedFixtureLifecycleEvidence lifecycle) {
     Objects.requireNonNull(lifecycle, "Fresh World fixture lifecycle evidence is required");
     var request = lifecycle.request();
-    var bundle = fixtureSource.fixturePolicy().launchReadEvidence().publishedReleaseBundle();
+    var launch = fixtureSource.fixturePolicy().launchReadEvidence();
+    var bundle = launch.publishedReleaseBundle();
+    var descriptor = launch.launchDescriptor().getAuthoredWorldBinding();
     String sealEvidenceDigest = fixtureSource.fixturePolicySealEvidenceDigest();
     if (!selector.requestUuid().equals(request.readRequestId())
         || !fixtureSource
@@ -885,6 +887,8 @@ public final class CanonicalGameplayAdmissionDecisionReadGrpcCodec {
         || !selector.playableStateScope().equals(request.playableStateScope())
         || !request.publicProduction()
         || !selector.canonicalVersionUuid().equals(request.canonicalVersionId())
+        || !request.expectedDescriptorRequestDigest().equals(descriptor.getRequestDigest())
+        || !request.expectedDescriptorResultDigest().equals(descriptor.getResultDigest())
         || !target.canonicalVersionId().toString().equals(bundle.getCanonicalVersionId())
         || target.runtimeVersionId() != bundle.getVersionId()
         || !"ACTIVE".equals(lifecycle.lifecycleStatus())
