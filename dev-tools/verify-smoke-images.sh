@@ -285,9 +285,11 @@ compose_up_with_retry() {
     fi
     echo "docker compose up failed on attempt ${attempt}/${max_attempts}; retrying after ${SMOKE_COMPOSE_UP_RETRY_DELAY_SECONDS}s" >&2
     claim_run_owned_compose_project
-    if ! docker compose "${startup_files[@]}" down -v --remove-orphans &&
-      [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
+    if ! docker compose "${startup_files[@]}" down -v --remove-orphans; then
       return 1
+    fi
+    if [[ -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
+      discard_run_owned_receipt_after_fresh_reset || return 1
     fi
     sleep "$SMOKE_COMPOSE_UP_RETRY_DELAY_SECONDS"
     attempt=$((attempt + 1))
