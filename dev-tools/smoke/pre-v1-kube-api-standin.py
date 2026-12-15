@@ -17,6 +17,7 @@ import ssl
 import stat
 import tempfile
 import threading
+import time
 import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -442,8 +443,46 @@ def make_handler(state):
             return hmac.compare_digest(supplied, "Bearer " + state.token)
 
         def body(self):
-            length = int(self.headers.get("Content-Length", "0") or "0")
-            return self.rfile.read(length) if length else b""
+            lengths = self.headers.get_all("Content-Length", [])
+            if (
+                self.headers.get_all("Transfer-Encoding")
+                or len(lengths) != 1
+                or not re.fullmatch(r"[1-9][0-9]{0,9}", lengths[0])
+            ):
+                self.reply(400, {"kind": "Status", "code": 400}, close=True)
+                return None
+            size = int(lengths[0])
+            if size > MAX_BODY_BYTES:
+                self.reply(413, {"kind": "Status", "code": 413}, close=True)
+                return None
+            deadline = time.monotonic() + BODY_TIMEOUT_SECONDS
+            previous_timeout = self.connection.gettimeout()
+            data = bytearray()
+            status = 400
+            try:
+                while len(data) < size:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    self.connection.settimeout(remaining if previous_timeout is None else min(remaining, previous_timeout))
+                    # read1 performs at most one raw read. Recalculate time
+                    # between reads rather than relying on inactivity alone.
+                    chunk = self.rfile.read1(min(size - len(data), 64 << 10))
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                if len(data) == size:
+                    return data
+            except TimeoutError:
+                status = 408
+            except OSError:
+                pass
+            finally:
+                self.connection.settimeout(previous_timeout)
+            self.reply(status, {"kind": "Status", "code": status}, close=True)
+            return None
 
         def do_GET(self):
             if not self.authorized():
@@ -472,7 +511,8 @@ def make_handler(state):
         def do_POST(self):
             if not self.authorized():
                 return self.reply(401, {"kind": "Status", "code": 401}, close=True)
-            self.body()
+            if self.body() is None:
+                return
             if self.path == "/apis/authentication.k8s.io/v1/selfsubjectreviews":
                 return self.reply(
                     201,
@@ -491,8 +531,11 @@ def make_handler(state):
                 return self.reply(404, {"kind": "Status", "code": 404}, close=True)
             if self.headers.get("Content-Type") != "application/merge-patch+json":
                 return self.reply(415, {"kind": "Status", "code": 415}, close=True)
+            body = self.body()
+            if body is None:
+                return
             try:
-                patch = json.loads(self.body())
+                patch = json.loads(body)
             except ValueError:
                 return self.reply(400, {"kind": "Status", "code": 400})
             if not isinstance(patch, dict):
@@ -529,6 +572,8 @@ def make_handler(state):
 
 HANDSHAKE_TIMEOUT_SECONDS = 5
 HTTP_IO_TIMEOUT_SECONDS = 5
+BODY_TIMEOUT_SECONDS = 5
+MAX_BODY_BYTES = 1 << 20
 
 
 class TlsThreadingHTTPServer(ThreadingHTTPServer):
