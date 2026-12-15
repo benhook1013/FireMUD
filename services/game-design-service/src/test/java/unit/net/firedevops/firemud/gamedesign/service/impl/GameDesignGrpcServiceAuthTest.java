@@ -1,6 +1,7 @@
 package net.firedevops.firemud.gamedesign.service.impl;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.mockito.Mockito.verifyNoInteractions;
 
@@ -15,6 +16,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
+import net.firedevops.firemud.common.testing.AuthoringFixtures;
+import net.firedevops.firemud.gamedesign.dto.CompleteLaunchBindingDto;
 import net.firedevops.firemud.gamedesign.service.CompleteLaunchBindingService;
 import net.firedevops.firemud.gamedesign.service.GameAuthoredHelpTopicService;
 import net.firedevops.firemud.gamedesign.service.LaunchDescriptorService;
@@ -351,6 +354,90 @@ class GameDesignGrpcServiceAuthTest {
       assertEquals(
           io.grpc.Status.Code.UNAVAILABLE, io.grpc.Status.fromThrowable(failure.get()).getCode());
     }
+  }
+
+  @Test
+  void completeLaunchBindingReturnsExactBindingAfterScopedWorldRevalidation() throws Exception {
+    var retained = AuthoringFixtures.lifecycleEvidence("PREPARING", 1L);
+    var descriptor = retained.launchBinding().descriptor();
+    var release = retained.launchBinding().releaseAttestation();
+    var verifier = Mockito.mock(PendingWorldLaunchReadAuthorizer.class);
+    var owner = Mockito.mock(CompleteLaunchBindingService.class);
+    var service =
+        new GameDesignGrpcService(
+            Mockito.mock(PingService.class),
+            Mockito.mock(RevisionService.class),
+            Mockito.mock(VersionService.class),
+            Mockito.mock(LaunchDescriptorService.class),
+            owner,
+            Mockito.mock(TemplateRemapSetService.class),
+            Mockito.mock(VersionAssetArtifactService.class),
+            Mockito.mock(SettingsAuthorityService.class),
+            Mockito.mock(GameAuthoredHelpTopicService.class),
+            new TemporalVersionPublishWorkflowMetadataResolver(Optional.empty(), Optional.empty()),
+            new SimpleMeterRegistry());
+    ReflectionTestUtils.setField(service, "workloadNamespace", WORKLOAD_NAMESPACE);
+    ReflectionTestUtils.setField(service, "pendingWorldLaunchReadAuthorizer", verifier);
+
+    var readId = retained.request().readRequestId();
+    var request =
+        GetLaunchDescriptorRequest.newBuilder()
+            .setRequestId(readId.toString())
+            .setCanonicalTenantId(descriptor.canonicalTenantId().toString())
+            .setWorldSlug(descriptor.worldSlug())
+            .setControlPlaneRequestId(descriptor.controlPlaneRequestId())
+            .setExpectedRequestDigest(descriptor.requestDigest())
+            .setExpectedResultDigest(descriptor.resultDigest())
+            .setWorldPendingOperation(
+                WorldPendingLaunchReadScope.newBuilder()
+                    .setGameInstanceUuid(retained.request().canonicalGameInstanceId().toString())
+                    .setLaunchDescriptorId(descriptor.launchDescriptorId())
+                    .setReleaseAttestationEvidenceDigest(release.evidenceDigest())
+                    // The handler test uses the existing owner-verifier double, not an owner token.
+                    .setPostAuthorizationExecutionTuple(ByteString.copyFromUtf8("unit-test"))
+                    .setOwnerMutationId("42345678-1234-4234-8234-123456789abc")
+                    .setOwnerAttemptId("52345678-1234-4234-8234-123456789abc")
+                    .setOwnerFence(7L))
+            .build();
+    Mockito.when(
+            owner.getCompleteLaunchBinding(
+                readId,
+                descriptor.canonicalTenantId(),
+                descriptor.worldSlug(),
+                descriptor.controlPlaneRequestId(),
+                descriptor.requestDigest(),
+                descriptor.resultDigest()))
+        .thenReturn(new CompleteLaunchBindingDto(descriptor, release));
+
+    var world =
+        GrpcPeerIdentity.parseUri(
+                "spiffe://firemud/ns/" + WORKLOAD_NAMESPACE + "/sa/world-management-service")
+            .orElseThrow();
+    var response = new AtomicReference<GetCompleteLaunchBindingResponse>();
+    Context.current()
+        .withValue(GrpcPeerIdentity.CONTEXT_KEY, world)
+        .run(() -> service.getCompleteLaunchBinding(request, responseObserver(response)));
+    var calls = Mockito.inOrder(verifier, owner);
+    calls.verify(verifier).verify(request);
+    calls
+        .verify(owner)
+        .getCompleteLaunchBinding(
+            readId,
+            descriptor.canonicalTenantId(),
+            descriptor.worldSlug(),
+            descriptor.controlPlaneRequestId(),
+            descriptor.requestDigest(),
+            descriptor.resultDigest());
+    calls.verify(verifier).verify(request);
+    calls.verifyNoMoreInteractions();
+    assertNotNull(response.get());
+    assertFalse(response.get().hasError());
+    assertEquals(readId.toString(), response.get().getRequestId());
+    assertEquals(
+        descriptor.resultDigest(),
+        response.get().getLaunchDescriptor().getAuthoredWorldBinding().getResultDigest());
+    assertEquals(
+        release.evidenceDigest(), response.get().getReleaseAttestation().getEvidenceDigest());
   }
 
   private GameDesignGrpcService newService(
