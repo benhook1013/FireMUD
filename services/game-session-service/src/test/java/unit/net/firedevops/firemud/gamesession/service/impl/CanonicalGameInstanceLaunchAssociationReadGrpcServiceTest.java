@@ -2,6 +2,7 @@ package unit.net.firedevops.firemud.gamesession.service.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -10,12 +11,17 @@ import static org.mockito.Mockito.when;
 import com.google.protobuf.UnknownFieldSet;
 import io.grpc.Context;
 import io.grpc.Status;
+import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
+import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
+import io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder;
 import io.grpc.stub.StreamObserver;
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldReleaseAttestationEvidence;
@@ -34,12 +40,18 @@ import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameInstanceLaunchAssociation;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameInstanceLaunchAssociationRepository;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameInstanceLaunchAssociationRepository.OriginalStartSessionAssociation;
+import net.firedevops.firemud.gamesession.repository.PendingWorldLaunchVerificationManualFactory;
 import net.firedevops.firemud.gamesession.service.impl.CanonicalGameInstanceLaunchAssociationReadGrpcService;
+import net.firedevops.firemud.gamesession.v1.GameSessionControlPlaneServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.GetCanonicalGameInstanceLaunchAssociationRequest;
 import net.firedevops.firemud.gamesession.v1.GetCanonicalGameInstanceLaunchAssociationResponse;
+import net.firedevops.firemud.gamesession.v1.VerifyPendingWorldLaunchReadResponse;
+import net.firedevops.firemud.test.LoopbackMtlsTestPki;
+import org.jooq.DSLContext;
 import org.jooq.exception.DataAccessException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.TransientDataAccessResourceException;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -165,6 +177,74 @@ class CanonicalGameInstanceLaunchAssociationReadGrpcServiceTest {
         .isEqualTo(expectedResult);
     verify(repository).readOriginalStartSessionAssociation(fixture.request());
     verifyNoMoreInteractions(repository);
+  }
+
+  @Test
+  void privateFactoryVerifiesExactStartingOperationOverGameDesignMtls(@TempDir Path temporary)
+      throws Exception {
+    var fixture = fixture();
+    var request = accountRequest(fixture, UUID.randomUUID(), OWNER_ATTEMPT, 8L);
+    var pki =
+        LoopbackMtlsTestPki.create(
+            temporary,
+            "Pending launch read test CA",
+            new LoopbackMtlsTestPki.IdentitySpec(
+                "server", "spiffe://firemud/ns/" + NAMESPACE + "/sa/game-session-service", true),
+            new LoopbackMtlsTestPki.IdentitySpec(
+                "client", "spiffe://firemud/ns/" + NAMESPACE + "/sa/game-design-service", false));
+    // The sole SQL owner is a controlled positive fixture; factory, TLS and receiver are real.
+    try (var owners =
+        mockConstruction(
+            CanonicalGameInstanceLaunchAssociationRepository.class,
+            (owner, context) ->
+                when(owner.readOriginalStartSessionAssociation(request))
+                    .thenReturn(Optional.of(fixture.original())))) {
+      var server =
+          PendingWorldLaunchVerificationManualFactory.createUnregisteredServer(
+              "127.0.0.1:0",
+              pki.keyManagerFactory(pki.identity("server")),
+              pki.trustManagerFactory(),
+              mock(DSLContext.class),
+              NAMESPACE);
+      try {
+        assertThat(
+                server.getServices().stream()
+                    .flatMap(service -> service.getMethods().stream())
+                    .map(method -> method.getMethodDescriptor().getFullMethodName())
+                    .toList())
+            .containsExactly(
+                GameSessionControlPlaneServiceGrpc.getVerifyPendingWorldLaunchReadMethod()
+                    .getFullMethodName());
+        server.start();
+        var client = pki.identity("client");
+        var channel =
+            NettyChannelBuilder.forAddress("127.0.0.1", server.getPort())
+                .sslContext(
+                    GrpcSslContexts.configure(SslContextBuilder.forClient())
+                        .trustManager(pki.caCertificate())
+                        .keyManager(client.privateKey(), client.certificate())
+                        .build())
+                .build();
+        try {
+          var response =
+              GameSessionControlPlaneServiceGrpc.newBlockingStub(channel)
+                  .withDeadlineAfter(5, TimeUnit.SECONDS)
+                  .verifyPendingWorldLaunchRead(
+                      CanonicalGameInstanceLaunchAssociationReadGrpcCodec.toRequest(request));
+          assertThat(response)
+              .isEqualTo(
+                  VerifyPendingWorldLaunchReadResponse.newBuilder()
+                      .setReadRequestId(request.readRequestId().toString())
+                      .build());
+          assertThat(owners.constructed()).hasSize(1);
+          verify(owners.constructed().getFirst()).readOriginalStartSessionAssociation(request);
+        } finally {
+          channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+        }
+      } finally {
+        server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+      }
+    }
   }
 
   @Test

@@ -14,6 +14,7 @@ import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
+import net.firedevops.firemud.worldmanagement.v1.ReadWorldCanonicalInstanceLifecycleResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInstanceLifecycleReadServiceGrpc;
 
 /** Explicit mTLS client for the exact World canonical instance lifecycle read. */
@@ -57,30 +58,46 @@ public final class WorldCanonicalInstanceLifecycleClient
   /** Reads the exact lifecycle owner evidence within the receiving operation's deadline. */
   public WorldCanonicalInstanceLifecycleEvidence read(
       WorldCanonicalInstanceLifecycleEvidence.Request request, Deadline operationDeadline) {
-    Objects.requireNonNull(request, "request");
-    if (!workloadNamespace.equals(request.targetNamespace())) {
-      throw new IllegalArgumentException(
-          "World canonical lifecycle request must use the configured workload namespace");
-    }
-    var wireRequest = WorldCanonicalInstanceLifecycleGrpcCodec.toRequest(request);
-    var response =
-        withPublishedInitializedStub(
-            UNAVAILABLE,
-            stub -> {
-              var timedStub =
-                  operationDeadline == null
-                      ? stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
-                      : stub.withDeadline(
-                          operationDeadline.minimum(
-                              Deadline.after(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)));
-              return timedStub.readWorldCanonicalInstanceLifecycle(wireRequest);
-            });
+    var response = readWireResponse(request, operationDeadline);
     try {
       return WorldCanonicalInstanceLifecycleGrpcCodec.fromResponse(request, response);
     } catch (IllegalArgumentException invalid) {
       throw new IllegalStateException(
           "World returned invalid canonical instance lifecycle evidence", invalid);
     }
+  }
+
+  /** Reads the exact run-owned fixture lifecycle, whose request carries its provenance digest. */
+  public WorldRunOwnedFixtureLifecycleEvidence readRunOwnedFixture(
+      WorldCanonicalInstanceLifecycleEvidence.Request request, Deadline operationDeadline) {
+    var response = readWireResponse(request, operationDeadline);
+    try {
+      return WorldCanonicalInstanceLifecycleGrpcCodec.fromFixtureResponse(request, response);
+    } catch (IllegalArgumentException invalid) {
+      throw new IllegalStateException(
+          "World returned invalid run-owned fixture lifecycle evidence", invalid);
+    }
+  }
+
+  private ReadWorldCanonicalInstanceLifecycleResponse readWireResponse(
+      WorldCanonicalInstanceLifecycleEvidence.Request request, Deadline operationDeadline) {
+    Objects.requireNonNull(request, "request");
+    if (!workloadNamespace.equals(request.targetNamespace())) {
+      throw new IllegalArgumentException(
+          "World canonical lifecycle request must use the configured workload namespace");
+    }
+    var wireRequest = WorldCanonicalInstanceLifecycleGrpcCodec.toRequest(request);
+    return withPublishedInitializedStub(
+        UNAVAILABLE,
+        stub -> {
+          var timedStub =
+              operationDeadline == null
+                  ? stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                  : stub.withDeadline(
+                      operationDeadline.minimum(
+                          Deadline.after(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)));
+          return timedStub.readWorldCanonicalInstanceLifecycle(wireRequest);
+        });
   }
 
   @Override
