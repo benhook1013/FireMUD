@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.mockito.Mockito.verifyNoInteractions;
 
+import com.google.protobuf.ByteString;
 import io.grpc.Context;
 import io.grpc.stub.StreamObserver;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -25,6 +26,8 @@ import net.firedevops.firemud.gamedesign.service.VersionAssetArtifactService;
 import net.firedevops.firemud.gamedesign.service.VersionService;
 import net.firedevops.firemud.gamedesign.v1.CompareAndSetVersionStateRequest;
 import net.firedevops.firemud.gamedesign.v1.CompareAndSetVersionStateResponse;
+import net.firedevops.firemud.gamedesign.v1.GetCompleteLaunchBindingResponse;
+import net.firedevops.firemud.gamedesign.v1.GetLaunchDescriptorRequest;
 import net.firedevops.firemud.gamedesign.v1.GetPublishedReleaseBundleRequest;
 import net.firedevops.firemud.gamedesign.v1.GetPublishedReleaseBundleResponse;
 import net.firedevops.firemud.gamedesign.v1.GetVersionAssetArtifactStateRequest;
@@ -33,6 +36,7 @@ import net.firedevops.firemud.gamedesign.v1.GetVersionStateRequest;
 import net.firedevops.firemud.gamedesign.v1.GetVersionStateResponse;
 import net.firedevops.firemud.gamedesign.v1.ListVersionsRequest;
 import net.firedevops.firemud.gamedesign.v1.ListVersionsResponse;
+import net.firedevops.firemud.gamedesign.v1.WorldPendingLaunchReadScope;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -258,22 +262,45 @@ class GameDesignGrpcServiceAuthTest {
     if (verifierConfigured) {
       ReflectionTestUtils.setField(service, "pendingWorldLaunchReadAuthorizer", verifier);
     }
-    this.<net.firedevops.firemud.gamedesign.v1.GetCompleteLaunchBindingResponse>assertDeniedMatrix(
-        observer ->
-            service.getCompleteLaunchBinding(
-                net.firedevops.firemud.gamedesign.v1.GetLaunchDescriptorRequest.newBuilder()
-                    .setRequestId("12345678-1234-4234-8234-123456789abc")
-                    .setCanonicalTenantId("22345678-1234-4234-8234-123456789abc")
-                    .setWorldSlug("world")
-                    .setControlPlaneRequestId("request-1")
-                    .setExpectedRequestDigest("request-digest")
-                    .setExpectedResultDigest("result-digest")
-                    .build(),
-                observer),
-        response -> response.getError().getCode(),
-        "game-session-service",
-        "world-management-service",
-        "entity-management-service");
+    var request =
+        GetLaunchDescriptorRequest.newBuilder()
+            .setRequestId("12345678-1234-4234-8234-123456789abc")
+            .setCanonicalTenantId("22345678-1234-4234-8234-123456789abc")
+            .setWorldSlug("world")
+            .setControlPlaneRequestId("request-1")
+            .setExpectedRequestDigest("request-digest")
+            .setExpectedResultDigest("result-digest")
+            .setWorldPendingOperation(
+                WorldPendingLaunchReadScope.newBuilder()
+                    .setGameInstanceUuid("32345678-1234-4234-8234-123456789abc")
+                    .setLaunchDescriptorId("descriptor")
+                    .setReleaseAttestationEvidenceDigest("release-digest")
+                    // Only the access gate is under test; the owner verifier is mocked.
+                    .setPostAuthorizationExecutionTuple(ByteString.copyFromUtf8("unit-test"))
+                    .setOwnerMutationId("42345678-1234-4234-8234-123456789abc")
+                    .setOwnerAttemptId("52345678-1234-4234-8234-123456789abc")
+                    .setOwnerFence(7L))
+            .build();
+    RpcCall<GetCompleteLaunchBindingResponse> scopedCall =
+        observer -> service.getCompleteLaunchBinding(request, observer);
+    Function<GetCompleteLaunchBindingResponse, String> errorCode =
+        response -> response.getError().getCode();
+    assertDeniedMatrix(scopedCall, errorCode, "game-session-service", "entity-management-service");
+    assertDenied(
+        scopedCall, errorCode, "world-management-service", "other-namespace", Identity.PEER);
+    if (verifierConfigured) {
+      assertDenied(
+          observer ->
+              service.getCompleteLaunchBinding(
+                  request.toBuilder().clearWorldPendingOperation().build(), observer),
+          errorCode,
+          "world-management-service",
+          WORKLOAD_NAMESPACE,
+          Identity.PEER);
+    } else {
+      assertDenied(
+          scopedCall, errorCode, "world-management-service", WORKLOAD_NAMESPACE, Identity.PEER);
+    }
     verifyNoInteractions(bindingService, verifier);
   }
 
