@@ -36,32 +36,25 @@ class CanonicalGameplayAdmissionPublishedFixtureCodecTest {
   private static final UUID VERSION = UUID.fromString("10000000-0000-4000-8000-000000000011");
 
   @Test
-  void roundTripsRunOwnedFixtureVariantAndRefusesHumanAccessors() {
-    var launch = fixtureEvidence();
-    var source = fixtureSource(launch, launch.fixturePolicySeal().evidenceDigest());
-    assertThat(CanonicalGameplayRunOwnedFixtureSourceEvidence.fromStored(source.canonicalBytes()))
-        .isEqualTo(source);
-
-    var parsed =
-        CanonicalGameplayAdmissionDecisionReadGrpcCodec.parsePublishedRealmRequest(
-            CanonicalGameplayAdmissionDecisionReadGrpcCodec.toPublishedRealmRequest(
-                source.request()));
-    var target = target(source);
-    var lifecycle = lifecycle(source, "ACTIVE", 82L);
-    var response =
-        CanonicalGameplayAdmissionDecisionReadGrpcCodec.toPublishedRealmFixtureResponse(
-            parsed, source, target, lifecycle);
+  void roundTripsRunOwnedFixtureVariant() {
+    var valid = validRoundTrip();
+    var response = valid.response();
+    var evidence = valid.evidence();
     assertThat(response.getPublishedSourceCount()).isZero();
     assertThat(response.getRunOwnedFixtureSourceCount()).isOne();
-
-    var evidence =
-        CanonicalGameplayAdmissionDecisionReadGrpcCodec.fromPublishedRealmResponse(
-            parsed, response);
     assertThat(evidence.isRunOwnedFixture()).isTrue();
-    assertThat(evidence.selector()).isEqualTo(source.request());
-    assertThat(evidence.currentTarget()).isEqualTo(target);
-    assertThat(evidence.fixtureSource()).isEqualTo(source);
-    assertThat(evidence.fixtureLifecycleEvidence()).isEqualTo(lifecycle);
+    assertThat(evidence.selector()).isEqualTo(valid.source().request());
+    assertThat(evidence.currentTarget()).isEqualTo(valid.target());
+    assertThat(evidence.fixtureSource()).isEqualTo(valid.source());
+    assertThat(evidence.fixtureLifecycleEvidence()).isEqualTo(valid.lifecycle());
+  }
+
+  @Test
+  void refusesHumanAccessorsAndAbsentOrMixedVariants() {
+    var valid = validRoundTrip();
+    var parsed = valid.parsed();
+    var response = valid.response();
+    var evidence = valid.evidence();
     assertThatThrownBy(evidence::sourceEvidence).isInstanceOf(IllegalStateException.class);
     assertThatThrownBy(evidence::worldLifecycleEvidence).isInstanceOf(IllegalStateException.class);
 
@@ -122,6 +115,35 @@ class CanonicalGameplayAdmissionPublishedFixtureCodecTest {
         .isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> fixtureSource(launch, "sha256:" + "9".repeat(64)))
         .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  private record ValidRoundTrip(
+      CanonicalGameplayAdmissionDecisionReadGrpcCodec.PublishedRealmRequest parsed,
+      Target target,
+      CanonicalGameplayRunOwnedFixtureSourceEvidence source,
+      WorldRunOwnedFixtureLifecycleEvidence lifecycle,
+      net.firedevops.firemud.gamesession.v1.GetPublishedRealmAdmissionOwnerReadResponse response,
+      CanonicalGameplayAdmissionDecisionReadGrpcCodec.PublishedRealmEvidence evidence) {}
+
+  private static ValidRoundTrip validRoundTrip() {
+    var launch = fixtureEvidence();
+    var source = fixtureSource(launch, launch.fixturePolicySeal().evidenceDigest());
+    assertThat(CanonicalGameplayRunOwnedFixtureSourceEvidence.fromStored(source.canonicalBytes()))
+        .isEqualTo(source);
+
+    var parsed =
+        CanonicalGameplayAdmissionDecisionReadGrpcCodec.parsePublishedRealmRequest(
+            CanonicalGameplayAdmissionDecisionReadGrpcCodec.toPublishedRealmRequest(
+                source.request()));
+    var target = target(source);
+    var lifecycle = lifecycle(source, "ACTIVE", 82L);
+    var response =
+        CanonicalGameplayAdmissionDecisionReadGrpcCodec.toPublishedRealmFixtureResponse(
+            parsed, source, target, lifecycle);
+    var evidence =
+        CanonicalGameplayAdmissionDecisionReadGrpcCodec.fromPublishedRealmResponse(
+            parsed, response);
+    return new ValidRoundTrip(parsed, target, source, lifecycle, response, evidence);
   }
 
   private static CanonicalGameplayRunOwnedFixtureSourceEvidence fixtureSource(
@@ -235,6 +257,8 @@ class CanonicalGameplayAdmissionPublishedFixtureCodecTest {
   private static WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest(
       CanonicalGameplayRunOwnedFixtureSourceEvidence source, String attestationDigest) {
     var request = source.request();
+    var descriptor =
+        source.fixturePolicy().launchReadEvidence().launchDescriptor().getAuthoredWorldBinding();
     return new WorldCanonicalInstanceLifecycleEvidence.Request(
         1,
         request.requestUuid(),
@@ -245,10 +269,10 @@ class CanonicalGameplayAdmissionPublishedFixtureCodecTest {
         request.playableStateNamespaceUuid(),
         request.playableStateScope(),
         true,
-        RunOwnedInitialAdmissionLaunchEvidenceTestFixture.operationId(),
+        source.fixturePolicySealOperationId().toString(),
         request.canonicalVersionUuid(),
-        "sha256:" + "a".repeat(64),
-        "sha256:" + "b".repeat(64),
+        descriptor.getRequestDigest(),
+        descriptor.getResultDigest(),
         attestationDigest);
   }
 
