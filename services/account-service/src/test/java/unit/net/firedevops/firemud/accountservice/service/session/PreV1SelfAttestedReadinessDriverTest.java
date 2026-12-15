@@ -153,8 +153,18 @@ class PreV1SelfAttestedReadinessDriverTest {
     when(f.probes.issueCurrentPlan(eq(f.binding), eq(f.trust), eq(f.operation), same(claim), any()))
         .thenThrow(new IllegalStateException("issuance interrupted after the first receipt"))
         .thenReturn(List.of(firstIssued, secondIssued));
-    when(f.probes.readCurrentPendingPods(f.binding, f.trust, firstIssued)).thenReturn(List.of());
-    when(f.probes.readCurrentPendingPods(f.binding, f.trust, secondIssued)).thenReturn(List.of());
+    var firstPod = f.pod("127.0.0.2");
+    var secondPod = f.pod("127.0.0.3");
+    when(firstIssued.jti()).thenReturn(UUID.randomUUID());
+    when(firstIssued.targetKid()).thenReturn("fixture-first");
+    when(firstIssued.compactTokenSha256()).thenReturn(Optional.of("d".repeat(64)));
+    when(secondIssued.jti()).thenReturn(UUID.randomUUID());
+    when(secondIssued.targetKid()).thenReturn("fixture-second");
+    when(secondIssued.compactTokenSha256()).thenReturn(Optional.of("e".repeat(64)));
+    when(f.probes.readCurrentPendingPods(f.binding, f.trust, firstIssued))
+        .thenReturn(List.of(firstPod));
+    when(f.probes.readCurrentPendingPods(f.binding, f.trust, secondIssued))
+        .thenReturn(List.of(secondPod));
 
     assertThat(f.driver.driveOnce()).isFalse();
     assertThat(f.driver.driveOnce()).isTrue();
@@ -165,6 +175,11 @@ class PreV1SelfAttestedReadinessDriverTest {
     verifyNoMoreInteractions(f.repository);
     verify(f.probes, times(2))
         .issueCurrentPlan(eq(f.binding), eq(f.trust), eq(f.operation), same(claim), any());
+    verify(f.probes)
+        .recordPodAcceptance(eq(f.binding), eq(f.trust), same(firstIssued), same(firstPod), any());
+    verify(f.probes)
+        .recordPodAcceptance(
+            eq(f.binding), eq(f.trust), same(secondIssued), same(secondPod), any());
   }
 
   @Test
