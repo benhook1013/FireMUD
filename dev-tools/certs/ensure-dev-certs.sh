@@ -84,6 +84,7 @@ sys.exit(0 if valid else 1)
 
 compose_validate_transport_leaf() {
   local authority="$1" directory="$2" role="$3" expected_service="$4" purpose="$5" wrong_purpose="$6"
+  local peer_grpc_key="$7"
   local certificate="$directory/$role.crt" key="$directory/$role.key"
   local -a verify_hostname=()
   if [[ "$purpose" == sslserver ]]; then
@@ -91,6 +92,7 @@ compose_validate_transport_leaf() {
   fi
   compose_certificate_matches_private_key "$certificate" "$key" \
     && ! compose_certificate_matches_private_key "$certificate" "$directory/client.key" \
+    && ! compose_certificate_matches_private_key "$certificate" "$peer_grpc_key" \
     && compose_workload_has_exact_uri_san "$certificate" "spiffe://firemud/ns/dev/sa/$expected_service" \
     && openssl verify -trusted "$authority" -purpose "$purpose" "${verify_hostname[@]}" "$certificate" >/dev/null \
     && ! openssl verify -trusted "$authority" -purpose "$wrong_purpose" "$certificate" >/dev/null 2>&1
@@ -352,11 +354,11 @@ ensure_compose_mtls_certs() {
       return 1
     fi
     if ! compose_validate_transport_leaf "$authority_dir/ca.crt" "$workloads_dir/gateway" \
-        websocket-server spring-cloud-gateway sslserver sslclient \
+        websocket-server spring-cloud-gateway sslserver sslclient "$workloads_dir/tcp-proxy-service/client.key" \
       || ! compose_validate_transport_leaf "$authority_dir/ca.crt" "$workloads_dir/gateway" \
-        bridge-client spring-cloud-gateway sslclient sslserver \
+        bridge-client spring-cloud-gateway sslclient sslserver "$workloads_dir/tcp-proxy-service/client.key" \
       || ! compose_validate_transport_leaf "$authority_dir/ca.crt" "$workloads_dir/tcp-proxy-service" \
-        bridge-client tcp-proxy-service sslclient sslserver \
+        bridge-client tcp-proxy-service sslclient sslserver "$workloads_dir/gateway/client.key" \
       || compose_certificate_matches_private_key "$workloads_dir/gateway/websocket-server.crt" \
         "$workloads_dir/gateway/bridge-client.key" \
       || compose_certificate_matches_private_key "$workloads_dir/gateway/bridge-client.crt" \

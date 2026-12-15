@@ -190,16 +190,20 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
       registry.register();
       AtomicInteger calls = new AtomicInteger();
       assertThatThrownBy(() -> registry.withLaunchOwners(UUID.randomUUID(), calls::incrementAndGet))
-          .isInstanceOf(IllegalArgumentException.class);
+          .isInstanceOf(WorldRuntimeInstallationRegistry.RegistryUnavailableException.class)
+          .hasMessage("Protected installation owner set is unresolved");
       assertThat(f.count("world_runtime_required_owner_snapshot")).isZero();
       assertThat(calls.get()).isZero();
 
       ObjectNode missing = (ObjectNode) JSON.readTree(artifact());
       ((ObjectNode) missing.get("members").get(0)).putArray("catalogSources");
       source.replace(JSON.writeValueAsBytes(missing));
-      assertThatThrownBy(registry::register).isInstanceOf(IllegalArgumentException.class);
+      assertThatThrownBy(registry::register)
+          .isInstanceOf(WorldRuntimeInstallationRegistry.RegistryUnavailableException.class)
+          .hasMessage("Protected installation evidence is invalid");
       assertThatThrownBy(() -> registry.withLaunchOwners(UUID.randomUUID(), calls::incrementAndGet))
-          .isInstanceOf(IllegalArgumentException.class);
+          .isInstanceOf(WorldRuntimeInstallationRegistry.RegistryUnavailableException.class)
+          .hasMessage("Protected installation evidence is invalid");
       assertThat(f.count("world_runtime_installation_registration")).isEqualTo(1);
       assertThat(f.count("world_runtime_required_owner_snapshot")).isZero();
       assertThat(calls.get()).isZero();
