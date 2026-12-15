@@ -1,5 +1,6 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
+import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.UUID;
@@ -17,6 +18,8 @@ import org.springframework.transaction.support.TransactionTemplate;
  * protected source is unavailable by default; no constructor registers a runtime component.
  */
 public final class WorldRuntimeInstallationRegistry {
+  private static final String STORAGE_UNAVAILABLE =
+      "World installation registry storage is unavailable";
   private final DSLContext dsl;
   private final String schema;
   private final String namespace;
@@ -69,57 +72,59 @@ public final class WorldRuntimeInstallationRegistry {
       held.requireCurrent();
       var artifact = artifact(held);
       Registration committed =
-          write.execute(status -> {
-            // One namespace serializes registration; source authority remains held through
-            // commit.
-            dsl.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended(?,0))",
-                "world-runtime-registry/" + namespace);
-            Record current =
-                dsl.fetchOne(
-                    "SELECT * FROM "
-                        + table("world_runtime_installation_current")
-                        + " WHERE target_namespace=? FOR UPDATE",
-                    namespace);
-            Record old =
-                dsl.fetchOne(
-                    "SELECT * FROM "
-                        + table("world_runtime_installation_registration")
-                        + " WHERE artifact_id=?",
-                    artifact.artifactId());
-            Registration registered;
-            if (old != null) {
-              registered = registration(old);
-              exact(registered.artifact(), artifact);
-              if (current == null || registered.revision() != current.get("revision", Long.class)) {
-                throw new RegistryUnavailableException(
-                    "Historical installation cannot replace the current registration");
-              }
-            } else {
-              Record inserted =
-                  dsl.fetchSingle(
+          registryStorage(() ->
+              write.execute(status -> {
+                // One namespace serializes registration; source authority remains held through
+                // commit.
+                dsl.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(?,0))",
+                    "world-runtime-registry/" + namespace);
+                Record current =
+                    dsl.fetchOne(
+                        "SELECT * FROM "
+                            + table("world_runtime_installation_current")
+                            + " WHERE target_namespace=? FOR UPDATE",
+                        namespace);
+                Record old =
+                    dsl.fetchOne(
+                        "SELECT * FROM "
+                            + table("world_runtime_installation_registration")
+                            + " WHERE artifact_id=?",
+                        artifact.artifactId());
+                Registration registered;
+                if (old != null) {
+                  registered = registration(old);
+                  exact(registered.artifact(), artifact);
+                  if (current == null
+                      || registered.revision() != current.get("revision", Long.class)) {
+                    throw new RegistryUnavailableException(
+                        "Historical installation cannot replace the current registration");
+                  }
+                } else {
+                  Record inserted =
+                      dsl.fetchSingle(
+                          "INSERT INTO "
+                              + table("world_runtime_installation_registration")
+                              + " (artifact_id,installation_id,target_namespace,artifact_bytes,artifact_digest) VALUES (?,?,?,?,?) RETURNING *",
+                          artifact.artifactId(),
+                          artifact.installationId(),
+                          namespace,
+                          artifact.exactBytes(),
+                          artifact.digest());
+                  registered = registration(inserted);
+                  dsl.execute(
                       "INSERT INTO "
-                          + table("world_runtime_installation_registration")
-                          + " (artifact_id,installation_id,target_namespace,artifact_bytes,artifact_digest) VALUES (?,?,?,?,?) RETURNING *",
-                      artifact.artifactId(),
-                      artifact.installationId(),
+                          + table("world_runtime_installation_current")
+                          + " (target_namespace,revision,artifact_digest) VALUES (?,?,?) ON CONFLICT (target_namespace)"
+                          + " DO UPDATE SET revision=EXCLUDED.revision,artifact_digest=EXCLUDED.artifact_digest",
                       namespace,
-                      artifact.exactBytes(),
+                      registered.revision(),
                       artifact.digest());
-              registered = registration(inserted);
-              dsl.execute(
-                  "INSERT INTO "
-                      + table("world_runtime_installation_current")
-                      + " (target_namespace,revision,artifact_digest) VALUES (?,?,?) ON CONFLICT (target_namespace)"
-                      + " DO UPDATE SET revision=EXCLUDED.revision,artifact_digest=EXCLUDED.artifact_digest",
-                  namespace,
-                  registered.revision(),
-                  artifact.digest());
-            }
-            held.requireCurrent();
-            exact(artifact(held), artifact);
-            return registered;
-          });
+                }
+                held.requireCurrent();
+                exact(artifact(held), artifact);
+                return registered;
+              }));
       held.requireCurrent();
       Registration result = current();
       if (committed.revision() != result.revision()) {
@@ -133,7 +138,7 @@ public final class WorldRuntimeInstallationRegistry {
   /** Independent durable readback is provenance, not evidence that the source is currently held. */
   public Registration current() {
     independent();
-    return read.execute(status -> currentInTransaction(false));
+    return registryStorage(() -> read.execute(status -> currentInTransaction(false)));
   }
 
   /**
@@ -188,27 +193,32 @@ public final class WorldRuntimeInstallationRegistry {
         throw new RegistryUnavailableException(
             "Protected installation owner set is unresolved", invalid);
       }
-      write.executeWithoutResult(status -> {
-        var registered = currentInTransaction(true);
-        exact(registered.artifact(), artifact);
-        dsl.execute(
-            "INSERT INTO "
-                + table("world_runtime_required_owner_snapshot")
-                + " (canonical_game_instance_id,target_namespace,registry_revision,artifact_digest,required_owners)"
-                + " VALUES (?,?,?,?,"
-                + schema
-                + ".world_runtime_required_owners(?)) ON CONFLICT (canonical_game_instance_id) DO NOTHING",
-            gameInstanceId,
-            namespace,
-            registered.revision(),
-            artifact.digest(),
-            artifact.exactBytes());
-        requireFrozen(gameInstanceId, registered);
-        held.requireCurrent();
-        exact(artifact(held), artifact);
-      });
-      read.executeWithoutResult(
-          status -> requireFrozen(gameInstanceId, currentInTransaction(false)));
+      registryStorage(() ->
+          write.execute(status -> {
+            var registered = currentInTransaction(true);
+            exact(registered.artifact(), artifact);
+            dsl.execute(
+                "INSERT INTO "
+                    + table("world_runtime_required_owner_snapshot")
+                    + " (canonical_game_instance_id,target_namespace,registry_revision,artifact_digest,required_owners)"
+                    + " VALUES (?,?,?,?,"
+                    + schema
+                    + ".world_runtime_required_owners(?)) ON CONFLICT (canonical_game_instance_id) DO NOTHING",
+                gameInstanceId,
+                namespace,
+                registered.revision(),
+                artifact.digest(),
+                artifact.exactBytes());
+            requireFrozen(gameInstanceId, registered);
+            held.requireCurrent();
+            exact(artifact(held), artifact);
+            return null;
+          }));
+      registryStorage(() ->
+          read.execute(status -> {
+            requireFrozen(gameInstanceId, currentInTransaction(false));
+            return null;
+          }));
       held.requireCurrent();
       exact(artifact(held), artifact);
       T result = launchOwner.get();
@@ -216,6 +226,28 @@ public final class WorldRuntimeInstallationRegistry {
       exact(artifact(held), artifact);
       return result;
     }
+  }
+
+  // Scope conversion to registry SQL; the independently owned launch callback is not wrapped.
+  static <T> T registryStorage(Supplier<T> operation) {
+    try {
+      return operation.get();
+    } catch (org.jooq.exception.DataAccessException
+        | org.springframework.dao.DataAccessException failure) {
+      if (isRegistryConnectionFailure(failure)) {
+        throw new RegistryUnavailableException(STORAGE_UNAVAILABLE, failure);
+      }
+      throw failure;
+    }
+  }
+
+  private static boolean isRegistryConnectionFailure(Throwable failure) {
+    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      if (cause instanceof SQLException sql && sql.getSQLState() != null) {
+        return sql.getSQLState().startsWith("08");
+      }
+    }
+    return failure instanceof org.springframework.dao.DataAccessResourceFailureException;
   }
 
   private void requireFrozen(UUID id, Registration registration) {

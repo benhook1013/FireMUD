@@ -15,6 +15,9 @@ import org.springframework.scheduling.annotation.Scheduled;
 
 /** Cycles bounded World fixture pages, leaving unconfirmed holds intact for the next pass. */
 public final class RunOwnedFixturePendingHoldReconciler {
+  private static final org.slf4j.Logger LOGGER =
+      LoggerFactory.getLogger(RunOwnedFixturePendingHoldReconciler.class);
+
   private final Function<UUID, FixturePendingPage> readPage;
   private final Function<HoldIdentity, GameSessionCanonicalInitialAdmissionOwnerProof> settle;
   private final Consumer<String> countOverdueObservation;
@@ -70,22 +73,34 @@ public final class RunOwnedFixturePendingHoldReconciler {
         } else if (ownerReadFailure.getStatus().getCode() == Status.Code.DEADLINE_EXCEEDED) {
           code = "GS_OWNER_READ_FAILED";
         }
+        logUnconfirmed(hold, ownerReadFailure);
         // Any unconfirmed owner read leaves the durable hold pending.
       } catch (RuntimeException unavailableOrUnconfirmed) {
+        logUnconfirmed(hold, unavailableOrUnconfirmed);
         // Uncertain observations cannot authorize a write; revisit on the next scan.
       } finally {
         if (countOverdueObservation != null && page.overdue().contains(hold.holdId())) {
           countOverdueObservation.accept(code);
-          LoggerFactory.getLogger(RunOwnedFixturePendingHoldReconciler.class)
-              .warn(
-                  "Initial admission bind hold exceeded its diagnostic age holdId={} tenantId={} gameInstanceId={} errorCode={}",
-                  hold.holdId(),
-                  hold.request().canonicalTenantId(),
-                  hold.request().canonicalGameInstanceId(),
-                  code);
+          LOGGER.warn(
+              "Initial admission bind hold exceeded its diagnostic age holdId={} tenantId={} gameInstanceId={} errorCode={}",
+              hold.holdId(),
+              hold.request().canonicalTenantId(),
+              hold.request().canonicalGameInstanceId(),
+              code);
         }
       }
     }
     after = page.nextAfter();
+  }
+
+  private static void logUnconfirmed(HoldIdentity hold, RuntimeException failure) {
+    String failureClass = failure.getClass().getSimpleName();
+    if (failureClass.isEmpty() || failureClass.length() > 80) {
+      failureClass = "RuntimeException";
+    }
+    LOGGER.warn(
+        "Fixture initial admission bind settlement remains unconfirmed holdId={} failureClass={}",
+        hold.holdId(),
+        failureClass);
   }
 }
