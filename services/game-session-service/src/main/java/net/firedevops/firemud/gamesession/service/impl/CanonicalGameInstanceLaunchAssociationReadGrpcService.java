@@ -14,6 +14,7 @@ import net.firedevops.firemud.gamesession.repository.CanonicalGameInstanceLaunch
 import net.firedevops.firemud.gamesession.v1.GameSessionControlPlaneServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.GetCanonicalGameInstanceLaunchAssociationRequest;
 import net.firedevops.firemud.gamesession.v1.GetCanonicalGameInstanceLaunchAssociationResponse;
+import net.firedevops.firemud.gamesession.v1.VerifyPendingWorldLaunchReadResponse;
 import org.jooq.exception.DataAccessException;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.TransientDataAccessException;
@@ -154,6 +155,52 @@ public final class CanonicalGameInstanceLaunchAssociationReadGrpcService
     }
 
     observer.onNext(response);
+    observer.onCompleted();
+  }
+
+  /** Verifies one original current STARTING attempt without returning its data to Game Design. */
+  @Override
+  public void verifyPendingWorldLaunchRead(
+      GetCanonicalGameInstanceLaunchAssociationRequest request,
+      StreamObserver<VerifyPendingWorldLaunchReadResponse> observer) {
+    GrpcPeerIdentity peer = GrpcPeerIdentity.current();
+    if (peer == null
+        || !("spiffe://firemud/ns/" + workloadNamespace + "/sa/game-design-service")
+            .equals(peer.uri())
+        || SessionContext.hasAuthenticatedCallerContext()) {
+      observer.onError(Status.PERMISSION_DENIED.asRuntimeException());
+      return;
+    }
+    final CanonicalGameInstanceLaunchAssociationReadEvidence.Request selector;
+    try {
+      selector = CanonicalGameInstanceLaunchAssociationReadGrpcCodec.fromRequest(request);
+      if (!workloadNamespace.equals(selector.targetNamespace())
+          || selector.originalOperation() == null) {
+        throw new IllegalArgumentException("Exact pending original operation required");
+      }
+    } catch (IllegalArgumentException invalid) {
+      observer.onError(Status.INVALID_ARGUMENT.asRuntimeException());
+      return;
+    }
+    try {
+      var original = repository.readOriginalStartSessionAssociation(selector).orElseThrow();
+      requireExactOriginalSelection(selector, original);
+      if (!"STARTING".equals(original.association().currentGameInstanceStatus().name())) {
+        throw new IllegalStateException("Original launch must be STARTING");
+      }
+    } catch (DataAccessException
+        | TransientDataAccessException
+        | DataAccessResourceFailureException unavailable) {
+      observer.onError(Status.UNAVAILABLE.asRuntimeException());
+      return;
+    } catch (RuntimeException conflicting) {
+      observer.onError(Status.FAILED_PRECONDITION.asRuntimeException());
+      return;
+    }
+    observer.onNext(
+        VerifyPendingWorldLaunchReadResponse.newBuilder()
+            .setReadRequestId(selector.readRequestId().toString())
+            .build());
     observer.onCompleted();
   }
 
