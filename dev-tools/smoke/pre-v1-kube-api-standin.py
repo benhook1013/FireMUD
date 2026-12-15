@@ -245,7 +245,12 @@ class State:
             retained = json.load(handle)
         version = retained["version"]
         data = retained["data"]
-        if retained["identity"] != self.identity() or type(version) is not int or version < 1 or not self.valid_data(data):
+        if (
+            retained["identity"] != self.identity()
+            or type(version) is not int
+            or str(version) != generation[2:].split("_", 1)[0]
+            or not self.valid_data(data)
+        ):
             raise ValueError("Unexpected projected ConfigMap state")
         for key, value in data.items():
             link = os.path.join(self.projection_dir, key)

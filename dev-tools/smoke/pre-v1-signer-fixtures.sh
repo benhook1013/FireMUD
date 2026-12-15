@@ -145,7 +145,8 @@ EXT
     return 1
   fi
   eku_output="$(LC_ALL=C openssl x509 -in "$cert" -noout -ext extendedKeyUsage)" || return 1
-  if ! grep -Eq '(^|,)[[:space:]]*TLS Web Client Authentication[[:space:]]*(,|$)' <<<"$eku_output" \
+  if [[ "$eku_output" != *$'\n'* ]] \
+    || ! [[ "${eku_output#*$'\n'}" =~ ^[[:blank:]]*TLS\ Web\ Client\ Authentication[[:blank:]]*$ ]] \
     || ! openssl verify -purpose sslclient -trusted "$ca" "$cert" >/dev/null; then
     echo "WebSocket fixture leaf is not a valid client certificate for the run CA." >&2
     return 1
