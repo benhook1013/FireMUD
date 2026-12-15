@@ -3,6 +3,7 @@ import os
 import re
 import subprocess
 import tempfile
+import unicodedata
 import unittest
 from itertools import pairwise
 from pathlib import Path
@@ -26,6 +27,32 @@ EXPECTED_KEYS = {
     },
     "gamesession_coord_app": {"~session:game:initial-context:v1:*"},
 }
+
+
+def validate_raw_coordination_user_info(authority):
+    user_info, separator, _ = authority.rpartition("@")
+    if not separator:
+        raise ValueError("A named fixture authority needs user info")
+    # java.net.URI allows RFC 2396 user-info characters, percent escapes,
+    # and non-ASCII characters other than spaces and ISO controls.
+    encoded = re.sub(r"%[0-9A-Fa-f]{2}", "", user_info)
+    for char in encoded:
+        if ord(char) < 128:
+            valid = re.fullmatch(r"[A-Za-z0-9_.!~*'();:&=+$,\-]", char)
+        else:
+            valid = unicodedata.category(char) not in ("Cc", "Zs", "Zl", "Zp")
+        if not valid:
+            raise ValueError("Invalid raw fixture URI user info")
+
+
+def decode_coordination_password(encoded_password):
+    if encoded_password is None:
+        return None
+    decoded = unquote(encoded_password, errors="strict")
+    # Match Character.isISOControl in both LOGIN configuration validators.
+    if any(ord(char) <= 0x1F or 0x7F <= ord(char) <= 0x9F for char in decoded):
+        raise ValueError("Decoded fixture password must not contain control characters")
+    return decoded
 
 
 def isolated_compose_config(fixture, environ):
@@ -61,6 +88,21 @@ class PreV1NamedCoordinationAclRenderTest(unittest.TestCase):
     This does not establish effective Redis access policy; it neither checks the
     implicit default principal nor verifies any replica connection or credentials.
     """
+
+    def test_decoded_coordination_password_matches_login_control_character_rule(self):
+        self.assertEqual("fixture space%", decode_coordination_password("fixture%20space%25"))
+        self.assertIsNone(decode_coordination_password(None))
+        for control in ("%09", "%7F", "%C2%85"):
+            with self.subTest(control=control), self.assertRaisesRegex(ValueError, "control characters"):
+                decode_coordination_password("fixture" + control)
+
+    def test_raw_coordination_user_info_matches_java_uri_grammar(self):
+        encoded = "fixture%7Cpunctuation+allowed"
+        allowed = urlsplit("redis://fixture:" + encoded + "@redis-coord:6379/0")
+        validate_raw_coordination_user_info(allowed.netloc)
+        self.assertEqual("fixture|punctuation+allowed", decode_coordination_password(allowed.password))
+        with self.assertRaisesRegex(ValueError, "Invalid raw fixture URI user info"):
+            validate_raw_coordination_user_info("fixture:fixture|punctuation@redis-coord:6379")
 
     def test_isolated_config_exposes_only_compose_executable(self):
         for explicit in (False, True):
@@ -135,6 +177,13 @@ class PreV1NamedCoordinationAclRenderTest(unittest.TestCase):
             )
         self.assertEqual(0, rendered.returncode, "Compose failed to render inert fixture")
         services = json.loads(rendered.stdout)["services"]
+        signer_gid = "FIREMUD_PRE_V1_SIGNER_READER_GID"
+        account_reader_gid = services["account-service"]["environment"][signer_gid]
+        self.assertRegex(account_reader_gid, r"^[1-9][0-9]{0,8}$")
+        self.assertEqual(
+            account_reader_gid, services["pre-v1-jwt-materializer"]["environment"][signer_gid],
+            "The synthetic Account and signer materializer must share their reader group",
+        )
         command = services["redis-coord"]["command"]
         boundaries = [i for i, arg in enumerate(command) if arg == "--user"]
         self.assertEqual(2, len(boundaries))
@@ -182,10 +231,13 @@ class PreV1NamedCoordinationAclRenderTest(unittest.TestCase):
                     re.search(r"%(?![0-9A-Fa-f]{2})", uri.netloc),
                     f"{variable} must percent-encode literal percent signs in its authority",
                 )
+                validate_raw_coordination_user_info(uri.netloc)
                 matches = (uri.scheme, uri.port, uri.username, uri.hostname, uri.path) == (
                     "redis", 6379, principal, "redis-coord", "/0",
                 )
-                password_matches = uri.password is not None and unquote(uri.password, errors="strict") == password_rules[principal]
+                password_matches = (
+                    decode_coordination_password(uri.password) == password_rules[principal]
+                )
             except ValueError:
                 matches = False
                 password_matches = False
