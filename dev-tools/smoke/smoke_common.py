@@ -414,6 +414,12 @@ def authenticated_telnet_login_steps(username, password, world, login_expect):
     ]
 
 
+def require_unopened_worlds_response(responses):
+    """An ordinary backend can browse an empty catalog before the fixture opens."""
+    if [response.strip() for response in responses] != ["OK WORLDS"]:
+        raise ProbeOperationalFailure("Expected an empty world catalog before fixture first OPEN")
+
+
 def held_login_steps(username, password, world):
     """Prove discovery and authenticated LOGIN while legacy backend PLAY is held."""
     return [

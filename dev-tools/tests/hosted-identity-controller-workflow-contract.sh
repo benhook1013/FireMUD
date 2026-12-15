@@ -356,7 +356,7 @@ assert run_smoke_step["id"] == "runtime-smoke"
 assert run_smoke_step["continue-on-error"] is True
 assert run_smoke_step["env"]["FIREMUD_SMOKE_ADMISSION_QUALIFICATION"] == "held"
 assert run_smoke_step["env"]["FIREMUD_SMOKE_HELD_PLAY_PHASE"] == (
-    "${{ github.event_name == 'pull_request' && 'login' || '' }}"
+    "${{ github.event_name == 'pull_request' && 'before-first-open' || '' }}"
 )
 smoke_gate = "${{ needs.image-meta.outputs.runtime_smoke_required == 'true' }}"
 assert setup_smoke_python_step["if"] == smoke_gate

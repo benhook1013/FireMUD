@@ -1761,7 +1761,7 @@ jobs:
         env:
           # Restore positive baseline with the Gateway gameplay admission qualification.
           FIREMUD_SMOKE_ADMISSION_QUALIFICATION: held
-          FIREMUD_SMOKE_HELD_PLAY_PHASE: ${{ github.event_name == 'pull_request' && 'login' || '' }}
+          FIREMUD_SMOKE_HELD_PLAY_PHASE: ${{ github.event_name == 'pull_request' && 'before-first-open' || '' }}
           SMOKE_MINIO_SERVER_IMAGE_ID: >-
             ${{ steps.minio-source.outputs.server_image_id }}
           SMOKE_MINIO_CLIENT_IMAGE_ID: >-

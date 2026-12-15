@@ -2052,6 +2052,15 @@ for initial, drained in (
     else:
         raise AssertionError("Mixed successful PLAY and denial incorrectly passed the proof")
 
+smoke_common.require_unopened_worlds_response(["OK WORLDS\r\n"])
+for unexpected in ([], ["OK WORLDS\nDemo World (demo)"], ["OK WORLDS", "OK LOGIN"]):
+    try:
+        smoke_common.require_unopened_worlds_response(unexpected)
+    except smoke_common.ProbeOperationalFailure:
+        pass
+    else:
+        raise AssertionError(f"Expected the first-OPEN guard to reject {unexpected!r}")
+
 held_steps = smoke_common.held_login_steps("demo@example.com", "swordfish", "demo")
 held_worlds = "OK WORLDS\nDemo World (demo)"
 held_login = "OK LOGIN account=demo"
@@ -2230,8 +2239,10 @@ for script in \
     grep -Fq 'steps = login_play_look_steps(' "$script" ||
       { echo "$script baseline must require successful Telnet PLAY and LOOK" >&2; exit 1; }
   else
-    grep -Fq 'discovery_selector=world' "$script" ||
+    grep -Fq 'discovery_selector=None if before_first_open else world' "$script" ||
       { echo "$script must gate LOGIN on the configured WORLDS selector" >&2; exit 1; }
+    grep -Fq 'require_unopened_worlds_response(responses)' "$script" ||
+      { echo "$script must require the empty catalog before first OPEN" >&2; exit 1; }
   fi
   assert_command_rejects \
     "SMOKE_MUTATION_EXTENSION must be boolean" \
@@ -2352,7 +2363,7 @@ for script in "$ROOT_DIR/dev-tools/verify-fresh-bootstrap.sh" "$ROOT_DIR/dev-too
 done
 phase_wrapper="$ROOT_DIR/dev-tools/verify-smoke-images.sh"
 assert_command_rejects \
-  "FIREMUD_SMOKE_HELD_PLAY_PHASE must be login or unset" \
+  "FIREMUD_SMOKE_HELD_PLAY_PHASE must be before-first-open, login, or unset" \
   env FIREMUD_SMOKE_HELD_PLAY_PHASE=unknown bash "$phase_wrapper"
 for mode in baseline held; do
   assert_command_rejects \
