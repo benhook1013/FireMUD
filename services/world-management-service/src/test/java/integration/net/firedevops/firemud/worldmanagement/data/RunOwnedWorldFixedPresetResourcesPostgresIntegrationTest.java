@@ -847,6 +847,47 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
   }
 
   @Test
+  void fixtureActivationCommitsExactReceiptUnderOwnerSavepoint() {
+    var evidence = controlledEvidence();
+    var service = nativeService(evidence);
+    prepareWithInstallation(service, evidence);
+    var repository = associationRepository();
+    var association =
+        repository.readRunOwnedFixtureAssociation(
+            evidence, RunOwnedWorldFixtureEvidenceTestFixtures.request(evidence));
+    var savepoint = new TransactionTemplate(transactionManager);
+    savepoint.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
+    savepoint.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+
+    var activated =
+        ownerTransaction(evidence)
+            .execute(status -> {
+              var result =
+                  savepoint.execute(nestedStatus ->
+                      repository.activateRunOwnedFixtureInOwnerTransaction(association, 1L, 0L));
+              var stamp =
+                  dsl.fetchSingle(
+                      "SELECT activation_inserted_full_xid::text, pg_current_xact_id()::text "
+                          + "FROM world_run_owned_fixture_activation WHERE world_instance_id = ?",
+                      association.worldInstanceId());
+              assertThat(stamp.get(0, String.class)).isEqualTo(stamp.get(1, String.class));
+              return result;
+            });
+
+    assertThat(activated).isTrue();
+    var state =
+        dsl.fetchSingle(
+            "SELECT w.status, w.lifecycle_epoch, w.row_version, a.result_lifecycle_epoch, "
+                + "a.result_row_version FROM world_instance w "
+                + "JOIN world_run_owned_fixture_activation a ON a.world_instance_id = w.id "
+                + "WHERE w.id = ?",
+            association.worldInstanceId());
+    assertThat(state.get(0, String.class)).isEqualTo("ACTIVE");
+    assertThat(state.get(1, Long.class)).isEqualTo(2L).isEqualTo(state.get(3, Long.class));
+    assertThat(state.get(2, Long.class)).isEqualTo(1L).isEqualTo(state.get(4, Long.class));
+  }
+
+  @Test
   void fixtureActivationMovesOriginalPreparingEpochToActiveOnceAndReplaysExactly()
       throws Exception {
     var evidence = controlledEvidence();

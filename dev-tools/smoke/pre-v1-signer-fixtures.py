@@ -355,7 +355,8 @@ def validate_receiver_topology(inventory, validator_ip):
 
 def compose_receiver_ipv4(value):
     if not isinstance(value, str):
-        raise ValueError("Compose receiver IP must be a canonical IPv4 host address")
+        # Malformed inventory values use the same input-error contract as invalid IP strings.
+        raise ValueError("Compose receiver IP must be a canonical IPv4 host address")  # noqa: TRY004
     address = ipaddress.IPv4Address(value)
     if str(address) != value or address.is_unspecified or value == "255.255.255.255":
         raise ValueError("Compose receiver IP must be a canonical IPv4 host address")
