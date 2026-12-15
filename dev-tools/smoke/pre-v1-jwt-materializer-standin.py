@@ -676,6 +676,7 @@ def run_materializer(args, secret, pb, pb_grpc, grpc):
     enrolled = False
     while True:
         try:
+            secret.refresh_health(PROMOTED_MARKER)
             if secret.state.get("report_held"):
                 time.sleep(args.interval)
                 continue

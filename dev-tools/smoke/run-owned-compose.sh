@@ -870,6 +870,27 @@ stop_run_owned_compose_project() {
   fi
 }
 
+# Fresh bootstrap calls this after its existing Compose down -v and before any
+# new start. A retained host receipt is not evidence for newly seeded volumes.
+discard_run_owned_receipt_after_fresh_reset() {
+  _firemud_smoke_require_claim || return 1
+  _firemud_smoke_prepare_authored_world_source_receipt_directory reuse-only || return 1
+  local receipt="$FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH/source-receipt.json"
+  if [[ -L "$receipt" || ( -e "$receipt" && ! -f "$receipt" ) ]]; then
+    _firemud_smoke_fail "expected a regular retained authored-world source receipt."
+    return 1
+  fi
+  [[ -e "$receipt" ]] || return 0
+
+  local status=0
+  _firemud_smoke_resource_status "$FIREMUD_SMOKE_EXPECTED_PROJECT" || status=$?
+  if ((status != 1)); then
+    _firemud_smoke_fail "could not prove the claimed project is empty after fresh reset."
+    return 1
+  fi
+  unlink -- "$receipt"
+}
+
 reset_run_owned_fixture_for_next_transport() {
   if [[ "${FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED:-false}" != true ]]; then
     _firemud_smoke_fail "transport reset requires the verified initial-admission fixture."

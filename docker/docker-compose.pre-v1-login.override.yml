@@ -133,6 +133,9 @@ services:
         bind:
           create_host_path: false
       - pre-v1-jwt-secret:/secret
+    # The promotion health marker belongs to this container start, not its writable layer.
+    tmpfs:
+      - /tmp
     depends_on:
       account-service:
         condition: service_healthy
