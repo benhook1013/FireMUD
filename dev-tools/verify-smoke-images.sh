@@ -56,6 +56,37 @@ case "$SMOKE_MUTATION_EXTENSION" in
     ;;
 esac
 
+FIREMUD_SMOKE_ADMISSION_QUALIFICATION="${FIREMUD_SMOKE_ADMISSION_QUALIFICATION:-baseline}"
+case "$FIREMUD_SMOKE_ADMISSION_QUALIFICATION" in
+  baseline|held)
+    export FIREMUD_SMOKE_ADMISSION_QUALIFICATION
+    ;;
+  *)
+    echo "FIREMUD_SMOKE_ADMISSION_QUALIFICATION must be baseline or held; refusing to run." >&2
+    exit 1
+    ;;
+esac
+
+# Milestones qualify the current PR's run-owned image fixture only.
+FIREMUD_SMOKE_HELD_PLAY_PHASE="${FIREMUD_SMOKE_HELD_PLAY_PHASE:-}"
+case "$FIREMUD_SMOKE_HELD_PLAY_PHASE" in
+  "")
+    ;;
+  login)
+    if [[ "$FIREMUD_SMOKE_ADMISSION_QUALIFICATION" != held ||
+          "${GITHUB_ACTIONS:-}" != true || "${GITHUB_EVENT_NAME:-}" != pull_request ||
+          "${SMOKE_IMAGE_LOCAL_ONLY:-}" != true || -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
+      echo "FIREMUD_SMOKE_HELD_PLAY_PHASE requires the current PR's held local-image smoke fixture." >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "FIREMUD_SMOKE_HELD_PLAY_PHASE must be login or unset." >&2
+    exit 1
+    ;;
+esac
+export FIREMUD_SMOKE_HELD_PLAY_PHASE
+
 initialize_run_owned_compose_proof "$@"
 
 if [[ -z "${SMOKE_IMAGE_TAG:-}" ]]; then
@@ -103,17 +134,6 @@ case "$SMOKE_MINIO_LOCAL_ONLY" in
     exit 1
     ;;
   esac
-
-FIREMUD_SMOKE_ADMISSION_QUALIFICATION="${FIREMUD_SMOKE_ADMISSION_QUALIFICATION:-baseline}"
-case "$FIREMUD_SMOKE_ADMISSION_QUALIFICATION" in
-  baseline|held)
-    export FIREMUD_SMOKE_ADMISSION_QUALIFICATION
-    ;;
-  *)
-    echo "FIREMUD_SMOKE_ADMISSION_QUALIFICATION must be baseline or held; refusing to run." >&2
-    exit 1
-    ;;
-esac
 
 # The proof's mTLS profile must be last so it supersedes the ordinary local
 # plaintext override and all image/MinIO-specific overlays.
@@ -396,7 +416,11 @@ case "$FIREMUD_SMOKE_ADMISSION_QUALIFICATION" in
     echo "Smoke admission qualification: baseline (both transports must complete LOGIN -> PLAY -> LOOK)."
     ;;
   held)
-    echo "Smoke admission qualification: held (direct backend LOGIN -> PLAY -> LOOK plus Gateway/Telnet fail-closed proof)."
+    if [[ -n "$FIREMUD_SMOKE_HELD_PLAY_PHASE" ]]; then
+      echo "Smoke admission qualification: held PLAY phase $FIREMUD_SMOKE_HELD_PLAY_PHASE plus Gateway/Telnet fail-closed proof."
+    else
+      echo "Smoke admission qualification: held (direct backend LOGIN -> PLAY -> LOOK plus Gateway/Telnet fail-closed proof)."
+    fi
     ;;
 esac
 
@@ -417,12 +441,12 @@ if [[ "$FIREMUD_SMOKE_ADMISSION_QUALIFICATION" == "baseline" ]]; then
   bash "$TCP_SMOKE_SCRIPT"
 else
   run_held_admission_qualification "${COMPOSE_FILES[@]}"
-  # This is the existing isolated backend positive proof. Public successful
-  # admission remains a separate runtime obligation.
-  # Keep the real failure. Only classify after the held-admission proof above.
+  # The direct backend probe keeps a strict command plan for the selected phase.
+  # The legacy diagnostic applies only to the original positive probe.
   ws_status=0
-  bash "$WS_SMOKE_SCRIPT" || ws_status=$?
-  if [[ "$ws_status" -eq 86 ]]; then
+  FIREMUD_SMOKE_LOCK_FD="$FIREMUD_SMOKE_LOCK_FD" \
+    FIREMUD_SMOKE_LOCK_PROJECT_KEY="$FIREMUD_SMOKE_LOCK_PROJECT_KEY" bash "$WS_SMOKE_SCRIPT" || ws_status=$?
+  if [[ -z "$FIREMUD_SMOKE_HELD_PLAY_PHASE" && "$ws_status" -eq 86 ]]; then
     if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
       echo "known_play_failure=direct-backend-play-entitlement-unavailable-after-login" >> "$GITHUB_OUTPUT"
     fi
@@ -431,4 +455,10 @@ else
     exit "$ws_status"
   fi
   echo "Held-admission smoke qualification passed; public successful admission remains unproved."
+  if [[ -n "$FIREMUD_SMOKE_HELD_PLAY_PHASE" && -n "${GITHUB_OUTPUT:-}" ]]; then
+    echo "held_play_phase=$FIREMUD_SMOKE_HELD_PLAY_PHASE" >> "$GITHUB_OUTPUT"
+  fi
+  if [[ -n "$FIREMUD_SMOKE_HELD_PLAY_PHASE" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+    echo "Held PLAY phase \`$FIREMUD_SMOKE_HELD_PLAY_PHASE\` passed. Backend gameplay admission and LOOK remain unqualified." >> "$GITHUB_STEP_SUMMARY"
+  fi
 fi
