@@ -2344,6 +2344,19 @@ if [[ -z "$restart_traps_line" || -z "$restart_guard_line" || -z "$restart_claim
   echo "restart-state must arm config-only teardown after ownership and before fixture checks" >&2
   exit 1
 fi
+retained_checks=(
+  'bash "$ENSURE_CERTS_SCRIPT" --compose-mtls "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" reuse-only'
+  'ensure_run_owned_initial_admission_capability "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" reuse-only'
+  'reuse_pre_v1_signer_fixtures "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT"'
+  'configure_run_owned_websocket_client "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" reuse-only'
+)
+for retained_check in "${retained_checks[@]}"; do
+  retained_check_line="$(grep -nFx "$retained_check" "$restart_script" | cut -d: -f1)"
+  if [[ ! "$retained_check_line" =~ ^[0-9]+$ ]] || ((restart_claimed_line >= retained_check_line)); then
+    echo "restart-state must record ownership before retained validation: $retained_check" >&2
+    exit 1
+  fi
+done
 restart_compose_line="$(grep -n '^[[:space:]]*docker compose' "$restart_script" | head -1 | cut -d: -f1)"
 if [[ -z "$restart_helper_source_line" || -z "$restart_guard_line" || -z "$restart_compose_line" \
   || "$restart_helper_source_line" -ge "$restart_guard_line" \
@@ -2485,18 +2498,28 @@ case "$command_name" in
       printf '%s\n' "$2" >"$state_dir/compose-down-project"
     fi
     saw_down=false
+    remove_volumes=false
     for argument in "$@"; do
-      [[ "$argument" != down ]] || saw_down=true
+      if [[ "$saw_down" == true ]]; then
+        case "$argument" in -v|--volumes) remove_volumes=true ;; esac
+      elif [[ "$argument" == down ]]; then
+        saw_down=true
+      fi
     done
     [[ "$saw_down" == true ]] || exit 99
     if [[ "${FAKE_DOCKER_REQUIRE_PRE_V1_CONFIG:-false}" == true ]]; then
       [[ "${FIREMUD_PRE_V1_SIGNER_FIXTURES:-}" == /tmp/firemud-pre-v1-config-only &&
          "${FIREMUD_PRE_V1_NAMESPACE_UID:-}" == config-only &&
          "${FIREMUD_PRE_V1_CLUSTER_UID:-}" == config-only &&
-         "${FIREMUD_PRE_V1_CONFIG_MAP_UID:-}" == config-only ]] || exit 98
+         "${FIREMUD_PRE_V1_CONFIG_MAP_UID:-}" == config-only &&
+         "${FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT:-}" == /tmp/firemud-compose-grpc-mtls-config-only &&
+         "${FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH:-}" == /tmp/firemud-compose-authored-world-source-config-only ]] || exit 98
     fi
     : >"$state_dir/compose-down"
-    rm -f "$state_dir/containers" "$state_dir/networks" "$state_dir/volumes"
+    rm -f "$state_dir/containers" "$state_dir/networks"
+    if [[ "$remove_volumes" == true ]]; then
+      rm -f "$state_dir/volumes"
+    fi
     ;;
   *)
     echo "unsupported fake docker command: $command_name" >&2
@@ -2779,6 +2802,7 @@ run_owned_helper stop_run_owned_compose_project -f docker-compose.yml
 # The transport reset retains the original claim and removes only its generated receipt.
 run_owned_helper claim_run_owned_compose_project
 printf 'game-session|%s|game-session-service|running|\n' "$COMPOSE_PROJECT_NAME" >"$FAKE_DOCKER_STATE/containers"
+printf 'transport-cache|%s\n' "$COMPOSE_PROJECT_NAME" >"$FAKE_DOCKER_STATE/volumes"
 receipt_dir="${marker_path%.marker}.authored-world-source"
 mkdir -m 777 "$receipt_dir"
 chmod 777 "$receipt_dir"
@@ -2791,7 +2815,7 @@ reset_command=(
   reset_run_owned_fixture_for_next_transport -f docker-compose.yml
 )
 assert_command_rejects "authenticated project name" "${reset_command[@]}" --project-name=other
-[[ -e "$FAKE_DOCKER_STATE/containers" && -e "$receipt_dir/source-receipt.json" ]]
+[[ -e "$FAKE_DOCKER_STATE/containers" && -s "$FAKE_DOCKER_STATE/volumes" && -e "$receipt_dir/source-receipt.json" ]]
 rm -f "$FAKE_DOCKER_STATE/compose-down" "$FAKE_DOCKER_STATE/compose-down-project"
 assert_command_rejects "could not prove the claimed project is empty" \
   env FAKE_DOCKER_FAIL_INSPECTION_AFTER_DOWN=true "${reset_command[@]}"
@@ -2803,9 +2827,11 @@ assert_command_rejects "ownership marker does not match" \
   "${reset_command[@]}"
 [[ -e "$marker_path" && -e "$receipt_dir/source-receipt.json" ]]
 rm -f "$FAKE_DOCKER_STATE/compose-down"
+# Seed only a named volume for the successful reset; it must trigger down -v.
+printf 'transport-cache|%s\n' "$COMPOSE_PROJECT_NAME" >"$FAKE_DOCKER_STATE/volumes"
 "${reset_command[@]}"
 [[ -e "$marker_path" && ! -e "$receipt_dir/source-receipt.json" && -e "$receipt_dir/other-file" ]]
-[[ ! -e "$FAKE_DOCKER_STATE/compose-down" ]]
+[[ -e "$FAKE_DOCKER_STATE/compose-down" && ! -e "$FAKE_DOCKER_STATE/volumes" ]]
 run_owned_helper release_run_owned_compose_project
 
 echo "smoke script boundary contract checks passed"

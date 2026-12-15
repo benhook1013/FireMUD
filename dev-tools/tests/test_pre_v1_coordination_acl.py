@@ -164,8 +164,13 @@ class PreV1NamedCoordinationAclRenderTest(unittest.TestCase):
                 "gamesession_coord_app",
             ),
         ):
+            raw_uri = services[service]["environment"][variable]
+            self.assertTrue(
+                "?" not in raw_uri and "#" not in raw_uri,
+                f"{variable} must not have a query or fragment",
+            )
             try:
-                uri = urlsplit(services[service]["environment"][variable])
+                uri = urlsplit(raw_uri)
                 matches = (uri.scheme, uri.port, uri.username, uri.hostname, uri.path) == (
                     "redis", 6379, principal, "redis-coord", "/0",
                 )

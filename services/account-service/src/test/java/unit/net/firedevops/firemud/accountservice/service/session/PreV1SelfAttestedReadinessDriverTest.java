@@ -95,37 +95,38 @@ class PreV1SelfAttestedReadinessDriverTest {
   }
 
   @Test
-  void partiallyIssuedPlanReusesTheSameResidentClaim() {
+  void driverDoesNotRedeliverAfterIssuerReportsTerminalPlan() {
     var f = new RetryFixture();
     var planned = mock(ProbeEntry.class);
-    var issued = mock(ProbeEntry.class);
     var other = mock(ProbeEntry.class);
-    var otherIssued = mock(ProbeEntry.class);
-    when(otherIssued.state()).thenReturn(ProbeState.ISSUED);
+    var aborted = mock(ProbeEntry.class);
     when(planned.state()).thenReturn(ProbeState.PLANNED);
     when(other.state()).thenReturn(ProbeState.PLANNED);
-    when(issued.state()).thenReturn(ProbeState.ISSUED);
+    when(aborted.state()).thenReturn(ProbeState.ABORTED);
+    when(aborted.verificationReceipt()).thenReturn(Optional.empty());
     var initial = f.plan(List.of(planned, other));
-    var partial = f.plan(List.of(issued, other));
-    when(f.probes.readCurrentPlan(f.binding, f.trust, f.operation)).thenReturn(initial, partial);
+    var terminal = f.plan(List.of(aborted, aborted));
+    // The issuer owns the durable cleanup; this mock proves only how the driver
+    // handles the terminal plan it reads on the next pass.
+    when(f.probes.readCurrentPlan(f.binding, f.trust, f.operation)).thenReturn(initial, terminal);
     var claim = mock(DeliveryClaim.class);
     when(claim.rotationOperationId()).thenReturn(f.operation);
     when(f.repository.claimSingleDelivery(
             eq(f.binding), eq(f.trust), same(initial), same(f.readiness), any(), eq(f.now)))
         .thenReturn(claim);
     when(f.probes.issueCurrentPlan(eq(f.binding), eq(f.trust), eq(f.operation), same(claim), any()))
-        .thenThrow(new IllegalStateException("interrupted after the first issuance"))
-        .thenReturn(List.of(issued, otherIssued));
+        .thenThrow(new IllegalStateException("issuer quarantined delivery"));
 
     assertThat(f.driver.driveOnce()).isFalse();
-    assertThat(f.driver.driveOnce()).isTrue();
+    assertThat(f.driver.driveOnce()).isFalse();
 
     verify(f.repository)
         .claimSingleDelivery(
             eq(f.binding), eq(f.trust), same(initial), same(f.readiness), any(), eq(f.now));
     verifyNoMoreInteractions(f.repository);
-    verify(f.probes, times(2))
-        .issueCurrentPlan(eq(f.binding), eq(f.trust), eq(f.operation), same(claim), any());
+    verify(f.probes, times(2)).readCurrentPlan(f.binding, f.trust, f.operation);
+    verify(f.probes).issueCurrentPlan(eq(f.binding), eq(f.trust), eq(f.operation), same(claim), any());
+    verifyNoMoreInteractions(f.probes);
   }
 
   @Test

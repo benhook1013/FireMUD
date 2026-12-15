@@ -53,6 +53,23 @@ class FixtureWebSocketTransportTest(unittest.TestCase):
                 capture_output=True,
                 timeout=20,
             )
+            serving = cert_root / "workloads" / "game-session-service"
+            subprocess.run(
+                [
+                    "bash",
+                    str(ROOT / "dev-tools" / "certs" / "generate-dev-certs.sh"),
+                    "--workload",
+                    str(authority / "ca.crt"),
+                    str(authority / "ca.key"),
+                    str(serving / "client.crt"),
+                    str(serving / "client.key"),
+                    "dev",
+                    "game-session-service",
+                ],
+                check=True,
+                capture_output=True,
+                timeout=20,
+            )
             env = {
                 **os.environ,
                 "FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED": str(claim),
@@ -100,6 +117,7 @@ class FixtureWebSocketTransportTest(unittest.TestCase):
             missing = configure("reuse-only")
             self.assertNotEqual(0, missing.returncode)
             self.assertEqual(b"", missing.stdout)
+            self.assertIn(b"Restart requires the matching retained WebSocket fixture client.", missing.stderr)
             self.assertFalse((cert_root / "websocket-client").exists())
             created = configure("create-or-verify")
             self.assertEqual(0, created.returncode, created.stderr)
