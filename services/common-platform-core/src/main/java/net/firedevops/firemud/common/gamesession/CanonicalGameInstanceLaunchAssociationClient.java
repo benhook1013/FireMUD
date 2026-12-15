@@ -78,6 +78,30 @@ public final class CanonicalGameInstanceLaunchAssociationClient
     }
   }
 
+  /** Verifies one pending original World operation; the verifier returns no launch data. */
+  public void verifyPendingWorldLaunchRead(Request request) {
+    Objects.requireNonNull(request);
+    if (!workloadNamespace.equals(request.targetNamespace())
+        || request.originalOperation() == null) {
+      throw new IllegalArgumentException("Exact original pending World operation required");
+    }
+    if (org.springframework.transaction.support.TransactionSynchronizationManager
+            .isActualTransactionActive()
+        || org.springframework.transaction.support.TransactionSynchronizationManager
+            .isSynchronizationActive()) {
+      throw new IllegalStateException("Game Session verification requires no ambient transaction");
+    }
+    var response =
+        requireStub()
+            .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+            .verifyPendingWorldLaunchRead(
+                CanonicalGameInstanceLaunchAssociationReadGrpcCodec.toRequest(request));
+    if (!request.readRequestId().toString().equals(response.getReadRequestId())
+        || !response.getUnknownFields().asMap().isEmpty()) {
+      throw new IllegalStateException("Game Session verification did not match its exact request");
+    }
+  }
+
   /**
    * Exact fixed-capability allocation read; caller supplies the independently verified run leaf.
    */
