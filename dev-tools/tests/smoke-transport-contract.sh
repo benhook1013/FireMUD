@@ -2085,6 +2085,8 @@ for reply in (
 
 for responses, expected_commands in (
     ([held_worlds, "ERROR LOGIN_FAILED", held_play], ["WORLDS", "LOGIN"]),
+    ([held_worlds, "OK LOGIN_PENDING", held_play], ["WORLDS", "LOGIN"]),
+    ([held_worlds, "INFO Waiting for OK LOGIN", held_play], ["WORLDS", "LOGIN"]),
     ([held_worlds, held_login, "ERROR ADMISSION_UNAVAILABLE"], ["WORLDS", "LOGIN", "PLAY"]),
     ([held_worlds, held_login, held_play + "_OTHER"], ["WORLDS", "LOGIN", "PLAY"]),
     ([held_worlds, held_login, held_play + " unexpected detail"], ["WORLDS", "LOGIN", "PLAY"]),
