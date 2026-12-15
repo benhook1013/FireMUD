@@ -292,24 +292,28 @@ public class GameInstanceServiceImpl implements GameInstanceService {
 
     validateStartDependencies();
 
-    WorldInstanceLifecycleSnapshot prepared =
-        prepareRunOwnedWorldInstance(reserved, resolvedLaunchDescriptor, request);
-    if (prepared.getStatus()
-        == WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_PREPARING) {
-      reserved =
-          inTransaction(
-              () ->
-                  recordRunOwnedPreparingEpoch(
-                      request,
-                      requestDigest,
-                      resolvedLaunchDescriptor,
-                      gameInstanceId,
-                      prepared.getLifecycleEpoch()),
-              "record run-owned preparing epoch");
-    } else {
-      reserved =
-          reloadRunOwnedInitialLaunch(
-              request, requestDigest, resolvedLaunchDescriptor, gameInstanceId);
+    // A retained preparation epoch comes from this exact launch's committed World preparation.
+    // Resume through the existing lifecycle read and activation fence instead of preparing again.
+    if (reserved.getRunOwnedStartPreparingEpoch() == null) {
+      WorldInstanceLifecycleSnapshot prepared =
+          prepareRunOwnedWorldInstance(reserved, resolvedLaunchDescriptor, request);
+      if (prepared.getStatus()
+          == WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_PREPARING) {
+        reserved =
+            inTransaction(
+                () ->
+                    recordRunOwnedPreparingEpoch(
+                        request,
+                        requestDigest,
+                        resolvedLaunchDescriptor,
+                        gameInstanceId,
+                        prepared.getLifecycleEpoch()),
+                "record run-owned preparing epoch");
+      } else {
+        reserved =
+            reloadRunOwnedInitialLaunch(
+                request, requestDigest, resolvedLaunchDescriptor, gameInstanceId);
+      }
     }
 
     WorldInstanceLifecycleSnapshot current =
