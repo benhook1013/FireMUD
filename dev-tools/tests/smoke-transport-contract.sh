@@ -93,23 +93,29 @@ for label, command, response, prior, expected_type in [
 held_branch_source = (root / "dev-tools/verify-smoke-images.sh").read_text().split(
     '  run_held_admission_qualification "${COMPOSE_FILES[@]}"', 1
 )[1]
-held_branch, closing_marker, trailing = held_branch_source.rpartition("\nfi\n")
-assert closing_marker and not trailing.strip(), "Held smoke branch closing marker changed"
-assert held_branch.strip() and "WS_SMOKE_SCRIPT" in held_branch
+assert "WS_SMOKE_SCRIPT" in held_branch_source
 with tempfile.TemporaryDirectory() as directory:
     probe = Path(directory) / "probe.sh"
     output = Path(directory) / "output"
-    for qualification_status, probe_status in [(0, 86), (1, 86), (0, 1), (0, 0)]:
+    for phase, qualification_status, probe_status, expected_output in [
+        ("", 0, 86, "known_play_failure=direct-backend-play-entitlement-unavailable-after-login\n"),
+        ("", 1, 86, ""),
+        ("", 0, 1, ""),
+        ("", 0, 0, "preview_artifact_qualified=true\n"),
+        ("login", 0, 0, "held_play_phase=login\n"),
+        ("login", 0, 86, ""),
+    ]:
         probe.write_text(f"exit {probe_status}\n")
         output.write_text("")
         code = (
             f"WS_SMOKE_SCRIPT={probe}; GITHUB_OUTPUT={output}; "
+            f"FIREMUD_SMOKE_HELD_PLAY_PHASE={phase}; "
             f"run_held_admission_qualification() {{ return {qualification_status}; }}; "
-            'run_held_admission_qualification;\n' + held_branch
+            'if false; then :; else\nrun_held_admission_qualification;\n' + held_branch_source
         )
         result = subprocess.run(["bash", "-e", "-c", code], capture_output=True, text=True, check=False)
         assert result.returncode == (qualification_status or probe_status), result
-        assert bool(output.read_text()) == (qualification_status == 0 and probe_status == 86)
+        assert output.read_text() == expected_output, result
 
 
 assert held_admission.format_success_message() == (
@@ -2331,7 +2337,12 @@ for script in \
     "independent transport identities/state are not proven" \
     env SMOKE_MUTATION_EXTENSION=true bash "$script"
   grep -q 'independent transport identities/state are not proven' "$script"
-  grep -q 'LOOK baseline proofs' "$script"
+  if [[ "$script" == */verify-smoke-images.sh ]]; then
+    grep -q 'the selected admission qualification' "$script"
+    grep -q 'both transports must complete LOGIN -> PLAY -> LOOK' "$script"
+  else
+    grep -q 'LOOK baseline proofs' "$script"
+  fi
 done
 
 for script in "$ROOT_DIR/dev-tools/verify-fresh-bootstrap.sh" "$ROOT_DIR/dev-tools/verify-smoke-images.sh"; do
