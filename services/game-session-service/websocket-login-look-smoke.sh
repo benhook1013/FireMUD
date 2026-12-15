@@ -33,6 +33,22 @@ if [[ "$SMOKE_MUTATION_EXTENSION" == "true" ]]; then
   fi
   require_run_owned_compose_service game-session-service 8080 8086
 fi
+held_play_phase="${FIREMUD_SMOKE_HELD_PLAY_PHASE:-}"
+if [[ -n "$held_play_phase" ]]; then
+  if [[ "$held_play_phase" != login ||
+        "${FIREMUD_SMOKE_ADMISSION_QUALIFICATION:-baseline}" != held ||
+        "${GITHUB_ACTIONS:-}" != true || "${GITHUB_EVENT_NAME:-}" != pull_request ||
+        "${SMOKE_IMAGE_LOCAL_ONLY:-}" != true || -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ||
+        "$SMOKE_MUTATION_EXTENSION" != false ]]; then
+    echo "The held PLAY login phase requires the current PR's held local-image smoke fixture." >&2
+    exit 1
+  fi
+  if [[ "$SMOKE_GAME_SESSION_WS_URL" != "ws://localhost:8086/ws/game" ]]; then
+    echo "The held PLAY login phase requires the run-owned WebSocket endpoint." >&2
+    exit 1
+  fi
+  require_run_owned_compose_service game-session-service 8080 8086
+fi
 SMOKE_WS_FIXTURE_MODE=false
 if [[ "${FIREMUD_SMOKE_CANONICAL_TRANSPORT_FIXTURE_ENABLED:-false}" == true \
     && "${FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED:-false}" == true \
@@ -63,6 +79,8 @@ fi
 
 if [[ "$SMOKE_MUTATION_EXTENSION" == "true" ]]; then
   echo "Running direct WebSocket baseline plus explicit item/container/equipment mutation extension against ${SMOKE_GAME_SESSION_WS_URL}"
+elif [[ "$held_play_phase" == login ]]; then
+  echo "Running WORLDS, successful LOGIN and exact PLAY refusal over the run-owned WebSocket endpoint"
 elif [[ "$SMOKE_WS_FIXTURE_MODE" == true ]]; then
   echo "Running canonical LOGIN, WORLDS, REALMS, JOIN, PLAY and LOOK over the claimed WebSocket fixture"
 else
@@ -87,6 +105,7 @@ from smoke_common import (
     fixture_worlds_response_contains_selector,
     worlds_response_contains_selector,
     gameplay_item_container_equipment_steps,
+    held_login_steps,
     login_play_look_steps,
     run_websocket_smoke_session,
     verify_smoke_account,
@@ -134,7 +153,10 @@ verify_smoke_account(account_api_base, login_email, password, timeout_seconds)
 world = os.environ.get("SMOKE_WORLD") or os.environ["DEMO_SMOKE_WORLD"]
 fixture_mode = os.environ["SMOKE_WS_FIXTURE_MODE"] == "true"
 connection_options = {}
-if os.environ["SMOKE_MUTATION_EXTENSION"] == "true":
+held_login = os.environ.get("FIREMUD_SMOKE_HELD_PLAY_PHASE") == "login"
+if held_login:
+    steps = held_login_steps(login_email, password, world)
+elif os.environ["SMOKE_MUTATION_EXTENSION"] == "true":
     steps = gameplay_item_container_equipment_steps(
         login_email,
         password,
@@ -171,7 +193,8 @@ else:
         look_timeout=look_timeout_seconds,
     )
 if not fixture_mode:
-    steps += [("LOGOUT", ["OK LOGOUT", "Logged out."], "LOGOUT")]
+    if not held_login:
+        steps += [("LOGOUT", ["OK LOGOUT", "Logged out."], "LOGOUT")]
     connection_options["header"] = [
         f"X-Game-Instance-Id: {session_id}",
         f"X-Tenant-Id: {tenant_id}",

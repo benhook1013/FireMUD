@@ -36,6 +36,13 @@ class TransientUpstreamSmokeFailure(ProbeOperationalFailure):
     """A startup-time upstream error that a bounded smoke retry may retry."""
 
 
+LEGACY_PLAY_ENTITLEMENT_REFUSAL = "ERROR ENTITLEMENT_UNAVAILABLE"
+LEGACY_PLAY_ENTITLEMENT_REFUSALS = frozenset({
+    LEGACY_PLAY_ENTITLEMENT_REFUSAL,
+    f"{LEGACY_PLAY_ENTITLEMENT_REFUSAL} Gameplay entitlement is temporarily unavailable. Retry PLAY shortly.",
+})
+
+
 RETRYABLE_STARTUP_COMMAND_LABELS = frozenset({"WORLDS", "LOGIN"})
 INVALID_COMMAND_LINE_ERROR = "commands must not contain embedded CR or LF"
 PLAINTEXT_TELNET_HOST_ERROR = "tls_enabled=False requires a localhost-equivalent Telnet host"
@@ -404,6 +411,15 @@ def authenticated_telnet_login_steps(username, password, world, login_expect):
     return [
         (f"LOGIN {username} {password}", [login_expect], "LOGIN"),
         (f"PLAY {world}", ["ERROR ADMISSION_UNAVAILABLE"], "PLAY"),
+    ]
+
+
+def held_login_steps(username, password, world):
+    """Prove discovery and authenticated LOGIN while legacy backend PLAY is held."""
+    return [
+        ("WORLDS", ["OK WORLDS"], "WORLDS"),
+        (f"LOGIN {username} {password}", ["OK LOGIN"], "LOGIN"),
+        (f"PLAY {world}", [LEGACY_PLAY_ENTITLEMENT_REFUSAL], "PLAY"),
     ]
 
 
@@ -977,14 +993,18 @@ def send_websocket_command_and_expect(
         )
     except ExplicitProtocolFailure as exc:
         if (label == "PLAY" and line.startswith("PLAY ")
-                and exc.response in {
-                    "ERROR ENTITLEMENT_UNAVAILABLE",
-                    "ERROR ENTITLEMENT_UNAVAILABLE Gameplay entitlement is temporarily unavailable. Retry PLAY shortly.",
-                }
+                and exc.response in LEGACY_PLAY_ENTITLEMENT_REFUSALS
                 and step_results and step_results[-1]["label"] == "LOGIN"
                 and step_results[-1]["response"].startswith("OK LOGIN")):
             raise PlayEntitlementUnavailable(exc.response) from exc
         raise
+    if (
+        label == "PLAY"
+        and expected_substrings == [LEGACY_PLAY_ENTITLEMENT_REFUSAL]
+        and response.strip() not in LEGACY_PLAY_ENTITLEMENT_REFUSALS
+    ):
+        # Match the entire collected WebSocket response, including any drained frames.
+        raise ExplicitProtocolFailure(response.strip())
     diagnostic_response = redact_login_credential(response, line)
     print(f"=== {label} response ===")
     print(diagnostic_response.strip() or "<empty>")
