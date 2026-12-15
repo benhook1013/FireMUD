@@ -177,6 +177,13 @@ class PreV1NamedCoordinationAclRenderTest(unittest.TestCase):
             )
         self.assertEqual(0, rendered.returncode, "Compose failed to render inert fixture")
         services = json.loads(rendered.stdout)["services"]
+        signer_gid = "FIREMUD_PRE_V1_SIGNER_READER_GID"
+        account_reader_gid = services["account-service"]["environment"][signer_gid]
+        self.assertRegex(account_reader_gid, r"^[1-9][0-9]{0,8}$")
+        self.assertEqual(
+            account_reader_gid, services["pre-v1-jwt-materializer"]["environment"][signer_gid],
+            "The synthetic Account and signer materializer must share their reader group",
+        )
         command = services["redis-coord"]["command"]
         boundaries = [i for i, arg in enumerate(command) if arg == "--user"]
         self.assertEqual(2, len(boundaries))
