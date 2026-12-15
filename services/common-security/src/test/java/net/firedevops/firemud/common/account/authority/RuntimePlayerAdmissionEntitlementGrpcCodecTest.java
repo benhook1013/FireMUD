@@ -235,12 +235,29 @@ class RuntimePlayerAdmissionEntitlementGrpcCodecTest {
     paid.put("subscriptionStatus", "active");
     var source = fixtureSources();
     source.put("paidReceiptValidUntil", NOW.plusSeconds(60).toString());
+    source.put("paidReceiptDatabaseValidUntil", NOW.plusSeconds(30).toString());
     var request = request(ACCOUNT, REQUEST);
     var value = capture(target(), paid, source, NOW);
     var response = RuntimePlayerAdmissionEntitlementGrpcCodec.toResponse(request, value);
     var parsed = RuntimePlayerAdmissionEntitlementGrpcCodec.requireResponse(request, response);
     assertThat(parsed).isEqualTo(value);
     assertThat(parsed.isRunOwnedFixtureSource()).isTrue();
+  }
+
+  @Test
+  void fixtureDatabaseDeadlineBelongsOnlyToExactPaidSource() {
+    var paid = facts();
+    paid.put("sourceKind", "PAID_HOSTING");
+    paid.put("subscriptionStatus", "active");
+    var paidSource = fixtureSources();
+    paidSource.put("paidReceiptValidUntil", NOW.plusSeconds(60).toString());
+    assertThatThrownBy(() -> capture(target(), paid, paidSource, NOW))
+        .isInstanceOf(IllegalArgumentException.class);
+
+    var demoSource = fixtureSources();
+    demoSource.put("paidReceiptDatabaseValidUntil", NOW.plusSeconds(30).toString());
+    assertThatThrownBy(() -> capture(target(), facts(), demoSource, NOW))
+        .isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test
