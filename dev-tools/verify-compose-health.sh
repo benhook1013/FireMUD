@@ -7,8 +7,8 @@ if (( $# > 0 )); then
 else
   COMPOSE_FILES=(-f "$ROOT_DIR/docker/docker-compose.yml" -f "$ROOT_DIR/docker/docker-compose.override.yml")
 fi
-# Game Session starts only after Account publishes its first JWT signer, and signer readiness waits
-# out the 300 s maximum validator JWKS cache age (AccountJwtReadinessProbeRepository) first.
+# The pre-v1 LOGIN overlay (not the default local stack) holds Game Session startup until
+# Account publishes its first JWT signer after the 300 s maximum validator JWKS cache age.
 WAIT_TIMEOUT_SECONDS="${SMOKE_HEALTH_TIMEOUT_SECONDS:-240}"
 POLL_INTERVAL_SECONDS="${SMOKE_HEALTH_POLL_INTERVAL_SECONDS:-5}"
 REQUIRED_SERVICES=(

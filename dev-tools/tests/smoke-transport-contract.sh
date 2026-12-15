@@ -93,23 +93,29 @@ for label, command, response, prior, expected_type in [
 held_branch_source = (root / "dev-tools/verify-smoke-images.sh").read_text().split(
     '  run_held_admission_qualification "${COMPOSE_FILES[@]}"', 1
 )[1]
-held_branch, closing_marker, trailing = held_branch_source.rpartition("\nfi\n")
-assert closing_marker and not trailing.strip(), "Held smoke branch closing marker changed"
-assert held_branch.strip() and "WS_SMOKE_SCRIPT" in held_branch
+assert "WS_SMOKE_SCRIPT" in held_branch_source
 with tempfile.TemporaryDirectory() as directory:
     probe = Path(directory) / "probe.sh"
     output = Path(directory) / "output"
-    for qualification_status, probe_status in [(0, 86), (1, 86), (0, 1), (0, 0)]:
+    for phase, qualification_status, probe_status, expected_output in [
+        ("", 0, 86, "known_play_failure=direct-backend-play-entitlement-unavailable-after-login\n"),
+        ("", 1, 86, ""),
+        ("", 0, 1, ""),
+        ("", 0, 0, "preview_artifact_qualified=true\n"),
+        ("login", 0, 0, "held_play_phase=login\n"),
+        ("login", 0, 86, ""),
+    ]:
         probe.write_text(f"exit {probe_status}\n")
         output.write_text("")
         code = (
             f"WS_SMOKE_SCRIPT={probe}; GITHUB_OUTPUT={output}; "
+            f"FIREMUD_SMOKE_HELD_PLAY_PHASE={phase}; "
             f"run_held_admission_qualification() {{ return {qualification_status}; }}; "
-            'run_held_admission_qualification;\n' + held_branch
+            'if false; then :; else\nrun_held_admission_qualification;\n' + held_branch_source
         )
         result = subprocess.run(["bash", "-e", "-c", code], capture_output=True, text=True, check=False)
         assert result.returncode == (qualification_status or probe_status), result
-        assert bool(output.read_text()) == (qualification_status == 0 and probe_status == 86)
+        assert output.read_text() == expected_output, result
 
 
 assert held_admission.format_success_message() == (
@@ -2116,11 +2122,12 @@ assert smoke_common.worlds_response_contains_selector("OK WORLDS\nDemo World (de
 telnet_script = root / "services/tcp-proxy-service/telnet-login-look-smoke.sh"
 telnet_plan = telnet_script.read_text().split("<<'PYTHON'\n", 1)[1].rsplit("\nPYTHON", 1)[0]
 telnet_plan = compile(telnet_plan, str(telnet_script), "exec")
-for admission_fixture, mutation, expected_matcher in (
-    (None, False, smoke_common.worlds_response_contains_selector),
-    ("false", False, smoke_common.worlds_response_contains_selector),
-    ("true", False, smoke_common.fixture_worlds_response_contains_selector),
-    ("true", True, smoke_common.worlds_response_contains_selector),
+ordinary_worlds = "OK WORLDS\nDemo (demo)"
+for admission_fixture, mutation, response, expected_matcher in (
+    (None, False, ordinary_worlds, smoke_common.worlds_response_contains_selector),
+    ("false", False, ordinary_worlds, smoke_common.worlds_response_contains_selector),
+    ("true", False, fixture_worlds, smoke_common.fixture_worlds_response_contains_selector),
+    ("false", True, ordinary_worlds, smoke_common.worlds_response_contains_selector),
 ):
     telnet_env = {
         "FIREMUD_REPO_ROOT": str(root),
@@ -2147,10 +2154,6 @@ for admission_fixture, mutation, expected_matcher in (
     assert telnet.call_args.kwargs["discovery_selector"] == "demo"
     matcher = telnet.call_args.kwargs["discovery_response_contains_selector"]
     assert matcher is expected_matcher
-    response = (
-        fixture_worlds if matcher is smoke_common.fixture_worlds_response_contains_selector
-        else "OK WORLDS\nDemo (demo)"
-    )
     assert matcher(response, "demo")
     if admission_fixture == "true" and not mutation:
         fixture_call = telnet.call_args
@@ -2229,6 +2232,12 @@ assert_command_rejects \
 grep -Fq 'discovery_selector=world' \
   "$ROOT_DIR/dev-tools/hosted/shared/hosted-login-look-smoke.sh" ||
   { echo "Hosted positive smoke must gate LOGIN on the configured WORLDS selector" >&2; exit 1; }
+
+for mutation in true 1; do
+  assert_command_rejects "Telnet mutation smoke is not supported with the canonical admission fixture." \
+    env SMOKE_MUTATION_EXTENSION="$mutation" FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED=true \
+    bash "$ROOT_DIR/services/tcp-proxy-service/telnet-login-look-smoke.sh"
+done
 
 for script in \
   "$ROOT_DIR/services/game-session-service/websocket-login-look-smoke.sh" \
@@ -2342,7 +2351,12 @@ for script in \
     "independent transport identities/state are not proven" \
     env SMOKE_MUTATION_EXTENSION=true bash "$script"
   grep -q 'independent transport identities/state are not proven' "$script"
-  grep -q 'LOOK baseline proofs' "$script"
+  if [[ "$script" == */verify-smoke-images.sh ]]; then
+    grep -q 'the selected admission qualification' "$script"
+    grep -q 'both transports must complete LOGIN -> PLAY -> LOOK' "$script"
+  else
+    grep -q 'LOOK baseline proofs' "$script"
+  fi
 done
 
 for script in "$ROOT_DIR/dev-tools/verify-fresh-bootstrap.sh" "$ROOT_DIR/dev-tools/verify-smoke-images.sh"; do
@@ -2401,7 +2415,7 @@ restart_validation_line="$(grep -nFx "bash \"\$ENSURE_ENV_SCRIPT\"" "$restart_sc
 if [[ -z "$restart_traps_line" || -z "$restart_guard_line" || -z "$restart_claimed_line" || -z "$restart_validation_line" \
   || "$restart_traps_line" -ge "$restart_guard_line" || "$restart_guard_line" -ge "$restart_claimed_line" \
   || "$restart_claimed_line" -ge "$restart_validation_line" ]]; then
-  echo "restart-state must arm config-only teardown after ownership and before fixture checks" >&2
+  echo "restart-state must install config-only teardown before the ownership guard and mark the proof claimed only after the guard, before validation" >&2
   exit 1
 fi
 retained_checks=(

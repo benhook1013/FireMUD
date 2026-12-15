@@ -7,7 +7,7 @@ cd "$ROOT_DIR"
 pattern="PRE_V1_GATE_WAIVERS|pre-v1\.gate-waivers|(pre-v1|\"pre-v1\"|'pre-v1')[[:space:]]*:"
 # grep status 1 means no matches; anything else means we could not establish
 # the contract. Keep diagnostics and fail instead of treating an error as clean.
-if ! hits="$(grep -rnIE -- "$pattern" k8s charts dev-tools/release || [[ $? -eq 1 ]])"; then
+if ! hits="$(grep -rniIE -- "$pattern" k8s charts dev-tools/release || [[ $? -eq 1 ]])"; then
   echo "Could not scan deployment and release configuration for pre-v1 gate waivers." >&2
   exit 1
 fi
@@ -15,7 +15,7 @@ if ! service_hits="$(find services -type f \
   \( -path '*/src/main/resources/application.yml' -o -path '*/src/main/resources/application.yaml' \
      -o -path '*/src/main/resources/application-prod.yml' -o -path '*/src/main/resources/application-prod.yaml' \
      -o -path '*/src/main/resources/application.properties' -o -path '*/src/main/resources/application-prod.properties' \) \
-  -exec bash -c 'grep -nIEH -- "$@" || [[ $? -eq 1 ]]' _ "$pattern" {} +)"; then
+  -exec bash -c 'grep -niIEH -- "$@" || [[ $? -eq 1 ]]' _ "$pattern" {} +)"; then
   echo "Could not scan shared and production service configuration for pre-v1 gate waivers." >&2
   exit 1
 fi

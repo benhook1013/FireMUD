@@ -1545,6 +1545,26 @@ class GameInstanceServiceImplTest {
   }
 
   @Test
+  void stopRetryFinalizesRetainedStoppingAfterWorldConfirmedTermination() {
+    persistExisting(10L, 1L, "v1", null, 42L, "STOPPING");
+    when(worldManagementClient.getWorldInstanceLifecycle(1L, 10L))
+        .thenReturn(
+            worldLifecycleSnapshot(
+                "1",
+                "10",
+                3L,
+                WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_TERMINATED));
+
+    service.stopSession(10L);
+
+    assertEquals("STOPPED", store.get(10L).getStatus());
+    verify(stateService).deleteState(1L, 10L);
+    verify(stateService, never()).saveState(any(GameInstanceDto.class));
+    verify(worldManagementClient, never())
+        .terminateWorldInstance(anyLong(), anyLong(), anyLong(), anyString(), anyString());
+  }
+
+  @Test
   void stopSessionFailsFastWhenStateDeleteFails() {
     persistExisting(10L, 1L, "v1", null, 42L, "RUNNING");
     doThrow(new IllegalStateException("redis down")).when(stateService).deleteState(1L, 10L);
