@@ -24,6 +24,7 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceAssoc
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceLifecycleReadGrpcService;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceLifecycleReadRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCompleteLaunchBindingRepository;
+import net.firedevops.firemud.worldmanagement.v1.RunOwnedFixtureLookWorldServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInstanceLifecycleReadServiceGrpc;
 import org.jooq.DSLContext;
 import org.springframework.beans.factory.annotation.Value;
@@ -62,6 +63,10 @@ public class RunOwnedFixtureInitialAdmissionHoldConfiguration {
                     .equals(method)
                 || WorldCanonicalInstanceLifecycleReadServiceGrpc
                     .getReadRunOwnedFixtureStartRoomMethod()
+                    .getFullMethodName()
+                    .equals(method)
+                || RunOwnedFixtureLookWorldServiceGrpc
+                    .getReadRunOwnedFixtureLookRoomMethod()
                     .getFullMethodName()
                     .equals(method))
             && headers.containsKey(AUTHORIZATION)) {
