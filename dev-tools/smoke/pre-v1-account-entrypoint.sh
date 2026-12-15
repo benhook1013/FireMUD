@@ -34,7 +34,11 @@ done
 # Use a dedicated numeric reader group shared with the Compose signer writer.
 # Preserve firemud's existing supplementary groups; this group grants only
 # read/search access to the fixture's read-only private slot volume.
-signer_reader_gid=27001 # mirrored in pre-v1-jwt-materializer-standin.py
+signer_reader_gid="${FIREMUD_PRE_V1_SIGNER_READER_GID:?missing Compose signer reader group}"
+if [[ ! "$signer_reader_gid" =~ ^[1-9][0-9]{0,8}$ ]]; then
+  echo "Invalid Compose signer reader group." >&2
+  exit 1
+fi
 if getent group "$signer_reader_gid" >/dev/null; then
   echo "The Compose signer reader group is already in use." >&2
   exit 1
