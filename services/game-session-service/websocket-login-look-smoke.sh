@@ -47,7 +47,12 @@ if [[ -n "$held_play_phase" ]]; then
     echo "The held PLAY phase requires the run-owned WebSocket endpoint." >&2
     exit 1
   fi
+  if [[ "$SMOKE_ACCOUNT_API_BASE" != "http://localhost:8081" ]]; then
+    echo "The held PLAY phase requires the run-owned Account endpoint." >&2
+    exit 1
+  fi
   require_run_owned_compose_service game-session-service 8080 8086
+  require_run_owned_compose_service account-service 8080 8081
 fi
 SMOKE_WS_FIXTURE_MODE=false
 if [[ "${FIREMUD_SMOKE_CANONICAL_TRANSPORT_FIXTURE_ENABLED:-false}" == true \
