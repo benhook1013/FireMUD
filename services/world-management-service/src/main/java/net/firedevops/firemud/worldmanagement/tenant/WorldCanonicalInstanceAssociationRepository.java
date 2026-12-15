@@ -1289,7 +1289,9 @@ public final class WorldCanonicalInstanceAssociationRepository {
       return new WorldCanonicalInstanceAssociation(
           identity, worldInstanceId, completeBinding, versionIdentity, prepareFields);
     } catch (RuntimeException exception) {
-      if (exception instanceof InvalidAssociationEvidenceException) {
+      if (exception instanceof InvalidAssociationEvidenceException
+          || exception instanceof org.jooq.exception.DataAccessException
+          || exception instanceof org.springframework.dao.DataAccessException) {
         throw exception;
       }
       throw new InvalidAssociationEvidenceException(
