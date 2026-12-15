@@ -1069,7 +1069,8 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
                   leaseTokenCorrelation,
                   ownerService,
                   ownerInstanceId,
-                  localDateTime(now), source.worldSourceKind());
+                  localDateTime(now),
+                  source.worldSourceKind());
         } else {
           installed =
               transaction.fetchOne(
@@ -1103,7 +1104,7 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
                   captureParam(current.captureId()),
                   current.lifecycleRequest().canonicalBytes(),
                   graphParam(current.graphSha256()),
-                source.worldSourceKind(),
+                  source.worldSourceKind(),
                   current.preparationInputDigest(),
                   current.regionEpoch(),
                   current.executorFence().longValueExact(),
@@ -1174,7 +1175,8 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
     if (RUN_OWNED_FIXTURE_SOURCE_KIND.equals(worldSourceKind)) {
       if (captureId != null || graphSha256 != null) throw unavailable();
     } else if (!HUMAN_CAPTURE_SOURCE_KIND.equals(worldSourceKind)
-        || captureId == null || graphSha256 == null) {
+        || captureId == null
+        || graphSha256 == null) {
       throw unavailable();
     }
     return new CanonicalGameplayRegionRuntimeStatus(
@@ -1333,13 +1335,28 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
       String preparationInputDigest,
       String worldSourceKind) {
     Source(
-        UUID tenantId, UUID gameInstanceId, UUID canonicalRegionId, UUID regionId,
-        long lifecycleEpoch, long lifecycleRowVersion,
+        UUID tenantId,
+        UUID gameInstanceId,
+        UUID canonicalRegionId,
+        UUID regionId,
+        long lifecycleEpoch,
+        long lifecycleRowVersion,
         WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest,
-        UUID captureId, String graphSha256, String preparationInputDigest) {
-      this(tenantId, gameInstanceId, canonicalRegionId, regionId, lifecycleEpoch,
-          lifecycleRowVersion, lifecycleRequest, captureId, graphSha256,
-          preparationInputDigest, HUMAN_CAPTURE_SOURCE_KIND);
+        UUID captureId,
+        String graphSha256,
+        String preparationInputDigest) {
+      this(
+          tenantId,
+          gameInstanceId,
+          canonicalRegionId,
+          regionId,
+          lifecycleEpoch,
+          lifecycleRowVersion,
+          lifecycleRequest,
+          captureId,
+          graphSha256,
+          preparationInputDigest,
+          HUMAN_CAPTURE_SOURCE_KIND);
     }
 
     Source {
@@ -1352,7 +1369,8 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
       if (RUN_OWNED_FIXTURE_SOURCE_KIND.equals(worldSourceKind)) {
         if (captureId != null || graphSha256 != null) throw unavailable();
       } else if (!HUMAN_CAPTURE_SOURCE_KIND.equals(worldSourceKind)
-          || captureId == null || graphSha256 == null) {
+          || captureId == null
+          || graphSha256 == null) {
         throw unavailable();
       }
       if (captureId != null) requireNonNil(captureId);
@@ -1369,7 +1387,6 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
     boolean runOwnedFixture() {
       return RUN_OWNED_FIXTURE_SOURCE_KIND.equals(worldSourceKind);
     }
-
   }
 
   private static void requireNonNil(UUID value) {

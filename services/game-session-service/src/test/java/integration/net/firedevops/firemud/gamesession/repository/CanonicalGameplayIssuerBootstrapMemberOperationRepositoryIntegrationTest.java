@@ -394,14 +394,13 @@ class CanonicalGameplayIssuerBootstrapMemberOperationRepositoryIntegrationTest {
                   fixture.preparedBinding().transitionId()))
           .isEqualTo(1);
       var owner = new CanonicalGameplayIssuerBootstrapMemberOperationRepository(dsl);
-      assertThatThrownBy(
-              () ->
-                  owner.preparePartitionWork(
-                      fixture.intent().operationId(),
-                      fixture.requestId(),
-                      fixture.partitionId(),
-                      fixture.currentAccountCheckpoint(),
-                      stableIncarnation("stable-a")))
+      assertThatThrownBy(() ->
+              owner.preparePartitionWork(
+                  fixture.intent().operationId(),
+                  fixture.requestId(),
+                  fixture.partitionId(),
+                  fixture.currentAccountCheckpoint(),
+                  stableIncarnation("stable-a")))
           .isInstanceOf(IllegalStateException.class)
           .hasMessage("Current source row differs from its exact original bootstrap cohort entry");
       assertThat(rowImages(dsl, "game_session_canonical_issuer_bootstrap_member_operation"))

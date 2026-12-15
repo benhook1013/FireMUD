@@ -116,7 +116,8 @@ public final class WorldCanonicalInstanceLifecycleClient
                 stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
                     .readRunOwnedFixtureStartRoom(
                         ReadRunOwnedFixtureStartRoomRequest.newBuilder()
-                            .setLifecycle(WorldCanonicalInstanceLifecycleGrpcCodec.toRequest(request))
+                            .setLifecycle(
+                                WorldCanonicalInstanceLifecycleGrpcCodec.toRequest(request))
                             .build()));
     try {
       if (!response.hasLifecycle() || !response.getUnknownFields().asMap().isEmpty()) {

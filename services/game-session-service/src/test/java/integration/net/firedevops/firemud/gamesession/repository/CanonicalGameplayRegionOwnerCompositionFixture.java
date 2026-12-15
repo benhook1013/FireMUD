@@ -588,48 +588,47 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       String tag,
       String grantCorrelation,
       Instant now) {
-    return dsl.transactionResult(
-        configuration -> {
-          DSLContext transaction = DSL.using(configuration);
-          long executorFence =
-              transaction
-                  .fetchSingle("SELECT nextval('game_session_region_executor_fence_seq')")
-                  .get(0, Long.class);
-          Long installedFence =
-              transaction
-                  .fetchSingle(
-                      """
-                      INSERT INTO game_session_region_runtime_status
-                        (tenant_id, game_instance_id, canonical_region_id, region_id,
-                         tenant_region_tag, lifecycle_epoch, lifecycle_row_version, capture_id,
-                         lifecycle_request_bytes, graph_sha256, preparation_input_digest,
-                         region_epoch, executor_fence, lease_token_correlation, owner_service,
-                         owner_instance_id, paused, last_committed_tick_id, updated_at)
-                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, false, -1, ?)
-                      RETURNING executor_fence
-                      """,
-                      source.tenantId(),
-                      source.gameInstanceId(),
-                      source.canonicalRegionId(),
-                      source.regionId(),
-                      tag,
-                      source.lifecycleEpoch(),
-                      source.lifecycleRowVersion(),
-                      source.captureId(),
-                      source.lifecycleRequest().canonicalBytes(),
-                      source.graphSha256(),
-                      source.preparationInputDigest(),
-                      executorFence,
-                      grantCorrelation,
-                      "game-session-service",
-                      "historical-sql-fixture",
-                      java.time.LocalDateTime.ofInstant(now, java.time.ZoneOffset.UTC))
-                  .get(0, Long.class);
-          if (executorFence <= 0 || !Objects.equals(installedFence, executorFence)) {
-            throw new IllegalStateException("Historical region owner SQL changed the exact fence");
-          }
-          return executorFence;
-        });
+    return dsl.transactionResult(configuration -> {
+      DSLContext transaction = DSL.using(configuration);
+      long executorFence =
+          transaction
+              .fetchSingle("SELECT nextval('game_session_region_executor_fence_seq')")
+              .get(0, Long.class);
+      Long installedFence =
+          transaction
+              .fetchSingle(
+                  """
+                  INSERT INTO game_session_region_runtime_status
+                    (tenant_id, game_instance_id, canonical_region_id, region_id,
+                     tenant_region_tag, lifecycle_epoch, lifecycle_row_version, capture_id,
+                     lifecycle_request_bytes, graph_sha256, preparation_input_digest,
+                     region_epoch, executor_fence, lease_token_correlation, owner_service,
+                     owner_instance_id, paused, last_committed_tick_id, updated_at)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, false, -1, ?)
+                  RETURNING executor_fence
+                  """,
+                  source.tenantId(),
+                  source.gameInstanceId(),
+                  source.canonicalRegionId(),
+                  source.regionId(),
+                  tag,
+                  source.lifecycleEpoch(),
+                  source.lifecycleRowVersion(),
+                  source.captureId(),
+                  source.lifecycleRequest().canonicalBytes(),
+                  source.graphSha256(),
+                  source.preparationInputDigest(),
+                  executorFence,
+                  grantCorrelation,
+                  "game-session-service",
+                  "historical-sql-fixture",
+                  java.time.LocalDateTime.ofInstant(now, java.time.ZoneOffset.UTC))
+              .get(0, Long.class);
+      if (executorFence <= 0 || !Objects.equals(installedFence, executorFence)) {
+        throw new IllegalStateException("Historical region owner SQL changed the exact fence");
+      }
+      return executorFence;
+    });
   }
 
   private static void historicalRequireOne(int count) {

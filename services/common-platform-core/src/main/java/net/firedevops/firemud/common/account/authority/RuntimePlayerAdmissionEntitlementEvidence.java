@@ -661,5 +661,4 @@ public final class RuntimePlayerAdmissionEntitlementEvidence {
   }
 
   /** True when the source references take the run-owned fixture shape (pre-v1 gate waiver). */
-
 }

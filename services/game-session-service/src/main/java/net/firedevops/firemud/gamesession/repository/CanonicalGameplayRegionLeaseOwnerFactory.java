@@ -87,7 +87,6 @@ final class CanonicalGameplayRegionLeaseOwnerFactory {
         null);
   }
 
-
   private static CanonicalGameplayRegionLeaseOwner composeInternal(
       DSLContext dsl,
       RedisClient coordinationRedis,
