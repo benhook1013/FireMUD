@@ -390,8 +390,9 @@ public final class AccountJwtValidatorInventorySource {
     JsonNode metadata = pod.get("metadata");
     JsonNode spec = pod.get("spec");
     JsonNode status = pod.get("status");
-    if (!"v1".equals(text(pod.get("apiVersion")))
-        || !"Pod".equals(text(pod.get("kind")))
+    // Kubernetes omits item type metadata within the verified v1 PodList.
+    if ((pod.has("apiVersion") && !"v1".equals(text(pod.get("apiVersion"))))
+        || (pod.has("kind") && !"Pod".equals(text(pod.get("kind"))))
         || metadata == null
         || spec == null
         || status == null
