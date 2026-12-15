@@ -125,11 +125,12 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
     // stale.
     when(fixture.entitlements.readCurrent(TENANT_UUID))
         .thenReturn(fixture.entitlementSnapshot(event));
-    if ("baseline".equals(evidence)) {
-      when(fixture.authority.readCompositeSnapshot(
-              "firemud-account-service", ACCOUNT_UUID, List.of(TENANT_UUID), List.of(TENANT_UUID)))
-          .thenReturn(fixture.authoritySnapshot(1L, 1L, 1L, 1L));
-    }
+    when(fixture.authority.readCompositeSnapshot(
+            "firemud-account-service", ACCOUNT_UUID, List.of(TENANT_UUID), List.of(TENANT_UUID)))
+        .thenReturn(
+            "baseline".equals(evidence)
+                ? fixture.authoritySnapshot(1L, 1L, 1L, 1L)
+                : fixture.authoritySnapshot());
     var hosting = mock(AccountHostingSubscriptionLifecycleRepository.class);
     var fence = mock(ReadFence.class);
     var observed = mock(StripeHostingSubscriptionObserver.ObservedSubscription.class);
@@ -471,8 +472,8 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
     Event event = fixture.existingEvent();
     when(fixture.joinOperations.findCanonicalEvidenceForUpdateByRequestId(REQUEST_ID))
         .thenReturn(Optional.of(fixture.committedOperation(CALLER_BINDING, event)));
-    when(fixture.authority.readCompositeSnapshot(
-            "firemud-account-service", ACCOUNT_UUID, List.of(TENANT_UUID), List.of(TENANT_UUID)))
+    when(fixture.authority.establishFirstJoinMembershipBaseline(
+            "firemud-account-service", ACCOUNT_UUID, TENANT_UUID))
         .thenReturn(fixture.authoritySnapshot(5L, 4L, 3L, 1L));
     when(fixture.sourceEvidence.readCurrentIssuerAccountSources(
             "firemud-account-service", ACCOUNT_UUID))
@@ -512,8 +513,8 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
         .append(eq(MEMBERSHIP_STREAM), eq(REQUEST_ID), any(LongFunction.class));
     verify(fixture.pairs, never()).commitTransition(any(), any());
     verify(fixture.authority, never())
-        .readCompositeSnapshot(
-            "firemud-account-service", ACCOUNT_UUID, List.of(TENANT_UUID), List.of(TENANT_UUID));
+        .establishFirstJoinMembershipBaseline(
+            "firemud-account-service", ACCOUNT_UUID, TENANT_UUID);
     verifyNoInteractions(fixture.sourceEvidence);
     verify(fixture.entitlements, never()).readCurrent(TENANT_UUID);
   }
@@ -522,8 +523,8 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
   void firstJoinUsesCurrentAccountAndIssuerAuthorityAfterPriorSourceMutation() {
     Fixture fixture = new Fixture();
     fixture.arrangePendingFirstJoin();
-    when(fixture.authority.readCompositeSnapshot(
-            "firemud-account-service", ACCOUNT_UUID, List.of(TENANT_UUID), List.of(TENANT_UUID)))
+    when(fixture.authority.establishFirstJoinMembershipBaseline(
+            "firemud-account-service", ACCOUNT_UUID, TENANT_UUID))
         .thenReturn(fixture.authoritySnapshot(3L, 3L, 2L, 1L));
     when(fixture.sourceEvidence.readCurrentIssuerAccountSources(
             "firemud-account-service", ACCOUNT_UUID))
@@ -595,8 +596,8 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
   void firstJoinAcceptsLaterTenantAuthorityOnlyWithExactCurrentTenantSourceAndBillingCutoff() {
     Fixture fixture = new Fixture();
     fixture.arrangePendingFirstJoin();
-    when(fixture.authority.readCompositeSnapshot(
-            "firemud-account-service", ACCOUNT_UUID, List.of(TENANT_UUID), List.of(TENANT_UUID)))
+    when(fixture.authority.establishFirstJoinMembershipBaseline(
+            "firemud-account-service", ACCOUNT_UUID, TENANT_UUID))
         .thenReturn(fixture.authoritySnapshot(1L, 1L, 2L, 1L));
     TenantAuthorityEventV1Codec.Event tenantSourceEvent =
         tenantAuthorityEvent(TENANT_UUID, TENANT_OPERATION_ID, 2L, 2L, 9L, 7L);
@@ -659,8 +660,8 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
   void firstJoinDeniesBareGenerationOneTenantBaselineBeforeEntitlementLookupOrMutation() {
     Fixture fixture = new Fixture();
     fixture.arrangePendingFirstJoin();
-    when(fixture.authority.readCompositeSnapshot(
-            "firemud-account-service", ACCOUNT_UUID, List.of(TENANT_UUID), List.of(TENANT_UUID)))
+    when(fixture.authority.establishFirstJoinMembershipBaseline(
+            "firemud-account-service", ACCOUNT_UUID, TENANT_UUID))
         .thenReturn(fixture.authoritySnapshot(1L, 1L, 1L, 1L));
     fixture.startWritableTransaction();
 
@@ -788,8 +789,8 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
   void firstJoinDeniesAdvancedTenantAuthorityWithoutTenantSourceEventReadback() {
     Fixture fixture = new Fixture();
     fixture.arrangePendingFirstJoin();
-    when(fixture.authority.readCompositeSnapshot(
-            "firemud-account-service", ACCOUNT_UUID, List.of(TENANT_UUID), List.of(TENANT_UUID)))
+    when(fixture.authority.establishFirstJoinMembershipBaseline(
+            "firemud-account-service", ACCOUNT_UUID, TENANT_UUID))
         .thenReturn(fixture.authoritySnapshot(3L, 3L, 2L, 1L));
     when(fixture.sourceEvidence.readCurrentIssuerAccountSources(
             "firemud-account-service", ACCOUNT_UUID))
@@ -843,8 +844,8 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
   void firstJoinDeniesWhenTenantSourceRepositoryRejectsMissingOrMismatchedBillingEvidence() {
     Fixture fixture = new Fixture();
     fixture.arrangePendingFirstJoin();
-    when(fixture.authority.readCompositeSnapshot(
-            "firemud-account-service", ACCOUNT_UUID, List.of(TENANT_UUID), List.of(TENANT_UUID)))
+    when(fixture.authority.establishFirstJoinMembershipBaseline(
+            "firemud-account-service", ACCOUNT_UUID, TENANT_UUID))
         .thenReturn(fixture.authoritySnapshot(1L, 1L, 2L, 1L));
     when(fixture.tenantAuthorityEvents.readCurrentByTenant(TENANT_UUID))
         .thenThrow(
@@ -1031,8 +1032,8 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
   private void denyLaterTenantSource(TenantAuthorityEventV1Codec.Event event) {
     Fixture fixture = new Fixture();
     fixture.arrangePendingFirstJoin();
-    when(fixture.authority.readCompositeSnapshot(
-            "firemud-account-service", ACCOUNT_UUID, List.of(TENANT_UUID), List.of(TENANT_UUID)))
+    when(fixture.authority.establishFirstJoinMembershipBaseline(
+            "firemud-account-service", ACCOUNT_UUID, TENANT_UUID))
         .thenReturn(fixture.authoritySnapshot(1L, 1L, 2L, 1L));
     when(fixture.tenantAuthorityEvents.readCurrentByTenant(TENANT_UUID)).thenReturn(event);
     fixture.startWritableTransaction();
@@ -1236,8 +1237,8 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
       when(roles.findForCanonicalUpdate(ACCOUNT_UUID, TENANT_UUID, provenance, 73L, 2L))
           .thenReturn(Optional.of(roleSnapshot()));
       when(pairs.readForUpdate(ACCOUNT_UUID, TENANT_UUID)).thenReturn(Optional.of(absenceBaseline));
-      when(authority.readCompositeSnapshot(
-              "firemud-account-service", ACCOUNT_UUID, List.of(TENANT_UUID), List.of(TENANT_UUID)))
+      when(authority.establishFirstJoinMembershipBaseline(
+              "firemud-account-service", ACCOUNT_UUID, TENANT_UUID))
           .thenReturn(authoritySnapshot());
       when(sourceEvidence.readCurrentIssuerAccountSources("firemud-account-service", ACCOUNT_UUID))
           .thenReturn(freshSourceSnapshot());
