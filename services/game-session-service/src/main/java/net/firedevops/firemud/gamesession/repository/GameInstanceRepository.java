@@ -123,12 +123,7 @@ public class GameInstanceRepository {
     if (!locked) {
       throw new IllegalArgumentException("Session not found");
     }
-    return dsl.fetchExists(
-        dsl.selectOne()
-            .from(DSL.table(DSL.name("game_session_canonical_instance_launch")))
-            .where(DSL.field(DSL.name("game_session_tenant_id"), Long.class).eq(tenantId))
-            .and(DSL.field(DSL.name("game_instance_id"), Long.class).eq(gameInstanceId))
-            .and(DSL.field(DSL.name("fixture_policy_request_bytes"), byte[].class).isNotNull()));
+    return hasRunOwnedFixtureAssociation(dsl, tenantId, gameInstanceId);
   }
 
   public long count() {

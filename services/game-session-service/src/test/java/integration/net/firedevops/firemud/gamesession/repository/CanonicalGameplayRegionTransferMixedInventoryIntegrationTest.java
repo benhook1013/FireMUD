@@ -410,6 +410,10 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
         boolean provenExpiry =
             attemptDeadline.isExpired() || observationAttempt.signedWindowElapsed();
         if (!isProvenObservationExpiry(provenExpiry, rejected.getMessage())) throw rejected;
+      } catch (DataAccessException commitFailure) {
+        // Only the repository's verification guard before JDBC commit can settle this branch.
+        // The retained dispatch receipts still have to be read below.
+        if (!isVerificationObservationCommitRefusal(commitFailure)) throw commitFailure;
       } catch (IllegalStateException held) {
         // The ordinary paged hold or an exact freshness refusal during verification leaves the
         // completed dispatches intact. Neither replaces the SQL and Redis receipt checks below.
@@ -471,6 +475,23 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
                   pageSize))
           .isEqualTo(firstPage);
     }
+  }
+
+  private static boolean isVerificationObservationCommitRefusal(DataAccessException failure) {
+    if (!"Cannot commit transaction".equals(failure.getMessage())
+        || !(failure.getCause() instanceof IllegalStateException held)
+        || !isVerificationObservationExpiry(held)) {
+      return false;
+    }
+    var origin = held.getStackTrace();
+    String repository = CanonicalGameplayRegionOwnerTransferRepository.class.getName();
+    String connection =
+        CanonicalGameplayOriginalNewCapacityExecutionBudget.class.getName() + "$OwnedConnection";
+    return origin.length >= 4
+        && origin[2].getClassName().equals(repository)
+        && origin[2].getMethodName().startsWith("lambda$retainVerification$")
+        && origin[3].getClassName().equals(connection)
+        && origin[3].getMethodName().startsWith("lambda$new$");
   }
 
   private static boolean isVerificationObservationExpiry(IllegalStateException held) {
