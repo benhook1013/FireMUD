@@ -513,8 +513,7 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
         .append(eq(MEMBERSHIP_STREAM), eq(REQUEST_ID), any(LongFunction.class));
     verify(fixture.pairs, never()).commitTransition(any(), any());
     verify(fixture.authority, never())
-        .establishFirstJoinMembershipBaseline(
-            "firemud-account-service", ACCOUNT_UUID, TENANT_UUID);
+        .establishFirstJoinMembershipBaseline("firemud-account-service", ACCOUNT_UUID, TENANT_UUID);
     verifyNoInteractions(fixture.sourceEvidence);
     verify(fixture.entitlements, never()).readCurrent(TENANT_UUID);
   }
