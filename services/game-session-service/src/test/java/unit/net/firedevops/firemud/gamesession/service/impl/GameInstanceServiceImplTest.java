@@ -1545,6 +1545,19 @@ class GameInstanceServiceImplTest {
   }
 
   @Test
+  void restartOfAlreadyStoppedSessionStillRestoresRunningState() {
+    persistExisting(10L, 1L, "v1", null, 42L, "STOPPED");
+
+    service.restartSession(10L);
+
+    assertEquals("RUNNING", store.get(10L).getStatus());
+    verify(repository).findByTenantIdAndGameInstanceIdForUpdate(1L, 10L);
+    ArgumentCaptor<GameInstanceDto> restored = ArgumentCaptor.forClass(GameInstanceDto.class);
+    verify(stateService).saveState(restored.capture());
+    assertEquals("RUNNING", restored.getValue().status());
+  }
+
+  @Test
   void stopRetryFinalizesRetainedStoppingAfterWorldConfirmedTermination() {
     persistExisting(10L, 1L, "v1", null, 42L, "STOPPING");
     when(worldManagementClient.getWorldInstanceLifecycle(1L, 10L))
