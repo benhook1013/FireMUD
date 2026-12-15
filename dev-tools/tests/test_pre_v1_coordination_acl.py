@@ -28,6 +28,16 @@ EXPECTED_KEYS = {
 }
 
 
+def decode_coordination_password(encoded_password):
+    if encoded_password is None:
+        return None
+    decoded = unquote(encoded_password, errors="strict")
+    # Match Character.isISOControl in both LOGIN configuration validators.
+    if any(ord(char) <= 0x1F or 0x7F <= ord(char) <= 0x9F for char in decoded):
+        raise ValueError("Decoded fixture password must not contain control characters")
+    return decoded
+
+
 def isolated_compose_config(fixture, environ):
     """Expose only an installed Compose executable, not user config or contexts."""
     isolated = fixture / "docker-config"
@@ -61,6 +71,13 @@ class PreV1NamedCoordinationAclRenderTest(unittest.TestCase):
     This does not establish effective Redis access policy; it neither checks the
     implicit default principal nor verifies any replica connection or credentials.
     """
+
+    def test_decoded_coordination_password_matches_login_control_character_rule(self):
+        self.assertEqual("fixture space%", decode_coordination_password("fixture%20space%25"))
+        self.assertIsNone(decode_coordination_password(None))
+        for control in ("%09", "%7F", "%C2%85"):
+            with self.subTest(control=control), self.assertRaisesRegex(ValueError, "control characters"):
+                decode_coordination_password("fixture" + control)
 
     def test_isolated_config_exposes_only_compose_executable(self):
         for explicit in (False, True):
@@ -185,7 +202,9 @@ class PreV1NamedCoordinationAclRenderTest(unittest.TestCase):
                 matches = (uri.scheme, uri.port, uri.username, uri.hostname, uri.path) == (
                     "redis", 6379, principal, "redis-coord", "/0",
                 )
-                password_matches = uri.password is not None and unquote(uri.password, errors="strict") == password_rules[principal]
+                password_matches = (
+                    decode_coordination_password(uri.password) == password_rules[principal]
+                )
             except ValueError:
                 matches = False
                 password_matches = False
