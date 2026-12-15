@@ -459,13 +459,17 @@ class TimedStub:
                         and failure.code() == self._grpc.StatusCode.NOT_FOUND
                         and failure.details() == "No Account-authorized signer promotion is pending"):
                     raise NoPendingPromotion() from failure
-                # Account may have retained the private receipt before it could observe
-                # validator inventory. Only this exact promotion outcome can poll again;
-                # other FAILED_PRECONDITION outcomes still need reconciliation.
+                # Account may retain the private receipt before its validator inventory
+                # or protected API binding can be read. Retry only these exact promotion
+                # read failures; other FAILED_PRECONDITION outcomes still need reconciliation.
                 if (name == "RecordPrivatePromotionResult"
                         and failure.code() == self._grpc.StatusCode.FAILED_PRECONDITION
-                        and failure.details() == "Account JWT signer bootstrap enrollment is quarantined: "
-                        "VALIDATOR_INVENTORY_UNAVAILABLE"):
+                        and failure.details() in (
+                            "Account JWT signer bootstrap enrollment is quarantined: "
+                            "VALIDATOR_INVENTORY_UNAVAILABLE",
+                            "Account JWT signer bootstrap enrollment is quarantined: "
+                            "PROTECTED_API_BINDING_UNAVAILABLE",
+                        )):
                     raise
                 if name in ("RecordGenerationResult", "RecordPrivatePromotionResult") and (
                     failure.code() in (self._grpc.StatusCode.ALREADY_EXISTS,

@@ -365,11 +365,15 @@ class MaterializerStateTest(unittest.TestCase):
             def promotion_ack(report, timeout):
                 self.assertEqual(timeout, 1.0)
                 received.append(report)
-                if len(received) == 2:
+                transient_codes = (
+                    "VALIDATOR_INVENTORY_UNAVAILABLE",
+                    "PROTECTED_API_BINDING_UNAVAILABLE",
+                )
+                if 2 <= len(received) <= 3:
                     raise RpcError(
                         GRPC.StatusCode.FAILED_PRECONDITION,
                         "Account JWT signer bootstrap enrollment is quarantined: "
-                        "VALIDATOR_INVENTORY_UNAVAILABLE",
+                        + transient_codes[len(received) - 2],
                     )
                 return SimpleNamespace(
                     **vars(report), public_receipt_digest="recorded-promotion"
@@ -379,15 +383,16 @@ class MaterializerStateTest(unittest.TestCase):
                 SimpleNamespace(RecordPrivatePromotionResult=promotion_ack), 1.0, GRPC
             )
             retained = secret.state["pending_report"]
-            with self.assertRaises(RpcError):
-                materializer.reconcile(pb, stub, secret, marker)
-            secret = materializer.SecretDir(root)
-            self.assertEqual(secret.state["pending_report"], retained)
-            self.assertNotIn("report_held", secret.state)
-            self.assertNotIn("acknowledged_signer", secret.state)
-            self.assertFalse(marker.exists())
+            for _ in range(2):
+                with self.assertRaises(RpcError):
+                    materializer.reconcile(pb, stub, secret, marker)
+                secret = materializer.SecretDir(root)
+                self.assertEqual(secret.state["pending_report"], retained)
+                self.assertNotIn("report_held", secret.state)
+                self.assertNotIn("acknowledged_signer", secret.state)
+                self.assertFalse(marker.exists())
             self.assertTrue(materializer.reconcile(pb, stub, secret, marker))
-            self.assertEqual(received, [generation, promotion, promotion])
+            self.assertEqual(received, [generation, promotion, promotion, promotion])
             self.assertEqual(secret.resource_version, "3")
             self.assertEqual(secret.read_slot("current"), key)
             self.assertEqual(marker.read_text(), "fixture-kid")
