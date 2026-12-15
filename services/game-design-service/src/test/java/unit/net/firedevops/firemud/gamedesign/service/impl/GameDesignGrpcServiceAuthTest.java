@@ -234,8 +234,10 @@ class GameDesignGrpcServiceAuthTest {
     verifyNoInteractions(artifactService);
   }
 
-  @Test
-  void completeLaunchBindingReadDeniesEveryIdentityBeforeOwnerServiceAccess() {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void completeLaunchBindingReadDeniesEveryIdentityBeforeOwnerServiceAccess(
+      boolean verifierConfigured) {
     CompleteLaunchBindingService bindingService = Mockito.mock(CompleteLaunchBindingService.class);
     GameDesignGrpcService service =
         new GameDesignGrpcService(
@@ -252,6 +254,10 @@ class GameDesignGrpcServiceAuthTest {
             new SimpleMeterRegistry());
     ReflectionTestUtils.setField(service, "workloadNamespace", WORKLOAD_NAMESPACE);
 
+    var verifier = Mockito.mock(PendingWorldLaunchReadAuthorizer.class);
+    if (verifierConfigured) {
+      ReflectionTestUtils.setField(service, "pendingWorldLaunchReadAuthorizer", verifier);
+    }
     this.<net.firedevops.firemud.gamedesign.v1.GetCompleteLaunchBindingResponse>assertDeniedMatrix(
         observer ->
             service.getCompleteLaunchBinding(
@@ -268,7 +274,7 @@ class GameDesignGrpcServiceAuthTest {
         "game-session-service",
         "world-management-service",
         "entity-management-service");
-    verifyNoInteractions(bindingService);
+    verifyNoInteractions(bindingService, verifier);
   }
 
   private GameDesignGrpcService newService(

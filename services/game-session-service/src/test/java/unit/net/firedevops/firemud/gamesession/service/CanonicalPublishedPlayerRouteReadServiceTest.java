@@ -88,6 +88,19 @@ class CanonicalPublishedPlayerRouteReadServiceTest {
   }
 
   @Test
+  void publishedReadRefusesFixtureLaunchBeforeReadingPolicy() {
+    var f = fixture();
+    when(f.routeReader().readCurrentTarget(TENANT)).thenReturn(f.route());
+    var association = f.launch().association();
+    when(association.isRunOwnedFixture()).thenReturn(true);
+
+    assertThatThrownBy(() -> f.service().readCurrent(exactRequest(0L, 0L, 0L)))
+        .isInstanceOf(CanonicalPublishedPlayerRouteReadService.InvalidAuthorityException.class);
+    verify(association, never()).launchBindingEvidence();
+    verify(f.policyClient(), never()).listPublishedRealmEntryPolicies(TENANT, VERSION);
+  }
+
+  @Test
   void tenantSelectorOwnerReadRejectsChangedTargetNamespaceBeforeOwnerRead() {
     var f = fixture();
     var request = exactRequest(0L, 0L, 0L);
@@ -327,6 +340,7 @@ class CanonicalPublishedPlayerRouteReadServiceTest {
     when(association.currentRowVersion()).thenReturn(2L);
     when(association.launchBindingEvidence()).thenReturn(completeBinding);
     when(completeBinding.descriptor()).thenReturn(descriptor);
+    when(association.descriptor()).thenReturn(descriptor);
     when(completeBinding.releaseAttestation()).thenReturn(release);
     when(descriptor.targetNamespace()).thenReturn(NAMESPACE);
     when(descriptor.canonicalTenantId()).thenReturn(TENANT);

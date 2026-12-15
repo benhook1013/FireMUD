@@ -407,8 +407,8 @@ public class AccountMembershipAuthorityEventProducer {
             "Committed canonical first JOIN has no positive pair/event readback");
       }
       CompositeSnapshot authority =
-          authorityGenerationRepository.readCompositeSnapshot(
-              ACCOUNT_JWT_ISSUER, accountUuid, List.of(tenantUuid), List.of(tenantUuid));
+          authorityGenerationRepository.establishFirstJoinMembershipBaseline(
+              ACCOUNT_JWT_ISSUER, accountUuid, tenantUuid);
       ScopeState tenant = only(authority.tenants(), "tenant");
       IssuerAccountSourceSnapshot sourceSnapshot =
           sourceEvidenceRepository.readCurrentIssuerAccountSources(ACCOUNT_JWT_ISSUER, accountUuid);

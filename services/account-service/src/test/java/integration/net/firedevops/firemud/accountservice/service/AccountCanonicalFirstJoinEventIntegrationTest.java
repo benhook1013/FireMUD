@@ -7,6 +7,7 @@ import integration.net.firedevops.firemud.accountservice.repository.AccountPostg
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.Objects;
+import java.util.List;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository;
 import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository.SourceChange;
@@ -189,6 +190,27 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
         .isZero();
     assertThat(fixture.count("account_authority_outbox_events", "outbox_stream_key", stream))
         .isZero();
+  }
+
+  @Test
+  void normalFirstJoinEstablishesMembershipGenerationAndExactReplayPreservesIt() {
+    Fixture fixture = new Fixture(newTestContext(), false);
+    assertThat(fixture.membershipGenerations()).isEmpty();
+
+    var first = fixture.commitFirstJoin();
+    assertThat(fixture.membershipGenerations())
+        .containsExactly(first.membershipAuthorityGeneration());
+    assertThat(fixture.commitFirstJoin()).isEqualTo(first);
+    assertThat(fixture.membershipGenerations())
+        .containsExactly(first.membershipAuthorityGeneration());
+    assertThat(fixture.count("account_tenant_membership", "tenant_uuid", fixture.tenantUuid))
+        .isEqualTo(1L);
+    assertThat(
+            fixture.count(
+                "account_authority_outbox_events", "outbox_stream_key", fixture.membershipStream()))
+        .isEqualTo(1L);
+    assertThat(fixture.count("account_audit_outbox", "audit_event_id", first.auditEventId()))
+        .isEqualTo(1L);
   }
 
   @Test
@@ -865,6 +887,10 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
     private Long membershipId;
 
     private Fixture(TestContext context) {
+      this(context, true);
+    }
+
+    private Fixture(TestContext context, boolean seedMembershipGeneration) {
       this.dsl = context.dsl();
       this.transaction = context.transaction();
       this.accounts = new AccountRepository(dsl);
@@ -914,7 +940,7 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
               tenantEvidence.operationId(),
               tenantEvidence.evidenceDigest());
       this.scope = canonicalScope(account.getAccountUuid(), tenantUuid);
-      seedOwnerRowsAndOperation();
+      seedOwnerRowsAndOperation(seedMembershipGeneration);
     }
 
     private Account createAccount() {
@@ -927,14 +953,25 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
       return inTransaction(() -> accounts.save(input));
     }
 
-    private void seedOwnerRowsAndOperation() {
+    private List<Long> membershipGenerations() {
+      return dsl.fetch(
+              "SELECT generation FROM account_authority_generations "
+                  + "WHERE scope_kind='MEMBERSHIP' AND account_uuid=? AND tenant_uuid=?",
+              account.getAccountUuid(),
+              tenantUuid)
+          .getValues("generation", Long.class);
+    }
+
+    private void seedOwnerRowsAndOperation(boolean seedMembershipGeneration) {
       inTransaction(() -> {
         freshTenants.importVerified(tenantEvidence);
         sourceEvidence.initializeIssuerIfAbsent(ACCOUNT_ISSUER);
         generations.initializeTenantIfAbsent(tenantUuid);
-        generations.initialize(
-            AccountAuthorityGenerationRepository.AuthorityScope.membership(
-                account.getAccountUuid(), tenantUuid));
+        if (seedMembershipGeneration) {
+          generations.initialize(
+              AccountAuthorityGenerationRepository.AuthorityScope.membership(
+                  account.getAccountUuid(), tenantUuid));
+        }
         connectScopes.insertCanonical(account.getId(), scope, provenance);
         operations.insertCanonicalIntent(requestId, scope, callerBinding);
         return null;
