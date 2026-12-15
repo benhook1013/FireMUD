@@ -498,8 +498,15 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
   private <T> T withFixtureLaunchOwners(
       RunOwnedCanonicalWorldLaunchEvidence fixtureEvidence, Supplier<T> owner) {
     WorldRuntimeInstallationRegistry registry = runtimeInstallationRegistry;
-    if (registry == null) throw fixtureEvidenceUnavailable();
-    registry.register();
+    if (registry == null) {
+      throw new RegistryUnavailableException("Fixture installation registry is unavailable");
+    }
+    try {
+      registry.register();
+    } catch (org.springframework.transaction.CannotCreateTransactionException unavailable) {
+      throw new RegistryUnavailableException(
+          "Fixture installation registry storage is unavailable", unavailable);
+    }
     return registry.withLaunchOwners(
         fixtureEvidence.gameSessionAssociation().gameInstanceUuid(), owner);
   }

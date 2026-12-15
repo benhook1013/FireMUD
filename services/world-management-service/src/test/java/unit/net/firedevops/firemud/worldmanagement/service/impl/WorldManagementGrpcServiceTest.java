@@ -32,6 +32,7 @@ import net.firedevops.firemud.worldmanagement.service.WorldDesignMutationService
 import net.firedevops.firemud.worldmanagement.service.WorldDraftDesignDigestService;
 import net.firedevops.firemud.worldmanagement.service.WorldInstanceActivationService;
 import net.firedevops.firemud.worldmanagement.service.WorldUpgradeValidationService;
+import net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationRegistry.RegistryUnavailableException;
 import net.firedevops.firemud.worldmanagement.v1.AcquireInitialAdmissionBindHoldRequest;
 import net.firedevops.firemud.worldmanagement.v1.AcquireInitialAdmissionBindHoldResponse;
 import net.firedevops.firemud.worldmanagement.v1.ActivatePreparedWorldInstanceRequest;
@@ -56,6 +57,7 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 import org.springframework.http.HttpStatus;
+import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.ObjectMapper;
 
@@ -753,6 +755,68 @@ class WorldManagementGrpcServiceTest {
 
     assertEquals("55", ref.get().getWorldInstance().getGameInstanceId());
     assertEquals(1L, ref.get().getWorldInstance().getLifecycleEpoch());
+  }
+
+  @Test
+  void fixtureInstallationDependencyFailuresUseTransportUnavailable() {
+    var activation = Mockito.mock(WorldInstanceActivationService.class);
+    var service =
+        new WorldManagementGrpcService(
+            Mockito.mock(PingService.class),
+            Mockito.mock(RoomService.class),
+            activation,
+            Mockito.mock(WorldDraftDesignDigestService.class),
+            Mockito.mock(WorldDesignMutationService.class),
+            Mockito.mock(WorldUpgradeValidationService.class),
+            Mockito.mock(GameplaySessionAttestationService.class),
+            new SimpleMeterRegistry(),
+            new ObjectMapper(),
+            (PublicationReadGuard) null);
+    Mockito.when(activation.prepareWorldInstance(Mockito.any()))
+        .thenThrow(new RegistryUnavailableException("unavailable fixture owner"));
+    Mockito.when(activation.activatePreparedWorldInstance(1L, 55L, 1L))
+        .thenThrow(new CannotCreateTransactionException("unavailable fixture storage"));
+
+    var prepare = unavailableObserver(PrepareWorldInstanceResponse.class);
+    service.prepareWorldInstance(
+        PrepareWorldInstanceRequest.newBuilder()
+            .setTenantId("1")
+            .setGameInstanceId("55")
+            .setGameTemplateId("7")
+            .setControlPlaneRequestId("cp-1")
+            .setLaunchDescriptorId("ld-1")
+            .setVersionId("11")
+            .setRuntimeFlagsJson("{}")
+            .setGenerationConfigRevision("genrev-11")
+            .setReleaseBundleId("77")
+            .setPublishedReleaseBundleRef("prb:1:11:77")
+            .setVersionStateEpoch(4L)
+            .build(),
+        prepare);
+    assertOnlyTransportUnavailable(prepare);
+
+    var activate = unavailableObserver(ActivatePreparedWorldInstanceResponse.class);
+    service.activatePreparedWorldInstance(
+        ActivatePreparedWorldInstanceRequest.newBuilder()
+            .setTenantId("1")
+            .setGameInstanceId("55")
+            .setExpectedLifecycleEpoch(1L)
+            .build(),
+        activate);
+    assertOnlyTransportUnavailable(activate);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static <T> StreamObserver<T> unavailableObserver(Class<T> responseType) {
+    return (StreamObserver<T>) Mockito.mock(StreamObserver.class);
+  }
+
+  private static void assertOnlyTransportUnavailable(StreamObserver<?> observer) {
+    var error = org.mockito.ArgumentCaptor.forClass(Throwable.class);
+    Mockito.verify(observer).onError(error.capture());
+    assertEquals(
+        io.grpc.Status.Code.UNAVAILABLE, io.grpc.Status.fromThrowable(error.getValue()).getCode());
+    Mockito.verifyNoMoreInteractions(observer);
   }
 
   @Test
