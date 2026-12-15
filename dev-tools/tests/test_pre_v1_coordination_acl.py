@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from itertools import pairwise
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -108,12 +108,13 @@ class PreV1NamedCoordinationAclRenderTest(unittest.TestCase):
         self.assertEqual(2, len(boundaries))
         boundaries.append(len(command))
         users = {}
+        password_rules = {}
         for start, end in pairwise(boundaries):
             name, *rules = command[start + 1 : end]
             self.assertNotIn(name, users)
-            # The existing opaque fixture credential is not compared or printed.
             self.assertEqual(["reset", "on"], rules[:2])
-            self.assertTrue(rules[2].startswith(">"))
+            self.assertTrue(rules[2].startswith(">") and len(rules[2]) > 1, "Missing named fixture password rule")
+            password_rules[name] = rules[2][1:]
             self.assertEqual("resetchannels", rules[3])
             users[name] = rules[4:]
         self.assertEqual(EXPECTED_KEYS.keys(), users.keys())
@@ -137,9 +138,12 @@ class PreV1NamedCoordinationAclRenderTest(unittest.TestCase):
                 matches = (uri.scheme, uri.port, uri.username, uri.hostname, uri.path) == (
                     "redis", 6379, principal, "redis-coord", "/0",
                 )
+                password_matches = uri.password is not None and unquote(uri.password, errors="strict") == password_rules[principal]
             except ValueError:
                 matches = False
+                password_matches = False
             self.assertTrue(matches, f"{variable} must use its named principal and the local Coordination Redis endpoint")
+            self.assertTrue(password_matches, f"{variable} must match its named fixture password rule")
 
 
 if __name__ == "__main__":
