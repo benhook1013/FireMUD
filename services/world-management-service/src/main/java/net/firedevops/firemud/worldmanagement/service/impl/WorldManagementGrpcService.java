@@ -28,9 +28,9 @@ import net.firedevops.firemud.worldmanagement.service.WorldDesignMutationService
 import net.firedevops.firemud.worldmanagement.service.WorldDraftDesignDigestService;
 import net.firedevops.firemud.worldmanagement.service.WorldInstanceActivationService;
 import net.firedevops.firemud.worldmanagement.service.WorldUpgradeValidationService;
+import net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationRegistry.RegistryUnavailableException;
 import net.firedevops.firemud.worldmanagement.v1.AcquireInitialAdmissionBindHoldRequest;
 import net.firedevops.firemud.worldmanagement.v1.AcquireInitialAdmissionBindHoldResponse;
-import net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationRegistry.RegistryUnavailableException;
 import net.firedevops.firemud.worldmanagement.v1.ActivatePreparedWorldInstanceRequest;
 import net.firedevops.firemud.worldmanagement.v1.ActivatePreparedWorldInstanceResponse;
 import net.firedevops.firemud.worldmanagement.v1.ApplyWorldDesignMutationRequest;
@@ -197,7 +197,8 @@ public class WorldManagementGrpcService
       builder.setWorldInstance(toProto(snapshot));
     } catch (RegistryUnavailableException unavailable) {
       responseObserver.onError(
-          Status.UNAVAILABLE.withDescription("World runtime installation registry unavailable")
+          Status.UNAVAILABLE
+              .withDescription("World runtime installation registry unavailable")
               .asRuntimeException());
       return;
     } catch (IllegalArgumentException ex) {
@@ -228,7 +229,8 @@ public class WorldManagementGrpcService
       builder.setWorldInstance(toProto(snapshot));
     } catch (RegistryUnavailableException unavailable) {
       responseObserver.onError(
-          Status.UNAVAILABLE.withDescription("World runtime installation registry unavailable")
+          Status.UNAVAILABLE
+              .withDescription("World runtime installation registry unavailable")
               .asRuntimeException());
       return;
     } catch (IllegalArgumentException ex) {

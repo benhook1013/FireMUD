@@ -65,8 +65,7 @@ public class RunOwnedFixtureInitialAdmissionHoldConfiguration {
                     .getReadRunOwnedFixtureStartRoomMethod()
                     .getFullMethodName()
                     .equals(method)
-                || RunOwnedFixtureLookWorldServiceGrpc
-                    .getReadRunOwnedFixtureLookRoomMethod()
+                || RunOwnedFixtureLookWorldServiceGrpc.getReadRunOwnedFixtureLookRoomMethod()
                     .getFullMethodName()
                     .equals(method))
             && headers.containsKey(AUTHORIZATION)) {
