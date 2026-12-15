@@ -165,6 +165,35 @@ class WorldCanonicalInstanceLifecycleReadGrpcServiceTest {
   }
 
   @Test
+  void fixtureOnlyCompositionReadsTheFixtureOwnerOnce() {
+    var repository = mock(WorldCanonicalInstanceLifecycleReadRepository.class);
+    var service = WorldCanonicalInstanceLifecycleReadGrpcService.fixtureOnly(repository, "test");
+    var read = request("test");
+    var evidence =
+        new WorldRunOwnedFixtureLifecycleEvidence(
+            read,
+            read.expectedReleaseAttestationDigest(),
+            "sha256:" + "e".repeat(64),
+            "ACTIVE",
+            3,
+            4);
+    when(repository.readRunOwnedFixture(read)).thenReturn(Optional.of(evidence));
+
+    var result =
+        call(
+            service,
+            WorldCanonicalInstanceLifecycleGrpcCodec.toRequest(read),
+            peer("game-session-service", "test"));
+
+    assertThat(result.error).isNull();
+    assertThat(result.completed).isTrue();
+    assertThat(WorldCanonicalInstanceLifecycleGrpcCodec.fromFixtureResponse(read, result.value))
+        .isEqualTo(evidence);
+    verify(repository).readRunOwnedFixture(read);
+    verifyNoMoreInteractions(repository);
+  }
+
+  @Test
   void mapsSpringResourceFailureToUnavailableWithoutLeakingStorageDetails() {
     var repository = mock(WorldCanonicalInstanceLifecycleReadRepository.class);
     var service = new WorldCanonicalInstanceLifecycleReadGrpcService(repository, "test");
