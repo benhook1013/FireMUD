@@ -70,16 +70,22 @@ public final class WorldCanonicalInstanceLifecycleReadGrpcService
 
     WorldCanonicalInstanceLifecycleEvidence evidence;
     try {
-      evidence = repository.read(readRequest).orElse(null);
-      if (evidence == null) {
-        var fixture = repository.readRunOwnedFixture(readRequest).orElse(null);
-        if (fixture != null) {
-          responseObserver.onNext(
-              WorldCanonicalInstanceLifecycleGrpcCodec.toFixtureResponse(readRequest, fixture));
-          responseObserver.onCompleted();
-          return;
-        }
+      var variant = repository.readLifecycleVariant(readRequest).orElse(null);
+      if (variant
+          instanceof
+          WorldCanonicalInstanceLifecycleReadRepository.LifecycleVariant.Fixture fixture) {
+        responseObserver.onNext(
+            WorldCanonicalInstanceLifecycleGrpcCodec.toFixtureResponse(
+                readRequest, fixture.evidence()));
+        responseObserver.onCompleted();
+        return;
       }
+      evidence =
+          variant
+                  instanceof
+                  WorldCanonicalInstanceLifecycleReadRepository.LifecycleVariant.Authored authored
+              ? authored.evidence()
+              : null;
     } catch (
         WorldCanonicalInstanceLifecycleReadRepository.InvalidLifecycleEvidenceException
             inconsistent) {

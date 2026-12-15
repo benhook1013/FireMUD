@@ -116,6 +116,41 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
         }));
   }
 
+  public sealed interface LifecycleVariant {
+    record Authored(WorldCanonicalInstanceLifecycleEvidence evidence) implements LifecycleVariant {}
+
+    record Fixture(WorldRunOwnedFixtureLifecycleEvidence evidence) implements LifecycleVariant {}
+  }
+
+  /** Selects the stored lifecycle variant in one read-only owner snapshot. */
+  public Optional<LifecycleVariant> readLifecycleVariant(
+      WorldCanonicalInstanceLifecycleEvidence.Request request) {
+    Objects.requireNonNull(request, "request");
+    requireNoActiveTransaction("World canonical lifecycle read");
+    return Optional.ofNullable(
+        transaction.execute(status -> {
+          requireReadOnlyRepeatableReadOwnerTransaction();
+          try {
+            var selected =
+                associationRepository.readOwnerAssociationInOwnerTransaction(
+                    request.canonicalGameInstanceId());
+            if (selected.isEmpty()) return null;
+            var association = selected.orElseThrow();
+            if (association.isRunOwnedFixture()) {
+              var snapshot = readRunOwnedFixtureSnapshot(request, association);
+              return snapshot == null ? null : new LifecycleVariant.Fixture(snapshot.lifecycle());
+            }
+            var evidence = readAuthoredLifecycle(request, association, false);
+            return evidence == null ? null : new LifecycleVariant.Authored(evidence);
+          } catch (
+              WorldCanonicalInstanceAssociationRepository.InvalidAssociationEvidenceException
+                  inconsistent) {
+            throw new InvalidLifecycleEvidenceException(
+                "Canonical World association source evidence is inconsistent", inconsistent);
+          }
+        }));
+  }
+
   /**
    * Reads the exact run-owned fixture lifecycle. A fixture has no Human release attestation: its
    * request carries the retained fixture descriptor digests and the fixture provenance digest in
@@ -218,24 +253,7 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
               request.canonicalGameInstanceId());
       if (maybeAssociation.isEmpty()) return null;
       WorldCanonicalInstanceAssociation association = maybeAssociation.orElseThrow();
-      if (!association.isRunOwnedFixture() || !matchesFixtureRequest(request, association)) {
-        return null;
-      }
-      Record row =
-          dsl.fetchOne(
-              "SELECT status,lifecycle_epoch,row_version FROM world_instance WHERE id=?",
-              association.worldInstanceId());
-      if (row == null) return null;
-      var fixture = association.runOwnedFixture();
-      return new RunOwnedFixtureSnapshot(
-          association,
-          new WorldRunOwnedFixtureLifecycleEvidence(
-              request,
-              fixture.fixtureProvenanceDigest(),
-              fixture.preparationInputDigest(),
-              required(row, "status", String.class),
-              required(row, "lifecycle_epoch", Long.class),
-              required(row, "row_version", Long.class)));
+      return readRunOwnedFixtureSnapshot(request, association);
     } catch (org.springframework.dao.DataAccessException | DataAccessException unavailable) {
       throw unavailable;
     } catch (
@@ -244,6 +262,29 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
       throw new InvalidLifecycleEvidenceException(
           "Canonical World fixture association source evidence is inconsistent", inconsistent);
     }
+  }
+
+  private RunOwnedFixtureSnapshot readRunOwnedFixtureSnapshot(
+      WorldCanonicalInstanceLifecycleEvidence.Request request,
+      WorldCanonicalInstanceAssociation association) {
+    if (!association.isRunOwnedFixture() || !matchesFixtureRequest(request, association)) {
+      return null;
+    }
+    Record row =
+        dsl.fetchOne(
+            "SELECT status,lifecycle_epoch,row_version FROM world_instance WHERE id=?",
+            association.worldInstanceId());
+    if (row == null) return null;
+    var fixture = association.runOwnedFixture();
+    return new RunOwnedFixtureSnapshot(
+        association,
+        new WorldRunOwnedFixtureLifecycleEvidence(
+            request,
+            fixture.fixtureProvenanceDigest(),
+            fixture.preparationInputDigest(),
+            required(row, "status", String.class),
+            required(row, "lifecycle_epoch", Long.class),
+            required(row, "row_version", Long.class)));
   }
 
   private long requireRunOwnedFixtureStartRoom(WorldCanonicalInstanceAssociation association) {
@@ -351,18 +392,7 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
                   request.canonicalGameInstanceId());
       if (maybeAssociation.isEmpty()) return null;
       WorldCanonicalInstanceAssociation association = maybeAssociation.orElseThrow();
-      // The run-owned fixture has no Human launch binding; it answers readRunOwnedFixture only.
-      if (association.isRunOwnedFixture() || !matchesRequest(request, association)) return null;
-
-      Record preparation =
-          dsl.fetchOne(
-              "SELECT canonical_game_instance_id, capture_id, graph_sha256, input_digest, input_json, "
-                  + "graph_bytes, world_instance_id, private_game_instance_key, region_count, zone_count, "
-                  + "room_count, exit_count, storage_status "
-                  + "FROM world_canonical_instance_preparation WHERE canonical_game_instance_id = ?",
-              request.canonicalGameInstanceId());
-      if (preparation == null) return null;
-      return readMaterialized(request, association, preparation, lockLifecycleRow);
+      return readAuthoredLifecycle(request, association, lockLifecycleRow);
     } catch (org.springframework.dao.DataAccessException | DataAccessException unavailable) {
       throw unavailable;
     } catch (
@@ -371,6 +401,24 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
       throw new InvalidLifecycleEvidenceException(
           "Canonical World association source evidence is inconsistent", inconsistent);
     }
+  }
+
+  private WorldCanonicalInstanceLifecycleEvidence readAuthoredLifecycle(
+      WorldCanonicalInstanceLifecycleEvidence.Request request,
+      WorldCanonicalInstanceAssociation association,
+      boolean lockLifecycleRow) {
+    // The run-owned fixture has no Human launch binding; it answers readRunOwnedFixture only.
+    if (association.isRunOwnedFixture() || !matchesRequest(request, association)) return null;
+
+    Record preparation =
+        dsl.fetchOne(
+            "SELECT canonical_game_instance_id, capture_id, graph_sha256, input_digest, input_json, "
+                + "graph_bytes, world_instance_id, private_game_instance_key, region_count, zone_count, "
+                + "room_count, exit_count, storage_status "
+                + "FROM world_canonical_instance_preparation WHERE canonical_game_instance_id = ?",
+            request.canonicalGameInstanceId());
+    if (preparation == null) return null;
+    return readMaterialized(request, association, preparation, lockLifecycleRow);
   }
 
   private WorldCanonicalInstanceLifecycleEvidence readMaterialized(

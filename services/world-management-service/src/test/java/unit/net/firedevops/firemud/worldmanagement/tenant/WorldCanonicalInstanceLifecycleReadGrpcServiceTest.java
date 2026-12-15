@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import com.google.protobuf.ByteString;
@@ -118,7 +119,7 @@ class WorldCanonicalInstanceLifecycleReadGrpcServiceTest {
     var repository = mock(WorldCanonicalInstanceLifecycleReadRepository.class);
     var service = new WorldCanonicalInstanceLifecycleReadGrpcService(repository, "test");
     var read = request("test");
-    when(repository.read(read)).thenReturn(Optional.empty());
+    when(repository.readLifecycleVariant(read)).thenReturn(Optional.empty());
 
     var result =
         call(
@@ -127,7 +128,40 @@ class WorldCanonicalInstanceLifecycleReadGrpcServiceTest {
             peer("game-session-service", "test"));
 
     assertThat(result.error).isEqualTo(Status.Code.NOT_FOUND);
-    verify(repository).read(read);
+    verify(repository).readLifecycleVariant(read);
+  }
+
+  @Test
+  void fixtureLifecycleUsesTheSelectedOwnerVariantWithoutASecondRead() {
+    var repository = mock(WorldCanonicalInstanceLifecycleReadRepository.class);
+    var service = new WorldCanonicalInstanceLifecycleReadGrpcService(repository, "test");
+    var read = request("test");
+    var evidence =
+        new WorldRunOwnedFixtureLifecycleEvidence(
+            read,
+            read.expectedReleaseAttestationDigest(),
+            "sha256:" + "e".repeat(64),
+            "ACTIVE",
+            3,
+            4);
+    when(repository.readLifecycleVariant(read))
+        .thenReturn(
+            Optional.of(
+                new WorldCanonicalInstanceLifecycleReadRepository.LifecycleVariant.Fixture(
+                    evidence)));
+
+    var result =
+        call(
+            service,
+            WorldCanonicalInstanceLifecycleGrpcCodec.toRequest(read),
+            peer("game-session-service", "test"));
+
+    assertThat(result.error).isNull();
+    assertThat(result.completed).isTrue();
+    assertThat(WorldCanonicalInstanceLifecycleGrpcCodec.fromFixtureResponse(read, result.value))
+        .isEqualTo(evidence);
+    verify(repository).readLifecycleVariant(read);
+    verifyNoMoreInteractions(repository);
   }
 
   @Test
@@ -135,7 +169,7 @@ class WorldCanonicalInstanceLifecycleReadGrpcServiceTest {
     var repository = mock(WorldCanonicalInstanceLifecycleReadRepository.class);
     var service = new WorldCanonicalInstanceLifecycleReadGrpcService(repository, "test");
     var read = request("test");
-    when(repository.read(read))
+    when(repository.readLifecycleVariant(read))
         .thenThrow(new DataAccessResourceFailureException("private storage detail"));
 
     var result =
@@ -146,7 +180,7 @@ class WorldCanonicalInstanceLifecycleReadGrpcServiceTest {
 
     assertThat(result.error).isEqualTo(Status.Code.UNAVAILABLE);
     assertThat(result.description).doesNotContain("private storage detail");
-    verify(repository).read(read);
+    verify(repository).readLifecycleVariant(read);
   }
 
   @Test
@@ -154,7 +188,7 @@ class WorldCanonicalInstanceLifecycleReadGrpcServiceTest {
     var repository = mock(WorldCanonicalInstanceLifecycleReadRepository.class);
     var service = new WorldCanonicalInstanceLifecycleReadGrpcService(repository, "test");
     var read = request("test");
-    when(repository.read(read))
+    when(repository.readLifecycleVariant(read))
         .thenThrow(new CannotCreateTransactionException("private transaction detail"));
 
     var result =
@@ -167,7 +201,7 @@ class WorldCanonicalInstanceLifecycleReadGrpcServiceTest {
     assertThat(result.description)
         .isEqualTo("Canonical World lifecycle storage is temporarily unavailable")
         .doesNotContain("private transaction detail");
-    verify(repository).read(read);
+    verify(repository).readLifecycleVariant(read);
   }
 
   @Test
@@ -183,7 +217,7 @@ class WorldCanonicalInstanceLifecycleReadGrpcServiceTest {
       var repository = mock(WorldCanonicalInstanceLifecycleReadRepository.class);
       var service = new WorldCanonicalInstanceLifecycleReadGrpcService(repository, "test");
       var read = request("test");
-      when(repository.read(read)).thenThrow(failure.failure);
+      when(repository.readLifecycleVariant(read)).thenThrow(failure.failure);
 
       var result =
           call(
@@ -193,7 +227,7 @@ class WorldCanonicalInstanceLifecycleReadGrpcServiceTest {
 
       assertThat(result.error).isEqualTo(failure.expectedCode);
       assertThat(result.description).doesNotContain("private SQL detail");
-      verify(repository).read(read);
+      verify(repository).readLifecycleVariant(read);
     }
   }
 
@@ -202,7 +236,7 @@ class WorldCanonicalInstanceLifecycleReadGrpcServiceTest {
     var repository = mock(WorldCanonicalInstanceLifecycleReadRepository.class);
     var service = new WorldCanonicalInstanceLifecycleReadGrpcService(repository, "test");
     var read = request("test");
-    when(repository.read(read))
+    when(repository.readLifecycleVariant(read))
         .thenThrow(new org.jooq.exception.TooManyRowsException("private duplicate evidence"));
 
     var result =
@@ -213,7 +247,7 @@ class WorldCanonicalInstanceLifecycleReadGrpcServiceTest {
 
     assertThat(result.error).isEqualTo(Status.Code.FAILED_PRECONDITION);
     assertThat(result.description).doesNotContain("private duplicate evidence");
-    verify(repository).read(read);
+    verify(repository).readLifecycleVariant(read);
   }
 
   @Test
