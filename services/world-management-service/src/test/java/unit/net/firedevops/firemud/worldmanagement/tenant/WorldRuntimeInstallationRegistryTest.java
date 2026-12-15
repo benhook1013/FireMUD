@@ -34,6 +34,38 @@ class WorldRuntimeInstallationRegistryTest {
   }
 
   @Test
+  void registryTransactionStartAndExplicitShutdownStatesAreUnavailable() {
+    var notConnected =
+        new org.springframework.transaction.CannotCreateTransactionException("test unavailable");
+    assertThatThrownBy(() ->
+            WorldRuntimeInstallationRegistry.registryStorage(() -> {
+              throw notConnected;
+            }))
+        .isInstanceOf(WorldRuntimeInstallationRegistry.RegistryUnavailableException.class)
+        .hasCause(notConnected);
+
+    for (String state : java.util.List.of("57P01", "57P02", "57P03")) {
+      var unavailable =
+          new org.jooq.exception.DataAccessException("test", new SQLException("test", state));
+      assertThatThrownBy(() ->
+              WorldRuntimeInstallationRegistry.registryStorage(() -> {
+                throw unavailable;
+              }))
+          .isInstanceOf(WorldRuntimeInstallationRegistry.RegistryUnavailableException.class)
+          .hasCause(unavailable);
+    }
+    for (String state : java.util.List.of("57014", "23514")) {
+      var unrelated =
+          new org.jooq.exception.DataAccessException("test", new SQLException("test", state));
+      assertThatThrownBy(() ->
+              WorldRuntimeInstallationRegistry.registryStorage(() -> {
+                throw unrelated;
+              }))
+          .isSameAs(unrelated);
+    }
+  }
+
+  @Test
   void unavailableDefaultSourceRefusesPreflightWithoutAnyDatabaseAccess() {
     var dsl = mock(DSLContext.class);
     var transactions = mock(PlatformTransactionManager.class);

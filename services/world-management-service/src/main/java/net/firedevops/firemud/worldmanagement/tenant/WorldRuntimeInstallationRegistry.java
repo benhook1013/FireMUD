@@ -8,6 +8,7 @@ import java.util.function.Supplier;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import org.jooq.DSLContext;
 import org.jooq.Record;
+import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -232,19 +233,26 @@ public final class WorldRuntimeInstallationRegistry {
   static <T> T registryStorage(Supplier<T> operation) {
     try {
       return operation.get();
-    } catch (org.jooq.exception.DataAccessException
+    } catch (CannotCreateTransactionException
+        | org.jooq.exception.DataAccessException
         | org.springframework.dao.DataAccessException failure) {
-      if (isRegistryConnectionFailure(failure)) {
+      if (isStorageConnectionUnavailable(failure)) {
         throw new RegistryUnavailableException(STORAGE_UNAVAILABLE, failure);
       }
       throw failure;
     }
   }
 
-  private static boolean isRegistryConnectionFailure(Throwable failure) {
+  /** Connection loss only; SQL rejections and query cancellations retain their own semantics. */
+  public static boolean isStorageConnectionUnavailable(Throwable failure) {
+    if (failure instanceof CannotCreateTransactionException) return true;
     for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
       if (cause instanceof SQLException sql && sql.getSQLState() != null) {
-        return sql.getSQLState().startsWith("08");
+        String state = sql.getSQLState();
+        return state.startsWith("08")
+            || "57P01".equals(state)
+            || "57P02".equals(state)
+            || "57P03".equals(state);
       }
     }
     return failure instanceof org.springframework.dao.DataAccessResourceFailureException;
