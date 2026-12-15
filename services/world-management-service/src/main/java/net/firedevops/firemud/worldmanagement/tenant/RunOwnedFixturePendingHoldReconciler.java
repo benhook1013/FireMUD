@@ -1,5 +1,7 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.util.Objects;
 import java.util.UUID;
@@ -53,6 +55,11 @@ public final class RunOwnedFixturePendingHoldReconciler {
                   case PENDING -> "GS_OWNER_PENDING";
                   case COMMITTED, ABORTED -> "none";
                 };
+      } catch (StatusRuntimeException ownerReadFailure) {
+        if (ownerReadFailure.getStatus().getCode() == Status.Code.UNAVAILABLE) {
+          code = "GS_OWNER_READ_UNAVAILABLE";
+        }
+        // Any unconfirmed owner read leaves the durable hold pending.
       } catch (RuntimeException unavailableOrUnconfirmed) {
         // Uncertain observations cannot authorize a write; revisit on the next scan.
       } finally {
