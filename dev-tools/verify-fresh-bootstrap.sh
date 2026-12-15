@@ -111,7 +111,7 @@ if [[ "$FIREMUD_SMOKE_ADMISSION_QUALIFICATION" == "baseline" ]]; then
 else
   echo "Fresh bootstrap proof: destroy this run-owned compose project's containers, networks, and named volumes, then rebuild and run held-admission edge checks plus the isolated backend LOGIN -> PLAY -> LOOK proof."
 fi
-echo "Destroyed named volumes: postgres-data, redis-coord-data, minio-data"
+echo "Reset removes all named volumes in the selected run-owned Compose configuration, including the signer volumes pre-v1-jwt-secret and pre-v1-jwks-projection"
 if [[ -n "$FIREMUD_SMOKE_NO_CACHE_SERVICES" ]]; then
   echo "Forcing no-cache compose rebuild for: ${FIREMUD_SMOKE_NO_CACHE_SERVICES//,/ }"
 fi

@@ -26,6 +26,12 @@ class FixtureWebSocketTransportTest(unittest.TestCase):
         self.assertEqual(("LOOK", 60), configured[-1][2:])
 
     def test_certificate_is_local_verified_and_never_inherited_in_excluded_modes(self):
+        self.check_websocket_client_fixture()
+
+    def test_encrypted_fixture_key_is_not_replaced(self):
+        self.check_websocket_client_fixture(check_unusable_key=True)
+
+    def check_websocket_client_fixture(self, *, check_unusable_key=False):
         with tempfile.TemporaryDirectory() as directory:
             claim = Path(directory)
             cert_root = claim / "fixture.grpc-mtls"
@@ -104,12 +110,13 @@ class FixtureWebSocketTransportTest(unittest.TestCase):
                     timeout=20,
                 )
 
-            for settings in (
+            excluded_settings = (
                 {"FIREMUD_SMOKE_CANONICAL_TRANSPORT_FIXTURE_ENABLED": "false"},
                 {"FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED": "false"},
                 {"FIREMUD_SMOKE_ADMISSION_QUALIFICATION": "held"},
                 {"FIREMUD_SMOKE_RUNTIME_DIGESTS": "protected-digest"},
-            ):
+            )
+            for settings in excluded_settings:
                 result = configure("create-or-verify", **settings)
                 self.assertEqual(0, result.returncode, result.stderr)
                 self.assertEqual(b"", result.stdout)
@@ -128,6 +135,17 @@ class FixtureWebSocketTransportTest(unittest.TestCase):
             self.assertEqual(0, reused.returncode, reused.stderr)
             self.assertEqual(created.stdout, reused.stdout)
 
+            key = cert.with_suffix(".key")
+            original_files = (cert.read_bytes(), key.read_bytes())
+            for settings in excluded_settings:
+                with self.subTest(retained_exclusion=settings):
+                    result = configure("reuse-only", **settings)
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    self.assertEqual(b"", result.stdout)
+                    self.assertTrue(original_files == (cert.read_bytes(), key.read_bytes()))
+
+            if not check_unusable_key:
+                return
             # Only this test's generated key is read and replaced, never a real fixture.
             key = cert.with_suffix(".key")
             encrypted_key = subprocess.check_output(

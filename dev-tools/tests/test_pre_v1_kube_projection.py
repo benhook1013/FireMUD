@@ -1,12 +1,14 @@
 """Normal startup for the isolated ConfigMap projection used by Compose smoke."""
 
 import importlib.util
+import io
 import json
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from email.message import Message
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 from unittest.mock import Mock, patch
 
 MODULE = Path(__file__).resolve().parents[1] / "smoke/pre-v1-kube-api-standin.py"
@@ -42,6 +44,52 @@ class ProjectionStartupTest(unittest.TestCase):
             self.assertEqual(restored.data, first.data)
             self.assertEqual(restored.resource_version, 1)
             self.assertEqual(current.readlink(), generation)
+
+    def test_fixture_post_and_patch_accept_finite_complete_bodies(self):
+        with tempfile.TemporaryDirectory() as root:
+            state = seeded_state(root)
+            state.lock = Lock()
+            state.token = "inert-kube-test"
+            state.username = "system:serviceaccount:fixture:fixture-account"
+            state.restore_or_seed()
+            handler_type = standin.make_handler(state)
+
+            def call(method, path, payload, content_type):
+                body = json.dumps(payload).encode()
+                handler = handler_type.__new__(handler_type)
+                handler.path = path
+                handler.headers = Message()
+                handler.headers["Authorization"] = "Bearer inert-kube-test"
+                handler.headers["Content-Length"] = str(len(body))
+                handler.headers["Content-Type"] = content_type
+                handler.rfile = io.BufferedReader(io.BytesIO(body))
+                handler.connection = Mock()
+                handler.connection.gettimeout.return_value = standin.HTTP_IO_TIMEOUT_SECONDS
+                handler.reply = Mock()
+                getattr(handler, "do_" + method)()
+                self.assertEqual(handler.rfile.read(), b"")
+                self.assertGreater(handler.connection.settimeout.call_args_list[0].args[0], 0)
+                self.assertEqual(
+                    handler.connection.settimeout.call_args.args[0], standin.HTTP_IO_TIMEOUT_SECONDS
+                )
+                handler.reply.assert_called_once()
+                return handler.reply.call_args.args
+
+            status, review = call(
+                "POST",
+                "/apis/authentication.k8s.io/v1/selfsubjectreviews",
+                {"kind": "SelfSubjectReview", "apiVersion": "authentication.k8s.io/v1"},
+                "application/json",
+            )
+            self.assertEqual((201, state.username), (status, review["status"]["userInfo"]["username"]))
+            status, config = call(
+                "PATCH",
+                "/api/v1/namespaces/fixture/configmaps/jwt-jwks",
+                {"metadata": {"resourceVersion": "1"}, "data": {"jwt-generation.json": '{"generation":2}'}},
+                "application/merge-patch+json",
+            )
+            self.assertEqual((200, "2"), (status, config["metadata"]["resourceVersion"]))
+            self.assertEqual({"generation": 2}, json.loads((Path(root) / "jwt-generation.json").read_text()))
 
     def test_restore_preserves_literal_crlf_and_rejects_newline_drift(self):
         with tempfile.TemporaryDirectory() as root:
