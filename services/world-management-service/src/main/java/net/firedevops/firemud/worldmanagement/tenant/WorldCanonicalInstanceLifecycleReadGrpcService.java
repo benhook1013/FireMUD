@@ -24,10 +24,24 @@ public final class WorldCanonicalInstanceLifecycleReadGrpcService
         .WorldCanonicalInstanceLifecycleReadServiceImplBase {
   private final WorldCanonicalInstanceLifecycleReadRepository repository;
   private final String trustedNamespace;
+  private final boolean fixtureOnly;
 
   public WorldCanonicalInstanceLifecycleReadGrpcService(
       WorldCanonicalInstanceLifecycleReadRepository repository,
       @Value("${firemud.grpc.workload-namespace:}") String trustedNamespace) {
+    this(repository, trustedNamespace, false);
+  }
+
+  public static WorldCanonicalInstanceLifecycleReadGrpcService fixtureOnly(
+      WorldCanonicalInstanceLifecycleReadRepository repository, String trustedNamespace) {
+    return new WorldCanonicalInstanceLifecycleReadGrpcService(repository, trustedNamespace, true);
+  }
+
+  private WorldCanonicalInstanceLifecycleReadGrpcService(
+      WorldCanonicalInstanceLifecycleReadRepository repository,
+      String trustedNamespace,
+      boolean fixtureOnly) {
+    this.fixtureOnly = fixtureOnly;
     this.repository = Objects.requireNonNull(repository, "repository");
     if (!GrpcPeerIdentity.isValidNamespace(trustedNamespace)) {
       throw new IllegalArgumentException("World workload namespace is invalid");
@@ -70,7 +84,13 @@ public final class WorldCanonicalInstanceLifecycleReadGrpcService
 
     WorldCanonicalInstanceLifecycleEvidence evidence;
     try {
-      var variant = repository.readLifecycleVariant(readRequest).orElse(null);
+      var variant =
+          fixtureOnly
+              ? repository
+                  .readRunOwnedFixture(readRequest)
+                  .map(WorldCanonicalInstanceLifecycleReadRepository.LifecycleVariant.Fixture::new)
+                  .orElse(null)
+              : repository.readLifecycleVariant(readRequest).orElse(null);
       if (variant
           instanceof
           WorldCanonicalInstanceLifecycleReadRepository.LifecycleVariant.Fixture fixture) {

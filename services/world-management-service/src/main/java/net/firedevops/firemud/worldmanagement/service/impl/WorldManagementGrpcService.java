@@ -66,6 +66,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.grpc.server.service.GrpcService;
+import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.ObjectMapper;
 
@@ -195,7 +196,7 @@ public class WorldManagementGrpcService
                   request.getVersionStateEpoch(),
                   request.getRemapSetId().isBlank() ? null : request.getRemapSetId()));
       builder.setWorldInstance(toProto(snapshot));
-    } catch (RegistryUnavailableException unavailable) {
+    } catch (RegistryUnavailableException | CannotCreateTransactionException unavailable) {
       responseObserver.onError(
           Status.UNAVAILABLE
               .withDescription("World runtime installation registry unavailable")
@@ -227,7 +228,7 @@ public class WorldManagementGrpcService
                   request.getGameInstanceId(), "gameInstanceId"),
               request.getExpectedLifecycleEpoch());
       builder.setWorldInstance(toProto(snapshot));
-    } catch (RegistryUnavailableException unavailable) {
+    } catch (RegistryUnavailableException | CannotCreateTransactionException unavailable) {
       responseObserver.onError(
           Status.UNAVAILABLE
               .withDescription("World runtime installation registry unavailable")
