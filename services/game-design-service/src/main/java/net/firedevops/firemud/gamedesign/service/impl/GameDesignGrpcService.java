@@ -1,6 +1,8 @@
 package net.firedevops.firemud.gamedesign.service.impl;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import io.micrometer.core.annotation.Timed;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -1141,6 +1143,19 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
               "GetCompleteLaunchBinding",
               completeLaunchBindingErrorCode(ex.getMessage()),
               ex.getMessage()));
+    } catch (StatusRuntimeException ownerFailure) {
+      switch (ownerFailure.getStatus().getCode()) {
+        case UNAVAILABLE, DEADLINE_EXCEEDED, RESOURCE_EXHAUSTED -> {
+          responseObserver.onError(
+              Status.UNAVAILABLE.withDescription("Pending World launch owner read unavailable")
+                  .asRuntimeException());
+          return;
+        }
+        default ->
+            builder.setError(
+                GrpcAppErrors.internal(
+                    meterRegistry, logger, "GetCompleteLaunchBinding", ownerFailure));
+      }
     } catch (Exception ex) {
       builder.setError(
           GrpcAppErrors.internal(meterRegistry, logger, "GetCompleteLaunchBinding", ex));
