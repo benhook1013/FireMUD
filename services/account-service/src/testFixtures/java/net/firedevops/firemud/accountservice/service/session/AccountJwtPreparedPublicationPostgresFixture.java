@@ -107,12 +107,15 @@ public final class AccountJwtPreparedPublicationPostgresFixture {
                 publicMount,
                 identity))
         .isEqualTo(12L);
+    // Observe before opening the owner transaction, as the production caller does.
+    // PostgreSQL's transaction timestamp does not advance with the inventory clock.
+    InventorySnapshot promotionInventory = currentInventory(dsl, context);
     assertThat(
             inTransaction(
                 transaction,
                 () ->
                     readiness.readCurrentPromotionPrerequisites(
-                        binding, trust, result.operationId(), currentInventory(dsl, context))))
+                        binding, trust, result.operationId(), promotionInventory)))
         .isPresent();
   }
 

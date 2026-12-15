@@ -191,7 +191,11 @@ public final class WorldCanonicalInitialAdmissionHoldRepository {
     });
   }
 
-  public record FixturePendingPage(List<HoldIdentity> holds, UUID nextAfter) {}
+  public record FixturePendingPage(List<HoldIdentity> holds, UUID nextAfter) {
+    public FixturePendingPage {
+      holds = List.copyOf(holds);
+    }
+  }
 
   /** Reads one bounded page; only exact retained fixture rows can become reconciliation work. */
   public FixturePendingPage readFixturePendingPage(String namespace, UUID after) {
