@@ -169,9 +169,16 @@ public final class RuntimePlayerAdmissionEntitlementEvidence {
       throw invalid("Verified connect scope token hash required");
     exact(target, TARGET_FIELDS);
     exact(facts, FACT_FIELDS);
-    boolean fixture = source != null && source.keySet().equals(FIXTURE_SOURCE_FIELDS);
+    boolean fixture = source != null && source.containsKey("fixturePolicySealDigest");
     if (fixture) {
-      exact(source, FIXTURE_SOURCE_FIELDS);
+      if ("PAID_HOSTING".equals(facts.get("sourceKind"))) {
+        if (source.size() != FIXTURE_SOURCE_FIELDS.size() + 1
+            || !source.keySet().containsAll(FIXTURE_SOURCE_FIELDS)
+            || !source.containsKey(PAID_DATABASE_DEADLINE))
+          throw invalid("Exact paid fixture source fields required");
+      } else {
+        exact(source, FIXTURE_SOURCE_FIELDS);
+      }
     } else if (source != null && source.containsKey(PAID_DATABASE_DEADLINE)) {
       if (source.size() != SOURCE_FIELDS.size() + 1 || !source.keySet().containsAll(SOURCE_FIELDS))
         throw invalid("Exact player source fields required");
@@ -640,10 +647,10 @@ public final class RuntimePlayerAdmissionEntitlementEvidence {
   public String toString() {
     return "RuntimePlayerAdmissionEntitlementEvidence[PLAYER_ADMISSION, redacted]";
   }
+
   /** True when the source references take the run-owned fixture shape (pre-v1 gate waiver). */
   public boolean isRunOwnedFixtureSource() {
     return fields().get("sourceReferences") instanceof Map<?, ?> source
         && source.containsKey("fixturePolicySealDigest");
   }
-
 }
