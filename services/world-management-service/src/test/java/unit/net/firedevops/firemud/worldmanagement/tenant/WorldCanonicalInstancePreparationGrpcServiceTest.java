@@ -200,8 +200,8 @@ class WorldCanonicalInstancePreparationGrpcServiceTest {
     String controlRequestId = "é".repeat(64);
     var selector = selector(controlRequestId);
     Harness harness = new Harness("STARTING");
-    when(harness.launchBinding.bindCommittedLaunch(any())).thenReturn(harness.binding);
-    when(harness.assembly.assemble(any()))
+    when(harness.launchBinding.bindCommittedLaunch(any(), any())).thenReturn(harness.binding);
+    when(harness.assembly.assemble(any(), any()))
         .thenThrow(
             new WorldCanonicalInstancePreparationAssemblyService.AssemblyRejectedException(
                 "stop after selector capture"));
@@ -213,11 +213,12 @@ class WorldCanonicalInstancePreparationGrpcServiceTest {
     var bindingSelector =
         org.mockito.ArgumentCaptor.forClass(
             CanonicalGameInstanceLaunchAssociationReadEvidence.Request.class);
-    verify(harness.launchBinding).bindCommittedLaunch(bindingSelector.capture());
+    verify(harness.launchBinding)
+        .bindCommittedLaunch(bindingSelector.capture(), eq(originalScope(selector)));
     var assemblySelector =
         org.mockito.ArgumentCaptor.forClass(
             WorldCanonicalInstancePreparationAssemblyService.Selector.class);
-    verify(harness.assembly).assemble(assemblySelector.capture());
+    verify(harness.assembly).assemble(assemblySelector.capture(), eq(originalScope(selector)));
     assertThat(bindingSelector.getValue().controlPlaneRequestId()).isEqualTo(controlRequestId);
     assertThat(assemblySelector.getValue().controlPlaneRequestId())
         .isEqualTo(bindingSelector.getValue().controlPlaneRequestId());
@@ -228,7 +229,8 @@ class WorldCanonicalInstancePreparationGrpcServiceTest {
   @Test
   void unknownCommittedLaunchBindingFailsClosedBeforeAssembly() {
     Harness harness = new Harness("STARTING");
-    when(harness.launchBinding.bindCommittedLaunch(harness.selector))
+    when(harness.launchBinding.bindCommittedLaunch(
+            harness.selector, originalScope(harness.selector)))
         .thenThrow(
             new WorldCompleteLaunchBindingRepository.InvalidBindingEvidenceException(
                 "private missing binding detail"));
@@ -238,7 +240,8 @@ class WorldCanonicalInstancePreparationGrpcServiceTest {
 
     assertThat(result.error).isEqualTo(Status.Code.FAILED_PRECONDITION);
     assertThat(result.description).doesNotContain("private missing binding detail");
-    verify(harness.launchBinding).bindCommittedLaunch(harness.selector);
+    verify(harness.launchBinding)
+        .bindCommittedLaunch(harness.selector, originalScope(harness.selector));
     verifyNoInteractions(
         harness.assembly,
         harness.preparation,
@@ -249,7 +252,8 @@ class WorldCanonicalInstancePreparationGrpcServiceTest {
   @Test
   void unavailableOwnerRpcIsSanitizedAndMappedToUnavailable() {
     Harness harness = new Harness("STARTING");
-    when(harness.launchBinding.bindCommittedLaunch(harness.selector))
+    when(harness.launchBinding.bindCommittedLaunch(
+            harness.selector, originalScope(harness.selector)))
         .thenThrow(
             Status.UNAVAILABLE.withDescription("private remote detail").asRuntimeException());
 
@@ -362,11 +366,13 @@ class WorldCanonicalInstancePreparationGrpcServiceTest {
         call(harness.service, request(harness.selector), peer("game-session-service", NAMESPACE));
 
     assertThat(result.error).isEqualTo(Status.Code.FAILED_PRECONDITION);
-    verify(harness.launchBinding).bindCommittedLaunch(harness.selector);
+    verify(harness.launchBinding)
+        .bindCommittedLaunch(harness.selector, originalScope(harness.selector));
     verify(harness.assembly)
         .assemble(
             new WorldCanonicalInstancePreparationAssemblyService.Selector(
-                TENANT_ID, INSTANCE_ID, CONTROL_REQUEST_ID));
+                TENANT_ID, INSTANCE_ID, CONTROL_REQUEST_ID),
+            originalScope(harness.selector));
     verifyNoInteractions(
         harness.preparation, harness.preparationRepository, harness.lifecycleRepository);
   }
@@ -458,12 +464,15 @@ class WorldCanonicalInstancePreparationGrpcServiceTest {
         .isEqualTo(harness.selector.readRequestId())
         .isNotEqualTo(harness.innerRequest.readRequestId());
     var ordered = inOrder(harness.launchBinding, harness.assembly);
-    ordered.verify(harness.launchBinding).bindCommittedLaunch(harness.selector);
+    ordered
+        .verify(harness.launchBinding)
+        .bindCommittedLaunch(harness.selector, originalScope(harness.selector));
     ordered
         .verify(harness.assembly)
         .assemble(
             new WorldCanonicalInstancePreparationAssemblyService.Selector(
-                TENANT_ID, INSTANCE_ID, CONTROL_REQUEST_ID));
+                TENANT_ID, INSTANCE_ID, CONTROL_REQUEST_ID),
+            originalScope(harness.selector));
     verify(harness.preparationRepository).readOwnerPreparation(harness.input);
     verify(harness.preparation)
         .prepare(
@@ -496,6 +505,15 @@ class WorldCanonicalInstancePreparationGrpcServiceTest {
         .prepare(
             eq(inconsistent.input),
             any(CanonicalWorldInstancePreparationGrpcCodec.OriginalOperationInput.class));
+  }
+
+  private static CanonicalGameInstanceLaunchAssociationReadEvidence.OriginalOperation originalScope(
+      CanonicalGameInstanceLaunchAssociationReadEvidence.Request selector) {
+    return new CanonicalGameInstanceLaunchAssociationReadEvidence.OriginalOperation(
+        originalTuple(selector),
+        uuid("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
+        uuid("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+        37L);
   }
 
   private static PrepareCanonicalWorldInstanceRequest request(
@@ -798,10 +816,12 @@ class WorldCanonicalInstancePreparationGrpcServiceTest {
       when(topologyPlan.sourceBinding()).thenReturn(frozenSource);
       when(topologyPlan.generationRules()).thenReturn(List.of());
       when(topologyPlan.spawnBindings()).thenReturn(List.of());
-      when(launchBinding.bindCommittedLaunch(selector)).thenReturn(binding);
+      when(launchBinding.bindCommittedLaunch(selector, originalScope(selector)))
+          .thenReturn(binding);
       when(assembly.assemble(
               new WorldCanonicalInstancePreparationAssemblyService.Selector(
-                  TENANT_ID, INSTANCE_ID, CONTROL_REQUEST_ID)))
+                  TENANT_ID, INSTANCE_ID, CONTROL_REQUEST_ID),
+              originalScope(selector)))
           .thenReturn(input);
 
       when(prepared.association()).thenReturn(association);

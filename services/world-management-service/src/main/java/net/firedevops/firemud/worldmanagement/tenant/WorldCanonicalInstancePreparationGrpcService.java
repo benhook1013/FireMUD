@@ -91,8 +91,15 @@ public final class WorldCanonicalInstancePreparationGrpcService
               selector.canonicalTenantId(),
               selector.gameInstanceUuid(),
               selector.controlPlaneRequestId());
-      WorldCompleteLaunchBindingReceipt bound = launchBindingService.bindCommittedLaunch(selector);
-      Input input = assemblyService.assemble(assemblySelector);
+      var original =
+          new CanonicalGameInstanceLaunchAssociationReadEvidence.OriginalOperation(
+              operationInput.originalPostAuthorizationTuple(),
+              operationInput.gameSessionOwnerMutationId(),
+              operationInput.gameSessionOwnerAttemptId(),
+              operationInput.gameSessionOwnerFence());
+      WorldCompleteLaunchBindingReceipt bound =
+          launchBindingService.bindCommittedLaunch(selector, original);
+      Input input = assemblyService.assemble(assemblySelector, original);
       requireAssembledInputMatches(selector, bound, input);
 
       // This independent read proves only that the exact immutable input was previously retained.

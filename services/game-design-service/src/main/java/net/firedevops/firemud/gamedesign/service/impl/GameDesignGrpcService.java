@@ -140,6 +140,11 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
   private final VersionService versionService;
   private final LaunchDescriptorService launchDescriptorService;
   private final CompleteLaunchBindingService completeLaunchBindingService;
+
+  // Explicitly composed only with real same-namespace Account and Game Session owner readers.
+  @org.springframework.beans.factory.annotation.Autowired(required = false)
+  private PendingWorldLaunchReadAuthorizer pendingWorldLaunchReadAuthorizer;
+
   private final TemplateRemapSetService templateRemapSetService;
   private final VersionAssetArtifactService versionAssetArtifactService;
   private final SettingsAuthorityService settingsAuthorityService;
@@ -1059,7 +1064,8 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
     GetCompleteLaunchBindingResponse.Builder builder =
         GetCompleteLaunchBindingResponse.newBuilder();
     try {
-      requireCompleteLaunchBindingReadAccess();
+      var authorizer = pendingWorldLaunchReadAuthorizer;
+      requireCompleteLaunchBindingReadAccess(request, authorizer);
       UUID readRequestId = parseCanonicalNonNilUuid(request.getRequestId());
       UUID canonicalTenantId = parseCanonicalNonNilUuid(request.getCanonicalTenantId());
       if (readRequestId == null
@@ -1072,6 +1078,7 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
         throw new IllegalArgumentException(
             "Canonical exact complete launch binding read is required");
       }
+      authorizer.verify(request);
       CompleteLaunchBindingDto binding =
           completeLaunchBindingService.getCompleteLaunchBinding(
               readRequestId,
@@ -1080,6 +1087,18 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
               request.getControlPlaneRequestId(),
               request.getExpectedRequestDigest(),
               request.getExpectedResultDigest());
+      if (!request
+              .getWorldPendingOperation()
+              .getReleaseAttestationEvidenceDigest()
+              .equals(binding.releaseAttestation().evidenceDigest())
+          || !request
+              .getWorldPendingOperation()
+              .getLaunchDescriptorId()
+              .equals(binding.descriptor().launchDescriptorId())) {
+        throw new IllegalArgumentException("Retained launch differs from the pending operation");
+      }
+      // Revalidate after the independent owner snapshot and before disclosing its result.
+      authorizer.verify(request);
       AuthoredWorldLaunchDescriptorEvidence descriptorEvidence = binding.descriptor();
       var descriptorDto =
           new net.firedevops.firemud.gamedesign.dto.ResolvedLaunchDescriptorDto(
@@ -2270,9 +2289,16 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
     }
   }
 
-  private void requireCompleteLaunchBindingReadAccess() {
-    requireCandidatePeerThenDeny(
-        Set.of("game-session-service", "world-management-service", "entity-management-service"));
+  private void requireCompleteLaunchBindingReadAccess(
+      GetLaunchDescriptorRequest request, PendingWorldLaunchReadAuthorizer authorizer) {
+    if (authorizer == null || request == null || !request.hasWorldPendingOperation()) {
+      throw new AdminAuthorizationException("Exact pending World launch read is not available");
+    }
+    requireExactWorkloadPeer("world-management-service");
+    if (SessionContext.hasAuthenticatedCallerContext()) {
+      throw new AdminAuthorizationException(
+          "Verified World workload without end-user context required");
+    }
   }
 
   private void requireExactWorkloadPeer(String service) {
