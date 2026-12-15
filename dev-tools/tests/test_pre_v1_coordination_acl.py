@@ -3,6 +3,7 @@ import os
 import re
 import subprocess
 import tempfile
+import unicodedata
 import unittest
 from itertools import pairwise
 from pathlib import Path
@@ -26,6 +27,22 @@ EXPECTED_KEYS = {
     },
     "gamesession_coord_app": {"~session:game:initial-context:v1:*"},
 }
+
+
+def validate_raw_coordination_user_info(authority):
+    user_info, separator, _ = authority.rpartition("@")
+    if not separator:
+        raise ValueError("A named fixture authority needs user info")
+    # java.net.URI allows RFC 2396 user-info characters, percent escapes,
+    # and non-ASCII characters other than spaces and ISO controls.
+    encoded = re.sub(r"%[0-9A-Fa-f]{2}", "", user_info)
+    for char in encoded:
+        if ord(char) < 128:
+            valid = re.fullmatch(r"[A-Za-z0-9_.!~*'();:&=+$,\-]", char)
+        else:
+            valid = unicodedata.category(char) not in ("Cc", "Zs", "Zl", "Zp")
+        if not valid:
+            raise ValueError("Invalid raw fixture URI user info")
 
 
 def decode_coordination_password(encoded_password):
@@ -78,6 +95,14 @@ class PreV1NamedCoordinationAclRenderTest(unittest.TestCase):
         for control in ("%09", "%7F", "%C2%85"):
             with self.subTest(control=control), self.assertRaisesRegex(ValueError, "control characters"):
                 decode_coordination_password("fixture" + control)
+
+    def test_raw_coordination_user_info_matches_java_uri_grammar(self):
+        encoded = "fixture%7Cpunctuation+allowed"
+        allowed = urlsplit("redis://fixture:" + encoded + "@redis-coord:6379/0")
+        validate_raw_coordination_user_info(allowed.netloc)
+        self.assertEqual("fixture|punctuation+allowed", decode_coordination_password(allowed.password))
+        with self.assertRaisesRegex(ValueError, "Invalid raw fixture URI user info"):
+            validate_raw_coordination_user_info("fixture:fixture|punctuation@redis-coord:6379")
 
     def test_isolated_config_exposes_only_compose_executable(self):
         for explicit in (False, True):
@@ -199,6 +224,7 @@ class PreV1NamedCoordinationAclRenderTest(unittest.TestCase):
                     re.search(r"%(?![0-9A-Fa-f]{2})", uri.netloc),
                     f"{variable} must percent-encode literal percent signs in its authority",
                 )
+                validate_raw_coordination_user_info(uri.netloc)
                 matches = (uri.scheme, uri.port, uri.username, uri.hostname, uri.path) == (
                     "redis", 6379, principal, "redis-coord", "/0",
                 )
