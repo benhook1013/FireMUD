@@ -254,9 +254,11 @@ class MaterializerStateTest(unittest.TestCase):
                     expected_secret_resource_version=(
                         "9" if name == "stale Secret version" else secret.resource_version
                     ),
-                    expected_previous_generation="1",
+                    expected_previous_generation="" if first_promotion else "1",
                     expected_previous_kid="" if first_promotion else "prior-fixture",
-                    expected_previous_public_key_fingerprint=fingerprints[prior_bytes],
+                    expected_previous_public_key_fingerprint=(
+                        "" if first_promotion else fingerprints[prior_bytes]
+                    ),
                 )
 
                 def acknowledge(report, first_promotion=first_promotion):
