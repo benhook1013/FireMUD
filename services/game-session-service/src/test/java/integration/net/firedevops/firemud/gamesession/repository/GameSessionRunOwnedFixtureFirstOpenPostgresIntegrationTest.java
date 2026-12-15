@@ -154,6 +154,12 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
             f.admissions.readCurrentOpenSnapshotForRealm(
                 NAMESPACE, open.tenantId(), open.realmId()))
         .isEqualTo(snapshot);
+    // The installed floor is inclusive and still rejects a completion from the candidate's future.
+    assertThat(hasFixtureBindingSource(f, requestId, pointerSnapshotDigest, completedVersion, 0L))
+        .isTrue();
+    assertThat(
+            hasFixtureBindingSource(f, requestId, pointerSnapshotDigest, completedVersion - 1, 0L))
+        .isFalse();
     assertThat(
             hasFixtureBindingSource(f, requestId, pointerSnapshotDigest, completedVersion + 1, 0L))
         .isTrue();
