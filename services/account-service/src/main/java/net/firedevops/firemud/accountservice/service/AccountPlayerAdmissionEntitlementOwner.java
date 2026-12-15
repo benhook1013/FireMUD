@@ -656,7 +656,6 @@ public final class AccountPlayerAdmissionEntitlementOwner {
     binding.put("evaluatedAt", scope.evaluatedAt());
     binding.put("connectScopeExpiresAt", scope.connectScopeExpiresAt());
     var caller = player.issuance();
-    var world = target.worldLifecycleEvidence();
     Map<String, Object> sources = new LinkedHashMap<>();
     sources.put("callerTokenJti", caller.identity().tokenJti().toString());
     Instant callerTokenExpiresAt = Instant.ofEpochSecond(caller.identity().expiresAtEpochSecond());
@@ -668,19 +667,33 @@ public final class AccountPlayerAdmissionEntitlementOwner {
     sources.put("callerOperationId", caller.identity().operationId().toString());
     sources.put("scopeDigest", scope.scopeDigest());
     sources.put("entitlementSourceDigest", entitlementSourceDigest);
-    sources.put(
-        "admissionPointerSnapshotDigest", target.sourceEvidence().admissionPointerSnapshotDigest());
-    sources.put(
-        "gameSessionOwnerProofDigest",
-        target.sourceEvidence().gameSessionOwnerProof().proofDigest());
-    sources.put(
-        "publishedPolicySetDigest",
-        target.sourceEvidence().publishedPolicySetEvidence().policySetDigest());
-    sources.put(
-        "worldLifecycleDigest",
-        RuntimePlayerAdmissionEntitlementEvidence.digestBytes(world.canonicalBytes()));
-    sources.put("worldCaptureId", world.captureId().toString());
-    sources.put("worldRowVersion", Long.toString(world.rowVersion()));
+    if (target.isRunOwnedFixture()) {
+      var fixture = target.fixtureSource();
+      var lifecycle = target.fixtureLifecycleEvidence();
+      sources.put("admissionPointerSnapshotDigest", fixture.admissionPointerSnapshotDigest());
+      sources.put("gameSessionOwnerProofDigest", fixture.gameSessionOwnerProof().proofDigest());
+      sources.put("fixturePolicySealDigest", fixture.fixturePolicySealEvidenceDigest());
+      sources.put(
+          "fixtureLifecycleDigest",
+          RuntimePlayerAdmissionEntitlementEvidence.digestBytes(lifecycle.canonicalBytes()));
+      sources.put("worldRowVersion", Long.toString(lifecycle.rowVersion()));
+    } else {
+      var world = target.worldLifecycleEvidence();
+      sources.put(
+          "admissionPointerSnapshotDigest",
+          target.sourceEvidence().admissionPointerSnapshotDigest());
+      sources.put(
+          "gameSessionOwnerProofDigest",
+          target.sourceEvidence().gameSessionOwnerProof().proofDigest());
+      sources.put(
+          "publishedPolicySetDigest",
+          target.sourceEvidence().publishedPolicySetEvidence().policySetDigest());
+      sources.put(
+          "worldLifecycleDigest",
+          RuntimePlayerAdmissionEntitlementEvidence.digestBytes(world.canonicalBytes()));
+      sources.put("worldCaptureId", world.captureId().toString());
+      sources.put("worldRowVersion", Long.toString(world.rowVersion()));
+    }
     Instant capacityEvaluatedAt = AccountTenantCapacityRepository.databaseNow(dsl);
     Instant applicationTime = now();
     requireCurrentScopeTime(scope, capacityEvaluatedAt);
