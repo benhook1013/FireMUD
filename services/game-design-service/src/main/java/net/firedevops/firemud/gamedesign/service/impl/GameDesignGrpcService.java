@@ -1147,7 +1147,8 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
       switch (ownerFailure.getStatus().getCode()) {
         case UNAVAILABLE, DEADLINE_EXCEEDED, RESOURCE_EXHAUSTED -> {
           responseObserver.onError(
-              Status.UNAVAILABLE.withDescription("Pending World launch owner read unavailable")
+              Status.UNAVAILABLE
+                  .withDescription("Pending World launch owner read unavailable")
                   .asRuntimeException());
           return;
         }
