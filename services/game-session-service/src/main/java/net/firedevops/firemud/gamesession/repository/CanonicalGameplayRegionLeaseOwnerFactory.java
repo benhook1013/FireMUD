@@ -30,7 +30,7 @@ final class CanonicalGameplayRegionLeaseOwnerFactory {
         coordinationUri,
         scriptCatalog,
         incarnationSource,
-        worldRegionResolver,
+        CanonicalGameplayRegionLeaseOwner.PlacementSource.world(worldRegionResolver),
         runtimeIdentity,
         leaseTtl,
         clock,
@@ -56,12 +56,37 @@ final class CanonicalGameplayRegionLeaseOwnerFactory {
         coordinationUri,
         scriptCatalog,
         incarnationSource,
-        worldRegionResolver,
+        CanonicalGameplayRegionLeaseOwner.PlacementSource.world(worldRegionResolver),
         runtimeIdentity,
         leaseTtl,
         clock,
         handoffDialer);
   }
+
+  /** Explicit fixture placement; the same bounded owner retains every installation check. */
+  static CanonicalGameplayRegionLeaseOwner compose(
+      DSLContext dsl,
+      RedisClient coordinationRedis,
+      RedisURI coordinationUri,
+      RedisScriptCatalog scriptCatalog,
+      CanonicalGameplayRegionIncarnationSource incarnationSource,
+      CanonicalGameplayRegionLeaseOwner.PlacementSource placementSource,
+      RuntimeIdentity runtimeIdentity,
+      Duration leaseTtl,
+      Clock clock) {
+    return composeInternal(
+        dsl,
+        coordinationRedis,
+        coordinationUri,
+        scriptCatalog,
+        incarnationSource,
+        placementSource,
+        runtimeIdentity,
+        leaseTtl,
+        clock,
+        null);
+  }
+
 
   private static CanonicalGameplayRegionLeaseOwner composeInternal(
       DSLContext dsl,
@@ -69,7 +94,7 @@ final class CanonicalGameplayRegionLeaseOwnerFactory {
       RedisURI coordinationUri,
       RedisScriptCatalog scriptCatalog,
       CanonicalGameplayRegionIncarnationSource incarnationSource,
-      CanonicalInitialPlayerLocationRegionResolver worldRegionResolver,
+      CanonicalGameplayRegionLeaseOwner.PlacementSource placementSource,
       RuntimeIdentity runtimeIdentity,
       Duration leaseTtl,
       Clock clock,
@@ -95,7 +120,7 @@ final class CanonicalGameplayRegionLeaseOwnerFactory {
         new CanonicalGameplayRegionLeaseRedisOwner(
             coordinationRedis, coordinationUri, scriptCatalog, handoffDialer),
         incarnationSource,
-        Objects.requireNonNull(worldRegionResolver, "worldRegionResolver"),
+        Objects.requireNonNull(placementSource, "placementSource"),
         Objects.requireNonNull(runtimeIdentity, "runtimeIdentity"),
         leaseTtl,
         Objects.requireNonNull(clock, "clock"),

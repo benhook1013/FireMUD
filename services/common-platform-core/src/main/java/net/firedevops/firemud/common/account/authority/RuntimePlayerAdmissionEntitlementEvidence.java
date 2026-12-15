@@ -31,6 +31,12 @@ import tools.jackson.databind.json.JsonMapper;
  * Account's PUBLIC_PRODUCTION SHARED PRESEEDED PLAYER_ADMISSION variant of the existing runtime
  * evidence contract. Content validation is not source authentication or an admission grant.
  *
+ * <p>Source references take exactly one closed shape. The Human shape names the Game Design
+ * policy-set digest and the World capture lifecycle. The run-owned fixture shape (pre-v1 gate
+ * waiver) has no Human publication or capture: it names the catalog-retained fixture policy-seal
+ * evidence digest and World's fixture lifecycle digest instead, with no capture id. The target
+ * class stays PUBLIC_PRODUCTION for both.
+ *
  * <p>The owner must derive this value from its final Account transaction and protected target read.
  * Target source references name that complete read; they hold no World lock through later use.
  * Decoding validates content only and cannot promote caller-supplied data to source authority.
@@ -614,6 +620,12 @@ public final class RuntimePlayerAdmissionEntitlementEvidence {
       throw invalid("Player entitlement source observation expired");
   }
 
+  /** True when the source references take the run-owned fixture shape (pre-v1 gate waiver). */
+  public boolean isRunOwnedFixtureSource() {
+    return fields().get("sourceReferences") instanceof Map<?, ?> source
+        && source.containsKey("fixturePolicySealDigest");
+  }
+
   public Snapshot membershipSource() {
     return membership;
   }
@@ -649,8 +661,5 @@ public final class RuntimePlayerAdmissionEntitlementEvidence {
   }
 
   /** True when the source references take the run-owned fixture shape (pre-v1 gate waiver). */
-  public boolean isRunOwnedFixtureSource() {
-    return fields().get("sourceReferences") instanceof Map<?, ?> source
-        && source.containsKey("fixturePolicySealDigest");
-  }
+
 }

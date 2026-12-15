@@ -609,6 +609,8 @@ public final class AccountPlayerAdmissionEntitlementOwner {
       if (!resolved.strictSelector().equals(result.selector())
           || !resolved.currentTarget().equals(result.currentTarget())) throw targetPrecondition();
       requireSupportedTarget(result.currentTarget());
+      // The run-owned fixture (pre-v1 gate waiver) binds its sealed policy and World fixture
+      // lifecycle through the evidence's fixture source shape instead of Human publication.
       return result;
     } catch (CanonicalGameplayAdmissionDecisionReadClient.ClientUnavailableException failure) {
       throw unavailable();
@@ -694,6 +696,8 @@ public final class AccountPlayerAdmissionEntitlementOwner {
       sources.put("worldCaptureId", world.captureId().toString());
       sources.put("worldRowVersion", Long.toString(world.rowVersion()));
     }
+    // The capacity bundle and its live caller/receipt deadlines must agree with the PostgreSQL
+    // clock that stamps the evidence, so application/database skew cannot future-date the bundle.
     Instant capacityEvaluatedAt = AccountTenantCapacityRepository.databaseNow(dsl);
     Instant applicationTime = now();
     requireCurrentScopeTime(scope, capacityEvaluatedAt);

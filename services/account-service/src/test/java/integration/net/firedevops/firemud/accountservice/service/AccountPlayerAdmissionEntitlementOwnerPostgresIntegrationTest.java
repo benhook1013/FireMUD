@@ -327,6 +327,28 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
   }
 
   @Test
+  void runOwnedFixtureTargetCapturesTheFixtureSourceShape() {
+    Fixture f = fixture(false);
+    controlledTarget(f.targets, true);
+    var value = f.owner.evaluate(f.request(), CONTROLLED_COMPACT_TOKEN);
+    assertThat(value.isRunOwnedFixtureSource()).isTrue();
+    assertThat(((Map<?, ?>) value.fields().get("target")).get("targetClass"))
+        .isEqualTo("PUBLIC_PRODUCTION");
+    var references = (Map<?, ?>) value.fields().get("sourceReferences");
+    assertThat(references.get("fixturePolicySealDigest")).isEqualTo("sha256:" + "d".repeat(64));
+    assertThat(references.get("fixtureLifecycleDigest"))
+        .isEqualTo(
+            RuntimePlayerAdmissionEntitlementEvidence.digestBytes(
+                "controlled-fixture-world-source".getBytes(StandardCharsets.UTF_8)));
+    assertThat(references.get("worldRowVersion")).isEqualTo("3");
+    assertThat(references.containsKey("worldCaptureId")).isFalse();
+    assertThat(references.containsKey("publishedPolicySetDigest")).isFalse();
+    assertThat(references.containsKey("worldLifecycleDigest")).isFalse();
+    assertThat(RuntimePlayerAdmissionEntitlementEvidence.parseCanonical(value.canonicalBytes()))
+        .isEqualTo(value);
+  }
+
+  @Test
   void actualAbsenceBaselineReturnsNonadmittingPlayerEvidenceWithoutCreatingMembership() {
     Fixture f = fixture(false);
     long before = f.dsl.fetchCount(DSL.table("account_tenant_membership"));
@@ -1311,6 +1333,121 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
         });
   }
 
+  private static void controlledTarget(
+      CanonicalGameplayAdmissionDecisionReadClient targets, boolean runOwnedFixture) {
+    doAnswer(
+            invocation -> {
+              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+              var selector =
+                  invocation.getArgument(
+                      0,
+                      CanonicalGameplayAdmissionDecisionReadGrpcCodec.RetainedTargetSelector.class);
+              var target = mock(CanonicalGameplayAdmissionDecisionReadGrpcCodec.Target.class);
+              when(target.targetNamespace()).thenReturn(selector.targetNamespace());
+              when(target.canonicalTenantId()).thenReturn(selector.tenantId());
+              when(target.tenantSlug()).thenReturn(selector.tenantSlug());
+              when(target.worldSlug()).thenReturn(selector.worldSlug());
+              when(target.realmId()).thenReturn(selector.realmId());
+              when(target.realmSlug()).thenReturn(selector.realmSlug());
+              when(target.playableStateNamespaceId())
+                  .thenReturn(selector.playableStateNamespaceId());
+              when(target.playableStateScope()).thenReturn(selector.playableStateScope());
+              when(target.canonicalGameInstanceId()).thenReturn(selector.gameInstanceId());
+              when(target.catalogRevision()).thenReturn(selector.catalogRevision());
+              when(target.pointerVersion()).thenReturn(selector.pointerVersion());
+              when(target.characterCreationPolicy()).thenReturn("PRESEEDED_ONLY");
+              when(target.ownerProofOutcome())
+                  .thenReturn(
+                      CanonicalGameplayAdmissionDecisionReadGrpcCodec.OwnerProofOutcome.COMMITTED);
+              UUID version = UUID.fromString("33333333-3333-4333-8333-333333333333");
+              when(target.canonicalVersionId()).thenReturn(version);
+              when(target.activeWorldEpoch()).thenReturn(5L);
+              var strict =
+                  new CanonicalGameplayRosterOwnerReadEvidence.Request(
+                      selector.readRequestId(),
+                      selector.accountId(),
+                      selector.targetNamespace(),
+                      selector.tenantId(),
+                      selector.worldSlug(),
+                      selector.realmId(),
+                      selector.realmSlug(),
+                      selector.playableStateNamespaceId(),
+                      selector.playableStateScope(),
+                      selector.gameInstanceId(),
+                      version,
+                      selector.catalogRevision(),
+                      selector.pointerVersion(),
+                      5L);
+              var resolved =
+                  mock(
+                      CanonicalGameplayAdmissionDecisionReadGrpcCodec.ResolvedPublishedTarget
+                          .class);
+              when(resolved.selector()).thenReturn(selector);
+              when(resolved.currentTarget()).thenReturn(target);
+              when(resolved.strictSelector()).thenReturn(strict);
+              var read =
+                  mock(
+                      CanonicalGameplayAdmissionDecisionReadGrpcCodec.PublishedRealmEvidence.class);
+              when(read.selector()).thenReturn(strict);
+              when(read.currentTarget()).thenReturn(target);
+              var source = mock(CanonicalGameplayRosterOwnerReadEvidence.class);
+              when(source.admissionPointerSnapshotDigest()).thenReturn("a".repeat(64));
+              var policies = mock(PublishedRealmEntryPolicySetEvidence.class);
+              when(policies.policySetDigest()).thenReturn("sha256:" + "b".repeat(64));
+              when(source.publishedPolicySetEvidence()).thenReturn(policies);
+              var ownerProof =
+                  mock(
+                      net.firedevops.firemud.common.world
+                          .GameSessionCanonicalInitialAdmissionOwnerProof.class);
+              when(ownerProof.proofDigest()).thenReturn("sha256:" + "c".repeat(64));
+              when(source.gameSessionOwnerProof()).thenReturn(ownerProof);
+              when(read.sourceEvidence()).thenReturn(source);
+              var world = mock(WorldCanonicalInstanceLifecycleEvidence.class);
+              when(world.canonicalBytes())
+                  .thenReturn(
+                      "controlled-complete-world-source"
+                          .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+              when(world.captureId())
+                  .thenReturn(UUID.fromString("44444444-4444-4444-8444-444444444444"));
+              when(world.rowVersion()).thenReturn(2L);
+              when(read.worldLifecycleEvidence()).thenReturn(world);
+              if (runOwnedFixture) {
+                when(read.isRunOwnedFixture()).thenReturn(true);
+                when(read.sourceEvidence()).thenThrow(new IllegalStateException("fixture"));
+                when(read.worldLifecycleEvidence()).thenThrow(new IllegalStateException("fixture"));
+                var fixture =
+                    mock(
+                        net.firedevops.firemud.common.world
+                            .CanonicalGameplayRunOwnedFixtureSourceEvidence.class);
+                when(fixture.admissionPointerSnapshotDigest()).thenReturn("a".repeat(64));
+                when(fixture.gameSessionOwnerProof()).thenReturn(ownerProof);
+                when(fixture.fixturePolicySealEvidenceDigest())
+                    .thenReturn("sha256:" + "d".repeat(64));
+                when(read.fixtureSource()).thenReturn(fixture);
+                var lifecycle =
+                    mock(
+                        net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence
+                            .class);
+                when(lifecycle.canonicalBytes())
+                    .thenReturn(
+                        "controlled-fixture-world-source"
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                when(lifecycle.rowVersion()).thenReturn(3L);
+                when(read.fixtureLifecycleEvidence()).thenReturn(lifecycle);
+              }
+              when(targets.readPublishedRealmAdmissionOwner(strict))
+                  .thenAnswer(
+                      readCall -> {
+                        assertThat(TransactionSynchronizationManager.isActualTransactionActive())
+                            .isFalse();
+                        return read;
+                      });
+              return resolved;
+            })
+        .when(targets)
+        .resolvePublishedRealmAdmissionTarget(any());
+  }
+
   private static final class Fixture {
     private final DriverManagerDataSource dataSource;
     private final DSLContext dsl;
@@ -1329,6 +1466,7 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
     private boolean allowControlledClockCrossing;
     private final AtomicReference<java.util.function.Consumer<CommittedCandidateVerificationData>>
         onCapacitySourceRead = new AtomicReference<>();
+    private final CanonicalGameplayAdmissionDecisionReadClient targets;
 
     private Fixture(
         DriverManagerDataSource dataSource,
@@ -1554,7 +1692,7 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
               transactions,
               clock,
               NAMESPACE);
-      var targets = mock(CanonicalGameplayAdmissionDecisionReadClient.class);
+      targets = mock(CanonicalGameplayAdmissionDecisionReadClient.class);
       controlledTarget(targets);
       owner =
           new AccountPlayerAdmissionEntitlementOwner(

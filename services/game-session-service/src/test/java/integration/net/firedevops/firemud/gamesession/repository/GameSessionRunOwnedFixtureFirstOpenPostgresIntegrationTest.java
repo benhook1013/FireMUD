@@ -75,6 +75,170 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
   @Test
   void commitsFixtureFirstOpenThroughExactOwnersWithoutAccountProtection() {
     Fixture f = fixture();
+    var open = openFixture(f, true);
+    var completion = open.completion();
+    var request = open.request();
+    var worldProof = open.worldProof();
+    // A failed stop before World termination can restore the previously completed runtime.
+    var instances = new GameInstanceRepository(f.dsl);
+    f.transactions.executeWithoutResult(status -> {
+      var running = instances.findById(open.runtimeInstanceId()).orElseThrow();
+      assertThat(running.getStatus()).isEqualTo("RUNNING");
+      running.setStatus("STOPPING");
+      assertThat(instances.save(running).getRowVersion())
+          .isEqualTo(completion.completedRunningRowVersion() + 1);
+    });
+    f.transactions.executeWithoutResult(status -> {
+      var stopping = instances.findById(open.runtimeInstanceId()).orElseThrow();
+      assertThat(stopping.getStatus()).isEqualTo("STOPPING");
+      stopping.setStatus("RUNNING");
+      assertThat(instances.save(stopping).getRowVersion())
+          .isEqualTo(completion.completedRunningRowVersion() + 2);
+    });
+    assertThat(runtimeStatus(f, open.runtimeTenantId(), open.runtimeInstanceId()))
+        .isEqualTo("RUNNING");
+    assertThat(replayCompletion(f, request, worldProof)).isEqualTo(completion);
+  }
+
+  @Test
+  void retainsExactFixtureCompletionAcrossBindingSourceMigration() {
+    // This separate schema pins the predecessor predicate and upgrades over the same owner rows.
+    Fixture f = fixture("1073");
+    var open = openFixture(f, false);
+    var completion = open.completion();
+    var snapshot = open.snapshot();
+    var request = open.request();
+    var worldProof = open.worldProof();
+    String requestId = request.initialAdmissionRequestId();
+    long completedVersion = completion.completedRunningRowVersion();
+    String pointerSnapshotDigest = snapshot.admissionPointerSnapshotDigest();
+    assertThat(hasFixtureBindingSource(f, requestId, pointerSnapshotDigest, completedVersion, 0L))
+        .isTrue();
+    // An older candidate runtime cannot use a completion from its future. Only the supplied
+    // composite changes here; retained runtime/completion/pointer evidence is not rewritten.
+    assertThat(
+            hasFixtureBindingSource(f, requestId, pointerSnapshotDigest, completedVersion - 1, 0L))
+        .isFalse();
+    assertThat(hasFixtureBindingSource(f, requestId, pointerSnapshotDigest, completedVersion, 1L))
+        .isFalse();
+
+    // The runtime mutation guard permits a monotonic row-version advance without changing the
+    // RUNNING identity. Completion remains historical provenance, not an equality fence.
+    f.transactions.executeWithoutResult(status ->
+        assertThat(
+                f.dsl.execute(
+                    "UPDATE game_instances SET row_version = row_version + 1 "
+                        + "WHERE tenant_id = ? AND id = ? AND status = 'RUNNING' "
+                        + "AND row_version = ?",
+                    open.runtimeTenantId(),
+                    open.runtimeInstanceId(),
+                    completedVersion))
+            .isEqualTo(1));
+    assertThat(runtimeStatus(f, open.runtimeTenantId(), open.runtimeInstanceId()))
+        .isEqualTo("RUNNING");
+    assertThat(
+            f.dsl
+                .fetchSingle(
+                    "SELECT row_version FROM game_instances WHERE tenant_id = ? AND id = ?",
+                    open.runtimeTenantId(),
+                    open.runtimeInstanceId())
+                .get(0, Long.class))
+        .isEqualTo(completedVersion + 1);
+    assertThat(
+            hasFixtureBindingSource(f, requestId, pointerSnapshotDigest, completedVersion + 1, 0L))
+        .isFalse();
+    CanonicalGameplayIssuerTestFixtures.migrateSchema(
+        f.dataSource, f.schema, MIGRATION_LOCATION, "1074");
+    assertThat(replayCompletion(f, request, worldProof)).isEqualTo(completion);
+    assertThat(
+            f.admissions.readCurrentOpenSnapshotForRealm(
+                NAMESPACE, open.tenantId(), open.realmId()))
+        .isEqualTo(snapshot);
+    assertThat(
+            hasFixtureBindingSource(f, requestId, pointerSnapshotDigest, completedVersion + 1, 0L))
+        .isTrue();
+    assertThat(
+            hasFixtureBindingSource(f, requestId, pointerSnapshotDigest, completedVersion + 1, 1L))
+        .isFalse();
+  }
+
+  /**
+   * Calls the installed predicate with a complete owner-derived target, without inserting a
+   * binding.
+   */
+  private static boolean hasFixtureBindingSource(
+      Fixture f,
+      String requestId,
+      String pointerSnapshotDigest,
+      long runtimeRowVersion,
+      long pointerVersionOffset) {
+    return f.dsl
+        .fetchSingle(
+            """
+            SELECT gs_has_current_run_owned_fixture_binding_source(
+                jsonb_populate_record(NULL::game_session_canonical_binding_transition,
+                    jsonb_build_object(
+                        'admission_target_namespace', attempt.target_namespace,
+                        'admission_target_tenant_slug', catalog.tenant_slug,
+                        'admission_target_tenant_id', attempt.canonical_tenant_id,
+                        'admission_target_world_slug', attempt.world_slug,
+                        'admission_target_world_display_name', catalog.source_world_display_name,
+                        'admission_target_realm_id', attempt.realm_id,
+                        'admission_target_realm_slug', catalog.realm_slug,
+                        'admission_target_realm_display_name', catalog.realm_display_name,
+                        'admission_target_game_session_tenant_id', attempt.game_session_tenant_id,
+                        'admission_target_game_instance_id', attempt.game_instance_id,
+                        'admission_target_playable_state_namespace_id', attempt.playable_state_namespace_id,
+                        'admission_target_playable_state_scope', attempt.playable_state_scope,
+                        'admission_target_canonical_game_instance_id', attempt.canonical_game_instance_id,
+                        'admission_target_canonical_version_id', attempt.canonical_version_id,
+                        'admission_target_runtime_version_id', attempt.runtime_version_id,
+                        'admission_target_catalog_revision', attempt.expected_catalog_revision,
+                        'admission_target_pointer_version', attempt.pointer_version + CAST(? AS bigint),
+                        'admission_target_pointer_snapshot_digest', CAST(? AS text),
+                        'admission_target_active_world_epoch', attempt.active_lifecycle_epoch,
+                        'admission_target_initial_admission_request_id', attempt.initial_admission_request_id,
+                        'admission_target_initial_admission_request_digest', attempt.request_digest,
+                        'admission_target_origin_kind', attempt.origin_kind,
+                        'admission_target_expected_prior_pointer_version', attempt.expected_prior_pointer_version,
+                        'admission_target_hold_id', attempt.hold_id,
+                        'admission_target_hold_fence', attempt.hold_fence,
+                        'admission_target_hold_binding_digest', attempt.hold_binding_digest,
+                        'admission_target_audit_event_id', attempt.audit_event_id,
+                        'admission_target_owner_proof_digest', attempt.commit_proof_digest,
+                        'admission_target_owner_proof_outcome', attempt.status,
+                        'admission_target_positive_durable_abort', false,
+                        'admission_target_terminal_at', attempt.terminal_at,
+                        'admission_target_character_creation_policy', pointer.character_creation_policy)),
+                launch,
+                jsonb_populate_record(NULL::game_instances,
+                    to_jsonb(runtime) || jsonb_build_object('row_version', CAST(? AS bigint))))
+              FROM game_session_canonical_initial_admission_attempt attempt
+              JOIN game_session_run_owned_fixture_runtime_completion completion
+                ON completion.target_namespace = attempt.target_namespace
+               AND completion.initial_admission_request_id = attempt.initial_admission_request_id
+              JOIN gameplay_admission_pointer pointer ON pointer.id = attempt.pointer_id
+              JOIN game_session_canonical_instance_launch launch
+                ON launch.target_namespace = completion.target_namespace
+               AND launch.game_instance_uuid = completion.canonical_game_instance_id
+              JOIN game_instances runtime
+                ON runtime.tenant_id = completion.game_session_tenant_id
+               AND runtime.id = completion.game_instance_id
+              JOIN game_session_canonical_realm_catalog catalog
+                ON catalog.target_namespace = attempt.target_namespace
+               AND catalog.canonical_tenant_id = attempt.canonical_tenant_id
+               AND catalog.realm_id = attempt.realm_id
+             WHERE attempt.target_namespace = ? AND attempt.initial_admission_request_id = ?
+            """,
+            pointerVersionOffset,
+            pointerSnapshotDigest,
+            runtimeRowVersion,
+            NAMESPACE,
+            requestId)
+        .get(0, boolean.class);
+  }
+
+  private static OpenFixture openFixture(Fixture f, boolean checkCurrentGuards) {
     AuthoredWorldSourceEvidence source = source();
     RunOwnedInitialAdmissionLaunchEvidence evidence = launchEvidence(source);
     UUID fixtureOperationId = UUID.fromString(evidence.fixtureCapability().operationId());
@@ -158,10 +322,12 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
     assertThat(intentReplay.lifecycleRequest().canonicalBytes())
         .isEqualTo(lifecycleRequest.canonicalBytes());
     assertThat(intentReplay.sourceBinding()).isEqualTo(intent.sourceBinding());
-    assertThatThrownBy(() ->
-            f.transactions.execute(
-                status -> f.intents.reserveHumanStarting(holdRequest, lifecycleRequest)))
-        .isInstanceOf(IllegalStateException.class);
+    if (checkCurrentGuards) {
+      assertThatThrownBy(() ->
+              f.transactions.execute(
+                  status -> f.intents.reserveHumanStarting(holdRequest, lifecycleRequest)))
+          .isInstanceOf(IllegalStateException.class);
+    }
 
     var hold =
         new WorldCanonicalInitialAdmissionHold.HoldIdentity(holdRequest, uuid(1301), uuid(1302));
@@ -190,17 +356,19 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
         .containsEntry("hold_binding_digest", hold.holdBindingDigest())
         .containsEntry("status", "PENDING");
 
-    // A raw STARTING -> RUNNING update without the retained fixture completion is refused.
-    assertThatThrownBy(() ->
-            f.transactions.executeWithoutResult(status ->
-                f.dsl.execute(
-                    "UPDATE game_instances SET status = 'RUNNING', "
-                        + "row_version = row_version + 1 WHERE tenant_id = ? AND id = ?",
-                    association.gameSessionTenantId(),
-                    launch.gameInstanceId())))
-        .hasStackTraceContaining("requires its exact retained runtime completion");
-    assertThat(runtimeStatus(f, association.gameSessionTenantId(), launch.gameInstanceId()))
-        .isEqualTo("STARTING");
+    if (checkCurrentGuards) {
+      // A raw STARTING -> RUNNING update without the retained fixture completion is refused.
+      assertThatThrownBy(() ->
+              f.transactions.executeWithoutResult(status ->
+                  f.dsl.execute(
+                      "UPDATE game_instances SET status = 'RUNNING', "
+                          + "row_version = row_version + 1 WHERE tenant_id = ? AND id = ?",
+                      association.gameSessionTenantId(),
+                      launch.gameInstanceId())))
+          .hasStackTraceContaining("requires its exact retained runtime completion");
+      assertThat(runtimeStatus(f, association.gameSessionTenantId(), launch.gameInstanceId()))
+          .isEqualTo("STARTING");
+    }
 
     var completion = f.transactions.execute(status -> f.completions.complete(request, worldProof));
     assertThat(completion.capturedStartingRowVersion()).isZero();
@@ -210,32 +378,34 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
     assertThat(runtimeStatus(f, association.gameSessionTenantId(), launch.gameInstanceId()))
         .isEqualTo("RUNNING");
 
-    assertThatThrownBy(() ->
-            f.transactions.executeWithoutResult(status -> {
-              // Simulate a writer that omits the final state change. The test trigger
-              // leaves production guards enabled and reports one matched row to the writer.
-              f.dsl.execute(
-                  """
-                  CREATE FUNCTION keep_test_fixture_intent_attached()
-                  RETURNS TRIGGER LANGUAGE plpgsql AS $$
-                  BEGIN
-                    RETURN OLD;
-                  END;
-                  $$
-                  """);
-              f.dsl.execute(
-                  """
-                  CREATE TRIGGER zz_test_keep_fixture_intent_attached
-                  BEFORE UPDATE ON game_session_canonical_initial_admission_intent
-                  FOR EACH ROW WHEN (NEW.state = 'TERMINAL')
-                  EXECUTE FUNCTION keep_test_fixture_intent_attached()
-                  """);
-              assertThat(f.admissions.commitFixture(request, worldProof)).isTrue();
-            }))
-        .hasStackTraceContaining("lacks matching atomic pointer/audit or fenced abort evidence");
-    assertThat(f.admissions.read(NAMESPACE, requestId).orElseThrow().outcome())
-        .isEqualTo(CanonicalInitialAdmissionOwnerProof.Outcome.PENDING);
-    assertThat(f.dsl.fetchCount(DSL.table(DSL.name("gameplay_admission_pointer")))).isZero();
+    if (checkCurrentGuards) {
+      assertThatThrownBy(() ->
+              f.transactions.executeWithoutResult(status -> {
+                // Simulate a writer that omits the final state change. The test trigger
+                // leaves production guards enabled and reports one matched row to the writer.
+                f.dsl.execute(
+                    """
+                    CREATE FUNCTION keep_test_fixture_intent_attached()
+                    RETURNS TRIGGER LANGUAGE plpgsql AS $$
+                    BEGIN
+                      RETURN OLD;
+                    END;
+                    $$
+                    """);
+                f.dsl.execute(
+                    """
+                    CREATE TRIGGER zz_test_keep_fixture_intent_attached
+                    BEFORE UPDATE ON game_session_canonical_initial_admission_intent
+                    FOR EACH ROW WHEN (NEW.state = 'TERMINAL')
+                    EXECUTE FUNCTION keep_test_fixture_intent_attached()
+                    """);
+                assertThat(f.admissions.commitFixture(request, worldProof)).isTrue();
+              }))
+          .hasStackTraceContaining("lacks matching atomic pointer/audit or fenced abort evidence");
+      assertThat(f.admissions.read(NAMESPACE, requestId).orElseThrow().outcome())
+          .isEqualTo(CanonicalInitialAdmissionOwnerProof.Outcome.PENDING);
+      assertThat(f.dsl.fetchCount(DSL.table(DSL.name("gameplay_admission_pointer")))).isZero();
+    }
 
     assertThat(flag(f, () -> f.admissions.commitFixture(request, worldProof))).isTrue();
     assertThat(flag(f, () -> f.admissions.commitFixture(request, worldProof))).isFalse();
@@ -281,25 +451,15 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
     assertThat(targets.get(0).initialAdmissionRequestId()).isEqualTo(requestId);
     assertThat(targets.get(0).activeWorldEpoch()).isEqualTo(ACTIVE_EPOCH);
 
-    // A failed stop before World termination can restore the previously completed runtime.
-    var instances = new GameInstanceRepository(f.dsl);
-    f.transactions.executeWithoutResult(status -> {
-      var running = instances.findById(launch.gameInstanceId()).orElseThrow();
-      assertThat(running.getStatus()).isEqualTo("RUNNING");
-      running.setStatus("STOPPING");
-      assertThat(instances.save(running).getRowVersion())
-          .isEqualTo(completion.completedRunningRowVersion() + 1);
-    });
-    f.transactions.executeWithoutResult(status -> {
-      var stopping = instances.findById(launch.gameInstanceId()).orElseThrow();
-      assertThat(stopping.getStatus()).isEqualTo("STOPPING");
-      stopping.setStatus("RUNNING");
-      assertThat(instances.save(stopping).getRowVersion())
-          .isEqualTo(completion.completedRunningRowVersion() + 2);
-    });
-    assertThat(runtimeStatus(f, association.gameSessionTenantId(), launch.gameInstanceId()))
-        .isEqualTo("RUNNING");
-    assertThat(replayCompletion(f, request, worldProof)).isEqualTo(completion);
+    return new OpenFixture(
+        request,
+        worldProof,
+        completion,
+        snapshot,
+        association.gameSessionTenantId(),
+        launch.gameInstanceId(),
+        catalog.tenantId(),
+        catalog.realmId());
   }
 
   @Test
@@ -480,6 +640,10 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
   }
 
   private static Fixture fixture() {
+    return fixture(null);
+  }
+
+  private static Fixture fixture(String migrationTarget) {
     String schema = "gs_fixture_first_open_" + UUID.randomUUID().toString().replace("-", "");
     DriverManagerDataSource dataSource = new DriverManagerDataSource();
     dataSource.setDriverClassName("org.postgresql.Driver");
@@ -487,7 +651,8 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
     dataSource.setUsername(postgres.getUsername());
     dataSource.setPassword(postgres.getPassword());
     dataSource.setSchema(schema);
-    CanonicalGameplayIssuerTestFixtures.migrateSchema(dataSource, schema, MIGRATION_LOCATION, null);
+    CanonicalGameplayIssuerTestFixtures.migrateSchema(
+        dataSource, schema, MIGRATION_LOCATION, migrationTarget);
 
     DataSourceTransactionManager transactionManager = new DataSourceTransactionManager(dataSource);
     TransactionTemplate transactions = new TransactionTemplate(transactionManager);
@@ -501,6 +666,8 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
         new GameSessionCanonicalAdmissionPointerRepository(
             dsl, catalogs, new GameplayAdmissionPointerEventRepository(dsl));
     return new Fixture(
+        dataSource,
+        schema,
         dsl,
         transactions,
         catalogs,
@@ -512,7 +679,19 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
         new RunOwnedFixtureRuntimeCompletionRepository(dsl, launches));
   }
 
+  private record OpenFixture(
+      CanonicalInitialAdmissionRequest request,
+      CanonicalInitialAdmissionWorldProof worldProof,
+      RunOwnedFixtureRuntimeCompletionRepository.Completion completion,
+      CanonicalInitialAdmissionRepository.CurrentOpenSnapshot snapshot,
+      long runtimeTenantId,
+      long runtimeInstanceId,
+      UUID tenantId,
+      UUID realmId) {}
+
   private record Fixture(
+      DriverManagerDataSource dataSource,
+      String schema,
       DSLContext dsl,
       TransactionTemplate transactions,
       GameSessionCanonicalRealmCatalogRepository catalogs,
