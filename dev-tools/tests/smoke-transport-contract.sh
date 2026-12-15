@@ -2334,10 +2334,10 @@ if [[ -z "$restart_traps_line" || -z "$restart_guard_line" || -z "$restart_claim
   exit 1
 fi
 retained_checks=(
-  'bash "$ENSURE_CERTS_SCRIPT" --compose-mtls "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" reuse-only'
-  'ensure_run_owned_initial_admission_capability "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" reuse-only'
-  'reuse_pre_v1_signer_fixtures "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT"'
-  'configure_run_owned_websocket_client "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" reuse-only'
+  "bash \"\$ENSURE_CERTS_SCRIPT\" --compose-mtls \"\$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT\" reuse-only"
+  "ensure_run_owned_initial_admission_capability \"\$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT\" reuse-only"
+  "reuse_pre_v1_signer_fixtures \"\$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT\""
+  "configure_run_owned_websocket_client \"\$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT\" reuse-only"
 )
 for retained_check in "${retained_checks[@]}"; do
   retained_check_line="$(grep -nFx "$retained_check" "$restart_script" | cut -d: -f1)"
