@@ -35,11 +35,22 @@ def isolated_compose_config(fixture, environ):
     home = environ.get("HOME")
     source = Path(config) if config else (Path(home) / ".docker" if home else None)
     if source is not None:
-        plugin = source / "cli-plugins" / "docker-compose"
-        if plugin.is_file() and os.access(plugin, os.X_OK):
-            destination = isolated / "cli-plugins"
-            destination.mkdir()
-            (destination / "docker-compose").symlink_to(plugin.resolve())
+        # Match Docker's configurable search order, but carry over only
+        # the selected executable, not any of the source configuration.
+        try:
+            settings = json.loads((source / "config.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            settings = {}
+        extra = settings.get("cliPluginsExtraDirs") if isinstance(settings, dict) else None
+        directories = [Path(path) for path in extra if isinstance(path, str) and path] if isinstance(extra, list) else []
+        directories.append(source / "cli-plugins")
+        for directory in directories:
+            plugin = directory / "docker-compose"
+            if plugin.is_file() and os.access(plugin, os.X_OK):
+                destination = isolated / "cli-plugins"
+                destination.mkdir()
+                (destination / "docker-compose").symlink_to(plugin.resolve())
+                break
     return isolated
 
 
@@ -69,6 +80,26 @@ class PreV1NamedCoordinationAclRenderTest(unittest.TestCase):
                 self.assertEqual(selected.resolve(), plugin.resolve())
                 self.assertTrue(os.access(selected, os.X_OK))
                 self.assertFalse((isolated / "config.json").exists())
+
+    def test_isolated_config_keeps_compose_from_extra_plugin_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory)
+            config = fixture / "source-config"
+            config.mkdir()
+            local = config / "cli-plugins" / "docker-compose"
+            extra = fixture / "extra-plugins" / "docker-compose"
+            for plugin in (local, extra):
+                plugin.parent.mkdir()
+                plugin.write_text("#!/bin/sh\nexit 0\n")
+                plugin.chmod(0o700)
+            (config / "config.json").write_text(json.dumps({
+                "cliPluginsExtraDirs": [str(fixture / "absent"), str(extra.parent)],
+                "currentContext": "synthetic-context",
+            }))
+            isolated = isolated_compose_config(fixture, {"DOCKER_CONFIG": str(config)})
+            selected = isolated / "cli-plugins" / "docker-compose"
+            self.assertEqual(selected.resolve(), extra.resolve())
+            self.assertEqual(["cli-plugins"], [path.name for path in isolated.iterdir()])
 
     def test_render_declares_exact_rules_and_client_uris_for_two_named_login_principals(self):
         with tempfile.TemporaryDirectory() as directory:
