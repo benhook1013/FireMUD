@@ -86,6 +86,24 @@ public final class RuntimePlayerAdmissionEntitlementEvidence {
           "entitlementVersion",
           "tenantBillingSequence",
           "tenantAuthorityGeneration");
+  private static final Set<String> FIXTURE_SOURCE_FIELDS =
+      Set.of(
+          "callerTokenJti",
+          "callerTokenExpiresAt",
+          "paidReceiptValidUntil",
+          "callerTokenSha256",
+          "callerRegistryRecordSha256",
+          "callerCommitProofSha256",
+          "callerContextId",
+          "callerOperationId",
+          "scopeDigest",
+          "entitlementSourceDigest",
+          "admissionPointerSnapshotDigest",
+          "gameSessionOwnerProofDigest",
+          "fixturePolicySealDigest",
+          "fixtureLifecycleDigest",
+          "worldRowVersion");
+
   private static final Set<String> SOURCE_FIELDS =
       Set.of(
           "callerTokenJti",
@@ -151,7 +169,10 @@ public final class RuntimePlayerAdmissionEntitlementEvidence {
       throw invalid("Verified connect scope token hash required");
     exact(target, TARGET_FIELDS);
     exact(facts, FACT_FIELDS);
-    if (source != null && source.containsKey(PAID_DATABASE_DEADLINE)) {
+    boolean fixture = source != null && source.keySet().equals(FIXTURE_SOURCE_FIELDS);
+    if (fixture) {
+      exact(source, FIXTURE_SOURCE_FIELDS);
+    } else if (source != null && source.containsKey(PAID_DATABASE_DEADLINE)) {
       if (source.size() != SOURCE_FIELDS.size() + 1 || !source.keySet().containsAll(SOURCE_FIELDS))
         throw invalid("Exact player source fields required");
     } else {
@@ -182,7 +203,9 @@ public final class RuntimePlayerAdmissionEntitlementEvidence {
         || !evaluatedAt.isBefore(scopeExpiry)) throw invalid("Scope is not current at evaluation");
     validateFacts(facts, membership);
     for (String key :
-        List.of("callerTokenJti", "callerContextId", "callerOperationId", "worldCaptureId"))
+        (fixture
+            ? List.of("callerTokenJti", "callerContextId", "callerOperationId")
+            : List.of("callerTokenJti", "callerContextId", "callerOperationId", "worldCaptureId")))
       requireUuid(text(source.get(key)));
     for (String key :
         List.of("callerTokenSha256", "callerRegistryRecordSha256", "callerCommitProofSha256"))
@@ -191,8 +214,8 @@ public final class RuntimePlayerAdmissionEntitlementEvidence {
         List.of(
             "scopeDigest",
             "entitlementSourceDigest",
-            "worldLifecycleDigest",
-            "publishedPolicySetDigest",
+            fixture ? "fixtureLifecycleDigest" : "worldLifecycleDigest",
+            fixture ? "fixturePolicySealDigest" : "publishedPolicySetDigest",
             "gameSessionOwnerProofDigest"))
       if (!text(source.get(key)).matches("sha256:[0-9a-f]{64}"))
         throw invalid("Source digest required");
@@ -617,4 +640,10 @@ public final class RuntimePlayerAdmissionEntitlementEvidence {
   public String toString() {
     return "RuntimePlayerAdmissionEntitlementEvidence[PLAYER_ADMISSION, redacted]";
   }
+  /** True when the source references take the run-owned fixture shape (pre-v1 gate waiver). */
+  public boolean isRunOwnedFixtureSource() {
+    return fields().get("sourceReferences") instanceof Map<?, ?> source
+        && source.containsKey("fixturePolicySealDigest");
+  }
+
 }
