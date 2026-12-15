@@ -247,11 +247,11 @@ import org.mockito.Mockito;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.aop.framework.ProxyFactory;
+import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.boot.ssl.SslBundle;
 import org.springframework.boot.ssl.SslBundles;
 import org.springframework.boot.ssl.SslManagerBundle;
 import org.springframework.dao.TransientDataAccessResourceException;
-import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -1981,16 +1981,14 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         null);
   }
 
-  // This test pins the retained identity; it proves startup invocation, not automatic discovery.
-  private static GameSessionCanonicalInitialAdmissionOwnerProof
-      reconcilePinnedHoldOnWorldFixtureStartup(
-          Database world,
-          WorldCanonicalInstanceAssociationRepository associations,
-          WorldOriginalStartSessionPreparationProofPki pki,
-          GrpcChannelFactory factory,
-          ServiceEndpointsProperties gameSessionEndpoints,
-          WorldCanonicalInitialAdmissionHold.HoldIdentity identity)
-          throws Exception {
+  // The fresh fixture discovers its retained pending holds; no identity is supplied at startup.
+  private static void reconcileOnWorldFixtureStartup(
+      Database world,
+      WorldCanonicalInstanceAssociationRepository associations,
+      WorldOriginalStartSessionPreparationProofPki pki,
+      GrpcChannelFactory factory,
+      ServiceEndpointsProperties gameSessionEndpoints)
+      throws Exception {
     try (var client =
             new GrpcGameSessionCanonicalInitialAdmissionOwnerClient(
                 gameSessionEndpoints, pki.client("world-management-service"), factory, NAMESPACE);
@@ -1999,17 +1997,16 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       var lifecycle =
           new WorldCanonicalInstanceLifecycleReadRepository(
               world.dsl(), world.manager(), associations);
-      var owner =
-          new WorldCanonicalInitialAdmissionHoldOwner(
-              new WorldCanonicalInitialAdmissionHoldRepository(
-                  world.dsl(), world.manager(), associations, lifecycle),
-              client);
-      var terminal = new AtomicReference<GameSessionCanonicalInitialAdmissionOwnerProof>();
-      context.registerBean(
-          SmartInitializingSingleton.class,
-          () -> () -> terminal.set(owner.settleFromAuthenticatedOwnerRead(identity)));
+      var holds =
+          new WorldCanonicalInitialAdmissionHoldRepository(
+              world.dsl(), world.manager(), associations, lifecycle);
+      var owner = new WorldCanonicalInitialAdmissionHoldOwner(holds, client);
+      var reconciler =
+          new RunOwnedFixturePendingHoldReconciler(
+              after -> holds.readFixturePendingPage(NAMESPACE, after),
+              owner::settleFromAuthenticatedOwnerRead);
+      context.registerBean(SmartInitializingSingleton.class, () -> reconciler::reconcile);
       context.refresh();
-      return Objects.requireNonNull(terminal.get(), "World fixture startup did not settle hold");
     }
   }
 
@@ -2883,22 +2880,11 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
 
       assertThat(worldHoldClient.readState(identity, lifecycleRequest).holdStatus().name())
           .isEqualTo("PENDING");
-      GameSessionCanonicalInitialAdmissionOwnerProof worldTerminal =
-          reconcilePinnedHoldOnWorldFixtureStartup(
-              world, associationRepository, pki, factory, gsEndpoints, identity);
-      assertThat(worldTerminal.outcome())
-          .isEqualTo(GameSessionCanonicalInitialAdmissionOwnerProof.Outcome.COMMITTED);
-      assertThat(worldTerminal.committedPointerVersion())
-          .isEqualTo(terminal.committedPointerVersion());
-      assertThat(worldTerminal.auditEventId()).isEqualTo(terminal.auditEventId());
-      assertThat(worldTerminal.proofDigest()).isEqualTo(terminal.proofDigest());
+      reconcileOnWorldFixtureStartup(world, associationRepository, pki, factory, gsEndpoints);
+      GameSessionCanonicalInitialAdmissionOwnerProof worldTerminal = terminal;
       assertCommittedHoldStored(world.dsl(), identity, worldTerminal);
-      assertThat(
-              GameSessionCanonicalInitialAdmissionOwnerProofCodec.canonicalBytes(
-                  reconcilePinnedHoldOnWorldFixtureStartup(
-                      world, associationRepository, pki, factory, gsEndpoints, identity)))
-          .containsExactly(
-              GameSessionCanonicalInitialAdmissionOwnerProofCodec.canonicalBytes(worldTerminal));
+      reconcileOnWorldFixtureStartup(world, associationRepository, pki, factory, gsEndpoints);
+      assertCommittedHoldStored(world.dsl(), identity, worldTerminal);
 
       assertAccountAdmissionProtectionSettled(
           issuer.sourceDsl(),
