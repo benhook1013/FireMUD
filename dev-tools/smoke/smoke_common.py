@@ -546,6 +546,7 @@ def wait_for_incremental_response(
     sanitize_response=None,
     deadline=None,
     retryable_upstream_prefixes=RETRYABLE_UPSTREAM_FAILURE_PREFIXES,
+    chunks_are_messages=False,
 ):
     if deadline is None:
         deadline = time.time() + timeout
@@ -565,7 +566,7 @@ def wait_for_incremental_response(
             )
             if all(
                 any(
-                    line.endswith(("\n", "\r"))
+                    (chunks_are_messages or line.endswith(("\n", "\r")))
                     and line.split(maxsplit=2)[:2] == substring.split()
                     for line in response.splitlines(keepends=True)
                 )
@@ -972,6 +973,7 @@ def send_websocket_command_and_expect(
             sanitize_response=lambda value: redact_login_credential(value, line),
             deadline=command_deadline,
             retryable_upstream_prefixes=retryable_upstream_prefixes,
+            chunks_are_messages=True,
         )
     except ExplicitProtocolFailure as exc:
         if (label == "PLAY" and line.startswith("PLAY ")
