@@ -125,7 +125,8 @@ class PreV1SelfAttestedReadinessDriverTest {
             eq(f.binding), eq(f.trust), same(initial), same(f.readiness), any(), eq(f.now));
     verifyNoMoreInteractions(f.repository);
     verify(f.probes, times(2)).readCurrentPlan(f.binding, f.trust, f.operation);
-    verify(f.probes).issueCurrentPlan(eq(f.binding), eq(f.trust), eq(f.operation), same(claim), any());
+    verify(f.probes)
+        .issueCurrentPlan(eq(f.binding), eq(f.trust), eq(f.operation), same(claim), any());
     verifyNoMoreInteractions(f.probes);
   }
 
