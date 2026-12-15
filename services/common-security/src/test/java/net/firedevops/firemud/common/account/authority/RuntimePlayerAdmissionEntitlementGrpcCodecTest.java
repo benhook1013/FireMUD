@@ -202,13 +202,41 @@ class RuntimePlayerAdmissionEntitlementGrpcCodecTest {
   @Test
   void runOwnedFixtureSourceShapeRoundTripsThroughTheResponse() {
     var request = request(ACCOUNT, REQUEST);
-    Map<String, Object> fixtureSources = sources();
-    fixtureSources.remove("worldCaptureId");
-    fixtureSources.remove("publishedPolicySetDigest");
-    fixtureSources.remove("worldLifecycleDigest");
-    fixtureSources.put("fixturePolicySealDigest", "sha256:" + "c".repeat(64));
-    fixtureSources.put("fixtureLifecycleDigest", "sha256:" + "d".repeat(64));
+    var fixtureSources = fixtureSources();
     var value = capture(target(), facts(), fixtureSources, NOW);
+    var response = RuntimePlayerAdmissionEntitlementGrpcCodec.toResponse(request, value);
+    var parsed = RuntimePlayerAdmissionEntitlementGrpcCodec.requireResponse(request, response);
+    assertThat(parsed).isEqualTo(value);
+    assertThat(parsed.isRunOwnedFixtureSource()).isTrue();
+  }
+
+  @Test
+  void humanSourceDoesNotIdentifyAsRunOwnedFixture() {
+    var value = capture(target(), facts(), sources(), NOW);
+    assertThat(value.isRunOwnedFixtureSource()).isFalse();
+  }
+
+  @Test
+  void fixtureSourceRequiresExactVariantFields() {
+    var mixed = fixtureSources();
+    mixed.put("worldCaptureId", REQUEST.toString());
+    var missing = fixtureSources();
+    missing.remove("fixtureLifecycleDigest");
+    for (var source : List.of(mixed, missing)) {
+      assertThatThrownBy(() -> capture(target(), facts(), source, NOW))
+          .isInstanceOf(IllegalArgumentException.class);
+    }
+  }
+
+  @Test
+  void paidRunOwnedFixtureSourceRoundTripsThroughTheResponse() {
+    var paid = facts();
+    paid.put("sourceKind", "PAID_HOSTING");
+    paid.put("subscriptionStatus", "active");
+    var source = fixtureSources();
+    source.put("paidReceiptValidUntil", NOW.plusSeconds(60).toString());
+    var request = request(ACCOUNT, REQUEST);
+    var value = capture(target(), paid, source, NOW);
     var response = RuntimePlayerAdmissionEntitlementGrpcCodec.toResponse(request, value);
     var parsed = RuntimePlayerAdmissionEntitlementGrpcCodec.requireResponse(request, response);
     assertThat(parsed).isEqualTo(value);
@@ -305,6 +333,16 @@ class RuntimePlayerAdmissionEntitlementGrpcCodecTest {
     facts.put("tenantBillingSequence", "1");
     facts.put("tenantAuthorityGeneration", "2");
     return facts;
+  }
+
+  private static Map<String, Object> fixtureSources() {
+    Map<String, Object> fixtureSources = sources();
+    fixtureSources.remove("worldCaptureId");
+    fixtureSources.remove("publishedPolicySetDigest");
+    fixtureSources.remove("worldLifecycleDigest");
+    fixtureSources.put("fixturePolicySealDigest", "sha256:" + "c".repeat(64));
+    fixtureSources.put("fixtureLifecycleDigest", "sha256:" + "d".repeat(64));
+    return fixtureSources;
   }
 
   private static Map<String, Object> sources() {
