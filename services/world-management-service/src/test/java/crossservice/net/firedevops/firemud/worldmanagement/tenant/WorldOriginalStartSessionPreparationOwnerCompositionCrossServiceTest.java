@@ -251,8 +251,8 @@ import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.boot.ssl.SslBundle;
 import org.springframework.boot.ssl.SslBundles;
 import org.springframework.boot.ssl.SslManagerBundle;
-import org.springframework.dao.TransientDataAccessResourceException;
 import org.springframework.context.support.GenericApplicationContext;
+import org.springframework.dao.TransientDataAccessResourceException;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
@@ -1984,12 +1984,12 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
   // A fresh fixture starts discovery without being given a hold identity.
   private static java.util.Optional<GameSessionCanonicalInitialAdmissionOwnerProof>
       reconcileOnWorldFixtureStartup(
-      Database world,
-      WorldCanonicalInstanceAssociationRepository associations,
-      WorldOriginalStartSessionPreparationProofPki pki,
-      GrpcChannelFactory factory,
-      ServiceEndpointsProperties gameSessionEndpoints)
-      throws Exception {
+          Database world,
+          WorldCanonicalInstanceAssociationRepository associations,
+          WorldOriginalStartSessionPreparationProofPki pki,
+          GrpcChannelFactory factory,
+          ServiceEndpointsProperties gameSessionEndpoints)
+          throws Exception {
     try (var client =
             new GrpcGameSessionCanonicalInitialAdmissionOwnerClient(
                 gameSessionEndpoints, pki.client("world-management-service"), factory, NAMESPACE);
@@ -2893,7 +2893,8 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
           worldHoldOwner.settleFromAuthenticatedOwnerRead(identity);
       assertThat(worldTerminal.outcome())
           .isEqualTo(GameSessionCanonicalInitialAdmissionOwnerProof.Outcome.COMMITTED);
-      assertThat(worldTerminal.committedPointerVersion()).isEqualTo(terminal.committedPointerVersion());
+      assertThat(worldTerminal.committedPointerVersion())
+          .isEqualTo(terminal.committedPointerVersion());
       assertThat(worldTerminal.auditEventId()).isEqualTo(terminal.auditEventId());
       assertThat(worldTerminal.proofDigest()).isEqualTo(terminal.proofDigest());
       assertCommittedHoldStored(world.dsl(), identity, worldTerminal);

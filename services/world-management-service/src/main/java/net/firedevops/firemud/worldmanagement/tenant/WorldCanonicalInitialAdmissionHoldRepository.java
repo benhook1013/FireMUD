@@ -198,11 +198,13 @@ public final class WorldCanonicalInitialAdmissionHoldRepository {
     requireNoAmbientTransaction("Fixture World hold restart scan");
     return readTransaction.execute(status -> {
       requireReadOnlyRepeatableReadOwnerTransaction();
-      String eligible = "SELECT * FROM initial_admission_bind_hold WHERE status='PENDING' "
-          + "AND canonical_target_namespace=? AND octet_length(canonical_request_bytes) <= 65536 ";
-      var rows = after == null
-          ? dsl.fetch(eligible + "ORDER BY hold_id LIMIT 8", namespace)
-          : dsl.fetch(eligible + "AND hold_id>? ORDER BY hold_id LIMIT 8", namespace, after);
+      String eligible =
+          "SELECT * FROM initial_admission_bind_hold WHERE status='PENDING' "
+              + "AND canonical_target_namespace=? AND octet_length(canonical_request_bytes) <= 65536 ";
+      var rows =
+          after == null
+              ? dsl.fetch(eligible + "ORDER BY hold_id LIMIT 8", namespace)
+              : dsl.fetch(eligible + "AND hold_id>? ORDER BY hold_id LIMIT 8", namespace, after);
       var holds = new ArrayList<HoldIdentity>();
       UUID next = null;
       for (Record row : rows) {
@@ -210,8 +212,9 @@ public final class WorldCanonicalInitialAdmissionHoldRepository {
         try {
           var request = Request.fromStored(required(row, "canonical_request_bytes", byte[].class));
           var identity = requireStoredIdentity(row, request);
-          var association = associationRepository
-              .readOwnerAssociationInOwnerTransaction(request.canonicalGameInstanceId());
+          var association =
+              associationRepository.readOwnerAssociationInOwnerTransaction(
+                  request.canonicalGameInstanceId());
           if (association.isEmpty() || !association.get().isRunOwnedFixture()) continue;
           requireAssociationTarget(request, association.get());
           var keys = privateKeys(association.get());

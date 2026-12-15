@@ -90,9 +90,11 @@ public final class CanonicalInitialAdmissionOwnerReadGrpcService
       Optional<CanonicalInitialAdmissionOwnerProof> readback =
           fixtureOnly
               ? repository.readRunOwnedFixtureTerminal(
-                  identity.request().targetNamespace(), identity.request().initialAdmissionRequestId())
+                  identity.request().targetNamespace(),
+                  identity.request().initialAdmissionRequestId())
               : repository.read(
-                  identity.request().targetNamespace(), identity.request().initialAdmissionRequestId());
+                  identity.request().targetNamespace(),
+                  identity.request().initialAdmissionRequestId());
       if (readback.isEmpty()) {
         responseObserver.onError(
             Status.FAILED_PRECONDITION

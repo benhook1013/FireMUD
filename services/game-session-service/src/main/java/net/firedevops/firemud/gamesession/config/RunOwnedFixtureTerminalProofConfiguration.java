@@ -39,7 +39,8 @@ import org.springframework.grpc.server.GlobalServerInterceptor;
     matchIfMissing = true)
 class RunOwnedFixtureTerminalProofConfiguration {
   private static final String METHOD =
-      CanonicalInitialAdmissionOwnerProofReadServiceGrpc.getGetCanonicalInitialAdmissionOwnerProofMethod()
+      CanonicalInitialAdmissionOwnerProofReadServiceGrpc
+          .getGetCanonicalInitialAdmissionOwnerProofMethod()
           .getFullMethodName();
   private static final Metadata.Key<String> AUTHORIZATION =
       Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
@@ -57,23 +58,27 @@ class RunOwnedFixtureTerminalProofConfiguration {
   BindableService runOwnedFixtureTerminalProofReceiver(
       CanonicalInitialAdmissionRepository repository,
       CanonicalInitialAdmissionOwnerReadWorkloadGuard guard) {
-    var receiver = CanonicalInitialAdmissionOwnerReadGrpcService.forRunOwnedFixture(repository, guard);
+    var receiver =
+        CanonicalInitialAdmissionOwnerReadGrpcService.forRunOwnedFixture(repository, guard);
     return () -> ServerInterceptors.interceptForward(receiver, new GrpcPeerIdentityInterceptor());
   }
 
   @Bean
   @GlobalServerInterceptor
   AuthTokenInterceptor runOwnedFixtureGrpcAuthentication(
-      @Qualifier("jwtUtil") JwtUtil jwtUtil, GrpcAuthProperties props,
+      @Qualifier("jwtUtil") JwtUtil jwtUtil,
+      GrpcAuthProperties props,
       CanonicalInitialAdmissionOwnerReadWorkloadGuard guard) {
-    return new FixtureTerminalProofInterceptor(jwtUtil, Set.copyOf(props.getPublicMethods()), guard);
+    return new FixtureTerminalProofInterceptor(
+        jwtUtil, Set.copyOf(props.getPublicMethods()), guard);
   }
 
   static final class FixtureTerminalProofInterceptor extends AuthTokenInterceptor {
     private final CanonicalInitialAdmissionOwnerReadWorkloadGuard guard;
 
     FixtureTerminalProofInterceptor(
-        JwtUtil jwtUtil, Set<String> ordinaryMethods,
+        JwtUtil jwtUtil,
+        Set<String> ordinaryMethods,
         CanonicalInitialAdmissionOwnerReadWorkloadGuard guard) {
       super(jwtUtil, withExactFixtureMethod(ordinaryMethods));
       this.guard = guard;
@@ -94,7 +99,8 @@ class RunOwnedFixtureTerminalProofConfiguration {
         }
         try {
           guard.requireWorldManagementTransportPeer(
-              GrpcPeerIdentity.fromSslSession(call.getAttributes().get(Grpc.TRANSPORT_ATTR_SSL_SESSION))
+              GrpcPeerIdentity.fromSslSession(
+                      call.getAttributes().get(Grpc.TRANSPORT_ATTR_SSL_SESSION))
                   .orElse(null));
         } catch (AdminAuthorizationException unauthorized) {
           return refuse(call);
@@ -104,7 +110,9 @@ class RunOwnedFixtureTerminalProofConfiguration {
     }
 
     private static <ReqT, RespT> ServerCall.Listener<ReqT> refuse(ServerCall<ReqT, RespT> call) {
-      call.close(Status.PERMISSION_DENIED.withDescription("Exact fixture World workload required"), new Metadata());
+      call.close(
+          Status.PERMISSION_DENIED.withDescription("Exact fixture World workload required"),
+          new Metadata());
       return new ServerCall.Listener<>() {};
     }
   }
