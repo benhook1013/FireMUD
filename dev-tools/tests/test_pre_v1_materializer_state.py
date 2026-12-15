@@ -368,8 +368,9 @@ class MaterializerStateTest(unittest.TestCase):
                 transient_codes = (
                     "VALIDATOR_INVENTORY_UNAVAILABLE",
                     "PROTECTED_API_BINDING_UNAVAILABLE",
+                    "PROTECTED_BINDING_UNAVAILABLE",
                 )
-                if 2 <= len(received) <= 3:
+                if 2 <= len(received) < 2 + len(transient_codes):
                     raise RpcError(
                         GRPC.StatusCode.FAILED_PRECONDITION,
                         "Account JWT signer bootstrap enrollment is quarantined: "
@@ -383,7 +384,7 @@ class MaterializerStateTest(unittest.TestCase):
                 SimpleNamespace(RecordPrivatePromotionResult=promotion_ack), 1.0, GRPC
             )
             retained = secret.state["pending_report"]
-            for _ in range(2):
+            for _ in range(3):
                 with self.assertRaises(RpcError):
                     materializer.reconcile(pb, stub, secret, marker)
                 secret = materializer.SecretDir(root)
@@ -392,7 +393,7 @@ class MaterializerStateTest(unittest.TestCase):
                 self.assertNotIn("acknowledged_signer", secret.state)
                 self.assertFalse(marker.exists())
             self.assertTrue(materializer.reconcile(pb, stub, secret, marker))
-            self.assertEqual(received, [generation, promotion, promotion, promotion])
+            self.assertEqual(received, [generation] + [promotion] * 4)
             self.assertEqual(secret.resource_version, "3")
             self.assertEqual(secret.read_slot("current"), key)
             self.assertEqual(marker.read_text(), "fixture-kid")
