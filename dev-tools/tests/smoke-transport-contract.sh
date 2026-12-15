@@ -2069,11 +2069,12 @@ assert smoke_common.worlds_response_contains_selector("OK WORLDS\nDemo World (de
 telnet_script = root / "services/tcp-proxy-service/telnet-login-look-smoke.sh"
 telnet_plan = telnet_script.read_text().split("<<'PYTHON'\n", 1)[1].rsplit("\nPYTHON", 1)[0]
 telnet_plan = compile(telnet_plan, str(telnet_script), "exec")
-for admission_fixture, mutation, expected_matcher in (
-    (None, False, smoke_common.worlds_response_contains_selector),
-    ("false", False, smoke_common.worlds_response_contains_selector),
-    ("true", False, smoke_common.fixture_worlds_response_contains_selector),
-    ("true", True, smoke_common.worlds_response_contains_selector),
+ordinary_worlds = "OK WORLDS\nDemo (demo)"
+for admission_fixture, mutation, response, expected_matcher in (
+    (None, False, ordinary_worlds, smoke_common.worlds_response_contains_selector),
+    ("false", False, ordinary_worlds, smoke_common.worlds_response_contains_selector),
+    ("true", False, fixture_worlds, smoke_common.fixture_worlds_response_contains_selector),
+    ("false", True, ordinary_worlds, smoke_common.worlds_response_contains_selector),
 ):
     telnet_env = {
         "FIREMUD_REPO_ROOT": str(root),
@@ -2100,10 +2101,6 @@ for admission_fixture, mutation, expected_matcher in (
     assert telnet.call_args.kwargs["discovery_selector"] == "demo"
     matcher = telnet.call_args.kwargs["discovery_response_contains_selector"]
     assert matcher is expected_matcher
-    response = (
-        fixture_worlds if matcher is smoke_common.fixture_worlds_response_contains_selector
-        else "OK WORLDS\nDemo (demo)"
-    )
     assert matcher(response, "demo")
     if admission_fixture == "true" and not mutation:
         fixture_call = telnet.call_args
@@ -2182,6 +2179,12 @@ assert_command_rejects \
 grep -Fq 'discovery_selector=world' \
   "$ROOT_DIR/dev-tools/hosted/shared/hosted-login-look-smoke.sh" ||
   { echo "Hosted positive smoke must gate LOGIN on the configured WORLDS selector" >&2; exit 1; }
+
+for mutation in true 1; do
+  assert_command_rejects "Telnet mutation smoke is not supported with the canonical admission fixture." \
+    env SMOKE_MUTATION_EXTENSION="$mutation" FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED=true \
+    bash "$ROOT_DIR/services/tcp-proxy-service/telnet-login-look-smoke.sh"
+done
 
 for script in \
   "$ROOT_DIR/services/game-session-service/websocket-login-look-smoke.sh" \
@@ -2330,7 +2333,7 @@ restart_validation_line="$(grep -nFx "bash \"\$ENSURE_ENV_SCRIPT\"" "$restart_sc
 if [[ -z "$restart_traps_line" || -z "$restart_guard_line" || -z "$restart_claimed_line" || -z "$restart_validation_line" \
   || "$restart_traps_line" -ge "$restart_guard_line" || "$restart_guard_line" -ge "$restart_claimed_line" \
   || "$restart_claimed_line" -ge "$restart_validation_line" ]]; then
-  echo "restart-state must arm config-only teardown after ownership and before fixture checks" >&2
+  echo "restart-state must install config-only teardown before the ownership guard and mark the proof claimed only after the guard, before validation" >&2
   exit 1
 fi
 retained_checks=(
