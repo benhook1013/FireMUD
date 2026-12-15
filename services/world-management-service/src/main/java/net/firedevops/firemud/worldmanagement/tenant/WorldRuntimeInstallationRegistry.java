@@ -182,7 +182,12 @@ public final class WorldRuntimeInstallationRegistry {
         Objects.requireNonNull(source.acquireCurrent(), "held installation")) {
       held.requireCurrent();
       var artifact = artifact(held);
-      artifact.requireResolved();
+      try {
+        artifact.requireResolved();
+      } catch (IllegalArgumentException invalid) {
+        throw new RegistryUnavailableException(
+            "Protected installation owner set is unresolved", invalid);
+      }
       write.executeWithoutResult(status -> {
         var registered = currentInTransaction(true);
         exact(registered.artifact(), artifact);
@@ -260,7 +265,12 @@ public final class WorldRuntimeInstallationRegistry {
   }
 
   private WorldRuntimeInstallationArtifact artifact(HeldInstallation held) {
-    var artifact = WorldRuntimeInstallationArtifact.parse(held.exactArtifactBytes());
+    final WorldRuntimeInstallationArtifact artifact;
+    try {
+      artifact = WorldRuntimeInstallationArtifact.parse(held.exactArtifactBytes());
+    } catch (IllegalArgumentException invalid) {
+      throw new RegistryUnavailableException("Protected installation evidence is invalid", invalid);
+    }
     if (!namespace.equals(artifact.namespace()))
       throw new RegistryUnavailableException("Wrong installation namespace");
     return artifact;
@@ -314,6 +324,10 @@ public final class WorldRuntimeInstallationRegistry {
   public static final class RegistryUnavailableException extends IllegalStateException {
     public RegistryUnavailableException(String message) {
       super(message);
+    }
+
+    public RegistryUnavailableException(String message, Throwable cause) {
+      super(message, cause);
     }
   }
 }
