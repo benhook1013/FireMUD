@@ -59,6 +59,7 @@ import net.firedevops.firemud.worldmanagement.repository.RoomInstanceRepository;
 import net.firedevops.firemud.worldmanagement.service.impl.RoomServiceImpl;
 import net.firedevops.firemud.worldmanagement.service.impl.RunOwnedWorldFixtureLifecycleTestFactory;
 import net.firedevops.firemud.worldmanagement.service.impl.WorldLifecycleCommandServiceImpl;
+import net.firedevops.firemud.worldmanagement.tenant.RunOwnedFixturePendingHoldReconciler;
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredSourceIntakeReceipt;
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredSourceIntakeRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredVersionIdentityReceipt;
@@ -982,7 +983,17 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
               assertThat(requested).isEqualTo(hold);
               return terminal;
             });
-    assertThat(owner.settleFromAuthenticatedOwnerRead(hold)).isEqualTo(terminal);
+    String namespace = holdRequest.targetNamespace();
+    assertThat(holds.readFixturePendingPage(namespace, null).holds()).containsExactly(hold);
+    assertThat(holds.readFixturePendingPage("other-fixture-namespace", null).holds()).isEmpty();
+    assertThat(holds.readFixturePendingPage(namespace, hold.holdId()).holds()).isEmpty();
+
+    // Startup selects the genuine fixture association, rather than receiving a supplied identity.
+    new RunOwnedFixturePendingHoldReconciler(
+            after -> holds.readFixturePendingPage(namespace, after),
+            owner::settleFromAuthenticatedOwnerRead)
+        .reconcile();
+    assertThat(holds.readFixturePendingPage(namespace, null).holds()).isEmpty();
     var committed = owner.readState(hold, lifecycleRequest).orElseThrow();
     assertThat(committed.isRunOwnedFixture()).isTrue();
     assertThat(committed.holdStatus().name()).isEqualTo("COMMITTED");
@@ -990,6 +1001,12 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         scalarLong(
             "SELECT row_version FROM initial_admission_bind_hold WHERE hold_id = ?", hold.holdId());
 
+    new RunOwnedFixturePendingHoldReconciler(
+            after -> holds.readFixturePendingPage(namespace, after),
+            unexpected -> {
+              throw new AssertionError("A settled hold cannot be selected after restart");
+            })
+        .reconcile();
     assertThat(owner.settleFromAuthenticatedOwnerRead(hold)).isEqualTo(terminal);
     assertThat(owner.readState(hold, lifecycleRequest).orElseThrow()).isEqualTo(committed);
     assertThat(

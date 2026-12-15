@@ -5,7 +5,9 @@ import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -186,6 +188,46 @@ public final class WorldCanonicalInitialAdmissionHoldRepository {
               request.initialAdmissionRequestId(),
               request.canonicalRequestBytes());
       return row == null ? Optional.empty() : Optional.of(requireStoredIdentity(row, request));
+    });
+  }
+
+  public record FixturePendingPage(List<HoldIdentity> holds, UUID nextAfter) {}
+
+  /** Reads one bounded page; only exact retained fixture rows can become reconciliation work. */
+  public FixturePendingPage readFixturePendingPage(String namespace, UUID after) {
+    requireNoAmbientTransaction("Fixture World hold restart scan");
+    return readTransaction.execute(status -> {
+      requireReadOnlyRepeatableReadOwnerTransaction();
+      String eligible =
+          "SELECT * FROM initial_admission_bind_hold WHERE status='PENDING' "
+              + "AND canonical_target_namespace=? AND octet_length(canonical_request_bytes) <= 65536 ";
+      var rows =
+          after == null
+              ? dsl.fetch(eligible + "ORDER BY hold_id LIMIT 8", namespace)
+              : dsl.fetch(eligible + "AND hold_id>? ORDER BY hold_id LIMIT 8", namespace, after);
+      var holds = new ArrayList<HoldIdentity>();
+      UUID next = null;
+      for (Record row : rows) {
+        next = required(row, "hold_id", UUID.class);
+        try {
+          var request = Request.fromStored(required(row, "canonical_request_bytes", byte[].class));
+          var identity = requireStoredIdentity(row, request);
+          var association =
+              associationRepository.readOwnerAssociationInOwnerTransaction(
+                  request.canonicalGameInstanceId());
+          if (association.isEmpty() || !association.get().isRunOwnedFixture()) continue;
+          requireAssociationTarget(request, association.get());
+          var keys = privateKeys(association.get());
+          if (required(row, "tenant_id", Long.class) == keys.tenantKey()
+              && required(row, "game_instance_id", Long.class) == keys.gameInstanceKey()
+              && required(row, "version_id", Long.class) == keys.versionKey()) {
+            holds.add(identity);
+          }
+        } catch (IllegalArgumentException | InvalidHoldEvidenceException invalid) {
+          // An unverifiable row remains untouched and does not block later exact holds.
+        }
+      }
+      return new FixturePendingPage(List.copyOf(holds), next);
     });
   }
 
