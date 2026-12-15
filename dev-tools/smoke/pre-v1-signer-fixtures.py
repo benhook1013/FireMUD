@@ -55,6 +55,7 @@ COMPOSE_API_PROFILE = {
     "expectedApiUsername": f"system:serviceaccount:{NAMESPACE}:account-service",
 }
 RECEIVER_PORT = 6565
+COMPOSE_VALIDATOR_IP = "172.30.0.20"
 ACCOUNT_RECEIVER_IP = "172.30.0.21"
 BINDING_SCOPE_FIELDS = ("environmentId", "clusterId", "namespace",
                         "expectedClusterIncarnationUid", "expectedNamespaceUid")
@@ -333,6 +334,24 @@ def valid_compose_inventory_uid(value):
                              value) is not None)
 
 
+def new_compose_inventory_uid():
+    for _ in range(16):
+        uid = str(uuid.uuid4())
+        if valid_compose_inventory_uid(uid):
+            return uid
+    raise ValueError("could not generate a Compose inventory UID")
+
+
+def validate_receiver_topology(inventory, validator_ip):
+    expected = {
+        "account-service": ACCOUNT_RECEIVER_IP,
+        "game-session-service": validator_ip,
+    }
+    for item in inventory["validators"]:
+        if item["receiverPods"][0]["podIp"] != expected[item["validatorId"]]:
+            raise ValueError("retained Compose inventory receiver IP does not match expected topology")
+
+
 def validate_compose_inventory_schema(inventory):
     validators = inventory["validators"]
     expected_ids = {"account-service", "game-session-service"}
@@ -432,10 +451,11 @@ def validate_readiness_binding(path, leaf_pin, now_epoch_second, api_binding):
         raise ValueError("retained readiness binding digest is invalid")
 
 
-def validate_retained_fixtures(out, ca_dir, account_leaf, validator_leaf):
+def validate_retained_fixtures(out, ca_dir, account_leaf, validator_leaf, validator_ip=COMPOSE_VALIDATOR_IP):
     """Verify the frozen local Compose fixture without renewing it."""
     inventory_path = out / "account-jwt-api/validator-inventory.json"
     inventory = read_retained_inventory(inventory_path)
+    validate_receiver_topology(inventory, validator_ip)
     certs = {"account-service": account_leaf, "game-session-service": validator_leaf}
     for item in inventory["validators"]:
         validator_id = item["validatorId"]
@@ -575,7 +595,7 @@ def main():
     parser.add_argument("compose_ca_dir", type=Path, help="directory holding ca.crt and ca.key")
     parser.add_argument("--validator-leaf", type=Path, required=True,
                         help="Game Session mTLS leaf certificate (receiver Pod pin)")
-    parser.add_argument("--validator-ip", help="fixed Game Session container IP (required when generating)")
+    parser.add_argument("--validator-ip", help="fixed Game Session container IP (required when generating; retained checks default to Compose)")
 
     parser.add_argument("--account-leaf", type=Path, required=True,
                         help="Account mTLS leaf certificate (Account validator Pod pin)")
@@ -583,13 +603,8 @@ def main():
                         help="allow container traversal only below a private claimed run directory")
     parser.add_argument("--check-retained", action="store_true", help="read-only check of an existing fixture")
     args = parser.parse_args()
-    if args.check_retained:
-        try:
-            validate_retained_fixtures(args.output_dir, args.compose_ca_dir, args.account_leaf, args.validator_leaf)
-            validate_retained_world_inventory(args.output_dir, compose_bind_mounts=args.compose_bind_mounts)
-        except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.CalledProcessError):
-            parser.exit(1, "Retained pre-v1 signer fixture projections or World inventory are invalid; start a fresh claimed run.\n")
-        return
+    if args.check_retained and args.validator_ip is None:
+        args.validator_ip = COMPOSE_VALIDATOR_IP
     if args.validator_ip is None:
         parser.error("--validator-ip is required when generating fixtures")
     try:
@@ -600,6 +615,13 @@ def main():
         parser.error("--validator-ip must be a canonical IPv4 address")
     if args.validator_ip == ACCOUNT_RECEIVER_IP:
         parser.error("--validator-ip must differ from the Account receiver IP")
+    if args.check_retained:
+        try:
+            validate_retained_fixtures(args.output_dir, args.compose_ca_dir, args.account_leaf, args.validator_leaf, args.validator_ip)
+            validate_retained_world_inventory(args.output_dir, compose_bind_mounts=args.compose_bind_mounts)
+        except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.CalledProcessError):
+            parser.exit(1, "Retained pre-v1 signer fixture projections or World inventory are invalid; start a fresh claimed run.\n")
+        return
     try:
         out = create_output_directory(args.output_dir, args.compose_bind_mounts)
     except (OSError, ValueError) as exc:
@@ -609,8 +631,8 @@ def main():
         "environmentId": ENVIRONMENT_ID,
         "clusterId": CLUSTER_ID,
         "namespace": NAMESPACE,
-        "expectedClusterIncarnationUid": str(uuid.uuid4()),
-        "expectedNamespaceUid": str(uuid.uuid4()),
+        "expectedClusterIncarnationUid": new_compose_inventory_uid(),
+        "expectedNamespaceUid": new_compose_inventory_uid(),
         "configMapUid": str(uuid.uuid4()),
         "apiServerUrl": f"https://{API_HOST}:{API_PORT}",
         "apiUsername": f"system:serviceaccount:{NAMESPACE}:account-service",
@@ -707,9 +729,9 @@ def main():
         "validators": [
             {
                 **compose_validator_fields(validator_id),
-                "deploymentUid": str(uuid.uuid4()),
+                "deploymentUid": new_compose_inventory_uid(),
                 "receiverPods": [{
-                    "podUid": str(uuid.uuid4()),
+                    "podUid": new_compose_inventory_uid(),
                     "podIp": receiver_ip,
                     "leafSpkiSha256": spki_sha256(leaf),
                 }],

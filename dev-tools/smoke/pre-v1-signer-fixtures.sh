@@ -99,6 +99,11 @@ prepare_run_owned_websocket_client() {
   fi
   directory="$cert_root/websocket-client"
   ca="$cert_root/authority/ca.crt"
+  if ! openssl verify -trusted "$ca" -purpose sslserver \
+      -verify_hostname game-session-service "$cert_root/workloads/game-session-service/client.crt" >/dev/null; then
+    echo "Run-owned Game Session certificate cannot serve fixture WSS as game-session-service; use a fresh claimed project." >&2
+    return 1
+  fi
   case "$mode" in
     create-or-verify|reuse-only) ;;
     *) return 1 ;;
@@ -113,7 +118,7 @@ prepare_run_owned_websocket_client() {
     (
       umask 077
       trap 'rm -rf -- "$stage"' EXIT
-      openssl req -new -newkey rsa:2048 -noenc -keyout "$stage/client.key" \
+      openssl req -new -newkey rsa:2048 -nodes -keyout "$stage/client.key" \
         -out "$stage/client.csr" -subj /CN=firemud-run-owned-websocket-client >/dev/null 2>&1 &&
         openssl x509 -req -in "$stage/client.csr" -CA "$ca" -CAkey "$cert_root/authority/ca.key" \
           -out "$stage/client.crt" -days 2 -sha256 -set_serial "0x$serial" \

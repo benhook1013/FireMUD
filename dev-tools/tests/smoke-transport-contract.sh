@@ -2023,6 +2023,12 @@ telnet_steps = smoke_common.authenticated_telnet_login_steps(
 )
 assert [step[2] for step in telnet_steps] == ["LOGIN", "PLAY"]
 assert telnet_steps[1][:2] == ("PLAY demo", ["ERROR ADMISSION_UNAVAILABLE"])
+# A complete WebSocket message need not carry the Telnet line terminator.
+message = "ERROR ADMISSION_UNAVAILABLE"
+assert smoke_common.wait_for_incremental_response(
+    lambda: message, [], 0, telnet_steps[1][1], 1, "\n".join,
+    chunks_are_messages=True,
+) == message
 for ending in ("\r\n", " Canonical admission held\r\n"):
     chunks = iter(("ERROR ADMISSION_UNAVAILABLE", ending))
     assert smoke_common.wait_for_incremental_response(
@@ -2099,6 +2105,12 @@ for admission_fixture, mutation, expected_matcher in (
         else "OK WORLDS\nDemo (demo)"
     )
     assert matcher(response, "demo")
+    if admission_fixture == "true" and not mutation:
+        fixture_call = telnet.call_args
+        assert [
+            (step[2], step[1]) for step in fixture_call.args[2] if step[2] in ("PLAY", "LOOK")
+        ] == [("PLAY", ["OK PLAY"]), ("LOOK", ["OK LOOK"])]
+
 
 fixture_telnet = CommandResponseSession(
     [
@@ -2111,17 +2123,15 @@ fixture_telnet = CommandResponseSession(
 run_telnet_smoke_session(
     "localhost",
     2323,
-    smoke_common.login_play_look_steps(
-        "demo@example.com", "swordfish", "demo", "OK WORLDS", "OK LOGIN", "OK PLAY", "OK LOOK",
-    ),
+    fixture_call.args[2],
     1,
     open_session=lambda: fixture_telnet,
     tls_enabled=False,
-    discovery_selector="demo",
-    discovery_response_contains_selector=smoke_common.fixture_worlds_response_contains_selector,
+    discovery_selector=fixture_call.kwargs["discovery_selector"],
+    discovery_response_contains_selector=fixture_call.kwargs["discovery_response_contains_selector"],
 )
 assert fixture_telnet.sent == [
-    "WORLDS\r\n", "LOGIN demo@example.com swordfish\r\n", "PLAY demo\r\n", "LOOK\r\n",
+    "WORLDS\r\n", "LOGIN fixture@example.invalid not-a-credential\r\n", "PLAY demo\r\n", "LOOK\r\n",
 ]
 
 

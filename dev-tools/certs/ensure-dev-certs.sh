@@ -296,7 +296,7 @@ ensure_compose_mtls_certs() {
       elif [[ "$service" == tcp-proxy-service ]]; then
         expected_files+=(bridge-client.crt bridge-client.key)
       fi
-      for file in "$service_dir"/*; do
+      for file in "$service_dir"/* "$service_dir"/.[!.]* "$service_dir"/..?*; do
         [[ -e "$file" || -L "$file" ]] || continue
         found_count=$((found_count + 1))
         if [[ -L "$file" || ! -f "$file" || "$(stat -Lc '%u %a %F' "$file")" != "$owner_id 444 regular file" ]]; then
