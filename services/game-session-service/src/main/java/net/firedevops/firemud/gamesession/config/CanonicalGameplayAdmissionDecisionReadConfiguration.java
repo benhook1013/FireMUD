@@ -1,5 +1,8 @@
 package net.firedevops.firemud.gamesession.config;
 
+import io.grpc.BindableService;
+import io.grpc.ServerServiceDefinition;
+import io.grpc.stub.ServerCalls;
 import java.io.IOException;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
@@ -10,6 +13,7 @@ import net.firedevops.firemud.gamesession.repository.CanonicalGameplayAdmissionA
 import net.firedevops.firemud.gamesession.service.CanonicalPlayerRouteReadService;
 import net.firedevops.firemud.gamesession.service.CanonicalPublishedPlayerRouteReadService;
 import net.firedevops.firemud.gamesession.service.impl.CanonicalGameplayAdmissionDecisionReadGrpcService;
+import net.firedevops.firemud.gamesession.v1.CanonicalGameplayAdmissionDecisionReadServiceGrpc;
 import org.jooq.DSLContext;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
@@ -19,7 +23,7 @@ import org.springframework.context.annotation.Configuration;
 /**
  * Registers Account's canonical REALMS discovery and JOIN resolution read over the canonical player
  * route, published realm and launch association owners. The receiver authenticates its exact
- * Account mTLS peer itself; the negative never-admitted read stays unavailable here.
+ * Account mTLS peer itself; the negative never-admitted read is not registered here.
  */
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnExpression(
@@ -42,15 +46,39 @@ public class CanonicalGameplayAdmissionDecisionReadConfiguration {
   }
 
   @Bean
-  CanonicalGameplayAdmissionDecisionReadGrpcService
-      canonicalGameplayAdmissionDecisionReadGrpcService(
-          DSLContext dsl,
-          CanonicalPlayerRouteReadService routeReader,
-          CanonicalPublishedPlayerRouteReadService publishedReader,
-          CanonicalGameInstanceLaunchAssociationRepository launchReader,
-          WorldCanonicalInstanceLifecycleClient world,
-          @Value("${firemud.grpc.workload-namespace:}") String workloadNamespace) {
-    return CanonicalGameplayAdmissionAbortManualFactory.createDecisionReadReceiver(
-        dsl, workloadNamespace, routeReader, publishedReader, launchReader, world);
+  BindableService canonicalGameplayAdmissionDecisionReadGrpcService(
+      DSLContext dsl,
+      CanonicalPlayerRouteReadService routeReader,
+      CanonicalPublishedPlayerRouteReadService publishedReader,
+      CanonicalGameInstanceLaunchAssociationRepository launchReader,
+      WorldCanonicalInstanceLifecycleClient world,
+      @Value("${firemud.grpc.workload-namespace:}") String workloadNamespace) {
+    var receiver =
+        CanonicalGameplayAdmissionAbortManualFactory.createDecisionReadReceiver(
+            dsl, workloadNamespace, routeReader, publishedReader, launchReader, world);
+    return () -> bindSpringDecisionReads(receiver);
+  }
+
+  static ServerServiceDefinition bindSpringDecisionReads(
+      CanonicalGameplayAdmissionDecisionReadGrpcService receiver) {
+    return ServerServiceDefinition.builder(
+            CanonicalGameplayAdmissionDecisionReadServiceGrpc.SERVICE_NAME)
+        .addMethod(
+            CanonicalGameplayAdmissionDecisionReadServiceGrpc
+                .getListVisiblePublicProductionAdmissionTargetsMethod(),
+            ServerCalls.asyncUnaryCall(receiver::listVisiblePublicProductionAdmissionTargets))
+        .addMethod(
+            CanonicalGameplayAdmissionDecisionReadServiceGrpc
+                .getResolvePublishedRealmAdmissionTargetMethod(),
+            ServerCalls.asyncUnaryCall(receiver::resolvePublishedRealmAdmissionTarget))
+        .addMethod(
+            CanonicalGameplayAdmissionDecisionReadServiceGrpc
+                .getGetPublishedRealmAdmissionOwnerReadMethod(),
+            ServerCalls.asyncUnaryCall(receiver::getPublishedRealmAdmissionOwnerRead))
+        .addMethod(
+            CanonicalGameplayAdmissionDecisionReadServiceGrpc
+                .getGetCanonicalGameplayAdmissionDecisionMethod(),
+            ServerCalls.asyncUnaryCall(receiver::getCanonicalGameplayAdmissionDecision))
+        .build();
   }
 }

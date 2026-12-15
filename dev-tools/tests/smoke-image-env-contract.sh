@@ -476,7 +476,9 @@ PY_STOP
     fi
   done
 
-  run_diagnostic_smoke_case probe-success false 0 false 0
+  local step_output="$TEST_OWNERSHIP_DIR/runtime-smoke.outputs"
+  GITHUB_OUTPUT="$step_output" run_diagnostic_smoke_case probe-success false 0 false 0
+  grep -Fxq 'preview_artifact_qualified=true' "$step_output"
   if grep -Fq 'MOCK_LOG service=' "$OUT_FILE" || grep -Fq 'Capturing bounded' "$ERR_FILE"; then
     echo "successful smoke unexpectedly printed failure diagnostics" >&2
     cat "$OUT_FILE" >&2
@@ -490,7 +492,9 @@ PY_STOP
     return 1
   fi
 
-  run_diagnostic_smoke_case held-success false 0 false 0 "" held
+  : > "$step_output"
+  GITHUB_OUTPUT="$step_output" run_diagnostic_smoke_case held-success false 0 false 0 "" held
+  grep -Fxq 'preview_artifact_qualified=true' "$step_output"
   if ! grep -Fq 'MOCK_HELD_ADMISSION_PROBE' "$OUT_FILE" ||
     ! grep -Fq 'MOCK_WEBSOCKET_PROBE' "$OUT_FILE" ||
     grep -Fq 'MOCK_TELNET_PROBE' "$OUT_FILE" ||
@@ -500,6 +504,18 @@ PY_STOP
     cat "$ERR_FILE" >&2
     return 1
   fi
+
+  : > "$step_output"
+  GITHUB_OUTPUT="$step_output" GITHUB_EVENT_NAME=pull_request SMOKE_IMAGE_LOCAL_ONLY=true \
+    FIREMUD_SMOKE_HELD_PLAY_PHASE=login run_diagnostic_smoke_case held-login false 0 false 0 "" held
+  [[ "$(cat "$step_output")" == 'held_play_phase=login' ]]
+  grep -Fq 'held PLAY phase login' "$OUT_FILE"
+
+  : > "$step_output"
+  GITHUB_OUTPUT="$step_output" run_diagnostic_smoke_case output-failure false 37 false 37 "" held
+  [[ ! -s "$step_output" ]]
+  GITHUB_OUTPUT="$step_output" run_diagnostic_smoke_case output-config-only true 0 false 0
+  [[ ! -s "$step_output" ]]
 
   SMOKE_TEST_HELD_ADMISSION_STATUS=37 run_diagnostic_smoke_case held-probe-failure false 0 false 37 "" held
   if [[ -e "$TEST_OWNERSHIP_DIR/${TEST_RUN_ID}-held-probe-failure.resources" ]]; then

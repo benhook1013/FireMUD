@@ -173,6 +173,9 @@ public final class AuthenticatedCanonicalInitialAdmissionWorldVerifier
       WorldCanonicalInstanceLifecycleEvidence.Request requestedLifecycle,
       WorldCanonicalInitialAdmissionHoldState observed) {
     Objects.requireNonNull(observed, "World hold state");
+    if (observed.isRunOwnedFixture()) {
+      throw new IllegalStateException("This verifier requires the canonical Human World hold");
+    }
     if (!Arrays.equals(
         requestedIdentity.canonicalBytes(), observed.holdIdentity().canonicalBytes())) {
       throw new IllegalStateException(

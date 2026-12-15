@@ -139,7 +139,7 @@ public final class AccountPublicJwksReadClient {
         caller.removeListener(cancelled);
       }
       requireActive(caller);
-      state = channel.getState(false);
+      state = channel.getState(true);
     }
   }
 

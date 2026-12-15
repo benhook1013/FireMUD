@@ -700,6 +700,10 @@ for name in ("account-service", "entity-management-service"):
     assert environment.get("FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED") == "false", name
     assert environment.get("FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_PATH") == capability_path, name
     assert environment.get("FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_PATH") == source_receipt_path, name
+    assert "FIREMUD_SMOKE_GAME_SESSION_LEAF_CERT_PATH" not in environment, name
+    assert "FIREMUD_SMOKE_WORLD_MANAGEMENT_LEAF_CERT_PATH" not in environment, name
+    for target in (game_session_leaf_path, world_management_leaf_path):
+        assert not any(mount.get("target") == target for mount in service.get("volumes", [])), (name, target)
     for target, source in ((capability_path, capability_source), (source_receipt_dir, source_receipt_source)):
         mounts = [mount for mount in service.get("volumes", []) if mount.get("target") == target]
         assert len(mounts) == 1 and mounts[0]["source"] == source and mounts[0].get("read_only") is True, (name, target)

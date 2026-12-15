@@ -5,6 +5,7 @@ import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
 import io.grpc.ServerInterceptor;
 import io.grpc.Status;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.io.IOException;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
@@ -23,6 +24,7 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceAssoc
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceLifecycleReadGrpcService;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceLifecycleReadRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCompleteLaunchBindingRepository;
+import net.firedevops.firemud.worldmanagement.v1.RunOwnedFixtureLookWorldServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInstanceLifecycleReadServiceGrpc;
 import org.jooq.DSLContext;
 import org.springframework.beans.factory.annotation.Value;
@@ -61,6 +63,10 @@ public class RunOwnedFixtureInitialAdmissionHoldConfiguration {
                     .equals(method)
                 || WorldCanonicalInstanceLifecycleReadServiceGrpc
                     .getReadRunOwnedFixtureStartRoomMethod()
+                    .getFullMethodName()
+                    .equals(method)
+                || RunOwnedFixtureLookWorldServiceGrpc
+                    .getReadRunOwnedFixtureLookRoomMethod()
                     .getFullMethodName()
                     .equals(method))
             && headers.containsKey(AUTHORIZATION)) {
@@ -149,10 +155,12 @@ public class RunOwnedFixtureInitialAdmissionHoldConfiguration {
   RunOwnedFixturePendingHoldReconciler runOwnedFixturePendingHoldReconciler(
       WorldCanonicalInitialAdmissionHoldRepository holds,
       WorldCanonicalInitialAdmissionHoldOwner owner,
-      @Value("${firemud.grpc.workload-namespace:}") String namespace) {
+      @Value("${firemud.grpc.workload-namespace:}") String namespace,
+      MeterRegistry meters) {
     return new RunOwnedFixturePendingHoldReconciler(
         after -> holds.readFixturePendingPage(namespace, after),
-        owner::settleFromAuthenticatedOwnerRead);
+        owner::settleFromAuthenticatedOwnerRead,
+        meters);
   }
 
   @Bean

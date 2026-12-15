@@ -984,47 +984,13 @@ public final class WorldCanonicalInstanceAssociationRepository {
     var fixture = association.runOwnedFixture();
     long preparingEpoch = fixture.preparingLifecycleEpoch();
     String bindingSha256 = fixture.preparationInputDigest().substring("sha256:".length());
-    Record row =
-        dsl.fetchOne(
-            "SELECT status, lifecycle_epoch, row_version, run_owned_fixture_binding_sha256, "
-                + "run_owned_fixture_preparing_lifecycle_epoch, canonical_game_instance_id, "
-                + "canonical_authority_kind FROM world_instance WHERE id = ? FOR UPDATE",
-            association.worldInstanceId());
-    if (row == null
-        || !"RUN_OWNED_FIXTURE".equals(row.get("canonical_authority_kind", String.class))
-        || !bindingSha256.equals(row.get("run_owned_fixture_binding_sha256", String.class))
-        || !Long.valueOf(preparingEpoch)
-            .equals(row.get("run_owned_fixture_preparing_lifecycle_epoch", Long.class))
-        || !association
-            .identity()
-            .canonicalGameInstanceId()
-            .equals(row.get("canonical_game_instance_id", UUID.class))) {
-      throw new InvalidAssociationEvidenceException(
-          "RUN_OWNED_WORLD_ACTIVATION_BINDING_MISMATCH: World row differs from the fixture association");
-    }
+    Record row = lockExactFixtureActivationRow(association, bindingSha256, preparingEpoch);
     String status = row.get("status", String.class);
     long lifecycleEpoch = row.get("lifecycle_epoch", Long.class);
     long rowVersion = row.get("row_version", Long.class);
     if ("ACTIVE".equals(status)) {
-      boolean retained =
-          dsl.fetchOne(
-                  "SELECT 1 FROM world_run_owned_fixture_activation WHERE world_instance_id = ? "
-                      + "AND canonical_game_instance_id = ? AND fixture_binding_sha256 = ? "
-                      + "AND expected_lifecycle_epoch = ? AND result_lifecycle_epoch = ?",
-                  association.worldInstanceId(),
-                  association.identity().canonicalGameInstanceId(),
-                  bindingSha256,
-                  preparingEpoch,
-                  preparingEpoch + 1L)
-              != null;
-      if (!retained || lifecycleEpoch != preparingEpoch + 1L) {
-        throw new IllegalStateException(
-            "LIFECYCLE_EPOCH_MISMATCH: fixture activation replay differs from the retained activation");
-      }
-      if (expectedEpoch != preparingEpoch && expectedEpoch != lifecycleEpoch) {
-        throw new FixtureActivationPreconditionException(
-            "Fixture activation replay requires the retained preparation or activation epoch");
-      }
+      requireRetainedFixtureActivation(
+          association, bindingSha256, preparingEpoch, lifecycleEpoch, rowVersion, expectedEpoch);
       return false;
     }
     if (!"PREPARING".equals(status)
@@ -1070,6 +1036,86 @@ public final class WorldCanonicalInstanceAssociationRepository {
           "Fixture World row changed during activation");
     }
     return true;
+  }
+
+  /**
+   * Reads an exact retained ACTIVE result under the same owner lock, with no installation or
+   * lifecycle writes. Only a previously verified association may enter this owner transaction.
+   */
+  public boolean hasRetainedFixtureActivationInOwnerTransaction(
+      WorldCanonicalInstanceAssociation association, long expectedEpoch) {
+    requireWritableActivationTransaction();
+    if (!association.isRunOwnedFixture()) {
+      throw new RegistrationConflictException(
+          "Run-owned fixture activation requires its exact association");
+    }
+    var fixture = association.runOwnedFixture();
+    long preparingEpoch = fixture.preparingLifecycleEpoch();
+    String bindingSha256 = fixture.preparationInputDigest().substring("sha256:".length());
+    Record row = lockExactFixtureActivationRow(association, bindingSha256, preparingEpoch);
+    if (!"ACTIVE".equals(row.get("status", String.class))) {
+      return false;
+    }
+    requireRetainedFixtureActivation(
+        association,
+        bindingSha256,
+        preparingEpoch,
+        row.get("lifecycle_epoch", Long.class),
+        row.get("row_version", Long.class),
+        expectedEpoch);
+    return true;
+  }
+
+  private Record lockExactFixtureActivationRow(
+      WorldCanonicalInstanceAssociation association, String bindingSha256, long preparingEpoch) {
+    Record row =
+        dsl.fetchOne(
+            "SELECT status, lifecycle_epoch, row_version, run_owned_fixture_binding_sha256, "
+                + "run_owned_fixture_preparing_lifecycle_epoch, canonical_game_instance_id, "
+                + "canonical_authority_kind FROM world_instance WHERE id = ? FOR UPDATE",
+            association.worldInstanceId());
+    if (row == null
+        || !"RUN_OWNED_FIXTURE".equals(row.get("canonical_authority_kind", String.class))
+        || !bindingSha256.equals(row.get("run_owned_fixture_binding_sha256", String.class))
+        || !Long.valueOf(preparingEpoch)
+            .equals(row.get("run_owned_fixture_preparing_lifecycle_epoch", Long.class))
+        || !association
+            .identity()
+            .canonicalGameInstanceId()
+            .equals(row.get("canonical_game_instance_id", UUID.class))) {
+      throw new InvalidAssociationEvidenceException(
+          "RUN_OWNED_WORLD_ACTIVATION_BINDING_MISMATCH: World row differs from the fixture association");
+    }
+    return row;
+  }
+
+  private void requireRetainedFixtureActivation(
+      WorldCanonicalInstanceAssociation association,
+      String bindingSha256,
+      long preparingEpoch,
+      long lifecycleEpoch,
+      long rowVersion,
+      long expectedEpoch) {
+    boolean retained =
+        dsl.fetchOne(
+                "SELECT 1 FROM world_run_owned_fixture_activation WHERE world_instance_id = ? "
+                    + "AND canonical_game_instance_id = ? AND fixture_binding_sha256 = ? "
+                    + "AND expected_lifecycle_epoch = ? AND result_lifecycle_epoch = ? AND result_row_version = ?",
+                association.worldInstanceId(),
+                association.identity().canonicalGameInstanceId(),
+                bindingSha256,
+                preparingEpoch,
+                preparingEpoch + 1L,
+                rowVersion)
+            != null;
+    if (!retained || lifecycleEpoch != preparingEpoch + 1L) {
+      throw new IllegalStateException(
+          "LIFECYCLE_EPOCH_MISMATCH: fixture activation replay differs from the retained activation");
+    }
+    if (expectedEpoch != preparingEpoch && expectedEpoch != lifecycleEpoch) {
+      throw new FixtureActivationPreconditionException(
+          "Fixture activation replay requires the retained preparation or activation epoch");
+    }
   }
 
   /** The verified fixture's lifecycle preconditions do not match this activation attempt. */

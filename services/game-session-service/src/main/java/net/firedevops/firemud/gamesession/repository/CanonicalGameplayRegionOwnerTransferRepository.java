@@ -1165,8 +1165,8 @@ final class CanonicalGameplayRegionOwnerTransferRepository
       CanonicalGameplayOriginalNewCapacityExecutionOwner.TransferFence actual,
       CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation before,
       CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation after) {
-    requireObservation(readCurrent(item.transferId(), item.ordinal()), before);
-    requireObservation(readCurrent(item.transferId(), item.ordinal()), after);
+    requireVerificationObservation(readCurrent(item.transferId(), item.ordinal()), before);
+    requireVerificationObservation(readCurrent(item.transferId(), item.ordinal()), after);
     if (!before.incarnationDigest().equals(after.incarnationDigest())) throw unavailable();
     var freshness = limitToObservation(limitToObservation(budget().deadline(), before), after);
     budget()
@@ -1690,13 +1690,33 @@ final class CanonicalGameplayRegionOwnerTransferRepository
 
   private void requireObservation(
       Context context, CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation value) {
+    requireObservation(context, value, false);
+  }
+
+  private void requireVerificationObservation(
+      Context context, CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation value) {
+    requireObservation(context, value, true);
+  }
+
+  private void requireObservation(
+      Context context,
+      CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation value,
+      boolean verifyingRetainedFence) {
     long now = clock.millis();
     if (value.ownerKind()
             != CanonicalGameplayProtectedIncarnationReceiver.OwnerKind.REGION_OWNER_TRANSFER
         || !context.equals(value.regionOwnerTransferContext())
-        || now < value.issuedAtEpochMillis()
-        || now >= value.expiresAtEpochMillis()
-        || value.observationDeadline().isExpired()) throw unavailable();
+        || now < value.issuedAtEpochMillis()) throw unavailable();
+    if (now >= value.expiresAtEpochMillis() || value.observationDeadline().isExpired()) {
+      if (verifyingRetainedFence) throw new VerificationObservationExpiredException();
+      throw unavailable();
+    }
+  }
+
+  static final class VerificationObservationExpiredException extends IllegalStateException {
+    private VerificationObservationExpiredException() {
+      super(unavailable().getMessage());
+    }
   }
 
   /**
