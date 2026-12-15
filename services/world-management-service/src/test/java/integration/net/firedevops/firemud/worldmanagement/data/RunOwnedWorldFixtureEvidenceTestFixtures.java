@@ -153,7 +153,7 @@ public final class RunOwnedWorldFixtureEvidenceTestFixtures {
             true,
             false,
             "SHARED",
-            "PRESEEDED_ONLY",
+            "ALLOW_NEW",
             "a".repeat(64),
             RunOwnedInitialAdmissionFixtureWireCodec.GAME_SESSION_URI_SAN,
             "b".repeat(64),

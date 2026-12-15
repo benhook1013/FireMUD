@@ -1320,7 +1320,7 @@ class RunOwnedWorldLaunchEvidenceMtlsIntegrationTest {
         true,
         false,
         "SHARED",
-        "PRESEEDED_ONLY",
+        "ALLOW_NEW",
         fingerprint(pki.gameSessionClient().certificate()),
         GS_URI,
         fingerprint(pki.caCertificateValue()),

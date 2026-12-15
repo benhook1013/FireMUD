@@ -184,7 +184,7 @@ public final class RunOwnedCanonicalWorldLaunchEvidenceTestFixtures {
             true,
             false,
             "SHARED",
-            "PRESEEDED_ONLY",
+            "ALLOW_NEW",
             gameSessionLeafSha256,
             RunOwnedInitialAdmissionFixtureWireCodec.GAME_SESSION_URI_SAN,
             caCertificateSha256,

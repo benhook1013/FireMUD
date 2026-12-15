@@ -338,11 +338,10 @@ stop_smoke_step = runtime_steps_by_name["Stop smoke stack"]
 assert "Build controller image for credential-free local validation" not in runtime_steps_by_name
 assert "Smoke controller image entrypoint and paused health" not in runtime_steps_by_name
 assert "if" not in build_runtime_step
-# A passed job under the bounded PLAY exception must not export images.
-# Gate publication on the native smoke outcome, never its continued conclusion.
+# A passed held-login milestone or bounded transition exception cannot export preview images.
 artifact_gate = (
     "${{ success() && (needs.image-meta.outputs.runtime_smoke_required == 'false' "
-    "|| steps.runtime-smoke.outcome == 'success') "
+    "|| (steps.runtime-smoke.outcome == 'success' && steps.runtime-smoke.outputs.held_play_phase == '')) "
     # A recomputed retarget merge cannot be selected by the publisher.
     "&& (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}"
 )
@@ -356,6 +355,9 @@ assert runtime_job["outputs"]["publishable"] == (
 assert run_smoke_step["id"] == "runtime-smoke"
 assert run_smoke_step["continue-on-error"] is True
 assert run_smoke_step["env"]["FIREMUD_SMOKE_ADMISSION_QUALIFICATION"] == "held"
+assert run_smoke_step["env"]["FIREMUD_SMOKE_HELD_PLAY_PHASE"] == (
+    "${{ github.event_name == 'pull_request' && 'login' || '' }}"
+)
 smoke_gate = "${{ needs.image-meta.outputs.runtime_smoke_required == 'true' }}"
 assert setup_smoke_python_step["if"] == smoke_gate
 assert setup_smoke_python_step["uses"] == "./.github/actions/setup-python"
