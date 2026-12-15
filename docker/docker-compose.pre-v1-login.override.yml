@@ -158,6 +158,8 @@ services:
     user: "0:0"
     entrypoint: ["/bin/bash", "/pre-v1/pre-v1-account-entrypoint.sh"]
     environment:
+      # Explicit synthetic LOGIN fixture; the shared mTLS profile grants no waiver.
+      FIREMUD_PRE_V1_GATE_WAIVERS_ENABLED: "true"
       FIREMUD_ACCOUNT_PUBLIC_JWKS_API_BINDING_PATH: /etc/firemud/account-jwt-api/binding.json
       FIREMUD_ACCOUNT_PUBLIC_JWKS_READ_ENABLED: "true"
       FIREMUD_ACCOUNT_JWT_SIGNER_MATERIALIZATION_ENABLED: "true"
@@ -217,6 +219,8 @@ services:
     ports:
       - "127.0.0.1:18444:8444"
     environment:
+      # Explicit synthetic LOGIN fixture; the shared mTLS profile grants no waiver.
+      FIREMUD_PRE_V1_GATE_WAIVERS_ENABLED: "true"
       FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256: "${FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256:-}"
       FIREMUD_GAME_SESSION_AUTHENTICATED_GAMEPLAY_ENABLED: "true"
       FIREMUD_GAME_SESSION_INITIAL_GAMEPLAY_LOGIN_PROTECTED_SOURCES_ENABLED: "true"
