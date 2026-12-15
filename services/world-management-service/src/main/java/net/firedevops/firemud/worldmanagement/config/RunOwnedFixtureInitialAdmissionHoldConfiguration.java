@@ -15,6 +15,7 @@ import net.firedevops.firemud.worldmanagement.service.RoomService;
 import net.firedevops.firemud.worldmanagement.service.impl.RunOwnedFixtureLookWorldGrpcService;
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredSourceIntakeRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredVersionIdentityRepository;
+import net.firedevops.firemud.worldmanagement.tenant.RunOwnedFixturePendingHoldReconciler;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInitialAdmissionHoldGrpcService;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInitialAdmissionHoldOwner;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInitialAdmissionHoldRepository;
@@ -128,19 +129,38 @@ public class RunOwnedFixtureInitialAdmissionHoldConfiguration {
   }
 
   @Bean
-  WorldCanonicalInitialAdmissionHoldGrpcService runOwnedFixtureInitialAdmissionHoldGrpcService(
+  WorldCanonicalInitialAdmissionHoldRepository runOwnedFixtureHoldRepository(
       DSLContext dsl,
       PlatformTransactionManager transactionManager,
       WorldCanonicalInstanceAssociationRepository associations,
-      WorldCanonicalInstanceLifecycleReadRepository lifecycle,
-      GrpcGameSessionCanonicalInitialAdmissionOwnerClient gameSessionOwner,
+      WorldCanonicalInstanceLifecycleReadRepository lifecycle) {
+    return new WorldCanonicalInitialAdmissionHoldRepository(
+        dsl, transactionManager, associations, lifecycle);
+  }
+
+  @Bean
+  WorldCanonicalInitialAdmissionHoldOwner runOwnedFixtureHoldOwner(
+      WorldCanonicalInitialAdmissionHoldRepository holds,
+      GrpcGameSessionCanonicalInitialAdmissionOwnerClient gameSessionOwner) {
+    return new WorldCanonicalInitialAdmissionHoldOwner(holds, gameSessionOwner);
+  }
+
+  @Bean
+  RunOwnedFixturePendingHoldReconciler runOwnedFixturePendingHoldReconciler(
+      WorldCanonicalInitialAdmissionHoldRepository holds,
+      WorldCanonicalInitialAdmissionHoldOwner owner,
       @Value("${firemud.grpc.workload-namespace:}") String namespace) {
-    var holds =
-        new WorldCanonicalInitialAdmissionHoldRepository(
-            dsl, transactionManager, associations, lifecycle);
+    return new RunOwnedFixturePendingHoldReconciler(
+        after -> holds.readFixturePendingPage(namespace, after),
+        owner::settleFromAuthenticatedOwnerRead);
+  }
+
+  @Bean
+  WorldCanonicalInitialAdmissionHoldGrpcService runOwnedFixtureInitialAdmissionHoldGrpcService(
+      WorldCanonicalInitialAdmissionHoldOwner owner,
+      WorldCanonicalInstanceAssociationRepository associations,
+      @Value("${firemud.grpc.workload-namespace:}") String namespace) {
     return WorldCanonicalInitialAdmissionHoldGrpcService.forRunOwnedFixture(
-        new WorldCanonicalInitialAdmissionHoldOwner(holds, gameSessionOwner),
-        associations,
-        namespace);
+        owner, associations, namespace);
   }
 }
