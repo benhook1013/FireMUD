@@ -465,10 +465,8 @@ class TimedStub:
                 if (name == "RecordPrivatePromotionResult"
                         and failure.code() == self._grpc.StatusCode.FAILED_PRECONDITION
                         and failure.details() in (
-                            "Account JWT signer bootstrap enrollment is quarantined: "
-                            "VALIDATOR_INVENTORY_UNAVAILABLE",
-                            "Account JWT signer bootstrap enrollment is quarantined: "
-                            "PROTECTED_API_BINDING_UNAVAILABLE",
+                            "Account JWT signer bootstrap enrollment is quarantined: VALIDATOR_INVENTORY_UNAVAILABLE",
+                            "Account JWT signer bootstrap enrollment is quarantined: PROTECTED_API_BINDING_UNAVAILABLE",
                         )):
                     raise
                 if name in ("RecordGenerationResult", "RecordPrivatePromotionResult") and (
