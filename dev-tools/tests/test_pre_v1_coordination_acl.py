@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -177,6 +178,10 @@ class PreV1NamedCoordinationAclRenderTest(unittest.TestCase):
             )
             try:
                 uri = urlsplit(raw_uri)
+                self.assertIsNone(
+                    re.search(r"%(?![0-9A-Fa-f]{2})", uri.netloc),
+                    f"{variable} must percent-encode literal percent signs in its authority",
+                )
                 matches = (uri.scheme, uri.port, uri.username, uri.hostname, uri.path) == (
                     "redis", 6379, principal, "redis-coord", "/0",
                 )
