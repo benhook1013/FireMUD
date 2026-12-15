@@ -25,6 +25,11 @@ SMOKE_TIMEOUT_SECONDS=${SMOKE_TIMEOUT_SECONDS:-10}
 SMOKE_LOOK_TIMEOUT_SECONDS=${SMOKE_LOOK_TIMEOUT_SECONDS:-60}
 SMOKE_MUTATION_EXTENSION=${SMOKE_MUTATION_EXTENSION:-false}
 SMOKE_MUTATION_BOUNDARY=${SMOKE_MUTATION_BOUNDARY:-}
+if [[ "${FIREMUD_SMOKE_ADMISSION_QUALIFICATION:-baseline}" == held \
+    && ( "$SMOKE_MUTATION_EXTENSION" == true || "$SMOKE_MUTATION_EXTENSION" == 1 ) ]]; then
+  echo "Mutation mode requires admitted gameplay; refusing held-admission qualification." >&2
+  exit 1
+fi
 require_smoke_mutation_boundary
 if [[ "$SMOKE_MUTATION_EXTENSION" == "true" ]]; then
   if [[ "$SMOKE_GAME_SESSION_WS_URL" != "ws://localhost:8086/ws/game" ]]; then
@@ -86,7 +91,7 @@ elif [[ "$held_play_phase" == login ]]; then
 elif [[ "$SMOKE_WS_FIXTURE_MODE" == true ]]; then
   echo "Running canonical LOGIN, WORLDS, REALMS, JOIN, PLAY and LOOK over the claimed WebSocket fixture"
 else
-  echo "Running direct WebSocket WORLDS + LOGIN + PLAY + LOOK baseline against ${SMOKE_GAME_SESSION_WS_URL}"
+  echo "Running direct WebSocket WORLDS + LOGIN + fail-closed PLAY baseline against ${SMOKE_GAME_SESSION_WS_URL}"
 fi
 echo "Using login credentials (email and password redacted)"
 echo "Using session='${SMOKE_SESSION_ID}' tenant='${SMOKE_TENANT_ID}'"
@@ -188,6 +193,8 @@ elif fixture_mode:
         "check_hostname": True,
     }
 else:
+    # Both wrappers require positive backend PLAY/LOOK. An entitlement refusal
+    # must reach the existing exit-86 classification, not count as admission.
     steps = login_play_look_steps(
         login_email,
         password,

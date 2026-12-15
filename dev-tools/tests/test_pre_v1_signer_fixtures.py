@@ -5,6 +5,7 @@ import copy
 import importlib.util
 import io
 import json
+import os
 import stat
 import subprocess
 import tempfile
@@ -36,6 +37,21 @@ def receiver(validator_id, pin):
 
 
 class SignerPreflightTest(unittest.TestCase):
+    def test_world_inventory_bind_allows_container_traversal_under_private_umask(self):
+        with tempfile.TemporaryDirectory() as root:
+            previous_umask = os.umask(0o077)
+            try:
+                for compose, expected in ((False, 0o700), (True, 0o755)):
+                    with self.subTest(compose=compose):
+                        out = fixtures.create_output_directory(Path(root) / str(compose), compose)
+                        private = out / "private-sibling"
+                        private.mkdir()
+                        world = fixtures.create_world_inventory_directory(out, compose)
+                        self.assertEqual(stat.S_IMODE(world.stat().st_mode), expected)
+                        self.assertEqual(stat.S_IMODE(private.stat().st_mode), 0o700)
+            finally:
+                os.umask(previous_umask)
+
     def test_receiver_topology_accepts_compose_and_explicit_standalone_addresses(self):
         inventory = {"validators": [
             receiver("account-service", "account-pin"),
@@ -254,6 +270,9 @@ class SignerPreflightTest(unittest.TestCase):
             shared = [str(out), str(ca), "--account-leaf", str(account), "--validator-leaf", str(session)]
             with patch("sys.argv", ["fixtures", *shared, "--validator-ip", "172.30.0.20"]):
                 fixtures.main()
+            world_inventory = out / "world-runtime-installation/inventory.json"
+            self.assertEqual(world_inventory.read_bytes(), fixtures.world_inventory_bytes())
+
             def snapshot():
                 return {
                     path.relative_to(out): (info.st_mtime_ns, stat.S_IMODE(info.st_mode))
