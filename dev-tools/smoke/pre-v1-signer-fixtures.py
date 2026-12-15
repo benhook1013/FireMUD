@@ -803,6 +803,8 @@ def main():
         inventory_path.unlink()
     inventory_path.write_bytes(world_inventory_bytes())
     os.chmod(inventory_path, 0o444)
+    # The non-root World container must traverse this read-only bind mount under any host umask.
+    os.chmod(world, 0o755)
 
     publish_fixture_identity(out, identity)
 

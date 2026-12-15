@@ -430,13 +430,16 @@ def held_login_steps(username, password, world):
 
 
 def canonical_fixture_play_steps(
-    username, password, world, worlds_expect, login_expect, play_expect, look_expect, look_timeout=30
+    username, password, world, worlds_expect, login_expect, play_expect, look_expect, look_timeout=30, *,
+    startup_discovery_timeout=None,
 ):
     """Run the canonical fixture lobby, PLAY, and LOOK on one live connection."""
+    discovery = ("WORLDS", [worlds_expect], "WORLDS")
+    # LOGIN starts new custody and clears the pre-login menu.
     return [
-        ("WORLDS", [worlds_expect], "WORLDS"),
+        discovery if startup_discovery_timeout is None else (*discovery, startup_discovery_timeout),
         (f"LOGIN {username} {password}", [login_expect], "LOGIN"),
-        ("WORLDS", [worlds_expect], "WORLDS"),
+        discovery,
         (f"REALMS {world}", ["OK REALMS"], "REALMS"),
         (f"JOIN {world}", ["OK JOIN"], "JOIN"),
         (f"PLAY {world}", [play_expect], "PLAY", 30),
@@ -821,11 +824,11 @@ def run_telnet_command_plan(
             retryable_upstream_prefixes=DISCOVERY_RETRYABLE_UPSTREAM_PREFIXES,
         )
 
-    def precondition(_line, expected_substrings, _label, _timeout):
+    def precondition(_line, expected_substrings, _label, timeout):
         return wait_for_world_discovery(
             discovery_selector,
             expected_substrings,
-            timeout_seconds,
+            timeout_seconds if timeout is None else timeout,
             send_discovery_worlds,
             discovery_response_contains_selector,
         )
@@ -1060,11 +1063,11 @@ def run_websocket_command_plan(
             retryable_upstream_prefixes=DISCOVERY_RETRYABLE_UPSTREAM_PREFIXES,
         )
 
-    def precondition(_line, expected_substrings, _label, _timeout):
+    def precondition(_line, expected_substrings, _label, timeout):
         return wait_for_world_discovery(
             discovery_selector,
             expected_substrings,
-            timeout_seconds,
+            timeout_seconds if timeout is None else timeout,
             send_discovery_worlds,
             discovery_response_contains_selector,
         )

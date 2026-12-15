@@ -169,6 +169,8 @@ docker() {
           printf '%s\n' "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" \
             "$FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH" >"$startup_mounts"
           touch "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources"
+          printf 'up\n' >>"$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.starts"
+          touch "$FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH/source-receipt.json"
           if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" && "${SMOKE_TEST_PROTECTED_DRIFT:-}" == retry ]]; then
             [[ -f "${FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT%.grpc-mtls}.marker" ]] || return 94
             return 95
@@ -205,7 +207,8 @@ docker() {
             command docker compose "${compose_options[@]}" config --quiet || return $?
           fi
           touch "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.down"
-          if [[ -e "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources" && "${SMOKE_TEST_CLEANUP_FAIL:-false}" == true ]]; then
+          if [[ -e "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources" && "${SMOKE_TEST_CLEANUP_FAIL:-false}" == true ]] \
+            && [[ -e "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.telnet-probed" || "${SMOKE_TEST_PROBE_STATUS:-0}" != 0 ]]; then
             return 92
           fi
           rm -f "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources"
@@ -293,7 +296,7 @@ python3() {
   fi
   if [[ "${SMOKE_TEST_DIAGNOSTICS_MODE:-}" == true \
     && "${1:-}" == */pre-v1-signer-fixtures.py ]]; then
-    # The mock certificates cannot sign real pre-v1 signer leaves; only the identity is consumed.
+    # The diagnostic stack only consumes the signer fixture identity.
     mkdir -p "$2"
     printf '%s\n' '{"expectedNamespaceUid":"mock-ns","expectedClusterIncarnationUid":"mock-cluster","configMapUid":"mock-cm"}' \
       >"$2/identity.json"
@@ -322,16 +325,24 @@ bash() {
         return 89
       fi
       local certificate_root="${FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT:?}"
-      mkdir -p "$certificate_root/workloads/game-session-service"
-      mkdir -p "$certificate_root/workloads/world-management-service"
-      printf '%s\n' '-----BEGIN CERTIFICATE-----' 'bW9jay1jZXJ0aWZpY2F0ZQ==' '-----END CERTIFICATE-----' \
-        >"$certificate_root/workloads/game-session-service/client.crt"
-      cp "$certificate_root/workloads/game-session-service/client.crt" \
-        "$certificate_root/workloads/game-session-service/ca.crt"
-      cp "$certificate_root/workloads/game-session-service/client.crt" \
-        "$certificate_root/workloads/world-management-service/client.crt"
-      cp "$certificate_root/workloads/game-session-service/ca.crt" \
-        "$certificate_root/workloads/world-management-service/ca.crt"
+      local certificate_generator="${1%/*}/generate-dev-certs.sh"
+      # This harness stubs Compose and probes but exercises real fixture client issuance.
+      (
+        umask 077
+        mkdir -p "$certificate_root/authority" || exit
+        openssl req -new -x509 -newkey rsa:2048 -noenc -days 1 \
+          -subj /CN=smoke-image-contract-ca -addext basicConstraints=critical,CA:true \
+          -out "$certificate_root/authority/ca.crt" -keyout "$certificate_root/authority/ca.key" \
+          >/dev/null 2>&1 || exit
+        local workload
+        for workload in game-session-service world-management-service; do
+          local directory="$certificate_root/workloads/$workload"
+          command /bin/bash "$certificate_generator" --workload \
+            "$certificate_root/authority/ca.crt" "$certificate_root/authority/ca.key" \
+            "$directory/client.crt" "$directory/client.key" dev "$workload" || exit
+          cp "$certificate_root/authority/ca.crt" "$directory/ca.crt" || exit
+        done
+      )
       ;;
     verify-compose-health.sh)
       return 0
@@ -341,6 +352,7 @@ bash() {
       return "${SMOKE_TEST_PROBE_STATUS:-0}"
       ;;
     telnet-login-look-smoke.sh)
+      touch "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.telnet-probed"
       printf 'MOCK_TELNET_PROBE\n'
       ;;
     *)
@@ -349,33 +361,6 @@ bash() {
   esac
 }
 export -f bash
-
-openssl() {
-  if [[ "${SMOKE_TEST_DIAGNOSTICS_MODE:-}" != true ]]; then
-    command openssl "$@"
-    return $?
-  fi
-  case " $* " in
-    *" -ext subjectAltName "*)
-      if [[ "$*" == *"/workloads/world-management-service/client.crt"* ]]; then
-        printf '%s\n' 'X509v3 Subject Alternative Name:' '    URI:spiffe://firemud/ns/dev/sa/world-management-service'
-      else
-        printf '%s\n' 'X509v3 Subject Alternative Name:' '    URI:spiffe://firemud/ns/dev/sa/game-session-service'
-      fi
-      ;;
-    *" -outform DER "*)
-      printf 'mock-der-certificate'
-      ;;
-    *" dgst -sha256 "*)
-      cat >/dev/null
-      printf '(stdin)= %064d\n' 0
-      ;;
-    *)
-      return 0
-      ;;
-  esac
-}
-export -f openssl
 
 run_diagnostic_smoke_case() {
   local suffix="$1"
@@ -406,6 +391,7 @@ run_diagnostic_smoke_case() {
     SMOKE_COMPOSE_CONFIG_ONLY="$config_only" \
     SMOKE_TEST_DIAGNOSTICS_MODE=true \
     FIREMUD_SMOKE_ADMISSION_QUALIFICATION="$admission_mode" \
+    FIREMUD_SMOKE_CANONICAL_TRANSPORT_FIXTURE_ENABLED="${SMOKE_TEST_CANONICAL_TRANSPORT:-false}" \
     SMOKE_GATEWAY_API_BASE="$gateway_api_base" \
     SMOKE_TCP_PROXY_API_BASE="$tcp_proxy_api_base" \
     SMOKE_TELNET_HOST="$telnet_host" \
@@ -426,9 +412,11 @@ run_diagnostic_smoke_case() {
 }
 
 run_failure_diagnostic_regressions() {
-  run_diagnostic_smoke_case cleanup-success false 0 false 0
+  SMOKE_TEST_CANONICAL_TRANSPORT=true run_diagnostic_smoke_case cleanup-success false 0 false 0
   [[ ! -e "$TEST_OWNERSHIP_DIR/${TEST_RUN_ID}-cleanup-success.resources" ]]
-  SMOKE_TEST_CLEANUP_FAIL=true run_diagnostic_smoke_case cleanup-failure false 0 false 1
+  [[ "$(wc -l <"$TEST_OWNERSHIP_DIR/${TEST_RUN_ID}-cleanup-success.starts")" -eq 2 ]]
+  SMOKE_TEST_CANONICAL_TRANSPORT=true SMOKE_TEST_CLEANUP_FAIL=true \
+    run_diagnostic_smoke_case cleanup-failure false 0 false 1
   [[ -e "$TEST_OWNERSHIP_DIR/${TEST_RUN_ID}-cleanup-failure.resources" ]]
   grep -Fq 'proof cleanup failed or remains unknown' "$ERR_FILE"
   SMOKE_TEST_CLEANUP_FAIL=true run_diagnostic_smoke_case combined-failure false 37 false 37

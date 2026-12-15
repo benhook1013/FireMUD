@@ -55,6 +55,8 @@ fi
 
 if [[ "$SMOKE_MUTATION_EXTENSION" == "true" ]]; then
   echo "Running Telnet baseline plus explicit item/container/equipment mutation extension against ${SMOKE_HOST}:${TCP_PORT}"
+elif [[ "${FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED:-false}" == true ]]; then
+  echo "Running Telnet WORLDS + LOGIN + WORLDS + REALMS + JOIN + PLAY + LOOK baseline against ${SMOKE_HOST}:${TCP_PORT}"
 else
   echo "Running Telnet WORLDS + LOGIN + PLAY + LOOK baseline against ${SMOKE_HOST}:${TCP_PORT}"
 fi
@@ -73,6 +75,7 @@ repo_root = Path(os.environ["FIREMUD_REPO_ROOT"])
 sys.path.insert(0, str(repo_root / "dev-tools" / "smoke"))
 
 from smoke_common import (
+    canonical_fixture_play_steps,
     fixture_worlds_response_contains_selector,
     gameplay_item_container_equipment_steps,
     http_readiness_up,
@@ -166,6 +169,7 @@ wait_for_http_readiness(
 )
 verify_smoke_account(account_api_base, login_email, password, timeout_seconds)
 world = os.environ.get("SMOKE_WORLD") or os.environ["DEMO_SMOKE_WORLD"]
+fixture_mode = os.environ.get("FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED") == "true"
 if os.environ["SMOKE_MUTATION_EXTENSION"] == "true":
     steps = gameplay_item_container_equipment_steps(
         login_email,
@@ -179,6 +183,15 @@ if os.environ["SMOKE_MUTATION_EXTENSION"] == "true":
     discovery_selector = world
     login_wait_seconds = 0
     discovery_matcher = worlds_response_contains_selector
+elif fixture_mode:
+    steps = canonical_fixture_play_steps(
+        login_email, password, world, worlds_expect, login_expect, play_expect, look_expect,
+        startup_discovery_timeout=startup_wait_seconds,
+    )
+    discovery_selector = world
+    # The pre-v1 Account signer may still be promoting after Account is ready.
+    login_wait_seconds = int(os.environ.get("SMOKE_TELNET_LOGIN_WAIT_SECONDS", "480"))
+    discovery_matcher = fixture_worlds_response_contains_selector
 else:
     steps = login_play_look_steps(
         login_email, password, world, worlds_expect, login_expect, play_expect, look_expect,
@@ -187,11 +200,7 @@ else:
     # Authenticated LOGIN answers UNAVAILABLE until the Account JWT signer is promoted, which the
     # pre-v1 stand-ins complete a few minutes after Account starts.
     login_wait_seconds = int(os.environ.get("SMOKE_TELNET_LOGIN_WAIT_SECONDS", "480"))
-    discovery_matcher = (
-        fixture_worlds_response_contains_selector
-        if os.environ.get("FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED") == "true"
-        else worlds_response_contains_selector
-    )
+    discovery_matcher = worlds_response_contains_selector
 run_telnet_smoke_session(
     host,
     port,
@@ -207,6 +216,8 @@ run_telnet_smoke_session(
 
 if os.environ["SMOKE_MUTATION_EXTENSION"] == "true":
     print("Telnet WORLDS + LOGIN + PLAY + item/container/equipment mutation extension passed.")
+elif fixture_mode:
+    print("Telnet WORLDS + LOGIN + WORLDS + REALMS + JOIN + PLAY + LOOK baseline smoke test passed.")
 else:
     print("Telnet WORLDS + LOGIN + PLAY + LOOK baseline smoke test passed.")
 PYTHON

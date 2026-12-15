@@ -1219,6 +1219,21 @@ assert smoke_common.worlds_response_contains_selector(
 assert not smoke_common.worlds_response_contains_selector(
     "OK WORLDS\nWelcome to the demo world\n", "demo"
 )
+assert smoke_common.fixture_worlds_response_contains_selector(
+    "OK WORLDS\ndemo/demo\n", "demo"
+)
+assert smoke_common.fixture_worlds_response_contains_selector(
+    "OK WORLDS\ndemo/other-world\n", "DEMO/other-world"
+)
+assert not smoke_common.fixture_worlds_response_contains_selector(
+    "OK WORLDS\ndemo/other-world\n", "other-world"
+)
+try:
+    smoke_common.fixture_worlds_response_contains_selector("OK WORLDS\ndemo/world\ndemo/other\n", "demo")
+except smoke_common.ProbeOperationalFailure as exc:
+    assert "ambiguously" in str(exc)
+else:
+    raise AssertionError("A canonical tenant alias must match exactly one world")
 
 
 for transient_error in (
@@ -2024,9 +2039,23 @@ with patch(
         raise AssertionError("unrelated HTTP exception was incorrectly classified")
 
 
-telnet_steps = smoke_common.authenticated_telnet_login_steps(
-    "demo@example.com", "swordfish", "demo", "OK LOGIN"
+fixture_steps = smoke_common.canonical_fixture_play_steps(
+    "demo@example.com", "swordfish", "demo", "OK WORLDS", "OK LOGIN", "OK PLAY", "OK LOOK",
+    startup_discovery_timeout=90,
 )
+assert [step[2] for step in fixture_steps] == ["WORLDS", "LOGIN", "WORLDS", "REALMS", "JOIN", "PLAY", "LOOK"]
+assert fixture_steps[0] == ("WORLDS", ["OK WORLDS"], "WORLDS", 90)
+assert fixture_steps[3][:2] == ("REALMS demo", ["OK REALMS"])
+assert fixture_steps[4][:2] == ("JOIN demo", ["OK JOIN"])
+assert fixture_steps[5][:2] == ("PLAY demo", ["OK PLAY"])
+assert fixture_steps[6][:2] == ("LOOK", ["OK LOOK", "Candle-lit Antechamber"])
+for run_plan in (smoke_common.run_telnet_command_plan, smoke_common.run_websocket_command_plan):
+    with patch("smoke_common.wait_for_world_discovery") as fixture_discovery:
+        run_plan(None, fixture_steps[:1], 10, discovery_selector="demo")
+    assert fixture_discovery.call_args.args[:3] == ("demo", ["OK WORLDS"], 90)
+
+
+telnet_steps = smoke_common.authenticated_telnet_login_steps("demo@example.com", "swordfish", "demo", "OK LOGIN")
 assert [step[2] for step in telnet_steps] == ["LOGIN", "PLAY"]
 assert telnet_steps[1][:2] == ("PLAY demo", ["ERROR ADMISSION_UNAVAILABLE"])
 # A complete WebSocket message need not carry the Telnet line terminator.
@@ -2107,10 +2136,6 @@ for responses, expected_commands in (
     assert session.closed
 
 
-fixture_steps = smoke_common.canonical_fixture_play_steps(
-    "demo@example.com", "swordfish", "demo", "OK WORLDS", "OK LOGIN", "OK PLAY", "OK LOOK"
-)
-assert [step[2] for step in fixture_steps] == ["WORLDS", "LOGIN", "WORLDS", "REALMS", "JOIN", "PLAY", "LOOK"]
 fixture_worlds = "OK WORLDS\nbuilder/sandbox\ndemo/demo"
 assert smoke_common.fixture_worlds_response_contains_selector(fixture_worlds, "demo")
 assert smoke_common.fixture_worlds_response_contains_selector(fixture_worlds, "builder/sandbox")
@@ -2161,15 +2186,18 @@ for admission_fixture, mutation, response, expected_matcher in (
         fixture_call = telnet.call_args
         assert [
             (step[2], step[1]) for step in fixture_call.args[2] if step[2] in ("PLAY", "LOOK")
-        ] == [("PLAY", ["OK PLAY"]), ("LOOK", ["OK LOOK"])]
+        ] == [("PLAY", ["OK PLAY"]), ("LOOK", ["OK LOOK", "Candle-lit Antechamber"])]
 
 
 fixture_telnet = CommandResponseSession(
     [
         "OK WORLDS\r\nbuilder/sandbox\r\ndemo/demo\r\n",
         "OK LOGIN\r\n",
+        "OK WORLDS\r\ndemo/demo\r\n",
+        "OK REALMS\r\n",
+        "OK JOIN\r\n",
         "OK PLAY\r\n",
-        "OK LOOK\r\n",
+        "OK LOOK Candle-lit Antechamber\r\n",
     ],
 )
 run_telnet_smoke_session(
@@ -2183,7 +2211,8 @@ run_telnet_smoke_session(
     discovery_response_contains_selector=fixture_call.kwargs["discovery_response_contains_selector"],
 )
 assert fixture_telnet.sent == [
-    "WORLDS\r\n", "LOGIN fixture@example.invalid not-a-credential\r\n", "PLAY demo\r\n", "LOOK\r\n",
+    "WORLDS\r\n", "LOGIN fixture@example.invalid not-a-credential\r\n",
+    "WORLDS\r\n", "REALMS demo\r\n", "JOIN demo\r\n", "PLAY demo\r\n", "LOOK\r\n",
 ]
 
 
@@ -2249,6 +2278,8 @@ for script in \
       { echo "$script must gate the mutation extension on the configured WORLDS selector" >&2; exit 1; }
     grep -Fq 'steps = login_play_look_steps(' "$script" ||
       { echo "$script baseline must require successful Telnet PLAY and LOOK" >&2; exit 1; }
+    grep -Fq 'steps = canonical_fixture_play_steps(' "$script" ||
+      { echo "$script baseline must use the authenticated Telnet PLAY and LOOK plan" >&2; exit 1; }
   else
     grep -Fq 'discovery_selector=None if before_first_open else world' "$script" ||
       { echo "$script must gate LOGIN on the configured WORLDS selector" >&2; exit 1; }
@@ -2802,6 +2833,13 @@ assert_command_rejects \
   env FIREMUD_SMOKE_ADMISSION_QUALIFICATION=baseline SMOKE_MUTATION_EXTENSION=true \
   SMOKE_MUTATION_BOUNDARY=run-owned-compose \
   SMOKE_GAME_SESSION_WS_URL=ws://localhost:8085/ws \
+  bash "$ROOT_DIR/services/game-session-service/websocket-login-look-smoke.sh"
+assert_command_rejects \
+  "run-owned loopback listener" \
+  env FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED=true \
+  FIREMUD_SMOKE_CANONICAL_TRANSPORT_FIXTURE_ENABLED=true \
+  FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256=fixture-test \
+  SMOKE_GAME_SESSION_WS_URL=wss://example.test/ws/game/run-owned-fixture \
   bash "$ROOT_DIR/services/game-session-service/websocket-login-look-smoke.sh"
 assert_command_rejects \
   "canonical Telnet endpoint" \
