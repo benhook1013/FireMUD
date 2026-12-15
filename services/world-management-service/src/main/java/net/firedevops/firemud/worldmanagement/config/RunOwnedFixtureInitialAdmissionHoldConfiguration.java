@@ -117,7 +117,7 @@ public class RunOwnedFixtureInitialAdmissionHoldConfiguration {
   WorldCanonicalInstanceLifecycleReadGrpcService runOwnedFixtureInstanceLifecycleReadGrpcService(
       WorldCanonicalInstanceLifecycleReadRepository lifecycle,
       @Value("${firemud.grpc.workload-namespace:}") String namespace) {
-    return new WorldCanonicalInstanceLifecycleReadGrpcService(lifecycle, namespace);
+    return WorldCanonicalInstanceLifecycleReadGrpcService.fixtureOnly(lifecycle, namespace);
   }
 
   @Bean
