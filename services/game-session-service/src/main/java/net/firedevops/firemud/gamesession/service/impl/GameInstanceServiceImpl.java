@@ -496,6 +496,10 @@ public class GameInstanceServiceImpl implements GameInstanceService {
         repository
             .findById(sessionId)
             .orElseThrow(() -> new IllegalArgumentException("Session not found"));
+    if (repository.lockAndCheckRunOwnedFixtureForRestart(instance.getTenantId(), sessionId)) {
+      throw new LifecycleOutcomeException(
+          "FIXTURE_RESTART_UNSUPPORTED", "The run-owned fixture runtime does not support restart");
+    }
     GameInstanceDto previousState = snapshot(instance);
     instance.setStatus(STATUS_STARTING);
     repository.save(instance);

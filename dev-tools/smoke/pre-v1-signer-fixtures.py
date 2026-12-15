@@ -499,6 +499,97 @@ def create_output_directory(out, compose_bind_mounts):
     return out
 
 
+def create_world_inventory_directory(out, compose_bind_mounts):
+    world = out / "world-runtime-installation"
+    world.mkdir(mode=0o700)
+    if compose_bind_mounts:
+        # World mounts only this non-secret inventory directory read-only.
+        # Its service UID needs traversal even under an owner-private umask.
+        world.chmod(0o755)
+    return world
+
+
+def world_inventory_bytes():
+    """The frozen Compose-only inventory generated for this fixture."""
+    inventory = {
+        "schema": "firemud-runtime-installation-inventory/v1",
+        "artifactId": "8d6a7f0e-2f0c-4f5e-9a51-0c7d3c2e9b11",
+        "installationId": "1f3b9c4a-7e2d-4b8a-8f61-5d2e0a9c7b33",
+        "environment": "local-dev",
+        "generation": "pre-v1-compose-installation-v1",
+        "clusterUid": "compose",
+        "namespaceUid": "compose-dev",
+        "namespace": "dev",
+        "sourceCommit": "0" * 40,
+        "renderedManifestDigest": "sha256:" + sha256_hex(b"docker-compose.yml"),
+        "declarationsDigest": "sha256:" + sha256_hex(b"pre-v1-compose-declarations"),
+        "executor": {
+            "identity": "pre-v1-compose-fixtures/v1",
+            "versionDigest": "sha256:" + sha256_hex(b"pre-v1-signer-fixtures.py"),
+        },
+        "inputBindings": {
+            "migrations": [],
+            "configurations": [],
+            "mountedResources": [],
+            "secretContracts": [],
+            "externalBindings": [],
+        },
+        "members": [
+            {
+                "workloadApiVersion": "v1",
+                "workloadKind": "Pod",
+                "workloadNamespace": "dev",
+                "workloadName": "world-management-service",
+                "containerKind": "APPLICATION",
+                "containerName": "world-management-service",
+                "image": "firemud/world-management-service@sha256:" + sha256_hex(b"compose-world"),
+                "ownerId": "world-management-service",
+                "ownership": "RUNTIME_OWNER",
+                "catalogSources": [
+                    {
+                        "sourceId": "compose-world-sql",
+                        "contract": "firemud/world/catalog/v1",
+                        "epoch": "1",
+                        "digest": "sha256:" + sha256_hex(b"compose-world-sql"),
+                    }
+                ],
+                "families": [
+                    {
+                        "familyId": "compose-world-state",
+                        "catalogSourceId": "compose-world-sql",
+                        "replacementClass": "S3",
+                        "cleanupContract": {
+                            field: f"firemud/world/{field}/v1"
+                            for field in ("operation", "requestIdentity", "acknowledgement", "retention")
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    return json.dumps(inventory, separators=(",", ":")).encode("utf-8")
+
+
+def validate_retained_world_inventory(out, *, compose_bind_mounts=False):
+    world = out / "world-runtime-installation"
+    path = world / "inventory.json"
+    expected = world_inventory_bytes()
+    mode = world.lstat().st_mode
+    if not stat.S_ISDIR(mode):
+        raise ValueError("retained World inventory directory is invalid")
+    # The bind mount preserves these permissions. The image's non-root
+    # service has no promised host UID or group match.
+    if compose_bind_mounts and (mode & 0o111 != 0o111 or mode & 0o022):
+        raise ValueError("retained World inventory directory is not suitable for the Compose reader")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as value:
+        info = os.fstat(value.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o222
+                or info.st_mode & 0o444 != 0o444 or info.st_size != len(expected)
+                or value.read(len(expected) + 1) != expected):
+            raise ValueError("retained World inventory is not the generated read-only fixture")
+
+
 def receiver_public_key_pins(account_leaf, validator_leaf):
     pins = {
         "account-service": spki_sha256(account_leaf),
@@ -534,7 +625,7 @@ def main():
                         help="Account mTLS leaf certificate (Account validator Pod pin)")
     parser.add_argument("--compose-bind-mounts", action="store_true",
                         help="allow container traversal only below a private claimed run directory")
-    parser.add_argument("--check-retained", action="store_true", help="read-only check of an existing Compose fixture")
+    parser.add_argument("--check-retained", action="store_true", help="read-only check of an existing fixture")
     args = parser.parse_args()
     if args.check_retained and args.validator_ip is None:
         args.validator_ip = COMPOSE_VALIDATOR_IP
@@ -551,8 +642,9 @@ def main():
     if args.check_retained:
         try:
             validate_retained_fixtures(args.output_dir, args.compose_ca_dir, args.account_leaf, args.validator_leaf, args.validator_ip)
+            validate_retained_world_inventory(args.output_dir, compose_bind_mounts=args.compose_bind_mounts)
         except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.CalledProcessError):
-            parser.exit(1, "Retained pre-v1 signer fixture projections are invalid; start a fresh claimed run.\n")
+            parser.exit(1, "Retained pre-v1 signer fixture projections or World inventory are invalid; start a fresh claimed run.\n")
         return
     try:
         receiver_pins = receiver_public_key_pins(args.account_leaf, args.validator_leaf)
@@ -694,6 +786,15 @@ def main():
     write_private_fixture(keyrings / "response-envelope" / "keyring",
         "firemud-account-response-envelope-keyring-v1\n" f"active compose-1 {key()}\n"
     )
+
+    # Pre-v1 waiver: the World runtime installation inventory the run-owned fixture freezes its
+    # launch owners against (PreV1ComposeRuntimeInstallationSource reads it read-only).
+    world = create_world_inventory_directory(out, args.compose_bind_mounts)
+    inventory_path = world / "inventory.json"
+    if inventory_path.exists():
+        inventory_path.unlink()
+    inventory_path.write_bytes(world_inventory_bytes())
+    os.chmod(inventory_path, 0o444)
 
     publish_fixture_identity(out, identity)
 

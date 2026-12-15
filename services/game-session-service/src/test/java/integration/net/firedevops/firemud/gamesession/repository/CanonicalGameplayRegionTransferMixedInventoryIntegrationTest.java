@@ -7,6 +7,7 @@ import io.lettuce.core.codec.ByteArrayCodec;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -289,7 +290,7 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
       LoggerFactory.getLogger(CanonicalGameplayRegionTransferMixedInventoryIntegrationTest.class);
 
   @Test
-  void dispatchesOneFreshFenceBeyondTheFirstRetainedPage() throws Exception {
+  void dispatchesTwoFreshFencesBeyondTheFirstRetainedPage() throws Exception {
     int pageSize = CanonicalGameplayRegionOwnerTransferRepository.PAGE_SIZE;
     try (var proof =
         new TransferSqlProof(
@@ -303,7 +304,7 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
       var original = proof.region.installation();
       // Use the normal authorization owner for each candidate while its Account and
       // issuer evidence is fresh; no injected dispatch or synthetic Redis fence.
-      for (int ordinal = 0; ordinal <= pageSize; ordinal++) {
+      for (int ordinal = 0; ordinal < pageSize + 2; ordinal++) {
         leases.renew(original.grant, Duration.ofSeconds(30));
         var selection = proof.newCalibrationSelection();
         var execution = selection.execution();
@@ -330,17 +331,19 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
       var remaining =
           proof.transfers.within(
               transferDeadline(), ignored -> proof.transfers.capture(transferId));
-      assertThat(remaining).hasSize(1);
-      var last = remaining.getFirst();
-      assertThat(last.ordinal()).isEqualTo(pageSize);
-      var before =
-          proof.sql.fetchSingle(
-              "SELECT fence_dispatch_id, fence_readback FROM game_session_region_owner_transfer_item"
-                  + " WHERE transfer_id=? AND target_ordinal=?",
-              transferId,
-              last.ordinal());
-      assertThat(before.get("fence_dispatch_id", UUID.class)).isNull();
-      assertThat(before.get("fence_readback", byte[].class)).isNull();
+      assertThat(remaining)
+          .extracting(item -> item.ordinal())
+          .containsExactly((long) pageSize, (long) pageSize + 1);
+      for (var item : remaining) {
+        var before =
+            proof.sql.fetchSingle(
+                "SELECT fence_dispatch_id, fence_readback FROM game_session_region_owner_transfer_item"
+                    + " WHERE transfer_id=? AND target_ordinal=?",
+                transferId,
+                item.ordinal());
+        assertThat(before.get("fence_dispatch_id", UUID.class)).isNull();
+        assertThat(before.get("fence_readback", byte[].class)).isNull();
+      }
       var firstPage =
           proof.sql.fetch(
               "SELECT fence_dispatch_id, encode(fence_readback,'hex')"
@@ -377,23 +380,44 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
       leases.requireGrantScope(grant, proof.scope, proof.prior.regionEpoch(), identity);
       leases.verifyInitializedTimeline(grant, original.preparation);
       leases.requireCurrent(grant);
+      var attestor = new CanonicalGameplayControlledRegionTransferObservationFixture(proof.clock);
+      var transfer =
+          new CanonicalGameplayRegionOwnerTransferCoordinator(
+              proof.sql,
+              proof.clock,
+              proof.transfers,
+              proof.capacity(proof.sql),
+              attestor.receiver(proof.transfers, proof.tags));
       var attemptDeadline = OperationDeadline.start(proof.clock, transferDeadline());
+      var observationAttempt = attestor.newObservationAttempt();
       try {
-        proof.coordinator.advanceWithSuccessorGrant(
-            proof.scope,
-            proof.prior,
-            attemptDeadline,
-            budget -> proof.requireCalibrationGrant(leases, grant, budget));
+        observationAttempt.call(() ->
+            transfer.advanceWithSuccessorGrant(
+                proof.scope,
+                proof.prior,
+                attemptDeadline,
+                budget -> proof.requireCalibrationGrant(leases, grant, budget)));
         org.assertj.core.api.Assertions.fail("One advance must not verify both transfer pages");
       } catch (CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable expired) {
         if (!attemptDeadline.isExpired()) throw expired;
         // Expiry does not prove dispatch. The exact retained SQL and Redis receipts
         // below must still prove it completed; do not retry a potentially issued fence.
-      } catch (IllegalStateException awaitingAnotherVerificationPage) {
-        // Dispatch precedes verification. A single advance can verify only
-        // the first retained page; its ordinary hold does not undo dispatch.
-        assertThat(awaitingAnotherVerificationPage)
-            .hasMessage("Normal region handoff requires complete current transfer evidence");
+      } catch (
+          CanonicalGameplayProtectedIncarnationReceiver.ObservationRejectedException rejected) {
+        // The signed whole-millisecond cutoff may elapse before the monotonic deadline.
+        // Accept only a proven expiry from this advance; the exact SQL and Redis receipts
+        // below must still prove both later-page dispatches without repeating the call.
+        boolean provenExpiry =
+            attemptDeadline.isExpired() || observationAttempt.signedWindowElapsed();
+        if (!isProvenObservationExpiry(provenExpiry, rejected.getMessage())) throw rejected;
+      } catch (IllegalStateException held) {
+        // The ordinary paged hold or an exact freshness refusal during verification leaves the
+        // completed dispatches intact. Neither replaces the SQL and Redis receipt checks below.
+        if (!"Normal region handoff requires complete current transfer evidence"
+                .equals(held.getMessage())
+            && !isVerificationObservationExpiry(held)) {
+          throw held;
+        }
       }
 
       assertThat(
@@ -405,32 +429,37 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
                       transferId)
                   .get("verification_complete", Boolean.class))
           .isFalse();
-      var receipt =
-          proof.sql.fetchSingle(
-              "SELECT execution_digest, fence_dispatch_id, fence_apply_issued, fence_readback,"
-                  + " fence_dispatch_incarnation, incarnation_digest"
-                  + " FROM game_session_region_owner_transfer_item WHERE transfer_id=? AND target_ordinal=?",
-              transferId,
-              last.ordinal());
-      assertThat(receipt.get("execution_digest", String.class))
-          .isEqualTo(last.execution().digest());
-      UUID dispatch = receipt.get("fence_dispatch_id", UUID.class);
-      assertThat(dispatch).isNotNull();
-      assertThat(receipt.get("fence_apply_issued", Boolean.class)).isTrue();
-      assertThat(receipt.get("incarnation_digest", String.class))
-          .isNotEmpty()
-          .isEqualTo(receipt.get("fence_dispatch_incarnation", String.class));
-      var physical = proof.capacity(proof.sql).readTransferFence(last, transferDeadline());
-      assertThat(physical.executionDigest()).isEqualTo(last.execution().digest());
-      assertThat(physical.provesDispatchEnded(dispatch)).isTrue();
-      assertThat(receipt.get("fence_readback", byte[].class))
-          .isEqualTo(physical.canonicalReadback());
-      assertThat(proof.physicalExecutionState(last.execution())).isEqualTo("FENCED_INDETERMINATE");
-      var retainedOwner = proof.transfers.readCurrent(transferId, last.ordinal());
-      assertThat(retainedOwner.oldRegionOwnerId()).isEqualTo(proof.prior.ownerInstanceId());
-      assertThat(retainedOwner.oldRegionOwnerFence())
-          .isEqualTo(proof.prior.executorFence().longValueExact());
-      assertThat(retainedOwner.controlState()).isEqualTo("FROZEN");
+      var dispatches = new java.util.HashSet<UUID>();
+      for (var item : remaining) {
+        var receipt =
+            proof.sql.fetchSingle(
+                "SELECT execution_digest, fence_dispatch_id, fence_apply_issued, fence_readback,"
+                    + " fence_dispatch_incarnation, incarnation_digest"
+                    + " FROM game_session_region_owner_transfer_item WHERE transfer_id=? AND target_ordinal=?",
+                transferId,
+                item.ordinal());
+        assertThat(receipt.get("execution_digest", String.class))
+            .isEqualTo(item.execution().digest());
+        UUID dispatch = receipt.get("fence_dispatch_id", UUID.class);
+        assertThat(dispatch).isNotNull();
+        assertThat(dispatches.add(dispatch)).isTrue();
+        assertThat(receipt.get("fence_apply_issued", Boolean.class)).isTrue();
+        assertThat(receipt.get("incarnation_digest", String.class))
+            .isNotEmpty()
+            .isEqualTo(receipt.get("fence_dispatch_incarnation", String.class));
+        var physical = proof.capacity(proof.sql).readTransferFence(item, transferDeadline());
+        assertThat(physical.executionDigest()).isEqualTo(item.execution().digest());
+        assertThat(physical.provesDispatchEnded(dispatch)).isTrue();
+        assertThat(receipt.get("fence_readback", byte[].class))
+            .isEqualTo(physical.canonicalReadback());
+        assertThat(proof.physicalExecutionState(item.execution()))
+            .isEqualTo("FENCED_INDETERMINATE");
+        var retainedOwner = proof.transfers.readCurrent(transferId, item.ordinal());
+        assertThat(retainedOwner.oldRegionOwnerId()).isEqualTo(proof.prior.ownerInstanceId());
+        assertThat(retainedOwner.oldRegionOwnerFence())
+            .isEqualTo(proof.prior.executorFence().longValueExact());
+        assertThat(retainedOwner.controlState()).isEqualTo("FROZEN");
+      }
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
       assertThat(proof.originalImage()).isEqualTo(originalReceipts);
       assertThat(
@@ -442,6 +471,21 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
                   pageSize))
           .isEqualTo(firstPage);
     }
+  }
+
+  private static boolean isVerificationObservationExpiry(IllegalStateException held) {
+    var origin = held.getStackTrace();
+    String repository = CanonicalGameplayRegionOwnerTransferRepository.class.getName();
+    return "Normal region owner transfer is held".equals(held.getMessage())
+        && origin.length >= 3
+        && origin[0].getClassName().equals(repository)
+        && origin[0].getMethodName().equals("unavailable")
+        && origin[1].getClassName().equals(repository)
+        && origin[1].getMethodName().equals("requireLiveObservation")
+        && Arrays.stream(origin, 2, origin.length)
+            .anyMatch(frame ->
+                frame.getClassName().equals(repository)
+                    && frame.getMethodName().equals("retainVerification"));
   }
 
   @ParameterizedTest
@@ -468,9 +512,11 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
 
   private static boolean mayRetryObservationRejection(
       boolean paged, boolean expiryProven, String reason) {
-    return paged
-        && expiryProven
-        && "Protected observation is expired or out of window".equals(reason);
+    return paged && isProvenObservationExpiry(expiryProven, reason);
+  }
+
+  private static boolean isProvenObservationExpiry(boolean expiryProven, String reason) {
+    return expiryProven && "Protected observation is expired or out of window".equals(reason);
   }
 
   private void calibrateMixedRetainedExecutionHandoff(boolean loseLastMarker, int cohortSize)
@@ -593,8 +639,8 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
         int pages =
             (cohortSize + CanonicalGameplayRegionOwnerTransferRepository.PAGE_SIZE - 1)
                 / CanonicalGameplayRegionOwnerTransferRepository.PAGE_SIZE;
-        // Bounded calls can stop while fencing or verifying a page. Retry the same transfer
-        // and prove the predecessor and exact terminal receipts stay intact until it qualifies.
+        // Bounded verification calls may stop between pages. Keep the predecessor and original
+        // receipts intact until the retained fences qualify.
         UUID verified = null;
         for (int attempt = 0; attempt < 4 * pages && verified == null; attempt++) {
           var attemptDeadline =
