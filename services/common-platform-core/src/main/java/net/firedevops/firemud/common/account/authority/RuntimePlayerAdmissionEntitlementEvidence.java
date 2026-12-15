@@ -640,10 +640,10 @@ public final class RuntimePlayerAdmissionEntitlementEvidence {
   public String toString() {
     return "RuntimePlayerAdmissionEntitlementEvidence[PLAYER_ADMISSION, redacted]";
   }
+
   /** True when the source references take the run-owned fixture shape (pre-v1 gate waiver). */
   public boolean isRunOwnedFixtureSource() {
     return fields().get("sourceReferences") instanceof Map<?, ?> source
         && source.containsKey("fixturePolicySealDigest");
   }
-
 }

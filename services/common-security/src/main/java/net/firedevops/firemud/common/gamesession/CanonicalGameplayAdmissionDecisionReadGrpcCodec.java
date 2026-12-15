@@ -873,7 +873,9 @@ public final class CanonicalGameplayAdmissionDecisionReadGrpcCodec {
     var bundle = fixtureSource.fixturePolicy().launchReadEvidence().publishedReleaseBundle();
     String sealEvidenceDigest = fixtureSource.fixturePolicySealEvidenceDigest();
     if (!selector.requestUuid().equals(request.readRequestId())
-        || !fixtureSource.fixturePolicySealOperationId().toString()
+        || !fixtureSource
+            .fixturePolicySealOperationId()
+            .toString()
             .equals(request.controlPlaneRequestId())
         || !selector.targetNamespace().equals(request.targetNamespace())
         || !selector.canonicalTenantUuid().equals(request.canonicalTenantId())
