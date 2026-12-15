@@ -7,9 +7,11 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import net.firedevops.firemud.common.world.GameSessionCanonicalInitialAdmissionOwnerProof;
 import net.firedevops.firemud.common.world.GameSessionCanonicalInitialAdmissionOwnerProofCodec;
@@ -20,6 +22,7 @@ import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHoldSta
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHoldState.HoldStatus;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
+import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceAssociationRepository.InvalidAssociationEvidenceException;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.jooq.exception.DataAccessException;
@@ -191,9 +194,14 @@ public final class WorldCanonicalInitialAdmissionHoldRepository {
     });
   }
 
-  public record FixturePendingPage(List<HoldIdentity> holds, UUID nextAfter) {
+  public record FixturePendingPage(List<HoldIdentity> holds, UUID nextAfter, Set<UUID> overdue) {
+    public FixturePendingPage(List<HoldIdentity> holds, UUID nextAfter) {
+      this(holds, nextAfter, Set.of());
+    }
+
     public FixturePendingPage {
       holds = List.copyOf(holds);
+      overdue = Set.copyOf(overdue);
     }
   }
 
@@ -203,13 +211,15 @@ public final class WorldCanonicalInitialAdmissionHoldRepository {
     return readTransaction.execute(status -> {
       requireReadOnlyRepeatableReadOwnerTransaction();
       String eligible =
-          "SELECT * FROM initial_admission_bind_hold WHERE status='PENDING' "
+          "SELECT *, diagnostic_expires_at <= CURRENT_TIMESTAMP AS diagnostic_overdue "
+              + "FROM initial_admission_bind_hold WHERE status='PENDING' "
               + "AND canonical_target_namespace=? AND octet_length(canonical_request_bytes) <= 65536 ";
       var rows =
           after == null
               ? dsl.fetch(eligible + "ORDER BY hold_id LIMIT 8", namespace)
               : dsl.fetch(eligible + "AND hold_id>? ORDER BY hold_id LIMIT 8", namespace, after);
       var holds = new ArrayList<HoldIdentity>();
+      var overdue = new HashSet<UUID>();
       UUID next = null;
       for (Record row : rows) {
         next = required(row, "hold_id", UUID.class);
@@ -226,12 +236,25 @@ public final class WorldCanonicalInitialAdmissionHoldRepository {
               && required(row, "game_instance_id", Long.class) == keys.gameInstanceKey()
               && required(row, "version_id", Long.class) == keys.versionKey()) {
             holds.add(identity);
+            if (Boolean.TRUE.equals(row.get("diagnostic_overdue", Boolean.class))) {
+              overdue.add(identity.holdId());
+            }
           }
+        } catch (InvalidAssociationEvidenceException invalid) {
+          // Association reconstruction also wraps failures from its dependent owner reads.
+          // A storage outage must abort the page rather than silently advancing past a hold.
+          for (Throwable cause = invalid.getCause(); cause != null; cause = cause.getCause()) {
+            if (cause instanceof DataAccessException storageFailure) throw storageFailure;
+            if (cause instanceof org.springframework.dao.DataAccessException storageFailure) {
+              throw storageFailure;
+            }
+          }
+          // Invalid association evidence is local to this row.
         } catch (IllegalArgumentException | InvalidHoldEvidenceException invalid) {
           // An unverifiable row remains untouched and does not block later exact holds.
         }
       }
-      return new FixturePendingPage(List.copyOf(holds), next);
+      return new FixturePendingPage(holds, next, overdue);
     });
   }
 

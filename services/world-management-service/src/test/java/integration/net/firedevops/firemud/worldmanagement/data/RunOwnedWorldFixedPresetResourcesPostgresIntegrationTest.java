@@ -19,11 +19,13 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -984,16 +986,24 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
               return terminal;
             });
     String namespace = holdRequest.targetNamespace();
-    assertThat(holds.readFixturePendingPage(namespace, null).holds()).containsExactly(hold);
+    assertThat(scanFixtureHolds(holds, namespace).holds()).contains(hold);
     assertThat(holds.readFixturePendingPage("other-fixture-namespace", null).holds()).isEmpty();
-    assertThat(holds.readFixturePendingPage(namespace, hold.holdId()).holds()).isEmpty();
+    assertThat(holds.readFixturePendingPage(namespace, hold.holdId()).holds()).doesNotContain(hold);
 
     // Startup selects the genuine fixture association, rather than receiving a supplied identity.
-    new RunOwnedFixturePendingHoldReconciler(
+    var reconciler =
+        new RunOwnedFixturePendingHoldReconciler(
             after -> holds.readFixturePendingPage(namespace, after),
-            owner::settleFromAuthenticatedOwnerRead)
-        .reconcile();
-    assertThat(holds.readFixturePendingPage(namespace, null).holds()).isEmpty();
+            selected -> {
+              if (selected.equals(hold)) owner.settleFromAuthenticatedOwnerRead(selected);
+            });
+    // Other tests can retain unrelated fixture work in the same namespace.
+    int observedPages = scanFixtureHolds(holds, namespace).pages();
+    for (int page = 0; page < observedPages; page++) {
+      reconciler.reconcile();
+      if (!scanFixtureHolds(holds, namespace).holds().contains(hold)) break;
+    }
+    assertThat(scanFixtureHolds(holds, namespace).holds()).doesNotContain(hold);
     var committed = owner.readState(hold, lifecycleRequest).orElseThrow();
     assertThat(committed.isRunOwnedFixture()).isTrue();
     assertThat(committed.holdStatus().name()).isEqualTo("COMMITTED");
@@ -1003,9 +1013,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
 
     new RunOwnedFixturePendingHoldReconciler(
             after -> holds.readFixturePendingPage(namespace, after),
-            unexpected -> {
-              throw new AssertionError("A settled hold cannot be selected after restart");
-            })
+            selected -> assertThat(selected).isNotEqualTo(hold))
         .reconcile();
     assertThat(owner.settleFromAuthenticatedOwnerRead(hold)).isEqualTo(terminal);
     assertThat(owner.readState(hold, lifecycleRequest).orElseThrow()).isEqualTo(committed);
@@ -1014,6 +1022,23 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                 "SELECT row_version FROM initial_admission_bind_hold WHERE hold_id = ?",
                 hold.holdId()))
         .isEqualTo(rowVersion);
+  }
+
+  private record FixtureScan(
+      Set<WorldCanonicalInitialAdmissionHold.HoldIdentity> holds, int pages) {}
+
+  private static FixtureScan scanFixtureHolds(
+      WorldCanonicalInitialAdmissionHoldRepository holds, String namespace) {
+    Set<WorldCanonicalInitialAdmissionHold.HoldIdentity> selected = new HashSet<>();
+    UUID cursor = null;
+    int pages = 0;
+    do {
+      var page = holds.readFixturePendingPage(namespace, cursor);
+      pages++;
+      selected.addAll(page.holds());
+      cursor = page.nextAfter();
+    } while (cursor != null);
+    return new FixtureScan(Set.copyOf(selected), pages);
   }
 
   private PreparedFixtureHold prepareActiveFixtureHold() throws Exception {

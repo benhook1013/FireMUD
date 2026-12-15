@@ -5,6 +5,7 @@ import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
 import io.grpc.ServerInterceptor;
 import io.grpc.Status;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.io.IOException;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
@@ -149,10 +150,12 @@ public class RunOwnedFixtureInitialAdmissionHoldConfiguration {
   RunOwnedFixturePendingHoldReconciler runOwnedFixturePendingHoldReconciler(
       WorldCanonicalInitialAdmissionHoldRepository holds,
       WorldCanonicalInitialAdmissionHoldOwner owner,
-      @Value("${firemud.grpc.workload-namespace:}") String namespace) {
+      @Value("${firemud.grpc.workload-namespace:}") String namespace,
+      MeterRegistry meters) {
     return new RunOwnedFixturePendingHoldReconciler(
         after -> holds.readFixturePendingPage(namespace, after),
-        owner::settleFromAuthenticatedOwnerRead);
+        owner::settleFromAuthenticatedOwnerRead,
+        meters);
   }
 
   @Bean
