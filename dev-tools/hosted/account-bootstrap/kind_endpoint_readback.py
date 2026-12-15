@@ -13,7 +13,6 @@ import json
 import re
 from uuid import UUID
 
-
 REQUIRED_PORTS = {
     "postgres": 5432,
     "redis-coord": 6379,
@@ -74,8 +73,7 @@ def _metadata(resource, api_version, kind, namespace=None, *, listed=False, requ
     )
     meta = _object(resource.get("metadata"))
     _require(
-        meta.get("namespace") == namespace
-        and (not require_current or meta.get("deletionTimestamp") is None),
+        meta.get("namespace") == namespace and (not require_current or meta.get("deletionTimestamp") is None),
         f"{kind} namespace or lifecycle differs from the fixture",
     )
     return meta
@@ -129,10 +127,7 @@ def _pin(raw, minimum):
     _require(
         len(ports) <= 16
         and minimum in ports.values()
-        and all(
-            type(port) is int and 1 <= port <= 65535 and key == f"tcp-{port}"
-            for key, port in ports.items()
-        ),
+        and all(type(port) is int and 1 <= port <= 65535 and key == f"tcp-{port}" for key, port in ports.items()),
         "owner port pins omit a required internal TCP listener",
     )
     return raw
@@ -181,8 +176,7 @@ def _verify_pod(pod, namespace, name, pin):
         and status.get("phase") == "Running"
         and status.get("podIP") == pin["podIp"]
         and status.get("podIPs") == [{"ip": pin["podIp"]}]
-        and [item.get("status") for item in _array(status.get("conditions"))
-             if item.get("type") == "Ready"] == ["True"]
+        and [item.get("status") for item in _array(status.get("conditions")) if item.get("type") == "Ready"] == ["True"]
         and len(containers) == 1
         and containers[0].get("name") == name
         and _named_ports(containers[0].get("ports"), "name", "containerPort") == pin["ports"],
@@ -202,8 +196,11 @@ def _verify_endpoint_slice(resource, namespace, name, pin, node_name):
         and all(
             owners[0].get(key) == value
             for key, value in {
-                "apiVersion": "v1", "kind": "Service", "name": name,
-                "uid": pin["serviceUid"], "controller": True,
+                "apiVersion": "v1",
+                "kind": "Service",
+                "name": name,
+                "uid": pin["serviceUid"],
+                "controller": True,
             }.items()
         )
         and resource.get("addressType") == "IPv4"
@@ -222,8 +219,10 @@ def _verify_endpoint_slice(resource, namespace, name, pin, node_name):
         and all(
             ref.get(key) == value
             for key, value in {
-                "kind": "Pod", "namespace": namespace,
-                "name": name, "uid": pin["podUid"],
+                "kind": "Pod",
+                "namespace": namespace,
+                "name": name,
+                "uid": pin["podUid"],
             }.items()
         )
         and condition.get("ready") is True
@@ -276,13 +275,16 @@ def verify_kind_internal_endpoint_readback(
         matches = []
         for resource in slices:
             meta = _metadata(
-                resource, "discovery.k8s.io/v1", "EndpointSlice", namespace,
-                listed=True, require_current=False,
+                resource,
+                "discovery.k8s.io/v1",
+                "EndpointSlice",
+                namespace,
+                listed=True,
+                require_current=False,
             )
             label_match = _object(meta.get("labels", {})).get(_SLICE_SERVICE_LABEL) == name
             owner_match = any(
-                ref.get("kind") == "Service"
-                and (ref.get("name") == name or ref.get("uid") == pin["serviceUid"])
+                ref.get("kind") == "Service" and (ref.get("name") == name or ref.get("uid") == pin["serviceUid"])
                 for ref in _array(meta.get("ownerReferences", []))
             )
             if label_match or owner_match:
@@ -297,7 +299,9 @@ def verify_kind_internal_endpoint_readback(
     return result
 
 
-def verify_kind_off_cluster_dispositions(*, namespace_uid, installation_id, binding_names, owner, pinned_sha256, witness):
+def verify_kind_off_cluster_dispositions(
+    *, namespace_uid, installation_id, binding_names, owner, pinned_sha256, witness
+):
     """Check the exact independently witnessed negative off-cluster inventory.
 
     `binding_names` is the closed set of planned non-issuer/non-JWKS external
@@ -320,8 +324,7 @@ def verify_kind_off_cluster_dispositions(*, namespace_uid, installation_id, bind
     )
     names = _array(binding_names)
     _require(
-        all(type(name) is str and _BINDING.fullmatch(name) for name in names)
-        and len(names) == len(set(names)),
+        all(type(name) is str and _BINDING.fullmatch(name) for name in names) and len(names) == len(set(names)),
         "external binding plan is not an exact set",
     )
     witness = _object(witness)

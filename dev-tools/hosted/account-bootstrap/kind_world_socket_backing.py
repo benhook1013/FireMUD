@@ -5,13 +5,12 @@ The run owner supplies an already-held host directory and attests its exact
 Docker resources or creates a Kubernetes hostPath, grants, or installations.
 """
 
-from copy import deepcopy
-from dataclasses import dataclass
 import os
 import re
 import stat
+from copy import deepcopy
+from dataclasses import dataclass
 from uuid import UUID
-
 
 NODE_SOCKET_DIR = "/firemud-owner-hold"
 WORLD_SOCKET_DIR = "/run/firemud-world-installation"
@@ -57,8 +56,7 @@ def _uid(value):
 
 def _names(namespace, node):
     _require(
-        all(type(value) is str and _DNS.fullmatch(value) for value in (namespace, node))
-        and len(namespace) <= 39,
+        all(type(value) is str and _DNS.fullmatch(value) for value in (namespace, node)) and len(namespace) <= 39,
         "exact fixture namespace and node required",
     )
 
@@ -92,13 +90,17 @@ def world_socket_backing(namespace, node, *, enabled=False):
                 "claimRef": {"name": CLAIM_NAME, "namespace": namespace},
                 "nodeAffinity": {
                     "required": {
-                        "nodeSelectorTerms": [{
-                            "matchExpressions": [{
-                                "key": "kubernetes.io/hostname",
-                                "operator": "In",
-                                "values": [node],
-                            }],
-                        }],
+                        "nodeSelectorTerms": [
+                            {
+                                "matchExpressions": [
+                                    {
+                                        "key": "kubernetes.io/hostname",
+                                        "operator": "In",
+                                        "values": [node],
+                                    }
+                                ],
+                            }
+                        ],
                     },
                 },
             },
@@ -132,9 +134,12 @@ def _paths_overlap(left, right):
 def _pod_parts(pod, namespace):
     meta, spec = pod["metadata"], pod["spec"]
     _require(
-        pod.get("apiVersion") == "v1" and pod.get("kind") == "Pod"
-        and meta.get("name") == WORLD_NAME and meta.get("namespace") == namespace
-        and meta.get("deletionTimestamp") is None and not meta.get("ownerReferences")
+        pod.get("apiVersion") == "v1"
+        and pod.get("kind") == "Pod"
+        and meta.get("name") == WORLD_NAME
+        and meta.get("namespace") == namespace
+        and meta.get("deletionTimestamp") is None
+        and not meta.get("ownerReferences")
         and spec.get("automountServiceAccountToken") is False
         and spec.get("restartPolicy") == "Never",
         "World socket is limited to the exact fixed fixture Pod",
@@ -156,18 +161,19 @@ def _require_isolated_mount(spec, world, *, attached):
         and not any("hostPath" in entry for entry in volumes)
         and all(
             "mountPath" in item and not _paths_overlap(item["mountPath"], WORLD_SOCKET_DIR)
-            for item in mounts if item.get("name") != CLAIM_NAME
+            for item in mounts
+            if item.get("name") != CLAIM_NAME
         )
         and not any(
             item.get("persistentVolumeClaim", {}).get("claimName") == CLAIM_NAME
-            for item in volumes if item.get("name") != CLAIM_NAME
+            for item in volumes
+            if item.get("name") != CLAIM_NAME
         )
         and not any(
             reference.get("name") == CLAIM_NAME
             for c in (world, *spec.get("initContainers", []), *spec.get("ephemeralContainers", []))
             for reference in (
-                c.get("volumeDevices", [])
-                if c is world else c.get("volumeDevices", []) + c.get("volumeMounts", [])
+                c.get("volumeDevices", []) if c is world else c.get("volumeDevices", []) + c.get("volumeMounts", [])
             )
         ),
         "World socket backing must have one exact read-only mount and no alternate alias",
@@ -198,8 +204,10 @@ def read_private_owner_socket(directory_fd):
     directory = os.fstat(directory_fd)
     socket = os.stat(SOCKET_NAME, dir_fd=directory_fd, follow_symlinks=False)
     _require(
-        stat.S_ISDIR(directory.st_mode) and stat.S_IMODE(directory.st_mode) == 0o700
-        and stat.S_ISSOCK(socket.st_mode) and stat.S_IMODE(socket.st_mode) == 0o600
+        stat.S_ISDIR(directory.st_mode)
+        and stat.S_IMODE(directory.st_mode) == 0o700
+        and stat.S_ISSOCK(socket.st_mode)
+        and stat.S_IMODE(socket.st_mode) == 0o600
         and socket.st_nlink == 1
         and directory.st_uid == socket.st_uid == os.geteuid(),
         "held World socket is not private and owner-bound",
@@ -221,9 +229,12 @@ def _witness(value, node_uid):
     )
     _require(
         all(
-            type(identity) is tuple and len(identity) == 2
-            and type(identity[0]) is int and identity[0] >= 0
-            and type(identity[1]) is int and identity[1] > 0
+            type(identity) is tuple
+            and len(identity) == 2
+            and type(identity[0]) is int
+            and identity[0] >= 0
+            and type(identity[1]) is int
+            and identity[1] > 0
             for identity in (value.directory_identity, value.socket_identity)
         )
         and value.directory_identity != value.socket_identity,
@@ -234,17 +245,29 @@ def _witness(value, node_uid):
 def _owned_object(resource, kind, name, namespace, uid):
     meta = resource["metadata"]
     _require(
-        resource.get("apiVersion") == "v1" and resource.get("kind") == kind
-        and meta.get("name") == name and meta.get("namespace") == namespace
-        and meta.get("uid") == uid and meta.get("deletionTimestamp") is None,
+        resource.get("apiVersion") == "v1"
+        and resource.get("kind") == kind
+        and meta.get("name") == name
+        and meta.get("namespace") == namespace
+        and meta.get("uid") == uid
+        and meta.get("deletionTimestamp") is None,
         f"readback differs from the independently pinned {kind}",
     )
     return meta
 
 
 def verify_world_socket_backing(
-    *, namespace, node, pins, namespace_read, node_read, pv_read, claim_read,
-    world_pod, retained_witness, read_held_socket
+    *,
+    namespace,
+    node,
+    pins,
+    namespace_read,
+    node_read,
+    pv_read,
+    claim_read,
+    world_pod,
+    retained_witness,
+    read_held_socket,
 ):
     """Verify each mounted use against owner pins and fresh held-node evidence.
 
@@ -267,7 +290,11 @@ def verify_world_socket_backing(
         "held node affinity identity differs",
     )
     _owned_object(
-        pv_read, "PersistentVolume", expected_pv["metadata"]["name"], None, pins["pvUid"],
+        pv_read,
+        "PersistentVolume",
+        expected_pv["metadata"]["name"],
+        None,
+        pins["pvUid"],
     )
     _owned_object(claim_read, "PersistentVolumeClaim", CLAIM_NAME, namespace, pins["claimUid"])
     _owned_object(world_pod, "Pod", WORLD_NAME, namespace, pins["worldUid"])
@@ -283,7 +310,8 @@ def verify_world_socket_backing(
         and claim_read.get("status", {}).get("phase") == "Bound"
         and set(pv) == set(expected)
         and all(pv[key] == value for key, value in expected.items() if key != "claimRef")
-        and ref.get("name") == CLAIM_NAME and ref.get("namespace") == namespace
+        and ref.get("name") == CLAIM_NAME
+        and ref.get("namespace") == namespace
         and ref.get("uid") == pins["claimUid"]
         and all(claim.get(key) == value for key, value in expected_claim["spec"].items())
         and not ({"selector", "dataSource", "dataSourceRef", "volumeAttributesClassName"} & claim.keys()),

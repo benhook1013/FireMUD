@@ -14,21 +14,48 @@ def declarations(namespace, node):
     for name in NAMES:
         pv = f"{namespace}-{name}"
         path = f"/var/lib/firemud-fixture/{namespace}/{name}"
-        common = {"storageClassName": "firemud-fixture-static", "accessModes": ["ReadWriteOnce"],
-                  "volumeMode": "Filesystem"}
-        result.append((
-            {"apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": pv}, "spec": {
-                **common, "capacity": {"storage": "1Gi"}, "persistentVolumeReclaimPolicy": "Retain",
-                "claimRef": {"namespace": namespace, "name": name}, "local": {"path": path},
-                "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
-                    {"key": "kubernetes.io/hostname", "operator": "In", "values": [node]},
-                ]}]}},
-            }},
-            {"apiVersion": "v1", "kind": "PersistentVolumeClaim",
-             "metadata": {"namespace": namespace, "name": name}, "spec": {
-                **common, "volumeName": pv, "resources": {"requests": {"storage": "1Gi"}},
-            }},
-        ))
+        common = {
+            "storageClassName": "firemud-fixture-static",
+            "accessModes": ["ReadWriteOnce"],
+            "volumeMode": "Filesystem",
+        }
+        result.append(
+            (
+                {
+                    "apiVersion": "v1",
+                    "kind": "PersistentVolume",
+                    "metadata": {"name": pv},
+                    "spec": {
+                        **common,
+                        "capacity": {"storage": "1Gi"},
+                        "persistentVolumeReclaimPolicy": "Retain",
+                        "claimRef": {"namespace": namespace, "name": name},
+                        "local": {"path": path},
+                        "nodeAffinity": {
+                            "required": {
+                                "nodeSelectorTerms": [
+                                    {
+                                        "matchExpressions": [
+                                            {"key": "kubernetes.io/hostname", "operator": "In", "values": [node]},
+                                        ]
+                                    }
+                                ]
+                            }
+                        },
+                    },
+                },
+                {
+                    "apiVersion": "v1",
+                    "kind": "PersistentVolumeClaim",
+                    "metadata": {"namespace": namespace, "name": name},
+                    "spec": {
+                        **common,
+                        "volumeName": pv,
+                        "resources": {"requests": {"storage": "1Gi"}},
+                    },
+                },
+            )
+        )
     return result
 
 
@@ -54,14 +81,20 @@ def verify(namespace, node, node_uid, pvs, claims, owned_backing):
         expected = pv["spec"]
         live = pv_live["spec"]
         ref = live["claimRef"]
-        if (not pv_uid or not claim_uid or claim_live["metadata"].get("namespace") != namespace
-                or pv_live.get("status", {}).get("phase") != "Bound"
-                or claim_live.get("status", {}).get("phase") != "Bound"
-                or any(x["metadata"].get("deletionTimestamp") for x in (pv_live, claim_live))
-                or live.keys() != expected.keys()
-                or any(live.get(key) != expected[key] for key in expected if key != "claimRef")
-                or any(claim_live["spec"].get(key) != value for key, value in claim["spec"].items())
-                or ref.get("name") != name or ref.get("namespace") != namespace or ref.get("uid") != claim_uid):
+        if (
+            not pv_uid
+            or not claim_uid
+            or claim_live["metadata"].get("namespace") != namespace
+            or pv_live.get("status", {}).get("phase") != "Bound"
+            or claim_live.get("status", {}).get("phase") != "Bound"
+            or any(x["metadata"].get("deletionTimestamp") for x in (pv_live, claim_live))
+            or live.keys() != expected.keys()
+            or any(live.get(key) != expected[key] for key in expected if key != "claimRef")
+            or any(claim_live["spec"].get(key) != value for key, value in claim["spec"].items())
+            or ref.get("name") != name
+            or ref.get("namespace") != namespace
+            or ref.get("uid") != claim_uid
+        ):
             raise ValueError("static backing claim or location differs")
         held_node, directory = owned_backing(expected["local"]["path"])
         if held_node != node_uid or not directory or directory in identities:

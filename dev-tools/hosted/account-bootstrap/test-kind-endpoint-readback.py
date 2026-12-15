@@ -1,9 +1,9 @@
 """Offline fixture endpoint readback tests (no API or network)."""
 
-from copy import deepcopy
 import hashlib
 import json
 import unittest
+from copy import deepcopy
 from uuid import UUID
 
 from kind_endpoint_readback import (
@@ -22,7 +22,8 @@ class KindInternalEndpointReadbackTest(unittest.TestCase):
         self.namespace = "play-fixture"
         self.uid = _uid(1000)
         self.ns = {
-            "apiVersion": "v1", "kind": "Namespace",
+            "apiVersion": "v1",
+            "kind": "Namespace",
             "metadata": {"name": self.namespace, "uid": self.uid},
             "status": {"phase": "Active"},
         }
@@ -30,8 +31,10 @@ class KindInternalEndpointReadbackTest(unittest.TestCase):
         self.services = {}
         self.pods = {"apiVersion": "v1", "kind": "PodList", "metadata": {"resourceVersion": "31"}, "items": []}
         self.slices = {
-            "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSliceList",
-            "metadata": {"resourceVersion": "33", "continue": ""}, "items": [],
+            "apiVersion": "discovery.k8s.io/v1",
+            "kind": "EndpointSliceList",
+            "metadata": {"resourceVersion": "33", "continue": ""},
+            "items": [],
         }
         for i, (name, port) in enumerate(REQUIRED_PORTS.items(), 1):
             ip = f"10.44.0.{i}"
@@ -42,74 +45,110 @@ class KindInternalEndpointReadbackTest(unittest.TestCase):
             if name == "gateway":
                 ports["tcp-8080"] = 8080
             self.pins[name] = {
-                "serviceUid": service, "clusterIp": cluster_ip,
-                "podUid": pod, "podIp": ip, "ports": ports,
+                "serviceUid": service,
+                "clusterIp": cluster_ip,
+                "podUid": pod,
+                "podIp": ip,
+                "ports": ports,
             }
             selector = {"firemud.dev/workload": name}
             self.services[name] = {
-                "apiVersion": "v1", "kind": "Service",
+                "apiVersion": "v1",
+                "kind": "Service",
                 "metadata": {"name": name, "namespace": self.namespace, "uid": service},
                 "spec": {
-                    "type": "ClusterIP", "selector": selector,
-                    "clusterIP": cluster_ip, "clusterIPs": [cluster_ip], "ipFamilies": ["IPv4"],
-                    "ports": [{"name": key, "protocol": "TCP", "port": value, "targetPort": key}
-                              for key, value in ports.items()],
+                    "type": "ClusterIP",
+                    "selector": selector,
+                    "clusterIP": cluster_ip,
+                    "clusterIPs": [cluster_ip],
+                    "ipFamilies": ["IPv4"],
+                    "ports": [
+                        {"name": key, "protocol": "TCP", "port": value, "targetPort": key}
+                        for key, value in ports.items()
+                    ],
                 },
             }
-            self.pods["items"].append({
-                # Raw typed API lists may omit GVK on their objects.
-                "metadata": {
-                    "name": name, "namespace": self.namespace, "uid": pod, "labels": selector,
-                },
-                "spec": {
-                    "restartPolicy": "Never", "nodeName": "play-control-plane",
-                    "containers": [{
+            self.pods["items"].append(
+                {
+                    # Raw typed API lists may omit GVK on their objects.
+                    "metadata": {
                         "name": name,
-                        "ports": [{"name": key, "protocol": "TCP", "containerPort": value}
-                                  for key, value in ports.items()],
-                    }],
-                },
-                "status": {
-                    "phase": "Running", "podIP": ip, "podIPs": [{"ip": ip}],
-                    "conditions": [{"type": "Ready", "status": "True"}],
-                },
-            })
-            self.slices["items"].append({
-                "metadata": {
-                    "name": f"{name}-slice", "namespace": self.namespace, "uid": endpoint,
-                    "labels": {
-                        "kubernetes.io/service-name": name,
-                        "endpointslice.kubernetes.io/managed-by": "endpointslice-controller.k8s.io",
+                        "namespace": self.namespace,
+                        "uid": pod,
+                        "labels": selector,
                     },
-                    "ownerReferences": [{
-                        "apiVersion": "v1", "kind": "Service",
-                        "name": name, "uid": service, "controller": True,
-                    }],
-                },
-                "addressType": "IPv4",
-                "ports": [{"name": key, "protocol": "TCP", "port": value}
-                          for key, value in reversed(list(ports.items()))],
-                "endpoints": [{
-                    "addresses": [ip], "nodeName": "play-control-plane",
-                    "targetRef": {"kind": "Pod", "name": name, "namespace": self.namespace, "uid": pod},
-                    "conditions": {"ready": True, "serving": True, "terminating": False},
-                }],
-            })
+                    "spec": {
+                        "restartPolicy": "Never",
+                        "nodeName": "play-control-plane",
+                        "containers": [
+                            {
+                                "name": name,
+                                "ports": [
+                                    {"name": key, "protocol": "TCP", "containerPort": value}
+                                    for key, value in ports.items()
+                                ],
+                            }
+                        ],
+                    },
+                    "status": {
+                        "phase": "Running",
+                        "podIP": ip,
+                        "podIPs": [{"ip": ip}],
+                        "conditions": [{"type": "Ready", "status": "True"}],
+                    },
+                }
+            )
+            self.slices["items"].append(
+                {
+                    "metadata": {
+                        "name": f"{name}-slice",
+                        "namespace": self.namespace,
+                        "uid": endpoint,
+                        "labels": {
+                            "kubernetes.io/service-name": name,
+                            "endpointslice.kubernetes.io/managed-by": "endpointslice-controller.k8s.io",
+                        },
+                        "ownerReferences": [
+                            {
+                                "apiVersion": "v1",
+                                "kind": "Service",
+                                "name": name,
+                                "uid": service,
+                                "controller": True,
+                            }
+                        ],
+                    },
+                    "addressType": "IPv4",
+                    "ports": [
+                        {"name": key, "protocol": "TCP", "port": value} for key, value in reversed(list(ports.items()))
+                    ],
+                    "endpoints": [
+                        {
+                            "addresses": [ip],
+                            "nodeName": "play-control-plane",
+                            "targetRef": {"kind": "Pod", "name": name, "namespace": self.namespace, "uid": pod},
+                            "conditions": {"ready": True, "serving": True, "terminating": False},
+                        }
+                    ],
+                }
+            )
 
     def _read(self):
         return verify_kind_internal_endpoint_readback(
-            namespace=self.namespace, namespace_uid=self.uid, pins=self.pins,
-            namespace_resource=self.ns, services=self.services,
-            pod_list=self.pods, endpoint_slice_list=self.slices,
+            namespace=self.namespace,
+            namespace_uid=self.uid,
+            pins=self.pins,
+            namespace_resource=self.ns,
+            services=self.services,
+            pod_list=self.pods,
+            endpoint_slice_list=self.slices,
         )
 
     def test_exact_ready_api_views_yield_all_required_internal_pins(self):
         result = self._read()
         self.assertEqual(set(result), set(REQUIRED_PORTS))
         for name, pin in self.pins.items():
-            self.assertEqual(
-                {key: result[name][key] for key in pin}, pin
-            )
+            self.assertEqual({key: result[name][key] for key in pin}, pin)
             self.assertIn("endpointSliceUid", result[name])
         result["gateway"]["ports"]["tcp-8443"] = 1
         self.assertEqual(self.pins["gateway"]["ports"]["tcp-8443"], 8443)
@@ -166,15 +205,21 @@ class KindInternalEndpointReadbackTest(unittest.TestCase):
 class KindOffClusterDispositionTest(unittest.TestCase):
     def _verify(self, entries, *, plan=None, pin=None):
         witness = {
-            "namespaceUid": _uid(1000), "installationId": "fixture-generation",
-            "owner": "fixture-installation", "bindings": entries,
+            "namespaceUid": _uid(1000),
+            "installationId": "fixture-generation",
+            "owner": "fixture-installation",
+            "bindings": entries,
         }
         actual = hashlib.sha256(
             json.dumps(witness, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
         ).hexdigest()
         return verify_kind_off_cluster_dispositions(
-            namespace_uid=_uid(1000), installation_id="fixture-generation", binding_names=list(entries) if plan is None else plan,
-            owner="fixture-installation", pinned_sha256=pin or ("sha256:" + actual), witness=witness,
+            namespace_uid=_uid(1000),
+            installation_id="fixture-generation",
+            binding_names=list(entries) if plan is None else plan,
+            owner="fixture-installation",
+            pinned_sha256=pin or ("sha256:" + actual),
+            witness=witness,
         )
 
     def test_pinned_explicit_absence_qualifies_but_block_stays_blocked(self):

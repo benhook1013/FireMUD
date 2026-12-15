@@ -7,15 +7,14 @@ background tools or external actors that authority. These helpers do not
 establish host isolation, create a cluster, or authorize an existing one.
 """
 
+import re
+import socket
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from threading import Lock, RLock
-import re
-import socket
 
 from kind_application_owner import KindApplicationOwner, KindApplicationOwnerUnavailable
 from kind_installation_hold import KindInstallationHold
-
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 
@@ -62,8 +61,9 @@ class FixtureInstallationCustody:
             _require(self._phase == "installing", "installation is no longer mutable")
             return operation()
 
-    def seal(self, operation_id: str, artifact: bytes,
-             verify_exclusive_installation: Callable[[], None]) -> _GuardedHold:
+    def seal(
+        self, operation_id: str, artifact: bytes, verify_exclusive_installation: Callable[[], None]
+    ) -> _GuardedHold:
         """Bind the manifest only after the installer proves complete isolation."""
         with self._lock:
             _require(self._phase == "installing", "installation already sealed")
@@ -79,16 +79,16 @@ class FixtureInstallationCustody:
 
     def require_current(self) -> None:
         with self._lock:
-            _require(self._phase == "sealed" and self._verify_current is not None,
-                     "installation is not held")
+            _require(self._phase == "sealed" and self._verify_current is not None, "installation is not held")
             try:
                 self._verify_current()
             except Exception:
                 self._phase = "quarantined"
                 raise
 
-    def cleanup(self, verify_terminal: Callable[[], tuple[str, str, str]],
-                remove_installation: Callable[[], None]) -> None:
+    def cleanup(
+        self, verify_terminal: Callable[[], tuple[str, str, str]], remove_installation: Callable[[], None]
+    ) -> None:
         """Use an independently authenticated terminal result, never CLOSE alone."""
         with self._scope_lock, self._lock:
             _require(self._phase in ("sealed", "quarantined"), "installation cannot be cleaned")
@@ -138,8 +138,7 @@ class OwnerImageIdentity:
         )
 
 
-def matches_pinned_runtime_image(*, image, runtime_image_id, node, node_uid,
-                                 pod_uid, container_id, owner_images=None):
+def matches_pinned_runtime_image(*, image, runtime_image_id, node, node_uid, pod_uid, container_id, owner_images=None):
     """Accept a direct digest or the exact held node's same-container alias."""
     if not isinstance(runtime_image_id, str) or not isinstance(image, str):
         return False
@@ -157,8 +156,11 @@ def matches_pinned_runtime_image(*, image, runtime_image_id, node, node_uid,
 
 
 def verify_fixed_pod_incarnations(
-    expected: dict[str, dict[tuple[str, str], str]], live: Iterable[dict], namespace: str,
-    *, owner_images: OwnerImageIdentity | None = None,
+    expected: dict[str, dict[tuple[str, str], str]],
+    live: Iterable[dict],
+    namespace: str,
+    *,
+    owner_images: OwnerImageIdentity | None = None,
 ) -> dict[tuple[str, str, str], tuple[str, str]]:
     """Compare complete fixed Pods and all app/init members to an independent OCI plan.
 
@@ -171,17 +173,23 @@ def verify_fixed_pod_incarnations(
     for item in live:
         metadata, spec, status = (item[key] for key in ("metadata", "spec", "status"))
         pod, uid = metadata.get("name"), metadata.get("uid")
-        _require(item.get("kind") == "Pod" and item.get("apiVersion") == "v1"
-                 and metadata.get("namespace") == namespace
-                 and pod in expected and pod not in observed
-                 and isinstance(uid, str) and bool(uid)
-                 and not metadata.get("ownerReferences") and not metadata.get("deletionTimestamp")
-                 and spec.get("restartPolicy") == "Never"
-                 and spec.get("automountServiceAccountToken") is False
-                 and not spec.get("ephemeralContainers")
-                 and not any(spec.get(key) for key in ("hostNetwork", "hostIPC", "hostPID"))
-                 and status.get("phase") == "Running",
-                 "live workload is not a fixed, active run-owned Pod")
+        _require(
+            item.get("kind") == "Pod"
+            and item.get("apiVersion") == "v1"
+            and metadata.get("namespace") == namespace
+            and pod in expected
+            and pod not in observed
+            and isinstance(uid, str)
+            and bool(uid)
+            and not metadata.get("ownerReferences")
+            and not metadata.get("deletionTimestamp")
+            and spec.get("restartPolicy") == "Never"
+            and spec.get("automountServiceAccountToken") is False
+            and not spec.get("ephemeralContainers")
+            and not any(spec.get(key) for key in ("hostNetwork", "hostIPC", "hostPID"))
+            and status.get("phase") == "Running",
+            "live workload is not a fixed, active run-owned Pod",
+        )
         observed.add(pod)
         members = {}
         for label, spec_key, status_key in (
@@ -190,30 +198,42 @@ def verify_fixed_pod_incarnations(
         ):
             status_by_name = {entry["name"]: entry for entry in status.get(status_key, [])}
             declared = spec.get(spec_key, [])
-            _require(len(status_by_name) == len(status.get(status_key, []))
-                     and len(declared) == len(status_by_name)
-                     and {entry["name"] for entry in declared} == set(status_by_name),
-                     "Pod member and status inventory differ")
+            _require(
+                len(status_by_name) == len(status.get(status_key, []))
+                and len(declared) == len(status_by_name)
+                and {entry["name"] for entry in declared} == set(status_by_name),
+                "Pod member and status inventory differ",
+            )
             for entry in declared:
                 name, image = entry["name"], entry["image"]
                 installed = status_by_name[name]
                 container_id = installed.get("containerID")
-                _require(isinstance(container_id, str) and bool(container_id),
-                         "runtime container identity unavailable")
-                _require(matches_pinned_runtime_image(
-                    image=image, runtime_image_id=installed.get("imageID"), node=spec.get("nodeName"),
-                    node_uid=owner_images.node_uid if owner_images is not None else None,
-                    pod_uid=uid, container_id=container_id, owner_images=owner_images,
+                _require(isinstance(container_id, str) and bool(container_id), "runtime container identity unavailable")
+                _require(
+                    matches_pinned_runtime_image(
+                        image=image,
+                        runtime_image_id=installed.get("imageID"),
+                        node=spec.get("nodeName"),
+                        node_uid=owner_images.node_uid if owner_images is not None else None,
+                        pod_uid=uid,
+                        container_id=container_id,
+                        owner_images=owner_images,
+                    )
+                    and type(installed.get("restartCount")) is int
+                    and installed["restartCount"] == 0,
+                    "member incarnation or running image is not proven",
                 )
-                         and type(installed.get("restartCount")) is int and installed["restartCount"] == 0,
-                         "member incarnation or running image is not proven")
                 if label == "INIT":
                     state = installed.get("state", {}).get("terminated", {})
-                    _require(type(state.get("exitCode")) is int and state["exitCode"] == 0,
-                             "init container has not completed successfully")
+                    _require(
+                        type(state.get("exitCode")) is int and state["exitCode"] == 0,
+                        "init container has not completed successfully",
+                    )
                 else:
-                    _require(isinstance(installed.get("state", {}).get("running"), dict),
-                             "application container is not running")
+                    _require(
+                        isinstance(installed.get("state", {}).get("running"), dict),
+                        "application container is not running",
+                    )
                 members[(label, name)] = image
                 incarnations[(pod, label, name)] = (uid, installed["containerID"])
         _require(members == expected[pod], "live app/init member roster differs from pinned plan")
@@ -221,8 +241,9 @@ def verify_fixed_pod_incarnations(
     return incarnations
 
 
-def verify_immutable_projected_inputs(expected: dict[tuple[str, str], dict],
-                                      live: Iterable[dict], namespace: str) -> dict[tuple[str, str], str]:
+def verify_immutable_projected_inputs(
+    expected: dict[tuple[str, str], dict], live: Iterable[dict], namespace: str
+) -> dict[tuple[str, str], str]:
     """Verify exact immutable Secret/ConfigMap objects without returning their values.
 
     The renderer must enumerate and independently resolve every reference.
@@ -234,13 +255,19 @@ def verify_immutable_projected_inputs(expected: dict[tuple[str, str], dict],
         metadata = item["metadata"]
         identity = item.get("kind"), metadata.get("name")
         uid = metadata.get("uid")
-        _require(identity[0] in ("ConfigMap", "Secret") and item.get("apiVersion") == "v1"
-                 and identity in expected and identity not in installed
-                 and metadata.get("namespace") == namespace
-                 and isinstance(uid, str) and bool(uid)
-                 and not metadata.get("ownerReferences") and not metadata.get("deletionTimestamp")
-                 and item.get("immutable") is True,
-                 "input is not an immutable run-owned Secret or ConfigMap")
+        _require(
+            identity[0] in ("ConfigMap", "Secret")
+            and item.get("apiVersion") == "v1"
+            and identity in expected
+            and identity not in installed
+            and metadata.get("namespace") == namespace
+            and isinstance(uid, str)
+            and bool(uid)
+            and not metadata.get("ownerReferences")
+            and not metadata.get("deletionTimestamp")
+            and item.get("immutable") is True,
+            "input is not an immutable run-owned Secret or ConfigMap",
+        )
         keys = ("data", "binaryData", "type")
         current = {key: item[key] for key in keys if key in item}
         _require(current == expected[identity], "immutable input differs from pinned content")
@@ -251,10 +278,12 @@ def verify_immutable_projected_inputs(expected: dict[tuple[str, str], dict],
 
 def require_closed_mounts(live: Iterable[dict], pinned_inputs: set[tuple[str, str]]) -> None:
     """Refuse mounted inputs outside the closed immutable projection subset."""
+
     def require_source(kind: str, source: dict, name_key: str) -> None:
-        _require(source.get("optional") is not True
-                 and (kind, source.get(name_key)) in pinned_inputs,
-                 "mount must use a required independently pinned input")
+        _require(
+            source.get("optional") is not True and (kind, source.get(name_key)) in pinned_inputs,
+            "mount must use a required independently pinned input",
+        )
 
     for item in live:
         spec = item["spec"]
@@ -262,9 +291,10 @@ def require_closed_mounts(live: Iterable[dict], pinned_inputs: set[tuple[str, st
         for volume in spec.get("volumes", []):
             name = volume.get("name")
             sources = set(volume) - {"name"}
-            _require(isinstance(name, str) and bool(name) and name not in volumes
-                     and len(sources) == 1,
-                     "mount volume name or source is ambiguous")
+            _require(
+                isinstance(name, str) and bool(name) and name not in volumes and len(sources) == 1,
+                "mount volume name or source is ambiguous",
+            )
             volumes.add(name)
             source = next(iter(sources))
             if source == "secret":
@@ -286,6 +316,9 @@ def require_closed_mounts(live: Iterable[dict], pinned_inputs: set[tuple[str, st
         for container in [*spec["containers"], *spec.get("initContainers", [])]:
             _require(not container.get("volumeDevices"), "raw volume devices are unsupported")
             for mount in container.get("volumeMounts", []):
-                _require(mount.get("name") in volumes and mount.get("readOnly") is True
-                         and mount.get("mountPropagation") in (None, "None"),
-                         "mount must be a read-only independently pinned projection")
+                _require(
+                    mount.get("name") in volumes
+                    and mount.get("readOnly") is True
+                    and mount.get("mountPropagation") in (None, "None"),
+                    "mount must be a read-only independently pinned projection",
+                )

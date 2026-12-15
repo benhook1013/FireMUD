@@ -57,33 +57,33 @@ KUBERNETES_RESOURCE_KINDS = {
     "serviceaccounts": ("ServiceAccount", "v1", True),
     "secrets": ("Secret", "v1", True),
     "roles.rbac.authorization.k8s.io": ("Role", "rbac.authorization.k8s.io/v1", True),
-    "rolebindings.rbac.authorization.k8s.io": (
-        "RoleBinding", "rbac.authorization.k8s.io/v1", True
-    ),
-    "clusterroles.rbac.authorization.k8s.io": (
-        "ClusterRole", "rbac.authorization.k8s.io/v1", False
-    ),
-    "clusterrolebindings.rbac.authorization.k8s.io": (
-        "ClusterRoleBinding", "rbac.authorization.k8s.io/v1", False
-    ),
+    "rolebindings.rbac.authorization.k8s.io": ("RoleBinding", "rbac.authorization.k8s.io/v1", True),
+    "clusterroles.rbac.authorization.k8s.io": ("ClusterRole", "rbac.authorization.k8s.io/v1", False),
+    "clusterrolebindings.rbac.authorization.k8s.io": ("ClusterRoleBinding", "rbac.authorization.k8s.io/v1", False),
     "persistentvolumes": ("PersistentVolume", "v1", False),
     "persistentvolumeclaims": ("PersistentVolumeClaim", "v1", True),
     "networkpolicies.networking.k8s.io": ("NetworkPolicy", "networking.k8s.io/v1", True),
     "mutatingwebhookconfigurations.admissionregistration.k8s.io": (
-        "MutatingWebhookConfiguration", "admissionregistration.k8s.io/v1", False
+        "MutatingWebhookConfiguration",
+        "admissionregistration.k8s.io/v1",
+        False,
     ),
     "validatingwebhookconfigurations.admissionregistration.k8s.io": (
-        "ValidatingWebhookConfiguration", "admissionregistration.k8s.io/v1", False
+        "ValidatingWebhookConfiguration",
+        "admissionregistration.k8s.io/v1",
+        False,
     ),
     "validatingadmissionpolicies.admissionregistration.k8s.io": (
-        "ValidatingAdmissionPolicy", "admissionregistration.k8s.io/v1", False
+        "ValidatingAdmissionPolicy",
+        "admissionregistration.k8s.io/v1",
+        False,
     ),
     "validatingadmissionpolicybindings.admissionregistration.k8s.io": (
-        "ValidatingAdmissionPolicyBinding", "admissionregistration.k8s.io/v1", False
+        "ValidatingAdmissionPolicyBinding",
+        "admissionregistration.k8s.io/v1",
+        False,
     ),
-    "customresourcedefinitions.apiextensions.k8s.io": (
-        "CustomResourceDefinition", "apiextensions.k8s.io/v1", False
-    ),
+    "customresourcedefinitions.apiextensions.k8s.io": ("CustomResourceDefinition", "apiextensions.k8s.io/v1", False),
     "apiservices.apiregistration.k8s.io": ("APIService", "apiregistration.k8s.io/v1", False),
 }
 
@@ -119,8 +119,10 @@ CLUSTER_INVENTORY_RESOURCES = (
     ("apiservices.apiregistration.k8s.io", False),
 )
 
+
 def _deny(reason: str) -> None:
     raise FixtureDenied(reason)
+
 
 def validate_runner_identity(identity: Any) -> None:
     """Recheck the trusted fixture's run identity before deriving any storage names."""
@@ -143,6 +145,7 @@ def validate_runner_identity(identity: Any) -> None:
     ):
         _deny("trusted_runner_cluster_identity_mismatch")
 
+
 def _decode_json_result(result: Any, reason: str) -> dict[str, Any]:
     if (
         result.truncated
@@ -158,9 +161,14 @@ def _decode_json_result(result: Any, reason: str) -> dict[str, Any]:
         _deny(reason)
     return value
 
-def _require_resource_list(value: dict[str, Any], resource: str, reason: str,
-                           expected_namespace: str | None = None,
-                           all_namespaces: bool = False) -> list[dict[str, Any]]:
+
+def _require_resource_list(
+    value: dict[str, Any],
+    resource: str,
+    reason: str,
+    expected_namespace: str | None = None,
+    all_namespaces: bool = False,
+) -> list[dict[str, Any]]:
     kind_spec = KUBERNETES_RESOURCE_KINDS.get(resource)
     if kind_spec is None:
         _deny(reason)
@@ -196,6 +204,7 @@ def _require_resource_list(value: dict[str, Any], resource: str, reason: str,
             _deny(reason)
         items.append(item)
     return items
+
 
 def validate_factory_inventory(inventory: dict[str, list[dict[str, Any]]]) -> dict[str, int]:
     """Require a complete, bounded, typed set of factory API inventories."""
@@ -234,6 +243,7 @@ def validate_factory_inventory(inventory: dict[str, list[dict[str, Any]]]) -> di
         counts[resource] = len(items)
     return counts
 
+
 def validate_api_discovery(core: dict[str, Any], groups: dict[str, Any]) -> dict[str, Any]:
     """Retain bounded API group/version structure without querying arbitrary custom resources."""
     core_versions = core.get("versions") if isinstance(core, dict) else None
@@ -245,8 +255,7 @@ def validate_api_discovery(core: dict[str, Any], groups: dict[str, Any]) -> dict
         or not isinstance(core_versions, list)
         or not core_versions
         or len(core_versions) > 32
-        or any(not isinstance(version, str) or not re.fullmatch(r"v[0-9]+", version)
-               for version in core_versions)
+        or any(not isinstance(version, str) or not re.fullmatch(r"v[0-9]+", version) for version in core_versions)
         or len(set(core_versions)) != len(core_versions)
         or not isinstance(groups, dict)
         or groups.get("kind") != "APIGroupList"
@@ -296,9 +305,18 @@ def validate_api_discovery(core: dict[str, Any], groups: dict[str, Any]) -> dict
         "groupVersionCount": group_version_count,
     }
 
+
 SENSITIVE_INVENTORY_KEY_PARTS = (
-    "password", "token", "credential", "authorization", "privatekey", "clientsecret",
-    "accesskey", "sshkey", "tlskey", "secretvalue",
+    "password",
+    "token",
+    "credential",
+    "authorization",
+    "privatekey",
+    "clientsecret",
+    "accesskey",
+    "sshkey",
+    "tlskey",
+    "secretvalue",
 )
 
 SAFE_SECRET_REFERENCE_KEYS = {"secretname", "secretkeyref", "secretref", "imagepullsecrets"}
@@ -310,20 +328,25 @@ SENSITIVE_INVENTORY_VALUE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+
 def _normalized_inventory_key(value: Any) -> str:
     return re.sub(r"[^a-z0-9]", "", str(value).lower())
+
 
 def _sanitize_inventory_string(value: str) -> str:
     if SENSITIVE_INVENTORY_VALUE_PATTERN.search(value):
         return "[redacted]"
     return re.sub(r"(?<=://)[^/@]+@", "[redacted]@", value)
 
+
 def _sanitize_inventory_value(value: Any, key: str | None = None) -> Any:
     normalized = _normalized_inventory_key(key) if key is not None else ""
     if normalized in SAFE_SECRET_REFERENCE_KEYS:
         if isinstance(value, dict):
-            return {str(child_key): _sanitize_inventory_value(child_value, str(child_key))
-                    for child_key, child_value in value.items()}
+            return {
+                str(child_key): _sanitize_inventory_value(child_value, str(child_key))
+                for child_key, child_value in value.items()
+            }
         if isinstance(value, list):
             return [_sanitize_inventory_value(item) for item in value]
         return value
@@ -366,6 +389,7 @@ def _sanitize_inventory_value(value: Any, key: str | None = None) -> Any:
         return _sanitize_inventory_string(value)
     return value
 
+
 def sanitize_factory_object(item: dict[str, Any]) -> dict[str, Any]:
     """Keep structural proof while excluding secret values and secret-derived digests."""
     metadata = item.get("metadata", {})
@@ -406,6 +430,7 @@ def sanitize_factory_object(item: dict[str, Any]) -> dict[str, Any]:
         value["binaryDataKeysOnly"] = sorted(str(key) for key in binary_data) if isinstance(binary_data, dict) else []
     return value
 
+
 def _items(inventory: dict[str, list[dict[str, Any]]], resource: str) -> list[dict[str, Any]]:
     value = inventory.get(resource)
     if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
@@ -413,10 +438,13 @@ def _items(inventory: dict[str, list[dict[str, Any]]], resource: str) -> list[di
     return value
 
 
-def _factory_inventory_evidence(identity: Any, fixture_receipt: dict[str, Any],
-                                inventory: dict[str, list[dict[str, Any]]],
-                                counts: dict[str, int],
-                                api_discovery: dict[str, Any]) -> dict[str, Any]:
+def _factory_inventory_evidence(
+    identity: Any,
+    fixture_receipt: dict[str, Any],
+    inventory: dict[str, list[dict[str, Any]]],
+    counts: dict[str, int],
+    api_discovery: dict[str, Any],
+) -> dict[str, Any]:
     resources: dict[str, list[dict[str, Any]]] = {}
     for resource, _ in CLUSTER_INVENTORY_RESOURCES:
         ordered = sorted(
@@ -465,10 +493,7 @@ def _factory_inventory_evidence(identity: Any, fixture_receipt: dict[str, Any],
         "kubeSystemNamespaceUid": fixture_receipt["kubeSystemNamespaceUid"],
         "kubernetesServerVersion": fixture_receipt["kubernetesServerVersion"],
         "nodeImage": fixture_receipt["nodeImage"],
-        "nodeContainers": [
-            {key: node[key] for key in ("id", "name", "role")}
-            for node in nodes
-        ],
+        "nodeContainers": [{key: node[key] for key in ("id", "name", "role")} for node in nodes],
         "kindNetworkId": network["id"],
         "inventoryBounds": {
             "maxItemsPerResource": FACTORY_INVENTORY_MAX_ITEMS_PER_RESOURCE,
@@ -497,8 +522,7 @@ def _factory_inventory_evidence(identity: Any, fixture_receipt: dict[str, Any],
 class FactoryInventoryBackend:
     """Bounded read-only observation of the fixture's Kubernetes factory inventory."""
 
-    def __init__(self, command_runner: Any, identity: Any, kubeconfig: Path,
-                 environment: dict[str, str]):
+    def __init__(self, command_runner: Any, identity: Any, kubeconfig: Path, environment: dict[str, str]):
         self.command_runner = command_runner
         self.identity = identity
         self.kubeconfig = kubeconfig
@@ -515,8 +539,9 @@ class FactoryInventoryBackend:
             stdout_limit=FACTORY_INVENTORY_MAX_OUTPUT_BYTES_PER_RESOURCE,
         )
 
-    def _get_list(self, resource: str, *, all_namespaces: bool = False,
-                  timeout_seconds: int = 30) -> list[dict[str, Any]]:
+    def _get_list(
+        self, resource: str, *, all_namespaces: bool = False, timeout_seconds: int = 30
+    ) -> list[dict[str, Any]]:
         args = ["get", resource]
         if all_namespaces:
             args.append("--all-namespaces")
@@ -565,8 +590,9 @@ class FactoryInventoryBackend:
         return validate_api_discovery(responses[0], responses[1])
 
 
-def run_factory_qualification(authority_path: Path, *, command_runner: Any = None,
-                              fixture_api: Any = None, backend_factory: Any = None) -> dict[str, Any]:
+def run_factory_qualification(
+    authority_path: Path, *, command_runner: Any = None, fixture_api: Any = None, backend_factory: Any = None
+) -> dict[str, Any]:
     """Capture review-only inventory and delegate exact fixture cleanup to its owner."""
     api = fixture if fixture_api is None else fixture_api
     runner = api.CommandRunner() if command_runner is None else command_runner
@@ -579,9 +605,7 @@ def run_factory_qualification(authority_path: Path, *, command_runner: Any = Non
         expected_authority = (workspace / "config" / "workflow-tool-versions.env").resolve(strict=True)
         if authority_path.resolve(strict=True) != expected_authority:
             _deny("workflow_tool_authority_path_mismatch")
-        run_identity, fixture_receipt, _pins, kubeconfig, environment = api.create_fixture(
-            runner, expected_authority
-        )
+        run_identity, fixture_receipt, _pins, kubeconfig, environment = api.create_fixture(runner, expected_authority)
         validate_runner_identity(run_identity)
         if (
             not isinstance(fixture_receipt, dict)
@@ -600,9 +624,7 @@ def run_factory_qualification(authority_path: Path, *, command_runner: Any = Non
         api_discovery = getattr(backend, "api_discovery", None)
         if not isinstance(api_discovery, dict):
             _deny("game_session_api_discovery_unavailable_resources_retained")
-        evidence = _factory_inventory_evidence(
-            run_identity, fixture_receipt, inventory, counts, api_discovery
-        )
+        evidence = _factory_inventory_evidence(run_identity, fixture_receipt, inventory, counts, api_discovery)
         evidence_path = run_directory / FACTORY_INVENTORY_ARTIFACT
         try:
             api.write_exclusive_json(evidence_path, evidence)
@@ -624,14 +646,18 @@ def run_factory_qualification(authority_path: Path, *, command_runner: Any = Non
         return {
             "outcome": "denied",
             "reason": error.reason,
-            "cleanup": "resources_retained" if getattr(runner, "resources_may_exist", False) else "not_created_or_not_claimed",
+            "cleanup": "resources_retained"
+            if getattr(runner, "resources_may_exist", False)
+            else "not_created_or_not_claimed",
             "approvedFactoryBaseline": False,
         }
     except Exception:  # noqa: BLE001 -- return a sanitized denial and preserve uncertain cleanup state
         return {
             "outcome": "denied",
             "reason": "unexpected_factory_qualification_error",
-            "cleanup": "resources_retained" if getattr(runner, "resources_may_exist", False) else "not_created_or_not_claimed",
+            "cleanup": "resources_retained"
+            if getattr(runner, "resources_may_exist", False)
+            else "not_created_or_not_claimed",
             "approvedFactoryBaseline": False,
         }
 

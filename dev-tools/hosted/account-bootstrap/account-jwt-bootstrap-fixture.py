@@ -835,7 +835,11 @@ def install_fixed_application_candidate(
     if manifest_digest != supplied_digest or not re.fullmatch(r"[a-z][a-z0-9-]{0,62}", namespace):
         raise FixtureDenied("application_fixture_manifest_identity_invalid")
     authorized = json.loads(encoded)
-    if set(authorized) != {"apiVersion", "kind", "items"} or authorized["apiVersion"] != "v1" or authorized["kind"] != "List":
+    if (
+        set(authorized) != {"apiVersion", "kind", "items"}
+        or authorized["apiVersion"] != "v1"
+        or authorized["kind"] != "List"
+    ):
         raise FixtureDenied("application_fixture_manifest_shape_invalid")
     if not isinstance(authorized["items"], list) or not authorized["items"]:
         raise FixtureDenied("application_fixture_inventory_incomplete")
@@ -849,8 +853,11 @@ def install_fixed_application_candidate(
         if (
             item.get("apiVersion") != "v1"
             or kind not in {"Namespace", "Pod", "Secret", "ConfigMap", "Service"}
-            or not isinstance(name, str) or not name
-            or metadata.get("generateName") or metadata.get("ownerReferences") or metadata.get("finalizers")
+            or not isinstance(name, str)
+            or not name
+            or metadata.get("generateName")
+            or metadata.get("ownerReferences")
+            or metadata.get("finalizers")
             or (kind, name) in seen
             or (kind == "Namespace" and (name != namespace or metadata.get("namespace")))
             or (kind != "Namespace" and metadata.get("namespace") != namespace)
@@ -858,22 +865,31 @@ def install_fixed_application_candidate(
             raise FixtureDenied("application_fixture_resource_not_owned")
         seen.add((kind, name))
         if kind in {"Secret", "ConfigMap"}:
-            if item.get("immutable") is not True or kind == "Secret" and item.get("type", "Opaque") not in {
-                "Opaque", "kubernetes.io/tls",
-            }:
+            if (
+                item.get("immutable") is not True
+                or kind == "Secret"
+                and item.get("type", "Opaque")
+                not in {
+                    "Opaque",
+                    "kubernetes.io/tls",
+                }
+            ):
                 raise FixtureDenied("application_fixture_input_not_immutable")
             pinned_inputs.add((kind, name))
         elif kind == "Service":
             spec = item.get("spec", {})
             if (
-                spec.get("type", "ClusterIP") != "ClusterIP" or spec.get("externalIPs")
-                or spec.get("externalName") or not spec.get("selector")
+                spec.get("type", "ClusterIP") != "ClusterIP"
+                or spec.get("externalIPs")
+                or spec.get("externalName")
+                or not spec.get("selector")
             ):
                 raise FixtureDenied("application_fixture_service_not_internal")
         elif kind == "Pod":
             spec = item.get("spec", {})
             if (
-                spec.get("restartPolicy") != "Never" or spec.get("automountServiceAccountToken") is not False
+                spec.get("restartPolicy") != "Never"
+                or spec.get("automountServiceAccountToken") is not False
                 or any(spec.get(field) for field in ("hostNetwork", "hostPID", "hostIPC", "ephemeralContainers"))
                 or not spec.get("containers")
             ):
@@ -881,7 +897,8 @@ def install_fixed_application_candidate(
             for member in [*spec["containers"], *spec.get("initContainers", [])]:
                 image = member.get("image", "")
                 if (
-                    not isinstance(image, str) or not re.search(r"@sha256:[0-9a-f]{64}$", image)
+                    not isinstance(image, str)
+                    or not re.search(r"@sha256:[0-9a-f]{64}$", image)
                     or member.get("securityContext", {}).get("privileged") is True
                 ):
                     raise FixtureDenied("application_fixture_member_not_closed")
@@ -912,7 +929,11 @@ def install_fixed_application_candidate(
                     kind, reference = "ConfigMap", source["configMapKeyRef"]
                 else:
                     raise FixtureDenied("application_fixture_environment_not_closed")
-                if not reference.get("key") or reference.get("optional") is True or (kind, reference.get("name")) not in pinned_inputs:
+                if (
+                    not reference.get("key")
+                    or reference.get("optional") is True
+                    or (kind, reference.get("name")) not in pinned_inputs
+                ):
                     raise FixtureDenied("application_fixture_environment_not_closed")
 
     def create():
@@ -925,8 +946,18 @@ def install_fixed_application_candidate(
         if manifest_path.read_bytes() != encoded:
             raise FixtureDenied("application_fixture_private_manifest_changed")
         command_runner.run(
-            [require_tool("kubectl"), "--kubeconfig", str(kubeconfig), "--context", receipt["context"],
-             "create", "-f", str(manifest_path), "-o", "name"],
+            [
+                require_tool("kubectl"),
+                "--kubeconfig",
+                str(kubeconfig),
+                "--context",
+                receipt["context"],
+                "create",
+                "-f",
+                str(manifest_path),
+                "-o",
+                "name",
+            ],
             run_env,
             "application_fixture_create_failed_resources_retained",
         )

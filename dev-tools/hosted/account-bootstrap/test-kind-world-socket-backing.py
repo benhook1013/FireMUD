@@ -1,11 +1,11 @@
 """Offline World socket manifest, readback and private-descriptor tests."""
 
-from copy import deepcopy
-from dataclasses import replace
 import os
-from pathlib import Path
 import tempfile
 import unittest
+from copy import deepcopy
+from dataclasses import replace
+from pathlib import Path
 from uuid import UUID
 
 from kind_installation_hold import private_hold_socket
@@ -32,8 +32,7 @@ class WorldSocketManifestTest(unittest.TestCase):
     def setUp(self):
         self.namespace, self.node = "world-fixture", "world-fixture-control-plane"
         self.pins = {
-            key: uid(i)
-            for i, key in enumerate(("namespaceUid", "nodeUid", "pvUid", "claimUid", "worldUid"), 1)
+            key: uid(i) for i, key in enumerate(("namespaceUid", "nodeUid", "pvUid", "claimUid", "worldUid"), 1)
         }
         self.pod = {
             "apiVersion": "v1",
@@ -47,14 +46,17 @@ class WorldSocketManifestTest(unittest.TestCase):
             },
         }
         self.namespace_read = {
-            "apiVersion": "v1", "kind": "Namespace",
+            "apiVersion": "v1",
+            "kind": "Namespace",
             "metadata": {"name": self.namespace, "uid": self.pins["namespaceUid"]},
             "status": {"phase": "Active"},
         }
         self.node_read = {
-            "apiVersion": "v1", "kind": "Node",
+            "apiVersion": "v1",
+            "kind": "Node",
             "metadata": {
-                "name": self.node, "uid": self.pins["nodeUid"],
+                "name": self.node,
+                "uid": self.pins["nodeUid"],
                 "labels": {"kubernetes.io/hostname": self.node},
             },
         }
@@ -73,9 +75,16 @@ class WorldSocketManifestTest(unittest.TestCase):
             return witness or self.witness
 
         return verify_world_socket_backing(
-            namespace=self.namespace, node=self.node, pins=self.pins, namespace_read=self.namespace_read,
-            node_read=self.node_read, pv_read=self.pv, claim_read=self.claim,
-            world_pod=self.mounted, retained_witness=self.witness, read_held_socket=read_held_socket,
+            namespace=self.namespace,
+            node=self.node,
+            pins=self.pins,
+            namespace_read=self.namespace_read,
+            node_read=self.node_read,
+            pv_read=self.pv,
+            claim_read=self.claim,
+            world_pod=self.mounted,
+            retained_witness=self.witness,
+            read_held_socket=read_held_socket,
         )
 
     def test_default_off_and_exact_opt_in_static_mount(self):
@@ -108,9 +117,12 @@ class WorldSocketManifestTest(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_cannot_alias_claim_or_expose_another_mount(self):
-        self.mounted["spec"]["volumes"].append({
-            "name": "alias", "persistentVolumeClaim": {"claimName": CLAIM_NAME, "readOnly": True},
-        })
+        self.mounted["spec"]["volumes"].append(
+            {
+                "name": "alias",
+                "persistentVolumeClaim": {"claimName": CLAIM_NAME, "readOnly": True},
+            }
+        )
         with self.assertRaisesRegex(ValueError, "alternate alias"):
             self._verify()
         self.mounted["spec"]["volumes"].pop()
