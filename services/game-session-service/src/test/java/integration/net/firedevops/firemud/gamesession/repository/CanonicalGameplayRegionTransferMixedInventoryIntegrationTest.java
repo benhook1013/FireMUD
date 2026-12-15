@@ -658,6 +658,11 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
           } catch (CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable expired) {
             if (cohortSize == 3) throw expired;
           } catch (
+              CanonicalGameplayProtectedIncarnationReceiver.ObservationWindowExhausted exhausted) {
+            // This typed failure occurs before a signed observation request can be emitted.
+            // Retry only the existing bounded multi-page advance; retain the same transfer.
+            if (pages <= 1) throw exhausted;
+          } catch (
               CanonicalGameplayProtectedIncarnationReceiver.ObservationRejectedException rejected) {
             // A bounded advance can reach the signed observation's whole-millisecond cutoff
             // before its enclosing monotonic deadline expires. Retry only a proven expiry in
