@@ -131,6 +131,43 @@ class PreV1SelfAttestedReadinessDriverTest {
   }
 
   @Test
+  void mixedPlanResumesIssuanceWithTheOriginalClaim() {
+    var f = new RetryFixture();
+    var firstPlanned = mock(ProbeEntry.class);
+    var secondPlanned = mock(ProbeEntry.class);
+    var firstIssued = mock(ProbeEntry.class);
+    var secondIssued = mock(ProbeEntry.class);
+    when(firstPlanned.state()).thenReturn(ProbeState.PLANNED);
+    when(secondPlanned.state()).thenReturn(ProbeState.PLANNED);
+    when(firstIssued.state()).thenReturn(ProbeState.ISSUED);
+    when(secondIssued.state()).thenReturn(ProbeState.ISSUED);
+    var initial = f.plan(List.of(firstPlanned, secondPlanned));
+    var partiallyIssued = List.of(firstIssued, secondPlanned);
+    var mixed = f.plan(partiallyIssued);
+    when(f.probes.readCurrentPlan(f.binding, f.trust, f.operation)).thenReturn(initial, mixed);
+    var claim = mock(DeliveryClaim.class);
+    when(claim.rotationOperationId()).thenReturn(f.operation);
+    when(f.repository.claimSingleDelivery(
+            eq(f.binding), eq(f.trust), same(initial), same(f.readiness), any(), eq(f.now)))
+        .thenReturn(claim);
+    when(f.probes.issueCurrentPlan(eq(f.binding), eq(f.trust), eq(f.operation), same(claim), any()))
+        .thenThrow(new IllegalStateException("issuance interrupted after the first receipt"))
+        .thenReturn(List.of(firstIssued, secondIssued));
+    when(f.probes.readCurrentPendingPods(f.binding, f.trust, firstIssued)).thenReturn(List.of());
+    when(f.probes.readCurrentPendingPods(f.binding, f.trust, secondIssued)).thenReturn(List.of());
+
+    assertThat(f.driver.driveOnce()).isFalse();
+    assertThat(f.driver.driveOnce()).isTrue();
+
+    verify(f.repository)
+        .claimSingleDelivery(
+            eq(f.binding), eq(f.trust), same(initial), same(f.readiness), any(), eq(f.now));
+    verifyNoMoreInteractions(f.repository);
+    verify(f.probes, times(2))
+        .issueCurrentPlan(eq(f.binding), eq(f.trust), eq(f.operation), same(claim), any());
+  }
+
+  @Test
   void secondPassRecordsOnlyTheStillPendingPod() {
     var f = new RetryFixture();
     var issued = mock(ProbeEntry.class);
