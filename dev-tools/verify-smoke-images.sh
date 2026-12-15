@@ -331,11 +331,12 @@ upsert_env_var "$DOCKER_ENV_FILE" "SMOKE_IMAGE_TAG" "$SMOKE_IMAGE_TAG"
 
 claim_run_owned_compose_project
 FIREMUD_SMOKE_PROOF_CLAIMED=true
+# Make the tag-only stopper available even if retained fixture validation fails.
+# shellcheck source=dev-tools/smoke/pre-v1-signer-fixtures.sh
+source "$SMOKE_TOOLS_ROOT/dev-tools/smoke/pre-v1-signer-fixtures.sh"
 export FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls"
 bash "$ENSURE_CERTS_SCRIPT" --compose-mtls "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT"
 ensure_run_owned_initial_admission_capability "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" create-or-verify
-# shellcheck source=dev-tools/smoke/pre-v1-signer-fixtures.sh
-source "$SMOKE_TOOLS_ROOT/dev-tools/smoke/pre-v1-signer-fixtures.sh"
 if [[ -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
   # Only the tag-only pre-v1 LOGIN override consumes these fixtures.
   prepare_pre_v1_signer_fixtures "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT"
