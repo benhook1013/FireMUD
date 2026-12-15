@@ -21,6 +21,7 @@ import net.firedevops.firemud.common.security.PublicationReadGuard;
 import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.shared.v1.RoomInstanceRef;
+import net.firedevops.firemud.worldmanagement.data.RunOwnedCanonicalWorldLaunchEvidenceProvider.RetryableFixtureOwnerReadException;
 import net.firedevops.firemud.worldmanagement.dto.InitialAdmissionBindHoldDto;
 import net.firedevops.firemud.worldmanagement.dto.RoomSnapshotDto;
 import net.firedevops.firemud.worldmanagement.dto.RuntimeRoomDto;
@@ -804,6 +805,62 @@ class WorldManagementGrpcServiceTest {
             .build(),
         activate);
     assertOnlyTransportUnavailable(activate);
+  }
+
+  @Test
+  void fixtureOwnerReadDependencyFailuresPreserveTransportStatus() {
+    var activation = Mockito.mock(WorldInstanceActivationService.class);
+    var service =
+        new WorldManagementGrpcService(
+            Mockito.mock(PingService.class),
+            Mockito.mock(RoomService.class),
+            activation,
+            Mockito.mock(WorldDraftDesignDigestService.class),
+            Mockito.mock(WorldDesignMutationService.class),
+            Mockito.mock(WorldUpgradeValidationService.class),
+            Mockito.mock(GameplaySessionAttestationService.class),
+            new SimpleMeterRegistry(),
+            new ObjectMapper(),
+            (PublicationReadGuard) null);
+    var unavailable = Mockito.mock(RetryableFixtureOwnerReadException.class);
+    var deadline = Mockito.mock(RetryableFixtureOwnerReadException.class);
+    Mockito.when(unavailable.code()).thenReturn(io.grpc.Status.Code.UNAVAILABLE);
+    Mockito.when(deadline.code()).thenReturn(io.grpc.Status.Code.DEADLINE_EXCEEDED);
+    Mockito.when(activation.prepareWorldInstance(Mockito.any())).thenThrow(unavailable);
+    Mockito.when(activation.activatePreparedWorldInstance(1L, 55L, 1L)).thenThrow(deadline);
+
+    var prepare = unavailableObserver(PrepareWorldInstanceResponse.class);
+    service.prepareWorldInstance(
+        PrepareWorldInstanceRequest.newBuilder()
+            .setTenantId("1")
+            .setGameInstanceId("55")
+            .setGameTemplateId("7")
+            .setControlPlaneRequestId("cp-1")
+            .setLaunchDescriptorId("ld-1")
+            .setVersionId("11")
+            .setRuntimeFlagsJson("{}")
+            .setGenerationConfigRevision("genrev-11")
+            .setReleaseBundleId("77")
+            .setPublishedReleaseBundleRef("prb:1:11:77")
+            .setVersionStateEpoch(4L)
+            .build(),
+        prepare);
+    assertOnlyTransportUnavailable(prepare);
+
+    var activate = unavailableObserver(ActivatePreparedWorldInstanceResponse.class);
+    service.activatePreparedWorldInstance(
+        ActivatePreparedWorldInstanceRequest.newBuilder()
+            .setTenantId("1")
+            .setGameInstanceId("55")
+            .setExpectedLifecycleEpoch(1L)
+            .build(),
+        activate);
+    var error = org.mockito.ArgumentCaptor.forClass(Throwable.class);
+    Mockito.verify(activate).onError(error.capture());
+    var status = io.grpc.Status.fromThrowable(error.getValue());
+    assertEquals(io.grpc.Status.Code.DEADLINE_EXCEEDED, status.getCode());
+    assertEquals("World fixture owner read temporarily unavailable", status.getDescription());
+    Mockito.verifyNoMoreInteractions(activate);
   }
 
   @SuppressWarnings("unchecked")
