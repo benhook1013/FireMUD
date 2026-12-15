@@ -270,21 +270,27 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
     if (!association.isRunOwnedFixture() || !matchesFixtureRequest(request, association)) {
       return null;
     }
+    var evidence = readFixtureLifecycleEvidence(request, association);
+    return evidence == null ? null : new RunOwnedFixtureSnapshot(association, evidence);
+  }
+
+  /** Reads the lifecycle evidence in the caller's existing owner snapshot. */
+  WorldRunOwnedFixtureLifecycleEvidence readFixtureLifecycleEvidence(
+      WorldCanonicalInstanceLifecycleEvidence.Request request,
+      WorldCanonicalInstanceAssociation association) {
     Record row =
         dsl.fetchOne(
             "SELECT status,lifecycle_epoch,row_version FROM world_instance WHERE id=?",
             association.worldInstanceId());
     if (row == null) return null;
     var fixture = association.runOwnedFixture();
-    return new RunOwnedFixtureSnapshot(
-        association,
-        new WorldRunOwnedFixtureLifecycleEvidence(
-            request,
-            fixture.fixtureProvenanceDigest(),
-            fixture.preparationInputDigest(),
-            required(row, "status", String.class),
-            required(row, "lifecycle_epoch", Long.class),
-            required(row, "row_version", Long.class)));
+    return new WorldRunOwnedFixtureLifecycleEvidence(
+        request,
+        fixture.fixtureProvenanceDigest(),
+        fixture.preparationInputDigest(),
+        required(row, "status", String.class),
+        required(row, "lifecycle_epoch", Long.class),
+        required(row, "row_version", Long.class));
   }
 
   private long requireRunOwnedFixtureStartRoom(WorldCanonicalInstanceAssociation association) {

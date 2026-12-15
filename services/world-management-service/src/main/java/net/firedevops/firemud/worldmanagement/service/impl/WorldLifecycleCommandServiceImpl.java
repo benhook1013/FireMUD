@@ -501,12 +501,7 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
     if (registry == null) {
       throw new RegistryUnavailableException("Fixture installation registry is unavailable");
     }
-    try {
-      registry.register();
-    } catch (org.springframework.transaction.CannotCreateTransactionException unavailable) {
-      throw new RegistryUnavailableException(
-          "Fixture installation registry storage is unavailable", unavailable);
-    }
+    registry.register();
     return registry.withLaunchOwners(
         fixtureEvidence.gameSessionAssociation().gameInstanceUuid(), owner);
   }
@@ -880,6 +875,14 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
       } catch (WorldCanonicalInstanceAssociationRepository.FixtureActivationPreconditionException
           | WorldCanonicalInstanceAssociationRepository.InvalidAssociationEvidenceException
           | WorldCanonicalInstanceAssociationRepository.RegistrationConflictException unconfirmed) {
+        throw unavailable;
+      } catch (org.springframework.transaction.CannotCreateTransactionException
+          | org.jooq.exception.DataAccessException
+          | org.springframework.dao.DataAccessException readbackFailure) {
+        if (!WorldRuntimeInstallationRegistry.isStorageConnectionUnavailable(readbackFailure)) {
+          throw readbackFailure;
+        }
+        unavailable.addSuppressed(readbackFailure);
         throw unavailable;
       }
     } catch (
