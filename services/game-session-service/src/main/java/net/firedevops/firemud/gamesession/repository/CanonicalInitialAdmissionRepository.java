@@ -553,6 +553,26 @@ public class CanonicalInitialAdmissionRepository {
       return Optional.empty();
     }
     Attempt attempt = toAttempt(row);
+    return readRetainedOutcome(attempt);
+  }
+
+  /** Reads only terminal evidence from an attempt with retained run-owned fixture provenance. */
+  @Transactional(propagation = Propagation.NOT_SUPPORTED, readOnly = true)
+  public Optional<CanonicalInitialAdmissionOwnerProof> readRunOwnedFixtureTerminal(
+      String targetNamespace, String initialAdmissionRequestId) {
+    requireOutsideTransaction();
+    Record row = findAttemptRecord(targetNamespace, initialAdmissionRequestId);
+    if (row == null) {
+      return Optional.empty();
+    }
+    Attempt attempt = toAttempt(row);
+    if (!attempt.isRunOwnedFixture() || PENDING.equals(attempt.status())) {
+      return Optional.empty();
+    }
+    return readRetainedOutcome(attempt);
+  }
+
+  private Optional<CanonicalInitialAdmissionOwnerProof> readRetainedOutcome(Attempt attempt) {
     if (PENDING.equals(attempt.status())) {
       return Optional.of(toProof(attempt, CanonicalInitialAdmissionOwnerProof.Outcome.PENDING));
     }
