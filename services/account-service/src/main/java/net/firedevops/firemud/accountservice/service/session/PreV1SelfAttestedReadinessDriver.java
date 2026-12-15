@@ -111,7 +111,7 @@ public final class PreV1SelfAttestedReadinessDriver {
     AccountJwtReadinessProbeRepository.ReadinessProbePlan plan;
     try {
       plan = probes.readCurrentPlan(binding, trust, operationId);
-    } catch (RuntimeException absent) {
+    } catch (AccountJwtReadinessProbeRepository.MissingPlanException absent) {
       plan = probes.planCurrent(binding, trust);
     }
     if (!operationId.equals(plan.operationId())) {

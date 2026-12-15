@@ -5,7 +5,7 @@
 
 # Compose needs these values to parse the files for down, but never mounts
 # the bind sources. Scope them to the teardown call, never startup or restart.
-stop_run_owned_pre_v1_compose_project() (
+stop_run_owned_pre_v1_compose_project() {
   FIREMUD_PRE_V1_SIGNER_FIXTURES=/tmp/firemud-pre-v1-config-only \
   FIREMUD_PRE_V1_NAMESPACE_UID=config-only \
   FIREMUD_PRE_V1_CLUSTER_UID=config-only \
@@ -13,11 +13,16 @@ stop_run_owned_pre_v1_compose_project() (
   FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT=/tmp/firemud-compose-grpc-mtls-config-only \
   FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH=/tmp/firemud-compose-authored-world-source-config-only \
   stop_run_owned_compose_project "$@"
-)
+}
 
 prepare_pre_v1_signer_fixtures() {
   local cert_root="$1" root_dir out
   root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+  if [[ -z "${FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED:-}" || -z "${FIREMUD_SMOKE_PROJECT_KEY:-}" ||
+        "$cert_root" != "$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls" ]]; then
+    echo "Pre-v1 signer fixture root does not match the claimed project." >&2
+    return 1
+  fi
   out="$cert_root.pre-v1-signer"
   if [[ -f "$out/identity.json" ]]; then
     reuse_pre_v1_signer_fixtures "$cert_root"
