@@ -411,6 +411,10 @@ public final class CanonicalPublishedPlayerRouteReadService {
       CanonicalRealmCatalogSnapshot catalog,
       CanonicalInitialAdmissionLaunchTarget launch) {
     CanonicalGameInstanceLaunchAssociation association = launch.association();
+    if (association.isRunOwnedFixture()) {
+      throw new InvalidAuthorityException(
+          "Published player routes require a Human launch binding");
+    }
     var source = catalog.sourceIntakeReceipt().source();
     var descriptor = association.launchBindingEvidence().descriptor();
     var release = association.launchBindingEvidence().releaseAttestation();
