@@ -72,7 +72,7 @@ FIREMUD_SMOKE_HELD_PLAY_PHASE="${FIREMUD_SMOKE_HELD_PLAY_PHASE:-}"
 case "$FIREMUD_SMOKE_HELD_PLAY_PHASE" in
   "")
     ;;
-  login)
+  before-first-open|login)
     if [[ "$FIREMUD_SMOKE_ADMISSION_QUALIFICATION" != held ||
           "${GITHUB_ACTIONS:-}" != true || "${GITHUB_EVENT_NAME:-}" != pull_request ||
           "${SMOKE_IMAGE_LOCAL_ONLY:-}" != true || -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
@@ -81,7 +81,7 @@ case "$FIREMUD_SMOKE_HELD_PLAY_PHASE" in
     fi
     ;;
   *)
-    echo "FIREMUD_SMOKE_HELD_PLAY_PHASE must be login or unset." >&2
+    echo "FIREMUD_SMOKE_HELD_PLAY_PHASE must be before-first-open, login, or unset." >&2
     exit 1
     ;;
 esac
