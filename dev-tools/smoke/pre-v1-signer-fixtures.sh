@@ -113,7 +113,7 @@ prepare_run_owned_websocket_client() {
     (
       umask 077
       trap 'rm -rf -- "$stage"' EXIT
-      openssl req -new -newkey rsa:2048 -noenc -keyout "$stage/client.key" \
+      openssl req -new -newkey rsa:2048 -nodes -keyout "$stage/client.key" \
         -out "$stage/client.csr" -subj /CN=firemud-run-owned-websocket-client >/dev/null 2>&1 &&
         openssl x509 -req -in "$stage/client.csr" -CA "$ca" -CAkey "$cert_root/authority/ca.key" \
           -out "$stage/client.crt" -days 2 -sha256 -set_serial "0x$serial" \

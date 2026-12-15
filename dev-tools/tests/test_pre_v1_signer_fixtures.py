@@ -395,9 +395,17 @@ class SignerPreflightTest(unittest.TestCase):
         def assert_reply_unlocked(_status, _response):
             self.assertFalse(state.lock.locked())
 
+        snapshot = state.config_map
+
+        def assert_snapshot_locked():
+            self.assertTrue(state.lock.locked())
+            return snapshot()
+
+        state.config_map = Mock(side_effect=assert_snapshot_locked)
         handler.reply = Mock(side_effect=assert_reply_unlocked)
         handler.do_GET()
-        handler.reply.assert_called_once_with(200, state.config_map())
+        state.config_map.assert_called_once_with()
+        handler.reply.assert_called_once_with(200, snapshot())
         handler.reply.reset_mock()
         handler.do_PATCH()
 
@@ -405,7 +413,8 @@ class SignerPreflightTest(unittest.TestCase):
         state.project.assert_called_once_with(expected, 7)
         self.assertEqual(state.data, expected)
         self.assertEqual(state.resource_version, 7)
-        handler.reply.assert_called_once_with(200, state.config_map())
+        self.assertEqual(state.config_map.call_count, 2)
+        handler.reply.assert_called_once_with(200, snapshot())
 
         handler.reply.reset_mock()
         handler.do_PATCH()
