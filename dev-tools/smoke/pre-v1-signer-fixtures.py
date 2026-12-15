@@ -353,6 +353,15 @@ def validate_receiver_topology(inventory, validator_ip):
             raise ValueError("retained Compose inventory receiver IP does not match expected topology")
 
 
+def compose_receiver_ipv4(value):
+    if not isinstance(value, str):
+        raise ValueError("Compose receiver IP must be a canonical IPv4 host address")
+    address = ipaddress.IPv4Address(value)
+    if str(address) != value or address.is_unspecified or value == "255.255.255.255":
+        raise ValueError("Compose receiver IP must be a canonical IPv4 host address")
+    return value
+
+
 def validate_compose_inventory_schema(inventory):
     validators = inventory["validators"]
     expected_ids = {"account-service", "game-session-service"}
@@ -376,7 +385,7 @@ def validate_compose_inventory_schema(inventory):
             raise ValueError("retained Compose inventory receiver pod fields are invalid")
         uid, ip, pin = pod["podUid"], pod["podIp"], pod["leafSpkiSha256"]
         if (not valid_compose_inventory_uid(uid) or uid in pod_uids
-                or not isinstance(ip, str) or ip != str(ipaddress.IPv4Address(ip)) or ip in pod_ips
+                or compose_receiver_ipv4(ip) in pod_ips
                 or not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{64}", pin) or pin in pod_pins):
             raise ValueError("retained Compose inventory receiver identity is invalid")
         pod_uids.add(uid)
@@ -541,10 +550,8 @@ def main():
     if args.validator_ip is None:
         parser.error("--validator-ip is required when generating fixtures")
     try:
-        canonical_validator_ip = str(ipaddress.IPv4Address(args.validator_ip))
+        compose_receiver_ipv4(args.validator_ip)
     except ValueError:
-        parser.error("--validator-ip must be a canonical IPv4 address")
-    if args.validator_ip != canonical_validator_ip:
         parser.error("--validator-ip must be a canonical IPv4 address")
     if args.validator_ip == ACCOUNT_RECEIVER_IP:
         parser.error("--validator-ip must differ from the Account receiver IP")
