@@ -833,6 +833,20 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
   }
 
   @Test
+  void retainedFixtureActivationReplaysWithoutReacquiringInstallation() throws Exception {
+    var evidence = controlledEvidence();
+    var service = nativeService(evidence);
+    prepareWithInstallation(service, evidence);
+    var committed =
+        RunOwnedWorldFixtureLifecycleTestFactory.activate(
+            service, evidence, controlledInstallation, 1L);
+    assertThat(committed.status()).isEqualTo("ACTIVE");
+    assertThat(committed.lifecycleEpoch()).isEqualTo(2L);
+    assertThat(RunOwnedWorldFixtureLifecycleTestFactory.activate(service, evidence, null, 1L))
+        .isEqualTo(committed);
+  }
+
+  @Test
   void fixtureActivationMovesOriginalPreparingEpochToActiveOnceAndReplaysExactly()
       throws Exception {
     var evidence = controlledEvidence();
