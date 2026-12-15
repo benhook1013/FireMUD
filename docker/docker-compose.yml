@@ -364,7 +364,8 @@ services:
 
   redis-cache:
     image: redis:8.12.0@sha256:56a1737794e36c3ebe8a4544a8ab421af3ab1a6488fb2238aec228c404933fed
-    mem_limit: 256m
+    # Redis evicts at 256 MiB; leave headroom for allocator and process RSS.
+    mem_limit: 320m
     restart: unless-stopped
     env_file: *service-env-file
     command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
