@@ -1256,6 +1256,25 @@ class GameInstanceServiceImplTest {
   }
 
   @Test
+  void stopCanProceedAfterTheFixtureCompletesFirstAdmission() {
+    persistExisting(10L, 1L, "v1", null, 42L, "RUNNING");
+    when(repository.hasPendingRunOwnedFixtureAdmission(1L, 10L)).thenReturn(true, false);
+
+    LifecycleOutcomeException pending =
+        assertThrows(LifecycleOutcomeException.class, () -> service.stopSession(10L));
+
+    assertEquals("SESSION_INITIAL_ADMISSION_PENDING", pending.code());
+    assertEquals("RUNNING", store.get(10L).getStatus());
+    verifyNoInteractions(stateService);
+    verify(worldManagementClient, never()).getWorldInstanceLifecycle(anyLong(), anyLong());
+
+    assertEquals("STOPPED", service.stopSession(10L).status());
+    verify(stateService).deleteState(1L, 10L);
+    verify(worldManagementClient)
+        .terminateWorldInstance(eq(1L), eq(10L), eq(2L), anyString(), eq("session stop requested"));
+  }
+
+  @Test
   void stopSessionFinalizesLocallyWhenWorldIsAlreadyTerminated() {
     persistExisting(10L, 1L, "v1", null, 42L, "RUNNING");
     when(worldManagementClient.getWorldInstanceLifecycle(1L, 10L))
