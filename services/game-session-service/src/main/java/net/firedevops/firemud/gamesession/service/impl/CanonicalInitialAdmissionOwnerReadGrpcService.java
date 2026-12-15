@@ -27,10 +27,25 @@ public final class CanonicalInitialAdmissionOwnerReadGrpcService
         .CanonicalInitialAdmissionOwnerProofReadServiceImplBase {
   private final CanonicalInitialAdmissionRepository repository;
   private final CanonicalInitialAdmissionOwnerReadWorkloadGuard workloadGuard;
+  private final boolean fixtureOnly;
 
   public CanonicalInitialAdmissionOwnerReadGrpcService(
       CanonicalInitialAdmissionRepository repository,
       CanonicalInitialAdmissionOwnerReadWorkloadGuard workloadGuard) {
+    this(repository, workloadGuard, false);
+  }
+
+  public static CanonicalInitialAdmissionOwnerReadGrpcService forRunOwnedFixture(
+      CanonicalInitialAdmissionRepository repository,
+      CanonicalInitialAdmissionOwnerReadWorkloadGuard workloadGuard) {
+    return new CanonicalInitialAdmissionOwnerReadGrpcService(repository, workloadGuard, true);
+  }
+
+  private CanonicalInitialAdmissionOwnerReadGrpcService(
+      CanonicalInitialAdmissionRepository repository,
+      CanonicalInitialAdmissionOwnerReadWorkloadGuard workloadGuard,
+      boolean fixtureOnly) {
+    this.fixtureOnly = fixtureOnly;
     this.repository = Objects.requireNonNull(repository, "repository");
     this.workloadGuard = Objects.requireNonNull(workloadGuard, "workloadGuard");
   }
@@ -73,8 +88,13 @@ public final class CanonicalInitialAdmissionOwnerReadGrpcService
       workloadGuard.requireWorldManagementOwnerReadCaller(identity.request().targetNamespace());
 
       Optional<CanonicalInitialAdmissionOwnerProof> readback =
-          repository.read(
-              identity.request().targetNamespace(), identity.request().initialAdmissionRequestId());
+          fixtureOnly
+              ? repository.readRunOwnedFixtureTerminal(
+                  identity.request().targetNamespace(),
+                  identity.request().initialAdmissionRequestId())
+              : repository.read(
+                  identity.request().targetNamespace(),
+                  identity.request().initialAdmissionRequestId());
       if (readback.isEmpty()) {
         responseObserver.onError(
             Status.FAILED_PRECONDITION

@@ -106,6 +106,31 @@ public class GameInstanceRepository {
         .fetchOptional(this::toEntity);
   }
 
+  /**
+   * Locks the exact runtime before checking the same fixture provenance used by the
+   * first-completion guard. A completion receipt is not required to classify a runtime as a
+   * fixture.
+   */
+  @Transactional(propagation = Propagation.MANDATORY)
+  public boolean lockAndCheckRunOwnedFixtureForRestart(long tenantId, long gameInstanceId) {
+    boolean locked =
+        dsl.select(GAME_INSTANCES.ID)
+            .from(GAME_INSTANCES)
+            .where(GAME_INSTANCES.TENANT_ID.eq(tenantId).and(GAME_INSTANCES.ID.eq(gameInstanceId)))
+            .forUpdate()
+            .fetchOptional()
+            .isPresent();
+    if (!locked) {
+      throw new IllegalArgumentException("Session not found");
+    }
+    return dsl.fetchExists(
+        dsl.selectOne()
+            .from(DSL.table(DSL.name("game_session_canonical_instance_launch")))
+            .where(DSL.field(DSL.name("game_session_tenant_id"), Long.class).eq(tenantId))
+            .and(DSL.field(DSL.name("game_instance_id"), Long.class).eq(gameInstanceId))
+            .and(DSL.field(DSL.name("fixture_policy_request_bytes"), byte[].class).isNotNull()));
+  }
+
   public long count() {
     return dsl.fetchCount(GAME_INSTANCES);
   }
@@ -292,6 +317,20 @@ public class GameInstanceRepository {
               expectedPinKind,
               expectedScriptPinEpoch);
 
+      if ("STARTING".equals(current.get(GAME_INSTANCES.STATUS))
+          && hasRunOwnedFixtureAssociation(tx, tenantId, gameInstanceId)) {
+        // Not a terminal operation: the request can be submitted after the launch progresses.
+        return new ScriptPinMutationResult(
+            previousPatch,
+            previousEpoch,
+            previousPatch,
+            previousEpoch,
+            controlPlaneRequestId,
+            "SCRIPT_PIN_FIXTURE_STARTING",
+            previousBaseVersionId,
+            previousBaseVersionId);
+      }
+
       Long lockedRuntimeVersionId =
           RuntimeVersionIdResolver.resolve(
               current.get(GAME_INSTANCES.VERSION_ID), current.get(GAME_INSTANCES.RUNTIME_VERSION));
@@ -435,6 +474,16 @@ public class GameInstanceRepository {
           result);
       return result;
     });
+  }
+
+  private static boolean hasRunOwnedFixtureAssociation(
+      DSLContext tx, long tenantId, long gameInstanceId) {
+    return tx.fetchExists(
+        DSL.selectOne()
+            .from(DSL.table(DSL.name("game_session_canonical_instance_launch")))
+            .where(DSL.field(DSL.name("game_session_tenant_id"), Long.class).eq(tenantId))
+            .and(DSL.field(DSL.name("game_instance_id"), Long.class).eq(gameInstanceId))
+            .and(DSL.field(DSL.name("fixture_policy_request_bytes"), byte[].class).isNotNull()));
   }
 
   /**
