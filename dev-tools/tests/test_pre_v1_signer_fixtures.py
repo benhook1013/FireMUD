@@ -36,6 +36,24 @@ def receiver(validator_id, pin):
 
 
 class SignerPreflightTest(unittest.TestCase):
+    def test_receiver_topology_accepts_compose_and_explicit_standalone_addresses(self):
+        inventory = {"validators": [
+            receiver("account-service", "account-pin"),
+            receiver("game-session-service", "session-pin"),
+        ]}
+        fixtures.validate_receiver_topology(inventory, fixtures.COMPOSE_VALIDATOR_IP)
+        with self.assertRaisesRegex(ValueError, "expected topology"):
+            fixtures.validate_receiver_topology(inventory, "192.0.2.20")
+        inventory["validators"][1]["receiverPods"][0]["podIp"] = "192.0.2.20"
+        fixtures.validate_receiver_topology(inventory, "192.0.2.20")
+
+    def test_inventory_uid_retries_until_account_compatible(self):
+        reserved = "00000000-1234-4abc-8def-0123456789ab"
+        valid = "12345678-1234-4abc-8def-0123456789ab"
+        with patch.object(fixtures.uuid, "uuid4", side_effect=[reserved, valid]) as generate:
+            self.assertEqual(fixtures.new_compose_inventory_uid(), valid)
+            self.assertEqual(generate.call_count, 2)
+
     def test_retained_inventory_requires_complete_compose_matrix(self):
         uids = [f"{n:08d}-0000-4000-8000-000000000000" for n in range(1, 7)]
         inventory = {
