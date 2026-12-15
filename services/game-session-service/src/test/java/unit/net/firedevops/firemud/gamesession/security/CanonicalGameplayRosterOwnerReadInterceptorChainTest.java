@@ -312,7 +312,6 @@ class CanonicalGameplayRosterOwnerReadInterceptorChainTest {
             "game_session.v1.GameSessionService/AuthorizeStartSession",
             "game_session.v1.CanonicalGameplayAdmissionDecisionReadService/ListVisiblePublicProductionAdmissionTargets",
             "game_session.v1.CanonicalGameplayAdmissionDecisionReadService/ResolvePublishedRealmAdmissionTarget",
-            "game_session.v1.CanonicalGameplayAdmissionDecisionReadService/GetOriginalNewNeverAdmittedDecision",
             "game_session.v1.CanonicalGameplayAdmissionDecisionReadService/GetCanonicalGameplayAdmissionDecision",
             "game_session.v1.CanonicalGameplayAdmissionDecisionReadService/GetPublishedRealmAdmissionOwnerRead",
             "game_session.v1.OriginalNewFinalAdmissionReadService/ReadOriginalNewFinalAdmission",
