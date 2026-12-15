@@ -503,10 +503,7 @@ public class GameInstanceServiceImpl implements GameInstanceService {
   }
 
   private GameInstanceDto stageStopSession(long sessionId) {
-    GameInstance instance =
-        repository
-            .findById(sessionId)
-            .orElseThrow(() -> new IllegalArgumentException("Session not found"));
+    GameInstance instance = lockSessionLifecycle(sessionId);
     GameInstanceDto runningState = snapshot(instance);
     if (STATUS_STOPPING.equals(runningState.status())) {
       return runningState;
@@ -526,18 +523,29 @@ public class GameInstanceServiceImpl implements GameInstanceService {
   }
 
   private GameInstanceDto stageRestartSession(long sessionId) {
-    GameInstance instance =
-        repository
-            .findById(sessionId)
-            .orElseThrow(() -> new IllegalArgumentException("Session not found"));
+    GameInstance instance = lockSessionLifecycle(sessionId);
     if (repository.lockAndCheckRunOwnedFixtureForRestart(instance.getTenantId(), sessionId)) {
       throw new LifecycleOutcomeException(
           "FIXTURE_RESTART_UNSUPPORTED", "The run-owned fixture runtime does not support restart");
+    }
+    if (STATUS_STOPPING.equals(instance.getStatus())) {
+      throw new LifecycleOutcomeException(
+          "SESSION_STOP_IN_PROGRESS", "session termination has not completed");
     }
     GameInstanceDto previousState = snapshot(instance);
     instance.setStatus(STATUS_STARTING);
     repository.save(instance);
     return previousState;
+  }
+
+  private GameInstance lockSessionLifecycle(long sessionId) {
+    GameInstance observed =
+        repository
+            .findById(sessionId)
+            .orElseThrow(() -> new IllegalArgumentException("Session not found"));
+    return repository
+        .findByTenantIdAndGameInstanceIdForUpdate(observed.getTenantId(), sessionId)
+        .orElseThrow(() -> new IllegalArgumentException("Session not found"));
   }
 
   private GameInstanceDto finalizeRestartedSession(long sessionId) {
