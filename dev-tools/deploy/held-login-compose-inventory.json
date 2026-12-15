@@ -1,0 +1,1323 @@
+{
+  "scope": "Hosted held-LOGIN smoke with source-built app and MinIO images in the pre-v1 Compose profile",
+  "qualification": "Offline workload and configuration declaration only. No runtime or protected installation evidence.",
+  "composeFiles": [
+    "docker/docker-compose.yml", "docker/docker-compose.override.yml", "docker/docker-compose.smoke-images.override.yml", "docker/docker-compose.pr-local-minio.override.yml",
+    "docker/docker-compose.grpc-mtls.override.yml", "docker/docker-compose.pre-v1-login.override.yml"
+  ],
+  "inputEvidence": {
+    "migrations": "Use declared source paths and the exact installed service images and applied migration history. Owner catalog migration references are local evidence only.",
+    "configurations": "Retain exact rendered Compose bytes, all effective values of the declared environment keys, and the exact resolved env-file bytes. The offline render uses .env.sample for interpolation only.",
+    "mountedResources": "Verify every declared bind source, target and access mode plus run-owned volume generations. A repo: source is rooted at the checkout, a run: source is minted by the run owner, and named volumes remain run-scoped resources.",
+    "secretContracts": "Bind versions for the effective environment and env files, mounted mTLS material, admission capability, and signer, JWT and JWKS fixture inputs. The declaration records references rather than secret values.",
+    "externalBindings": "Verify the exact job, source/build and Docker project identity, resolved images and workload generations, plus applicable external references from the effective Compose configuration. No actual installation identities are asserted by the config render."
+  },
+  "workloadDeclarations": {
+    "account-service": {
+      "responsibility": "Account identity, membership, entitlement and signing",
+      "sourceEvidence": ["services/account-service/src/main/resources/db/migration"]
+    },
+    "automation-scripting-service": {
+      "responsibility": "Automation execution and retained scripting state",
+      "sourceEvidence": ["services/automation-scripting-service/src/main/resources/db/migration", "services/automation-scripting-service/src/main/resources/db/migration/V1004__automation_owner_runtime_family_catalog.sql"]
+    },
+    "entity-management-service": {
+      "responsibility": "Entity, character, roster and inventory state",
+      "sourceEvidence": ["services/entity-management-service/src/main/resources/db/migration", "services/entity-management-service/src/main/resources/db/migration/V1025__entity_owner_runtime_family_catalog.sql"]
+    },
+    "game-design-service": {
+      "responsibility": "Authored game design and launch source publication",
+      "sourceEvidence": ["services/game-design-service/src/main/resources/db/migration"]
+    },
+    "game-logic-service": {
+      "responsibility": "Game rules and command execution",
+      "sourceEvidence": ["services/game-logic-service/src/main/resources/db/migration"]
+    },
+    "game-session-service": {
+      "responsibility": "Session, realm lifecycle and canonical admission coordination",
+      "sourceEvidence": ["services/game-session-service/src/main/resources/db/migration", "services/game-session-service/src/main/resources/db/migration/V1057__game_session_owner_runtime_family_catalog.sql"]
+    },
+    "gateway": {
+      "responsibility": "Player edge and trusted route forwarding",
+      "sourceEvidence": ["services/spring-cloud-gateway/src/main/resources/db/migration"]
+    },
+    "logging-admin-service": {
+      "responsibility": "Admin and audit service",
+      "sourceEvidence": ["services/logging-admin-service/src/main/resources/db/migration"]
+    },
+    "minio": {
+      "responsibility": "Object store for this smoke project",
+      "sourceEvidence": ["docker/docker-compose.pr-local-minio.override.yml"]
+    },
+    "minio-setup": {
+      "responsibility": "One-shot initialization of the smoke object store",
+      "sourceEvidence": ["docker/docker-compose.yml"]
+    },
+    "pg-dump-cron": {
+      "responsibility": "Database dump sidecar with an authored backup bind mount",
+      "sourceEvidence": ["docker/pg-dump-cron.Dockerfile"]
+    },
+    "postgres": {
+      "responsibility": "Database substrate and data volume for service migrations",
+      "sourceEvidence": ["docker/docker-compose.yml"]
+    },
+    "pre-v1-jwt-materializer": {
+      "responsibility": "Run-owned JWT signing fixture materialization",
+      "sourceEvidence": ["dev-tools/smoke/pre-v1-jwt-materializer-standin.py"]
+    },
+    "pre-v1-kube-api": {
+      "responsibility": "Run-owned validator API and JWKS projection fixture",
+      "sourceEvidence": ["dev-tools/smoke/pre-v1-kube-api-standin.py"]
+    },
+    "redis-cache": {
+      "responsibility": "Non-authoritative Redis cache substrate",
+      "sourceEvidence": ["docker/docker-compose.yml"]
+    },
+    "redis-coord": {
+      "responsibility": "Redis coordination and persisted runtime substrate",
+      "sourceEvidence": ["docker/docker-compose.pre-v1-login.override.yml"]
+    },
+    "redis-coord-replica": {
+      "responsibility": "Replica used by the run-owned coordination profile",
+      "sourceEvidence": ["docker/docker-compose.pre-v1-login.override.yml"]
+    },
+    "redisinsight": {
+      "responsibility": "Local Redis inspection service included by the default overlay",
+      "sourceEvidence": ["docker/docker-compose.override.yml"]
+    },
+    "social-groups-service": {
+      "responsibility": "Social groups and presence",
+      "sourceEvidence": ["services/social-groups-service/src/main/resources/db/migration", "services/social-groups-service/src/main/resources/db/migration/V1004__social_owner_runtime_family_catalog.sql"]
+    },
+    "tcp-proxy-service": {
+      "responsibility": "Telnet edge and session forwarding",
+      "sourceEvidence": ["services/tcp-proxy-service/src/main/resources/db/migration"]
+    },
+    "world-management-service": {
+      "responsibility": "World lifecycle, installed owner registry and runtime state",
+      "sourceEvidence": ["services/world-management-service/src/main/resources/db/migration", "services/world-management-service/src/main/resources/db/migration/V1046__world_owner_runtime_family_catalog.sql"]
+    }
+  },
+  "renderedInventory": {
+    "resourceKinds": [
+      "networks",
+      "services",
+      "volumes"
+    ],
+    "networks": [
+      "default"
+    ],
+    "volumes": [
+      "minio-data",
+      "postgres-data",
+      "pre-v1-jwks-projection",
+      "pre-v1-jwt-secret",
+      "redis-coord-data"
+    ],
+    "workloads": {
+      "account-service": {
+        "configFields": [
+          "command",
+          "cpus",
+          "depends_on",
+          "entrypoint",
+          "env_file",
+          "environment",
+          "healthcheck",
+          "image",
+          "mem_limit",
+          "networks",
+          "ports",
+          "pull_policy",
+          "restart",
+          "user",
+          "volumes"
+        ],
+        "environmentKeys": [
+          "ASSET_STORE_ACCESS_KEY",
+          "ASSET_STORE_BUCKET",
+          "ASSET_STORE_ENDPOINT",
+          "ASSET_STORE_REGION",
+          "ASSET_STORE_SECRET_KEY",
+          "FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_COORDINATION_ACKNOWLEDGEMENT_TIMEOUT_MILLIS",
+          "FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_COORDINATION_COMMAND_TIMEOUT_MILLIS",
+          "FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_COORDINATION_REQUIRED_LOCAL_AOF_COUNT",
+          "FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_COORDINATION_REQUIRED_REPLICA_AOF_COUNT",
+          "FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_COORDINATION_URI",
+          "FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_ENABLED",
+          "FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_REGISTRY_CLEANUP_MARGIN_MILLIS",
+          "FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_REQUEST_DIGEST_KEYRING_PATH",
+          "FIREMUD_ACCOUNT_JWT_READINESS_VALIDATION_ENABLED",
+          "FIREMUD_ACCOUNT_JWT_READINESS_VALIDATION_PROTECTED_BINDING_PATH",
+          "FIREMUD_ACCOUNT_JWT_SIGNER_MATERIALIZATION_ENABLED",
+          "FIREMUD_ACCOUNT_JWT_SIGNER_MATERIALIZATION_PROTECTED_BINDING_PATH",
+          "FIREMUD_ACCOUNT_LOCAL_DEMO_AUTHENTICATION_EMAIL",
+          "FIREMUD_ACCOUNT_LOCAL_DEMO_AUTHENTICATION_ENABLED",
+          "FIREMUD_ACCOUNT_PUBLIC_JWKS_API_BINDING_PATH",
+          "FIREMUD_ACCOUNT_PUBLIC_JWKS_READ_ENABLED",
+          "FIREMUD_ACCOUNT_RESPONSE_ENVELOPE_KEYRING_PATH",
+          "FIREMUD_AUTH_JWT_SECRET",
+          "FIREMUD_DATABASE_ENABLED",
+          "FIREMUD_GRPC_CA_CERT_PATH",
+          "FIREMUD_GRPC_CERT_CHAIN_PATH",
+          "FIREMUD_GRPC_PLAINTEXT",
+          "FIREMUD_GRPC_PRIVATE_KEY_PATH",
+          "FIREMUD_GRPC_WORKLOAD_NAMESPACE",
+          "FIREMUD_POSTGRES_DB",
+          "FIREMUD_POSTGRES_HOST",
+          "FIREMUD_POSTGRES_PASSWORD",
+          "FIREMUD_POSTGRES_PORT",
+          "FIREMUD_POSTGRES_USER",
+          "FIREMUD_PRE_V1_GATE_WAIVERS_ENABLED",
+          "FIREMUD_PRE_V1_SIGNER_READER_GID",
+          "FIREMUD_REDIS_CACHE_HOST",
+          "FIREMUD_REDIS_CACHE_PORT",
+          "FIREMUD_REDIS_COORD_HOST",
+          "FIREMUD_REDIS_COORD_PORT",
+          "FIREMUD_REDIS_HOST",
+          "FIREMUD_REDIS_PORT",
+          "FIREMUD_SMOKE_SEED_DEMO_ACCOUNT_ENABLED",
+          "FIREMUD_SMOKE_SEED_DEMO_RUNTIME_ENABLED",
+          "FLUENT_ELASTICSEARCH_HOST",
+          "FLUENT_ELASTICSEARCH_PORT",
+          "GRPC_SERVER_CLIENT_AUTH",
+          "GRPC_SERVER_TLS_ENABLED",
+          "LOGGING_LEVEL_NET_FIREDEVOPS_FIREMUD_ACCOUNTSERVICE_CONFIG",
+          "OTEL_ENDPOINT",
+          "SERVICE_SCHEMA",
+          "SPRING_FLYWAY_ENABLED",
+          "SPRING_FLYWAY_TABLE",
+          "SPRING_GRPC_SERVER_PORT",
+          "SPRING_PROFILES_ACTIVE"
+        ],
+        "envFiles": [
+          "repo:.env"
+        ],
+        "mounts": [
+          [
+            "bind",
+            "run:certificates/workloads/account-service",
+            "/app/certs",
+            "ro"
+          ],
+          [
+            "bind",
+            "run:signer/account-jwt-api",
+            "/pre-v1-fixtures/account-jwt-api",
+            "ro"
+          ],
+          [
+            "bind",
+            "run:signer/api-token",
+            "/pre-v1-fixtures/api-token",
+            "ro"
+          ],
+          [
+            "bind",
+            "run:signer/keyrings",
+            "/pre-v1-fixtures/keyrings",
+            "ro"
+          ],
+          [
+            "bind",
+            "run:signer/materializer-binding",
+            "/pre-v1-fixtures/materializer-binding",
+            "ro"
+          ],
+          [
+            "bind",
+            "run:signer/readiness-binding",
+            "/pre-v1-fixtures/readiness-binding",
+            "ro"
+          ],
+          [
+            "bind",
+            "repo:dev-tools/smoke/pre-v1-account-entrypoint.sh",
+            "/pre-v1/pre-v1-account-entrypoint.sh",
+            "ro"
+          ],
+          [
+            "volume",
+            "pre-v1-jwks-projection",
+            "/var/run/secrets/firemud/jwks",
+            "ro"
+          ],
+          [
+            "volume",
+            "pre-v1-jwt-secret",
+            "/var/run/secrets/firemud/jwt",
+            "ro"
+          ]
+        ],
+        "renderedImageSelector": "ghcr.io/benhook1013/account-service:inventory"
+      },
+      "automation-scripting-service": {
+        "configFields": [
+          "command",
+          "cpus",
+          "depends_on",
+          "entrypoint",
+          "env_file",
+          "environment",
+          "healthcheck",
+          "image",
+          "mem_limit",
+          "networks",
+          "ports",
+          "pull_policy",
+          "restart",
+          "volumes"
+        ],
+        "environmentKeys": [
+          "ASSET_STORE_ACCESS_KEY",
+          "ASSET_STORE_BUCKET",
+          "ASSET_STORE_ENDPOINT",
+          "ASSET_STORE_REGION",
+          "ASSET_STORE_SECRET_KEY",
+          "FIREMUD_AUTH_JWT_SECRET",
+          "FIREMUD_GRPC_CA_CERT_PATH",
+          "FIREMUD_GRPC_CERT_CHAIN_PATH",
+          "FIREMUD_GRPC_PLAINTEXT",
+          "FIREMUD_GRPC_PRIVATE_KEY_PATH",
+          "FIREMUD_POSTGRES_DB",
+          "FIREMUD_POSTGRES_HOST",
+          "FIREMUD_POSTGRES_PASSWORD",
+          "FIREMUD_POSTGRES_PORT",
+          "FIREMUD_POSTGRES_USER",
+          "FIREMUD_REDIS_CACHE_HOST",
+          "FIREMUD_REDIS_CACHE_PORT",
+          "FIREMUD_REDIS_COORD_HOST",
+          "FIREMUD_REDIS_COORD_PORT",
+          "FIREMUD_REDIS_HOST",
+          "FIREMUD_REDIS_PORT",
+          "FIREMUD_SMOKE_SEED_DEMO_RUNTIME_ENABLED",
+          "FLUENT_ELASTICSEARCH_HOST",
+          "FLUENT_ELASTICSEARCH_PORT",
+          "GRPC_SERVER_CLIENT_AUTH",
+          "GRPC_SERVER_TLS_ENABLED",
+          "OTEL_ENDPOINT",
+          "SERVICE_SCHEMA",
+          "SPRING_FLYWAY_ENABLED",
+          "SPRING_FLYWAY_TABLE",
+          "SPRING_GRPC_SERVER_PORT"
+        ],
+        "envFiles": [
+          "repo:.env"
+        ],
+        "mounts": [
+          [
+            "bind",
+            "run:certificates/workloads/automation-scripting-service",
+            "/app/certs",
+            "ro"
+          ]
+        ],
+        "renderedImageSelector": "ghcr.io/benhook1013/automation-scripting-service:inventory"
+      },
+      "entity-management-service": {
+        "configFields": [
+          "command",
+          "cpus",
+          "depends_on",
+          "entrypoint",
+          "env_file",
+          "environment",
+          "healthcheck",
+          "image",
+          "mem_limit",
+          "networks",
+          "ports",
+          "pull_policy",
+          "restart",
+          "volumes"
+        ],
+        "environmentKeys": [
+          "ASSET_STORE_ACCESS_KEY",
+          "ASSET_STORE_BUCKET",
+          "ASSET_STORE_ENDPOINT",
+          "ASSET_STORE_REGION",
+          "ASSET_STORE_SECRET_KEY",
+          "FIREMUD_AUTH_JWT_SECRET",
+          "FIREMUD_GRPC_CA_CERT_PATH",
+          "FIREMUD_GRPC_CERT_CHAIN_PATH",
+          "FIREMUD_GRPC_PLAINTEXT",
+          "FIREMUD_GRPC_PRIVATE_KEY_PATH",
+          "FIREMUD_GRPC_WORKLOAD_NAMESPACE",
+          "FIREMUD_POSTGRES_DB",
+          "FIREMUD_POSTGRES_HOST",
+          "FIREMUD_POSTGRES_PASSWORD",
+          "FIREMUD_POSTGRES_PORT",
+          "FIREMUD_POSTGRES_USER",
+          "FIREMUD_REDIS_CACHE_HOST",
+          "FIREMUD_REDIS_CACHE_PORT",
+          "FIREMUD_REDIS_COORD_HOST",
+          "FIREMUD_REDIS_COORD_PORT",
+          "FIREMUD_REDIS_HOST",
+          "FIREMUD_REDIS_PORT",
+          "FIREMUD_SMOKE_SEED_DEMO_RUNTIME_ENABLED",
+          "FLUENT_ELASTICSEARCH_HOST",
+          "FLUENT_ELASTICSEARCH_PORT",
+          "GRPC_SERVER_CLIENT_AUTH",
+          "GRPC_SERVER_TLS_ENABLED",
+          "OTEL_ENDPOINT",
+          "SERVICE_SCHEMA",
+          "SPRING_FLYWAY_ENABLED",
+          "SPRING_FLYWAY_TABLE",
+          "SPRING_GRPC_SERVER_PORT"
+        ],
+        "envFiles": [
+          "repo:.env"
+        ],
+        "mounts": [
+          [
+            "bind",
+            "run:certificates/workloads/entity-management-service",
+            "/app/certs",
+            "ro"
+          ]
+        ],
+        "renderedImageSelector": "ghcr.io/benhook1013/entity-management-service:inventory"
+      },
+      "game-design-service": {
+        "configFields": [
+          "command",
+          "cpus",
+          "depends_on",
+          "entrypoint",
+          "env_file",
+          "environment",
+          "healthcheck",
+          "image",
+          "mem_limit",
+          "networks",
+          "ports",
+          "pull_policy",
+          "restart",
+          "volumes"
+        ],
+        "environmentKeys": [
+          "ASSET_STORE_ACCESS_KEY",
+          "ASSET_STORE_BUCKET",
+          "ASSET_STORE_ENDPOINT",
+          "ASSET_STORE_REGION",
+          "ASSET_STORE_SECRET_KEY",
+          "FIREMUD_AUTH_JWT_SECRET",
+          "FIREMUD_GRPC_CA_CERT_PATH",
+          "FIREMUD_GRPC_CERT_CHAIN_PATH",
+          "FIREMUD_GRPC_PLAINTEXT",
+          "FIREMUD_GRPC_PRIVATE_KEY_PATH",
+          "FIREMUD_GRPC_WORKLOAD_NAMESPACE",
+          "FIREMUD_POSTGRES_DB",
+          "FIREMUD_POSTGRES_HOST",
+          "FIREMUD_POSTGRES_PASSWORD",
+          "FIREMUD_POSTGRES_PORT",
+          "FIREMUD_POSTGRES_USER",
+          "FIREMUD_REDIS_CACHE_HOST",
+          "FIREMUD_REDIS_CACHE_PORT",
+          "FIREMUD_REDIS_COORD_HOST",
+          "FIREMUD_REDIS_COORD_PORT",
+          "FIREMUD_REDIS_HOST",
+          "FIREMUD_REDIS_PORT",
+          "FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_PATH",
+          "FIREMUD_SMOKE_COMPOSE_PROJECT_NAME",
+          "FIREMUD_SMOKE_GAME_SESSION_LEAF_CERT_PATH",
+          "FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_PATH",
+          "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED",
+          "FIREMUD_SMOKE_RUN_ID",
+          "FIREMUD_SMOKE_SEED_DEMO_RUNTIME_ENABLED",
+          "FIREMUD_SMOKE_WORLD_MANAGEMENT_LEAF_CERT_PATH",
+          "FLUENT_ELASTICSEARCH_HOST",
+          "FLUENT_ELASTICSEARCH_PORT",
+          "GRPC_SERVER_CLIENT_AUTH",
+          "GRPC_SERVER_TLS_ENABLED",
+          "OTEL_ENDPOINT",
+          "SERVICE_SCHEMA",
+          "SPRING_FLYWAY_ENABLED",
+          "SPRING_FLYWAY_TABLE",
+          "SPRING_GRPC_SERVER_PORT"
+        ],
+        "envFiles": [
+          "repo:.env"
+        ],
+        "mounts": [
+          [
+            "bind",
+            "run:certificates/workloads/game-design-service",
+            "/app/certs",
+            "ro"
+          ],
+          [
+            "bind",
+            "run:certificates/workloads/game-session-service/client.crt",
+            "/app/game-session-fixture-client.crt",
+            "ro"
+          ],
+          [
+            "bind",
+            "run:authored-world-source",
+            "/app/run-owned-authored-world-source",
+            "rw"
+          ],
+          [
+            "bind",
+            "run:initial-admission-capability.json",
+            "/app/run-owned-initial-admission-capability.json",
+            "ro"
+          ],
+          [
+            "bind",
+            "run:certificates/workloads/world-management-service/client.crt",
+            "/app/world-management-fixture-client.crt",
+            "ro"
+          ]
+        ],
+        "renderedImageSelector": "ghcr.io/benhook1013/game-design-service:inventory"
+      },
+      "game-logic-service": {
+        "configFields": [
+          "command",
+          "cpus",
+          "depends_on",
+          "entrypoint",
+          "env_file",
+          "environment",
+          "healthcheck",
+          "image",
+          "mem_limit",
+          "networks",
+          "ports",
+          "pull_policy",
+          "restart",
+          "volumes"
+        ],
+        "environmentKeys": [
+          "ASSET_STORE_ACCESS_KEY",
+          "ASSET_STORE_BUCKET",
+          "ASSET_STORE_ENDPOINT",
+          "ASSET_STORE_REGION",
+          "ASSET_STORE_SECRET_KEY",
+          "FIREMUD_AUTH_JWT_SECRET",
+          "FIREMUD_GRPC_CA_CERT_PATH",
+          "FIREMUD_GRPC_CERT_CHAIN_PATH",
+          "FIREMUD_GRPC_PLAINTEXT",
+          "FIREMUD_GRPC_PRIVATE_KEY_PATH",
+          "FIREMUD_POSTGRES_DB",
+          "FIREMUD_POSTGRES_HOST",
+          "FIREMUD_POSTGRES_PASSWORD",
+          "FIREMUD_POSTGRES_PORT",
+          "FIREMUD_POSTGRES_USER",
+          "FIREMUD_REDIS_CACHE_HOST",
+          "FIREMUD_REDIS_CACHE_PORT",
+          "FIREMUD_REDIS_COORD_HOST",
+          "FIREMUD_REDIS_COORD_PORT",
+          "FIREMUD_REDIS_HOST",
+          "FIREMUD_REDIS_PORT",
+          "FIREMUD_SMOKE_SEED_DEMO_RUNTIME_ENABLED",
+          "FLUENT_ELASTICSEARCH_HOST",
+          "FLUENT_ELASTICSEARCH_PORT",
+          "GRPC_SERVER_CLIENT_AUTH",
+          "GRPC_SERVER_TLS_ENABLED",
+          "OTEL_ENDPOINT",
+          "SERVICE_SCHEMA",
+          "SPRING_FLYWAY_ENABLED",
+          "SPRING_FLYWAY_TABLE",
+          "SPRING_GRPC_SERVER_PORT"
+        ],
+        "envFiles": [
+          "repo:.env"
+        ],
+        "mounts": [
+          [
+            "bind",
+            "run:certificates/workloads/game-logic-service",
+            "/app/certs",
+            "ro"
+          ]
+        ],
+        "renderedImageSelector": "ghcr.io/benhook1013/game-logic-service:inventory"
+      },
+      "game-session-service": {
+        "configFields": [
+          "command",
+          "cpus",
+          "depends_on",
+          "entrypoint",
+          "env_file",
+          "environment",
+          "healthcheck",
+          "image",
+          "mem_limit",
+          "networks",
+          "ports",
+          "pull_policy",
+          "restart",
+          "volumes"
+        ],
+        "environmentKeys": [
+          "ASSET_STORE_ACCESS_KEY",
+          "ASSET_STORE_BUCKET",
+          "ASSET_STORE_ENDPOINT",
+          "ASSET_STORE_REGION",
+          "ASSET_STORE_SECRET_KEY",
+          "FIREMUD_AUTH_JWT_SECRET",
+          "FIREMUD_CANONICAL_GAMEPLAY_ROSTER_OWNER_READ_ENABLED",
+          "FIREMUD_DATABASE_ENABLED",
+          "FIREMUD_GAMEPLAY_AUTHENTICATED_LISTENER_ENABLED",
+          "FIREMUD_GAMEPLAY_AUTHENTICATED_LISTENER_PORT",
+          "FIREMUD_GAME_SESSION_ACCOUNT_PUBLIC_JWKS_ENABLED",
+          "FIREMUD_GAME_SESSION_ACCOUNT_PUBLIC_JWKS_MAXIMUM_CACHE_AGE_MILLIS",
+          "FIREMUD_GAME_SESSION_AUTHENTICATED_GAMEPLAY_ENABLED",
+          "FIREMUD_GAME_SESSION_INITIAL_GAMEPLAY_LOGIN_PROTECTED_SOURCES_COORDINATION_ACKNOWLEDGEMENT_TIMEOUT_MILLIS",
+          "FIREMUD_GAME_SESSION_INITIAL_GAMEPLAY_LOGIN_PROTECTED_SOURCES_COORDINATION_COMMAND_TIMEOUT_MILLIS",
+          "FIREMUD_GAME_SESSION_INITIAL_GAMEPLAY_LOGIN_PROTECTED_SOURCES_COORDINATION_PROFILE",
+          "FIREMUD_GAME_SESSION_INITIAL_GAMEPLAY_LOGIN_PROTECTED_SOURCES_COORDINATION_PROTECTED_BINDING_ID",
+          "FIREMUD_GAME_SESSION_INITIAL_GAMEPLAY_LOGIN_PROTECTED_SOURCES_COORDINATION_REQUIRED_LOCAL_AOF_COUNT",
+          "FIREMUD_GAME_SESSION_INITIAL_GAMEPLAY_LOGIN_PROTECTED_SOURCES_COORDINATION_REQUIRED_REPLICA_AOF_COUNT",
+          "FIREMUD_GAME_SESSION_INITIAL_GAMEPLAY_LOGIN_PROTECTED_SOURCES_COORDINATION_URI",
+          "FIREMUD_GAME_SESSION_INITIAL_GAMEPLAY_LOGIN_PROTECTED_SOURCES_ENABLED",
+          "FIREMUD_GRPC_CA_CERT_PATH",
+          "FIREMUD_GRPC_CERT_CHAIN_PATH",
+          "FIREMUD_GRPC_PLAINTEXT",
+          "FIREMUD_GRPC_PRIVATE_KEY_PATH",
+          "FIREMUD_GRPC_WORKLOAD_NAMESPACE",
+          "FIREMUD_POSTGRES_DB",
+          "FIREMUD_POSTGRES_HOST",
+          "FIREMUD_POSTGRES_PASSWORD",
+          "FIREMUD_POSTGRES_PORT",
+          "FIREMUD_POSTGRES_USER",
+          "FIREMUD_PRE_V1_GATE_WAIVERS_ENABLED",
+          "FIREMUD_REDIS_CACHE_HOST",
+          "FIREMUD_REDIS_CACHE_PORT",
+          "FIREMUD_REDIS_COORD_HOST",
+          "FIREMUD_REDIS_COORD_PORT",
+          "FIREMUD_REDIS_HOST",
+          "FIREMUD_REDIS_PORT",
+          "FIREMUD_SERVICES_ACCOUNT_SERVICE",
+          "FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_PATH",
+          "FIREMUD_SMOKE_COMPOSE_PROJECT_NAME",
+          "FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256",
+          "FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_PATH",
+          "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED",
+          "FIREMUD_SMOKE_RUN_ID",
+          "FIREMUD_SMOKE_SEED_DEMO_RUNTIME_ENABLED",
+          "FLUENT_ELASTICSEARCH_HOST",
+          "FLUENT_ELASTICSEARCH_PORT",
+          "GRPC_SERVER_CLIENT_AUTH",
+          "GRPC_SERVER_TLS_ENABLED",
+          "OTEL_ENDPOINT",
+          "SERVICE_SCHEMA",
+          "SPRING_FLYWAY_ENABLED",
+          "SPRING_FLYWAY_TABLE",
+          "SPRING_GRPC_SERVER_PORT"
+        ],
+        "envFiles": [
+          "repo:.env"
+        ],
+        "mounts": [
+          [
+            "bind",
+            "run:certificates/workloads/game-session-service",
+            "/app/certs",
+            "ro"
+          ],
+          [
+            "bind",
+            "run:authored-world-source",
+            "/app/run-owned-authored-world-source",
+            "ro"
+          ],
+          [
+            "bind",
+            "run:initial-admission-capability.json",
+            "/app/run-owned-initial-admission-capability.json",
+            "ro"
+          ],
+          [
+            "volume",
+            "pre-v1-jwks-projection",
+            "/var/run/secrets/firemud/jwks",
+            "ro"
+          ]
+        ],
+        "renderedImageSelector": "ghcr.io/benhook1013/game-session-service:inventory"
+      },
+      "gateway": {
+        "configFields": [
+          "command",
+          "cpus",
+          "depends_on",
+          "entrypoint",
+          "env_file",
+          "environment",
+          "healthcheck",
+          "image",
+          "mem_limit",
+          "networks",
+          "ports",
+          "pull_policy",
+          "restart",
+          "volumes"
+        ],
+        "environmentKeys": [
+          "ASSET_STORE_ACCESS_KEY",
+          "ASSET_STORE_BUCKET",
+          "ASSET_STORE_ENDPOINT",
+          "ASSET_STORE_REGION",
+          "ASSET_STORE_SECRET_KEY",
+          "FIREMUD_AUTH_JWT_SECRET",
+          "FIREMUD_GATEWAY_GAMEPLAY_BRIDGE_AUTHENTICATED_UPSTREAM_URL",
+          "FIREMUD_GATEWAY_GAMEPLAY_BRIDGE_TLS_CA_CERT_PATH",
+          "FIREMUD_GATEWAY_GAMEPLAY_BRIDGE_TLS_CERT_CHAIN_PATH",
+          "FIREMUD_GATEWAY_GAMEPLAY_BRIDGE_TLS_PRIVATE_KEY_PATH",
+          "FIREMUD_GATEWAY_HEADER_TRUST_TCP_PROXY_ALLOW_INSECURE_HEADERS_FROM_TRUSTED_CIDRS",
+          "FIREMUD_GATEWAY_HEADER_TRUST_TCP_PROXY_INSECURE_TRUSTED_CIDRS_0",
+          "FIREMUD_GATEWAY_TCP_PROXY_TLS_BIND_ADDRESS",
+          "FIREMUD_GATEWAY_TCP_PROXY_TLS_CERT_CHAIN_PATH",
+          "FIREMUD_GATEWAY_TCP_PROXY_TLS_CLIENT_CA_PATH",
+          "FIREMUD_GATEWAY_TCP_PROXY_TLS_ENABLED",
+          "FIREMUD_GATEWAY_TCP_PROXY_TLS_PORT",
+          "FIREMUD_GATEWAY_TCP_PROXY_TLS_PRIVATE_KEY_PATH",
+          "FIREMUD_GATEWAY_TCP_PROXY_TRUST_ENVIRONMENT",
+          "FIREMUD_GATEWAY_TCP_PROXY_TRUST_PROFILE",
+          "FIREMUD_GATEWAY_TCP_PROXY_TRUST_URI_SAN",
+          "FIREMUD_GRPC_CA_CERT_PATH",
+          "FIREMUD_GRPC_CERT_CHAIN_PATH",
+          "FIREMUD_GRPC_PLAINTEXT",
+          "FIREMUD_GRPC_PRIVATE_KEY_PATH",
+          "FIREMUD_GRPC_WORKLOAD_NAMESPACE",
+          "FIREMUD_POSTGRES_DB",
+          "FIREMUD_POSTGRES_HOST",
+          "FIREMUD_POSTGRES_PASSWORD",
+          "FIREMUD_POSTGRES_PORT",
+          "FIREMUD_POSTGRES_USER",
+          "FIREMUD_REDIS_CACHE_HOST",
+          "FIREMUD_REDIS_CACHE_PORT",
+          "FIREMUD_REDIS_COORD_HOST",
+          "FIREMUD_REDIS_COORD_PORT",
+          "FIREMUD_REDIS_HOST",
+          "FIREMUD_REDIS_PORT",
+          "FIREMUD_SMOKE_SEED_DEMO_RUNTIME_ENABLED",
+          "FLUENT_ELASTICSEARCH_HOST",
+          "FLUENT_ELASTICSEARCH_PORT",
+          "GRPC_SERVER_CLIENT_AUTH",
+          "GRPC_SERVER_TLS_ENABLED",
+          "OTEL_ENDPOINT",
+          "SERVICE_SCHEMA",
+          "SPRING_FLYWAY_ENABLED",
+          "SPRING_FLYWAY_TABLE",
+          "SPRING_GRPC_SERVER_PORT"
+        ],
+        "envFiles": [
+          "repo:.env"
+        ],
+        "mounts": [
+          [
+            "bind",
+            "run:certificates/workloads/gateway",
+            "/app/certs",
+            "ro"
+          ]
+        ],
+        "renderedImageSelector": "ghcr.io/benhook1013/spring-cloud-gateway:inventory"
+      },
+      "logging-admin-service": {
+        "configFields": [
+          "command",
+          "cpus",
+          "depends_on",
+          "entrypoint",
+          "env_file",
+          "environment",
+          "healthcheck",
+          "image",
+          "mem_limit",
+          "networks",
+          "ports",
+          "pull_policy",
+          "restart",
+          "volumes"
+        ],
+        "environmentKeys": [
+          "ASSET_STORE_ACCESS_KEY",
+          "ASSET_STORE_BUCKET",
+          "ASSET_STORE_ENDPOINT",
+          "ASSET_STORE_REGION",
+          "ASSET_STORE_SECRET_KEY",
+          "FIREMUD_AUTH_JWT_SECRET",
+          "FIREMUD_GRPC_CA_CERT_PATH",
+          "FIREMUD_GRPC_CERT_CHAIN_PATH",
+          "FIREMUD_GRPC_PLAINTEXT",
+          "FIREMUD_GRPC_PRIVATE_KEY_PATH",
+          "FIREMUD_GRPC_WORKLOAD_NAMESPACE",
+          "FIREMUD_POSTGRES_DB",
+          "FIREMUD_POSTGRES_HOST",
+          "FIREMUD_POSTGRES_PASSWORD",
+          "FIREMUD_POSTGRES_PORT",
+          "FIREMUD_POSTGRES_USER",
+          "FIREMUD_REDIS_CACHE_HOST",
+          "FIREMUD_REDIS_CACHE_PORT",
+          "FIREMUD_REDIS_COORD_HOST",
+          "FIREMUD_REDIS_COORD_PORT",
+          "FIREMUD_REDIS_HOST",
+          "FIREMUD_REDIS_PORT",
+          "FIREMUD_SMOKE_SEED_DEMO_RUNTIME_ENABLED",
+          "FLUENT_ELASTICSEARCH_HOST",
+          "FLUENT_ELASTICSEARCH_PORT",
+          "GRPC_SERVER_CLIENT_AUTH",
+          "GRPC_SERVER_TLS_ENABLED",
+          "OTEL_ENDPOINT",
+          "SERVICE_SCHEMA",
+          "SPRING_FLYWAY_ENABLED",
+          "SPRING_FLYWAY_TABLE",
+          "SPRING_GRPC_SERVER_PORT"
+        ],
+        "envFiles": [
+          "repo:.env"
+        ],
+        "mounts": [
+          [
+            "bind",
+            "run:certificates/workloads/logging-admin-service",
+            "/app/certs",
+            "ro"
+          ]
+        ],
+        "renderedImageSelector": "ghcr.io/benhook1013/logging-admin-service:inventory"
+      },
+      "minio": {
+        "configFields": [
+          "command",
+          "entrypoint",
+          "environment",
+          "healthcheck",
+          "image",
+          "mem_limit",
+          "networks",
+          "ports",
+          "pull_policy",
+          "volumes"
+        ],
+        "environmentKeys": [
+          "MINIO_ROOT_PASSWORD",
+          "MINIO_ROOT_USER"
+        ],
+        "envFiles": [],
+        "mounts": [
+          [
+            "volume",
+            "minio-data",
+            "/data",
+            "rw"
+          ]
+        ],
+        "renderedImageSelector": "firemud-minio-server-smoke:inventory"
+      },
+      "minio-setup": {
+        "configFields": [
+          "command",
+          "depends_on",
+          "entrypoint",
+          "environment",
+          "image",
+          "mem_limit",
+          "networks",
+          "pull_policy"
+        ],
+        "environmentKeys": [
+          "ASSET_STORE_ACCESS_KEY",
+          "ASSET_STORE_BUCKET",
+          "ASSET_STORE_SECRET_KEY"
+        ],
+        "envFiles": [],
+        "mounts": [],
+        "renderedImageSelector": "firemud-minio-client-smoke:inventory"
+      },
+      "pg-dump-cron": {
+        "configFields": [
+          "build",
+          "command",
+          "cpus",
+          "depends_on",
+          "entrypoint",
+          "env_file",
+          "environment",
+          "mem_limit",
+          "networks",
+          "restart",
+          "volumes"
+        ],
+        "environmentKeys": [
+          "ASSET_STORE_ACCESS_KEY",
+          "ASSET_STORE_BUCKET",
+          "ASSET_STORE_ENDPOINT",
+          "ASSET_STORE_REGION",
+          "ASSET_STORE_SECRET_KEY",
+          "BACKUP_DIR",
+          "FIREMUD_AUTH_JWT_SECRET",
+          "FIREMUD_POSTGRES_DB",
+          "FIREMUD_POSTGRES_HOST",
+          "FIREMUD_POSTGRES_PASSWORD",
+          "FIREMUD_POSTGRES_PORT",
+          "FIREMUD_POSTGRES_USER",
+          "FIREMUD_REDIS_CACHE_HOST",
+          "FIREMUD_REDIS_CACHE_PORT",
+          "FIREMUD_REDIS_COORD_HOST",
+          "FIREMUD_REDIS_COORD_PORT",
+          "FIREMUD_REDIS_HOST",
+          "FIREMUD_REDIS_PORT",
+          "FIREMUD_SMOKE_SEED_DEMO_RUNTIME_ENABLED",
+          "FLUENT_ELASTICSEARCH_HOST",
+          "FLUENT_ELASTICSEARCH_PORT",
+          "OTEL_ENDPOINT",
+          "PG_DUMP_BUCKET",
+          "PG_DUMP_ENDPOINT",
+          "PG_DUMP_ENDPOINT_IF_NONE_MATCH_CONFIRMED",
+          "SPRING_FLYWAY_ENABLED",
+          "SPRING_GRPC_SERVER_PORT"
+        ],
+        "envFiles": [
+          "repo:.env"
+        ],
+        "mounts": [
+          [
+            "bind",
+            "repo:docker/backups",
+            "/backups",
+            "rw"
+          ]
+        ],
+        "buildContext": "repo:.",
+        "dockerfile": "docker/pg-dump-cron.Dockerfile"
+      },
+      "postgres": {
+        "configFields": [
+          "command",
+          "entrypoint",
+          "env_file",
+          "environment",
+          "healthcheck",
+          "image",
+          "mem_limit",
+          "networks",
+          "ports",
+          "restart",
+          "volumes"
+        ],
+        "environmentKeys": [
+          "PGDATA",
+          "POSTGRES_DB",
+          "POSTGRES_PASSWORD",
+          "POSTGRES_USER"
+        ],
+        "envFiles": [
+          "repo:.env"
+        ],
+        "mounts": [
+          [
+            "bind",
+            "repo:docker/postgres-data-layout-entrypoint.sh",
+            "/usr/local/bin/firemud-postgres-data-layout-entrypoint.sh",
+            "ro"
+          ],
+          [
+            "volume",
+            "postgres-data",
+            "/var/lib/postgresql",
+            "rw"
+          ]
+        ],
+        "renderedImageSelector": "postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328"
+      },
+      "pre-v1-jwt-materializer": {
+        "configFields": [
+          "command",
+          "depends_on",
+          "entrypoint",
+          "environment",
+          "healthcheck",
+          "image",
+          "networks",
+          "tmpfs",
+          "volumes"
+        ],
+        "environmentKeys": [
+          "FIREMUD_PRE_V1_SIGNER_READER_GID"
+        ],
+        "envFiles": [],
+        "mounts": [
+          [
+            "bind",
+            "run:signer/materializer",
+            "/fixtures/materializer",
+            "ro"
+          ],
+          [
+            "bind",
+            "repo:dev-tools/smoke/pre-v1-jwt-materializer-standin.py",
+            "/pre-v1/pre-v1-jwt-materializer-standin.py",
+            "ro"
+          ],
+          [
+            "bind",
+            "repo:protos",
+            "/protos",
+            "ro"
+          ],
+          [
+            "volume",
+            "pre-v1-jwt-secret",
+            "/secret",
+            "rw"
+          ]
+        ],
+        "renderedImageSelector": "python:3.12-slim@sha256:31a416db24bd8ade7dac5fd5999ba6c234d7fa79d4add8781e95f41b187f4c9a"
+      },
+      "pre-v1-kube-api": {
+        "configFields": [
+          "command",
+          "entrypoint",
+          "image",
+          "networks",
+          "volumes"
+        ],
+        "environmentKeys": [],
+        "envFiles": [],
+        "mounts": [
+          [
+            "bind",
+            "run:signer/account-jwt-api/validator-inventory.json",
+            "/fixtures/account-jwt-api/validator-inventory.json",
+            "ro"
+          ],
+          [
+            "bind",
+            "run:signer/kube",
+            "/fixtures/kube",
+            "ro"
+          ],
+          [
+            "bind",
+            "repo:dev-tools/smoke/pre-v1-kube-api-standin.py",
+            "/pre-v1/pre-v1-kube-api-standin.py",
+            "ro"
+          ],
+          [
+            "volume",
+            "pre-v1-jwks-projection",
+            "/projection",
+            "rw"
+          ]
+        ],
+        "renderedImageSelector": "python:3.12-slim@sha256:31a416db24bd8ade7dac5fd5999ba6c234d7fa79d4add8781e95f41b187f4c9a"
+      },
+      "redis-cache": {
+        "configFields": [
+          "command",
+          "entrypoint",
+          "env_file",
+          "healthcheck",
+          "image",
+          "mem_limit",
+          "networks",
+          "ports",
+          "restart",
+          "volumes"
+        ],
+        "environmentKeys": [],
+        "envFiles": [
+          "repo:.env"
+        ],
+        "mounts": [
+          [
+            "bind",
+            "repo:config/redis/redis-cache.conf",
+            "/usr/local/etc/redis/redis.conf",
+            "ro"
+          ]
+        ],
+        "renderedImageSelector": "redis:8.12.0@sha256:56a1737794e36c3ebe8a4544a8ab421af3ab1a6488fb2238aec228c404933fed"
+      },
+      "redis-coord": {
+        "configFields": [
+          "command",
+          "entrypoint",
+          "env_file",
+          "healthcheck",
+          "image",
+          "mem_limit",
+          "networks",
+          "ports",
+          "restart",
+          "volumes"
+        ],
+        "environmentKeys": [],
+        "envFiles": [
+          "repo:.env"
+        ],
+        "mounts": [
+          [
+            "volume",
+            "redis-coord-data",
+            "/data",
+            "rw"
+          ],
+          [
+            "bind",
+            "repo:config/redis/redis.conf",
+            "/usr/local/etc/redis/redis.conf",
+            "ro"
+          ]
+        ],
+        "renderedImageSelector": "redis:8.12.0@sha256:56a1737794e36c3ebe8a4544a8ab421af3ab1a6488fb2238aec228c404933fed"
+      },
+      "redis-coord-replica": {
+        "configFields": [
+          "command",
+          "depends_on",
+          "entrypoint",
+          "image",
+          "networks"
+        ],
+        "environmentKeys": [],
+        "envFiles": [],
+        "mounts": [],
+        "renderedImageSelector": "redis:8.12.0@sha256:56a1737794e36c3ebe8a4544a8ab421af3ab1a6488fb2238aec228c404933fed"
+      },
+      "redisinsight": {
+        "configFields": [
+          "command",
+          "depends_on",
+          "entrypoint",
+          "environment",
+          "image",
+          "mem_limit",
+          "networks",
+          "ports",
+          "restart"
+        ],
+        "environmentKeys": [
+          "REDISINSIGHT_HOST"
+        ],
+        "envFiles": [],
+        "mounts": [],
+        "renderedImageSelector": "redis/redisinsight:3.10@sha256:2c4684628233e6f3aee1d8279b54cd19f420afb64b8ce6d9cc477919c234373d"
+      },
+      "social-groups-service": {
+        "configFields": [
+          "command",
+          "cpus",
+          "depends_on",
+          "entrypoint",
+          "env_file",
+          "environment",
+          "healthcheck",
+          "image",
+          "mem_limit",
+          "networks",
+          "ports",
+          "pull_policy",
+          "restart",
+          "volumes"
+        ],
+        "environmentKeys": [
+          "ASSET_STORE_ACCESS_KEY",
+          "ASSET_STORE_BUCKET",
+          "ASSET_STORE_ENDPOINT",
+          "ASSET_STORE_REGION",
+          "ASSET_STORE_SECRET_KEY",
+          "FIREMUD_AUTH_JWT_SECRET",
+          "FIREMUD_GRPC_CA_CERT_PATH",
+          "FIREMUD_GRPC_CERT_CHAIN_PATH",
+          "FIREMUD_GRPC_PLAINTEXT",
+          "FIREMUD_GRPC_PRIVATE_KEY_PATH",
+          "FIREMUD_POSTGRES_DB",
+          "FIREMUD_POSTGRES_HOST",
+          "FIREMUD_POSTGRES_PASSWORD",
+          "FIREMUD_POSTGRES_PORT",
+          "FIREMUD_POSTGRES_USER",
+          "FIREMUD_REDIS_CACHE_HOST",
+          "FIREMUD_REDIS_CACHE_PORT",
+          "FIREMUD_REDIS_COORD_HOST",
+          "FIREMUD_REDIS_COORD_PORT",
+          "FIREMUD_REDIS_HOST",
+          "FIREMUD_REDIS_PORT",
+          "FIREMUD_SMOKE_SEED_DEMO_RUNTIME_ENABLED",
+          "FLUENT_ELASTICSEARCH_HOST",
+          "FLUENT_ELASTICSEARCH_PORT",
+          "GRPC_SERVER_CLIENT_AUTH",
+          "GRPC_SERVER_TLS_ENABLED",
+          "OTEL_ENDPOINT",
+          "SERVICE_SCHEMA",
+          "SPRING_FLYWAY_ENABLED",
+          "SPRING_FLYWAY_TABLE",
+          "SPRING_GRPC_SERVER_PORT"
+        ],
+        "envFiles": [
+          "repo:.env"
+        ],
+        "mounts": [
+          [
+            "bind",
+            "run:certificates/workloads/social-groups-service",
+            "/app/certs",
+            "ro"
+          ]
+        ],
+        "renderedImageSelector": "ghcr.io/benhook1013/social-groups-service:inventory"
+      },
+      "tcp-proxy-service": {
+        "configFields": [
+          "command",
+          "cpus",
+          "depends_on",
+          "entrypoint",
+          "env_file",
+          "environment",
+          "healthcheck",
+          "image",
+          "mem_limit",
+          "networks",
+          "ports",
+          "pull_policy",
+          "restart",
+          "volumes"
+        ],
+        "environmentKeys": [
+          "ASSET_STORE_ACCESS_KEY",
+          "ASSET_STORE_BUCKET",
+          "ASSET_STORE_ENDPOINT",
+          "ASSET_STORE_REGION",
+          "ASSET_STORE_SECRET_KEY",
+          "FIREMUD_AUTH_JWT_SECRET",
+          "FIREMUD_GATEWAY_WS_CA_CERT_PATH",
+          "FIREMUD_GATEWAY_WS_CLIENT_CERT_CHAIN_PATH",
+          "FIREMUD_GATEWAY_WS_CLIENT_PRIVATE_KEY_PATH",
+          "FIREMUD_GRPC_CA_CERT_PATH",
+          "FIREMUD_GRPC_CERT_CHAIN_PATH",
+          "FIREMUD_GRPC_PLAINTEXT",
+          "FIREMUD_GRPC_PRIVATE_KEY_PATH",
+          "FIREMUD_POSTGRES_DB",
+          "FIREMUD_POSTGRES_HOST",
+          "FIREMUD_POSTGRES_PASSWORD",
+          "FIREMUD_POSTGRES_PORT",
+          "FIREMUD_POSTGRES_USER",
+          "FIREMUD_REDIS_CACHE_HOST",
+          "FIREMUD_REDIS_CACHE_PORT",
+          "FIREMUD_REDIS_COORD_HOST",
+          "FIREMUD_REDIS_COORD_PORT",
+          "FIREMUD_REDIS_HOST",
+          "FIREMUD_REDIS_PORT",
+          "FIREMUD_SMOKE_SEED_DEMO_RUNTIME_ENABLED",
+          "FLUENT_ELASTICSEARCH_HOST",
+          "FLUENT_ELASTICSEARCH_PORT",
+          "GATEWAY_WS_URL",
+          "GRPC_SERVER_CLIENT_AUTH",
+          "GRPC_SERVER_TLS_ENABLED",
+          "OTEL_ENDPOINT",
+          "SERVICE_SCHEMA",
+          "SPRING_FLYWAY_ENABLED",
+          "SPRING_FLYWAY_TABLE",
+          "SPRING_GRPC_SERVER_PORT",
+          "TCP_PROXY_DEFAULT_GAME_INSTANCE_ID",
+          "TCP_PROXY_DEFAULT_POINTER_VERSION",
+          "TCP_PROXY_DEFAULT_REALM_SLUG",
+          "TCP_PROXY_DEFAULT_TENANT_ID",
+          "TCP_PROXY_DEFAULT_WORLD_SLUG"
+        ],
+        "envFiles": [
+          "repo:.env"
+        ],
+        "mounts": [
+          [
+            "bind",
+            "run:certificates/workloads/tcp-proxy-service",
+            "/app/certs",
+            "ro"
+          ]
+        ],
+        "renderedImageSelector": "ghcr.io/benhook1013/tcp-proxy-service:inventory"
+      },
+      "world-management-service": {
+        "configFields": [
+          "command",
+          "cpus",
+          "depends_on",
+          "entrypoint",
+          "env_file",
+          "environment",
+          "healthcheck",
+          "image",
+          "mem_limit",
+          "networks",
+          "ports",
+          "pull_policy",
+          "restart",
+          "volumes"
+        ],
+        "environmentKeys": [
+          "ASSET_STORE_ACCESS_KEY",
+          "ASSET_STORE_BUCKET",
+          "ASSET_STORE_ENDPOINT",
+          "ASSET_STORE_REGION",
+          "ASSET_STORE_SECRET_KEY",
+          "FIREMUD_AUTH_JWT_SECRET",
+          "FIREMUD_GRPC_CA_CERT_PATH",
+          "FIREMUD_GRPC_CERT_CHAIN_PATH",
+          "FIREMUD_GRPC_PLAINTEXT",
+          "FIREMUD_GRPC_PRIVATE_KEY_PATH",
+          "FIREMUD_GRPC_WORKLOAD_NAMESPACE",
+          "FIREMUD_POSTGRES_DB",
+          "FIREMUD_POSTGRES_HOST",
+          "FIREMUD_POSTGRES_PASSWORD",
+          "FIREMUD_POSTGRES_PORT",
+          "FIREMUD_POSTGRES_USER",
+          "FIREMUD_REDIS_CACHE_HOST",
+          "FIREMUD_REDIS_CACHE_PORT",
+          "FIREMUD_REDIS_COORD_HOST",
+          "FIREMUD_REDIS_COORD_PORT",
+          "FIREMUD_REDIS_HOST",
+          "FIREMUD_REDIS_PORT",
+          "FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_PATH",
+          "FIREMUD_SMOKE_COMPOSE_PROJECT_NAME",
+          "FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_PATH",
+          "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED",
+          "FIREMUD_SMOKE_RUN_ID",
+          "FIREMUD_SMOKE_SEED_DEMO_RUNTIME_ENABLED",
+          "FLUENT_ELASTICSEARCH_HOST",
+          "FLUENT_ELASTICSEARCH_PORT",
+          "GRPC_SERVER_CLIENT_AUTH",
+          "GRPC_SERVER_TLS_ENABLED",
+          "OTEL_ENDPOINT",
+          "SERVICE_SCHEMA",
+          "SPRING_FLYWAY_ENABLED",
+          "SPRING_FLYWAY_TABLE",
+          "SPRING_GRPC_SERVER_PORT"
+        ],
+        "envFiles": [
+          "repo:.env"
+        ],
+        "mounts": [
+          [
+            "bind",
+            "run:certificates/workloads/world-management-service",
+            "/app/certs",
+            "ro"
+          ],
+          [
+            "bind",
+            "run:authored-world-source",
+            "/app/run-owned-authored-world-source",
+            "ro"
+          ],
+          [
+            "bind",
+            "run:initial-admission-capability.json",
+            "/app/run-owned-initial-admission-capability.json",
+            "ro"
+          ]
+        ],
+        "renderedImageSelector": "ghcr.io/benhook1013/world-management-service:inventory"
+      }
+    }
+  }
+}

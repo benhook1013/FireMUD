@@ -1,0 +1,166 @@
+import hashlib
+from copy import deepcopy
+import unittest
+
+from kind_application_custody import (
+    FixtureCustodyUnavailable,
+    FixtureInstallationCustody,
+    OwnerImageIdentity,
+    OwnerObservedImage,
+    require_closed_mounts,
+    verify_fixed_pod_incarnations,
+    verify_immutable_projected_inputs,
+)
+
+
+ARTIFACT = b'{"disposableTest":true}\n'
+PIN = "sha256:" + hashlib.sha256(ARTIFACT).hexdigest()
+NS = "run-fixture"
+IMAGE = "example.invalid/fixture@" + PIN
+
+
+class FixtureApplicationCustodyTest(unittest.TestCase):
+    def test_install_seal_current_terminal_cleanup(self):
+        custody = FixtureInstallationCustody("run", PIN)
+        calls = []
+        custody.mutate_installation(lambda: calls.append("install"))
+        custody.seal("operation", ARTIFACT, lambda: calls.append("verify"))
+        custody.require_current()
+        with self.assertRaises(FixtureCustodyUnavailable):
+            custody.mutate_installation(lambda: calls.append("unexpected install"))
+        with self.assertRaises(FixtureCustodyUnavailable):
+            custody.cleanup(lambda: ("operation", PIN, "pending"), lambda: calls.append("unexpected teardown"))
+        with self.assertRaises(FixtureCustodyUnavailable):
+            custody.cleanup(lambda: ("other", PIN, "committed"), lambda: calls.append("unexpected teardown"))
+        custody.cleanup(lambda: ("operation", PIN, "committed"), lambda: calls.append("teardown"))
+        self.assertEqual(calls, ["install", "verify", "verify", "teardown"])
+        with self.assertRaises(FixtureCustodyUnavailable):
+            custody.require_current()
+        with self.assertRaises(FixtureCustodyUnavailable):
+            custody.cleanup(lambda: ("operation", PIN, "committed"), lambda: calls.append("duplicate"))
+
+    def test_currentness_loss_quarantines_but_retains_exact_terminal_cleanup(self):
+        custody = FixtureInstallationCustody("run", PIN)
+        reads = iter([True, False])
+        def prove():
+            if not next(reads):
+                raise FixtureCustodyUnavailable("fixture no longer current")
+        custody.seal("operation", ARTIFACT, prove)
+        with self.assertRaises(FixtureCustodyUnavailable):
+            custody.require_current()
+        with self.assertRaises(FixtureCustodyUnavailable):
+            custody.require_current()
+        custody.cleanup(lambda: ("operation", PIN, "aborted"), lambda: None)
+
+    def test_fixed_pod_members_require_exact_runtime_digest_and_incarnation(self):
+        pod = {
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "fixture", "namespace": NS, "uid": "pod-1"},
+            "spec": {"restartPolicy": "Never", "automountServiceAccountToken": False,
+                     "containers": [{"name": "app", "image": IMAGE}],
+                     "initContainers": [{"name": "init", "image": IMAGE}]},
+            "status": {"phase": "Running",
+                       "containerStatuses": [{"name": "app", "imageID": IMAGE, "containerID": "app-1",
+                                              "restartCount": 0, "state": {"running": {}}}],
+                       "initContainerStatuses": [{"name": "init", "imageID": IMAGE, "containerID": "init-1",
+                                                  "restartCount": 0, "state": {"terminated": {"exitCode": 0}}}]},
+        }
+        expected = {"fixture": {("APPLICATION", "app"): IMAGE, ("INIT", "init"): IMAGE}}
+        self.assertEqual(verify_fixed_pod_incarnations(expected, [pod], NS), {
+            ("fixture", "APPLICATION", "app"): ("pod-1", "app-1"),
+            ("fixture", "INIT", "init"): ("pod-1", "init-1"),
+        })
+        changed = deepcopy(pod)
+        changed["metadata"]["ownerReferences"] = [{"name": "controller"}]
+        with self.assertRaises(FixtureCustodyUnavailable):
+            verify_fixed_pod_incarnations(expected, [changed], NS)
+        changed = deepcopy(pod)
+        changed["status"]["initContainerStatuses"] = []
+        with self.assertRaises(FixtureCustodyUnavailable):
+            verify_fixed_pod_incarnations(expected, [changed], NS)
+        changed = deepcopy(pod)
+        changed["status"]["containerStatuses"][0]["imageID"] = "sha256:" + ("0" * 64)
+        with self.assertRaises(FixtureCustodyUnavailable):
+            verify_fixed_pod_incarnations(expected, [changed], NS)
+
+    def test_observed_import_alias_requires_exact_node_container_and_config(self):
+        config = "sha256:" + ("b" * 64)
+        alias = "example.invalid/imported"
+        pod = {
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "fixture", "namespace": NS, "uid": "pod-1"},
+            "spec": {"restartPolicy": "Never", "automountServiceAccountToken": False,
+                     "nodeName": "kind-node", "containers": [{"name": "app", "image": IMAGE}]},
+            "status": {"phase": "Running",
+                       "containerStatuses": [{"name": "app", "imageID": alias, "containerID": "app-1",
+                                              "restartCount": 0, "state": {"running": {}}}]},
+        }
+        expected = {"fixture": {("APPLICATION", "app"): IMAGE}}
+        with self.assertRaises(FixtureCustodyUnavailable):
+            verify_fixed_pod_incarnations(expected, [pod], NS)
+        key = ("node-uid", "pod-1", "app-1")
+        row = OwnerObservedImage(alias, PIN, config)
+        owner = OwnerImageIdentity("kind-node", "node-uid", {IMAGE: config}, {key: row})
+        self.assertEqual(verify_fixed_pod_incarnations(expected, [pod], NS, owner_images=owner),
+                         {("fixture", "APPLICATION", "app"): ("pod-1", "app-1")})
+        for bad in (
+            OwnerImageIdentity("other", "node-uid", {IMAGE: config}, {key: row}),
+            OwnerImageIdentity("kind-node", "node-uid", {IMAGE: PIN}, {key: row}),
+            OwnerImageIdentity("kind-node", "node-uid", {IMAGE: config},
+                               {("node-uid", "pod-2", "app-1"): row}),
+            OwnerImageIdentity("kind-node", "node-uid", {IMAGE: config},
+                               {("node-uid", "pod-1", "app-2"): row}),
+        ):
+            with self.assertRaises(FixtureCustodyUnavailable):
+                verify_fixed_pod_incarnations(expected, [pod], NS, owner_images=bad)
+        conflicting = deepcopy(pod)
+        conflicting["status"]["containerStatuses"][0]["imageID"] = f"example.invalid/imported@{config}"
+        row = OwnerObservedImage(f"example.invalid/imported@{config}", PIN, config)
+        contradicting_owner = OwnerImageIdentity("kind-node", "node-uid", {IMAGE: config}, {key: row})
+        with self.assertRaises(FixtureCustodyUnavailable):
+            verify_fixed_pod_incarnations(expected, [conflicting], NS, owner_images=contradicting_owner)
+
+    def test_immutable_inputs_must_match_pinned_shape_without_returning_contents(self):
+        item = {
+            "apiVersion": "v1", "kind": "Secret",
+            "metadata": {"name": "fixture", "namespace": NS, "uid": "secret-1"},
+            "immutable": True, "type": "Opaque", "data": {"dummy": "dGVzdA=="},
+        }
+        expected = {("Secret", "fixture"): {"type": "Opaque", "data": {"dummy": "dGVzdA=="}}}
+        self.assertEqual(verify_immutable_projected_inputs(expected, [item], NS),
+                         {("Secret", "fixture"): "secret-1"})
+        with self.assertRaises(FixtureCustodyUnavailable):
+            verify_immutable_projected_inputs(expected, [{**item, "immutable": False}], NS)
+        with self.assertRaises(FixtureCustodyUnavailable):
+            verify_immutable_projected_inputs(expected, [{**item, "data": {}}], NS)
+        with self.assertRaises(FixtureCustodyUnavailable):
+            verify_immutable_projected_inputs(expected, [{**item, "kind": "PersistentVolumeClaim"}], NS)
+
+
+    def test_mount_scope_refuses_writable_unknown_and_token_sources(self):
+        workload = {"spec": {
+            "volumes": [{"name": "credentials", "projected": {
+                "sources": [{"secret": {"name": "fixture"}}],
+            }}],
+            "containers": [{"volumeMounts": [{"name": "credentials", "readOnly": True}]}],
+        }}
+        pinned = {("Secret", "fixture")}
+        require_closed_mounts([workload], pinned)
+        changed = deepcopy(workload)
+        changed["spec"]["containers"][0]["volumeMounts"][0]["readOnly"] = False
+        with self.assertRaises(FixtureCustodyUnavailable):
+            require_closed_mounts([changed], pinned)
+        changed = deepcopy(workload)
+        changed["spec"]["volumes"][0]["projected"]["sources"].append({"serviceAccountToken": {}})
+        with self.assertRaises(FixtureCustodyUnavailable):
+            require_closed_mounts([changed], pinned)
+        changed = deepcopy(workload)
+        changed["spec"]["volumes"] = [{"name": "credentials", "persistentVolumeClaim": {"claimName": "shared"}}]
+        with self.assertRaises(FixtureCustodyUnavailable):
+            require_closed_mounts([changed], pinned)
+        with self.assertRaises(FixtureCustodyUnavailable):
+            require_closed_mounts([workload], set())
+
+
+if __name__ == "__main__":
+    unittest.main()

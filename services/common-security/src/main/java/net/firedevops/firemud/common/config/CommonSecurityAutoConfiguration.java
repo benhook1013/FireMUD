@@ -4,7 +4,10 @@ import io.grpc.stub.AbstractStub;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.SecureRandom;
 import java.util.Arrays;
+import java.util.Base64;
+import java.util.Set;
 import java.util.UUID;
 import net.firedevops.firemud.common.LoggingUtil;
 import net.firedevops.firemud.common.grpc.BlockingGrpcStubCustomizer;
@@ -143,6 +146,13 @@ public class CommonSecurityAutoConfiguration {
             "firemud.auth.jwt-secret-path could not be read: " + secretPath, ex);
       }
     }
+    if (kindReceiverLocalLegacyJwtEnabled(environment)) {
+      // Legacy components still require a key at startup. Keep it out of bound configuration.
+      byte[] key = new byte[48];
+      new SecureRandom().nextBytes(key);
+      logger.info("Generated process-local legacy JWT secret for run-owned Kind receiver");
+      return Base64.getEncoder().encodeToString(key);
+    }
     boolean testProfileActive =
         Arrays.stream(environment.getActiveProfiles())
             .map(String::toLowerCase)
@@ -157,5 +167,19 @@ public class CommonSecurityAutoConfiguration {
     logger.info("Generated random JWT secret for test profile");
     props.setJwtSecret(generated);
     return generated;
+  }
+
+  private boolean kindReceiverLocalLegacyJwtEnabled(Environment environment) {
+    String service = environment.getProperty("spring.application.name", "");
+    String[] activeProfiles = environment.getActiveProfiles();
+    String[] effectiveProfiles =
+        activeProfiles.length == 0 ? environment.getDefaultProfiles() : activeProfiles;
+    return "true".equals(environment.getProperty("FIREMUD_KIND_RECEIVER_LOCAL_LEGACY_JWT"))
+        && "true".equals(
+            environment.getProperty("FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED"))
+        && "dev".equals(environment.getProperty("FIREMUD_GRPC_WORKLOAD_NAMESPACE"))
+        && !environment.getProperty("FIREMUD_JWT_VERIFIER_CONFIG", "").isBlank()
+        && Set.of("account-service", "game-session-service").contains(service)
+        && Set.of("default", "dev", "local-fixture").containsAll(Arrays.asList(effectiveProfiles));
   }
 }
