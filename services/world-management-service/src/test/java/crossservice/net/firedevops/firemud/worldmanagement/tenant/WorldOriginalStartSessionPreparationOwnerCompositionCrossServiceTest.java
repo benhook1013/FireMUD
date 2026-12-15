@@ -1981,7 +1981,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         null);
   }
 
-  // The fresh fixture discovers its retained pending holds; no identity is supplied at startup.
+  // A fresh fixture starts discovery without being given a hold identity.
   private static java.util.Optional<GameSessionCanonicalInitialAdmissionOwnerProof>
       reconcileOnWorldFixtureStartup(
       Database world,
@@ -2883,16 +2883,25 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
 
       assertThat(worldHoldClient.readState(identity, lifecycleRequest).holdStatus().name())
           .isEqualTo("PENDING");
-      var worldTerminal =
-          reconcileOnWorldFixtureStartup(world, associationRepository, pki, factory, gsEndpoints)
-              .orElseThrow(() -> new AssertionError("World startup did not discover the hold"));
-      assertThat(worldTerminal.holdIdentity()).isEqualTo(identity);
+      assertThat(
+              reconcileOnWorldFixtureStartup(
+                  world, associationRepository, pki, factory, gsEndpoints))
+          .isEmpty();
+      assertThat(worldHoldClient.readState(identity, lifecycleRequest).holdStatus().name())
+          .isEqualTo("PENDING");
+      GameSessionCanonicalInitialAdmissionOwnerProof worldTerminal =
+          worldHoldOwner.settleFromAuthenticatedOwnerRead(identity);
+      assertThat(worldTerminal.outcome())
+          .isEqualTo(GameSessionCanonicalInitialAdmissionOwnerProof.Outcome.COMMITTED);
       assertThat(worldTerminal.committedPointerVersion()).isEqualTo(terminal.committedPointerVersion());
       assertThat(worldTerminal.auditEventId()).isEqualTo(terminal.auditEventId());
       assertThat(worldTerminal.proofDigest()).isEqualTo(terminal.proofDigest());
       assertCommittedHoldStored(world.dsl(), identity, worldTerminal);
-      assertThat(reconcileOnWorldFixtureStartup(world, associationRepository, pki, factory, gsEndpoints)).isEmpty();
-      assertCommittedHoldStored(world.dsl(), identity, worldTerminal);
+      assertThat(
+              GameSessionCanonicalInitialAdmissionOwnerProofCodec.canonicalBytes(
+                  worldHoldOwner.settleFromAuthenticatedOwnerRead(identity)))
+          .containsExactly(
+              GameSessionCanonicalInitialAdmissionOwnerProofCodec.canonicalBytes(worldTerminal));
 
       assertAccountAdmissionProtectionSettled(
           issuer.sourceDsl(),
