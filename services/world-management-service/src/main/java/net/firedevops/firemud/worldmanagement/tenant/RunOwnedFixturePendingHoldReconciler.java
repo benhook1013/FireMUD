@@ -17,7 +17,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 public final class RunOwnedFixturePendingHoldReconciler {
   private final Function<UUID, FixturePendingPage> readPage;
   private final Function<HoldIdentity, GameSessionCanonicalInitialAdmissionOwnerProof> settle;
-  private final MeterRegistry meters;
+  private final Consumer<String> countOverdueObservation;
   private UUID after;
 
   public RunOwnedFixturePendingHoldReconciler(
@@ -38,7 +38,16 @@ public final class RunOwnedFixturePendingHoldReconciler {
       MeterRegistry meters) {
     this.readPage = Objects.requireNonNull(readPage);
     this.settle = Objects.requireNonNull(settle);
-    this.meters = meters;
+    this.countOverdueObservation =
+        meters == null
+            ? null
+            : code ->
+                meters
+                    .counter(
+                        "world_initial_admission_bind_overdue_observations_total",
+                        "error_code",
+                        code)
+                    .increment();
   }
 
   @Scheduled(fixedDelay = 5000)
@@ -63,11 +72,8 @@ public final class RunOwnedFixturePendingHoldReconciler {
       } catch (RuntimeException unavailableOrUnconfirmed) {
         // Uncertain observations cannot authorize a write; revisit on the next scan.
       } finally {
-        if (meters != null && page.overdue().contains(hold.holdId())) {
-          meters
-              .counter(
-                  "world_initial_admission_bind_overdue_observations_total", "error_code", code)
-              .increment();
+        if (countOverdueObservation != null && page.overdue().contains(hold.holdId())) {
+          countOverdueObservation.accept(code);
           LoggerFactory.getLogger(RunOwnedFixturePendingHoldReconciler.class)
               .warn(
                   "Initial admission bind hold exceeded its diagnostic age holdId={} tenantId={} gameInstanceId={} errorCode={}",
