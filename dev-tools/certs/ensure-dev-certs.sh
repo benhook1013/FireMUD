@@ -358,8 +358,10 @@ ensure_compose_mtls_certs() {
       || ! compose_validate_transport_leaf "$authority_dir/ca.crt" "$workloads_dir/tcp-proxy-service" \
         bridge-client tcp-proxy-service sslclient sslserver \
       || compose_certificate_matches_private_key "$workloads_dir/gateway/websocket-server.crt" \
-        "$workloads_dir/gateway/bridge-client.key"; then
-      echo "Compose mTLS transport leaves must match their keys, claimed CA, and exact role." >&2
+        "$workloads_dir/gateway/bridge-client.key" \
+      || compose_certificate_matches_private_key "$workloads_dir/gateway/bridge-client.crt" \
+        "$workloads_dir/tcp-proxy-service/bridge-client.key"; then
+      echo "Compose mTLS transport leaves must match their distinct keys, claimed CA, and exact role." >&2
       echo "$identity_recovery" >&2
       return 1
     fi
