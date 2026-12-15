@@ -165,6 +165,10 @@ class PreV1NamedCoordinationAclRenderTest(unittest.TestCase):
             ),
         ):
             raw_uri = services[service]["environment"][variable]
+            self.assertTrue(
+                all(ord(char) >= 0x20 and ord(char) != 0x7F for char in raw_uri),
+                f"{variable} must not contain raw control characters",
+            )
             # urlsplit normalizes case, but both Java clients require exact redis.
             self.assertTrue(raw_uri.startswith("redis://"), f"{variable} must use lowercase redis://")
             self.assertTrue(
