@@ -502,6 +502,50 @@ class GameInstanceServiceImplTest {
   }
 
   @Test
+  void runOwnedInitialLaunchResumesRecordedPreparingEpochWithoutPreparingAgain() {
+    StartSessionRequest request =
+        new StartSessionRequest(
+            1L, 3L, RunOwnedInitialAdmissionLaunchEvidenceTestFixture.operationId(), 42L);
+    var worldState = configureRunOwnedWorld(request);
+    doThrow(new IllegalStateException("lifecycle read temporarily unavailable"))
+        .doAnswer(invocation ->
+            GetWorldInstanceLifecycleResponse.newBuilder()
+                .setWorldInstance(worldState.get())
+                .build())
+        .when(worldManagementClient)
+        .getWorldInstanceLifecycle(1L, 10L);
+
+    assertThrows(
+        IllegalStateException.class,
+        () -> service.startRunOwnedInitialLaunch(request, launchEvidence(request)));
+    assertEquals("STARTING", store.get(10L).getStatus());
+    assertEquals(1L, store.get(10L).getRunOwnedStartPreparingEpoch());
+    assertNull(store.get(10L).getRunOwnedStartActiveEpoch());
+
+    var resumed = service.startRunOwnedInitialLaunch(request, launchEvidence(request));
+
+    assertEquals(10L, resumed.gameInstance().id());
+    assertEquals(2L, resumed.activeLifecycleEpoch());
+    assertEquals("RUNNING", store.get(10L).getStatus());
+    verify(worldManagementClient, times(1))
+        .prepareWorldInstance(
+            anyLong(),
+            anyLong(),
+            anyLong(),
+            anyString(),
+            anyString(),
+            anyLong(),
+            any(),
+            any(),
+            anyString(),
+            anyLong(),
+            anyString(),
+            anyLong(),
+            any());
+    verify(worldManagementClient, times(1)).activatePreparedWorldInstance(1L, 10L, 1L);
+  }
+
+  @Test
   void runOwnedInitialLaunchRetryReconcilesAmbiguousActivationOnTheSameInstance() {
     StartSessionRequest request =
         new StartSessionRequest(
