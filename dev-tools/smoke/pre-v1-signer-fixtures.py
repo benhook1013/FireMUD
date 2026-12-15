@@ -28,6 +28,7 @@ import re
 import secrets
 import stat
 import subprocess
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -498,6 +499,29 @@ def create_output_directory(out, compose_bind_mounts):
     return out
 
 
+def receiver_public_key_pins(account_leaf, validator_leaf):
+    pins = {
+        "account-service": spki_sha256(account_leaf),
+        "game-session-service": spki_sha256(validator_leaf),
+    }
+    if pins["account-service"] == pins["game-session-service"]:
+        raise ValueError("Account and Game Session receiver public keys must differ")
+    return pins
+
+
+def publish_fixture_identity(out, identity):
+    fd, temporary = tempfile.mkstemp(dir=out, prefix=".identity-", suffix=".tmp")
+    temporary = Path(temporary)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(identity, indent=2) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, out / "identity.json")
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output_dir", type=Path)
@@ -530,6 +554,10 @@ def main():
         except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.CalledProcessError):
             parser.exit(1, "Retained pre-v1 signer fixture projections are invalid; start a fresh claimed run.\n")
         return
+    try:
+        receiver_pins = receiver_public_key_pins(args.account_leaf, args.validator_leaf)
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        parser.error("Could not establish distinct Account and Game Session receiver public keys")
     try:
         out = create_output_directory(args.output_dir, args.compose_bind_mounts)
     except (OSError, ValueError) as exc:
@@ -641,12 +669,12 @@ def main():
                 "receiverPods": [{
                     "podUid": new_compose_inventory_uid(),
                     "podIp": receiver_ip,
-                    "leafSpkiSha256": spki_sha256(leaf),
+                    "leafSpkiSha256": receiver_pins[validator_id],
                 }],
             }
-            for validator_id, receiver_ip, leaf in (
-                ("account-service", ACCOUNT_RECEIVER_IP, args.account_leaf),
-                ("game-session-service", args.validator_ip, args.validator_leaf),
+            for validator_id, receiver_ip in (
+                ("account-service", ACCOUNT_RECEIVER_IP),
+                ("game-session-service", args.validator_ip),
             )
         ],
     }
@@ -667,7 +695,7 @@ def main():
         "firemud-account-response-envelope-keyring-v1\n" f"active compose-1 {key()}\n"
     )
 
-    (out / "identity.json").write_text(json.dumps(identity, indent=2) + "\n")
+    publish_fixture_identity(out, identity)
 
 
 if __name__ == "__main__":
