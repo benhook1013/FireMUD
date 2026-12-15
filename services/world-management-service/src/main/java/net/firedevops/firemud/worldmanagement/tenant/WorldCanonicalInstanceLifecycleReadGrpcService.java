@@ -7,6 +7,8 @@ import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleGrpcCodec;
+import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureStartRoomRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureStartRoomResponse;
 import net.firedevops.firemud.worldmanagement.v1.ReadWorldCanonicalInstanceLifecycleRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadWorldCanonicalInstanceLifecycleResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInstanceLifecycleReadServiceGrpc;
@@ -69,6 +71,15 @@ public final class WorldCanonicalInstanceLifecycleReadGrpcService
     WorldCanonicalInstanceLifecycleEvidence evidence;
     try {
       evidence = repository.read(readRequest).orElse(null);
+      if (evidence == null) {
+        var fixture = repository.readRunOwnedFixture(readRequest).orElse(null);
+        if (fixture != null) {
+          responseObserver.onNext(
+              WorldCanonicalInstanceLifecycleGrpcCodec.toFixtureResponse(readRequest, fixture));
+          responseObserver.onCompleted();
+          return;
+        }
+      }
     } catch (
         WorldCanonicalInstanceLifecycleReadRepository.InvalidLifecycleEvidenceException
             inconsistent) {
@@ -122,6 +133,84 @@ public final class WorldCanonicalInstanceLifecycleReadGrpcService
     }
     responseObserver.onNext(response);
     responseObserver.onCompleted();
+  }
+
+  @Override
+  public void readRunOwnedFixtureStartRoom(
+      ReadRunOwnedFixtureStartRoomRequest request,
+      StreamObserver<ReadRunOwnedFixtureStartRoomResponse> observer) {
+    if (!requireAuthenticatedGameSessionPeer(observer)) return;
+    if (TransactionSynchronizationManager.isActualTransactionActive()
+        || TransactionSynchronizationManager.isSynchronizationActive()) {
+      observer.onError(Status.FAILED_PRECONDITION.asRuntimeException());
+      return;
+    }
+    WorldCanonicalInstanceLifecycleEvidence.Request selector;
+    try {
+      if (request == null
+          || !request.hasLifecycle()
+          || !request.getUnknownFields().asMap().isEmpty()) {
+        throw new IllegalArgumentException("A complete fixture lifecycle selector is required");
+      }
+      selector = WorldCanonicalInstanceLifecycleGrpcCodec.fromRequest(request.getLifecycle());
+    } catch (IllegalArgumentException invalid) {
+      observer.onError(Status.INVALID_ARGUMENT.asRuntimeException());
+      return;
+    }
+    if (!trustedNamespace.equals(selector.targetNamespace())) {
+      observer.onError(Status.PERMISSION_DENIED.asRuntimeException());
+      return;
+    }
+    final ReadRunOwnedFixtureStartRoomResponse response;
+    try {
+      var placement = repository.readRunOwnedFixtureStartRoom(selector);
+      if (placement.isEmpty()) {
+        observer.onError(Status.NOT_FOUND.asRuntimeException());
+        return;
+      }
+      var startRoom = placement.orElseThrow();
+      response =
+          ReadRunOwnedFixtureStartRoomResponse.newBuilder()
+              .setLifecycle(
+                  WorldCanonicalInstanceLifecycleGrpcCodec.toFixtureResponse(
+                      selector, startRoom.lifecycle()))
+              .setRoomInstanceKey(startRoom.roomKey())
+              .build();
+    } catch (
+        WorldCanonicalInstanceLifecycleReadRepository.InvalidLifecycleEvidenceException
+            invalidEvidence) {
+      observer.onError(
+          Status.FAILED_PRECONDITION
+              .withDescription("The run-owned fixture start room evidence is inconsistent")
+              .asRuntimeException());
+      return;
+    } catch (CannotCreateTransactionException unavailable) {
+      observer.onError(
+          Status.UNAVAILABLE
+              .withDescription("Run-owned fixture start-room storage is temporarily unavailable")
+              .asRuntimeException());
+      return;
+    } catch (TooManyRowsException inconsistent) {
+      observer.onError(
+          Status.FAILED_PRECONDITION
+              .withDescription("The run-owned fixture start room evidence is inconsistent")
+              .asRuntimeException());
+      return;
+    } catch (DataAccessException | org.springframework.dao.DataAccessException storageFailure) {
+      observer.onError(
+          Status.fromCode(WorldPreparationStorageFailureStatus.from(storageFailure))
+              .withDescription("Run-owned fixture start-room storage operation failed")
+              .asRuntimeException());
+      return;
+    } catch (RuntimeException failure) {
+      observer.onError(
+          Status.INTERNAL
+              .withDescription("Run-owned fixture start-room read failed")
+              .asRuntimeException());
+      return;
+    }
+    observer.onNext(response);
+    observer.onCompleted();
   }
 
   private boolean requireAuthenticatedGameSessionPeer(StreamObserver<?> responseObserver) {

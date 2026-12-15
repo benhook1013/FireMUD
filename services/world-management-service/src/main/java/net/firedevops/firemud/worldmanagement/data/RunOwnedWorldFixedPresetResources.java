@@ -86,6 +86,13 @@ public final class RunOwnedWorldFixedPresetResources {
   }
 
   /**
+   * Returns the fixed preset's starter ROOM template identity, never a runtime or legacy row id.
+   */
+  public static UUID starterRoomTemplateId() {
+    return STARTER_ROOM.templateId();
+  }
+
+  /**
    * Builds a complete authorization plan before any World resource write is permitted.
    *
    * <p>The inputs must be the typed results of World source intake, World Version association, and
@@ -464,6 +471,64 @@ public final class RunOwnedWorldFixedPresetResources {
         requireResult(row, plan, worldInstanceId, privateGameInstanceKey);
     requireOriginalPreparingRow(dsl, plan, worldInstanceId, privateGameInstanceKey);
     return result;
+  }
+
+  /**
+   * Checks historical preparation on an exact ACTIVE replay. This does not requalify the original
+   * PREPARING allocation, run materialization, or grant lifecycle authority.
+   */
+  public static boolean hasExactActivePreparationReplay(
+      DSLContext dsl, FixedPresetPlan plan, long worldInstanceId, long privateGameInstanceKey) {
+    if (!TransactionSynchronizationManager.isActualTransactionActive()) {
+      throw new IllegalStateException(
+          "Active fixture preparation replay requires a World owner transaction");
+    }
+    Record row =
+        dsl.fetchOne(
+            """
+            SELECT w.status,
+                w.canonical_authority_kind = 'RUN_OWNED_FIXTURE'
+                AND w.run_owned_fixture_preparing_lifecycle_epoch = 1
+                AND w.lifecycle_epoch = 2 AND w.row_version = 1
+                AND w.canonical_game_instance_id = ?
+                AND w.run_owned_fixture_binding_sha256 = ?
+                AND w.tenant_id = ? AND w.version_id = ? AND w.game_instance_id = ?
+                AND EXISTS (
+                  SELECT 1 FROM world_run_owned_fixture_activation a
+                  WHERE a.world_instance_id = w.id
+                    AND a.canonical_game_instance_id = w.canonical_game_instance_id
+                    AND a.fixture_binding_sha256 = w.run_owned_fixture_binding_sha256
+                    AND a.expected_lifecycle_epoch = 1 AND a.expected_row_version = 0
+                    AND a.result_lifecycle_epoch = w.lifecycle_epoch
+                    AND a.result_row_version = w.row_version)
+                AND EXISTS (
+                  SELECT 1 FROM world_canonical_instance_preparation p
+                  WHERE p.world_instance_id = w.id
+                    AND p.canonical_game_instance_id = w.canonical_game_instance_id
+                    AND p.private_game_instance_key = w.game_instance_id
+                    AND p.capture_id IS NULL AND p.fixed_preset_id = 'firemud-demo-topology-v1'
+                    AND p.fixed_preset_content_digest = ? AND p.fixed_preset_binding_digest = ?
+                    AND p.input_digest = p.fixed_preset_binding_digest AND p.input_json = ?
+                    AND p.graph_bytes = convert_to(p.input_json, 'UTF8')
+                    AND p.graph_sha256 = encode(sha256(p.graph_bytes), 'hex')
+                ) AS exact_replay
+            FROM world_instance w WHERE w.id = ? FOR UPDATE OF w
+            """,
+            plan.gameSessionGameInstanceUuid(),
+            plan.lifecycleBindingDigest().substring("sha256:".length()),
+            plan.worldLocalTenantKey(),
+            plan.worldLocalVersionKey(),
+            privateGameInstanceKey,
+            plan.expectedContentDigest(),
+            plan.presetSealDigest(),
+            plan.planJson(),
+            worldInstanceId);
+    if (row == null || !"ACTIVE".equals(row.get("status", String.class))) return false;
+    if (!Boolean.TRUE.equals(row.get("exact_replay", Boolean.class))) {
+      throw new IllegalStateException(
+          "RUN_OWNED_WORLD_FIXED_PRESET_ACTIVE_REPLAY_MISMATCH: retained preparation and activation evidence differs");
+    }
+    return true;
   }
 
   /** Reconstructs the expected plan from the independently reloaded association on every replay. */
