@@ -498,8 +498,8 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
     var origin = held.getStackTrace();
     String repository = CanonicalGameplayRegionOwnerTransferRepository.class.getName();
     if (held
-        instanceof CanonicalGameplayRegionOwnerTransferRepository
-            .VerificationObservationExpiredException) {
+        instanceof
+        CanonicalGameplayRegionOwnerTransferRepository.VerificationObservationExpiredException) {
       return Arrays.stream(origin)
           .anyMatch(frame ->
               frame.getClassName().equals(repository)
