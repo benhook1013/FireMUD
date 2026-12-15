@@ -67,6 +67,8 @@ public final class RunOwnedFixturePendingHoldReconciler {
       } catch (StatusRuntimeException ownerReadFailure) {
         if (ownerReadFailure.getStatus().getCode() == Status.Code.UNAVAILABLE) {
           code = "GS_OWNER_READ_UNAVAILABLE";
+        } else if (ownerReadFailure.getStatus().getCode() == Status.Code.DEADLINE_EXCEEDED) {
+          code = "GS_OWNER_READ_FAILED";
         }
         // Any unconfirmed owner read leaves the durable hold pending.
       } catch (RuntimeException unavailableOrUnconfirmed) {

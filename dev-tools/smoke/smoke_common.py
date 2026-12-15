@@ -592,7 +592,10 @@ def wait_for_incremental_response(
                     and line.split(maxsplit=2)[:2] == substring.split()
                     for line in response.splitlines(keepends=True)
                 )
-                if substring == "ERROR ADMISSION_UNAVAILABLE"
+                if (
+                    substring == "ERROR ADMISSION_UNAVAILABLE"
+                    or (chunks_are_messages and substring == "OK LOGIN")
+                )
                 else substring in response
                 for substring in expected_substrings
             ):

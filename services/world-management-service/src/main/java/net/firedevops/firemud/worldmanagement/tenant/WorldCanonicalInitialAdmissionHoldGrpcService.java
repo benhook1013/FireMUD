@@ -37,7 +37,7 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
 
   private final WorldCanonicalInitialAdmissionHoldOwner owner;
   private final String trustedNamespace;
-  private final Predicate<UUID> retainsAcquirableAssociation;
+  private final Predicate<UUID> retainsEligibleAssociation;
 
   public WorldCanonicalInitialAdmissionHoldGrpcService(
       WorldCanonicalInitialAdmissionHoldOwner owner,
@@ -63,8 +63,8 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
   private WorldCanonicalInitialAdmissionHoldGrpcService(
       WorldCanonicalInitialAdmissionHoldOwner owner,
       String trustedNamespace,
-      Predicate<UUID> retainsAcquirableAssociation) {
-    this.retainsAcquirableAssociation = retainsAcquirableAssociation;
+      Predicate<UUID> retainsEligibleAssociation) {
+    this.retainsEligibleAssociation = retainsEligibleAssociation;
     this.owner = Objects.requireNonNull(owner, "owner");
     if (!GrpcPeerIdentity.isValidNamespace(trustedNamespace)) {
       throw new IllegalArgumentException("World workload namespace is invalid");
@@ -96,7 +96,7 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
     }
 
     try {
-      requireAcquirableAssociation(holdRequest);
+      requireEligibleAssociation(holdRequest);
       HoldIdentity identity = owner.acquire(holdRequest, lifecycleRequest);
       responseObserver.onNext(
           AcquireCanonicalInitialAdmissionHoldResponse.newBuilder()
@@ -168,6 +168,7 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
     }
 
     try {
+      requireEligibleAssociation(holdRequest);
       HoldIdentity identity = owner.readIdentity(holdRequest).orElse(null);
       if (identity == null) {
         fail(
@@ -249,6 +250,7 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
     }
 
     try {
+      requireEligibleAssociation(identity.request());
       WorldCanonicalInitialAdmissionHoldState state =
           owner.readState(identity, lifecycleRequest).orElse(null);
       if (state == null) {
@@ -295,10 +297,10 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
     }
   }
 
-  private void requireAcquirableAssociation(Request request) {
+  private void requireEligibleAssociation(Request request) {
     // Classification comes from the immutable World-owned association, not
     // the caller. The owner still validates all binding and lifecycle evidence.
-    if (!retainsAcquirableAssociation.test(request.canonicalGameInstanceId())) {
+    if (!retainsEligibleAssociation.test(request.canonicalGameInstanceId())) {
       throw new WorldCanonicalInstanceAssociationRepository.InvalidAssociationEvidenceException(
           "An eligible canonical World association is not retained");
     }
