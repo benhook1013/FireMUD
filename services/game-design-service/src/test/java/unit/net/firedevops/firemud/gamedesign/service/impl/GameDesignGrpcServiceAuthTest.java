@@ -302,6 +302,55 @@ class GameDesignGrpcServiceAuthTest {
           scopedCall, errorCode, "world-management-service", WORKLOAD_NAMESPACE, Identity.PEER);
     }
     verifyNoInteractions(bindingService, verifier);
+    if (verifierConfigured) {
+      var descriptor =
+          Mockito.mock(
+              net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence.class);
+      var release =
+          Mockito.mock(
+              net.firedevops.firemud.common.gamedesign.AuthoredWorldReleaseAttestationEvidence
+                  .class);
+      var binding =
+          Mockito.mock(net.firedevops.firemud.gamedesign.dto.CompleteLaunchBindingDto.class);
+      Mockito.when(descriptor.launchDescriptorId()).thenReturn("descriptor");
+      Mockito.when(release.evidenceDigest()).thenReturn("release-digest");
+      Mockito.when(binding.descriptor()).thenReturn(descriptor);
+      Mockito.when(binding.releaseAttestation()).thenReturn(release);
+      Mockito.when(
+              bindingService.getCompleteLaunchBinding(
+                  Mockito.any(),
+                  Mockito.any(),
+                  Mockito.anyString(),
+                  Mockito.anyString(),
+                  Mockito.anyString(),
+                  Mockito.anyString()))
+          .thenReturn(binding);
+      Mockito.doNothing()
+          .doThrow(io.grpc.Status.UNAVAILABLE.asRuntimeException())
+          .when(verifier)
+          .verify(request);
+
+      var failure = new AtomicReference<Throwable>();
+      var observer = Mockito.mock(StreamObserver.class);
+      Mockito.doAnswer(
+              call -> {
+                failure.set(call.getArgument(0));
+                return null;
+              })
+          .when(observer)
+          .onError(Mockito.any());
+      var world =
+          GrpcPeerIdentity.parseUri(
+                  "spiffe://firemud/ns/" + WORKLOAD_NAMESPACE + "/sa/world-management-service")
+              .orElseThrow();
+      Context.current()
+          .withValue(GrpcPeerIdentity.CONTEXT_KEY, world)
+          .run(() -> service.getCompleteLaunchBinding(request, observer));
+      Mockito.verify(verifier, Mockito.times(2)).verify(request);
+      Mockito.verify(observer, Mockito.never()).onNext(Mockito.any());
+      assertEquals(
+          io.grpc.Status.Code.UNAVAILABLE, io.grpc.Status.fromThrowable(failure.get()).getCode());
+    }
   }
 
   private GameDesignGrpcService newService(
