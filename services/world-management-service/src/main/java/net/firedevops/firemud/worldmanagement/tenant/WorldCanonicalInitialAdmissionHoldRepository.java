@@ -490,22 +490,12 @@ public final class WorldCanonicalInitialAdmissionHoldRepository {
   private WorldRunOwnedFixtureLifecycleEvidence fixtureLifecycle(
       WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest,
       WorldCanonicalInstanceAssociation association) {
-    Record row =
-        dsl.fetchOne(
-            "SELECT status,lifecycle_epoch,row_version FROM world_instance WHERE id=?",
-            association.worldInstanceId());
-    if (row == null) {
+    var evidence = lifecycleRepository.readFixtureLifecycleEvidence(lifecycleRequest, association);
+    if (evidence == null) {
       throw new InvalidHoldEvidenceException(
           "Canonical World fixture lifecycle row is unavailable");
     }
-    var fixture = association.runOwnedFixture();
-    return new WorldRunOwnedFixtureLifecycleEvidence(
-        lifecycleRequest,
-        fixture.fixtureProvenanceDigest(),
-        fixture.preparationInputDigest(),
-        required(row, "status", String.class),
-        required(row, "lifecycle_epoch", Long.class),
-        required(row, "row_version", Long.class));
+    return evidence;
   }
 
   /**

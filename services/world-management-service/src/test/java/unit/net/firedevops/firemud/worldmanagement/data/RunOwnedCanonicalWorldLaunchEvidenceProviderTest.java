@@ -395,7 +395,14 @@ class RunOwnedCanonicalWorldLaunchEvidenceProviderTest {
               factory);
 
       try (PeerContext ignored = fixture.attachGameSessionPeer()) {
-        assertThatThrownBy(provider::requireAuthenticatedEvidence).isSameAs(failure);
+        assertThatThrownBy(provider::requireAuthenticatedEvidence)
+            .isInstanceOfSatisfying(
+                RunOwnedCanonicalWorldLaunchEvidenceProvider.RetryableFixtureOwnerReadException
+                    .class,
+                unavailable -> {
+                  assertThat(unavailable.code()).isEqualTo(code);
+                  assertThat(unavailable.getCause()).isNull();
+                });
       }
 
       verify(gameDesignClient).getLaunchDescriptor(any());
@@ -424,7 +431,14 @@ class RunOwnedCanonicalWorldLaunchEvidenceProviderTest {
               factory);
 
       try (PeerContext ignored = fixture.attachGameSessionPeer()) {
-        assertThatThrownBy(provider::requireAuthenticatedEvidence).isSameAs(failure);
+        assertThatThrownBy(provider::requireAuthenticatedEvidence)
+            .isInstanceOfSatisfying(
+                RunOwnedCanonicalWorldLaunchEvidenceProvider.RetryableFixtureOwnerReadException
+                    .class,
+                unavailable -> {
+                  assertThat(unavailable.code()).isEqualTo(code);
+                  assertThat(unavailable.getCause()).isNull();
+                });
       } finally {
         provider.closeGameSessionFixtureClient();
       }

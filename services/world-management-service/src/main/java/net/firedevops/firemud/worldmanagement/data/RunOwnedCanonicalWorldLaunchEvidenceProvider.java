@@ -232,13 +232,27 @@ public final class RunOwnedCanonicalWorldLaunchEvidenceProvider {
           throw invalid;
         }
         if (isRetryableOwnerReadFailure(stage, exception)) {
-          throw exception;
+          throw new RetryableFixtureOwnerReadException(
+              ((StatusRuntimeException) exception).getStatus().getCode());
         }
         throw invalidEvidence();
       }
     } catch (RuntimeException exception) {
       logger.warn("Run-owned World launch evidence verification rejected; stage={}", stage);
       throw exception;
+    }
+  }
+
+  public static final class RetryableFixtureOwnerReadException extends RuntimeException {
+    private final Status.Code code;
+
+    private RetryableFixtureOwnerReadException(Status.Code code) {
+      super("World fixture owner read temporarily unavailable");
+      this.code = code;
+    }
+
+    public Status.Code code() {
+      return code;
     }
   }
 
