@@ -4,6 +4,7 @@ import io.lettuce.core.RedisCredentials;
 import io.lettuce.core.RedisCredentialsProvider;
 import io.lettuce.core.RedisURI;
 import java.net.URI;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Optional;
@@ -14,6 +15,7 @@ import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCoordinati
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginRedisBinding;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginRedisBinding.AcknowledgementPolicy;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginRedisBinding.Profile;
+import net.firedevops.firemud.gamesession.service.KindInitialGameplayLoginCoordinationQualification;
 import net.firedevops.firemud.gamesession.service.LettuceInitialGameplayLoginConnectionProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -142,6 +144,31 @@ public class InitialGameplayLoginProtectedSourcesConfiguration {
     } finally {
       if (password != null) Arrays.fill(password, '\0');
     }
+  }
+
+  @Bean
+  @org.springframework.context.annotation.Profile("installed-play-kind & !prod & !production")
+  @ConditionalOnProperty(
+      name = {
+        "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED",
+        "FIREMUD_SMOKE_COORDINATION_OWNER_HOLD_ENABLED"
+      },
+      havingValue = "true")
+  @ConditionalOnProperty(
+      name = PreV1GateWaivers.PROPERTY,
+      havingValue = "false",
+      matchIfMissing = true)
+  InitialGameplayLoginCoordinationQualification installedInitialGameplayLoginQualification(
+      InitialGameplayLoginRedisBinding binding,
+      @Value("${firemud.grpc.workload-namespace:}") String namespace,
+      @Value("${FIREMUD_SMOKE_RUN_ID:}") String runId,
+      @Value("${FIREMUD_SMOKE_COORDINATION_OWNER_HOLD_SOCKET:}") String socket) {
+    if (!"dev".equals(namespace)
+        || binding.acknowledgementPolicy().profile() != Profile.REPLICATED) {
+      throw unavailable();
+    }
+    return new KindInitialGameplayLoginCoordinationQualification(
+        Path.of(socket), runId, binding.protectedBindingId());
   }
 
   /**
