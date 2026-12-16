@@ -1,4 +1,4 @@
-"""Render the fixed protected Coordination listener from run-owner inputs."""
+"""Render the fixed protected Coordination primary and replica from run-owner inputs."""
 
 import re
 import subprocess
@@ -12,7 +12,11 @@ from uuid import UUID
 REDIS_IMAGE = "redis:8.12.0@sha256:56a1737794e36c3ebe8a4544a8ab421af3ab1a6488fb2238aec228c404933fed"
 REDIS_ROOT = Path("/etc/firemud/coordination-redis")
 TRUSTSTORE = Path("/etc/firemud/coordination-trust/redis-ca.p12")
-ENDPOINT = "redis-coord:6379"
+PRIMARY_HOST = "redis-coord"
+REPLICA_HOST = "redis-coord-replica"
+REDIS_PORT = 6379
+ENDPOINT = f"{PRIMARY_HOST}:{REDIS_PORT}"
+REPLICA_PRINCIPAL = "coord_replica"
 BASE_CONFIG_SHA256 = "1a49d22e5a1e7572e5a06f14c9c73975fe7f1dce258ddaf8a6117ae201c9d9f0"
 
 ACCOUNT_PREFIX = "FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_COORDINATION_"
@@ -34,7 +38,7 @@ _COMMANDS = (
     "+hello", "+ping", "+client|setinfo", "+acl|whoami", "+script|load",
     "+evalsha", "+get", "+set", "+pexpiretime", "+pttl", "+type", "+waitaof",
 )
-_FILES = ("redis.conf", "ca.crt", "tls.crt", "tls.key")
+_FILES = ("redis.conf", "ca.crt", "tls.crt", "tls.key", "replica.crt", "replica.key")
 _SHA256 = re.compile(r"[a-f0-9]{64}\Z")
 _IDENTITY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}\Z")
 _PEM_CERT = re.compile(rb"-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\r?\n?")
@@ -59,14 +63,24 @@ class PinnedInputs:
 
 
 @dataclass(frozen=True)
+class ReplicaInput:
+    scope: RunScope
+    primary_endpoint: str
+    replica_host: str
+    password: str = field(repr=False)
+
+
+@dataclass(frozen=True)
 class CoordinationTransport:
     image: str
     command: tuple[str, ...]
     ca_sha256: str
     server_cert_sha256: str
+    replica_cert_sha256: str
     truststore: Path
     # ACL hashes, Redis server key, and client URIs are private installer inputs.
     redis_files: dict[str, bytes] = field(repr=False)
+    replica_files: dict[str, bytes] = field(repr=False)
     client_env: dict[str, dict[str, str]] = field(repr=False)
 
 
@@ -123,28 +137,32 @@ def _openssl(directory, *arguments):
 
 
 def _verify_tls(files):
-    if any(not _PEM_CERT.fullmatch(files[name]) for name in ("ca.crt", "tls.crt")):
-        raise ValueError("Coordination requires one PEM trust root and one PEM server certificate")
-    if files["ca.crt"] == files["tls.crt"]:
-        raise ValueError("Coordination trust root and server certificate must be distinct")
+    identities = (("tls", PRIMARY_HOST), ("replica", REPLICA_HOST))
+    certificates = [files[name] for name in ("ca.crt", "tls.crt", "replica.crt")]
+    if any(not _PEM_CERT.fullmatch(data) for data in certificates) or len(set(certificates)) != 3:
+        raise ValueError("Coordination requires distinct PEM root, primary and replica certificates")
     with TemporaryDirectory(prefix="firemud-coordination-cert-") as directory:
         # Verify the exact captured bytes even if an installation input path changes later.
-        for name in ("ca.crt", "tls.crt", "tls.key"):
+        for name in ("ca.crt", "tls.crt", "tls.key", "replica.crt", "replica.key"):
             (Path(directory) / name).write_bytes(files[name])
         verify = ("verify", "-x509_strict", "-check_ss_sig", "-CAfile", "ca.crt",
                   "-no-CApath", "-no-CAstore")
         _openssl(directory, *verify, "ca.crt")
-        _openssl(directory, *verify, "-purpose", "sslserver", "-verify_hostname", "redis-coord", "tls.crt")
-        san = _openssl(directory, "x509", "-in", "tls.crt", "-noout", "-ext", "subjectAltName")
-        if not san or san.splitlines()[-1].strip() != b"DNS:redis-coord":
-            raise ValueError("Coordination server certificate must contain only DNS SAN redis-coord")
         constraints = _openssl(directory, "x509", "-in", "ca.crt", "-noout", "-ext", "basicConstraints")
         if not constraints or re.fullmatch(rb"CA:TRUE(?:, pathlen:\d+)?", constraints.splitlines()[-1].strip()) is None:
             raise ValueError("Coordination trust input must be a dedicated CA")
-        cert_key = _openssl(directory, "x509", "-in", "tls.crt", "-noout", "-pubkey")
-        private_key = _openssl(directory, "pkey", "-in", "tls.key", "-passin", "pass:", "-pubout")
-        if cert_key != private_key:
-            raise ValueError("Coordination server certificate and private key differ")
+        public_keys = set()
+        for stem, host in identities:
+            cert = f"{stem}.crt"
+            _openssl(directory, *verify, "-purpose", "sslserver", "-verify_hostname", host, cert)
+            san = _openssl(directory, "x509", "-in", cert, "-noout", "-ext", "subjectAltName")
+            if not san or san.splitlines()[-1].strip() != f"DNS:{host}".encode("ascii"):
+                raise ValueError("Coordination certificate must contain only its exact node DNS SAN")
+            cert_key = _openssl(directory, "x509", "-in", cert, "-noout", "-pubkey")
+            private_key = _openssl(directory, "pkey", "-in", f"{stem}.key", "-passin", "pass:", "-pubout")
+            if cert_key != private_key or cert_key in public_keys:
+                raise ValueError("Coordination certificate requires its own matching private key")
+            public_keys.add(cert_key)
 
 
 def _password(uri, principal):
@@ -164,7 +182,7 @@ def _password(uri, principal):
     return secret.encode()
 
 
-def render(scope: RunScope, pins: PinnedInputs, *, client_uris: dict[str, str],
+def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client_uris: dict[str, str],
            command_timeout_ms: int, acknowledgement_timeout_ms: int) -> CoordinationTransport:
     """Return private install inputs. The caller retains deployment and evidence custody."""
     files = _inputs(scope, pins)
@@ -179,6 +197,16 @@ def render(scope: RunScope, pins: PinnedInputs, *, client_uris: dict[str, str],
     credentials = {principal: _password(uri, principal) for principal, uri in client_uris.items()}
     if len(set(credentials.values())) != len(_CLIENTS):
         raise ValueError("Coordination clients must have distinct credentials")
+    if (
+        not isinstance(replica, ReplicaInput)
+        or replica.scope != scope
+        or replica.primary_endpoint != ENDPOINT
+        or replica.replica_host != REPLICA_HOST
+        or not isinstance(replica.password, str)
+        or not _SHA256.fullmatch(replica.password)
+        or replica.password.encode("ascii") in credentials.values()
+    ):
+        raise ValueError("Exact Coordination replica topology and independent credential required")
     _verify_tls(files)
 
     acl = ["user default reset off"]
@@ -198,17 +226,31 @@ def render(scope: RunScope, pins: PinnedInputs, *, client_uris: dict[str, str],
         f"{GAME_SESSION_PREFIX}PROTECTED_BINDING_ID": scope.protected_binding_id,
         f"{GAME_SESSION_PREFIX}PROFILE": "REPLICATED",
     })
-    files["users.acl"] = ("\n".join(acl) + "\n").encode()
-    files["redis.conf"] = files["redis.conf"].replace(b"appendfsync everysec\n", b"appendfsync always\n") + (
-        f"port 0\ntls-port 6379\n"
+    replica_credential = sha256(replica.password.encode("ascii")).hexdigest()
+    acl.append(f"user {REPLICA_PRINCIPAL} reset on #{replica_credential} resetchannels +ping +replconf +psync")
+    common_config = files["redis.conf"].replace(b"appendfsync everysec\n", b"appendfsync always\n") + (
+        f"port 0\ntls-port {REDIS_PORT}\n"
         f"tls-cert-file {REDIS_ROOT / 'tls.crt'}\ntls-key-file {REDIS_ROOT / 'tls.key'}\n"
         f"tls-ca-cert-file {REDIS_ROOT / 'ca.crt'}\ntls-auth-clients no\ntls-replication yes\n"
         f"tls-protocols \"TLSv1.2 TLSv1.3\"\naclfile {REDIS_ROOT / 'users.acl'}\n"
     ).encode()
+    replica_config = common_config + (
+        f"bind 127.0.0.1\nreplicaof {PRIMARY_HOST} {REDIS_PORT}\nreplica-read-only yes\n"
+        f"tls-expected-peer-name {PRIMARY_HOST}\nmasteruser {REPLICA_PRINCIPAL}\n"
+        f"masterauth {replica.password}\n"
+    ).encode("ascii")
+    primary_files = {
+        "ca.crt": files["ca.crt"], "tls.crt": files["tls.crt"], "tls.key": files["tls.key"],
+        "redis.conf": common_config, "users.acl": ("\n".join(acl) + "\n").encode(),
+    }
+    replica_files = {
+        "ca.crt": files["ca.crt"], "tls.crt": files["replica.crt"], "tls.key": files["replica.key"],
+        "redis.conf": replica_config, "users.acl": b"user default reset off\n",
+    }
     # Lettuce verifies the peer via JSSE. Each Pod must mount a JVM truststore at TRUSTSTORE
     # containing this CA and select it with javax.net.ssl.trustStore and its type/password.
-    # Account needs a real AOF replica; these two application ACLs cannot authenticate replication.
     return CoordinationTransport(
         REDIS_IMAGE, ("redis-server", str(REDIS_ROOT / "redis.conf")), pins.sha256_by_name["ca.crt"],
-        pins.sha256_by_name["tls.crt"], TRUSTSTORE, files, env,
+        pins.sha256_by_name["tls.crt"], pins.sha256_by_name["replica.crt"], TRUSTSTORE,
+        primary_files, replica_files, env,
     )

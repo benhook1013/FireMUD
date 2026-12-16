@@ -10,9 +10,13 @@ from uuid import UUID
 
 from kind_coordination_tls import (
     ACCOUNT_PREFIX,
+    ENDPOINT,
     GAME_SESSION_PREFIX,
     REDIS_ROOT,
+    REPLICA_HOST,
+    REPLICA_PRINCIPAL,
     PinnedInputs,
+    ReplicaInput,
     RunScope,
     render,
 )
@@ -28,6 +32,7 @@ URIS = {
     "account_coord_app": "rediss://account_coord_app:fixture%40account@redis-coord:6379/0",
     "gamesession_coord_app": "rediss://gamesession_coord_app:fixture%25session@redis-coord:6379/0",
 }
+REPLICA = ReplicaInput(SCOPE, ENDPOINT, REPLICA_HOST, "12bc" * 16)
 
 
 def openssl(directory, *arguments):
@@ -70,6 +75,7 @@ class CoordinationTransportTest(unittest.TestCase):
         create_ca(directory, "ca")
         create_ca(directory, "wrong")
         issue_leaf(directory, "tls", "DNS:redis-coord")
+        issue_leaf(directory, "replica", "DNS:redis-coord-replica")
         issue_leaf(directory, "wrong-host", "DNS:redis-cache")
         issue_leaf(directory, "wide-host", "DNS:redis-coord,DNS:redis-cache")
         issue_leaf(directory, "cn-only")
@@ -81,17 +87,17 @@ class CoordinationTransportTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
         (self.root / "redis.conf").write_bytes((REPO / "config/redis/redis.conf").read_bytes())
-        for name in ("ca.crt", "tls.crt", "tls.key"):
+        for name in ("ca.crt", "tls.crt", "tls.key", "replica.crt", "replica.key"):
             (self.root / name).write_bytes(self.certificates[name])
 
     def pins(self):
-        names = ("redis.conf", "ca.crt", "tls.crt", "tls.key")
+        names = ("redis.conf", "ca.crt", "tls.crt", "tls.key", "replica.crt", "replica.key")
         return PinnedInputs(SCOPE, self.root, {
             name: sha256((self.root / name).read_bytes()).hexdigest() for name in names
         })
 
-    def render(self, *, scope=SCOPE, pins=None, uris=URIS, command_timeout=2000, ack_timeout=1500):
-        return render(scope, pins or self.pins(), client_uris=uris,
+    def render(self, *, scope=SCOPE, pins=None, replica=REPLICA, uris=URIS, command_timeout=2000, ack_timeout=1500):
+        return render(scope, pins or self.pins(), replica=replica, client_uris=uris,
                       command_timeout_ms=command_timeout, acknowledgement_timeout_ms=ack_timeout)
 
     def test_fixed_tls_aof_acl_and_replicated_protected_client_wiring(self):
@@ -105,16 +111,18 @@ class CoordinationTransportTest(unittest.TestCase):
             self.assertIn(line, config)
         acl = transport.redis_files["users.acl"].decode().splitlines()
         self.assertEqual("user default reset off", acl[0])
-        self.assertEqual(3, len(acl))
+        self.assertEqual(4, len(acl))
         self.assertIn("~session:auth:generation:membership:*", acl[1])
         self.assertIn("~session:game:initial-context:v1:*", acl[2])
         self.assertNotIn("~session:game:", acl[1])
         self.assertNotIn("~session:auth:", acl[2])
-        for line, password in zip(acl[1:], (b"fixture@account", b"fixture%session"), strict=True):
+        for line, password in zip(acl[1:3], (b"fixture@account", b"fixture%session"), strict=True):
             self.assertIn("#" + sha256(password).hexdigest(), line)
             self.assertIn("+waitaof", line)
             self.assertNotIn("+@", line)
             self.assertNotIn(password.decode(), line)
+            for command in ("+replconf", "+psync"):
+                self.assertNotIn(command, line)
         self.assertEqual(URIS["account_coord_app"], transport.client_env["account-service"][ACCOUNT_PREFIX + "URI"])
         self.assertEqual("1", transport.client_env["account-service"][ACCOUNT_PREFIX + "REQUIRED_REPLICA_AOF_COUNT"])
         game_session = transport.client_env["game-session-service"]
@@ -125,6 +133,47 @@ class CoordinationTransportTest(unittest.TestCase):
         self.assertEqual(sha256(transport.redis_files["ca.crt"]).hexdigest(), transport.ca_sha256)
         self.assertNotIn("fixture%40account", repr(transport))
         self.assertNotIn("PRIVATE KEY", repr(transport))
+
+    def test_replica_receives_only_its_own_private_files_and_restricted_upstream_identity(self):
+        transport = self.render()
+        primary_acl = transport.redis_files["users.acl"].decode().splitlines()
+        replica_acl = primary_acl[-1].split()
+        replica_digest = sha256(REPLICA.password.encode("ascii")).hexdigest()
+        self.assertEqual(
+            ["user", REPLICA_PRINCIPAL, "reset", "on", "#" + replica_digest,
+             "resetchannels", "+ping", "+replconf", "+psync"],
+            replica_acl,
+        )
+        self.assertNotIn(REPLICA.password.encode(), b"".join(transport.redis_files.values()))
+        self.assertNotIn(REPLICA.password, repr(transport))
+        self.assertNotIn(REPLICA.password, repr(REPLICA))
+        self.assertEqual(b"user default reset off\n", transport.replica_files["users.acl"])
+        self.assertEqual(self.certificates["replica.key"], transport.replica_files["tls.key"])
+        self.assertEqual(self.certificates["tls.key"], transport.redis_files["tls.key"])
+        replica_config = transport.replica_files["redis.conf"].decode().splitlines()
+        for line in ("bind 127.0.0.1", "port 0", "tls-port 6379", "tls-replication yes",
+                     "replicaof redis-coord 6379", "tls-expected-peer-name redis-coord",
+                     "replica-read-only yes", "appendonly yes", "appendfsync always",
+                     f"masteruser {REPLICA_PRINCIPAL}", f"masterauth {REPLICA.password}"):
+            self.assertIn(line, replica_config)
+
+    def test_rejects_wrong_replica_scope_endpoint_identity_and_shared_password(self):
+        for override in (None, replace(REPLICA, scope=replace(SCOPE, run_id="wrong-run")),
+                         replace(REPLICA, primary_endpoint=f"{REPLICA_HOST}:6379"),
+                         replace(REPLICA, replica_host="redis-coord"),
+                         replace(REPLICA, password="bad secret\n")):
+            with self.subTest(replica=override), self.assertRaisesRegex(ValueError, "replica topology"):
+                self.render(replica=override)
+        shared = URIS["account_coord_app"].replace("fixture%40account", REPLICA.password)
+        with self.assertRaisesRegex(ValueError, "independent credential") as failure:
+            self.render(uris={**URIS, "account_coord_app": shared})
+        self.assertNotIn(REPLICA.password, str(failure.exception))
+
+    def test_rejects_replica_certificate_for_wrong_node_even_when_repinned(self):
+        (self.root / "replica.crt").write_bytes(self.certificates["wrong-host.crt"])
+        (self.root / "replica.key").write_bytes(self.certificates["wrong-host.key"])
+        with self.assertRaisesRegex(ValueError, "certificate"):
+            self.render()
 
     def test_rejects_scope_and_input_path_drift(self):
         pins = self.pins()
