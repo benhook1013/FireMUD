@@ -243,15 +243,22 @@ class GameDesignGrpcServiceAuthTest {
 
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.CsvSource({
-    "false, UNAVAILABLE, UNAVAILABLE",
-    "true, UNAVAILABLE, UNAVAILABLE",
-    "true, DEADLINE_EXCEEDED, UNAVAILABLE",
-    "true, RESOURCE_EXHAUSTED, UNAVAILABLE",
-    "true, FAILED_PRECONDITION, FAILED_PRECONDITION",
-    "true, UNKNOWN, INTERNAL"
+    "false, true, UNAVAILABLE, UNAVAILABLE",
+    "true, true, UNAVAILABLE, UNAVAILABLE",
+    "true, true, DEADLINE_EXCEEDED, UNAVAILABLE",
+    "true, true, RESOURCE_EXHAUSTED, UNAVAILABLE",
+    "true, true, FAILED_PRECONDITION, FAILED_PRECONDITION",
+    "true, true, UNKNOWN, INTERNAL",
+    "true, false, MALFORMED_SCOPE, INVALID_ARGUMENT",
+    "true, true, MALFORMED_SCOPE, INVALID_ARGUMENT",
+    "true, false, INVALID_OWNER_READBACK, INTERNAL",
+    "true, true, INVALID_OWNER_READBACK, INTERNAL"
   })
   void completeLaunchBindingReadDeniesEveryIdentityBeforeOwnerServiceAccess(
-      boolean verifierConfigured, io.grpc.Status.Code ownerCode, io.grpc.Status.Code expectedCode) {
+      boolean verifierConfigured,
+      boolean failureAfterRead,
+      String failureKind,
+      io.grpc.Status.Code expectedCode) {
     CompleteLaunchBindingService bindingService = Mockito.mock(CompleteLaunchBindingService.class);
     GameDesignGrpcService service =
         new GameDesignGrpcService(
@@ -354,13 +361,21 @@ class GameDesignGrpcServiceAuthTest {
                   Mockito.anyString(),
                   Mockito.anyString()))
           .thenReturn(binding);
-      Mockito.doNothing()
-          .doThrow(
-              io.grpc.Status.fromCode(ownerCode)
-                  .withDescription("private owner failure detail")
-                  .asRuntimeException())
-          .when(verifier)
-          .verify(request);
+      String privateDetail = "private owner failure detail";
+      RuntimeException injected =
+          switch (failureKind) {
+            case "MALFORMED_SCOPE" -> new IllegalArgumentException(privateDetail);
+            case "INVALID_OWNER_READBACK" -> new IllegalStateException(privateDetail);
+            default ->
+                io.grpc.Status.fromCode(io.grpc.Status.Code.valueOf(failureKind))
+                    .withDescription(privateDetail)
+                    .asRuntimeException();
+          };
+      if (failureAfterRead) {
+        Mockito.doNothing().doThrow(injected).when(verifier).verify(request);
+      } else {
+        Mockito.doThrow(injected).when(verifier).verify(request);
+      }
 
       var failure = new AtomicReference<Throwable>();
       var observer = Mockito.mock(StreamObserver.class);
@@ -378,12 +393,15 @@ class GameDesignGrpcServiceAuthTest {
       Context.current()
           .withValue(GrpcPeerIdentity.CONTEXT_KEY, world)
           .run(() -> service.getCompleteLaunchBinding(request, observer));
-      Mockito.verify(verifier, Mockito.times(2)).verify(request);
+      Mockito.verify(verifier, Mockito.times(failureAfterRead ? 2 : 1)).verify(request);
+      if (!failureAfterRead) {
+        verifyNoInteractions(bindingService);
+      }
       Mockito.verify(observer, Mockito.never()).onNext(Mockito.any());
       Mockito.verify(observer, Mockito.never()).onCompleted();
       var status = io.grpc.Status.fromThrowable(failure.get());
       assertEquals(expectedCode, status.getCode());
-      assertFalse(status.getDescription().contains("private owner failure detail"));
+      assertFalse(status.getDescription().contains(privateDetail));
     }
   }
 

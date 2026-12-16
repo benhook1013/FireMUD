@@ -1080,7 +1080,9 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
         throw new IllegalArgumentException(
             "Canonical exact complete launch binding read is required");
       }
-      authorizer.verify(request);
+      if (!verifyPendingWorldLaunchRead(authorizer, request, responseObserver)) {
+        return;
+      }
       CompleteLaunchBindingDto binding =
           completeLaunchBindingService.getCompleteLaunchBinding(
               readRequestId,
@@ -1100,7 +1102,9 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
         throw new IllegalArgumentException("Retained launch differs from the pending operation");
       }
       // Revalidate after the independent owner snapshot and before disclosing its result.
-      authorizer.verify(request);
+      if (!verifyPendingWorldLaunchRead(authorizer, request, responseObserver)) {
+        return;
+      }
       AuthoredWorldLaunchDescriptorEvidence descriptorEvidence = binding.descriptor();
       var descriptorDto =
           new net.firedevops.firemud.gamedesign.dto.ResolvedLaunchDescriptorDto(
@@ -1164,6 +1168,32 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
     }
     responseObserver.onNext(builder.build());
     responseObserver.onCompleted();
+  }
+
+  /** Classifies only local verifier failures; the caller still maps owner transport statuses. */
+  private boolean verifyPendingWorldLaunchRead(
+      PendingWorldLaunchReadAuthorizer authorizer,
+      GetLaunchDescriptorRequest request,
+      StreamObserver<GetCompleteLaunchBindingResponse> responseObserver) {
+    try {
+      authorizer.verify(request);
+      return true;
+    } catch (StatusRuntimeException ownerFailure) {
+      throw ownerFailure;
+    } catch (IllegalArgumentException invalid) {
+      responseObserver.onError(
+          Status.INVALID_ARGUMENT
+              .withDescription("Pending World launch scope is invalid")
+              .asRuntimeException());
+    } catch (RuntimeException verificationFailure) {
+      GrpcAppErrors.internal(
+          meterRegistry, logger, "GetCompleteLaunchBinding", verificationFailure);
+      responseObserver.onError(
+          Status.INTERNAL
+              .withDescription("Pending World launch verification failed")
+              .asRuntimeException());
+    }
+    return false;
   }
 
   @Override
