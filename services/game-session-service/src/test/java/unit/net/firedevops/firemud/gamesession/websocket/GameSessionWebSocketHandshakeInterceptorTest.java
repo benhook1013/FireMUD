@@ -156,12 +156,7 @@ class GameSessionWebSocketHandshakeInterceptorTest {
     Files.writeString(
         binding,
         """
-        {
-          "runId": "%s",
-          "composeProjectName": "%s",
-          "claimDigest": "%s",
-          "fixtureWebSocketCertificateSha256": "%s"
-        }
+        {"runId":"%s","composeProjectName":"%s","claimDigest":"%s","fixtureWebSocketCertificateSha256":"%s"}%n\
         """
             .formatted(run, project, claim, pin));
     return Files.setPosixFilePermissions(binding, PosixFilePermissions.fromString("r--r--r--"));

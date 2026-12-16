@@ -34,12 +34,14 @@ import tools.jackson.databind.json.JsonMapper;
 /** Copies required request headers into stable WebSocket session attributes during upgrade. */
 @Component
 public class GameSessionWebSocketHandshakeInterceptor implements HandshakeInterceptor {
-  // This fixed path is the read-only mount in the installed Kind workload.
+  private static final Path INSTALLED_FIXTURE_BINDING = installedFixtureBindingPath();
+
   @SuppressFBWarnings(
       value = "DMI_HARDCODED_ABSOLUTE_FILENAME",
       justification = "The installed fixture mount is fixed and is not configurable by clients")
-  private static final Path INSTALLED_FIXTURE_BINDING =
-      Path.of("/app/run-owned-fixture-websocket-binding.json");
+  private static Path installedFixtureBindingPath() {
+    return Path.of("/app/run-owned-fixture-websocket-binding.json");
+  }
 
   private static final int MAX_BINDING_BYTES = 1024;
   private static final JsonMapper BINDING_JSON =

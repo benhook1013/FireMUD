@@ -224,7 +224,9 @@ public final class AccountInstalledFixtureReadiness {
           probes.expireAndClean(state.binding(), state.fence(), state.operationId());
         }
       } catch (AccountJwtReadinessProbeRepository.MissingPlanException missing) {
-        probes.planCurrent(state.binding(), state.fence());
+        // The fixture releases Game Session after JWKS prepublication. Planning before its
+        // rollout completes would bind the one-shot plan to superseded Kubernetes revisions.
+        probes.planCurrentWithReadyInventory(state.binding(), state.fence());
       }
     } catch (RuntimeException notReady) {
       // The exact protected inputs or prepublication may not have converged yet.
