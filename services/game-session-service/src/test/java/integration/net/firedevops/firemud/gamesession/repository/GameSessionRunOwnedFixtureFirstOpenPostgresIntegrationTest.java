@@ -218,7 +218,37 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
     assertThat(runtimeStatus(f, association.gameSessionTenantId(), launch.gameInstanceId()))
         .isEqualTo("STARTING");
 
-    var completion = f.transactions.execute(status -> f.completions.complete(request, worldProof));
+    var completion =
+        f.transactions.execute(status -> {
+          String schema = f.dsl.fetchSingle("SELECT current_schema()").get(0, String.class);
+          String role = "runtime_writer_" + UUID.randomUUID().toString().replace("-", "");
+          f.dsl.execute("CREATE ROLE {0} NOLOGIN", DSL.name(role));
+          f.dsl.execute("GRANT USAGE ON SCHEMA {0} TO {1}", DSL.name(schema), DSL.name(role));
+          f.dsl.execute(
+              "GRANT SELECT ON ALL TABLES IN SCHEMA {0} TO {1}", DSL.name(schema), DSL.name(role));
+          f.dsl.execute(
+              "GRANT UPDATE ON game_session_run_owned_fixture_runtime_completion,"
+                  + " game_session_canonical_initial_admission_attempt,"
+                  + " game_session_canonical_instance_launch, game_session_tenant_scope_reservation TO {0}",
+              DSL.name(role));
+          f.dsl.execute(
+              "GRANT INSERT ON game_session_run_owned_fixture_runtime_completion TO {0}",
+              DSL.name(role));
+          f.dsl.execute(
+              "GRANT UPDATE (status, row_version) ON game_instances TO {0}", DSL.name(role));
+          f.dsl.execute("SET LOCAL ROLE {0}", DSL.name(role));
+          assertThat(
+                  f.dsl
+                      .fetchSingle(
+                          "SELECT has_any_column_privilege("
+                              + "'game_session_canonical_binding_transition', 'UPDATE'),"
+                              + " has_function_privilege("
+                              + "'reject_runtime_row_mutation_during_lease_bound_binding()',"
+                              + " 'EXECUTE')")
+                      .intoArray())
+              .containsExactly(false, false);
+          return f.completions.complete(request, worldProof);
+        });
     assertThat(completion.capturedStartingRowVersion()).isZero();
     assertThat(completion.completedRunningRowVersion()).isEqualTo(1L);
     assertThat(completion.fixtureProvenanceDigest()).isEqualTo(provenance);

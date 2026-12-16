@@ -1,5 +1,14 @@
 -- The fixture drain receipt and first-OPEN evidence survive the loss of admission authority.
 -- [jooq ignore start]
+
+-- The row trigger serializes runtime mutations against existing binding transitions.
+-- Let the trigger owner take those locks while the runtime role keeps read-only
+-- access to the transition table.
+ALTER FUNCTION reject_runtime_row_mutation_during_lease_bound_binding() SECURITY DEFINER;
+ALTER FUNCTION reject_runtime_row_mutation_during_lease_bound_binding()
+    SET search_path = pg_catalog, "${serviceSchema}", pg_temp;
+REVOKE ALL ON FUNCTION reject_runtime_row_mutation_during_lease_bound_binding() FROM PUBLIC;
+
 CREATE TABLE game_session_run_owned_fixture_drain (
     target_namespace VARCHAR(63) NOT NULL,
     canonical_tenant_id UUID NOT NULL,
