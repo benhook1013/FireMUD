@@ -4,7 +4,10 @@ import io.grpc.stub.AbstractStub;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.SecureRandom;
 import java.util.Arrays;
+import java.util.Base64;
+import java.util.Set;
 import java.util.UUID;
 import net.firedevops.firemud.common.LoggingUtil;
 import net.firedevops.firemud.common.grpc.BlockingGrpcStubCustomizer;
@@ -33,6 +36,8 @@ import org.springframework.grpc.server.GlobalServerInterceptor;
 @AutoConfiguration
 public class CommonSecurityAutoConfiguration {
   private static final Logger logger = LoggingUtil.getLogger(CommonSecurityAutoConfiguration.class);
+  private static final Set<String> INSTALLED_SIGNER_PROFILES =
+      Set.of("installed-play-kind", "dev", "local-fixture", "run-owned-kind-runtime-catalog");
 
   @Bean
   @ConditionalOnMissingBean(JwtAuthProperties.class)
@@ -131,10 +136,21 @@ public class CommonSecurityAutoConfiguration {
 
   private String initialSecret(JwtAuthProperties props, Environment environment) {
     String secret = props.getJwtSecret();
+    String secretPath = props.getJwtSecretPath();
+    if (installedSignerFixture(environment)) {
+      if ((secret != null && !secret.isBlank()) || (secretPath != null && !secretPath.isBlank())) {
+        throw new IllegalStateException(
+            "Installed signer fixture does not accept a shared JWT secret");
+      }
+      // Legacy beans still start in these Pods. Their process-local key cannot authenticate
+      // another Pod or satisfy an Account signer readiness receipt.
+      byte[] key = new byte[48];
+      new SecureRandom().nextBytes(key);
+      return Base64.getEncoder().encodeToString(key);
+    }
     if (secret != null && !secret.isBlank()) {
       return secret;
     }
-    String secretPath = props.getJwtSecretPath();
     if (secretPath != null && !secretPath.isBlank()) {
       try {
         return Files.readString(Path.of(secretPath)).trim();
@@ -157,5 +173,19 @@ public class CommonSecurityAutoConfiguration {
     logger.info("Generated random JWT secret for test profile");
     props.setJwtSecret(generated);
     return generated;
+  }
+
+  private static boolean installedSignerFixture(Environment environment) {
+    Set<String> profiles = Set.copyOf(Arrays.asList(environment.getActiveProfiles()));
+    String app = environment.getProperty("spring.application.name", "");
+    return profiles.contains("installed-play-kind")
+        && INSTALLED_SIGNER_PROFILES.containsAll(profiles)
+        && ("account-service".equals(app) || "game-session-service".equals(app))
+        && "dev".equals(environment.getProperty("FIREMUD_GRPC_WORKLOAD_NAMESPACE"))
+        && environment.getProperty(
+            "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED", Boolean.class, false)
+        && environment.getProperty(
+            "FIREMUD_SMOKE_AUTHENTIC_SIGNER_READINESS_ENABLED", Boolean.class, false)
+        && !environment.getProperty("FIREMUD_JWT_VERIFIER_CONFIG", "").isBlank();
   }
 }

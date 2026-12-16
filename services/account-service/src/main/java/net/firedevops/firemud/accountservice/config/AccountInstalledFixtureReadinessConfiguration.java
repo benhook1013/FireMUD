@@ -25,6 +25,7 @@ import net.firedevops.firemud.accountservice.service.session.AccountInstalledFix
 import net.firedevops.firemud.accountservice.service.session.AccountJwtJwksTrustedSource;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessProbeService;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtValidatorInventorySource;
+import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import net.firedevops.firemud.common.security.AuthTokenInterceptor;
 import net.firedevops.firemud.common.security.GrpcAuthProperties;
 import net.firedevops.firemud.common.security.JwtUtil;
@@ -43,7 +44,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /** Run-owned fixture registration on the Account workload listener. */
 @Configuration(proxyBeanMethods = false)
-@Profile("installed-play-kind & !prod & !isolated-checkout-receiving")
+@Profile(AccountInstalledFixtureReadiness.PROFILE)
 @Import(AccountJwtSignerLifecycleComponents.class)
 @ConditionalOnProperty(
     name = {
@@ -52,6 +53,10 @@ import org.springframework.transaction.support.TransactionTemplate;
       "firemud.account.jwt-signer.materialization.enabled"
     },
     havingValue = "true")
+@ConditionalOnProperty(
+    name = PreV1GateWaivers.PROPERTY,
+    havingValue = "false",
+    matchIfMissing = true)
 class AccountInstalledFixtureReadinessConfiguration {
   private static final Metadata.Key<String> AUTHORIZATION =
       Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);

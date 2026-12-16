@@ -50,6 +50,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 /** Installed one-shot fixture delivery through the actual Account and Game Session listeners. */
 public final class AccountInstalledFixtureReadiness {
   public static final String ENABLED = "FIREMUD_SMOKE_AUTHENTIC_SIGNER_READINESS_ENABLED";
+  public static final String PROFILE =
+      "installed-play-kind & !prod & !production & !isolated-checkout-receiving";
   private static final String ACCOUNT = "account-service";
   private static final String SERVICE = "account.v1.AccountFixtureReadinessDeliveryService";
   public static final String DELIVERY_METHOD = SERVICE + "/DeliverCurrentPlan";
