@@ -116,7 +116,7 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
         name = "game-session-service"
         request = UUID("11f4457b-e228-4ac7-a056-4869f3bb335d")
         pin = self.inputs[name]
-        env = [*pin.literal_env, catalog_capture_environment(request)]
+        env = [*pin.literal_env, *catalog_capture_environment(request)]
         self.inputs[name] = replace(pin, literal_env=env, literal_env_sha256=pinned_digest(env))
         deployments = build_receiver_deployments(
             "dev", self.pods, self.inputs, catalog_capture_request_id=request,

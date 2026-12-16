@@ -219,7 +219,7 @@ class InstalledPlayManifestTest(unittest.TestCase):
         }
         receivers = dict(self.arguments["receiver_inputs"])
         previous = receivers["game-session-service"]
-        environment = [*previous.literal_env, catalog_capture_environment(request)]
+        environment = [*previous.literal_env, *catalog_capture_environment(request)]
         receivers["game-session-service"] = replace(
             previous,
             literal_env=environment,

@@ -23,6 +23,10 @@ _RECEIVERS = {"account-service", "game-session-service"}
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _ENV_DIGEST = re.compile(r"[0-9a-f]{64}")
 CATALOG_OUTPUT_PATH = "/run/firemud-kind-runtime-catalog"
+_CAPTURE_PROFILE = "SPRING_PROFILES_INCLUDE"
+_CAPTURE_ENABLED = "FIREMUD_SMOKE_KINDRUNTIMECATALOG_CAPTUREENABLED"
+_CAPTURE_REQUEST = "FIREMUD_SMOKE_KINDRUNTIMECATALOG_CAPTUREREQUESTID"
+_CAPTURE_CONTROLS = {_CAPTURE_PROFILE, _CAPTURE_ENABLED, _CAPTURE_REQUEST}
 
 
 @dataclass(frozen=True)
@@ -100,9 +104,9 @@ def build_receiver_deployments(
         capture = (
             catalog_capture_environment(catalog_capture_request_id)
             if name == "game-session-service" and catalog_capture_request_id is not None
-            else None
+            else ()
         )
-        if capture is not None and (not staged or capture not in pin.literal_env):
+        if capture and (not staged or any(entry not in pin.literal_env for entry in capture)):
             raise ValueError("Game Session capture requires the staged receiver and its exact pinned inputs")
         _verify_literal_environment(name, pin, capture)
 
@@ -114,7 +118,7 @@ def build_receiver_deployments(
         template_container["env"] = deepcopy([*identity_env, *pin.literal_env])
         if staged:
             stage_protected_pod_uid(template_spec)
-        if capture is not None:
+        if capture:
             _mount_catalog_output(template_spec, template_container)
         template_metadata = deepcopy({"labels": labels, "annotations": annotations})
         deployments[name] = {
@@ -131,23 +135,16 @@ def build_receiver_deployments(
     return deployments
 
 
-def catalog_capture_environment(request_id: UUID) -> dict[str, str]:
-    """Render the exact opt-in that the installer must include in the receiver's literal pin."""
+def catalog_capture_environment(request_id: UUID) -> tuple[dict[str, str], ...]:
+    """Render narrow capture properties compatible with the signer inventory's closed env."""
     if not isinstance(request_id, UUID) or request_id.int == 0:
         raise ValueError("Game Session catalog capture requires a nonnil UUID")
-    configuration = {
-        "spring": {"profiles": {"include": [RUNTIME_CATALOG_PROFILE]}},
-        "firemud": {
-            "grpc": {"workload-namespace": "dev"},
-            "smoke": {
-                "kind-runtime-catalog": {
-                    "capture-enabled": True,
-                    "capture-request-id": str(request_id),
-                },
-            },
-        },
-    }
-    return {"name": "SPRING_APPLICATION_JSON", "value": json.dumps(configuration, sort_keys=True)}
+    return (
+        {"name": _CAPTURE_PROFILE, "value": RUNTIME_CATALOG_PROFILE},
+        {"name": "FIREMUD_GRPC_WORKLOAD_NAMESPACE", "value": "dev"},
+        {"name": _CAPTURE_ENABLED, "value": "true"},
+        {"name": _CAPTURE_REQUEST, "value": str(request_id)},
+    )
 
 
 def _mount_catalog_output(spec, container):
@@ -194,7 +191,7 @@ def stage_protected_pod_uid(spec: dict) -> None:
     mounts.append({"name": volume_name, "mountPath": mount_path, "readOnly": True})
 
 
-def _verify_literal_environment(name, pin, capture=None):
+def _verify_literal_environment(name, pin, capture):
     env = pin.literal_env
     if (
         not isinstance(env, list)
@@ -212,7 +209,7 @@ def _verify_literal_environment(name, pin, capture=None):
         or len({entry["name"] for entry in env}) != len(env)
         or not any(entry["name"] == "FIREMUD_JWT_VERIFIER_CONFIG" and entry["value"] for entry in env)
         or any(
-            (entry["name"] in {
+            entry["name"] in {
                 "FIREMUD_KIND_POD_IP",
                 "FIREMUD_KIND_POD_UID",
                 "SPRING_APPLICATION_JSON",
@@ -220,7 +217,8 @@ def _verify_literal_environment(name, pin, capture=None):
                 "JDK_JAVA_OPTIONS",
                 "FIREMUD_AUTH_JWT_SECRET",
                 "FIREMUD_AUTH_JWT_SECRET_PATH",
-            } and entry != capture)
+            }
+            or (entry["name"] in _CAPTURE_CONTROLS and entry not in capture)
             or "JWT_HMAC" in entry["name"]
             or "JWT_SIGNING_KEY" in entry["name"]
             for entry in env
