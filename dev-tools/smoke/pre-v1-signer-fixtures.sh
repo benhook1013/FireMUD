@@ -79,11 +79,28 @@ _export_pre_v1_signer_fixtures() {
   FIREMUD_PRE_V1_CONFIG_MAP_UID="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["configMapUid"])' "$out/identity.json")" || return 1
   export FIREMUD_PRE_V1_SIGNER_FIXTURES FIREMUD_PRE_V1_NAMESPACE_UID FIREMUD_PRE_V1_CLUSTER_UID \
     FIREMUD_PRE_V1_CONFIG_MAP_UID
+  _configure_pre_v1_fixture_issuer_selector || return 1
   unset FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256
   if [[ "${FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED:-false}" == true \
       && "${FIREMUD_SMOKE_ADMISSION_QUALIFICATION:-baseline}" == baseline ]]; then
     prepare_run_owned_websocket_client "$cert_root" || return 1
   fi
+}
+
+_configure_pre_v1_fixture_issuer_selector() {
+  local component framed="" tag
+  unset FIREMUD_PRE_V1_FIXTURE_ISSUER_SELECTOR
+  if [[ "${FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED:-false}" != true ]]; then
+    return 0
+  fi
+  # The pre-v1 issuer store uses layout 1 and one partition for Account's canonical issuer.
+  for component in issuer-layout-tag/v1 1 firemud-account-service 0; do
+    framed+="${#component}:$component"
+  done
+  tag="$(printf '%s' "$framed" | sha256sum)" || return 1
+  tag="${tag%% *}"
+  FIREMUD_PRE_V1_FIXTURE_ISSUER_SELECTOR="(resetkeys resetchannels -@all ~session:game:index:issuer:{il-v1-$tag}:firemud-account-service:0 +evalsha +type +pttl +hlen +hgetall +hset)"
+  export FIREMUD_PRE_V1_FIXTURE_ISSUER_SELECTOR
 }
 
 # Only an explicit, verified baseline fixture can use the dedicated WebSocket client.

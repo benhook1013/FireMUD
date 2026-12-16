@@ -71,6 +71,8 @@ services:
       - "+pttl"
       - "+type"
       - "+waitaof"
+      # The claimed PLAY fixture adds one issuer partition through a separate selector.
+      - "${FIREMUD_PRE_V1_FIXTURE_ISSUER_SELECTOR:-resetchannels}"
 
   # Account LOGIN requires one replica AOF acknowledgement (WAITAOF), so Compose runs a replica.
   redis-coord-replica:

@@ -480,6 +480,27 @@ class SignerPreflightTest(unittest.TestCase):
                 self.assertEqual(visible.readlink(), Path("..data") / key)
                 self.assertEqual(visible.read_text(), content)
 
+    def test_issuer_acl_selector_is_one_partition_and_fixture_only(self):
+        result = subprocess.run(
+            ["bash", "-e", "-c", """
+                source "$1"
+                export FIREMUD_PRE_V1_FIXTURE_ISSUER_SELECTOR=caller-value
+                FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED=false _configure_pre_v1_fixture_issuer_selector
+                printf '%s\\n' "${FIREMUD_PRE_V1_FIXTURE_ISSUER_SELECTOR:-unset}"
+                FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED=true _configure_pre_v1_fixture_issuer_selector
+                printf '%s\\n' "$FIREMUD_PRE_V1_FIXTURE_ISSUER_SELECTOR"
+            """, "fixture", str(SMOKE / "pre-v1-signer-fixtures.sh")],
+            check=True, capture_output=True, text=True,
+        )
+        self.assertEqual(result.stdout.splitlines(), [
+            "unset",
+            (
+                "(resetkeys resetchannels -@all "
+                "~session:game:index:issuer:{il-v1-ec89ed40cc0605b892ecb5dead4c0a3d070d8fe4d454dde3dc400fb7569011b1}"
+                ":firemud-account-service:0 +evalsha +type +pttl +hlen +hgetall +hset)"
+            ),
+        ])
+
     def test_shell_requires_serving_ca_before_reusing_existing_fixtures(self):
         with tempfile.TemporaryDirectory() as owned:
             cert_root = Path(owned) / "test.grpc-mtls"
