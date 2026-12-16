@@ -51,8 +51,10 @@ from kind_installed_play_manifest import (
     _verify_catalog_bindings,
     build_installed_play_manifest,
     installed_coordination_receiver_environment,
+    installed_fixture_websocket_environment,
     installed_signer_environment,
     serve_installed_play_fixture,
+    stage_installed_fixture_websocket,
 )
 from kind_login_coordination_hold import HOLD_ENABLED, HOLD_SOCKET, SOCKET_DIRECTORY, SOCKET_PATH
 from kind_receiver_deployments import CATALOG_OUTPUT_PATH, ReceiverDeploymentInput, catalog_capture_environment
@@ -130,6 +132,34 @@ class InstalledPlayManifestTest(unittest.TestCase):
                 namespace, "account-service", "fixture-account", "test-api", 600, "api-token", "api-trust", "api-trust"
             ),
         }
+
+    def test_installed_websocket_seals_the_client_pin_in_the_same_run(self):
+        pin = "a" * 64
+        binding = {"runId": "owned-run", "composeProjectName": "owned-project", "claimDigest": "b" * 64}
+        capability = json.dumps({
+            **binding, "schema": "firemud.run-owned-initial-admission-fixture.v1",
+        }).encode()
+        settings = {
+            **installed_signer_environment(capability, "c" * 64)["game-session-service"],
+            **installed_fixture_websocket_environment(pin),
+        }
+        spec = {
+            "volumes": [],
+            "containers": [{"env": [{"name": k, "value": v} for k, v in settings.items()], "volumeMounts": []}],
+        }
+        deployment = {"metadata": {"namespace": "dev", "name": "game-session-service"},
+                      "spec": {"template": {"spec": spec}}}
+        with self.assertRaisesRegex(ValueError, "protected receiver settings"):
+            stage_installed_fixture_websocket(deployment, capability, "d" * 64)
+        config = stage_installed_fixture_websocket(deployment, capability, pin)
+        name, = config["data"]
+        self.assertTrue(config["immutable"])
+        self.assertEqual(json.loads(config["data"][name]), {**binding, "fixtureWebSocketCertificateSha256": pin})
+        self.assertEqual(spec["containers"][0]["volumeMounts"][0], {
+            "name": config["metadata"]["name"], "mountPath": f"/app/{name}",
+            "subPath": name, "readOnly": True,
+        })
+        self.assertEqual(spec["volumes"][0]["configMap"]["defaultMode"], 0o444)
 
     def test_installed_signer_receivers_share_the_exact_immutable_claim(self):
         capability = json.dumps(

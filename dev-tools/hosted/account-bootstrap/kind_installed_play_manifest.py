@@ -62,6 +62,8 @@ _FIRST_OPEN_CATALOG_OBSERVERS = {
 _SIGNER_CAPABILITY_PATH = "/app/run-owned-initial-admission-capability.json"
 _SIGNER_CAPABILITY_FILE = "initial-admission-capability.json"
 _SIGNER_BOOT_OPT_IN = "FIREMUD_SMOKE_AUTHENTIC_SIGNER_READINESS_ENABLED"
+_FIXTURE_WEBSOCKET_BINDING = "run-owned-fixture-websocket-binding"
+_FIXTURE_WEBSOCKET_FILE = f"{_FIXTURE_WEBSOCKET_BINDING}.json"
 _PUBLIC_JWKS_NAME = "jwt-jwks"
 _PUBLIC_JWKS_PATH = "/var/run/secrets/firemud/jwks"
 _SAFE_RUN_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,127}")
@@ -121,6 +123,70 @@ def installed_signer_environment(capability_bytes: bytes, account_leaf_spki_sha2
             "SPRING_PROFILES_ACTIVE": "installed-play-kind",
             "FIREMUD_SMOKE_ACCOUNT_READINESS_LEAF_SPKI_SHA256": account_leaf_spki_sha256,
         },
+    }
+
+
+def installed_fixture_websocket_environment(client_leaf_sha256):
+    """Give the owner the exact direct mTLS listener settings to include in its receiver pins."""
+    if type(client_leaf_sha256) is not str or not _SHA256.fullmatch(client_leaf_sha256):
+        raise ValueError("Installed fixture WebSocket requires its exact mTLS client leaf")
+    return {
+        "FIREMUD_GAMEPLAY_AUTHENTICATED_LISTENER_ENABLED": "true",
+        "FIREMUD_GAMEPLAY_AUTHENTICATED_LISTENER_PORT": "8444",
+        "FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256": client_leaf_sha256,
+    }
+
+
+def stage_installed_fixture_websocket(deployment, capability_bytes, client_leaf_sha256):
+    """Mount the run-bound client fingerprint as a closed, immutable installation input."""
+    expected = installed_fixture_websocket_environment(client_leaf_sha256)
+    if type(capability_bytes) is not bytes or not 0 < len(capability_bytes) <= 16_384:
+        raise ValueError("Installed fixture WebSocket requires bounded owner-issued capability bytes")
+    capability = json.loads(capability_bytes)
+    if (
+        not isinstance(capability, dict)
+        or deployment["metadata"].get("namespace") != "dev"
+        or deployment["metadata"].get("name") != "game-session-service"
+        or capability.get("schema") != "firemud.run-owned-initial-admission-fixture.v1"
+        or any(
+            not isinstance(value := capability.get(key), str) or not _SAFE_RUN_NAME.fullmatch(value)
+            for key in ("runId", "composeProjectName")
+        )
+        or not isinstance(claim_digest := capability.get("claimDigest"), str)
+        or not _SHA256.fullmatch(claim_digest)
+    ):
+        raise ValueError("Installed fixture WebSocket scope differs from the exact run capability")
+    spec = deployment["spec"]["template"]["spec"]
+    container, = spec["containers"]
+    literals = {entry["name"]: entry["value"] for entry in container["env"] if "value" in entry}
+    if (
+        literals.get(_SIGNER_BOOT_OPT_IN) != "true"
+        or literals.get("FIREMUD_PRE_V1_GATE_WAIVERS_ENABLED") != "false"
+        or literals.get("FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_SHA256") != sha256(capability_bytes).hexdigest()
+        or any(literals.get(name) != value for name, value in expected.items())
+    ):
+        raise ValueError("Installed fixture WebSocket requires exact protected receiver settings")
+    mount = {
+        "name": _FIXTURE_WEBSOCKET_BINDING, "mountPath": f"/app/{_FIXTURE_WEBSOCKET_FILE}",
+        "readOnly": True, "subPath": _FIXTURE_WEBSOCKET_FILE,
+    }
+    if (
+        any(entry["name"] == _FIXTURE_WEBSOCKET_BINDING for entry in spec["volumes"])
+        or any(entry["mountPath"] == mount["mountPath"] for entry in container["volumeMounts"])
+    ):
+        raise ValueError("Installed fixture WebSocket binding collides with an authored mount")
+    spec["volumes"].append({
+        "name": _FIXTURE_WEBSOCKET_BINDING,
+        "configMap": {"name": _FIXTURE_WEBSOCKET_BINDING, "defaultMode": 0o444},
+    })
+    container["volumeMounts"].append(mount)
+    binding = {key: capability[key] for key in ("runId", "composeProjectName", "claimDigest")}
+    binding["fixtureWebSocketCertificateSha256"] = client_leaf_sha256
+    return {
+        "apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": _FIXTURE_WEBSOCKET_BINDING, "namespace": "dev"},
+        "immutable": True,
+        "data": {_FIXTURE_WEBSOCKET_FILE: json.dumps(binding, sort_keys=True, separators=(",", ":"))},
     }
 
 
@@ -282,6 +348,7 @@ def build_installed_play_manifest(
     coordination_transport: CoordinationTransport | None = None,
     first_open_only: bool = False,
     first_open_db_password: bytes | None = None,
+    fixture_websocket_client_sha256: str | None = None,
 ) -> InstalledPlayManifest:
     """Render only the uninstalled objects while retaining the full installed workload roster.
 
@@ -400,6 +467,10 @@ def build_installed_play_manifest(
     credential_secrets = _stage_coordination_receivers(
         namespace, deployments, coordination_transport, coordination_socket_owner_uid, signer_capability,
     )
+    if fixture_websocket_client_sha256 is not None:
+        credential_secrets.append(stage_installed_fixture_websocket(
+            deployments["game-session-service"], signer_capability, fixture_websocket_client_sha256,
+        ))
     if first_open_only:
         if signer_capability is None or coordination_transport is None:
             raise ValueError("First OPEN requires the protected signer and Coordination installation")
