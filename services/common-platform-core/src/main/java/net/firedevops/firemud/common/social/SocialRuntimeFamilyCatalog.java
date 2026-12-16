@@ -6,6 +6,7 @@ import static net.firedevops.firemud.common.runtimecatalog.RuntimeFamilyCatalogV
 import static net.firedevops.firemud.common.runtimecatalog.RuntimeFamilyCatalogValidation.text;
 
 import com.google.protobuf.ByteString;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashSet;
@@ -24,6 +25,8 @@ public final class SocialRuntimeFamilyCatalog {
   public static final int MAX_CATALOG_BYTES = 2 * 1024 * 1024;
   public static final int MAX_FAMILIES = 512;
   public static final int MAX_FACTS = 16384;
+  private static final String NON_ADOPTER_BASELINE_DIGEST =
+      sha256("B1007__social_non_adopter_baseline.sql".getBytes(StandardCharsets.UTF_8));
 
   public enum Role {
     GUILD_DEFINITION_ACL,
@@ -294,8 +297,21 @@ public final class SocialRuntimeFamilyCatalog {
       previous = gap.name();
       gaps.add(gap);
     }
-    if (!uniqueGaps.equals(EnumSet.allOf(ContractGap.class))) {
-      throw new IllegalArgumentException("Social catalog must retain every known contract blocker");
+    var expectedGaps = EnumSet.allOf(ContractGap.class);
+    if (facts.stream()
+            .anyMatch(fact ->
+                fact.kind() == FactKind.MIGRATION
+                    && "catalog-installation:1007".equals(fact.identity())
+                    && NON_ADOPTER_BASELINE_DIGEST.equals(fact.definitionDigest()))
+        && families.stream()
+            .noneMatch(family ->
+                "saga_instance".equals(family.relation())
+                    || "saga_step".equals(family.relation()))) {
+      expectedGaps.remove(ContractGap.SOCIAL_SAGA_ADOPTER_CLASSIFICATION);
+    }
+    if (!uniqueGaps.equals(expectedGaps)) {
+      throw new IllegalArgumentException(
+          "Social catalog blockers must match the installed lineage");
     }
     return new SocialRuntimeFamilyCatalog(epoch, families, facts, gaps, bytes);
   }
