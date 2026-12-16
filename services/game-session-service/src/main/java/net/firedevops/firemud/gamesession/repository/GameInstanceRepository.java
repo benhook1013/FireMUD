@@ -472,12 +472,22 @@ public class GameInstanceRepository {
   }
 
   /**
-   * Reads owner-retained first-admission state after the caller locks the physical runtime row.
-   * Fixture reservation and pointer settlement lock that same row; no attempt lock is acquired
-   * here, so a lifecycle caller cannot invert their target-to-runtime lock order.
+   * Reads owner-retained first-admission state after the caller locks the physical runtime row. A
+   * retained STARTING fixture is fenced before an attempt exists. A completed runtime still needs
+   * the attempt check until its first pointer settles. No attempt lock is acquired here.
    */
   @Transactional(propagation = Propagation.MANDATORY)
   public boolean hasPendingRunOwnedFixtureAdmission(long tenantId, long gameInstanceId) {
+    boolean starting =
+        dsl.fetchExists(
+            DSL.selectOne()
+                .from(GAME_INSTANCES)
+                .where(GAME_INSTANCES.TENANT_ID.eq(tenantId))
+                .and(GAME_INSTANCES.ID.eq(gameInstanceId))
+                .and(GAME_INSTANCES.STATUS.eq("STARTING")));
+    if (starting && hasRunOwnedFixtureAssociation(dsl, tenantId, gameInstanceId)) {
+      return true;
+    }
     return dsl.fetchExists(
         DSL.selectOne()
             .from(DSL.table(DSL.name("game_session_canonical_initial_admission_attempt")))

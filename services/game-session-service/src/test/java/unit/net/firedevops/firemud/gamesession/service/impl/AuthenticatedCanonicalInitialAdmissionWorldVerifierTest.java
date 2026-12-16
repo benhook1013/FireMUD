@@ -86,6 +86,36 @@ class AuthenticatedCanonicalInitialAdmissionWorldVerifierTest {
   }
 
   @Test
+  void verifiesExactActiveFixtureOnlyInExplicitFixtureMode() {
+    Fixtures fixtures = configuredFixtures(HoldStatus.PENDING, "ACTIVE", 2L);
+    var fixtureVerifier =
+        AuthenticatedCanonicalInitialAdmissionWorldVerifier.forRunOwnedFixture(
+            fixtures.worldClient, fixtures.repository, NAMESPACE);
+    assertThatThrownBy(() -> fixtureVerifier.verify(expectedRequest()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("requires the canonical run-owned fixture");
+
+    org.mockito.Mockito.doAnswer(
+            invocation -> {
+              var observed =
+                  worldState(
+                      invocation.getArgument(0),
+                      invocation.getArgument(1),
+                      HoldStatus.PENDING,
+                      "ACTIVE",
+                      2L);
+              when(observed.isRunOwnedFixture()).thenReturn(true);
+              return observed;
+            })
+        .when(fixtures.worldClient)
+        .readState(any(), any());
+    fixtureVerifier.verify(expectedRequest()).requireMatches(expectedRequest());
+    assertThatThrownBy(() -> fixtures.verifier.verify(expectedRequest()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("requires the canonical Human World hold");
+  }
+
+  @Test
   void rejectsWrongConfiguredNamespaceBeforeOwnerLookup() {
     Fixtures fixtures = new Fixtures();
 
