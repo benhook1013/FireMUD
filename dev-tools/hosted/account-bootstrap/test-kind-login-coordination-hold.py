@@ -21,6 +21,7 @@ from kind_login_coordination_hold import (
     CoordinationProtection,
     mount_coordination_owner,
     private_coordination_socket,
+    serve_coordination_during_play,
 )
 from kind_shared_backing import COORDINATION_HOLD_CLAIM, declarations
 
@@ -112,6 +113,37 @@ class KindLoginCoordinationHoldTest(unittest.TestCase):
             "fence": 17,
         })
         self.assertIs(type(data["fence"]), int)
+
+    def test_player_checks_share_one_current_socket_across_two_released_scopes(self):
+        self.seal()
+        hold = self.bind()
+        with serve_coordination_during_play(self.endpoint, hold, exchange_seconds=3):
+            for _ in range(2):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                    client.settimeout(3)
+                    client.connect(str(self.path))
+                    with client.makefile("rb") as response:
+                        self.acquire(client, response)
+                        client.sendall(b"CURRENT\n")
+                        self.assertEqual(response.readline(), b"OK\n")
+                        client.sendall(b"CLOSE\n")
+                        self.assertEqual(response.readline(), b"OK\n")
+        self.assertFalse(hold.uncertain)
+        self.assertGreaterEqual(self.redis_reads, 7)
+
+    def test_player_check_cannot_succeed_after_abandoning_an_issued_scope(self):
+        self.seal()
+        hold = self.bind()
+        with (
+            self.assertRaisesRegex(RuntimeError, "did not confirm release"),
+            serve_coordination_during_play(self.endpoint, hold, exchange_seconds=3),
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client,
+        ):
+            client.settimeout(3)
+            client.connect(str(self.path))
+            with client.makefile("rb") as response:
+                self.acquire(client, response)
+        self.assertTrue(hold.uncertain)
 
     def test_requires_exact_sealed_world_and_owner_pins(self):
         with self.assertRaises(FixtureCustodyUnavailable):

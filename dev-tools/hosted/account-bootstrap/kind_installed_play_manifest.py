@@ -30,7 +30,11 @@ from kind_coordination_tls import (
     receiver_coordination_reference,
 )
 from kind_fixed_demo_observers import FixedDemoObserverInput, stage_fixed_demo_observers
-from kind_login_coordination_hold import HOLD_ENABLED, mount_coordination_owner
+from kind_login_coordination_hold import (
+    HOLD_ENABLED,
+    mount_coordination_owner,
+    serve_coordination_during_play,
+)
 from kind_receiver_deployments import ReceiverDeploymentInput, build_receiver_deployments
 from kind_serial_hold import serve_late_pinned_installation
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM, COORDINATION_HOLD_CLAIM
@@ -141,6 +145,8 @@ def serve_installed_play_fixture(
     verify_terminal,
     read_catalog_capture=None,
     after_terminal=None,
+    coordination_endpoint=None,
+    read_coordination_owner=None,
 ):
     """Seal an exact applied installation and hold its World operation through terminal readback.
 
@@ -149,6 +155,11 @@ def serve_installed_play_fixture(
     """
     if socket_path.name != SOCKET_NAME:
         raise ValueError("Invalid fixture installation socket")
+    coordination_requested = coordination_endpoint is not None or read_coordination_owner is not None
+    if coordination_requested and (
+        coordination_endpoint is None or read_coordination_owner is None or after_terminal is None
+    ):
+        raise ValueError("Protected PLAY requires the live Coordination endpoint, owner and player checks")
 
     producer = Path(__file__).resolve().parents[2] / "deploy" / "runtime-installation-inventory.py"
     artifact = runpy.run_path(str(producer))["produce"](
@@ -174,13 +185,26 @@ def serve_installed_play_fixture(
             verify_installation(artifact, path)
     else:
         verify_current = verify_installation
+    digest = "sha256:" + sha256(artifact).hexdigest()
+
+    def check_players(terminal):
+        if terminal[2] != "committed":
+            raise ValueError("Protected PLAY requires an independently committed first OPEN")
+        protection = read_coordination_owner()
+        hold = custody.bind_initial_login_coordination(
+            coordination_endpoint, protection, read_coordination_owner,
+        )
+        with serve_coordination_during_play(coordination_endpoint, hold):
+            after_terminal(terminal)
+        custody.require_current()
+
     return serve_late_pinned_installation(
         socket_path, custody, artifact,
         operation_id=operation_id,
-        digest="sha256:" + sha256(artifact).hexdigest(),
+        digest=digest,
         verify_installation=verify_current,
         verify_terminal=verify_terminal,
-        after_terminal=after_terminal,
+        after_terminal=check_players if coordination_requested else after_terminal,
     )
 
 

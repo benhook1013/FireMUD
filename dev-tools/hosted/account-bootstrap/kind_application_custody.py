@@ -35,6 +35,10 @@ class _GuardedHold:
         self._hold = hold
         self._scope_lock = scope_lock
 
+    @property
+    def uncertain(self) -> bool:
+        return self._hold.uncertain
+
     def serve(self, connection: socket.socket, *, idle_seconds: float = 120) -> None:
         # Exclude authenticated terminal teardown even between CURRENT queries.
         with self._scope_lock:

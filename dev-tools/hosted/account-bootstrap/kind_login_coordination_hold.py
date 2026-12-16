@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from threading import Event, Thread, Timer
 from uuid import UUID
 
 from kind_coordination_tls import RunScope
@@ -136,3 +137,56 @@ def private_coordination_socket(path: Path) -> Iterator[PrivateCoordinationSocke
 
         require_current()
         yield PrivateCoordinationSocket(listener, require_current, publish_digest)
+
+
+@contextmanager
+def serve_coordination_during_play(endpoint, hold, *, exchange_seconds=20):
+    """Keep the sealed Coordination receiver available while the run owner drives PLAY."""
+    if type(exchange_seconds) is not int or not 1 <= exchange_seconds <= 120:
+        raise ValueError("Coordination exchange requires a bounded lifetime")
+    stop = Event()
+    errors = []
+
+    def interrupt(connection):
+        try:
+            connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def serve():
+        listener = endpoint.listener
+        listener.settimeout(0.25)
+        try:
+            while not stop.is_set():
+                try:
+                    connection, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                with connection:
+                    if stop.is_set():
+                        break
+                    timer = Timer(exchange_seconds, interrupt, args=(connection,))
+                    timer.daemon = True
+                    timer.start()
+                    try:
+                        hold.serve(connection, idle_seconds=exchange_seconds)
+                    finally:
+                        timer.cancel()
+        except (OSError, RuntimeError, ValueError):
+            errors.append("Coordination receiver stopped during the player checks")
+
+    endpoint.require_current()
+    server = Thread(target=serve, name="kind-protected-coordination-hold", daemon=True)
+    server.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        server.join(exchange_seconds + 1)
+        if server.is_alive():
+            raise RuntimeError("Coordination receiver did not finish its held exchange")
+    if errors:
+        raise RuntimeError(errors[0])
+    if hold.uncertain:
+        raise RuntimeError("Coordination receiver did not confirm release of an issued scope")
+    endpoint.require_current()
