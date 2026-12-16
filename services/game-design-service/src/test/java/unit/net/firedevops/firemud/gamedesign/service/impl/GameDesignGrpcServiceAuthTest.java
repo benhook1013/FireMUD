@@ -258,7 +258,9 @@ class GameDesignGrpcServiceAuthTest {
     "true, true, SNAPSHOT_START_UNAVAILABLE, UNAVAILABLE",
     "true, true, SNAPSHOT_READ_UNAVAILABLE, UNAVAILABLE",
     "true, true, SNAPSHOT_DISCONNECTED, UNAVAILABLE",
-    "true, true, SNAPSHOT_FAILURE, INTERNAL"
+    "true, true, SNAPSHOT_FAILURE, INTERNAL",
+    "true, true, SNAPSHOT_RELEASE_MISSING, FAILED_PRECONDITION",
+    "true, true, SNAPSHOT_INVALID_STATE, INTERNAL"
   })
   void completeLaunchBindingReadDeniesEveryIdentityBeforeOwnerServiceAccess(
       boolean verifierConfigured,
@@ -380,6 +382,10 @@ class GameDesignGrpcServiceAuthTest {
               case "SNAPSHOT_DISCONNECTED" ->
                   new org.jooq.exception.DataAccessException(
                       privateDetail, new java.sql.SQLException(privateDetail, "08006"));
+              case "SNAPSHOT_RELEASE_MISSING" ->
+                  new IllegalArgumentException(
+                      "COMPLETE_LAUNCH_BINDING_RELEASE_BUNDLE_NOT_FOUND: " + privateDetail);
+              case "SNAPSHOT_INVALID_STATE" -> new IllegalArgumentException(privateDetail);
               default -> new IllegalStateException(privateDetail);
             });
       } else {
@@ -392,7 +398,9 @@ class GameDesignGrpcServiceAuthTest {
                 "SNAPSHOT_START_UNAVAILABLE",
                 "SNAPSHOT_READ_UNAVAILABLE",
                 "SNAPSHOT_DISCONNECTED",
-                "SNAPSHOT_FAILURE" ->
+                "SNAPSHOT_FAILURE",
+                "SNAPSHOT_RELEASE_MISSING",
+                "SNAPSHOT_INVALID_STATE" ->
                 null;
             case "MALFORMED_SCOPE" -> new IllegalArgumentException(privateDetail);
             case "INVALID_OWNER_READBACK" -> new IllegalStateException(privateDetail);
