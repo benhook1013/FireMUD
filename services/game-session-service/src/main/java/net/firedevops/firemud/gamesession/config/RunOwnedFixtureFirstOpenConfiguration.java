@@ -86,7 +86,8 @@ public class RunOwnedFixtureFirstOpenConfiguration {
         holds,
         admissions,
         new RunOwnedFixtureRuntimeCompletionRepository(dsl, launches),
-        new AuthenticatedCanonicalInitialAdmissionWorldVerifier(holds, intents, workloadNamespace),
+        AuthenticatedCanonicalInitialAdmissionWorldVerifier.forRunOwnedFixture(
+            holds, intents, workloadNamespace),
         transactionManager,
         workloadNamespace);
   }

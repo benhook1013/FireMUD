@@ -172,6 +172,20 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
     assertThat(attachReplay.holdIdentity().canonicalBytes())
         .isEqualTo(attached.holdIdentity().canonicalBytes());
 
+    var fenceInstances = new GameInstanceRepository(f.dsl);
+    assertThat(
+            flag(
+                f,
+                () -> {
+                  fenceInstances
+                      .findByTenantIdAndGameInstanceIdForUpdate(
+                          association.gameSessionTenantId(), launch.gameInstanceId())
+                      .orElseThrow();
+                  return fenceInstances.hasPendingRunOwnedFixtureAdmission(
+                      association.gameSessionTenantId(), launch.gameInstanceId());
+                }))
+        .isTrue();
+
     CanonicalInitialAdmissionRequest request = request(hold);
     CanonicalInitialAdmissionWorldProof worldProof = worldProof(request);
     assertThat(flag(f, () -> f.admissions.reserveFixtureStarting(request))).isTrue();
@@ -179,9 +193,10 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
     assertThat(
             f.dsl
                 .fetchSingle(
-                    "SELECT account_protection_id, fixture_provenance_digest, status, hold_binding_digest "
-                        + "FROM game_session_canonical_initial_admission_attempt "
-                        + "WHERE target_namespace = ? AND initial_admission_request_id = ?",
+                    "SELECT account_protection_id, fixture_provenance_digest, status,"
+                        + " hold_binding_digest FROM"
+                        + " game_session_canonical_initial_admission_attempt WHERE target_namespace"
+                        + " = ? AND initial_admission_request_id = ?",
                     NAMESPACE,
                     requestId)
                 .intoMap())
