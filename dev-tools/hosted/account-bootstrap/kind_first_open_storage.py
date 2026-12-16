@@ -17,7 +17,26 @@ _FIRST_OPEN_ENVIRONMENT = {
     "MANAGEMENT_ENDPOINT_HEALTH_GROUP_FIRSTOPEN_INCLUDE": "readinessState,db",
 }
 
-FIRST_OPEN_ROLE_BOOTSTRAP = """
+_ADMISSION_LOCK_BODY = """
+BEGIN
+    LOCK TABLE game_session_service.gameplay_admission_pointer,
+        game_session_service.gameplay_admission_pointer_event,
+        game_session_service.game_session_canonical_closed_admission_pointer_request,
+        game_session_service.gameplay_initial_admission_bind_catalog,
+        game_session_service.gameplay_initial_admission_bind_attempt
+    IN SHARE ROW EXCLUSIVE MODE;
+END;
+"""
+FIRST_OPEN_ADMISSION_LOCK_INSTALL = f"""
+CREATE FUNCTION game_session_service.lock_run_owned_first_open_admission_representations()
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog
+AS $lock${_ADMISSION_LOCK_BODY}$lock$;
+REVOKE ALL ON FUNCTION game_session_service.lock_run_owned_first_open_admission_representations() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION game_session_service.lock_run_owned_first_open_admission_representations()
+TO game_session_first_open;
+"""
+
+FIRST_OPEN_ROLE_BOOTSTRAP = rf"""
 BEGIN;
 DO $fixture$
 BEGIN
@@ -54,6 +73,10 @@ GRANT USAGE ON SEQUENCE
     game_session_service.gameplay_admission_pointer_id_seq,
     game_session_service.gameplay_admission_pointer_event_id_seq
 TO game_session_first_open;
+SELECT format('SET LOCAL ROLE %I', pg_get_userbyid(relowner))
+FROM pg_class WHERE oid = 'game_session_service.gameplay_admission_pointer'::regclass
+\gexec
+{FIRST_OPEN_ADMISSION_LOCK_INSTALL}
 COMMIT;
 """
 
@@ -64,6 +87,19 @@ WITH excluded(name) AS (VALUES
     ('tick_batch'), ('tick_effect')
 )
 SELECT current_user = :'role' AND session_user = current_user
+    AND EXISTS (
+        SELECT FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang
+        WHERE p.oid = to_regprocedure('game_session_service.lock_run_owned_first_open_admission_representations()')
+            AND p.prosecdef AND p.prokind = 'f' AND p.prorettype = 'void'::regtype
+            AND p.proowner = (SELECT relowner FROM pg_class
+                WHERE oid = 'game_session_service.gameplay_admission_pointer'::regclass)
+            AND p.proconfig = ARRAY['search_path=pg_catalog'] AND l.lanname = 'plpgsql'
+            AND p.prosrc = :'lock_body' AND has_function_privilege(p.oid, 'EXECUTE')
+            AND NOT EXISTS (
+                SELECT FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) acl
+                WHERE acl.grantee = 0 AND acl.privilege_type = 'EXECUTE'
+            )
+    )
     AND NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls)
     AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member = r.oid)
     AND NOT has_database_privilege(current_database(), 'CREATE')
@@ -72,6 +108,8 @@ SELECT current_user = :'role' AND session_user = current_user
         SELECT FROM pg_proc p
         JOIN pg_namespace n ON n.oid = p.pronamespace
         WHERE n.nspname = 'game_session_service' AND p.prosecdef
+            AND p.oid IS DISTINCT FROM to_regprocedure(
+                'game_session_service.lock_run_owned_first_open_admission_representations()')
             AND has_function_privilege(p.oid, 'EXECUTE')
     )
     AND NOT EXISTS (
@@ -89,7 +127,9 @@ FROM pg_roles r WHERE r.rolname = current_user;
 
 def require_first_open_game_session_storage(read_sql):
     """Use the installed workload's own authenticated connection, under the owner's hold."""
-    result = read_sql("game-session-service", _ROLE_READBACK, {"role": FIRST_OPEN_DATABASE_ROLE})
+    result = read_sql(
+        "game-session-service", _ROLE_READBACK, {"role": FIRST_OPEN_DATABASE_ROLE, "lock_body": _ADMISSION_LOCK_BODY},
+    )
     if result != "t":
         raise ValueError("Installed Game Session can write outside the first-OPEN SQL boundary")
 
