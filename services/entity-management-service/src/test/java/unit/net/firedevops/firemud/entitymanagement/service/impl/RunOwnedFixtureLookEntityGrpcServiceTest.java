@@ -2,25 +2,41 @@ package unit.net.firedevops.firemud.entitymanagement.service.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.google.protobuf.ByteString;
 import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import net.firedevops.firemud.common.security.SessionContext;
+import net.firedevops.firemud.common.smoke.RunOwnedInitialAdmissionFixtureWireCodec;
+import net.firedevops.firemud.common.smoke.RunOwnedInitialAdmissionFixtureWireTestData;
+import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
+import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
 import net.firedevops.firemud.entitymanagement.service.impl.RunOwnedFixtureLookEntityGrpcService;
 import net.firedevops.firemud.entitymanagement.v1.ReadRunOwnedFixtureGroundRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadRunOwnedFixtureGroundResponse;
+import net.firedevops.firemud.shared.v1.RoomInstanceRef;
 import org.jooq.DSLContext;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.mock.env.MockEnvironment;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.SimpleTransactionStatus;
 
 class RunOwnedFixtureLookEntityGrpcServiceTest {
   private final DSLContext dsl = mock(DSLContext.class);
@@ -81,11 +97,130 @@ class RunOwnedFixtureLookEntityGrpcServiceTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void verifiedFixtureGroundVerdictRequiresAnEmptyScope(boolean populated, @TempDir Path dir)
+      throws IOException {
+    var qualified = groundFixture(dir, true);
+    String game = qualified.request().getRoom().getGameInstanceId();
+    when(transactions.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
+    when(dsl.fetchValue(
+            any(String.class),
+            org.mockito.ArgumentMatchers.eq(game),
+            org.mockito.ArgumentMatchers.eq(game),
+            org.mockito.ArgumentMatchers.eq(game),
+            org.mockito.ArgumentMatchers.eq(game)))
+        .thenReturn(populated);
+    var result = new Result();
+    runAs(
+        "game-logic-service",
+        "dev",
+        () -> qualified.service().readRunOwnedFixtureGround(qualified.request(), result));
+
+    verify(dsl).execute("SET LOCAL statement_timeout = '1000ms'");
+    if (populated) {
+      assertThat(result.failure).isEqualTo(Status.Code.FAILED_PRECONDITION);
+      assertThat(result.response).isNull();
+      assertThat(result.completed).isFalse();
+    } else {
+      assertThat(result.failure).isNull();
+      assertThat(result.completed).isTrue();
+      assertThat(result.response.getRoom()).isEqualTo(qualified.request().getRoom());
+      assertThat(result.response.getEmptyGroundVerified()).isTrue();
+      assertThat(result.response.getEntitySnapshotId())
+          .isEqualTo(qualified.request().getRoom().getTenantId() + ":" + game + ":R-1");
+    }
+  }
+
+  @Test
+  void otherFixtureProvenanceRefusesBeforeGroundQuery(@TempDir Path dir) throws IOException {
+    var qualified = groundFixture(dir, false);
+    var result = new Result();
+    runAs(
+        "game-logic-service",
+        "dev",
+        () -> qualified.service().readRunOwnedFixtureGround(qualified.request(), result));
+    assertThat(result.failure).isEqualTo(Status.Code.PERMISSION_DENIED);
+    assertThat(result.response).isNull();
+    assertThat(result.completed).isFalse();
+    verifyNoInteractions(dsl, transactions);
+  }
+
+  private GroundFixture groundFixture(Path dir, boolean sameProvenance) throws IOException {
+    Path capability =
+        Files.writeString(
+            dir.resolve("capability.json"),
+            RunOwnedInitialAdmissionFixtureWireTestData.validCapabilityJson());
+    Path receipt =
+        Files.writeString(
+            dir.resolve("receipt.json"),
+            RunOwnedInitialAdmissionFixtureWireTestData.validSourceReceiptJson());
+    var wire =
+        RunOwnedInitialAdmissionFixtureWireCodec.parseCapability(Files.readAllBytes(capability));
+    var source =
+        RunOwnedInitialAdmissionFixtureWireCodec.parseSourceReceipt(
+            Files.readAllBytes(receipt), wire);
+    UUID tenant = source.creationEvidence().canonicalTenantId();
+    UUID game = UUID.fromString("41000000-0000-4000-8000-000000000001");
+    String provenance = sameProvenance ? source.fixturePolicySeal().evidenceDigest() : digest('9');
+    var world =
+        new WorldRunOwnedFixtureLifecycleEvidence(
+            new WorldCanonicalInstanceLifecycleEvidence.Request(
+                1,
+                UUID.fromString("41000000-0000-4000-8000-000000000002"),
+                "dev",
+                tenant,
+                "demo",
+                game,
+                UUID.fromString("41000000-0000-4000-8000-000000000003"),
+                "SHARED",
+                true,
+                "fixture-world-operation",
+                UUID.fromString("41000000-0000-4000-8000-000000000004"),
+                digest('1'),
+                digest('2'),
+                provenance),
+            provenance,
+            digest('3'),
+            "ACTIVE",
+            1,
+            2);
+    var request =
+        ReadRunOwnedFixtureGroundRequest.newBuilder()
+            .setRoom(
+                RoomInstanceRef.newBuilder()
+                    .setTenantId(tenant.toString())
+                    .setGameInstanceId(game.toString())
+                    .setRoomInstanceId("R-1"))
+            .setWorldFixtureLifecycle(ByteString.copyFrom(world.canonicalBytes()))
+            .build();
+    var receiver =
+        new RunOwnedFixtureLookEntityGrpcService(
+            dsl,
+            transactions,
+            new MockEnvironment().withProperty(PreV1GateWaivers.PROPERTY, "true"),
+            "dev",
+            wire.runId(),
+            wire.composeProjectName(),
+            capability.toString(),
+            receipt.toString());
+    return new GroundFixture(receiver, request);
+  }
+
+  private static String digest(char digit) {
+    return "sha256:" + String.valueOf(digit).repeat(64);
+  }
+
+  private record GroundFixture(
+      RunOwnedFixtureLookEntityGrpcService service, ReadRunOwnedFixtureGroundRequest request) {}
+
   private void assertRefused(Context context, Status.Code expected) {
     var request = mock(ReadRunOwnedFixtureGroundRequest.class);
     var result = new Result();
     context.run(() -> service.readRunOwnedFixtureGround(request, result));
     assertThat(result.failure).isEqualTo(expected);
+    assertThat(result.response).isNull();
+    assertThat(result.completed).isFalse();
     verifyNoInteractions(request, dsl, transactions);
   }
 
@@ -100,10 +235,12 @@ class RunOwnedFixtureLookEntityGrpcServiceTest {
 
   private static final class Result implements StreamObserver<ReadRunOwnedFixtureGroundResponse> {
     private Status.Code failure;
+    private ReadRunOwnedFixtureGroundResponse response;
+    private boolean completed;
 
     @Override
     public void onNext(ReadRunOwnedFixtureGroundResponse response) {
-      throw new AssertionError("unexpected fixture result");
+      this.response = response;
     }
 
     @Override
@@ -113,7 +250,7 @@ class RunOwnedFixtureLookEntityGrpcServiceTest {
 
     @Override
     public void onCompleted() {
-      throw new AssertionError("unexpected fixture completion");
+      completed = true;
     }
   }
 }
