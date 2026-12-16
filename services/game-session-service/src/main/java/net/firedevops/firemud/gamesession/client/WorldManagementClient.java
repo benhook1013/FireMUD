@@ -31,6 +31,7 @@ import net.firedevops.firemud.worldmanagement.v1.TerminateWorldInstanceResponse;
 import net.firedevops.firemud.worldmanagement.v1.ValidateWorldUpgradeMappingsRequest;
 import net.firedevops.firemud.worldmanagement.v1.ValidateWorldUpgradeMappingsResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldManagementServiceGrpc;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Primary;
 import org.springframework.stereotype.Component;
 
@@ -41,13 +42,27 @@ public final class WorldManagementClient
     extends AbstractBlockingGrpcClient<
         WorldManagementServiceGrpc.WorldManagementServiceBlockingStub> {
   private static final long CALL_DEADLINE_SECONDS = 5L;
+  private static final long INSTALLED_FIXTURE_DEADLINE_SECONDS = 60L;
 
+  private final long callDeadlineSeconds;
+
+  @Autowired
   public WorldManagementClient(
       ServiceEndpointsProperties endpoints,
       CommonGrpcClientProperties tlsProps,
       GrpcChannelFactory channelFactory,
       BlockingGrpcStubCustomizer stubCustomizer) {
+    this(endpoints, tlsProps, channelFactory, stubCustomizer, CALL_DEADLINE_SECONDS);
+  }
+
+  private WorldManagementClient(
+      ServiceEndpointsProperties endpoints,
+      CommonGrpcClientProperties tlsProps,
+      GrpcChannelFactory channelFactory,
+      BlockingGrpcStubCustomizer stubCustomizer,
+      long callDeadlineSeconds) {
     super(endpoints, tlsProps, channelFactory, stubCustomizer);
+    this.callDeadlineSeconds = callDeadlineSeconds;
   }
 
   /** Calls the protected World fixture lifecycle without sending a legacy application bearer. */
@@ -74,7 +89,10 @@ public final class WorldManagementClient
             return stub.withCallCredentials(new GrpcServerPeerIdentityCallCredentials(peer))
                 .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(peer));
           }
-        });
+        },
+        // A fixture lifecycle call covers multiple independently verified hold exchanges and owner
+        // reads.
+        INSTALLED_FIXTURE_DEADLINE_SECONDS);
   }
 
   @PostConstruct
@@ -303,6 +321,6 @@ public final class WorldManagementClient
   }
 
   private WorldManagementServiceGrpc.WorldManagementServiceBlockingStub callStub() {
-    return stub().withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS);
+    return stub().withDeadlineAfter(callDeadlineSeconds, TimeUnit.SECONDS);
   }
 }
