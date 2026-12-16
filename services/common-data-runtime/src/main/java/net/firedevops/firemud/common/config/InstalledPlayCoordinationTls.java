@@ -74,7 +74,8 @@ public final class InstalledPlayCoordinationTls {
     byte[] der = Base64.getDecoder().decode(match.group(1).replace("\r", "").replace("\n", ""));
     var ca =
         (X509Certificate)
-            CertificateFactory.getInstance("X.509").generateCertificate(new ByteArrayInputStream(der));
+            CertificateFactory.getInstance("X.509")
+                .generateCertificate(new ByteArrayInputStream(der));
     boolean[] keyUsage = ca.getKeyUsage();
     if (!Arrays.equals(der, ca.getEncoded())
         || ca.getBasicConstraints() < 0
