@@ -292,24 +292,28 @@ public class GameInstanceServiceImpl implements GameInstanceService {
 
     validateStartDependencies();
 
-    WorldInstanceLifecycleSnapshot prepared =
-        prepareRunOwnedWorldInstance(reserved, resolvedLaunchDescriptor, request);
-    if (prepared.getStatus()
-        == WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_PREPARING) {
-      reserved =
-          inTransaction(
-              () ->
-                  recordRunOwnedPreparingEpoch(
-                      request,
-                      requestDigest,
-                      resolvedLaunchDescriptor,
-                      gameInstanceId,
-                      prepared.getLifecycleEpoch()),
-              "record run-owned preparing epoch");
-    } else {
-      reserved =
-          reloadRunOwnedInitialLaunch(
-              request, requestDigest, resolvedLaunchDescriptor, gameInstanceId);
+    // A retained preparation epoch comes from this exact launch's committed World preparation.
+    // Resume through the existing lifecycle read and activation fence instead of preparing again.
+    if (reserved.getRunOwnedStartPreparingEpoch() == null) {
+      WorldInstanceLifecycleSnapshot prepared =
+          prepareRunOwnedWorldInstance(reserved, resolvedLaunchDescriptor, request);
+      if (prepared.getStatus()
+          == WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_PREPARING) {
+        reserved =
+            inTransaction(
+                () ->
+                    recordRunOwnedPreparingEpoch(
+                        request,
+                        requestDigest,
+                        resolvedLaunchDescriptor,
+                        gameInstanceId,
+                        prepared.getLifecycleEpoch()),
+                "record run-owned preparing epoch");
+      } else {
+        reserved =
+            reloadRunOwnedInitialLaunch(
+                request, requestDigest, resolvedLaunchDescriptor, gameInstanceId);
+      }
     }
 
     WorldInstanceLifecycleSnapshot current =
@@ -365,6 +369,9 @@ public class GameInstanceServiceImpl implements GameInstanceService {
   @Timed(value = "gamesession.stop")
   public GameInstanceDto stopSession(long sessionId) {
     GameInstanceDto runningState = inTransaction(() -> stageStopSession(sessionId), "stage stop");
+    if (STATUS_STOPPING.equals(runningState.status())) {
+      return reconcileStoppedSession(runningState);
+    }
     boolean worldTerminationRequested = false;
     boolean worldTerminationCompleted = false;
     try {
@@ -395,6 +402,34 @@ public class GameInstanceServiceImpl implements GameInstanceService {
       compensateStopFailure(runningState, worldTerminationRequested, worldTerminationCompleted);
       throw ex;
     }
+  }
+
+  private GameInstanceDto reconcileStoppedSession(GameInstanceDto retainedStopping) {
+    WorldInstanceLifecycleSnapshot lifecycle = readWorldInstanceLifecycle(retainedStopping);
+    if (lifecycle.getStatus()
+        != WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_TERMINATED) {
+      throw new LifecycleOutcomeException(
+          "WORLD_TERMINATION_IN_PROGRESS", "session termination is not yet confirmed");
+    }
+    return inTransaction(
+        () -> {
+          GameInstance current =
+              repository
+                  .findByTenantIdAndGameInstanceIdForUpdate(
+                      retainedStopping.tenantId(), retainedStopping.id())
+                  .orElseThrow(() -> new IllegalArgumentException("Session not found"));
+          if (STATUS_STOPPED.equals(current.getStatus())) {
+            return mapper.toDto(current);
+          }
+          if (!STATUS_STOPPING.equals(current.getStatus())) {
+            throw new LifecycleOutcomeException(
+                "SESSION_STOP_CHANGED", "session no longer has the retained stopping state");
+          }
+          sessionStateService.deleteState(retainedStopping.tenantId(), retainedStopping.id());
+          current.setStatus(STATUS_STOPPED);
+          return mapper.toDto(repository.save(current));
+        },
+        "reconcile terminated session");
   }
 
   @Override
@@ -429,8 +464,16 @@ public class GameInstanceServiceImpl implements GameInstanceService {
       if (existingRunningState != null) {
         GameInstance existingRunning =
             repository
-                .findById(existingRunningState.id())
+                .findByTenantIdAndGameInstanceIdForUpdate(
+                    request.tenantId(), existingRunningState.id())
                 .orElseThrow(() -> new IllegalArgumentException("Session not found"));
+        if (!STATUS_RUNNING.equals(existingRunning.getStatus())
+            || !Objects.equals(request.ownerAccountId(), existingRunning.getOwnerAccountId())) {
+          throw new LifecycleOutcomeException(
+              "SESSION_REPLACEMENT_CHANGED", "the previous running session changed");
+        }
+        requireNoPendingFixtureAdmission(existingRunning);
+        existingRunningState = snapshot(existingRunning);
         existingRunning.setStatus(STATUS_STOPPING);
         repository.save(existingRunning);
       }
@@ -472,14 +515,23 @@ public class GameInstanceServiceImpl implements GameInstanceService {
   }
 
   private GameInstanceDto stageStopSession(long sessionId) {
-    GameInstance instance =
-        repository
-            .findById(sessionId)
-            .orElseThrow(() -> new IllegalArgumentException("Session not found"));
+    GameInstance instance = lockSessionLifecycle(sessionId);
     GameInstanceDto runningState = snapshot(instance);
+    if (STATUS_STOPPING.equals(runningState.status())) {
+      return runningState;
+    }
+    requireNoPendingFixtureAdmission(instance);
     instance.setStatus(STATUS_STOPPING);
     repository.save(instance);
     return runningState;
+  }
+
+  private void requireNoPendingFixtureAdmission(GameInstance instance) {
+    if (repository.hasPendingRunOwnedFixtureAdmission(instance.getTenantId(), instance.getId())) {
+      throw new LifecycleOutcomeException(
+          "SESSION_INITIAL_ADMISSION_PENDING",
+          "the run-owned fixture must finish first admission before stopping");
+    }
   }
 
   private GameInstanceDto finalizeStoppedSession(long sessionId) {
@@ -492,14 +544,29 @@ public class GameInstanceServiceImpl implements GameInstanceService {
   }
 
   private GameInstanceDto stageRestartSession(long sessionId) {
-    GameInstance instance =
-        repository
-            .findById(sessionId)
-            .orElseThrow(() -> new IllegalArgumentException("Session not found"));
+    GameInstance instance = lockSessionLifecycle(sessionId);
+    if (repository.lockAndCheckRunOwnedFixtureForRestart(instance.getTenantId(), sessionId)) {
+      throw new LifecycleOutcomeException(
+          "FIXTURE_RESTART_UNSUPPORTED", "The run-owned fixture runtime does not support restart");
+    }
+    if (STATUS_STOPPING.equals(instance.getStatus())) {
+      throw new LifecycleOutcomeException(
+          "SESSION_STOP_IN_PROGRESS", "session termination has not completed");
+    }
     GameInstanceDto previousState = snapshot(instance);
     instance.setStatus(STATUS_STARTING);
     repository.save(instance);
     return previousState;
+  }
+
+  private GameInstance lockSessionLifecycle(long sessionId) {
+    GameInstance observed =
+        repository
+            .findById(sessionId)
+            .orElseThrow(() -> new IllegalArgumentException("Session not found"));
+    return repository
+        .findByTenantIdAndGameInstanceIdForUpdate(observed.getTenantId(), sessionId)
+        .orElseThrow(() -> new IllegalArgumentException("Session not found"));
   }
 
   private GameInstanceDto finalizeRestartedSession(long sessionId) {

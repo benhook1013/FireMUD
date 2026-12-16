@@ -21,7 +21,7 @@ class KindApplicationMappingTest(unittest.TestCase):
         authored = self.inventory["renderedInventory"]["workloads"]
         self.assertEqual(plan["workloads"].keys(), authored.keys())
         self.assertEqual(len(plan["workloads"]), 21)
-        self.assertEqual(sum(len(item["mounts"]) for item in plan["workloads"].values()), 43)
+        self.assertEqual(sum(len(item["mounts"]) for item in plan["workloads"].values()), 47)
         self.assertNotIn("run:signer/world-runtime-installation", plan["volumes"])
         for name, workload in plan["workloads"].items():
             with self.subTest(workload=name):
@@ -60,7 +60,7 @@ class KindApplicationMappingTest(unittest.TestCase):
             (
                 "run:authored-world-source",
                 "game-design-service",
-                ["game-session-service", "world-management-service"],
+                ["account-service", "entity-management-service", "game-session-service", "world-management-service"],
             ),
         ]:
             with self.subTest(volume=reference):

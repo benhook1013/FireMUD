@@ -13,6 +13,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog;
 import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog.Request;
 import net.firedevops.firemud.test.TestContainerImages;
@@ -20,9 +21,14 @@ import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -338,20 +344,7 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
                       f.schema)
                   .get(0, Long.class))
           .isEqualTo(1);
-      // Separate schema avoids changing the genuine World catalog. This table exercises only
-      // the installed predicate; no canonical materialization guards are removed or bypassed.
-      String receiver = f.probeSchema() + ".launch_receiver";
-      f.dsl.execute("CREATE SCHEMA " + f.probeSchema());
-      f.dsl.execute(
-          "CREATE TABLE "
-              + receiver
-              + "(canonical_game_instance_id UUID UNIQUE,canonical_target_namespace TEXT,status TEXT)");
-      f.dsl.execute(
-          "CREATE TRIGGER controlled_launch_predicate BEFORE INSERT OR UPDATE ON "
-              + receiver
-              + " FOR EACH ROW EXECUTE FUNCTION "
-              + f.schema
-              + ".world_require_registered_launch_owners()");
+      String receiver = f.createLaunchReceiver();
       var source = new ControlledInstallationSource(artifact());
       var registry = f.registry(source);
       registry.register();
@@ -377,6 +370,77 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
       assertThat(f.count("world_instance")).isZero();
       assertThat(f.count("world_canonical_instance_preparation")).isZero();
       assertThat(f.count("character_location")).isZero();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void holderDisconnectRetainsInstallationUntilSynchronousLaunchTransactionEnds(boolean commit) {
+    try (Fixture f = fixture(null)) {
+      String receiver = f.createLaunchReceiver();
+      var source = new ControlledInstallationSource(artifact());
+      var registry = f.registry(source);
+      var initial = registry.register();
+      byte[] replacement = artifact();
+      UUID instanceId = UUID.randomUUID();
+      var abort = new IllegalStateException("Controlled launch abort");
+      var completion = new AtomicReference<Integer>();
+      // This data source opens a separate connection, even inside the launch transaction.
+      var observer = DSL.using(f.source, SQLDialect.POSTGRES);
+      String count = "SELECT count(*) FROM " + receiver;
+      source.beforeRelease =
+          () -> {
+            assertThat(completion.get())
+                .isEqualTo(
+                    commit
+                        ? TransactionSynchronization.STATUS_COMMITTED
+                        : TransactionSynchronization.STATUS_ROLLED_BACK);
+            assertThat(observer.fetchSingle(count).get(0, Long.class)).isEqualTo(commit ? 1L : 0L);
+            assertThat(source.tryReplace(replacement)).isFalse();
+          };
+
+      var transaction = new TransactionTemplate(f.manager);
+      Supplier<Integer> launchOwner =
+          () ->
+              transaction.execute(status -> {
+                TransactionSynchronizationManager.registerSynchronization(
+                    new TransactionSynchronization() {
+                      @Override
+                      public void afterCompletion(int status) {
+                        completion.set(status);
+                      }
+                    });
+                assertThat(
+                        f.dsl.execute(
+                            "INSERT INTO " + receiver + " VALUES (?,?,'PREPARING')",
+                            instanceId,
+                            NAMESPACE))
+                    .isEqualTo(1);
+                source.disconnectTransport();
+                assertThatThrownBy(source::acquireCurrent)
+                    .isInstanceOf(
+                        WorldRuntimeInstallationRegistry.RegistryUnavailableException.class)
+                    .hasMessageContaining("transport");
+                assertThat(completion.get()).isNull();
+                assertThat(observer.fetchSingle(count).get(0, Long.class)).isZero();
+                assertThat(source.tryReplace(replacement)).isFalse();
+                if (!commit) throw abort;
+                return 1;
+              });
+      if (commit) {
+        assertThat(registry.withLaunchOwners(instanceId, launchOwner)).isEqualTo(1);
+      } else {
+        assertThatThrownBy(() -> registry.withLaunchOwners(instanceId, launchOwner))
+            .isSameAs(abort)
+            .satisfies(failure -> assertThat(failure.getSuppressed()).isEmpty());
+      }
+      assertThat(source.closed.get()).isEqualTo(2);
+      assertThat(source.tryReplace(replacement)).isTrue();
+      source.reconnectTransport();
+      source.beforeRelease = () -> {};
+      var next = registry.register();
+      assertThat(next.revision()).isGreaterThan(initial.revision());
+      assertThat(next.artifact().exactBytes()).isEqualTo(replacement);
     }
   }
 
@@ -743,6 +807,9 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
       implements WorldRuntimeInstallationRegistry.ProtectedInstallationSource {
     private final AtomicReference<byte[]> current;
     private final AtomicInteger closed = new AtomicInteger();
+    private int activeHolds;
+    private boolean transportConnected = true;
+    private Runnable beforeRelease = () -> {};
     private int changeOnCheck = -1;
     private byte[] replacement;
 
@@ -751,12 +818,40 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
     }
 
     private void replace(byte[] value) {
+      assertThat(tryReplace(value)).isTrue();
+    }
+
+    private synchronized boolean tryReplace(byte[] value) {
+      if (activeHolds != 0) return false;
       current.set(value.clone());
+      return true;
+    }
+
+    private synchronized void disconnectTransport() {
+      transportConnected = false;
+    }
+
+    private synchronized void reconnectTransport() {
+      transportConnected = true;
+    }
+
+    private synchronized void release() {
+      try {
+        beforeRelease.run();
+      } finally {
+        activeHolds--;
+        closed.incrementAndGet();
+      }
     }
 
     @Override
-    public WorldRuntimeInstallationRegistry.HeldInstallation acquireCurrent() {
+    public synchronized WorldRuntimeInstallationRegistry.HeldInstallation acquireCurrent() {
+      if (!transportConnected) {
+        throw new WorldRuntimeInstallationRegistry.RegistryUnavailableException(
+            "Controlled holder transport disconnected");
+      }
       byte[] held = current.get().clone();
+      activeHolds++;
       return new WorldRuntimeInstallationRegistry.HeldInstallation() {
         private int checks;
 
@@ -767,7 +862,8 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
 
         @Override
         public void requireCurrent() {
-          if (++checks == changeOnCheck) replace(replacement);
+          // The existing fault injection models a source that violates its hold contract.
+          if (++checks == changeOnCheck) current.set(replacement.clone());
           if (!Arrays.equals(held, current.get())) {
             throw new WorldRuntimeInstallationRegistry.RegistryUnavailableException(
                 "Controlled held installation changed");
@@ -776,7 +872,7 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
 
         @Override
         public void close() {
-          closed.incrementAndGet();
+          release();
         }
       };
     }
@@ -821,6 +917,24 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
       implements AutoCloseable {
     WorldRuntimeInstallationRegistry registry(ControlledInstallationSource source) {
       return new WorldRuntimeInstallationRegistry(dsl, manager, schema, NAMESPACE, source);
+    }
+
+    String createLaunchReceiver() {
+      // Separate schema avoids changing the genuine World catalog. This table exercises only
+      // the installed predicate; no canonical materialization guards are removed or bypassed.
+      String receiver = probeSchema() + ".launch_receiver";
+      dsl.execute("CREATE SCHEMA " + probeSchema());
+      dsl.execute(
+          "CREATE TABLE "
+              + receiver
+              + "(canonical_game_instance_id UUID PRIMARY KEY,canonical_target_namespace TEXT,status TEXT)");
+      dsl.execute(
+          "CREATE TRIGGER controlled_launch_predicate BEFORE INSERT OR UPDATE ON "
+              + receiver
+              + " FOR EACH ROW EXECUTE FUNCTION "
+              + schema
+              + ".world_require_registered_launch_owners()");
+      return receiver;
     }
 
     String probeSchema() {

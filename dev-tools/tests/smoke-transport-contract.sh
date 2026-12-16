@@ -2254,17 +2254,20 @@ for script in \
       { echo "$script must gate LOGIN on the configured WORLDS selector" >&2; exit 1; }
     grep -Fq 'require_unopened_worlds_response(responses)' "$script" ||
       { echo "$script must require the empty catalog before first OPEN" >&2; exit 1; }
+    assert_command_rejects \
+      "refusing held-admission qualification." \
+      env FIREMUD_SMOKE_ADMISSION_QUALIFICATION=held SMOKE_MUTATION_EXTENSION=true bash "$script"
   fi
   assert_command_rejects \
     "SMOKE_MUTATION_EXTENSION must be boolean" \
-    env SMOKE_MUTATION_EXTENSION=invalid bash "$script"
+    env FIREMUD_SMOKE_ADMISSION_QUALIFICATION=baseline SMOKE_MUTATION_EXTENSION=invalid bash "$script"
   assert_command_rejects \
     "Mutation extension requires SMOKE_MUTATION_BOUNDARY=run-owned-compose" \
-    env SMOKE_MUTATION_EXTENSION=true bash "$script"
+    env FIREMUD_SMOKE_ADMISSION_QUALIFICATION=baseline SMOKE_MUTATION_EXTENSION=true bash "$script"
   for project_name in docker smoke-full firemud-smoke- smoke-full--1 smoke-full-1- smoke-full-1-1-extra; do
     assert_command_rejects \
       "COMPOSE_PROJECT_NAME must exactly match firemud-smoke-contract-local" \
-      env SMOKE_MUTATION_EXTENSION=true \
+      env FIREMUD_SMOKE_ADMISSION_QUALIFICATION=baseline SMOKE_MUTATION_EXTENSION=true \
       SMOKE_MUTATION_BOUNDARY=run-owned-compose \
       GITHUB_ACTIONS=false \
       FIREMUD_SMOKE_RUN_ID=contract-local \
@@ -2272,7 +2275,7 @@ for script in \
   done
   assert_command_rejects \
     "SMOKE_MUTATION_BOUNDARY=restricted-synthetic is unavailable" \
-    env SMOKE_MUTATION_EXTENSION=true \
+    env FIREMUD_SMOKE_ADMISSION_QUALIFICATION=baseline SMOKE_MUTATION_EXTENSION=true \
     SMOKE_MUTATION_BOUNDARY=restricted-synthetic \
     GITHUB_ACTIONS=false \
     COMPOSE_PROJECT_NAME=firemud-smoke-contract bash "$script"
@@ -2285,7 +2288,7 @@ for script in \
   grep -q 'SMOKE_MUTATION_BOUNDARY=.*' "$script"
   grep -q 'require_smoke_mutation_boundary' "$script"
   grep -q 'run-owned-compose' "$script"
-  [[ "$script" == *"tcp-proxy-service/telnet-login-look-smoke.sh" ]] || grep -q 'login_play_look_steps' "$script"
+  [[ "$script" == *"tcp-proxy-service/telnet-login-look-smoke.sh" ]] || grep -q 'steps = login_play_look_steps(' "$script"
   grep -q 'gameplay_item_container_equipment_steps' "$script"
   if [[ "$script" == *"game-session-service/websocket-login-look-smoke.sh" ]]; then
     grep -Fq -- 'venv_directory = repo_root / ".venv-smoke"' "$script" ||
@@ -2315,7 +2318,7 @@ for script in \
   fi
   helper_source_line="$(grep -n 'run-owned-compose.sh' "$script" | head -1 | cut -d: -f1)"
   mutation_gate_line="$(grep -n '^[[:space:]]*require_smoke_mutation_boundary$' "$script" | head -1 | cut -d: -f1)"
-  endpoint_guard_line="$(grep -n 'Mutation mode requires' "$script" | head -1 | cut -d: -f1)"
+  endpoint_guard_line="$(grep -nF 'refusing endpoint override.' "$script" | head -1 | cut -d: -f1)"
   service_guard_line="$(grep -n '^[[:space:]]*require_run_owned_compose_service' "$script" | head -1 | cut -d: -f1)"
   # shellcheck disable=SC2016 # Match the literal shell variable in the target script.
   python_line="$(grep -n '\$PYTHON.*<<' "$script" | head -1 | cut -d: -f1)"
@@ -2327,6 +2330,14 @@ for script in \
     || "$service_guard_line" -ge "$python_line" ]]; then
     echo "executable shared mutation gate and transport consequences are not ordered before Python in $script" >&2
     exit 1
+  fi
+  if [[ "$script" == *"game-session-service/websocket-login-look-smoke.sh" ]]; then
+    held_guard_line="$(grep -nF 'refusing held-admission qualification.' "$script" | head -1 | cut -d: -f1)"
+    if [[ -z "$held_guard_line" || "$helper_source_line" -ge "$held_guard_line" \
+      || "$held_guard_line" -ge "$mutation_gate_line" ]]; then
+      echo "held WebSocket smoke must refuse mutations before Compose and Python in $script" >&2
+      exit 1
+    fi
   fi
   if grep -q '^[[:space:]]*require_run_owned_compose_project$' "$script"; then
     echo "transport-local mutation guard still calls the shared project gate directly in $script" >&2
@@ -2788,7 +2799,7 @@ run_owned_helper require_run_owned_compose_service tcp-proxy-service 2323 2323
 
 assert_command_rejects \
   "SMOKE_GAME_SESSION_WS_URL" \
-  env SMOKE_MUTATION_EXTENSION=true \
+  env FIREMUD_SMOKE_ADMISSION_QUALIFICATION=baseline SMOKE_MUTATION_EXTENSION=true \
   SMOKE_MUTATION_BOUNDARY=run-owned-compose \
   SMOKE_GAME_SESSION_WS_URL=ws://localhost:8085/ws \
   bash "$ROOT_DIR/services/game-session-service/websocket-login-look-smoke.sh"

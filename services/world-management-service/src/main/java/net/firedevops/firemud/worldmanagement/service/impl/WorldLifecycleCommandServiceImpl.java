@@ -487,7 +487,7 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
     return transaction;
   }
 
-  /** Present only where a runtime installation source is configured (Compose pre-v1 waiver). */
+  /** Present only where a protected runtime installation source is configured. */
   @Autowired(required = false)
   void setRuntimeInstallationRegistry(WorldRuntimeInstallationRegistry registry) {
     this.runtimeInstallationRegistry = registry;

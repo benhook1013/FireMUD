@@ -1,14 +1,18 @@
 package net.firedevops.firemud.gamesession.client;
 
+import io.grpc.stub.AbstractStub;
 import jakarta.annotation.PostConstruct;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 import javax.net.ssl.SSLException;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.AbstractBlockingGrpcClient;
 import net.firedevops.firemud.common.grpc.BlockingGrpcStubCustomizer;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
+import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
+import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.worldmanagement.v1.AcquireInitialAdmissionBindHoldRequest;
 import net.firedevops.firemud.worldmanagement.v1.AcquireInitialAdmissionBindHoldResponse;
@@ -27,10 +31,12 @@ import net.firedevops.firemud.worldmanagement.v1.TerminateWorldInstanceResponse;
 import net.firedevops.firemud.worldmanagement.v1.ValidateWorldUpgradeMappingsRequest;
 import net.firedevops.firemud.worldmanagement.v1.ValidateWorldUpgradeMappingsResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldManagementServiceGrpc;
+import org.springframework.context.annotation.Primary;
 import org.springframework.stereotype.Component;
 
 /** gRPC client for the World Management Service. */
 @Component
+@Primary
 public final class WorldManagementClient
     extends AbstractBlockingGrpcClient<
         WorldManagementServiceGrpc.WorldManagementServiceBlockingStub> {
@@ -42,6 +48,33 @@ public final class WorldManagementClient
       GrpcChannelFactory channelFactory,
       BlockingGrpcStubCustomizer stubCustomizer) {
     super(endpoints, tlsProps, channelFactory, stubCustomizer);
+  }
+
+  /** Calls the protected World fixture lifecycle without sending a legacy application bearer. */
+  public static WorldManagementClient forInstalledFixture(
+      ServiceEndpointsProperties endpoints,
+      CommonGrpcClientProperties tls,
+      GrpcChannelFactory channels,
+      String namespace) {
+    if (!"dev".equals(namespace)
+        || tls.isPlaintext()
+        || Stream.of(tls.getCertChain(), tls.getPrivateKey(), tls.getCaCert())
+            .anyMatch(value -> value == null || value.isBlank())) {
+      throw new IllegalArgumentException(
+          "Installed World lifecycle requires the dev workload mTLS");
+    }
+    var peer = "spiffe://firemud/ns/dev/sa/world-management-service";
+    return new WorldManagementClient(
+        endpoints,
+        tls,
+        channels,
+        new BlockingGrpcStubCustomizer() {
+          @Override
+          public <T extends AbstractStub<T>> T customize(T stub) {
+            return stub.withCallCredentials(new GrpcServerPeerIdentityCallCredentials(peer))
+                .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(peer));
+          }
+        });
   }
 
   @PostConstruct

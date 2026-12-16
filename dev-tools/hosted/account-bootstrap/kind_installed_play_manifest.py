@@ -29,6 +29,12 @@ from kind_coordination_tls import (
     receiver_coordination_prefix,
     receiver_coordination_reference,
 )
+from kind_first_open_lifecycle import (
+    first_open_owner_families,
+    read_committed_first_open,
+    terminate_installed_first_open,
+)
+from kind_first_open_storage import require_first_open_game_session_storage, stage_first_open_game_session_storage
 from kind_fixed_demo_observers import FixedDemoObserverInput, stage_fixed_demo_observers
 from kind_login_coordination_hold import (
     HOLD_ENABLED,
@@ -50,6 +56,9 @@ from kind_world_socket_backing import (
 
 _DATA = {"postgres", "redis-coord", "redis-cache", "minio", "minio-setup"}
 _RECEIVERS = {"account-service", "game-session-service"}
+_FIRST_OPEN_CATALOG_OBSERVERS = {
+    "automation-scripting-service", "entity-management-service", "social-groups-service",
+}
 _SIGNER_CAPABILITY_PATH = "/app/run-owned-initial-admission-capability.json"
 _SIGNER_CAPABILITY_FILE = "initial-admission-capability.json"
 _SIGNER_BOOT_OPT_IN = "FIREMUD_SMOKE_AUTHENTIC_SIGNER_READINESS_ENABLED"
@@ -121,6 +130,7 @@ class InstalledPlayManifest:
     input_stage: bytes
     workload_stages: dict[str, bytes]
     catalog_capture_request_id: UUID | None = None
+    first_open_only: bool = False
 
     def rendered_bytes(self, applied_stages: tuple[bytes, ...]) -> bytes:
         """Retain exact stage bytes in actual apply order, including late owner inputs."""
@@ -140,26 +150,39 @@ def serve_installed_play_fixture(
     declarations_bytes: bytes,
     *,
     socket_path: Path,
-    operation_id: str,
+    operation_id: UUID,
     verify_installation,
-    verify_terminal,
+    read_first_open_sql,
+    read_game_session_runtime_sql=None,
     read_catalog_capture=None,
     after_terminal=None,
     coordination_endpoint=None,
     read_coordination_owner=None,
+    termination_request_id=None,
+    execute_owner_sql=None,
 ):
     """Seal an exact applied installation and hold its World operation through terminal readback.
 
-    The run owner supplies both independent verifiers. Neither the artifact bytes nor
-    workload callbacks establish currentness or authorize replacement or cleanup.
+    The run owner verifies currentness and owns the independent read-only SQL transport.
+    World and Game Session native owner records must both establish the same first OPEN.
     """
     if socket_path.name != SOCKET_NAME:
         raise ValueError("Invalid fixture installation socket")
+    if not isinstance(operation_id, UUID) or operation_id.int == 0:
+        raise ValueError("Installed PLAY requires a nonnil fixture operation")
+    if manifest.first_open_only and read_game_session_runtime_sql is None:
+        raise ValueError("First OPEN requires readback from the installed Game Session runtime role")
     coordination_requested = coordination_endpoint is not None or read_coordination_owner is not None
     if coordination_requested and (
         coordination_endpoint is None or read_coordination_owner is None or after_terminal is None
     ):
         raise ValueError("Protected PLAY requires the live Coordination endpoint, owner and player checks")
+    termination_requested = termination_request_id is not None or execute_owner_sql is not None
+    if termination_requested and (
+        not manifest.first_open_only or not isinstance(termination_request_id, UUID)
+        or termination_request_id.int == 0 or termination_request_id == operation_id or execute_owner_sql is None
+    ):
+        raise ValueError("Fixture cleanup requires a distinct request and the restricted first-OPEN owners")
 
     producer = Path(__file__).resolve().parents[2] / "deploy" / "runtime-installation-inventory.py"
     artifact = runpy.run_path(str(producer))["produce"](
@@ -177,15 +200,24 @@ def serve_installed_play_fixture(
         if read_catalog_capture is None:
             raise ValueError("Fixture installation requires readback of the installed owner catalogs")
         captured = read_catalog_capture()
-        _verify_catalog_bindings(installation, manifest.catalog_capture_request_id, captured)
+        _verify_catalog_bindings(
+            installation, manifest.catalog_capture_request_id, captured,
+            first_open_only=manifest.first_open_only,
+        )
 
-        def verify_current(artifact, path):
-            if read_catalog_capture() != captured:
-                raise ValueError("Installed fixture owner catalog publication changed")
-            verify_installation(artifact, path)
     else:
-        verify_current = verify_installation
+        captured = None
     digest = "sha256:" + sha256(artifact).hexdigest()
+
+    def verify_current(artifact, path):
+        if captured is not None and read_catalog_capture() != captured:
+            raise ValueError("Installed fixture owner catalog publication changed")
+        if manifest.first_open_only:
+            require_first_open_game_session_storage(read_game_session_runtime_sql)
+        verify_installation(artifact, path)
+
+    def verify_terminal():
+        return read_committed_first_open(read_first_open_sql, operation_id, digest)
 
     def check_players(terminal):
         if terminal[2] != "committed":
@@ -198,14 +230,31 @@ def serve_installed_play_fixture(
             after_terminal(terminal)
         custody.require_current()
 
-    return serve_late_pinned_installation(
+    termination_result = None
+
+    def complete(terminal):
+        nonlocal termination_result
+        if coordination_requested:
+            check_players(terminal)
+        elif after_terminal is not None:
+            after_terminal(terminal)
+        if termination_requested:
+            if terminal[2] != "committed":
+                raise ValueError("Fixture cleanup requires an independently committed first OPEN")
+            termination_result = terminate_installed_first_open(
+                read_first_open_sql, execute_owner_sql, custody.require_current,
+                operation_id=operation_id, digest=digest, termination_request_id=termination_request_id,
+            )
+
+    first_open = serve_late_pinned_installation(
         socket_path, custody, artifact,
-        operation_id=operation_id,
+        operation_id=str(operation_id),
         digest=digest,
         verify_installation=verify_current,
         verify_terminal=verify_terminal,
-        after_terminal=check_players if coordination_requested else after_terminal,
+        after_terminal=complete if coordination_requested or after_terminal is not None or termination_requested else None,
     )
+    return termination_result if termination_requested else first_open
 
 
 def build_installed_play_manifest(
@@ -228,6 +277,8 @@ def build_installed_play_manifest(
     fixed_demo_observers: Mapping[str, FixedDemoObserverInput] | None = None,
     coordination_socket_owner_uid: int | None = None,
     coordination_transport: CoordinationTransport | None = None,
+    first_open_only: bool = False,
+    first_open_db_password: bytes | None = None,
 ) -> InstalledPlayManifest:
     """Render only the uninstalled objects while retaining the full installed workload roster.
 
@@ -305,6 +356,7 @@ def build_installed_play_manifest(
     deployments = build_receiver_deployments(
         namespace, receiver_pods, receiver_inputs,
         catalog_capture_request_id=catalog_capture_request_id,
+        first_open_only=first_open_only,
     )
     if coordination_socket_owner_uid is not None:
         mount_coordination_owner(deployments["game-session-service"], coordination_socket_owner_uid)
@@ -324,17 +376,35 @@ def build_installed_play_manifest(
         _stage_installed_signer(
             deployments, baseline, signer_capability, account_leaf_spki_sha256, account_signer_reader_gid,
         )
+        # The installed signer reads the real projected API trust and published JWKS.
+        pods.pop("pre-v1-kube-api")
+        baseline = [
+            obj for obj in baseline
+            if (obj["kind"], obj["metadata"]["name"]) != ("Service", "pre-v1-kube-api")
+        ]
     elif any(
         entry["name"] == _SIGNER_BOOT_OPT_IN for pin in receiver_inputs.values() for entry in pin.literal_env
     ):
         raise ValueError("Signer readiness opt-in requires independent run and Account leaf pins")
+    if first_open_only and fixed_demo_observers is None:
+        raise ValueError("First OPEN requires the exact fixed Demo observer set")
     if fixed_demo_observers is not None:
         services = {obj["metadata"]["name"]: obj for obj in baseline if obj["kind"] == "Service"}
-        observer_inputs = stage_fixed_demo_observers(pods, services, fixed_demo_observers, node, catalog_capture_request_id)
+        observer_inputs = stage_fixed_demo_observers(
+            pods, services, fixed_demo_observers, node, catalog_capture_request_id, include_entity=first_open_only,
+        )
         baseline.extend(observer_inputs)
     credential_secrets = _stage_coordination_receivers(
         namespace, deployments, coordination_transport, coordination_socket_owner_uid, signer_capability,
     )
+    if first_open_only:
+        if signer_capability is None or coordination_transport is None:
+            raise ValueError("First OPEN requires the protected signer and Coordination installation")
+        credential_secrets.append(
+            stage_first_open_game_session_storage(deployments["game-session-service"], first_open_db_password),
+        )
+    elif first_open_db_password is not None:
+        raise ValueError("Unexpected Game Session first-OPEN credential")
     verify_account_api_projection_stage(
         [
             *pods.values(),
@@ -406,10 +476,11 @@ def build_installed_play_manifest(
         b"".join(_document(obj) for obj in inputs_to_apply),
         {obj["metadata"]["name"]: _document(obj) for obj in workloads},
         catalog_capture_request_id,
+        first_open_only,
     )
 
 
-def _verify_catalog_bindings(installation, request_id, captured):
+def _verify_catalog_bindings(installation, request_id, captured, *, first_open_only=False):
     if (
         type(captured) is not CatalogOutputReadback
         or captured.request_id != request_id
@@ -425,16 +496,35 @@ def _verify_catalog_bindings(installation, request_id, captured):
         raise ValueError("Installation must bind the exact catalog publication")
     sources = json.loads(captured.exact_bytes)["sources"]
     for workload, source in sources.items():
-        owners = [
+        members = [
             member for member in installation["members"]
             if member["workloadName"] == workload and member["containerName"] == workload
-            and member["ownership"] == "RUNTIME_OWNER"
         ]
-        if len(owners) != 1 or not any(
+        if first_open_only and workload in _FIRST_OPEN_CATALOG_OBSERVERS:
+            # A catalog-only process contributes evidence through the captured input.
+            # Installed workload verification still has to exclude the corresponding writers.
+            if len(members) != 1 or members[0]["ownership"] != "NO_INSTANCE_STATE":
+                raise ValueError(f"Installation must bind {workload} as a first-OPEN catalog observer")
+            continue
+        if len(members) != 1 or members[0]["ownership"] != "RUNTIME_OWNER" or not any(
             entry["epoch"] == str(source["catalogEpoch"]) and entry["digest"] == source["catalogDigest"]
-            for entry in owners[0]["catalogSources"]
+            for entry in members[0]["catalogSources"]
         ):
             raise ValueError(f"Installation does not bind the installed {workload} catalog")
+        if first_open_only:
+            member = members[0]
+            contract = "world-runtime-family-catalog/v1" if workload == WORLD_NAME else (
+                "game-session-runtime-family-catalog/v1"
+            )
+            matching_sources = [
+                entry["sourceId"] for entry in member["catalogSources"]
+                if entry["contract"] == contract
+                and entry["epoch"] == str(source["catalogEpoch"]) and entry["digest"] == source["catalogDigest"]
+            ]
+            if len(matching_sources) != 1 or sorted(member["families"], key=lambda family: family["familyId"]) != (
+                first_open_owner_families(workload, matching_sources[0])
+            ):
+                raise ValueError(f"Installation does not bind the {workload} first-OPEN cleanup contract")
 
 
 
@@ -666,13 +756,26 @@ def _stage_installed_signer(deployments, baseline, capability_bytes, account_lea
     if not _has_exact_signer_capability(volume, mount["subPath"], baseline, capability_bytes):
         raise ValueError("Installed signer capability mode or bytes differ from the owner's input")
     account_container = account["containers"][0]
-    if any(item["mountPath"] == _SIGNER_CAPABILITY_PATH for item in account_container["volumeMounts"]) or any(
-        existing["name"] == volume["name"] for existing in account["volumes"]
-    ):
-        raise ValueError("Installed signer capability collides with an existing Account volume")
+    account_mounts = [
+        item for item in account_container["volumeMounts"]
+        if item["mountPath"] == _SIGNER_CAPABILITY_PATH
+    ]
+    account_volumes = [existing for existing in account["volumes"] if existing["name"] == volume["name"]]
+    if account_mounts or account_volumes:
+        if account_mounts != [mount] or len(account_volumes) != 1:
+            raise ValueError("Installed signer capability collides with an existing Account volume")
+        previous, = account_volumes
+        normalized = deepcopy(previous)
+        _, selected, _ = _signer_capability_projection(normalized)
+        item, = selected["items"]
+        item["mode"] = 0o444
+        if normalized != volume:
+            raise ValueError("Installed signer capability collides with an existing Account volume")
+        account["volumes"][account["volumes"].index(previous)] = normalized
+    else:
+        account_container["volumeMounts"].append(deepcopy(mount))
+        account["volumes"].append(deepcopy(volume))
     account_container["env"] = deepcopy(RECEIVER_IDENTITY_ENV) + account_container["env"]
-    account_container["volumeMounts"].append(deepcopy(mount))
-    account["volumes"].append(deepcopy(volume))
 
 
 def _project_public_jwks(spec):
@@ -691,7 +794,7 @@ def _project_public_jwks(spec):
     }
 
 
-def _has_exact_signer_capability(volume, sub_path, baseline, capability_bytes):
+def _signer_capability_projection(volume):
     projection = volume.get("projected")
     if projection:
         (source,) = projection["sources"]
@@ -699,6 +802,11 @@ def _has_exact_signer_capability(volume, sub_path, baseline, capability_bytes):
     else:
         kind, selected = next((key, volume[key]) for key in ("configMap", "secret") if key in volume)
         projection = selected
+    return kind, selected, projection
+
+
+def _has_exact_signer_capability(volume, sub_path, baseline, capability_bytes):
+    kind, selected, projection = _signer_capability_projection(volume)
     (item,) = selected["items"]
     if (
         item["path"] != sub_path

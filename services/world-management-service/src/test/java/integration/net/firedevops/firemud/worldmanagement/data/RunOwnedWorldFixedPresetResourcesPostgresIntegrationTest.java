@@ -991,6 +991,191 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
   }
 
   @Test
+  void privateFixtureCleanupRejectsWrongIdentityAndActiveLifecycleWithoutMutatingRows()
+      throws Exception {
+    var evidence = controlledEvidence();
+    var service = nativeService(evidence);
+    prepareWithInstallation(service, evidence);
+    RunOwnedWorldFixtureLifecycleTestFactory.activate(
+        service, evidence, controlledInstallation, 1L);
+    var association =
+        associationRepository()
+            .readRunOwnedFixtureAssociation(
+                evidence, RunOwnedWorldFixtureEvidenceTestFixtures.request(evidence));
+    var identity = association.identity();
+    var privateKeys = association.worldPrivateKeys();
+    String cleanup =
+        """
+        SELECT * FROM world_cleanup_run_owned_fixed_preset(
+            ?,?::varchar,?,?,?::varchar,?,?::varchar,?,?::varchar,?,?)
+        """;
+    long topologyCount =
+        scalarLong(
+            "SELECT count(*) FROM world_canonical_instance_topology_identity WHERE world_instance_id=?",
+            association.worldInstanceId());
+    assertThat(topologyCount).isEqualTo(6);
+    var request = UUID.randomUUID().toString();
+    var digest = "sha256:" + "0".repeat(64);
+    assertThatThrownBy(() ->
+            dsl.fetch(
+                cleanup,
+                identity.canonicalGameInstanceId(),
+                identity.targetNamespace(),
+                UUID.randomUUID(),
+                identity.playableStateNamespaceId(),
+                identity.playableStateScope(),
+                3L,
+                request,
+                1L,
+                digest,
+                association.worldInstanceId(),
+                privateKeys.gameInstanceId()))
+        .hasMessageContaining("Exact run-owned World association required");
+    assertThatThrownBy(() ->
+            dsl.fetch(
+                cleanup,
+                identity.canonicalGameInstanceId(),
+                identity.targetNamespace(),
+                identity.canonicalTenantId(),
+                identity.playableStateNamespaceId(),
+                identity.playableStateScope(),
+                3L,
+                request,
+                1L,
+                digest,
+                association.worldInstanceId(),
+                privateKeys.gameInstanceId()))
+        .hasMessageContaining("Exact TERMINATING World lifecycle required");
+    assertThat(scalarLong("SELECT count(*) FROM world_fixture_topology_delete_execution")).isZero();
+    assertThat(scalarLong("SELECT count(*) FROM world_runtime_termination_owner_ack")).isZero();
+    assertThat(
+            scalarLong(
+                "SELECT count(*) FROM room_instance WHERE tenant_id=? AND game_instance_id=?",
+                privateKeys.tenantId(),
+                privateKeys.gameInstanceId()))
+        .isEqualTo(2);
+    assertThat(
+            scalarLong(
+                "SELECT count(*) FROM world_canonical_instance_topology_identity WHERE world_instance_id=?",
+                association.worldInstanceId()))
+        .isEqualTo(topologyCount);
+  }
+
+  @Test
+  void privateFixtureDrainFreezesItsOwnersAndAllowsExactLocalCleanupReplay() throws Exception {
+    var evidence = controlledEvidence();
+    var service = nativeService(evidence);
+    prepareWithInstallation(service, evidence);
+    RunOwnedWorldFixtureLifecycleTestFactory.activate(
+        service, evidence, controlledInstallation, 1L);
+    var association =
+        associationRepository()
+            .readRunOwnedFixtureAssociation(
+                evidence, RunOwnedWorldFixtureEvidenceTestFixtures.request(evidence));
+    var identity = association.identity();
+    var keys = association.worldPrivateKeys();
+    var instance = identity.canonicalGameInstanceId();
+    var request = UUID.randomUUID().toString();
+    var draining =
+        dsl.fetchSingle(
+                """
+                SELECT convert_to(jsonb_build_object(
+                    'schema','firemud.game-session-run-owned-fixture-draining/v1','namespace',?::text,
+                    'canonicalTenantId',?::uuid,'canonicalGameInstanceId',?::uuid,
+                    'gameSessionTenantId',?::bigint,'gameSessionGameInstanceId',?::bigint,
+                    'terminationRequestId',?::text,'status','STOPPING','worldLifecycleEpoch',2,
+                    'fixtureProvenanceDigest',?::text)::text,'UTF8')
+                """,
+                identity.targetNamespace(),
+                identity.canonicalTenantId(),
+                instance,
+                evidence.gameSessionAssociation().gameSessionTenantId(),
+                evidence.gameSessionAssociation().gameInstanceId(),
+                request,
+                evidence.gameSessionAssociation().fixturePolicySeal().evidenceDigest())
+            .get(0, byte[].class);
+    String begin =
+        "SELECT status FROM world_begin_run_owned_fixture_termination(?,?::bigint,?::varchar,?)";
+    assertThatThrownBy(() -> dsl.fetch(begin, instance, 2L, request + "-foreign", draining))
+        .hasMessageContaining("Game Session draining evidence does not match");
+    assertThat(dsl.fetchSingle(begin, instance, 2L, request, draining).get(0, String.class))
+        .isEqualTo("TERMINATING");
+    assertThat(dsl.fetchSingle(begin, instance, 2L, request, draining).get(0, String.class))
+        .isEqualTo("TERMINATING");
+
+    var snapshot =
+        dsl.fetchSingle(
+            """
+            SELECT lifecycle_epoch, registry_revision, artifact_digest
+            FROM world_runtime_termination_owner_snapshot WHERE canonical_game_instance_id=?
+            """,
+            instance);
+    assertThat(snapshot.get("lifecycle_epoch", Long.class)).isEqualTo(3L);
+    String finish =
+        "SELECT status, lifecycle_epoch FROM world_finish_run_owned_fixture_termination("
+            + "?,?::bigint,?::varchar,?::bigint,?::varchar)";
+    Object[] finishParameters = {
+      instance,
+      3L,
+      request,
+      snapshot.get("registry_revision", Long.class),
+      snapshot.get("artifact_digest", String.class)
+    };
+    assertThatThrownBy(() -> dsl.fetch(finish, finishParameters))
+        .hasMessageContaining("requires every exact committed owner acknowledgement");
+    String cleanup =
+        """
+        SELECT evidence_digest FROM world_cleanup_run_owned_fixed_preset(
+            ?,?::varchar,?,?,?::varchar,?,?::varchar,?,?::varchar,?,?)
+        """;
+    Object[] parameters = {
+      instance,
+      identity.targetNamespace(),
+      identity.canonicalTenantId(),
+      identity.playableStateNamespaceId(),
+      identity.playableStateScope(),
+      3L,
+      request,
+      snapshot.get("registry_revision", Long.class),
+      snapshot.get("artifact_digest", String.class),
+      association.worldInstanceId(),
+      keys.gameInstanceId()
+    };
+    String acknowledgement = dsl.fetchSingle(cleanup, parameters).get(0, String.class);
+    assertThat(dsl.fetchSingle(cleanup, parameters).get(0, String.class))
+        .isEqualTo(acknowledgement);
+    for (String relation :
+        List.of("region_instance", "zone_instance", "room_instance", "room_instance_exit")) {
+      assertThat(
+              scalarLong(
+                  "SELECT count(*) FROM " + relation + " WHERE tenant_id=? AND game_instance_id=?",
+                  keys.tenantId(),
+                  keys.gameInstanceId()))
+          .as(relation)
+          .isZero();
+    }
+    assertThat(scalarLong("SELECT count(*) FROM world_fixture_topology_delete_execution")).isZero();
+    assertThat(scalarLong("SELECT count(*) FROM world_runtime_termination_owner_ack")).isEqualTo(1);
+    assertThatThrownBy(() ->
+            dsl.execute(
+                "UPDATE world_instance SET status='TERMINATED', lifecycle_epoch=4, "
+                    + "row_version=row_version+1, terminated_at=CURRENT_TIMESTAMP WHERE id=?",
+                association.worldInstanceId()))
+        .hasMessageContaining("World tenant key is reserved for a canonical authored source");
+    var terminal = dsl.fetchSingle(finish, finishParameters);
+    assertThat(terminal.get("status", String.class)).isEqualTo("TERMINATED");
+    assertThat(terminal.get("lifecycle_epoch", Long.class)).isEqualTo(4L);
+    assertThat(dsl.fetchSingle(finish, finishParameters)).isEqualTo(terminal);
+    assertThat(dsl.fetchSingle(begin, instance, 2L, request, draining).get(0, String.class))
+        .isEqualTo("TERMINATED");
+    assertThat(
+            scalarLong(
+                "SELECT count(*) FROM world_canonical_instance_topology_identity WHERE world_instance_id=?",
+                association.worldInstanceId()))
+        .isEqualTo(6);
+  }
+
+  @Test
   void fixtureActivationMovesOriginalPreparingEpochToActiveOnceAndReplaysExactly()
       throws Exception {
     var evidence = controlledEvidence();
@@ -2160,6 +2345,9 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     versions.add("1070");
     versions.add("1070.1");
     versions.add("1070.2");
+    versions.add("1070.3");
+    versions.add("1070.4");
+    versions.add("1070.5");
     return List.copyOf(versions);
   }
 
@@ -2296,24 +2484,38 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     member.put("workloadApiVersion", "v1");
     member.put("workloadKind", "Pod");
     member.put("workloadNamespace", "dev");
-    member.put("workloadName", "synthetic-world");
+    member.put("workloadName", "world-management-service");
     member.put("containerKind", "APPLICATION");
-    member.put("containerName", "world");
+    member.put("containerName", "world-management-service");
     member.put("image", "registry.example/synthetic/world@sha256:" + "d".repeat(64));
     member.put("ownerId", "world-management-service");
     member.put("ownership", "RUNTIME_OWNER");
     var source = member.putArray("catalogSources").addObject();
     source.put("sourceId", "synthetic-world-sql");
-    source.put("contract", "synthetic/world/catalog/v1");
-    source.put("epoch", "1");
-    source.put("digest", "sha256:" + "e".repeat(64));
-    var family = member.putArray("families").addObject();
-    family.put("familyId", "synthetic-world-state");
-    family.put("catalogSourceId", "synthetic-world-sql");
-    family.put("replacementClass", "S3");
-    var cleanup = family.putObject("cleanupContract");
-    for (String field : List.of("operation", "requestIdentity", "acknowledgement", "retention"))
-      cleanup.put(field, "synthetic/world/" + field + "/v1");
+    source.put("contract", "world-runtime-family-catalog/v1");
+    var latestCatalog =
+        dsl.fetchSingle(
+            "SELECT catalog_epoch,catalog_digest FROM world_runtime_family_catalog_epoch ORDER BY catalog_epoch DESC LIMIT 1");
+    source.put("epoch", latestCatalog.get("catalog_epoch", Long.class).toString());
+    source.put("digest", latestCatalog.get("catalog_digest", String.class));
+    var families = member.putArray("families");
+    for (String name :
+        List.of(
+            "region_instance",
+            "room_instance",
+            "room_instance_exit",
+            "world_instance",
+            "zone_instance")) {
+      var family = families.addObject();
+      family.put("familyId", name);
+      family.put("catalogSourceId", "synthetic-world-sql");
+      family.put("replacementClass", "S3");
+      var cleanup = family.putObject("cleanupContract");
+      cleanup.put("operation", "world-cleanup-run-owned-fixed-preset/v1");
+      cleanup.put("requestIdentity", "world-runtime-termination-snapshot/v1");
+      cleanup.put("acknowledgement", "world-run-owned-fixed-preset-cleanup-ack/v1");
+      cleanup.put("retention", "world-run-owned-fixed-preset-retain-provenance/v1");
+    }
     byte[] exact = objectMapper.writeValueAsBytes(artifact);
     var registry =
         new WorldRuntimeInstallationRegistry(
