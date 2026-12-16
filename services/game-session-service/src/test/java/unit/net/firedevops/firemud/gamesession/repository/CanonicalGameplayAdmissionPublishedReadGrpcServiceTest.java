@@ -556,6 +556,7 @@ class CanonicalGameplayAdmissionPublishedReadGrpcServiceTest {
     verify(f.published, times(2)).readCurrentAdmissionSource(selector);
     var worldRequest = encodedWorld.getValue().request();
     assertThat(worldRequest.readRequestId()).isEqualTo(selector.requestUuid());
+    assertThat(worldRequest.controlPlaneRequestId()).isEqualTo("controlled-launch");
     assertThat(worldRequest.canonicalVersionId()).isEqualTo(selector.canonicalVersionUuid());
     assertThat(worldRequest.expectedDescriptorRequestDigest())
         .isEqualTo("sha256:" + "a".repeat(64));

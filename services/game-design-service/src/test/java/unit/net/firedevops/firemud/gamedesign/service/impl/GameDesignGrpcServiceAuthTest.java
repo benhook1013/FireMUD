@@ -252,7 +252,13 @@ class GameDesignGrpcServiceAuthTest {
     "true, false, MALFORMED_SCOPE, INVALID_ARGUMENT",
     "true, true, MALFORMED_SCOPE, INVALID_ARGUMENT",
     "true, false, INVALID_OWNER_READBACK, INTERNAL",
-    "true, true, INVALID_OWNER_READBACK, INTERNAL"
+    "true, true, INVALID_OWNER_READBACK, INTERNAL",
+    "true, true, DESCRIPTOR_MISMATCH, FAILED_PRECONDITION",
+    "true, true, ATTESTATION_MISMATCH, FAILED_PRECONDITION",
+    "true, true, SNAPSHOT_START_UNAVAILABLE, UNAVAILABLE",
+    "true, true, SNAPSHOT_READ_UNAVAILABLE, UNAVAILABLE",
+    "true, true, SNAPSHOT_DISCONNECTED, UNAVAILABLE",
+    "true, true, SNAPSHOT_FAILURE, INTERNAL"
   })
   void completeLaunchBindingReadDeniesEveryIdentityBeforeOwnerServiceAccess(
       boolean verifierConfigured,
@@ -300,8 +306,7 @@ class GameDesignGrpcServiceAuthTest {
             .build();
     RpcCall<GetCompleteLaunchBindingResponse> scopedCall =
         observer -> service.getCompleteLaunchBinding(request, observer);
-    Function<GetCompleteLaunchBindingResponse, String> errorCode =
-        response -> response.getError().getCode();
+    Function<GetCompleteLaunchBindingResponse, String> errorCode = null;
     assertDeniedMatrix(scopedCall, errorCode, "game-session-service", "entity-management-service");
     assertDenied(
         scopedCall, errorCode, "world-management-service", "other-namespace", Identity.PEER);
@@ -324,19 +329,16 @@ class GameDesignGrpcServiceAuthTest {
           GrpcPeerIdentity.parseUri(
                   "spiffe://firemud/ns/" + WORKLOAD_NAMESPACE + "/sa/world-management-service")
               .orElseThrow();
-      var denied = new AtomicReference<GetCompleteLaunchBindingResponse>();
+      var denied = Mockito.mock(StreamObserver.class);
       SessionContext.setContext("1", List.of("player"), Map.of());
       try {
         Context.current()
             .withValue(GrpcPeerIdentity.CONTEXT_KEY, scopedWorld)
-            .run(() -> scopedCall.invoke(responseObserver(denied)));
+            .run(() -> scopedCall.invoke(denied));
       } finally {
         SessionContext.clear();
       }
-      assertNotNull(denied.get());
-      assertEquals("PERMISSION_DENIED", denied.get().getError().getCode());
-      assertFalse(denied.get().hasLaunchDescriptor());
-      assertFalse(denied.get().hasReleaseAttestation());
+      assertPermissionDenied(denied);
       verifyNoInteractions(bindingService, verifier);
 
       var descriptor =
@@ -348,22 +350,50 @@ class GameDesignGrpcServiceAuthTest {
                   .class);
       var binding =
           Mockito.mock(net.firedevops.firemud.gamedesign.dto.CompleteLaunchBindingDto.class);
-      Mockito.when(descriptor.launchDescriptorId()).thenReturn("descriptor");
-      Mockito.when(release.evidenceDigest()).thenReturn("release-digest");
+      boolean descriptorMismatch = "DESCRIPTOR_MISMATCH".equals(failureKind);
+      boolean attestationMismatch = "ATTESTATION_MISMATCH".equals(failureKind);
+      Mockito.when(descriptor.launchDescriptorId())
+          .thenReturn(descriptorMismatch ? "different-descriptor" : "descriptor");
+      Mockito.when(release.evidenceDigest())
+          .thenReturn(attestationMismatch ? "different-digest" : "release-digest");
       Mockito.when(binding.descriptor()).thenReturn(descriptor);
       Mockito.when(binding.releaseAttestation()).thenReturn(release);
-      Mockito.when(
+      var ownerRead =
+          Mockito.when(
               bindingService.getCompleteLaunchBinding(
                   Mockito.any(),
                   Mockito.any(),
                   Mockito.anyString(),
                   Mockito.anyString(),
                   Mockito.anyString(),
-                  Mockito.anyString()))
-          .thenReturn(binding);
+                  Mockito.anyString()));
       String privateDetail = "private owner failure detail";
+      boolean snapshotFailure = failureKind.startsWith("SNAPSHOT_");
+      if (snapshotFailure) {
+        ownerRead.thenThrow(
+            switch (failureKind) {
+              case "SNAPSHOT_START_UNAVAILABLE" ->
+                  new org.springframework.transaction.CannotCreateTransactionException(
+                      privateDetail);
+              case "SNAPSHOT_READ_UNAVAILABLE" ->
+                  new org.springframework.dao.DataAccessResourceFailureException(privateDetail);
+              case "SNAPSHOT_DISCONNECTED" ->
+                  new org.jooq.exception.DataAccessException(
+                      privateDetail, new java.sql.SQLException(privateDetail, "08006"));
+              default -> new IllegalStateException(privateDetail);
+            });
+      } else {
+        ownerRead.thenReturn(binding);
+      }
       RuntimeException injected =
           switch (failureKind) {
+            case "DESCRIPTOR_MISMATCH",
+                "ATTESTATION_MISMATCH",
+                "SNAPSHOT_START_UNAVAILABLE",
+                "SNAPSHOT_READ_UNAVAILABLE",
+                "SNAPSHOT_DISCONNECTED",
+                "SNAPSHOT_FAILURE" ->
+                null;
             case "MALFORMED_SCOPE" -> new IllegalArgumentException(privateDetail);
             case "INVALID_OWNER_READBACK" -> new IllegalStateException(privateDetail);
             default ->
@@ -371,10 +401,12 @@ class GameDesignGrpcServiceAuthTest {
                     .withDescription(privateDetail)
                     .asRuntimeException();
           };
-      if (failureAfterRead) {
-        Mockito.doNothing().doThrow(injected).when(verifier).verify(request);
-      } else {
-        Mockito.doThrow(injected).when(verifier).verify(request);
+      if (injected != null) {
+        if (failureAfterRead) {
+          Mockito.doNothing().doThrow(injected).when(verifier).verify(request);
+        } else {
+          Mockito.doThrow(injected).when(verifier).verify(request);
+        }
       }
 
       var failure = new AtomicReference<Throwable>();
@@ -393,9 +425,19 @@ class GameDesignGrpcServiceAuthTest {
       Context.current()
           .withValue(GrpcPeerIdentity.CONTEXT_KEY, world)
           .run(() -> service.getCompleteLaunchBinding(request, observer));
-      Mockito.verify(verifier, Mockito.times(failureAfterRead ? 2 : 1)).verify(request);
+      Mockito.verify(verifier, Mockito.times(failureAfterRead && injected != null ? 2 : 1))
+          .verify(request);
       if (!failureAfterRead) {
         verifyNoInteractions(bindingService);
+      } else if (descriptorMismatch || attestationMismatch || snapshotFailure) {
+        Mockito.verify(bindingService)
+            .getCompleteLaunchBinding(
+                Mockito.any(),
+                Mockito.any(),
+                Mockito.anyString(),
+                Mockito.anyString(),
+                Mockito.anyString(),
+                Mockito.anyString());
       }
       Mockito.verify(observer, Mockito.never()).onNext(Mockito.any());
       Mockito.verify(observer, Mockito.never()).onCompleted();
@@ -535,7 +577,10 @@ class GameDesignGrpcServiceAuthTest {
     }
 
     AtomicReference<R> response = new AtomicReference<>();
-    Runnable operation = () -> call.invoke(responseObserver(response));
+    @SuppressWarnings("unchecked")
+    StreamObserver<R> transport = errorCode == null ? Mockito.mock(StreamObserver.class) : null;
+    Runnable operation =
+        () -> call.invoke(transport == null ? responseObserver(response) : transport);
     if (identity == Identity.PEER) {
       GrpcPeerIdentity peer =
           GrpcPeerIdentity.parseUri("spiffe://firemud/ns/" + namespace + "/sa/" + service)
@@ -545,8 +590,22 @@ class GameDesignGrpcServiceAuthTest {
       Context.ROOT.run(operation);
     }
 
-    assertNotNull(response.get());
-    assertEquals("PERMISSION_DENIED", errorCode.apply(response.get()));
+    if (transport != null) {
+      assertPermissionDenied(transport);
+    } else {
+      assertNotNull(response.get());
+      assertEquals("PERMISSION_DENIED", errorCode.apply(response.get()));
+    }
+  }
+
+  private void assertPermissionDenied(StreamObserver<?> observer) {
+    var error = org.mockito.ArgumentCaptor.forClass(Throwable.class);
+    Mockito.verify(observer).onError(error.capture());
+    Mockito.verify(observer, Mockito.never()).onNext(Mockito.any());
+    Mockito.verify(observer, Mockito.never()).onCompleted();
+    assertEquals(
+        io.grpc.Status.Code.PERMISSION_DENIED,
+        io.grpc.Status.fromThrowable(error.getValue()).getCode());
   }
 
   private <R> StreamObserver<R> responseObserver(AtomicReference<R> response) {
