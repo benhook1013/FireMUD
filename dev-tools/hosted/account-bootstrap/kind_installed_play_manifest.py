@@ -186,6 +186,7 @@ def build_installed_play_manifest(
     world_socket_owner_uid: int | None = None,
     signer_capability: bytes | None = None,
     account_leaf_spki_sha256: str | None = None,
+    account_signer_reader_gid: int | None = None,
 ) -> InstalledPlayManifest:
     """Render only the uninstalled objects while retaining the full installed workload roster.
 
@@ -247,8 +248,10 @@ def build_installed_play_manifest(
         catalog_capture_request_id=catalog_capture_request_id,
     )
     _stage_account(deployments["account-service"], account_stage)
-    if signer_capability is not None or account_leaf_spki_sha256 is not None:
-        _stage_installed_signer(deployments, baseline, signer_capability, account_leaf_spki_sha256)
+    if any(value is not None for value in (signer_capability, account_leaf_spki_sha256, account_signer_reader_gid)):
+        _stage_installed_signer(
+            deployments, baseline, signer_capability, account_leaf_spki_sha256, account_signer_reader_gid,
+        )
     elif any(
         entry["name"] == _SIGNER_BOOT_OPT_IN for pin in receiver_inputs.values() for entry in pin.literal_env
     ):
@@ -503,10 +506,16 @@ def _stage_account(deployment, stage):
     ]
 
 
-def _stage_installed_signer(deployments, baseline, capability_bytes, account_leaf_spki_sha256):
+def _stage_installed_signer(deployments, baseline, capability_bytes, account_leaf_spki_sha256, reader_gid):
     expected = installed_signer_environment(capability_bytes, account_leaf_spki_sha256)
     account = deployments["account-service"]["spec"]["template"]["spec"]
     game_session = deployments["game-session-service"]["spec"]["template"]["spec"]
+    if type(reader_gid) is not int or not 0 < reader_gid < 2**31:
+        raise ValueError("Installed signer requires the Account reader group from its built image")
+    security = account.setdefault("securityContext", {})
+    if security.get("fsGroup", reader_gid) != reader_gid:
+        raise ValueError("Account volume group differs from its built signer reader group")
+    security["fsGroup"] = reader_gid
     for service, spec in (("account-service", account), ("game-session-service", game_session)):
         literals = {entry["name"]: entry["value"] for entry in spec["containers"][0]["env"] if "value" in entry}
         if any(literals.get(name) != value for name, value in expected[service].items()):

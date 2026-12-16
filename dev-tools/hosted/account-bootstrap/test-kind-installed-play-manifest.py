@@ -137,11 +137,15 @@ class InstalledPlayManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "independent run and Account leaf pins"):
             build_installed_play_manifest(**self.arguments)
         arguments = {**self.arguments, "signer_capability": capability, "account_leaf_spki_sha256": spki}
+        with self.assertRaisesRegex(ValueError, "Account reader group from its built image"):
+            build_installed_play_manifest(**arguments)
+        arguments["account_signer_reader_gid"] = 999
         manifest = build_installed_play_manifest(**arguments)
         receivers = {
             name: yaml.safe_load(manifest.workload_stages[name])["spec"]["template"]["spec"]
             for name in pins
         }
+        self.assertEqual(receivers["account-service"]["securityContext"]["fsGroup"], 999)
         for workload, spec in receivers.items():
             (container,) = spec["containers"]
             self.assertEqual(container["env"][:2], RECEIVER_IDENTITY_ENV)
