@@ -95,7 +95,22 @@ public class ScriptScheduleInstanceRepository {
     }
   }
 
-  public record ReplacementSourceSchedule(ScriptScheduleInstance row, boolean matchesPin) {}
+  public record ReplacementSourceSchedule(ScriptScheduleInstance row, boolean matchesPin) {
+    public ReplacementSourceSchedule {
+      row = copy(row);
+    }
+
+    @Override
+    public ScriptScheduleInstance row() {
+      return copy(row);
+    }
+
+    private static ScriptScheduleInstance copy(ScriptScheduleInstance source) {
+      var snapshot = new ScriptScheduleInstance();
+      org.springframework.beans.BeanUtils.copyProperties(source, snapshot);
+      return snapshot;
+    }
+  }
 
   public List<ScriptScheduleInstance>
       findByTenantIdAndGameInstanceIdOrderByUpdatedAtDescScheduleDefinitionIdAsc(

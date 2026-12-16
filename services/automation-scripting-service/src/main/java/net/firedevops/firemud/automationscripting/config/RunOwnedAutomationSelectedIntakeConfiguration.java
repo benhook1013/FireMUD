@@ -30,7 +30,7 @@ import org.springframework.context.annotation.Profile;
     RunOwnedRuntimeCatalogTransport.ENABLED
         + " and ${firemud.smoke.kind-selected-owner-intake.enabled:false}"
         + " and !${firemud.pre-v1.gate-waivers.enabled:false}")
-class RunOwnedAutomationSelectedIntakeConfiguration {
+final class RunOwnedAutomationSelectedIntakeConfiguration {
   private final String namespace;
 
   RunOwnedAutomationSelectedIntakeConfiguration(

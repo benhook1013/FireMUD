@@ -1,5 +1,6 @@
 package net.firedevops.firemud.common.runtimecatalog;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.BindableService;
 import io.grpc.Metadata;
 import io.grpc.ServerCall;
@@ -101,7 +102,7 @@ public final class FixedDemoCatalogObserver {
     }
     byte[] raw =
         RunOwnedFixtureImmutableFileReader.readBoundedImmutableFile(
-            Path.of(ROOT, "installation.json"),
+            observerFile("installation.json"),
             MAX_BINDING_BYTES,
             FixedDemoCatalogObserver::unavailable);
     if (!digest(raw).equals(environment.get("FIREMUD_SMOKE_FIXED_DEMO_OBSERVER_BINDING_SHA256"))) {
@@ -157,6 +158,13 @@ public final class FixedDemoCatalogObserver {
       throw unavailable();
     }
     return path;
+  }
+
+  @SuppressFBWarnings(
+      value = "DMI_HARDCODED_ABSOLUTE_FILENAME",
+      justification = "The isolated installer mounts both observer inputs at a fixed private path.")
+  private static Path observerFile(String name) {
+    return Path.of(ROOT, name);
   }
 
   private static String text(JsonNode root, String field) {
@@ -221,7 +229,7 @@ public final class FixedDemoCatalogObserver {
     public String readPassword() {
       byte[] bytes =
           RunOwnedFixtureImmutableFileReader.readBoundedImmutableFile(
-              Path.of(ROOT, "password"), 128, FixedDemoCatalogObserver::unavailable);
+              observerFile("password"), 128, FixedDemoCatalogObserver::unavailable);
       try {
         String password = new String(bytes, StandardCharsets.US_ASCII);
         if (!password.matches("[a-zA-Z0-9_-]{32,128}")) throw unavailable();

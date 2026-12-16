@@ -2,6 +2,7 @@ package net.firedevops.firemud.accountservice.service.session;
 
 import com.google.protobuf.Empty;
 import com.google.protobuf.StringValue;
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.BindableService;
 import io.grpc.Context;
 import io.grpc.Contexts;
@@ -65,7 +66,12 @@ public final class AccountInstalledFixtureReadiness {
           .build();
 
   private final AccountJwtReadinessProbeService probes;
+
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "The injected readiness repository owns the shared database connection.")
   private final AccountJwtReadinessProbeRepository repository;
+
   private final AccountJwtValidatorInventorySource inventory;
   private final AccountJwtJwksTrustedSource jwks;
   private final AccountJwtSignerMaterializerTrustBinding materializer;
@@ -104,7 +110,7 @@ public final class AccountInstalledFixtureReadiness {
     this.jwks = jwks;
     this.materializer = materializer;
     this.readiness = readiness;
-    this.transaction = transaction;
+    this.transaction = new TransactionTemplate(transaction.getTransactionManager(), transaction);
     this.pod = pod;
     this.serving = serving;
     this.certificate = certificate;
