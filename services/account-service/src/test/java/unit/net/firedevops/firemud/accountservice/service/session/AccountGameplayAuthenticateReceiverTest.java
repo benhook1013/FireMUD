@@ -16,15 +16,26 @@ import io.grpc.Status;
 import io.grpc.protobuf.StatusProto;
 import io.grpc.stub.StreamObserver;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.MessageDigest;
+import java.security.cert.X509Certificate;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.account.v1.AuthenticateRequest;
 import net.firedevops.firemud.account.v1.AuthenticateResponse;
 import net.firedevops.firemud.account.v1.GameplayLoginSourceContext;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
+import net.firedevops.firemud.accountservice.config.AccountJwtJwksApiBinding;
+import net.firedevops.firemud.accountservice.config.AccountJwtJwksApiBinding.ParsedBinding;
+import net.firedevops.firemud.accountservice.config.AccountJwtSignerMaterializerTrustBinding;
+import net.firedevops.firemud.accountservice.config.AccountJwtSignerMaterializerTrustBinding.Binding;
 import net.firedevops.firemud.accountservice.dto.AccountAuthEvidenceBundle;
 import net.firedevops.firemud.accountservice.dto.CanonicalGameplayLoginRequest;
 import net.firedevops.firemud.accountservice.dto.InitialGameplayLoginResult;
@@ -36,10 +47,14 @@ import net.firedevops.firemud.accountservice.service.exception.AuthenticationExc
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayAuthenticateReceiver;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayCanonicalLoginOwner;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayPrimaryCredentialVerifier;
+import net.firedevops.firemud.accountservice.service.session.AccountInstalledFixtureScope;
+import net.firedevops.firemud.common.grpc.GrpcPeerCertificateEvidence;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
+import net.firedevops.firemud.common.smoke.RunOwnedInitialAdmissionFixtureWireCodec;
 import net.firedevops.firemud.shared.v1.ErrorDetail;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
@@ -91,6 +106,111 @@ class AccountGameplayAuthenticateReceiverTest {
     assertFailure(call(WORKLOAD, request), Status.Code.PERMISSION_DENIED, "PERMISSION_DENIED");
     verify(request, never()).getPassword();
     verify(request, never()).getEmail();
+    verifyNoInteractions(owner, verifier);
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {"missing-leaf", "wrong-leaf", "wrong-workload", "stale-owner", "matching"})
+  void installedFixtureRequiresCurrentCapabilityAndExactTlsPeer(String evidence, @TempDir Path dir)
+      throws Exception {
+    String workload = RunOwnedInitialAdmissionFixtureWireCodec.GAME_SESSION_URI_SAN;
+    String run = "account-installed-test";
+    String project = "firemud-account-installed-test";
+    String caSha = "a".repeat(64);
+    String claimSha = "b".repeat(64);
+    var fixtureLeaf = mock(X509Certificate.class);
+    when(fixtureLeaf.getEncoded()).thenReturn(new byte[] {1, 2, 3});
+    var fixtureCertificate = GrpcPeerCertificateEvidence.fromCertificate(fixtureLeaf).orElseThrow();
+    String leafSha = fixtureCertificate.leafSha256();
+    String operation =
+        RunOwnedInitialAdmissionFixtureWireCodec.fixtureOperationId(
+                claimSha, run, project, leafSha, caSha)
+            .toString();
+    byte[] capability =
+        """
+        {"schema":"%s","runId":"%s","composeProjectName":"%s","operationId":"%s","tenantId":7,"gameTemplateId":17,"ownerAccountId":27,"worldSlug":"demo","worldDisplayName":"Demo World","realmSlug":"production","realmDisplayName":"Live Realm","visible":true,"publicProductionRealm":true,"requiresCharacterSelection":false,"stateScope":"SHARED","characterCreationPolicy":"ALLOW_NEW","gameSessionLeafSha256":"%s","gameSessionUriSan":"%s","caCertificateSha256":"%s","worldManagementUriSan":"%s","worldManagementLeafSha256":"%s","claimDigest":"%s"}
+        """
+            .formatted(
+                RunOwnedInitialAdmissionFixtureWireCodec.CAPABILITY_SCHEMA,
+                run,
+                project,
+                operation,
+                leafSha,
+                workload,
+                caSha,
+                RunOwnedInitialAdmissionFixtureWireCodec.WORLD_MANAGEMENT_URI_SAN,
+                "c".repeat(64),
+                claimSha)
+            .getBytes(StandardCharsets.UTF_8);
+    var path = Files.write(dir.resolve("capability.json"), capability);
+    Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("r--------"));
+    String capabilitySha =
+        HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(capability));
+
+    var api = mock(AccountJwtJwksApiBinding.class);
+    var materializer = mock(AccountJwtSignerMaterializerTrustBinding.class);
+    var serving = mock(ParsedBinding.class);
+    var materializerOwner = mock(Binding.class);
+    when(serving.namespace()).thenReturn("dev");
+    when(serving.environmentId()).thenReturn("installed");
+    when(serving.clusterId()).thenReturn("kind");
+    when(serving.expectedClusterIncarnationUid()).thenReturn(ACCOUNT_ID.toString());
+    when(serving.expectedNamespaceUid()).thenReturn(CONTEXT_ID.toString());
+    when(materializerOwner.namespace()).thenReturn("dev");
+    when(materializerOwner.environmentId()).thenReturn("installed");
+    when(materializerOwner.clusterId()).thenReturn("kind");
+    when(materializerOwner.expectedClusterIncarnationUid()).thenReturn(ACCOUNT_ID.toString());
+    when(materializerOwner.expectedNamespaceUid())
+        .thenReturn(evidence.equals("stale-owner") ? REQUEST_ID.toString() : CONTEXT_ID.toString());
+    when(api.current()).thenReturn(serving);
+    when(materializer.current()).thenReturn(Optional.of(materializerOwner));
+    var scope =
+        new AccountInstalledFixtureScope(
+            api, materializer, "dev", run, project, path, capabilitySha);
+    var adapter = new AccountGameplayAuthenticateReceiver(owner, verifier, "dev", null, scope);
+    var request = mock(AuthenticateRequest.class);
+    when(request.hasSourceContext()).thenReturn(true);
+    var source =
+        source()
+            .setTransportClass(
+                GameplayLoginTransportClass
+                    .GAMEPLAY_LOGIN_TRANSPORT_CLASS_RUN_OWNED_FIXTURE_WEBSOCKET)
+            .build();
+    when(request.getSourceContext()).thenReturn(source);
+    var wrongLeaf = mock(X509Certificate.class);
+    when(wrongLeaf.getEncoded()).thenReturn(new byte[] {4, 5, 6});
+    var certificate =
+        switch (evidence) {
+          case "missing-leaf" -> null;
+          case "wrong-leaf" -> GrpcPeerCertificateEvidence.fromCertificate(wrongLeaf).orElseThrow();
+          default -> fixtureCertificate;
+        };
+    var peer =
+        GrpcPeerIdentity.parseUri(evidence.equals("wrong-workload") ? WORKLOAD : workload)
+            .orElseThrow();
+    var observed = new Observed();
+    var context =
+        Context.current()
+            .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer)
+            .withValue(GrpcPeerCertificateEvidence.CONTEXT_KEY, certificate);
+    if (evidence.equals("matching")) {
+      var matching = request().setSourceContext(source).build();
+      var authenticated = result(workload);
+      when(owner.authenticate(any(), eq(workload), eq(verifier))).thenReturn(authenticated);
+      context.run(() -> adapter.authenticate(matching, observed));
+      assertThat(observed.failure).isNull();
+      assertThat(observed.completed).isTrue();
+      var captured = ArgumentCaptor.forClass(CanonicalGameplayLoginRequest.class);
+      verify(owner).authenticate(captured.capture(), eq(workload), eq(verifier));
+      assertThat(captured.getValue().sourceContext().transportClass())
+          .isEqualTo("run_owned_fixture_websocket");
+      return;
+    }
+    context.run(() -> adapter.authenticate(request, observed));
+    assertFailure(observed, Status.Code.PERMISSION_DENIED, "PERMISSION_DENIED");
+    verify(request, never()).getEmail();
+    verify(request, never()).getPassword();
     verifyNoInteractions(owner, verifier);
   }
 
@@ -547,8 +667,12 @@ class AccountGameplayAuthenticateReceiverTest {
     }
   }
 
-  /** Same controlled owner-evidence construction used by the canonical LOGIN owner unit proof. */
   private static InitialGameplayLoginResult result() {
+    return result(WORKLOAD);
+  }
+
+  /** Same controlled owner-evidence construction used by the canonical LOGIN owner unit proof. */
+  private static InitialGameplayLoginResult result(String workload) {
     var recovered = mock(RecoveredCredential.class);
     when(recovered.compactJwtBytes())
         .thenAnswer(invocation -> "header.payload.signature".getBytes(StandardCharsets.US_ASCII));
@@ -570,7 +694,7 @@ class AccountGameplayAuthenticateReceiverTest {
                         UUID.randomUUID(),
                         REQUEST_ID,
                         "d".repeat(64),
-                        WORKLOAD,
+                        workload,
                         CONTEXT_ID,
                         ACCOUNT_ID),
                     new AccountAuthEvidenceBundle.TokenIdentity(

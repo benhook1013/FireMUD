@@ -1,13 +1,18 @@
 package net.firedevops.firemud.gamesession.websocket;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
+import net.firedevops.firemud.common.smoke.RunOwnedFixtureImmutableFileReader;
+import net.firedevops.firemud.common.smoke.RunOwnedInitialAdmissionFixtureWireCodec;
+import net.firedevops.firemud.common.smoke.RunOwnedInitialAdmissionFixtureWireCodec.Capability;
 import net.firedevops.firemud.gamesession.data.RunOwnedCanonicalLaunchPreparationOwner;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -21,10 +26,28 @@ import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 import org.springframework.web.socket.WebSocketHandler;
 import org.springframework.web.socket.server.HandshakeInterceptor;
+import tools.jackson.core.StreamReadFeature;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 
 /** Copies required request headers into stable WebSocket session attributes during upgrade. */
 @Component
 public class GameSessionWebSocketHandshakeInterceptor implements HandshakeInterceptor {
+  // This fixed path is the read-only mount in the installed Kind workload.
+  @SuppressFBWarnings(
+      value = "DMI_HARDCODED_ABSOLUTE_FILENAME",
+      justification = "The installed fixture mount is fixed and is not configurable by clients")
+  private static final Path INSTALLED_FIXTURE_BINDING =
+      Path.of("/app/run-owned-fixture-websocket-binding.json");
+
+  private static final int MAX_BINDING_BYTES = 1024;
+  private static final JsonMapper BINDING_JSON =
+      JsonMapper.builder()
+          .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+          .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+          .build();
+
   private final boolean authenticatedListenerEnabled;
   private final int authenticatedPort;
   private final String namespace;
@@ -52,8 +75,71 @@ public class GameSessionWebSocketHandshakeInterceptor implements HandshakeInterc
         enabled,
         port,
         namespace,
-        PreV1GateWaivers.from(environment).enabled() ? fixtureCertificateSha256 : "",
-        () -> fixture.getObject().loadFixedVerifiedEvidence().requireVerifiedFixture());
+        fixtureCertificateSha256,
+        environment,
+        fixture,
+        INSTALLED_FIXTURE_BINDING);
+  }
+
+  GameSessionWebSocketHandshakeInterceptor(
+      boolean enabled,
+      int port,
+      String namespace,
+      String fixtureCertificateSha256,
+      Environment environment,
+      ObjectProvider<RunOwnedCanonicalLaunchPreparationOwner> fixture,
+      Path installedBinding) {
+    boolean waiverEnabled = PreV1GateWaivers.from(environment).enabled();
+    boolean installed = environment.matchesProfiles("installed-play-kind");
+    boolean nonProduction = environment.matchesProfiles("!prod & !production");
+    boolean installedFixture =
+        installed
+            && !waiverEnabled
+            && RunOwnedInitialAdmissionFixtureWireCodec.SOURCE_TARGET_NAMESPACE.equals(namespace);
+    authenticatedListenerEnabled = enabled;
+    authenticatedPort = port;
+    this.namespace = namespace;
+    fixtureWebSocketCertificateSha256 =
+        nonProduction && (installedFixture || !installed && waiverEnabled)
+            ? fixtureCertificateSha256
+            : "";
+    verifyFixture =
+        () -> {
+          var evidence = fixture.getObject().loadFixedVerifiedEvidence();
+          if (installedFixture) {
+            requireInstalledBinding(
+                installedBinding, evidence.fixtureCapability(), fixtureCertificateSha256);
+          } else {
+            evidence.requireVerifiedFixture();
+          }
+        };
+  }
+
+  private static void requireInstalledBinding(
+      Path bindingFile, Capability capability, String certificateSha256) {
+    byte[] bytes =
+        RunOwnedFixtureImmutableFileReader.readBoundedImmutableFile(
+            bindingFile,
+            MAX_BINDING_BYTES,
+            GameSessionWebSocketHandshakeInterceptor::fixtureUnavailable);
+    var binding = BINDING_JSON.readTree(bytes);
+    if (!binding.isObject()
+        || binding.size() != 4
+        || !fieldMatches(binding, "runId", capability.runId())
+        || !fieldMatches(binding, "composeProjectName", capability.composeProjectName())
+        || !fieldMatches(binding, "claimDigest", capability.claimDigest())
+        || !fieldMatches(binding, "fixtureWebSocketCertificateSha256", certificateSha256)) {
+      throw fixtureUnavailable();
+    }
+  }
+
+  private static boolean fieldMatches(JsonNode binding, String field, String expected) {
+    var value = binding.path(field);
+    return value.isTextual() && expected.equals(value.asString());
+  }
+
+  private static IllegalArgumentException fixtureUnavailable() {
+    return new IllegalArgumentException("Fixture WebSocket unavailable");
   }
 
   GameSessionWebSocketHandshakeInterceptor(
@@ -163,7 +249,7 @@ public class GameSessionWebSocketHandshakeInterceptor implements HandshakeInterc
       if (!authenticatedListenerEnabled
           || !fixtureWebSocketCertificateSha256.matches("[0-9a-f]{64}")
           || !(request instanceof ServletServerHttpRequest servlet)) {
-        throw new IllegalArgumentException("Fixture WebSocket unavailable");
+        throw fixtureUnavailable();
       }
       UUID connectionId = UUID.randomUUID();
       String sessionId = Long.toString(stablePositiveLong(connectionId.toString()));

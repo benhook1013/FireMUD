@@ -6,6 +6,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.security.cert.X509Certificate;
 import java.util.HashMap;
@@ -15,10 +18,12 @@ import java.util.Map;
 import java.util.UUID;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
 import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
+import net.firedevops.firemud.common.smoke.RunOwnedInitialAdmissionFixtureWireCodec.Capability;
 import net.firedevops.firemud.gamesession.command.text.ObservedDirectTextTransport;
 import net.firedevops.firemud.gamesession.data.RunOwnedCanonicalLaunchPreparationOwner;
 import net.firedevops.firemud.gamesession.data.RunOwnedInitialAdmissionLaunchEvidence;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.server.ServerHttpResponse;
 import org.springframework.http.server.ServletServerHttpRequest;
@@ -49,6 +54,127 @@ class GameSessionWebSocketHandshakeInterceptorTest {
     assertThat(response.getStatus()).isEqualTo(403);
     assertThat(attributes).doesNotContainKey(AuthenticatedDirectTextIngress.ATTRIBUTE);
     verifyNoInteractions(fixture);
+  }
+
+  @TempDir Path bindingDirectory;
+
+  @Test
+  void installedFixtureRequiresExactCurrentRunBindingAndMutualTlsLeaf() throws Exception {
+    byte[] leaf = {1, 2, 3};
+    String pin = certificateDigest(leaf);
+    var fixture = installedFixture();
+    var binding = writeBinding("active", "project", "claim", pin);
+    var configured =
+        new GameSessionWebSocketHandshakeInterceptor(
+            true, 8444, "dev", pin, installedEnvironment(), fixture, binding);
+    var attributes = new HashMap<String, Object>();
+
+    assertThat(
+            fixtureHandshake(
+                configured,
+                fixtureWebSocketRequest(8444, leaf),
+                attributes,
+                new MockHttpServletResponse()))
+        .isTrue();
+    assertThat(attributes.get(AuthenticatedDirectTextIngress.ATTRIBUTE))
+        .isInstanceOf(AuthenticatedDirectTextIngress.class);
+
+    assertFixtureRefused(configured, fixtureWebSocketRequest(8444, new byte[] {6}));
+    assertFixtureRefused(configured, fixtureWebSocketRequest(8080, leaf));
+    var noClientCertificate = fixtureWebSocketRequest(8444, leaf);
+    noClientCertificate.removeAttribute("jakarta.servlet.request.X509Certificate");
+    assertFixtureRefused(configured, noClientCertificate);
+
+    for (var invalid :
+        List.of(
+            bindingDirectory.resolve("absent"),
+            writeBinding("stale", "project", "claim", pin),
+            writeBinding("active", "stale", "claim", pin),
+            writeBinding("active", "project", "stale", pin),
+            writeBinding("active", "project", "claim", certificateDigest(new byte[] {6})))) {
+      assertFixtureRefused(
+          new GameSessionWebSocketHandshakeInterceptor(
+              true, 8444, "dev", pin, installedEnvironment(), fixture, invalid),
+          fixtureWebSocketRequest(8444, leaf));
+    }
+  }
+
+  @Test
+  void installedFixtureRefusesDisabledListenerWrongScopeMissingPinAndProduction() throws Exception {
+    byte[] leaf = {1, 2, 3};
+    String pin = certificateDigest(leaf);
+    @SuppressWarnings("unchecked")
+    ObjectProvider<RunOwnedCanonicalLaunchPreparationOwner> fixture = mock(ObjectProvider.class);
+    var binding = writeBinding("active", "project", "claim", pin);
+    var production = installedEnvironment();
+    production.addActiveProfile("production");
+    var prod = installedEnvironment();
+    prod.addActiveProfile("prod");
+    var waived = installedEnvironment().withProperty(PreV1GateWaivers.PROPERTY, "true");
+    for (var configured :
+        List.of(
+            new GameSessionWebSocketHandshakeInterceptor(
+                false, 8444, "dev", pin, installedEnvironment(), fixture, binding),
+            new GameSessionWebSocketHandshakeInterceptor(
+                true, 8444, "test", pin, installedEnvironment(), fixture, binding),
+            new GameSessionWebSocketHandshakeInterceptor(
+                true, 8444, "dev", "", installedEnvironment(), fixture, binding),
+            new GameSessionWebSocketHandshakeInterceptor(
+                true, 8444, "dev", pin, production, fixture, binding),
+            new GameSessionWebSocketHandshakeInterceptor(
+                true, 8444, "dev", pin, prod, fixture, binding),
+            new GameSessionWebSocketHandshakeInterceptor(
+                true, 8444, "dev", pin, waived, fixture, binding))) {
+      assertFixtureRefused(configured, fixtureWebSocketRequest(8444, leaf));
+    }
+    verifyNoInteractions(fixture);
+  }
+
+  private static MockEnvironment installedEnvironment() {
+    var environment = new MockEnvironment();
+    environment.setActiveProfiles("installed-play-kind");
+    return environment;
+  }
+
+  private static ObjectProvider<RunOwnedCanonicalLaunchPreparationOwner> installedFixture() {
+    @SuppressWarnings("unchecked")
+    ObjectProvider<RunOwnedCanonicalLaunchPreparationOwner> fixture = mock(ObjectProvider.class);
+    var preparation = mock(RunOwnedCanonicalLaunchPreparationOwner.class);
+    var evidence = mock(RunOwnedInitialAdmissionLaunchEvidence.class);
+    var capability = mock(Capability.class);
+    when(fixture.getObject()).thenReturn(preparation);
+    when(preparation.loadFixedVerifiedEvidence()).thenReturn(evidence);
+    when(evidence.fixtureCapability()).thenReturn(capability);
+    when(capability.runId()).thenReturn("active");
+    when(capability.composeProjectName()).thenReturn("project");
+    when(capability.claimDigest()).thenReturn("claim");
+    return fixture;
+  }
+
+  private Path writeBinding(String run, String project, String claim, String pin) throws Exception {
+    var binding = Files.createTempFile(bindingDirectory, "binding-", ".json");
+    Files.writeString(
+        binding,
+        """
+        {
+          "runId": "%s",
+          "composeProjectName": "%s",
+          "claimDigest": "%s",
+          "fixtureWebSocketCertificateSha256": "%s"
+        }
+        """
+            .formatted(run, project, claim, pin));
+    return Files.setPosixFilePermissions(binding, PosixFilePermissions.fromString("r--r--r--"));
+  }
+
+  private static void assertFixtureRefused(
+      GameSessionWebSocketHandshakeInterceptor configured, MockHttpServletRequest request) {
+    var attributes = new HashMap<String, Object>();
+    var response = new MockHttpServletResponse();
+
+    assertThat(fixtureHandshake(configured, request, attributes, response)).isFalse();
+    assertThat(response.getStatus()).isEqualTo(403);
+    assertThat(attributes).doesNotContainKey(AuthenticatedDirectTextIngress.ATTRIBUTE);
   }
 
   @Test

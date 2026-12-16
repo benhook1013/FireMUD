@@ -10,8 +10,11 @@ import net.firedevops.firemud.accountservice.config.AccountJwtJwksApiBinding.Par
 import net.firedevops.firemud.accountservice.config.AccountJwtReadinessTrustBinding.Binding;
 import net.firedevops.firemud.accountservice.config.AccountJwtSignerMaterializerTrustBinding;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessReceiverInvocationPort.ReceiverUnavailableException;
+import net.firedevops.firemud.common.grpc.GrpcPeerCertificateEvidence;
+import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.smoke.RunOwnedFixtureImmutableFileReader;
 import net.firedevops.firemud.common.smoke.RunOwnedInitialAdmissionFixtureWireCodec;
+import net.firedevops.firemud.common.smoke.RunOwnedInitialAdmissionFixtureWireCodec.Capability;
 
 /** Verifies the independently pinned owner bindings and the exact installed fixture capability. */
 public final class AccountInstalledFixtureScope {
@@ -49,6 +52,24 @@ public final class AccountInstalledFixtureScope {
   }
 
   public void requireCurrent() {
+    requireCurrentCapability();
+  }
+
+  boolean permitsGameSessionPeer(GrpcPeerIdentity peer) {
+    var certificate = GrpcPeerCertificateEvidence.current();
+    if (certificate == null) {
+      return false;
+    }
+    try {
+      var capability = requireCurrentCapability();
+      return capability.gameSessionUriSan().equals(peer.uri())
+          && capability.gameSessionLeafSha256().equals(certificate.leafSha256());
+    } catch (RuntimeException unavailable) {
+      return false;
+    }
+  }
+
+  private Capability requireCurrentCapability() {
     byte[] capabilityBytes =
         RunOwnedFixtureImmutableFileReader.readBoundedImmutableFile(
             capabilityPath, MAX_CAPABILITY_BYTES, ReceiverUnavailableException::new);
@@ -69,6 +90,7 @@ public final class AccountInstalledFixtureScope {
             owner.expectedNamespaceUid())) {
       throw new ReceiverUnavailableException();
     }
+    return capability;
   }
 
   public void requireHarnessBinding(Binding harness) {
