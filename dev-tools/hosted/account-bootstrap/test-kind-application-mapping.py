@@ -21,7 +21,11 @@ class KindApplicationMappingTest(unittest.TestCase):
         authored = self.inventory["renderedInventory"]["workloads"]
         self.assertEqual(plan["workloads"].keys(), authored.keys())
         self.assertEqual(len(plan["workloads"]), 21)
-        self.assertEqual(sum(len(item["mounts"]) for item in plan["workloads"].values()), 48)
+        self.assertEqual(sum(len(item["mounts"]) for item in plan["workloads"].values()), 49)
+        probe = plan["volumes"]["run:signer/redis-owner-process"]
+        self.assertEqual(probe["kind"], "ProjectedInput")
+        self.assertEqual(probe["readers"], ["game-session-service"])
+        self.assertEqual(probe["writers"], [])
         for name, workload in plan["workloads"].items():
             with self.subTest(workload=name):
                 self.assertEqual(workload["image"], self.images[name])
