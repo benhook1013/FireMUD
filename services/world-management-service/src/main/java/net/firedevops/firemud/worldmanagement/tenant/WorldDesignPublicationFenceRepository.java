@@ -180,6 +180,35 @@ public class WorldDesignPublicationFenceRepository {
     ResolvedVersion resolvedVersion =
         resolveVersion(binding, IntakeReadIntent.WRITABLE_OWNER_TRANSACTION);
     Record owner = createAndLockOwner(resolvedVersion);
+    return checkedOpenOwner(binding, resolvedVersion, owner);
+  }
+
+  /**
+   * Locks an exact existing OPEN publication owner for historical readback only. An absent owner is
+   * not a conflict, but missing or mismatched source receipts and non-OPEN owners still fail. This
+   * never creates an owner or grants authority to mutate it.
+   */
+  @Transactional(propagation = Propagation.MANDATORY)
+  Optional<OpenOwner> lockExistingOpenAndResolve(OwnerBinding binding) {
+    requireWritableReadCommittedOwnerTransaction();
+    ResolvedVersion resolvedVersion =
+        resolveVersion(binding, IntakeReadIntent.WRITABLE_OWNER_TRANSACTION);
+    Record owner = selectOwnerForUpdate(resolvedVersion);
+    if (owner == null) {
+      return Optional.empty();
+    }
+    return Optional.of(checkedOpenOwner(binding, resolvedVersion, owner));
+  }
+
+  /** Requires the exact existing publication identity without creating any owner state. */
+  @Transactional(propagation = Propagation.MANDATORY)
+  public void requireExistingOpen(OwnerBinding binding) {
+    lockExistingOpenAndResolve(binding)
+        .orElseThrow(() -> new ConflictException("Retained World preparation has no OPEN owner"));
+  }
+
+  private OpenOwner checkedOpenOwner(
+      OwnerBinding binding, ResolvedVersion resolvedVersion, Record owner) {
     requireMatchingOwnerBinding(owner, resolvedVersion);
     if (!OPEN.equals(owner.get(OWNER_FREEZE_PHASE, String.class))) {
       throw new ConflictException("World version is not open for an ordinary Draft mutation");
@@ -391,19 +420,23 @@ public class WorldDesignPublicationFenceRepository {
         .onConflictDoNothing()
         .execute();
 
-    Record owner =
-        dsl.selectFrom(OWNER)
-            .where(
-                TARGET_NAMESPACE
-                    .eq(binding.targetNamespace())
-                    .and(CANONICAL_TENANT_ID.eq(binding.canonicalTenantId()))
-                    .and(VERSION_ID.eq(resolvedVersion.localVersionKey())))
-            .forUpdate()
-            .fetchOne();
+    Record owner = selectOwnerForUpdate(resolvedVersion);
     if (owner == null) {
       throw new ConflictException("World version owner row could not be created or locked");
     }
     return owner;
+  }
+
+  private Record selectOwnerForUpdate(ResolvedVersion resolvedVersion) {
+    OwnerBinding binding = resolvedVersion.binding();
+    return dsl.selectFrom(OWNER)
+        .where(
+            TARGET_NAMESPACE
+                .eq(binding.targetNamespace())
+                .and(CANONICAL_TENANT_ID.eq(binding.canonicalTenantId()))
+                .and(VERSION_ID.eq(resolvedVersion.localVersionKey())))
+        .forUpdate()
+        .fetchOne();
   }
 
   private void requireMatchingOwnerBinding(Record owner, ResolvedVersion resolvedVersion) {

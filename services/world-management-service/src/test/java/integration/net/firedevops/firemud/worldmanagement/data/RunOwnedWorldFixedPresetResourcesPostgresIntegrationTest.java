@@ -8,9 +8,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import io.grpc.Context;
+import io.grpc.Status;
+import io.grpc.stub.StreamObserver;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -25,6 +30,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -60,7 +66,9 @@ import net.firedevops.firemud.worldmanagement.repository.RoomInstanceExitReposit
 import net.firedevops.firemud.worldmanagement.repository.RoomInstanceRepository;
 import net.firedevops.firemud.worldmanagement.service.impl.RoomServiceImpl;
 import net.firedevops.firemud.worldmanagement.service.impl.RunOwnedWorldFixtureLifecycleTestFactory;
+import net.firedevops.firemud.worldmanagement.service.impl.WorldInstanceActivationServiceImpl;
 import net.firedevops.firemud.worldmanagement.service.impl.WorldLifecycleCommandServiceImpl;
+import net.firedevops.firemud.worldmanagement.service.impl.WorldManagementGrpcService;
 import net.firedevops.firemud.worldmanagement.tenant.RunOwnedFixturePendingHoldReconciler;
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredSourceIntakeReceipt;
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredSourceIntakeRepository;
@@ -75,12 +83,16 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldCompleteLaunchBindingR
 import net.firedevops.firemud.worldmanagement.tenant.WorldDesignPublicationFenceEvidence.OwnerBinding;
 import net.firedevops.firemud.worldmanagement.tenant.WorldDesignPublicationFenceRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationRegistry;
+import net.firedevops.firemud.worldmanagement.v1.PrepareWorldInstanceRequest;
+import net.firedevops.firemud.worldmanagement.v1.PrepareWorldInstanceResponse;
+import net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleStatus;
 import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.postgresql.util.PSQLException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -844,6 +856,97 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertThat(committed.lifecycleEpoch()).isEqualTo(2L);
     assertThat(RunOwnedWorldFixtureLifecycleTestFactory.activate(service, evidence, null, 1L))
         .isEqualTo(committed);
+  }
+
+  @Test
+  void registeredPrepareReplaysOnlyExactCommittedActiveWithoutInstallation() {
+    var evidence = controlledEvidence();
+    var provider = mock(RunOwnedCanonicalWorldLaunchEvidenceProvider.class);
+    when(provider.isEnabled()).thenReturn(true);
+    when(provider.requireAuthenticatedEvidence()).thenReturn(evidence);
+    var service = nativeService(evidence, new AtomicInteger(), provider);
+    var grpc =
+        new WorldManagementGrpcService(
+            null,
+            null,
+            new WorldInstanceActivationServiceImpl(service, Optional.empty(), null, null),
+            null,
+            null,
+            null,
+            null,
+            new SimpleMeterRegistry(),
+            objectMapper,
+            "dev");
+    var fixture = RunOwnedWorldFixtureEvidenceTestFixtures.request(evidence);
+    var request =
+        PrepareWorldInstanceRequest.newBuilder()
+            .setTenantId(Long.toString(fixture.tenantId()))
+            .setGameInstanceId(Long.toString(fixture.gameInstanceId()))
+            .setGameTemplateId(Long.toString(fixture.gameTemplateId()))
+            .setControlPlaneRequestId(fixture.controlPlaneRequestId())
+            .setLaunchDescriptorId(fixture.launchDescriptorId())
+            .setVersionId(Long.toString(fixture.versionId()))
+            .setRuntimeFlagsJson(fixture.runtimeFlagsJson())
+            .setGenerationConfigRevision(fixture.generationConfigRevision())
+            .setReleaseBundleId(Long.toString(fixture.releaseBundleId()))
+            .setPublishedReleaseBundleRef(fixture.publishedReleaseBundleRef())
+            .setVersionStateEpoch(fixture.versionStateEpoch())
+            .build();
+
+    var absentRows = allRows(dsl);
+    assertRegisteredPrepareUnavailable(grpc, request);
+    assertThat(allRows(dsl)).isEqualTo(absentRows);
+
+    assertThat(prepareWithInstallation(service, evidence).status()).isEqualTo("PREPARING");
+    var preparingRows = allRows(dsl);
+    assertRegisteredPrepareUnavailable(grpc, request);
+    assertThat(allRows(dsl)).isEqualTo(preparingRows);
+
+    var committed =
+        RunOwnedWorldFixtureLifecycleTestFactory.activate(
+            nativeService(evidence), evidence, controlledInstallation, 1L);
+    assertThat(committed.status()).isEqualTo("ACTIVE");
+    var activeRows = allRows(dsl);
+
+    var replay = registeredPrepareResponse(grpc, request);
+    assertThat(replay.hasError()).isFalse();
+    assertThat(replay.getWorldInstance().getStatus())
+        .isEqualTo(WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_ACTIVE);
+    assertThat(replay.getWorldInstance().getLifecycleEpoch())
+        .isEqualTo(committed.lifecycleEpoch())
+        .isEqualTo(2L);
+    assertThat(replay.getWorldInstance().getVersionStateEpoch())
+        .isEqualTo(committed.versionStateEpoch());
+    assertThat(registeredPrepareResponse(grpc, request)).isEqualTo(replay);
+
+    var differentVersion =
+        request.toBuilder().setVersionStateEpoch(request.getVersionStateEpoch() + 1).build();
+    var refused = registeredPrepareResponse(grpc, differentVersion);
+    assertThat(refused.hasError()).isTrue();
+    assertThat(refused.hasWorldInstance()).isFalse();
+    assertThat(allRows(dsl)).isEqualTo(activeRows);
+  }
+
+  private static void assertRegisteredPrepareUnavailable(
+      WorldManagementGrpcService grpc, PrepareWorldInstanceRequest request) {
+    StreamObserver<PrepareWorldInstanceResponse> observer = mock();
+    grpc.prepareWorldInstance(request, observer);
+    ArgumentCaptor<Throwable> error = ArgumentCaptor.forClass(Throwable.class);
+    verify(observer).onError(error.capture());
+    assertThat(Status.fromThrowable(error.getValue()).getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+    verifyNoMoreInteractions(observer);
+  }
+
+  private static PrepareWorldInstanceResponse registeredPrepareResponse(
+      WorldManagementGrpcService grpc, PrepareWorldInstanceRequest request) {
+    StreamObserver<PrepareWorldInstanceResponse> observer = mock();
+    grpc.prepareWorldInstance(request, observer);
+    ArgumentCaptor<PrepareWorldInstanceResponse> result =
+        ArgumentCaptor.forClass(PrepareWorldInstanceResponse.class);
+    verify(observer).onNext(result.capture());
+    verify(observer).onCompleted();
+    verifyNoMoreInteractions(observer);
+    return result.getValue();
   }
 
   @Test
@@ -1796,6 +1899,13 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
 
   private WorldLifecycleCommandServiceImpl nativeService(
       RunOwnedCanonicalWorldLaunchEvidence evidence, AtomicInteger upstreamReads) {
+    return nativeService(evidence, upstreamReads, null);
+  }
+
+  private WorldLifecycleCommandServiceImpl nativeService(
+      RunOwnedCanonicalWorldLaunchEvidence evidence,
+      AtomicInteger upstreamReads,
+      RunOwnedCanonicalWorldLaunchEvidenceProvider authenticatedProvider) {
     // Only upstream replies are controlled. The fixture bridge uses real World SQL owners.
     var source = mock(AuthoredWorldSourceClient.class);
     when(source.read(any()))
@@ -1834,7 +1944,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     return RunOwnedWorldFixtureLifecycleTestFactory.create(
         dsl,
         transactionManager,
-        provider,
+        authenticatedProvider == null ? provider : authenticatedProvider,
         source,
         versions,
         gameDesignClient,
