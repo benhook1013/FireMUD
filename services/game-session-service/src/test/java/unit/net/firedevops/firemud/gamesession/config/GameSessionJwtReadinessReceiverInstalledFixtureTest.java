@@ -111,6 +111,7 @@ class GameSessionJwtReadinessReceiverInstalledFixtureTest {
           "claimDigest":"%s"
         }
         """
+            .replace("\n", "%n")
             .formatted(
                 RUN,
                 PROJECT,
