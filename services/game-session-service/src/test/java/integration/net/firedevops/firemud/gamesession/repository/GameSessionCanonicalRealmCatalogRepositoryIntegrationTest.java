@@ -349,7 +349,8 @@ class GameSessionCanonicalRealmCatalogRepositoryIntegrationTest {
           new DefaultExecuteListener() {
             @Override
             public void executeStart(ExecuteContext context) {
-              if (context.sql() != null && context.sql().contains("fresh.target_namespace")) {
+              String sql = context.sql();
+              if (sql != null && sql.contains("fresh.target_namespace")) {
                 throw injected;
               }
             }
