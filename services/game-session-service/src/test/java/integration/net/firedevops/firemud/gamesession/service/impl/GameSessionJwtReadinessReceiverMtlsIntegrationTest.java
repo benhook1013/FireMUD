@@ -63,6 +63,7 @@ import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
+import net.firedevops.firemud.common.grpc.GrpcPodServerTrustManager;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier;
@@ -243,15 +244,12 @@ class GameSessionJwtReadinessReceiverMtlsIntegrationTest {
             mapper,
             crypto,
             CLOCK);
-    var receiverService = new GameSessionJwtReadinessReceiverGrpcService(engine);
+    var receiverService = GameSessionJwtReadinessReceiverGrpcService.authenticatedService(engine);
     gameSessionServer =
         NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
             .sslContext(serverTlsContext(gameSessionFiles))
             .addService(
-                ServerInterceptors.intercept(
-                    receiverService,
-                    new GrpcPeerIdentityInterceptor(),
-                    applicationAuthContextProbe()))
+                ServerInterceptors.intercept(receiverService, applicationAuthContextProbe()))
             .build()
             .start();
 
@@ -623,8 +621,23 @@ class GameSessionJwtReadinessReceiverMtlsIntegrationTest {
             assertThat(Status.fromThrowable(failure).getCode()).isEqualTo(Status.Code.UNAVAILABLE));
   }
 
+  @Test
+  void stalePodPinRefusesBeforeTheReceiverReadsTheOwner() throws Exception {
+    assertThatThrownBy(() -> receive(pki.account(), validRequest, "0".repeat(64)))
+        .isInstanceOf(StatusRuntimeException.class)
+        .satisfies(failure ->
+            assertThat(Status.fromThrowable(failure).getCode()).isEqualTo(Status.Code.UNAVAILABLE));
+    assertThat(ownerReadCalls).hasValue(0);
+  }
+
   private ReceiveReadinessProbeResponse receive(
       TestCertificate caller, ReceiveReadinessProbeRequest request) throws Exception {
+    return receive(caller, request, spkiSha256(pki.gameSession().certificate()));
+  }
+
+  private ReceiveReadinessProbeResponse receive(
+      TestCertificate caller, ReceiveReadinessProbeRequest request, String podSpki)
+      throws Exception {
     TestIdentityFiles callerFiles =
         caller == pki.account()
             ? accountClientFiles
@@ -633,7 +646,7 @@ class GameSessionJwtReadinessReceiverMtlsIntegrationTest {
                 : writeIdentityFiles("temporary-caller-" + ownerReadCalls.get(), caller);
     ManagedChannel transport =
         NettyChannelBuilder.forAddress("127.0.0.1", gameSessionServer.getPort())
-            .sslContext(clientTlsContext(callerFiles))
+            .sslContext(podClientTlsContext(callerFiles, podSpki))
             .build();
     Channel authenticatedServer =
         ClientInterceptors.intercept(
@@ -1101,10 +1114,18 @@ class GameSessionJwtReadinessReceiverMtlsIntegrationTest {
         .build();
   }
 
-  private io.grpc.netty.shaded.io.netty.handler.ssl.SslContext clientTlsContext(
-      TestIdentityFiles identity) throws Exception {
+  private io.grpc.netty.shaded.io.netty.handler.ssl.SslContext podClientTlsContext(
+      TestIdentityFiles identity, String podSpki) throws Exception {
+    var trustStore = java.security.KeyStore.getInstance(java.security.KeyStore.getDefaultType());
+    trustStore.load(null, null);
+    trustStore.setCertificateEntry("fixture-ca", pki.caCertificate());
+    var factory =
+        javax.net.ssl.TrustManagerFactory.getInstance(
+            javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
+    factory.init(trustStore);
+    var delegate = (javax.net.ssl.X509ExtendedTrustManager) factory.getTrustManagers()[0];
     return GrpcSslContexts.forClient()
-        .trustManager(caCertificateFile.toFile())
+        .trustManager(new GrpcPodServerTrustManager(delegate, GAME_SESSION_URI, podSpki))
         .keyManager(identity.certificateFile().toFile(), identity.privateKeyFile().toFile())
         .build();
   }

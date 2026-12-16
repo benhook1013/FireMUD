@@ -3,7 +3,9 @@ package net.firedevops.firemud.gamesession.service;
 import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.ExplicitRouteProfilePolicy;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerifiedClaims;
@@ -30,12 +32,24 @@ public final class GameSessionJwtReadinessProbeCrypto {
           "membershipAuthorityGeneration",
           "privateRealmGrantVersions");
 
-  private final AccountAsymmetricJwtVerifier verifier;
+  private final Function<SourceIdentity, AccountAsymmetricJwtVerifier> verifiers;
   private final int maxControlUiTenantScopes;
 
   public GameSessionJwtReadinessProbeCrypto(
       AccountAsymmetricJwtVerifier verifier, int maxControlUiTenantScopes) {
-    this.verifier = java.util.Objects.requireNonNull(verifier);
+    this(fixedVerifier(verifier), maxControlUiTenantScopes);
+  }
+
+  private static Function<SourceIdentity, AccountAsymmetricJwtVerifier> fixedVerifier(
+      AccountAsymmetricJwtVerifier verifier) {
+    Objects.requireNonNull(verifier);
+    return ignored -> verifier;
+  }
+
+  GameSessionJwtReadinessProbeCrypto(
+      Function<SourceIdentity, AccountAsymmetricJwtVerifier> verifiers,
+      int maxControlUiTenantScopes) {
+    this.verifiers = Objects.requireNonNull(verifiers);
     if (maxControlUiTenantScopes <= 0
         || maxControlUiTenantScopes
             > GameSessionAccountDelegationProfile.MAX_AUTHORITY_TUPLE_BYTES) {
@@ -51,7 +65,9 @@ public final class GameSessionJwtReadinessProbeCrypto {
       ParsedRequest request, SourceIdentity requiredSource, String requiredJwksSha256) {
     ExplicitRouteProfilePolicy policy = policy(request);
     VerifiedClaims claims =
-        verifier.verify(request.compactJwt(), policy, requiredSource, requiredJwksSha256);
+        verifiers
+            .apply(requiredSource)
+            .verify(request.compactJwt(), policy, requiredSource, requiredJwksSha256);
     validateOwnerBoundProbe(request, claims);
     ReceiveReadinessProbeResponse.ObservationOutcome outcome =
         request.probeKind() == GameSessionJwtReadinessReceiverProtoMapper.ProbeKind.CANARY

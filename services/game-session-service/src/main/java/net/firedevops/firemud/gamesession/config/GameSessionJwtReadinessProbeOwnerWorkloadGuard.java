@@ -7,7 +7,7 @@ import net.firedevops.firemud.common.security.SessionContext;
 /** Exact same-namespace Account mTLS guard for the isolated Game Session Pod receiver. */
 public final class GameSessionJwtReadinessProbeOwnerWorkloadGuard {
   private static final String ACCOUNT_SERVICE = "account-service";
-  private static final String METHOD_NAME =
+  static final String METHOD_NAME =
       "game_session.v1.GameSessionJwtReadinessReceiverService/ReceiveReadinessProbe";
 
   private final String trustedNamespace;
@@ -19,17 +19,23 @@ public final class GameSessionJwtReadinessProbeOwnerWorkloadGuard {
   /** Requires the exact Account workload peer and an otherwise empty application auth context. */
   public AuthenticatedCaller requireAccountReceiverCaller(String fullMethodName) {
     GrpcPeerIdentity peer = GrpcPeerIdentity.current();
+    requireAccountTransportPeer(fullMethodName, peer);
+    if (hasSessionContext()) {
+      throw new ReceiverCallerDeniedException();
+    }
+    return new AuthenticatedCaller(peer);
+  }
+
+  void requireAccountTransportPeer(String fullMethodName, GrpcPeerIdentity peer) {
     if (!METHOD_NAME.equals(fullMethodName)
         || !GrpcPeerIdentity.isValidNamespace(trustedNamespace)
         || peer == null
         || !ACCOUNT_SERVICE.equals(peer.service())
         || !trustedNamespace.equals(peer.namespace())
         || !("spiffe://firemud/ns/" + trustedNamespace + "/sa/" + ACCOUNT_SERVICE)
-            .equals(peer.uri())
-        || hasSessionContext()) {
+            .equals(peer.uri())) {
       throw new ReceiverCallerDeniedException();
     }
-    return new AuthenticatedCaller(peer);
   }
 
   /** Rejects peer or application-context drift across the crypto and owner-read sequence. */

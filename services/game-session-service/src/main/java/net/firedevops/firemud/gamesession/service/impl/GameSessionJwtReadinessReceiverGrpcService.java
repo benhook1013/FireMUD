@@ -1,7 +1,10 @@
 package net.firedevops.firemud.gamesession.service.impl;
 
+import io.grpc.ServerInterceptors;
+import io.grpc.ServerServiceDefinition;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
+import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier;
 import net.firedevops.firemud.gamesession.config.GameSessionJwtReadinessProbeOwnerWorkloadGuard;
 import net.firedevops.firemud.gamesession.service.GameSessionJwtReadinessReceiverEngine;
@@ -11,9 +14,9 @@ import net.firedevops.firemud.gamesession.v1.ReceiveReadinessProbeRequest;
 import net.firedevops.firemud.gamesession.v1.ReceiveReadinessProbeResponse;
 
 /**
- * Unregistered, non-authorizing receiver for one exact Game Session Pod. Explicit transport
- * composition must attach the authenticated peer-identity interceptor; ordinary scanning does not
- * expose this adapter.
+ * Unregistered, non-authorizing receiver for one exact Game Session Pod. Ordinary scanning does not
+ * expose this adapter. Explicit composition receives only the peer-authenticated service
+ * definition.
  */
 public final class GameSessionJwtReadinessReceiverGrpcService
     extends GameSessionJwtReadinessReceiverServiceGrpc
@@ -22,9 +25,16 @@ public final class GameSessionJwtReadinessReceiverGrpcService
 
   private final GameSessionJwtReadinessReceiverEngine receiver;
 
-  public GameSessionJwtReadinessReceiverGrpcService(
+  private GameSessionJwtReadinessReceiverGrpcService(
       GameSessionJwtReadinessReceiverEngine receiver) {
     this.receiver = receiver;
+  }
+
+  public static ServerServiceDefinition authenticatedService(
+      GameSessionJwtReadinessReceiverEngine receiver) {
+    return ServerInterceptors.intercept(
+        new GameSessionJwtReadinessReceiverGrpcService(receiver),
+        new GrpcPeerIdentityInterceptor());
   }
 
   @Override

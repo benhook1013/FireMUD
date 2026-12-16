@@ -51,12 +51,14 @@ public class PreV1JwtSignerLifecycleConfiguration {
   }
 
   @Bean
-  AccountJwtValidatorInventorySource preV1JwtValidatorInventory(AccountJwtJwksApiBinding api) {
+  AccountJwtValidatorInventorySource preV1JwtValidatorInventory(
+      AccountJwtJwksApiBinding api, PreV1GateWaivers waivers) {
     return new AccountJwtValidatorInventorySource(
         api,
         new AccountJwtValidatorInventoryBinding(
             true, AccountJwtValidatorInventoryBinding.PROTECTED_BINDING_PATH.toString()),
-        Clock.systemUTC());
+        Clock.systemUTC(),
+        waivers.enabled());
   }
 
   @Bean
@@ -88,6 +90,10 @@ public class PreV1JwtSignerLifecycleConfiguration {
   }
 
   @Bean
+  @ConditionalOnProperty(
+      name = "FIREMUD_SMOKE_AUTHENTIC_SIGNER_READINESS_ENABLED",
+      havingValue = "false",
+      matchIfMissing = true)
   PreV1SelfAttestedReadinessDriver preV1SelfAttestedReadinessDriver(
       PreV1GateWaivers waivers,
       AccountJwtSignerMaterializerTrustBinding materializerTrust,
@@ -108,6 +114,10 @@ public class PreV1JwtSignerLifecycleConfiguration {
   }
 
   @Bean(destroyMethod = "shutdownNow")
+  @ConditionalOnProperty(
+      name = "FIREMUD_SMOKE_AUTHENTIC_SIGNER_READINESS_ENABLED",
+      havingValue = "false",
+      matchIfMissing = true)
   ScheduledExecutorService preV1SelfAttestedReadinessSchedule(
       PreV1SelfAttestedReadinessDriver driver) {
     ScheduledExecutorService executor =

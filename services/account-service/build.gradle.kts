@@ -89,7 +89,7 @@ dependencies {
     // Stripe declares Gson runtime-only; typed SDK response fixtures compile against it.
     testImplementation("com.google.code.gson:gson")
     testImplementation(libs.grpc.inprocess)
-    testImplementation(libs.grpc.netty.shaded)
+    implementation(libs.grpc.netty.shaded)
     testImplementation(project(":logging-admin-service"))
     testImplementation(testFixtures(project(":account-service")))
     testImplementation(testFixtures(project(":common-platform-core")))

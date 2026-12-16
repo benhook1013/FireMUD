@@ -1,0 +1,410 @@
+package net.firedevops.firemud.accountservice.service.session;
+
+import com.google.protobuf.Empty;
+import com.google.protobuf.StringValue;
+import io.grpc.BindableService;
+import io.grpc.Context;
+import io.grpc.Contexts;
+import io.grpc.Grpc;
+import io.grpc.Metadata;
+import io.grpc.MethodDescriptor;
+import io.grpc.ServerCall;
+import io.grpc.ServerCallHandler;
+import io.grpc.ServerInterceptors;
+import io.grpc.ServerServiceDefinition;
+import io.grpc.Status;
+import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
+import io.grpc.protobuf.ProtoUtils;
+import io.grpc.stub.ServerCalls;
+import io.grpc.stub.StreamObserver;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.HexFormat;
+import java.util.UUID;
+import java.util.function.BooleanSupplier;
+import net.firedevops.firemud.account.v1.ReadinessReceiverLocalIdentity;
+import net.firedevops.firemud.accountservice.config.AccountJwtJwksApiBinding;
+import net.firedevops.firemud.accountservice.config.AccountJwtReadinessProbeOwnerWorkloadGuard;
+import net.firedevops.firemud.accountservice.config.AccountJwtReadinessTrustBinding;
+import net.firedevops.firemud.accountservice.config.AccountJwtReadinessTrustBinding.PeerIdentity;
+import net.firedevops.firemud.accountservice.config.AccountJwtSignerMaterializerTrustBinding;
+import net.firedevops.firemud.accountservice.repository.AccountJwtReadinessProbeRepository;
+import net.firedevops.firemud.accountservice.repository.AccountJwtReadinessProbeRepository.ReadinessProbePlan;
+import net.firedevops.firemud.accountservice.repository.AccountJwtSignerDesiredStateRepository.TrustFence;
+import net.firedevops.firemud.accountservice.service.session.AccountFixtureJwtReadinessProbeEngine.ProtectedObservation;
+import net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessProbeOwnerSelector.LocalIdentity;
+import net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessReceiverInvocationPort.ReceiverUnavailableException;
+import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
+import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier;
+import net.firedevops.firemud.common.security.AccountPublicJwksCache;
+import net.firedevops.firemud.common.smoke.RunOwnedInitialAdmissionFixtureWireCodec;
+import org.springframework.transaction.support.TransactionTemplate;
+
+/** Installed one-shot fixture delivery through the actual Account and Game Session listeners. */
+public final class AccountInstalledFixtureReadiness {
+  public static final String ENABLED = "FIREMUD_SMOKE_AUTHENTIC_SIGNER_READINESS_ENABLED";
+  private static final String ACCOUNT = "account-service";
+  private static final String SERVICE = "account.v1.AccountFixtureReadinessDeliveryService";
+  public static final String DELIVERY_METHOD = SERVICE + "/DeliverCurrentPlan";
+  private static final Context.Key<PeerIdentity> HARNESS = Context.key("account-fixture-harness");
+  private static final MethodDescriptor<StringValue, Empty> DELIVERY =
+      MethodDescriptor.<StringValue, Empty>newBuilder()
+          .setType(MethodDescriptor.MethodType.UNARY)
+          .setFullMethodName(DELIVERY_METHOD)
+          .setRequestMarshaller(ProtoUtils.marshaller(StringValue.getDefaultInstance()))
+          .setResponseMarshaller(ProtoUtils.marshaller(Empty.getDefaultInstance()))
+          .build();
+
+  private final AccountJwtReadinessProbeService probes;
+  private final AccountJwtReadinessProbeRepository repository;
+  private final AccountJwtValidatorInventorySource inventory;
+  private final AccountJwtJwksTrustedSource jwks;
+  private final AccountJwtSignerMaterializerTrustBinding materializer;
+  private final AccountJwtReadinessTrustBinding readiness;
+  private final TransactionTemplate transaction;
+  private final LocalPod pod;
+  private final Run run;
+  private final BooleanSupplier serving;
+  private final Path certificate;
+  private final Clock clock = Clock.systemUTC();
+  private final AccountJwtReadinessProbeOwnerProtoMapper mapper =
+      new AccountJwtReadinessProbeOwnerProtoMapper();
+  private final AccountFixtureReadinessReceiverRouter router;
+  private final AccountFixtureJwtReadinessReceiverGrpcService.ObservationVerifier verifier;
+
+  public AccountInstalledFixtureReadiness(
+      PreV1GateWaivers waivers,
+      AccountJwtReadinessProbeService probes,
+      AccountJwtReadinessProbeRepository repository,
+      AccountJwtValidatorInventorySource inventory,
+      AccountJwtJwksTrustedSource jwks,
+      AccountJwtSignerMaterializerTrustBinding materializer,
+      AccountJwtReadinessTrustBinding readiness,
+      TransactionTemplate transaction,
+      LocalPod pod,
+      Run run,
+      BooleanSupplier serving,
+      Path certificate,
+      Path privateKey,
+      Path ca,
+      int controlUiTenantLimit)
+      throws IOException, GeneralSecurityException {
+    if (!waivers.enabled()) {
+      throw new IllegalStateException("Installed signer readiness requires the pre-v1 fixture");
+    }
+    this.probes = probes;
+    this.repository = repository;
+    this.inventory = inventory;
+    this.jwks = jwks;
+    this.materializer = materializer;
+    this.readiness = readiness;
+    this.transaction = transaction;
+    this.pod = pod;
+    this.run = run;
+    this.serving = serving;
+    this.certificate = certificate;
+    var accountTls =
+        GrpcSslContexts.forClient()
+            .trustManager(ca.toFile())
+            .keyManager(certificate.toFile(), privateKey.toFile())
+            .build();
+    var account =
+        new AccountFixtureOwnPodInvocationPort(
+            new AccountFixtureOwnPodReadinessClient(accountTls, clock),
+            this::requireServing,
+            target -> {
+              var local = observeLocal();
+              if (!target.podUid().equals(local.identity().getPodUid())
+                  || !target.podIp().equals(local.identity().getPodIp())
+                  || !target
+                      .inventorySnapshotDigest()
+                      .equals(local.identity().getSourceInventoryDigest())) {
+                throw unavailable();
+              }
+              return local.identity();
+            });
+    var gameSession =
+        new AccountFixtureGameSessionReadinessClient(
+            waivers,
+            pod.namespace(),
+            "game-session-service." + pod.namespace() + ".svc.cluster.local",
+            certificate,
+            privateKey,
+            ca);
+    router = new AccountFixtureReadinessReceiverRouter(account, gameSession);
+    verifier =
+        (selector, compact, wire) -> {
+          var keyCache =
+              new AccountPublicJwksCache(
+                  jwks, observeLocal().observation().source(), clock, Duration.ofSeconds(60));
+          var crypto =
+              new AccountFixtureJwtReadinessProbeCrypto(
+                  new AccountAsymmetricJwtVerifier(keyCache, clock), controlUiTenantLimit);
+          return new AccountFixtureJwtReadinessProbeEngine(
+                  probes, materializer, () -> observeLocal().observation(), crypto, clock)
+              .verify(selector, compact, wire);
+        };
+  }
+
+  public BindableService ownReceiver(AccountJwtJwksApiBinding api) {
+    var guard = new AccountJwtReadinessProbeOwnerWorkloadGuard(materializer, api, pod.namespace());
+    return () -> AccountFixtureJwtReadinessReceiverGrpcService.bindFixture(guard, mapper, verifier);
+  }
+
+  public BindableService deliveryReceiver() {
+    return () ->
+        ServerInterceptors.intercept(
+            ServerServiceDefinition.builder(SERVICE)
+                .addMethod(DELIVERY, ServerCalls.asyncUnaryCall(this::deliver))
+                .build(),
+            new io.grpc.ServerInterceptor() {
+              @Override
+              public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
+                  ServerCall<ReqT, RespT> call,
+                  Metadata headers,
+                  ServerCallHandler<ReqT, RespT> next) {
+                return authenticateHarness(call, headers, next);
+              }
+            });
+  }
+
+  private <ReqT, RespT> ServerCall.Listener<ReqT> authenticateHarness(
+      ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+    PeerIdentity peer;
+    try {
+      requireServing();
+      if (!(call.getAttributes().get(Grpc.TRANSPORT_ATTR_LOCAL_ADDR)
+              instanceof InetSocketAddress listener)
+          || listener.getPort() != pod.port()) {
+        throw unavailable();
+      }
+      var tls = call.getAttributes().get(Grpc.TRANSPORT_ATTR_SSL_SESSION);
+      peer = AccountJwtReadinessTrustBinding.identifyPeer(tls.getPeerCertificates());
+      requireHarness(peer);
+    } catch (IOException | RuntimeException denied) {
+      call.close(Status.PERMISSION_DENIED, new Metadata());
+      return new ServerCall.Listener<>() {};
+    }
+    return Contexts.interceptCall(Context.current().withValue(HARNESS, peer), call, headers, next);
+  }
+
+  private AccountJwtReadinessTrustBinding.Binding requireHarness(PeerIdentity peer) {
+    var expected = readiness.current().orElseThrow(AccountInstalledFixtureReadiness::unavailable);
+    if (peer == null
+        || !pod.namespace().equals(expected.namespace())
+        || !peer.uri()
+            .equals("spiffe://firemud/ns/" + pod.namespace() + "/sa/account-jwt-readiness-harness")
+        || !expected.matches(peer)) {
+      throw unavailable();
+    }
+    return expected;
+  }
+
+  /** Maintains the bounded plan lifecycle before any authenticated caller claims delivery. */
+  public void maintainPlan() {
+    try {
+      requireServing();
+      var state = currentOperation();
+      try {
+        var plan = probes.readCurrentPlan(state.binding(), state.fence(), state.operationId());
+        if (clock.instant().getEpochSecond() >= plan.expiresAtEpochSecond()) {
+          probes.expireAndClean(state.binding(), state.fence(), state.operationId());
+        }
+      } catch (AccountJwtReadinessProbeRepository.MissingPlanException missing) {
+        probes.planCurrent(state.binding(), state.fence());
+      }
+    } catch (RuntimeException notReady) {
+      // The exact protected inputs or prepublication may not have converged yet.
+      org.slf4j.LoggerFactory.getLogger(AccountInstalledFixtureReadiness.class)
+          .debug("Installed signer readiness planning unavailable: {}", notReady.getClass());
+    }
+  }
+
+  private void deliver(StringValue request, StreamObserver<Empty> response) {
+    try {
+      if (!request.getUnknownFields().asMap().isEmpty()
+          || !request.getValue().matches("[0-9a-f-]{36}:[0-9a-f]{64}")) {
+        response.onError(Status.INVALID_ARGUMENT.asRuntimeException());
+        return;
+      }
+      var state = currentOperation();
+      var local = observeLocal(state);
+      var plan = local.plan();
+      if (!request.getValue().equals(plan.operationId() + ":" + plan.planDigest())) {
+        throw unavailable();
+      }
+      router.requireAvailable();
+      var peer = HARNESS.get();
+      var harness = requireHarness(peer);
+      var claim =
+          transaction.execute(ignored ->
+              repository.claimSingleDelivery(
+                  state.binding(),
+                  state.fence(),
+                  plan,
+                  harness,
+                  peer,
+                  Instant.ofEpochSecond(clock.instant().getEpochSecond())));
+      var entries =
+          probes.issueProtectedFixturePlan(
+              state.binding(), state.fence(), state.operationId(), claim, router);
+      if (entries.isEmpty()
+          || entries.stream().anyMatch(entry -> entry.verificationReceipt().isEmpty())) {
+        throw unavailable();
+      }
+      response.onNext(Empty.getDefaultInstance());
+      response.onCompleted();
+    } catch (RuntimeException unavailable) {
+      org.slf4j.LoggerFactory.getLogger(AccountInstalledFixtureReadiness.class)
+          .warn("Installed readiness delivery failed: {}", unavailable.getClass().getName());
+      response.onError(Status.FAILED_PRECONDITION.asRuntimeException());
+    }
+  }
+
+  private Operation currentOperation() {
+    var protectedBinding =
+        materializer.current().orElseThrow(AccountInstalledFixtureReadiness::unavailable);
+    if (!pod.namespace().equals(protectedBinding.namespace())) throw unavailable();
+    var binding = protectedBinding.accountBinding();
+    var fence =
+        new TrustFence(
+            protectedBinding.expectedClusterIncarnationUid(),
+            protectedBinding.expectedNamespaceUid(),
+            protectedBinding.bindingDigest(),
+            protectedBinding.configRevision());
+    var context = probes.readCurrentInventoryObservationContext(binding, fence);
+    return new Operation(binding, fence, context.operationId());
+  }
+
+  private LocalEvidence observeLocal() {
+    return observeLocal(currentOperation());
+  }
+
+  private LocalEvidence observeLocal(Operation operation) {
+    requireServing();
+    var context =
+        probes.readCurrentInventoryObservationContext(
+            operation.binding(), operation.fence(), operation.operationId());
+    var plan =
+        probes.readCurrentPlan(operation.binding(), operation.fence(), operation.operationId());
+    var observation = inventory.observe(context);
+    if (!plan.validatorInventoryComplete()
+        || !observation.namespace().equals(pod.namespace())
+        || !plan.inventorySnapshotDigest().filter(observation.digest()::equals).isPresent()) {
+      throw unavailable();
+    }
+    var validator =
+        observation.validators().stream()
+            .filter(value -> ACCOUNT.equals(value.validatorId()))
+            .findFirst()
+            .orElseThrow(AccountInstalledFixtureReadiness::unavailable);
+    // This installed fixture has exactly one Account owner and only that Pod's serving key.
+    var podObservation = validator.pods().getFirst();
+    var localLeaf = localServingLeaf();
+    if (validator.pods().size() != 1
+        || !pod.uid().equals(podObservation.uid())
+        || !pod.ip().equals(podObservation.podIp())
+        || podObservation.endpoint().getPort() != pod.port()
+        || !localLeaf.uri().equals(podObservation.receiverServiceUri())
+        || !localLeaf.spkiSha256().equals(podObservation.leafSpkiSha256())) {
+      throw unavailable();
+    }
+    var source = jwks.sourceIdentity();
+    var snapshot = jwks.load();
+    if (!source.equals(snapshot.sourceIdentity())) throw unavailable();
+    var digest = sha256(snapshot.jwksBytes());
+    var identity =
+        mapper
+            .toReceiverMetadataResponse(
+                plan, observation, validator, podObservation, snapshot.sourceIdentity(), digest)
+            .getCurrentIdentity();
+    var localIdentity =
+        new LocalIdentity(
+            identity.getValidatorId(),
+            identity.getDeploymentUid(),
+            identity.getPodUid(),
+            identity.getPodIp(),
+            identity.getDirectPodEndpoint(),
+            identity.getCanonicalServiceUri(),
+            identity.getImage(),
+            identity.getVerifierConfigSha256(),
+            identity.getApplicabilityMatrixDigest(),
+            identity.getSourceInventoryRevision(),
+            identity.getSourceInventoryDigest(),
+            identity.getServerLeafSpkiSha256());
+    return new LocalEvidence(
+        plan, identity, new ProtectedObservation(localIdentity, snapshot.sourceIdentity(), digest));
+  }
+
+  private PeerIdentity localServingLeaf() {
+    try (var input = Files.newInputStream(certificate)) {
+      var chain = CertificateFactory.getInstance("X.509").generateCertificates(input);
+      return AccountJwtReadinessTrustBinding.identifyPeer(chain.toArray(Certificate[]::new));
+    } catch (IOException | GeneralSecurityException invalid) {
+      throw unavailable();
+    }
+  }
+
+  public void requireServing() {
+    if (!serving.getAsBoolean()) throw unavailable();
+    try (var input = Files.newInputStream(run.capability())) {
+      var capability =
+          RunOwnedInitialAdmissionFixtureWireCodec.parseCapability(input.readNBytes(16 * 1024 + 1));
+      if (!run.runId().equals(capability.runId())
+          || !run.project().equals(capability.composeProjectName())) {
+        throw unavailable();
+      }
+    } catch (IOException invalid) {
+      throw unavailable();
+    }
+  }
+
+  private static String sha256(byte[] bytes) {
+    try {
+      return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+    } catch (GeneralSecurityException unavailable) {
+      throw unavailable();
+    }
+  }
+
+  private static ReceiverUnavailableException unavailable() {
+    return new ReceiverUnavailableException();
+  }
+
+  public record LocalPod(String namespace, String uid, String ip, int port) {
+    public LocalPod {
+      if (!net.firedevops.firemud.common.grpc.GrpcPeerIdentity.isValidNamespace(namespace)
+          || !UUID.fromString(uid).toString().equals(uid)
+          || !net.firedevops.firemud.accountservice.config.AccountJwtValidatorInventoryBinding
+              .canonicalPodIp(ip)
+              .equals(ip)
+          || port < 1
+          || port > 65535) {
+        throw new IllegalArgumentException("Installed readiness requires the exact local Pod");
+      }
+    }
+  }
+
+  public record Run(String runId, String project, Path capability) {}
+
+  private record Operation(
+      net.firedevops.firemud.accountservice.repository.AccountJwtSignerDesiredStateRepository
+              .Binding
+          binding,
+      TrustFence fence,
+      UUID operationId) {}
+
+  private record LocalEvidence(
+      ReadinessProbePlan plan,
+      ReadinessReceiverLocalIdentity identity,
+      ProtectedObservation observation) {}
+}
