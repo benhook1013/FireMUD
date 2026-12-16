@@ -137,7 +137,8 @@ public final class AccountFixtureGameSessionReadinessClient
               .build();
       var result =
           GameSessionJwtReadinessReceiverServiceGrpc.newBlockingStub(channel)
-              .withDeadlineAfter(5, TimeUnit.SECONDS)
+              // A run-owned receiver reads current Pod and JWKS evidence before replying.
+              .withDeadlineAfter(10, TimeUnit.SECONDS)
               .receiveReadinessProbe(
                   ReceiveReadinessProbeRequest.newBuilder()
                       .setSchemaVersion(1)
