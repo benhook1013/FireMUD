@@ -296,6 +296,10 @@ class AccountJwtValidatorInventorySourceTest {
   void returnsOnlyStableActualPodAndDeploymentIdentitiesAsNonAuthorizingEvidence()
       throws Exception {
     Fixture fixture = new Fixture();
+    JsonNode podList = JSON.readTree(podListJson());
+    ObjectNode pod = (ObjectNode) podList.path("items").get(0);
+    pod.remove(List.of("apiVersion", "kind"));
+    fixture.stubPods(new ApiResponse(200, JSON.writeValueAsBytes(podList)));
 
     InventorySnapshot snapshot = fixture.source.observe();
 

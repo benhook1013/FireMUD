@@ -48,6 +48,9 @@ public final class AccountJwtValidatorInventorySource {
   private static final String SELF_REVIEW_REQUEST =
       "{\"apiVersion\":\"authentication.k8s.io/v1\",\"kind\":\"SelfSubjectReview\",\"spec\":{}}";
   private static final String RUNTIME_CONFIG_ENV = "FIREMUD_JWT_VERIFIER_CONFIG";
+  private static final String ACCOUNT_SERVICE = "account-service";
+  private static final String FIXTURE_SIGNER_CLAIM = "pre-v1-jwt-secret";
+  private static final String SIGNER_MOUNT = "/var/run/secrets/firemud/jwt";
   private static final Pattern UID =
       Pattern.compile("[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}");
   private static final Pattern RESOURCE_VERSION = Pattern.compile("[!-~]{1,256}");
@@ -63,18 +66,28 @@ public final class AccountJwtValidatorInventorySource {
   private final AccountJwtJwksApiBinding apiBinding;
   private final AccountJwtValidatorInventoryBinding inventoryBinding;
   private final Clock clock;
+  private final boolean allowKindAccountSigner;
 
   /** No Spring stereotype or automatic activation is provided. */
   public AccountJwtValidatorInventorySource(
       AccountJwtJwksApiBinding apiBinding,
       AccountJwtValidatorInventoryBinding inventoryBinding,
       Clock clock) {
+    this(apiBinding, inventoryBinding, clock, false);
+  }
+
+  public AccountJwtValidatorInventorySource(
+      AccountJwtJwksApiBinding apiBinding,
+      AccountJwtValidatorInventoryBinding inventoryBinding,
+      Clock clock,
+      boolean allowKindAccountSigner) {
     this.apiBinding =
         Objects.requireNonNull(apiBinding, "protected Kubernetes API binding is required");
     this.inventoryBinding =
         Objects.requireNonNull(
             inventoryBinding, "protected validator inventory binding is required");
     this.clock = Objects.requireNonNull(clock, "clock is required");
+    this.allowKindAccountSigner = allowKindAccountSigner;
   }
 
   /**
@@ -108,20 +121,32 @@ public final class AccountJwtValidatorInventorySource {
       verifyApiIdentity(operation, expected);
       List<ValidatorObservation> observations = new ArrayList<>();
       for (ValidatorExpectation validator : expected.validators()) {
+        var policy =
+            new ReadPolicy(
+                requireOrdinaryReady,
+                allowKindAccountSigner
+                    && "dev".equals(expected.environmentId())
+                    && "dev".equals(expected.namespace())
+                    && expected.clusterId().matches("firemud-play-[a-z0-9]{8}")
+                    && ACCOUNT_SERVICE.equals(validator.validatorId())
+                    && ACCOUNT_SERVICE.equals(validator.deploymentName())
+                    && ACCOUNT_SERVICE.equals(validator.containerName())
+                    && "spiffe://firemud/ns/dev/sa/account-service"
+                        .equals(validator.receiverServiceUri())
+                    && "system:serviceaccount:dev:account-service"
+                        .equals(api.expectedApiUsername()));
         DeploymentObservation beforeDeployment =
-            readDeployment(operation, expected, validator, requireOrdinaryReady);
+            readDeployment(operation, expected, validator, policy);
         List<PodObservation> beforePods =
-            readPods(operation, expected, validator, beforeDeployment, requireOrdinaryReady);
+            readPods(operation, expected, validator, beforeDeployment, policy);
         List<ReplicaSetObservation> beforeReplicaSets =
-            readReplicaSets(
-                operation, expected, validator, beforeDeployment, beforePods, requireOrdinaryReady);
+            readReplicaSets(operation, expected, validator, beforeDeployment, beforePods, policy);
         DeploymentObservation afterDeployment =
-            readDeployment(operation, expected, validator, requireOrdinaryReady);
+            readDeployment(operation, expected, validator, policy);
         List<PodObservation> afterPods =
-            readPods(operation, expected, validator, afterDeployment, requireOrdinaryReady);
+            readPods(operation, expected, validator, afterDeployment, policy);
         List<ReplicaSetObservation> afterReplicaSets =
-            readReplicaSets(
-                operation, expected, validator, afterDeployment, afterPods, requireOrdinaryReady);
+            readReplicaSets(operation, expected, validator, afterDeployment, afterPods, policy);
         if (!beforeDeployment.equals(afterDeployment)
             || !beforePods.equals(afterPods)
             || !beforeReplicaSets.equals(afterReplicaSets)) {
@@ -220,7 +245,7 @@ public final class AccountJwtValidatorInventorySource {
       ApiOperation operation,
       ProtectedInventory inventory,
       ValidatorExpectation expected,
-      boolean requireOrdinaryReady) {
+      ReadPolicy policy) {
     ApiResponse response = operation.readValidatorDeployment(inventory, expected);
     if (response.statusCode() != 200) {
       throw new InventoryUnavailableException();
@@ -257,10 +282,11 @@ public final class AccountJwtValidatorInventorySource {
     String resourceVersion = resourceVersion(text(metadata.get("resourceVersion")));
     long generation = positiveLong(metadata.get("generation"));
     int replicas = exactInt(spec.get("replicas"), 1, 128);
-    int readyReplicas = observedReplicaCount(status, "readyReplicas", !requireOrdinaryReady);
+    int readyReplicas =
+        observedReplicaCount(status, "readyReplicas", !policy.requireOrdinaryReady());
     int updatedReplicas = exactInt(status.get("updatedReplicas"), 0, 128);
     int availableReplicas =
-        observedReplicaCount(status, "availableReplicas", !requireOrdinaryReady);
+        observedReplicaCount(status, "availableReplicas", !policy.requireOrdinaryReady());
     int unavailableReplicas =
         status.has("unavailableReplicas") && !status.get("unavailableReplicas").isNull()
             ? exactInt(status.get("unavailableReplicas"), 0, 128)
@@ -271,16 +297,14 @@ public final class AccountJwtValidatorInventorySource {
         || updatedReplicas != replicas
         || availableReplicas > readyReplicas
         || unavailableReplicas > replicas
-        || (requireOrdinaryReady
+        || (policy.requireOrdinaryReady()
             && (readyReplicas != replicas
                 || availableReplicas != replicas
                 || unavailableReplicas != 0))) {
       throw new InventoryUnavailableException();
     }
-    rejectSigningMaterialPodSpec(templateSpec);
-    ContainerConfig container =
-        findVerifiedContainer(
-            templateSpec.get("containers"), expected, templateSpec.get("volumes"));
+    rejectSigningMaterialPodSpec(templateSpec, policy.allowOwnedSigner());
+    ContainerConfig container = findVerifiedContainer(templateSpec.get("containers"), expected);
     return new DeploymentObservation(
         expected.deploymentName(),
         expected.deploymentUid(),
@@ -311,7 +335,7 @@ public final class AccountJwtValidatorInventorySource {
       ProtectedInventory inventory,
       ValidatorExpectation expected,
       DeploymentObservation deployment,
-      boolean requireOrdinaryReady) {
+      ReadPolicy policy) {
     String continuation = null;
     String listResourceVersion = null;
     int pageCount = 0;
@@ -346,8 +370,7 @@ public final class AccountJwtValidatorInventorySource {
         if (pods.size() >= MAX_PODS_PER_VALIDATOR) {
           throw new InventoryUnavailableException();
         }
-        PodObservation pod =
-            parsePod(item, inventory.namespace(), expected, deployment, requireOrdinaryReady);
+        PodObservation pod = parsePod(item, inventory.namespace(), expected, deployment, policy);
         if (!podUids.add(pod.uid()) || !podNames.add(pod.name())) {
           throw new InventoryUnavailableException();
         }
@@ -383,15 +406,16 @@ public final class AccountJwtValidatorInventorySource {
       String namespace,
       ValidatorExpectation expected,
       DeploymentObservation deployment,
-      boolean requireOrdinaryReady) {
+      ReadPolicy policy) {
     if (pod == null || pod.isNull()) {
       throw new InventoryUnavailableException();
     }
     JsonNode metadata = pod.get("metadata");
     JsonNode spec = pod.get("spec");
     JsonNode status = pod.get("status");
-    if (!"v1".equals(text(pod.get("apiVersion")))
-        || !"Pod".equals(text(pod.get("kind")))
+    // Kubernetes omits item type metadata within the verified v1 PodList.
+    if ((pod.has("apiVersion") && !"v1".equals(text(pod.get("apiVersion"))))
+        || (pod.has("kind") && !"Pod".equals(text(pod.get("kind"))))
         || metadata == null
         || spec == null
         || status == null
@@ -426,16 +450,18 @@ public final class AccountJwtValidatorInventorySource {
     }
     String ownerName = dnsLabel(text(owner.get("name")));
     String ownerUid = canonicalUid(text(owner.get("uid")));
-    rejectSigningMaterialPodSpec(spec);
-    ContainerConfig container =
-        findVerifiedContainer(spec.get("containers"), expected, spec.get("volumes"));
+    rejectSigningMaterialPodSpec(spec, policy.allowOwnedSigner());
+    ContainerConfig container = findVerifiedContainer(spec.get("containers"), expected);
     if (!deployment.image().equals(container.image())
         || !deployment.verifierConfigSha256().equals(container.runtimeConfigSha256())) {
       throw new InventoryUnavailableException();
     }
-    verifyReadyCondition(status.get("conditions"), requireOrdinaryReady);
+    verifyReadyCondition(status.get("conditions"), policy.requireOrdinaryReady());
     verifyContainerReady(
-        status.get("containerStatuses"), expected, deployment.image(), requireOrdinaryReady);
+        status.get("containerStatuses"),
+        expected,
+        deployment.image(),
+        policy.requireOrdinaryReady());
     return new PodObservation(
         name,
         uid,
@@ -457,7 +483,7 @@ public final class AccountJwtValidatorInventorySource {
       ValidatorExpectation expected,
       DeploymentObservation deployment,
       List<PodObservation> pods,
-      boolean requireOrdinaryReady) {
+      ReadPolicy policy) {
     Map<String, String> observedOwners = new LinkedHashMap<>();
     Map<String, String> templateHashes = new LinkedHashMap<>();
     for (PodObservation pod : pods) {
@@ -483,7 +509,7 @@ public final class AccountJwtValidatorInventorySource {
               owner.getKey(),
               owner.getValue(),
               templateHashes.get(owner.getKey()),
-              requireOrdinaryReady));
+              policy));
     }
     observations.sort(Comparator.comparing(ReplicaSetObservation::uid));
     return List.copyOf(observations);
@@ -497,7 +523,7 @@ public final class AccountJwtValidatorInventorySource {
       String expectedName,
       String expectedUid,
       String expectedTemplateHash,
-      boolean requireOrdinaryReady) {
+      ReadPolicy policy) {
     JsonNode root = parseJson(responseBody);
     JsonNode metadata = root.get("metadata");
     JsonNode spec = root.get("spec");
@@ -545,17 +571,16 @@ public final class AccountJwtValidatorInventorySource {
     String resourceVersion = resourceVersion(text(metadata.get("resourceVersion")));
     long generation = positiveLong(metadata.get("generation"));
     int replicas = exactInt(spec.get("replicas"), 1, 128);
-    int readyReplicas = observedReplicaCount(status, "readyReplicas", !requireOrdinaryReady);
+    int readyReplicas =
+        observedReplicaCount(status, "readyReplicas", !policy.requireOrdinaryReady());
     if (positiveLong(status.get("observedGeneration")) != generation
         || readyReplicas > replicas
         || replicas != expected.replicas()
-        || (requireOrdinaryReady && readyReplicas != replicas)) {
+        || (policy.requireOrdinaryReady() && readyReplicas != replicas)) {
       throw new InventoryUnavailableException();
     }
-    rejectSigningMaterialPodSpec(templateSpec);
-    ContainerConfig container =
-        findVerifiedContainer(
-            templateSpec.get("containers"), expected, templateSpec.get("volumes"));
+    rejectSigningMaterialPodSpec(templateSpec, policy.allowOwnedSigner());
+    ContainerConfig container = findVerifiedContainer(templateSpec.get("containers"), expected);
     if (!deployment.image().equals(container.image())
         || !deployment.verifierConfigSha256().equals(container.runtimeConfigSha256())) {
       throw new InventoryUnavailableException();
@@ -602,7 +627,7 @@ public final class AccountJwtValidatorInventorySource {
   }
 
   private static ContainerConfig findVerifiedContainer(
-      JsonNode containers, ValidatorExpectation expected, JsonNode volumes) {
+      JsonNode containers, ValidatorExpectation expected) {
     if (containers == null
         || !containers.isArray()
         || containers.isEmpty()
@@ -612,8 +637,6 @@ public final class AccountJwtValidatorInventorySource {
     JsonNode selected = null;
     for (JsonNode container : containers) {
       String name = text(container.get("name"));
-      rejectSigningMaterialEnvironment(container.get("env"));
-      rejectSigningSecretMounts(container.get("volumeMounts"));
       if (expected.containerName().equals(name)) {
         if (selected != null) {
           throw new InventoryUnavailableException();
@@ -621,7 +644,6 @@ public final class AccountJwtValidatorInventorySource {
         selected = container;
       }
     }
-    rejectSigningSecretVolumes(volumes);
     if (selected == null || !expected.image().equals(text(selected.get("image")))) {
       throw new InventoryUnavailableException();
     }
@@ -660,9 +682,18 @@ public final class AccountJwtValidatorInventorySource {
         sha256(expected.canonicalRuntimeConfig().getBytes(StandardCharsets.UTF_8)));
   }
 
-  /** Reject private signer access anywhere in the observed PodSpec, not only the main container. */
-  static void rejectSigningMaterialPodSpec(JsonNode podSpec) {
+  private record ReadPolicy(boolean requireOrdinaryReady, boolean allowOwnedSigner) {}
+
+  /** Verify that the known fixture signer claim is confined to its exact Account owner. */
+  static void rejectSigningMaterialPodSpec(JsonNode podSpec, boolean allowOwnedSigner) {
     if (podSpec == null || !podSpec.isObject()) {
+      throw new InventoryUnavailableException();
+    }
+    String ownedSigner = verifySigningSecretVolumes(podSpec.get("volumes"), allowOwnedSigner);
+    if (ownedSigner != null
+        && (!ACCOUNT_SERVICE.equals(text(podSpec.get("serviceAccountName")))
+            || podSpec.path("containers").size() != 1
+            || !ACCOUNT_SERVICE.equals(text(podSpec.path("containers").get(0).get("name"))))) {
       throw new InventoryUnavailableException();
     }
     for (String field : List.of("containers", "initContainers", "ephemeralContainers")) {
@@ -679,10 +710,10 @@ public final class AccountJwtValidatorInventorySource {
         }
         rejectSigningMaterialEnvironment(container.get("env"));
         rejectSigningMaterialEnvFrom(container.get("envFrom"));
-        rejectSigningSecretMounts(container.get("volumeMounts"));
+        String permittedMount = "containers".equals(field) ? ownedSigner : null;
+        verifySigningSecretMounts(container.get("volumeMounts"), ownedSigner, permittedMount);
       }
     }
-    rejectSigningSecretVolumes(podSpec.get("volumes"));
   }
 
   private static void rejectSigningMaterialEnvFrom(JsonNode envFrom) {
@@ -744,35 +775,63 @@ public final class AccountJwtValidatorInventorySource {
     }
   }
 
-  private static void rejectSigningSecretMounts(JsonNode mounts) {
+  private static void verifySigningSecretMounts(
+      JsonNode mounts, String ownedSigner, String permittedMount) {
     if (mounts == null || mounts.isNull()) {
+      if (permittedMount != null) {
+        throw new InventoryUnavailableException();
+      }
       return;
     }
     if (!mounts.isArray()) {
       throw new InventoryUnavailableException();
     }
+    int permittedMounts = 0;
     for (JsonNode mount : mounts) {
       String name = text(mount.get("name"));
       String path = text(mount.get("mountPath"));
-      if ("jwt-signing-keys".equals(name)
-          || (path != null && path.startsWith("/var/run/secrets/firemud/jwt"))) {
+      if (ownedSigner != null && ownedSigner.equals(name)) {
+        if (!ownedSigner.equals(permittedMount)
+            || !SIGNER_MOUNT.equals(path)
+            || !Boolean.TRUE.equals(booleanValue(mount.get("readOnly")))
+            || mount.size() != 3) {
+          throw new InventoryUnavailableException();
+        }
+        permittedMounts++;
+      } else if ("jwt-signing-keys".equals(name)
+          || (path != null && path.startsWith(SIGNER_MOUNT))) {
         throw new InventoryUnavailableException();
       }
     }
+    if (permittedMount != null && permittedMounts != 1) {
+      throw new InventoryUnavailableException();
+    }
   }
 
-  private static void rejectSigningSecretVolumes(JsonNode volumes) {
+  private static String verifySigningSecretVolumes(JsonNode volumes, boolean allowOwnedSigner) {
     if (volumes == null || volumes.isNull()) {
-      return;
+      return null;
     }
     if (!volumes.isArray()) {
       throw new InventoryUnavailableException();
     }
+    String ownedSigner = null;
     for (JsonNode volume : volumes) {
       if (volume == null || !volume.isObject()) {
         throw new InventoryUnavailableException();
       }
       String name = text(volume.get("name"));
+      JsonNode claim = volume.get("persistentVolumeClaim");
+      if (claim != null && FIXTURE_SIGNER_CLAIM.equals(text(claim.get("claimName")))) {
+        if (!allowOwnedSigner
+            || ownedSigner != null
+            || volume.size() != 2
+            || name == null
+            || !name.equals(dnsLabel(name))) {
+          throw new InventoryUnavailableException();
+        }
+        ownedSigner = name;
+      }
       JsonNode secret = volume.get("secret");
       if ("jwt-signing-keys".equals(name)
           || (secret != null
@@ -802,6 +861,7 @@ public final class AccountJwtValidatorInventorySource {
         }
       }
     }
+    return ownedSigner;
   }
 
   private static void verifyReadyCondition(JsonNode conditions, boolean requireOrdinaryReady) {

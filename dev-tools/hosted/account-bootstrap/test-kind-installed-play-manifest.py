@@ -17,13 +17,19 @@ from uuid import UUID
 import yaml
 from kind_account_api_projection import AccountApiProjectionStage
 from kind_application_custody import FixtureCustodyUnavailable, FixtureInstallationCustody
-from kind_application_manifest import RECEIVER_COMMAND, RUNTIME_CATALOG_PROFILE, build_kind_manifest
+from kind_application_manifest import (
+    RECEIVER_COMMAND,
+    RECEIVER_IDENTITY_ENV,
+    RUNTIME_CATALOG_PROFILE,
+    build_kind_manifest,
+)
 from kind_catalog_output_readback import CatalogOutputReadback
 from kind_installed_play_manifest import (
     InstalledPlayManifest,
     PreboundClaim,
     _verify_catalog_bindings,
     build_installed_play_manifest,
+    installed_signer_environment,
     serve_installed_play_fixture,
 )
 from kind_receiver_deployments import CATALOG_OUTPUT_PATH, ReceiverDeploymentInput, catalog_capture_environment
@@ -101,6 +107,58 @@ class InstalledPlayManifestTest(unittest.TestCase):
                 namespace, "account-service", "fixture-account", "test-api", 600, "api-token", "api-trust", "api-trust"
             ),
         }
+
+    def test_installed_signer_receivers_share_the_exact_immutable_claim(self):
+        capability = json.dumps(
+            {
+                "schema": "firemud.run-owned-initial-admission-fixture.v1",
+                "runId": "kind-run",
+                "composeProjectName": "owned-play",
+            }
+        ).encode()
+        spki = "b" * 64
+        environment = installed_signer_environment(capability, spki)
+        inputs = self.arguments["inputs"]
+        file = "initial-admission-capability.json"
+        (volume,) = [
+            volume for volume in inputs["podVolumes"]["game-session-service"]
+            if any(item["key"] == file for item in volume.get("configMap", {}).get("items", []))
+        ]
+        (item,) = volume["configMap"]["items"]
+        item["mode"] = 0o444
+        (source,) = [obj for obj in inputs["resources"] if obj["metadata"]["name"] == volume["name"]]
+        source["data"][file] = capability.decode()
+        pins = self.arguments["receiver_inputs"]
+        for workload, fields in environment.items():
+            entries = [*pins[workload].literal_env, *({"name": key, "value": value} for key, value in fields.items())]
+            digest = sha256(json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            pins[workload] = replace(pins[workload], literal_env=entries, literal_env_sha256=digest)
+
+        with self.assertRaisesRegex(ValueError, "independent run and Account leaf pins"):
+            build_installed_play_manifest(**self.arguments)
+        arguments = {**self.arguments, "signer_capability": capability, "account_leaf_spki_sha256": spki}
+        manifest = build_installed_play_manifest(**arguments)
+        receivers = {
+            name: yaml.safe_load(manifest.workload_stages[name])["spec"]["template"]["spec"]
+            for name in pins
+        }
+        for workload, spec in receivers.items():
+            (container,) = spec["containers"]
+            self.assertEqual(container["env"][:2], RECEIVER_IDENTITY_ENV)
+            self.assertIn({"name": "FIREMUD_PRE_V1_GATE_WAIVERS_ENABLED", "value": "false"}, container["env"])
+            self.assertEqual(next(mount for mount in container["volumeMounts"] if mount["name"] == volume["name"]), {
+                "name": volume["name"], "mountPath": "/app/run-owned-initial-admission-capability.json",
+                "readOnly": True, "subPath": file,
+            })
+            self.assertEqual(next(item for item in spec["volumes"] if item["name"] == volume["name"]), volume, workload)
+
+        source["data"][file] = capability.decode() + "\n"
+        with self.assertRaisesRegex(ValueError, "capability mode or bytes differ"):
+            build_installed_play_manifest(**arguments)
+        source["data"][file] = capability.decode()
+        item["mode"] = 0o644
+        with self.assertRaisesRegex(ValueError, "capability mode or bytes differ"):
+            build_installed_play_manifest(**arguments)
 
     def test_stage_order_preserves_retained_and_application_bytes(self):
         manifest = build_installed_play_manifest(**self.arguments)

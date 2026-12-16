@@ -1,9 +1,11 @@
 """Assemble the application stage for the retained, single-node Kind PLAY run."""
 
 import json
+import re
 import runpy
 from base64 import b64decode
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -17,7 +19,7 @@ from kind_account_api_projection import (
     account_owned_stage_command,
     verify_account_api_projection_stage,
 )
-from kind_application_manifest import ANNOTATION_PREFIX, RECEIVER_MARKER, build_kind_manifest
+from kind_application_manifest import ANNOTATION_PREFIX, RECEIVER_IDENTITY_ENV, RECEIVER_MARKER, build_kind_manifest
 from kind_catalog_output_readback import CatalogOutputReadback
 from kind_receiver_deployments import ReceiverDeploymentInput, build_receiver_deployments
 from kind_serial_hold import serve_late_pinned_installation
@@ -34,6 +36,11 @@ from kind_world_socket_backing import (
 
 _DATA = {"postgres", "redis-coord", "redis-cache", "minio", "minio-setup"}
 _RECEIVERS = {"account-service", "game-session-service"}
+_SIGNER_CAPABILITY_PATH = "/app/run-owned-initial-admission-capability.json"
+_SIGNER_CAPABILITY_FILE = "initial-admission-capability.json"
+_SIGNER_BOOT_OPT_IN = "FIREMUD_SMOKE_AUTHENTIC_SIGNER_READINESS_ENABLED"
+_SAFE_RUN_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,127}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 _COMPOSE_ACCOUNT_MOUNTS = {TRUST_ROOT, "/pre-v1-fixtures/api-token", "/pre-v1/pre-v1-account-entrypoint.sh"}
 _RETAINED_KINDS = {
     "Pod",
@@ -54,6 +61,42 @@ class PreboundClaim:
     volume_uid: str
     claim_uid: str
     node_uid: str
+
+
+def installed_signer_environment(capability_bytes: bytes, account_leaf_spki_sha256: str) -> dict[str, dict[str, str]]:
+    """Give the run owner the exact values to include in its independent receiver pins."""
+    if type(capability_bytes) is not bytes or not 0 < len(capability_bytes) <= 16_384:
+        raise ValueError("Installed signer readiness requires bounded owner-issued capability bytes")
+    try:
+        capability = json.loads(capability_bytes)
+        run, project = capability["runId"], capability["composeProjectName"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ValueError("Installed signer readiness capability is invalid") from exc
+    if (
+        capability.get("schema") != "firemud.run-owned-initial-admission-fixture.v1"
+        or not all(type(value) is str and _SAFE_RUN_NAME.fullmatch(value) for value in (run, project))
+        or type(account_leaf_spki_sha256) is not str
+        or not _SHA256.fullmatch(account_leaf_spki_sha256)
+    ):
+        raise ValueError("Installed signer readiness requires the exact run and Account leaf")
+    shared = {
+        _SIGNER_BOOT_OPT_IN: "true",
+        "FIREMUD_GRPC_WORKLOAD_NAMESPACE": "dev",
+        "FIREMUD_PRE_V1_GATE_WAIVERS_ENABLED": "false",
+        "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED": "true",
+        "FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_PATH": _SIGNER_CAPABILITY_PATH,
+        "FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_SHA256": sha256(capability_bytes).hexdigest(),
+        "FIREMUD_SMOKE_RUN_ID": run,
+        "FIREMUD_SMOKE_COMPOSE_PROJECT_NAME": project,
+    }
+    return {
+        "account-service": {**shared, "SPRING_PROFILES_ACTIVE": "local-fixture,installed-play-kind"},
+        "game-session-service": {
+            **shared,
+            "SPRING_PROFILES_ACTIVE": "installed-play-kind",
+            "FIREMUD_SMOKE_ACCOUNT_READINESS_LEAF_SPKI_SHA256": account_leaf_spki_sha256,
+        },
+    }
 
 
 @dataclass(frozen=True)
@@ -141,6 +184,8 @@ def build_installed_play_manifest(
     account_stage: AccountApiProjectionStage,
     catalog_capture_request_id: UUID | None = None,
     world_socket_owner_uid: int | None = None,
+    signer_capability: bytes | None = None,
+    account_leaf_spki_sha256: str | None = None,
 ) -> InstalledPlayManifest:
     """Render only the uninstalled objects while retaining the full installed workload roster.
 
@@ -202,6 +247,12 @@ def build_installed_play_manifest(
         catalog_capture_request_id=catalog_capture_request_id,
     )
     _stage_account(deployments["account-service"], account_stage)
+    if signer_capability is not None or account_leaf_spki_sha256 is not None:
+        _stage_installed_signer(deployments, baseline, signer_capability, account_leaf_spki_sha256)
+    elif any(
+        entry["name"] == _SIGNER_BOOT_OPT_IN for pin in receiver_inputs.values() for entry in pin.literal_env
+    ):
+        raise ValueError("Signer readiness opt-in requires independent run and Account leaf pins")
     verify_account_api_projection_stage(
         [
             *pods.values(),
@@ -450,6 +501,70 @@ def _stage_account(deployment, stage):
             },
         },
     ]
+
+
+def _stage_installed_signer(deployments, baseline, capability_bytes, account_leaf_spki_sha256):
+    expected = installed_signer_environment(capability_bytes, account_leaf_spki_sha256)
+    account = deployments["account-service"]["spec"]["template"]["spec"]
+    game_session = deployments["game-session-service"]["spec"]["template"]["spec"]
+    for service, spec in (("account-service", account), ("game-session-service", game_session)):
+        literals = {entry["name"]: entry["value"] for entry in spec["containers"][0]["env"] if "value" in entry}
+        if any(literals.get(name) != value for name, value in expected[service].items()):
+            raise ValueError(f"{service} requires the exact independent installed signer environment")
+
+    mounts = [
+        mount for mount in game_session["containers"][0]["volumeMounts"]
+        if mount["mountPath"] == _SIGNER_CAPABILITY_PATH and mount.get("readOnly") is True
+    ]
+    if len(mounts) != 1 or not mounts[0].get("subPath"):
+        raise ValueError("Installed signer requires the existing immutable Game Session capability file")
+    mount = mounts[0]
+    (volume,) = [vol for vol in game_session["volumes"] if vol["name"] == mount["name"]]
+    if not _has_exact_signer_capability(volume, mount["subPath"], baseline, capability_bytes):
+        raise ValueError("Installed signer capability mode or bytes differ from the owner's input")
+    account_container = account["containers"][0]
+    if any(item["mountPath"] == _SIGNER_CAPABILITY_PATH for item in account_container["volumeMounts"]) or any(
+        existing["name"] == volume["name"] for existing in account["volumes"]
+    ):
+        raise ValueError("Installed signer capability collides with an existing Account volume")
+    account_container["env"] = deepcopy(RECEIVER_IDENTITY_ENV) + account_container["env"]
+    account_container["volumeMounts"].append(deepcopy(mount))
+    account["volumes"].append(deepcopy(volume))
+
+
+def _has_exact_signer_capability(volume, sub_path, baseline, capability_bytes):
+    projection = volume.get("projected")
+    if projection:
+        (source,) = projection["sources"]
+        kind, selected = next(iter(source.items()))
+    else:
+        kind, selected = next((key, volume[key]) for key in ("configMap", "secret") if key in volume)
+        projection = selected
+    (item,) = selected["items"]
+    if (
+        item["path"] != sub_path
+        or item["key"] != _SIGNER_CAPABILITY_FILE
+        or item.get("mode", projection.get("defaultMode", 0o644)) != 0o444
+    ):
+        return False
+    name = selected.get("name") or selected.get("secretName")
+    (resource,) = [
+        obj for obj in baseline if obj["metadata"]["name"] == name
+        and obj["kind"] == ("Secret" if kind == "secret" else "ConfigMap")
+    ]
+    if resource.get("immutable") is not True:
+        return False
+    key = item["key"]
+    if kind == "secret":
+        data = (
+            resource["stringData"][key].encode() if key in resource.get("stringData", {})
+            else b64decode(resource.get("data", {}).get(key, ""), validate=True)
+        )
+    elif key in resource.get("binaryData", {}):
+        data = b64decode(resource["binaryData"][key], validate=True)
+    else:
+        data = resource.get("data", {}).get(key, "").encode()
+    return data == capability_bytes
 
 
 def _inputs_for(spec):

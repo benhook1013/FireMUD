@@ -126,7 +126,14 @@ def _verify_container(spec, workload, pin):
         )
     _require(all(isinstance(entry, dict) for entry in env))
     _require(len({entry.get("name") for entry in env if isinstance(entry.get("name"), str)}) == len(env))
-    literals = env[2:] if staged else env
+    installed_account = workload == "account-service" and any(
+        entry.get("name") == "FIREMUD_SMOKE_AUTHENTIC_SIGNER_READINESS_ENABLED"
+        and entry.get("value") == "true"
+        for entry in env
+    )
+    if installed_account:
+        _require(env[:2] == RECEIVER_IDENTITY_ENV)
+    literals = env[2:] if staged or installed_account else env
     _require(
         all(
             entry.keys() == {"name", "value"} and bool(entry["name"]) and isinstance(entry["value"], str)
