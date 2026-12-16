@@ -19,6 +19,7 @@ import io.grpc.Status;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import javax.net.ssl.SSLSession;
 import net.firedevops.firemud.common.runtimecatalog.RunOwnedRuntimeCatalogTransport;
@@ -33,6 +34,7 @@ class RunOwnedRuntimeCatalogTransportTest {
   private static final String CATALOG = "firemud.OwnerCatalog/Read";
   private static final String PUBLIC = "firemud.World/Ping";
   private static final String PRIVATE = "firemud.World/Update";
+  private static final String INTAKE = "firemud.Automation/RetainSelectedSource";
 
   @Mock JwtUtil jwt;
   @Mock ServerCall<String, String> call;
@@ -105,6 +107,40 @@ class RunOwnedRuntimeCatalogTransportTest {
   }
 
   @Test
+  void exactFixtureGameDesignPeerCanRetainTheSelectedSource() throws Exception {
+    method(INTAKE);
+    workload("dev", "game-design-service");
+    Metadata headers = new Metadata();
+    when(handler.startCall(any(), same(headers))).thenReturn(new ServerCall.Listener<>() {});
+
+    fixtureWithIntake().interceptCall(call, headers, handler);
+
+    verify(handler).startCall(any(), same(headers));
+    verifyNoInteractions(jwt);
+  }
+
+  @Test
+  void accountCannotUseGameDesignOnlyIntake() throws Exception {
+    method(INTAKE);
+    workload("dev", "account-service");
+
+    fixtureWithIntake().interceptCall(call, new Metadata(), handler);
+
+    refused(Status.Code.PERMISSION_DENIED);
+  }
+
+  @Test
+  void fixtureIntakeRejectsPropagatedCallerAuthorization() {
+    method(INTAKE);
+    Metadata headers = new Metadata();
+    headers.put(Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER), "Bearer token");
+
+    fixtureWithIntake().interceptCall(call, headers, handler);
+
+    refused(Status.Code.PERMISSION_DENIED);
+  }
+
+  @Test
   void constructionRejectsAReceiverOutsideTheFixtureNamespace() {
     assertThatThrownBy(() -> new RunOwnedRuntimeCatalogTransport(jwt, Set.of(), CATALOG, "prod"))
         .isInstanceOf(IllegalArgumentException.class);
@@ -113,6 +149,11 @@ class RunOwnedRuntimeCatalogTransportTest {
 
   private RunOwnedRuntimeCatalogTransport fixture() {
     return new RunOwnedRuntimeCatalogTransport(jwt, Set.of(PUBLIC), CATALOG, "dev");
+  }
+
+  private RunOwnedRuntimeCatalogTransport fixtureWithIntake() {
+    return new RunOwnedRuntimeCatalogTransport(
+        jwt, Set.of(PUBLIC), CATALOG, "dev", Map.of(INTAKE, "game-design-service"));
   }
 
   private void method(String method) {
