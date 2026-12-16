@@ -21,6 +21,7 @@ from kind_account_api_projection import (
 )
 from kind_application_manifest import ANNOTATION_PREFIX, RECEIVER_IDENTITY_ENV, RECEIVER_MARKER, build_kind_manifest
 from kind_catalog_output_readback import CatalogOutputReadback
+from kind_fixed_demo_observers import FixedDemoObserverInput, stage_fixed_demo_observers
 from kind_receiver_deployments import ReceiverDeploymentInput, build_receiver_deployments
 from kind_serial_hold import serve_late_pinned_installation
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
@@ -189,6 +190,7 @@ def build_installed_play_manifest(
     signer_capability: bytes | None = None,
     account_leaf_spki_sha256: str | None = None,
     account_signer_reader_gid: int | None = None,
+    fixed_demo_observers: Mapping[str, FixedDemoObserverInput] | None = None,
 ) -> InstalledPlayManifest:
     """Render only the uninstalled objects while retaining the full installed workload roster.
 
@@ -265,6 +267,10 @@ def build_installed_play_manifest(
         entry["name"] == _SIGNER_BOOT_OPT_IN for pin in receiver_inputs.values() for entry in pin.literal_env
     ):
         raise ValueError("Signer readiness opt-in requires independent run and Account leaf pins")
+    if fixed_demo_observers is not None:
+        services = {obj["metadata"]["name"]: obj for obj in baseline if obj["kind"] == "Service"}
+        observer_inputs = stage_fixed_demo_observers(pods, services, fixed_demo_observers, node, catalog_capture_request_id)
+        baseline.extend(observer_inputs)
     verify_account_api_projection_stage(
         [
             *pods.values(),
@@ -325,7 +331,10 @@ def build_installed_play_manifest(
             raise ValueError(f"{name} must be issued by the owner after Pod observation")
         inputs_to_apply.append(obj)
 
-    supplied = {*((obj["kind"], obj["metadata"]["name"]) for obj in inputs_to_apply), *retained}
+    authored = {(obj["kind"], obj["metadata"]["name"]) for obj in inputs_to_apply}
+    if len(authored) != len(inputs_to_apply):
+        raise ValueError("Application references duplicate input objects")
+    supplied = authored | retained.keys()
     if used - supplied != {("ConfigMap", marker), ("ConfigMap", account_stage.trust_config_map)}:
         raise ValueError("Application references missing or unbound input objects")
     return InstalledPlayManifest(

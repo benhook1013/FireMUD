@@ -24,6 +24,7 @@ from kind_application_manifest import (
     build_kind_manifest,
 )
 from kind_catalog_output_readback import CatalogOutputReadback
+from kind_fixed_demo_observers import FixedDemoObserverInput
 from kind_installed_play_manifest import (
     InstalledPlayManifest,
     PreboundClaim,
@@ -269,6 +270,55 @@ class InstalledPlayManifestTest(unittest.TestCase):
             {"name": CATALOG_OUTPUT_CLAIM, "mountPath": CATALOG_OUTPUT_PATH, "readOnly": False},
             receiver_spec["containers"][0]["volumeMounts"],
         )
+
+        arguments = dict(
+            self.arguments, retained_stages=retained, prebound_claims=claims, receiver_inputs=receivers,
+            catalog_capture_request_id=request, world_socket_owner_uid=10001,
+        )
+        observers = {}
+        for name in ("automation-scripting-service", "social-groups-service"):
+            raw = json.dumps({
+                "schema": "firemud-fixed-demo-catalog-observer/v1", "workload": name, "namespace": "dev",
+                "runId": "fixed-demo", "catalogRequestId": str(request),
+            }).encode()
+            observers[name] = FixedDemoObserverInput(
+                raw, dict.fromkeys(("ca.crt", "client.crt", "client.key", "password"), "unit-test-data"),
+            )
+        fixed = build_installed_play_manifest(**arguments, fixed_demo_observers=observers)
+        self.assertEqual(fixed.workload_stages.keys(), manifest.workload_stages.keys())
+        staged_inputs = {
+            (obj["kind"], obj["metadata"]["name"]): obj for obj in yaml.safe_load_all(fixed.input_stage)
+        }
+        for name, source in observers.items():
+            original = yaml.safe_load(manifest.workload_stages[name])["spec"]
+            spec = yaml.safe_load(fixed.workload_stages[name])["spec"]
+            container, = spec["containers"]
+            self.assertEqual(container["image"], original["containers"][0]["image"])
+            port, = container["ports"]
+            self.assertEqual(port["containerPort"], 6565)
+            self.assertIn(port, original["containers"][0]["ports"])
+            endpoint, = staged_inputs["Service", name]["spec"]["ports"]
+            self.assertEqual(endpoint["targetPort"], port["name"])
+            self.assertNotIn("envFrom", container)
+            self.assertFalse(spec["automountServiceAccountToken"])
+            self.assertNotIn("serviceAccountName", spec)
+            self.assertEqual(
+                {vol["name"] for vol in spec["volumes"]}, {"configuration", "private-inputs", "temporary"},
+            )
+            self.assertIn(
+                {"name": "FIREMUD_SMOKE_FIXED_DEMO_OBSERVER_BINDING_SHA256",
+                 "value": "sha256:" + sha256(source.binding).hexdigest()}, container["env"],
+            )
+            self.assertTrue(staged_inputs["Secret", f"{name}-fixed-demo"]["immutable"])
+            self.assertNotIn(("Secret", self.arguments["inputs"]["environment"][name]), staged_inputs)
+        with self.assertRaisesRegex(ValueError, "requires both observers"):
+            build_installed_play_manifest(
+                **arguments, fixed_demo_observers={"automation-scripting-service": observers["automation-scripting-service"]},
+            )
+        with self.assertRaisesRegex(ValueError, "does not match the installation"):
+            build_installed_play_manifest(
+                **arguments, fixed_demo_observers=dict.fromkeys(observers, observers["automation-scripting-service"]),
+            )
 
     def test_declines_world_late_pin_without_opt_in_or_with_conflicting_environment(self):
         flag = "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED"
