@@ -4,6 +4,7 @@ import os
 import stat
 from contextlib import contextmanager
 
+from kind_receiver_lineage import VerifiedGameSessionPod
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM, declarations
 
 _FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -64,27 +65,67 @@ class HeldNodeDirectories:
             raise ValueError("exclusive node authority no longer held")
         self._identity(self.root)
 
-    def owned_backing(self, path):
+    @contextmanager
+    def _open_current_backing(self, name):
         self._check_authority()
-        if path not in self.paths:
-            raise ValueError("path outside the fixture backing roster")
-        name = self.paths[path]
-        uid = self.catalog_writer_uid if name == CATALOG_OUTPUT_CLAIM else None
         current = os.open(self.namespace, _FLAGS, dir_fd=self.root)
         try:
             if self._identity(current) != self._identity(self.directory):
                 raise ValueError("fixture namespace directory changed")
             backing = os.open(name, _FLAGS, dir_fd=current)
             try:
-                identity = self._identity(backing, uid)
-                if identity != self._identity(self.entries[name], uid):
-                    raise ValueError("fixture backing directory changed")
-                self._check_authority()
-                return self.node_uid, identity
+                yield backing
             finally:
                 os.close(backing)
         finally:
             os.close(current)
+
+    def owned_backing(self, path):
+        if path not in self.paths:
+            raise ValueError("path outside the fixture backing roster")
+        name = self.paths[path]
+        uid = self.catalog_writer_uid if name == CATALOG_OUTPUT_CLAIM else None
+        with self._open_current_backing(name) as backing:
+            identity = self._identity(backing, uid)
+            if identity != self._identity(self.entries[name], uid):
+                raise ValueError("fixture backing directory changed")
+            self._check_authority()
+            return self.node_uid, identity
+
+    def restore_private_catalog_mode(self, writer, *, observe_mount, verify_staged_writer):
+        """Restore the authored mode after mounting and before releasing the staged writer.
+
+        The caller proves that the exact receiver is still held at its startup marker.
+        The live mount observation must come from that receiver, with (device, inode).
+        """
+        uid = self.catalog_writer_uid
+        if (uid is None or type(writer) is not VerifiedGameSessionPod or writer.namespace != self.namespace
+                or verify_staged_writer() != writer):
+            raise ValueError("exact staged Game Session writer unavailable")
+        name = CATALOG_OUTPUT_CLAIM
+        with self._open_current_backing(name) as backing:
+            before = os.fstat(backing)
+            retained = os.fstat(self.entries[name])
+            identity = before.st_dev, before.st_ino
+            if (identity != (retained.st_dev, retained.st_ino) or before.st_uid != uid
+                    or stat.S_IMODE(before.st_mode) not in {0o700, 0o2700, 0o2770}
+                    or observe_mount(writer) != identity):
+                raise ValueError("mounted catalog output differs from its retained backing")
+            try:
+                os.stat("catalogs.json", dir_fd=backing, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise ValueError("catalog output was already published")
+            self._check_authority()
+            if verify_staged_writer() != writer:
+                raise ValueError("staged Game Session writer changed")
+            os.fchmod(backing, 0o700)
+            if (self._identity(backing, uid) != identity or observe_mount(writer) != identity
+                    or verify_staged_writer() != writer):
+                raise ValueError("catalog output or staged writer changed")
+            self._check_authority()
+            return self.node_uid, identity
 
     @contextmanager
     def open_catalog_output(self):
