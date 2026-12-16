@@ -8,6 +8,7 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
+import net.firedevops.firemud.common.config.InstalledPlayCoordinationTls;
 import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCoordinationQualification;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginRedisBinding;
@@ -19,6 +20,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 
 /**
  * Composes the dedicated Coordination source without granting JWT trust, maintenance qualification
@@ -37,11 +39,21 @@ public class InitialGameplayLoginProtectedSourcesConfiguration {
       @Value(
               "${firemud.game-session.initial-gameplay-login.protected-sources.coordination.command-timeout-millis:0}")
           int commandTimeoutMillis,
+      @Value(
+              "${firemud.game-session.initial-gameplay-login.protected-sources.coordination.installed-ca-pem-base64:}")
+          String installedCaPemBase64,
+      @Value(
+              "${firemud.game-session.initial-gameplay-login.protected-sources.coordination.installed-ca-sha256:}")
+          String installedCaSha256,
+      Environment environment,
       org.springframework.beans.factory.ObjectProvider<PreV1GateWaivers> waivers) {
     boolean waived = waivers.getIfAvailable(PreV1GateWaivers::disabled).enabled();
     try {
-      return new LettuceInitialGameplayLoginConnectionProvider(
-          requiredCoordinationUri(configuredUri, commandTimeoutMillis, waived));
+      RedisURI uri = requiredCoordinationUri(configuredUri, commandTimeoutMillis, waived);
+      return InstalledPlayCoordinationTls.options(
+              uri, environment, installedCaPemBase64, installedCaSha256)
+          .map(options -> new LettuceInitialGameplayLoginConnectionProvider(uri, options))
+          .orElseGet(() -> new LettuceInitialGameplayLoginConnectionProvider(uri));
     } catch (RuntimeException failure) {
       throw unavailable();
     }

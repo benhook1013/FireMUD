@@ -10,7 +10,11 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 
 import io.lettuce.core.RedisURI;
+import java.security.MessageDigest;
 import java.time.Duration;
+import java.util.Base64;
+import java.util.HexFormat;
+import net.firedevops.firemud.common.config.InstalledPlayCoordinationTls;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache;
 import net.firedevops.firemud.gamesession.repository.PinnedRedisClient;
@@ -23,6 +27,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.mock.env.MockEnvironment;
 
 /** Dedicated Redis composition proof with a controlled client; no live source is contacted. */
 class InitialGameplayLoginProtectedSourcesConfigurationTest {
@@ -32,6 +37,31 @@ class InitialGameplayLoginProtectedSourcesConfigurationTest {
       "rediss://gamesession_coord_app:test-only-password@coordination.example.invalid:6380/0";
   private final InitialGameplayLoginProtectedSourcesConfiguration configuration =
       new InitialGameplayLoginProtectedSourcesConfiguration();
+
+  @Test
+  void installedCoordinationTrustUsesPinnedCaOnlyInTheHeldKindScope() throws Exception {
+    byte[] pem;
+    try (var resource = getClass().getResourceAsStream("/certs/dev-ca.pem")) {
+      assertThat(resource).isNotNull();
+      pem = resource.readAllBytes();
+    }
+    var environment = new MockEnvironment().withProperty("FIREMUD_GRPC_WORKLOAD_NAMESPACE", "dev");
+    environment.setActiveProfiles("installed-play-kind");
+    var uri =
+        InitialGameplayLoginProtectedSourcesConfiguration.requiredCoordinationUri(
+            "rediss://gamesession_coord_app:password@redis-coord:6379/0", 500);
+    String encoded = Base64.getEncoder().encodeToString(pem);
+    String pin = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(pem));
+    var options = InstalledPlayCoordinationTls.options(uri, environment, encoded, pin);
+    assertThat(options.orElseThrow().createSslContextBuilder().build()).isNotNull();
+    assertThat(uri.isVerifyPeer()).isTrue();
+
+    environment.setProperty("FIREMUD_GRPC_WORKLOAD_NAMESPACE", "other");
+    assertThatThrownBy(() -> InstalledPlayCoordinationTls.options(uri, environment, encoded, pin))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasNoCause();
+    assertThat(InstalledPlayCoordinationTls.options(uri, environment, "", "")).isEmpty();
+  }
 
   @Test
   void sourcesAreDisabledByDefaultAndWhenExplicitlyDisabled() {

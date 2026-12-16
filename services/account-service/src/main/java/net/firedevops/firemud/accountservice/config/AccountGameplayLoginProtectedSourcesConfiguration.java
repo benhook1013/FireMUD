@@ -10,11 +10,13 @@ import java.util.Arrays;
 import net.firedevops.firemud.accountservice.service.session.AccountCoordinationPinnedConnectionProvider.AcknowledgementRequirements;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationRedisClient;
 import net.firedevops.firemud.accountservice.service.session.LettuceAccountCoordinationPinnedConnectionProvider;
+import net.firedevops.firemud.common.config.InstalledPlayCoordinationTls;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
+import org.springframework.core.env.Environment;
 
 /** Selects delivered protected sources; never enrolls a signer or provisions Redis or keys. */
 @Import(AccountPublicJwksSourceConfiguration.class)
@@ -32,6 +34,11 @@ public class AccountGameplayLoginProtectedSourcesConfiguration {
       @Value("${firemud.account.gameplay-login.coordination.uri:}") String configuredUri,
       @Value("${firemud.account.gameplay-login.coordination.command-timeout-millis:0}")
           int commandTimeoutMillis,
+      @Value("${firemud.account.gameplay-login.coordination.installed-ca-pem-base64:}")
+          String installedCaPemBase64,
+      @Value("${firemud.account.gameplay-login.coordination.installed-ca-sha256:}")
+          String installedCaSha256,
+      Environment environment,
       org.springframework.beans.factory.ObjectProvider<
               net.firedevops.firemud.common.prev1.PreV1GateWaivers>
           waivers) {
@@ -40,8 +47,11 @@ public class AccountGameplayLoginProtectedSourcesConfiguration {
             .getIfAvailable(net.firedevops.firemud.common.prev1.PreV1GateWaivers::disabled)
             .enabled();
     try {
-      return new LettuceAccountCoordinationPinnedConnectionProvider(
-          requiredCoordinationUri(configuredUri, commandTimeoutMillis, waived));
+      RedisURI uri = requiredCoordinationUri(configuredUri, commandTimeoutMillis, waived);
+      return InstalledPlayCoordinationTls.options(
+              uri, environment, installedCaPemBase64, installedCaSha256)
+          .map(options -> new LettuceAccountCoordinationPinnedConnectionProvider(uri, options))
+          .orElseGet(() -> new LettuceAccountCoordinationPinnedConnectionProvider(uri));
     } catch (RuntimeException failure) {
       throw unavailable();
     }
