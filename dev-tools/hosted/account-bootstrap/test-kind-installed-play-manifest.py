@@ -137,6 +137,15 @@ class InstalledPlayManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "independent run and Account leaf pins"):
             build_installed_play_manifest(**self.arguments)
         arguments = {**self.arguments, "signer_capability": capability, "account_leaf_spki_sha256": spki}
+        with self.assertRaisesRegex(ValueError, "retained, empty public JWKS ConfigMap"):
+            build_installed_play_manifest(**arguments)
+        public_jwks = {
+            "apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "jwt-jwks", "namespace": "dev"},
+            "data": {"jwks.json": '{"keys":[]}'},
+        }
+        arguments["retained_stages"] = (
+            *arguments["retained_stages"], yaml.safe_dump(public_jwks, explicit_start=True).encode(),
+        )
         with self.assertRaisesRegex(ValueError, "Account reader group from its built image"):
             build_installed_play_manifest(**arguments)
         arguments["account_signer_reader_gid"] = 999
@@ -155,6 +164,12 @@ class InstalledPlayManifestTest(unittest.TestCase):
                 "readOnly": True, "subPath": file,
             })
             self.assertEqual(next(item for item in spec["volumes"] if item["name"] == volume["name"]), volume, workload)
+            (public_mount,) = [
+                mount for mount in container["volumeMounts"] if mount["mountPath"] == "/var/run/secrets/firemud/jwks"
+            ]
+            self.assertEqual(next(item for item in spec["volumes"] if item["name"] == public_mount["name"]), {
+                "name": public_mount["name"], "configMap": {"name": "jwt-jwks", "defaultMode": 0o444},
+            })
 
         source["data"][file] = capability.decode() + "\n"
         with self.assertRaisesRegex(ValueError, "capability mode or bytes differ"):

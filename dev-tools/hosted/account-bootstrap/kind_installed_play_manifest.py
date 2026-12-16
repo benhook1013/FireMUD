@@ -39,6 +39,8 @@ _RECEIVERS = {"account-service", "game-session-service"}
 _SIGNER_CAPABILITY_PATH = "/app/run-owned-initial-admission-capability.json"
 _SIGNER_CAPABILITY_FILE = "initial-admission-capability.json"
 _SIGNER_BOOT_OPT_IN = "FIREMUD_SMOKE_AUTHENTIC_SIGNER_READINESS_ENABLED"
+_PUBLIC_JWKS_NAME = "jwt-jwks"
+_PUBLIC_JWKS_PATH = "/var/run/secrets/firemud/jwks"
 _SAFE_RUN_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,127}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _COMPOSE_ACCOUNT_MOUNTS = {TRUST_ROOT, "/pre-v1-fixtures/api-token", "/pre-v1/pre-v1-account-entrypoint.sh"}
@@ -249,6 +251,13 @@ def build_installed_play_manifest(
     )
     _stage_account(deployments["account-service"], account_stage)
     if any(value is not None for value in (signer_capability, account_leaf_spki_sha256, account_signer_reader_gid)):
+        if retained.get(("ConfigMap", _PUBLIC_JWKS_NAME)) != {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": _PUBLIC_JWKS_NAME, "namespace": namespace},
+            "data": {"jwks.json": '{"keys":[]}'},
+        }:
+            raise ValueError("Installed signer requires the retained, empty public JWKS ConfigMap")
         _stage_installed_signer(
             deployments, baseline, signer_capability, account_leaf_spki_sha256, account_signer_reader_gid,
         )
@@ -520,6 +529,7 @@ def _stage_installed_signer(deployments, baseline, capability_bytes, account_lea
         literals = {entry["name"]: entry["value"] for entry in spec["containers"][0]["env"] if "value" in entry}
         if any(literals.get(name) != value for name, value in expected[service].items()):
             raise ValueError(f"{service} requires the exact independent installed signer environment")
+        _project_public_jwks(spec)
 
     mounts = [
         mount for mount in game_session["containers"][0]["volumeMounts"]
@@ -539,6 +549,22 @@ def _stage_installed_signer(deployments, baseline, capability_bytes, account_lea
     account_container["env"] = deepcopy(RECEIVER_IDENTITY_ENV) + account_container["env"]
     account_container["volumeMounts"].append(deepcopy(mount))
     account["volumes"].append(deepcopy(volume))
+
+
+def _project_public_jwks(spec):
+    mounts = spec["containers"][0]["volumeMounts"]
+    volumes = spec["volumes"]
+    (mount,) = [item for item in mounts if item["mountPath"] == _PUBLIC_JWKS_PATH]
+    (previous,) = [volume for volume in volumes if volume["name"] == mount["name"]]
+    if (
+        mount != {"name": previous["name"], "mountPath": _PUBLIC_JWKS_PATH, "readOnly": True}
+        or "persistentVolumeClaim" not in previous
+    ):
+        raise ValueError("Authentic signer requires the authored read-only public projection path")
+    volumes[volumes.index(previous)] = {
+        "name": previous["name"],
+        "configMap": {"name": _PUBLIC_JWKS_NAME, "defaultMode": 0o444},
+    }
 
 
 def _has_exact_signer_capability(volume, sub_path, baseline, capability_bytes):
