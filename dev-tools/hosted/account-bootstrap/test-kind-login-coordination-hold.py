@@ -14,7 +14,15 @@ from uuid import UUID
 
 from kind_application_custody import FixtureCustodyUnavailable, FixtureInstallationCustody
 from kind_coordination_tls import RunScope
-from kind_login_coordination_hold import CoordinationProtection, private_coordination_socket
+from kind_login_coordination_hold import (
+    HOLD_ENABLED,
+    HOLD_SOCKET,
+    SOCKET_PATH,
+    CoordinationProtection,
+    mount_coordination_owner,
+    private_coordination_socket,
+)
+from kind_shared_backing import COORDINATION_HOLD_CLAIM, declarations
 
 ARTIFACT = b'{"testWorldInstallation":true}'
 PIN = f"sha256:{hashlib.sha256(ARTIFACT).hexdigest()}"
@@ -34,6 +42,33 @@ class KindLoginCoordinationHoldTest(unittest.TestCase):
         self.world = True
         self.redis_reads = 0
         self.world_reads = 0
+
+    def test_only_the_exact_game_session_uid_can_mount_its_prebound_hold(self):
+        container = {
+            "name": "game-session-service",
+            "env": [{"name": HOLD_ENABLED, "value": "true"}, {"name": HOLD_SOCKET, "value": SOCKET_PATH}],
+            "securityContext": {"runAsUser": 999},
+        }
+        spec = {"containers": [container]}
+        deployment = {
+            "metadata": {"name": "game-session-service", "namespace": "dev"},
+            "spec": {"template": {"spec": spec}},
+        }
+        with self.assertRaisesRegex(ValueError, "runtime UID differs"):
+            mount_coordination_owner(deployment, 10001)
+        mount_coordination_owner(deployment, 999)
+        (pv, claim) = declarations("dev", "fixture-control-plane", coordination_hold=True)[-1]
+        self.assertEqual(claim["metadata"]["name"], COORDINATION_HOLD_CLAIM)
+        self.assertEqual(pv["spec"]["claimRef"]["name"], COORDINATION_HOLD_CLAIM)
+        self.assertEqual(spec["volumes"], [{
+            "name": COORDINATION_HOLD_CLAIM,
+            "persistentVolumeClaim": {"claimName": COORDINATION_HOLD_CLAIM, "readOnly": True},
+        }])
+        self.assertEqual(container["volumeMounts"], [
+            {"name": COORDINATION_HOLD_CLAIM, "mountPath": str(Path(SOCKET_PATH).parent), "readOnly": True},
+        ])
+        with self.assertRaisesRegex(ValueError, "one read-only mount"):
+            mount_coordination_owner(deployment, 999)
 
     def seal(self):
         def verify_world():

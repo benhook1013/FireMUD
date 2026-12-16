@@ -22,9 +22,10 @@ from kind_account_api_projection import (
 from kind_application_manifest import ANNOTATION_PREFIX, RECEIVER_IDENTITY_ENV, RECEIVER_MARKER, build_kind_manifest
 from kind_catalog_output_readback import CatalogOutputReadback
 from kind_fixed_demo_observers import FixedDemoObserverInput, stage_fixed_demo_observers
+from kind_login_coordination_hold import HOLD_ENABLED, mount_coordination_owner
 from kind_receiver_deployments import ReceiverDeploymentInput, build_receiver_deployments
 from kind_serial_hold import serve_late_pinned_installation
-from kind_shared_backing import CATALOG_OUTPUT_CLAIM
+from kind_shared_backing import CATALOG_OUTPUT_CLAIM, COORDINATION_HOLD_CLAIM
 from kind_shared_backing import declarations as shared_backing_declarations
 from kind_world_socket_backing import (
     CLAIM_NAME,
@@ -131,6 +132,7 @@ def serve_installed_play_fixture(
     verify_installation,
     verify_terminal,
     read_catalog_capture=None,
+    after_terminal=None,
 ):
     """Seal an exact applied installation and hold its World operation through terminal readback.
 
@@ -170,6 +172,7 @@ def serve_installed_play_fixture(
         digest="sha256:" + sha256(artifact).hexdigest(),
         verify_installation=verify_current,
         verify_terminal=verify_terminal,
+        after_terminal=after_terminal,
     )
 
 
@@ -191,6 +194,7 @@ def build_installed_play_manifest(
     account_leaf_spki_sha256: str | None = None,
     account_signer_reader_gid: int | None = None,
     fixed_demo_observers: Mapping[str, FixedDemoObserverInput] | None = None,
+    coordination_socket_owner_uid: int | None = None,
 ) -> InstalledPlayManifest:
     """Render only the uninstalled objects while retaining the full installed workload roster.
 
@@ -224,6 +228,12 @@ def build_installed_play_manifest(
                 raise ValueError("Catalog capture requires its exact retained output backing")
     elif ("PersistentVolumeClaim", CATALOG_OUTPUT_CLAIM) in retained:
         raise ValueError("Unexpected catalog backing without a capture request")
+    if coordination_socket_owner_uid is not None:
+        for expected in shared_backing_declarations(namespace, node, coordination_hold=True)[-1]:
+            if retained.get((expected["kind"], expected["metadata"]["name"])) != expected:
+                raise ValueError("Coordination hold requires its exact retained socket backing")
+    elif ("PersistentVolumeClaim", COORDINATION_HOLD_CLAIM) in retained:
+        raise ValueError("Unexpected Coordination socket backing without its selected owner UID")
     baseline = build_kind_manifest(
         namespace, rendered, mapping, inputs,
         enable_runtime_catalog_reads=catalog_capture_request_id is not None,
@@ -251,6 +261,12 @@ def build_installed_play_manifest(
         namespace, receiver_pods, receiver_inputs,
         catalog_capture_request_id=catalog_capture_request_id,
     )
+    if coordination_socket_owner_uid is not None:
+        mount_coordination_owner(deployments["game-session-service"], coordination_socket_owner_uid)
+    elif any(
+        entry["name"] == HOLD_ENABLED for entry in receiver_inputs["game-session-service"].literal_env
+    ):
+        raise ValueError("Coordination hold opt-in requires the retained socket backing")
     _stage_account(deployments["account-service"], account_stage)
     if any(value is not None for value in (signer_capability, account_leaf_spki_sha256, account_signer_reader_gid)):
         if retained.get(("ConfigMap", _PUBLIC_JWKS_NAME)) != {

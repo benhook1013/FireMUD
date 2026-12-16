@@ -4,17 +4,22 @@ import re
 
 NAMES = ("authored-world-source", "pre-v1-jwt-secret", "pre-v1-jwks-projection")
 CATALOG_OUTPUT_CLAIM = "runtime-catalog-output"
+COORDINATION_HOLD_CLAIM = "initial-login-coordination-hold"
 _IDENT = re.compile(r"[a-z0-9][a-z0-9-]{0,38}[a-z0-9]\Z")
 
 
-def declarations(namespace, node, *, catalog_output=False):
+def declarations(namespace, node, *, catalog_output=False, coordination_hold=False):
     """The installer, not any Pod, owns provisioning of these node-local paths."""
     if not all(isinstance(x, str) and _IDENT.fullmatch(x) for x in (namespace, node)):
         raise ValueError("exact fixture namespace and node required")
     if type(catalog_output) is not bool or (catalog_output and namespace != "dev"):
         raise ValueError("Catalog output requires explicit opt-in for the disposable dev namespace")
+    if type(coordination_hold) is not bool or (coordination_hold and namespace != "dev"):
+        raise ValueError("Coordination hold backing requires the exact disposable dev namespace")
     result = []
     names = (*NAMES, CATALOG_OUTPUT_CLAIM) if catalog_output else NAMES
+    if coordination_hold:
+        names = (*names, COORDINATION_HOLD_CLAIM)
     for name in names:
         pv = f"{namespace}-{name}"
         path = f"/var/lib/firemud-fixture/{namespace}/{name}"
@@ -36,14 +41,14 @@ def declarations(namespace, node, *, catalog_output=False):
     return result
 
 
-def verify(namespace, node, node_uid, pvs, claims, owned_backing, *, catalog_output=False):
+def verify(namespace, node, node_uid, pvs, claims, owned_backing, *, catalog_output=False, coordination_hold=False):
     """Require live Kubernetes readback and an independent retained node witness.
 
     owned_backing(path) returns (node_uid, backing_identity) only when the
     installation owner already has exclusive custody of that directory.
     Merely inspecting the path or guessing from Kubernetes labels is invalid.
     """
-    roster = declarations(namespace, node, catalog_output=catalog_output)
+    roster = declarations(namespace, node, catalog_output=catalog_output, coordination_hold=coordination_hold)
     pv_by_name = {entry["metadata"]["name"]: entry for entry in pvs}
     claim_by_name = {entry["metadata"]["name"]: entry for entry in claims}
     if len(pvs) != len(roster) or len(claims) != len(roster) or not node_uid:

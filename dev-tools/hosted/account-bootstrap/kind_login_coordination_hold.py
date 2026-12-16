@@ -6,16 +6,62 @@ import socket
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from uuid import UUID
 
 from kind_coordination_tls import RunScope
 from kind_installation_hold import hold_digest_identity, private_hold_socket, publish_hold_digest
+from kind_shared_backing import COORDINATION_HOLD_CLAIM
 
 SCHEMA = "firemud-kind-initial-login-coordination-hold/v1"
 FAMILY_SCOPE = "session:game:initial-context:v1:"
+SOCKET_DIRECTORY = "/run/firemud-kind-coordination"
+SOCKET_PATH = SOCKET_DIRECTORY + "/coordination.sock"
+HOLD_ENABLED = "FIREMUD_SMOKE_COORDINATION_OWNER_HOLD_ENABLED"
+HOLD_SOCKET = "FIREMUD_SMOKE_COORDINATION_OWNER_HOLD_SOCKET"
 _IDENTITY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}\Z")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
+
+
+def mount_coordination_owner(deployment: dict, owner_uid: int) -> None:
+    """Expose just the verified socket directory to the selected Game Session Deployment."""
+    spec = deployment["spec"]["template"]["spec"]
+    (container,) = spec["containers"]
+    if (
+        deployment["metadata"]["name"] != "game-session-service"
+        or deployment["metadata"]["namespace"] != "dev"
+        or container["name"] != "game-session-service"
+        or type(owner_uid) is not int or not 0 < owner_uid < 2**31
+        or spec.get("initContainers") or spec.get("ephemeralContainers")
+    ):
+        raise ValueError("Coordination hold requires the exact run-owned Game Session workload")
+    environment = {entry["name"]: entry.get("value") for entry in container["env"]}
+    if environment.get(HOLD_ENABLED) != "true" or environment.get(HOLD_SOCKET) != SOCKET_PATH:
+        raise ValueError("Coordination hold requires its fixed, explicitly enabled owner socket")
+    security = container.setdefault("securityContext", {})
+    pod_security = spec.get("securityContext", {})
+    if security.get("runAsUser", pod_security.get("runAsUser", owner_uid)) != owner_uid:
+        raise ValueError("Game Session runtime UID differs from the held socket owner")
+    volumes = spec.setdefault("volumes", [])
+    mounts = container.setdefault("volumeMounts", [])
+    target = PurePosixPath(SOCKET_DIRECTORY)
+    if any(
+        volume.get("name") == COORDINATION_HOLD_CLAIM or "hostPath" in volume
+        or volume.get("persistentVolumeClaim", {}).get("claimName") == COORDINATION_HOLD_CLAIM
+        for volume in volumes
+    ) or any(
+        mount.get("name") == COORDINATION_HOLD_CLAIM
+        or target.is_relative_to(PurePosixPath(mount["mountPath"]))
+        or PurePosixPath(mount["mountPath"]).is_relative_to(target)
+        for mount in mounts
+    ):
+        raise ValueError("Coordination socket requires one read-only mount and no alternate alias")
+    security.update(runAsUser=owner_uid, runAsNonRoot=True)
+    volumes.append({
+        "name": COORDINATION_HOLD_CLAIM,
+        "persistentVolumeClaim": {"claimName": COORDINATION_HOLD_CLAIM, "readOnly": True},
+    })
+    mounts.append({"name": COORDINATION_HOLD_CLAIM, "mountPath": SOCKET_DIRECTORY, "readOnly": True})
 
 
 @dataclass(frozen=True)

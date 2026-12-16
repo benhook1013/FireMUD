@@ -33,9 +33,10 @@ from kind_installed_play_manifest import (
     installed_signer_environment,
     serve_installed_play_fixture,
 )
+from kind_login_coordination_hold import HOLD_ENABLED, HOLD_SOCKET, SOCKET_DIRECTORY, SOCKET_PATH
 from kind_receiver_deployments import CATALOG_OUTPUT_PATH, ReceiverDeploymentInput, catalog_capture_environment
 from kind_receiver_lineage import VerifiedGameSessionPod
-from kind_shared_backing import CATALOG_OUTPUT_CLAIM
+from kind_shared_backing import CATALOG_OUTPUT_CLAIM, COORDINATION_HOLD_CLAIM
 from kind_shared_backing import declarations as shared_backing_declarations
 from kind_world_socket_backing import WORLD_SOCKET_DIR, WORLD_SOCKET_PATH, world_socket_backing
 
@@ -179,6 +180,40 @@ class InstalledPlayManifestTest(unittest.TestCase):
         item["mode"] = 0o644
         with self.assertRaisesRegex(ValueError, "capability mode or bytes differ"):
             build_installed_play_manifest(**arguments)
+
+    def test_coordination_socket_requires_prebound_owner_stage_and_exact_receiver_literals(self):
+        receivers = self.arguments["receiver_inputs"]
+        previous = receivers["game-session-service"]
+        literal_env = [
+            *previous.literal_env,
+            {"name": HOLD_ENABLED, "value": "true"},
+            {"name": HOLD_SOCKET, "value": SOCKET_PATH},
+        ]
+        digest = sha256(json.dumps(literal_env, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        receivers["game-session-service"] = replace(previous, literal_env=literal_env, literal_env_sha256=digest)
+        with self.assertRaisesRegex(ValueError, "opt-in requires"):
+            build_installed_play_manifest(**self.arguments)
+        with self.assertRaisesRegex(ValueError, "exact retained socket backing"):
+            build_installed_play_manifest(**self.arguments, coordination_socket_owner_uid=999)
+
+        pv, claim = shared_backing_declarations("dev", "node", coordination_hold=True)[-1]
+        arguments = {
+            **self.arguments,
+            "retained_stages": (
+                *self.arguments["retained_stages"], yaml.safe_dump_all((pv, claim), explicit_start=True).encode(),
+            ),
+            "prebound_claims": {
+                **self.arguments["prebound_claims"],
+                COORDINATION_HOLD_CLAIM: PreboundClaim(pv["metadata"]["name"], "hold-pv", "hold-claim", "node-uid"),
+            },
+        }
+        manifest = build_installed_play_manifest(**arguments, coordination_socket_owner_uid=999)
+        spec = yaml.safe_load(manifest.workload_stages["game-session-service"])["spec"]["template"]["spec"]
+        (container,) = spec["containers"]
+        self.assertEqual(container["securityContext"]["runAsUser"], 999)
+        self.assertIn({
+            "name": COORDINATION_HOLD_CLAIM, "mountPath": SOCKET_DIRECTORY, "readOnly": True,
+        }, container["volumeMounts"])
 
     def test_stage_order_preserves_retained_and_application_bytes(self):
         manifest = build_installed_play_manifest(**self.arguments)
