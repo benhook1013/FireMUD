@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.service.impl;
 
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
+import java.sql.SQLException;
 import java.util.Objects;
 import java.util.Optional;
 import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAssociationReadEvidence;
@@ -140,11 +141,8 @@ public final class CanonicalGameInstanceLaunchAssociationReadGrpcService
       response = CanonicalGameInstanceLaunchAssociationReadGrpcCodec.toResponse(result);
     } catch (DataAccessException
         | TransientDataAccessException
-        | DataAccessResourceFailureException unavailable) {
-      observer.onError(
-          Status.UNAVAILABLE
-              .withDescription("Game Session launch owner storage unavailable")
-              .asRuntimeException());
+        | DataAccessResourceFailureException storageFailure) {
+      observer.onError(ownerStorageFailure(storageFailure).asRuntimeException());
       return;
     } catch (RuntimeException incompleteOrConflicting) {
       observer.onError(
@@ -190,8 +188,8 @@ public final class CanonicalGameInstanceLaunchAssociationReadGrpcService
       }
     } catch (DataAccessException
         | TransientDataAccessException
-        | DataAccessResourceFailureException unavailable) {
-      observer.onError(Status.UNAVAILABLE.asRuntimeException());
+        | DataAccessResourceFailureException storageFailure) {
+      observer.onError(ownerStorageFailure(storageFailure).asRuntimeException());
       return;
     } catch (RuntimeException conflicting) {
       observer.onError(Status.FAILED_PRECONDITION.asRuntimeException());
@@ -202,6 +200,31 @@ public final class CanonicalGameInstanceLaunchAssociationReadGrpcService
             .setReadRequestId(selector.readRequestId().toString())
             .build());
     observer.onCompleted();
+  }
+
+  private static Status classifyStorageFailure(RuntimeException failure) {
+    // An explicit driver state takes precedence over a broader persistence wrapper.
+    Throwable cause = failure;
+    for (int depth = 0; cause != null && depth < 16; depth++, cause = cause.getCause()) {
+      if (cause instanceof SQLException sqlFailure) {
+        String state = sqlFailure.getSQLState();
+        if (state != null && !state.isBlank() && !"00000".equals(state)) {
+          return switch (state) {
+            case "08001", "08003", "08006" -> Status.UNAVAILABLE;
+            default -> Status.INTERNAL;
+          };
+        }
+      }
+    }
+    return failure instanceof TransientDataAccessException ? Status.UNAVAILABLE : Status.INTERNAL;
+  }
+
+  private static Status ownerStorageFailure(RuntimeException failure) {
+    Status status = classifyStorageFailure(failure);
+    return status.withDescription(
+        status == Status.UNAVAILABLE
+            ? "Game Session launch owner storage unavailable"
+            : "Game Session launch owner storage read failed");
   }
 
   private boolean hasExactWorldWorkloadPeer() {
