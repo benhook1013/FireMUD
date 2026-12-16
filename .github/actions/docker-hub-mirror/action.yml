@@ -3,6 +3,11 @@ description: Add Google's public Docker Hub cache to the ephemeral Linux runner 
 runs:
   using: composite
   steps:
+    - name: Set up pinned Python for Docker mirror
+      if: ${{ runner.environment == 'github-hosted' && runner.os == 'Linux' }}
+      uses: ./.github/actions/setup-python
+      with:
+        requirements: none
     - if: ${{ runner.environment == 'github-hosted' && runner.os == 'Linux' }}
       shell: bash
       env:

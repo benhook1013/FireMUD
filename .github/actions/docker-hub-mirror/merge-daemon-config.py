@@ -1,4 +1,5 @@
 """Change only the runner's Docker Hub mirror list, never auth or TLS."""
+
 import json
 import sys
 
@@ -6,9 +7,7 @@ MIRROR = "https://mirror.gcr.io"
 
 
 def has_mirror(items):
-    return isinstance(items, list) and any(
-        isinstance(item, str) and item.rstrip("/") == MIRROR for item in items
-    )
+    return isinstance(items, list) and any(isinstance(item, str) and item.rstrip("/") == MIRROR for item in items)
 
 
 def main():
@@ -19,11 +18,11 @@ def main():
         if check_active:
             return 0 if has_mirror(config) else 1
         if not isinstance(config, dict):
-            raise ValueError()
+            raise TypeError()
         mirrors = config.get("registry-mirrors", [])
         if not isinstance(mirrors, list) or not all(isinstance(item, str) for item in mirrors):
-            raise ValueError()
-    except ValueError:
+            raise TypeError()
+    except (TypeError, ValueError):
         if not check_active:
             print("Invalid Docker daemon JSON or registry-mirrors setting.", file=sys.stderr)
         return 1

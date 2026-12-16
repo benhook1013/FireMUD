@@ -1,18 +1,17 @@
 """Regression checks for preserved config, idempotence and live verification."""
+
 import json
-from pathlib import Path
 import subprocess
 import sys
 import unittest
+from pathlib import Path
 
 MIRROR = "https://mirror.gcr.io"
 SCRIPT = Path(__file__).with_name("merge-daemon-config.py")
 
 
 def run(data, *args):
-    return subprocess.run(
-        [sys.executable, SCRIPT, *args], input=data, text=True, capture_output=True, check=False
-    )
+    return subprocess.run([sys.executable, SCRIPT, *args], input=data, text=True, capture_output=True, check=False)
 
 
 class MirrorTests(unittest.TestCase):
