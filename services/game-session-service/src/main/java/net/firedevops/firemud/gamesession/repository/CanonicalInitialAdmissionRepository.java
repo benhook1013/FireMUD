@@ -1046,7 +1046,7 @@ public class CanonicalInitialAdmissionRepository {
     if (firstOpenRole) {
       // The fixture role can acquire the owner locks without writing the legacy tables.
       dsl.execute(
-          "SELECT game_session_service.lock_run_owned_first_open_admission_representations()");
+          "SELECT game_session_first_open_fixture.lock_run_owned_first_open_admission_representations()");
       return;
     }
     lockAllAdmissionRepresentationsForNoPrior();
