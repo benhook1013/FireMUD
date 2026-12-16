@@ -121,6 +121,8 @@ class StartSessionLaunchDescriptorProducerTest {
     assertThat(row.getAuthoredWorldSourceGameTenantKey()).isEqualTo("private-owner-key");
     assertThat(row.getAuthoredWorldSourceProvenanceKind()).isEqualTo("NEW_GAME_ROW");
     assertThat(row.getDescriptorSchemaVersion()).isEqualTo(evidence.schemaVersion());
+    assertThat(row.getRequestHash()).isEqualTo(evidence.requestDigest());
+    assertThat(row.getRequestDigest()).isEqualTo(evidence.requestDigest());
     assertThat(row.getResultDigest()).isEqualTo(evidence.resultDigest());
     assertThat(row.getOriginalRequestJson()).isEqualTo("request-json");
     assertThat(row.getSourceEvidenceJson()).isEqualTo("source-json");

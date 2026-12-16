@@ -2418,6 +2418,29 @@ class AccountServiceImplTest {
   }
 
   @Test
+  void canonicalBootstrapCharactersDeclinesRunOwnedFixtureRoster() {
+    var f = canonicalJoinFixture();
+    f.joined.set(true);
+    when(f.targets.readPublishedRealmAdmissionOwner(org.mockito.ArgumentMatchers.any()))
+        .thenAnswer(invocation -> {
+          var published =
+              org.mockito.Mockito.mock(
+                  net.firedevops.firemud.common.gamesession
+                      .CanonicalGameplayAdmissionDecisionReadGrpcCodec.PublishedRealmEvidence
+                      .class);
+          when(published.selector()).thenReturn(invocation.getArgument(0));
+          when(published.currentTarget()).thenReturn(f.target);
+          when(published.isRunOwnedFixture()).thenReturn(true);
+          return published;
+        });
+
+    var refusal = assertThrows(AuthenticationException.class, f::characters);
+
+    assertEquals("REALM_UNAVAILABLE", refusal.getCode());
+    verifyNoInteractions(f.roster);
+  }
+
+  @Test
   void canonicalBootstrapCharactersReturnsEmptyOnlyAfterSuccessfulSupportedOwnerRead() {
     var f = canonicalJoinFixture();
     f.joined.set(true);
@@ -5201,7 +5224,8 @@ class AccountServiceImplTest {
 
     assertEquals(501, exception.getStatusCode().value());
     assertEquals(
-        "Recent ordinary reauthentication is required; login-factor changes are unavailable until Account implements its evidence mechanism",
+        "Recent ordinary reauthentication is required; login-factor changes are unavailable until"
+            + " Account implements its evidence mechanism",
         exception.getReason());
     org.mockito.Mockito.verifyNoInteractions(accountRepository);
   }

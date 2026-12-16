@@ -1150,13 +1150,17 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
               .asRuntimeException());
       return;
     } catch (IllegalArgumentException ex) {
-      builder.setError(
-          GrpcAppErrors.error(
-              meterRegistry,
-              logger,
-              "GetCompleteLaunchBinding",
-              completeLaunchBindingErrorCode(ex.getMessage()),
-              ex.getMessage()));
+      Status status;
+      if (isCompleteLaunchBindingPrecondition(ex.getMessage())) {
+        status =
+            Status.FAILED_PRECONDITION.withDescription(
+                "Exact complete launch binding is unavailable");
+      } else {
+        GrpcAppErrors.internal(meterRegistry, logger, "GetCompleteLaunchBinding", ex);
+        status = Status.INTERNAL.withDescription("Complete launch binding read failed");
+      }
+      responseObserver.onError(status.asRuntimeException());
+      return;
     } catch (StatusRuntimeException ownerFailure) {
       Status status =
           switch (ownerFailure.getStatus().getCode()) {
@@ -2272,14 +2276,22 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
     return "INVALID_ARGUMENT";
   }
 
-  private String completeLaunchBindingErrorCode(String message) {
-    if (message != null && message.startsWith("COMPLETE_LAUNCH_BINDING_")) {
-      int delimiter = message.indexOf(':');
-      if (delimiter > 0) {
-        return message.substring(0, delimiter);
-      }
+  private boolean isCompleteLaunchBindingPrecondition(String message) {
+    if (message == null) {
+      return false;
     }
-    return launchDescriptorErrorCode(message, true);
+    if (message.startsWith("COMPLETE_LAUNCH_BINDING_")) {
+      return true;
+    }
+    return switch (launchDescriptorErrorCode(message, true)) {
+      case "NOT_FOUND",
+          "FAILED_PRECONDITION",
+          "RELEASE_BUNDLE_NOT_FOUND",
+          "RELEASE_ATTESTATION_MISMATCH",
+          PublishedReleaseBundleContract.SCHEMA_VERSION_UNSUPPORTED ->
+          true;
+      default -> false;
+    };
   }
 
   private net.firedevops.firemud.gamedesign.v1.LaunchDescriptor toProtoLaunchDescriptor(
