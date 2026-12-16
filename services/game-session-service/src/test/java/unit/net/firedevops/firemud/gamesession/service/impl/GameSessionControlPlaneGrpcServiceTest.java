@@ -53,6 +53,7 @@ import net.firedevops.firemud.gamesession.service.InstanceCutoverCompatibilitySe
 import net.firedevops.firemud.gamesession.service.RemoteFollowupRuntimeService;
 import net.firedevops.firemud.gamesession.service.TickService;
 import net.firedevops.firemud.gamesession.service.VersionUpgradePreparationService;
+import net.firedevops.firemud.gamesession.v1.AutomationCommandSettlementBinding;
 import net.firedevops.firemud.gamesession.v1.EnqueueAutomationCommandIfAbsentRequest;
 import net.firedevops.firemud.gamesession.v1.EnqueueAutomationCommandIfAbsentResponse;
 import net.firedevops.firemud.gamesession.v1.ExecutePreparedVersionCutoverRequest;
@@ -3208,6 +3209,107 @@ class GameSessionControlPlaneGrpcServiceTest {
     command.setLastAttemptAt(Instant.parse("2026-04-15T00:00:01Z"));
     command.setAttemptCount(1);
     return command;
+  }
+
+  @Test
+  void readsOnlyCommittedAutomationSettlementForExactDispatchAndStoredPin() {
+    GameplayCommand command = minimalCommandStatus("command");
+    command.setSourceType("AUTOMATION");
+    command.setAutomationWorkItemId("work");
+    command.setScriptId("script");
+    command.setScriptPatchVersion("patch");
+    command.setScriptPinEpoch(9L);
+    command.setScriptPinControlPlaneRequestId("pin");
+    command.setScriptPatchBaseVersionId(41L);
+    command.setAcceptedAt(Instant.ofEpochSecond(10));
+    command.setCompletedAt(Instant.ofEpochSecond(11));
+    command.setExecutionOutcome("COMPLETED");
+    command.setGameplayResult("NOT_APPLIED");
+    var request =
+        GetGameplayCommandStatusRequest.newBuilder()
+            .setTenantId("1")
+            .setGameInstanceId("7")
+            .setRegionId("region")
+            .setRegionEpoch(8)
+            .setAutomationDispatchId("dispatch")
+            .setCommandId("command")
+            .setAutomationSettlement(
+                AutomationCommandSettlementBinding.newBuilder()
+                    .setAutomationWorkItemId("work")
+                    .setScriptId("script")
+                    .setScriptPatchVersion("patch")
+                    .setScriptPinEpoch(9)
+                    .setScriptPatchBaseVersionId(41)
+                    .setScriptPinControlPlaneRequestId("pin"))
+            .build();
+    GameplayCommandRepository repository = Mockito.mock(GameplayCommandRepository.class);
+    Mockito.when(
+            repository
+                .findByTenantIdAndGameInstanceIdAndRegionIdAndRegionEpochAndAutomationDispatchId(
+                    1L, 7L, "region", 8L, "dispatch"))
+        .thenReturn(Optional.of(command));
+    GameDesignClient gameDesign = Mockito.mock(GameDesignClient.class);
+    GameSessionCommandControlPlaneService service =
+        directCommandStatusService(repository, gameDesign);
+
+    var response = service.getGameplayCommandStatus(request);
+    assertFalse(response.hasCommand());
+    assertFalse(response.hasError());
+    var settlement = response.getAutomationSettlement();
+    assertEquals(request.getAutomationSettlement(), settlement.getBinding());
+    assertEquals("command", settlement.getCommandId());
+    assertEquals("NOT_APPLIED", settlement.getGameplayResult());
+    assertEquals("dispatch", settlement.getAutomationDispatchId());
+    assertEquals(8L, settlement.getRegionEpoch());
+    assertFalse(settlement.hasAdmittedReleaseBundleId());
+    assertFalse(settlement.hasAdmittedVersionId());
+    assertEquals(11000L, settlement.getCompletedAtMs());
+    Mockito.verifyNoInteractions(gameDesign);
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> service.getGameplayCommandStatus(request.toBuilder().setRegionEpoch(7).build()));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            service.getGameplayCommandStatus(
+                request.toBuilder().setAutomationDispatchId("other-dispatch").build()));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            service.getGameplayCommandStatus(
+                request.toBuilder().setCommandId("other-command").build()));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            service.getGameplayCommandStatus(
+                request.toBuilder()
+                    .setAutomationSettlement(
+                        request.getAutomationSettlement().toBuilder().setScriptPinEpoch(10))
+                    .build()));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            service.getGameplayCommandStatus(
+                request.toBuilder()
+                    .setAutomationSettlement(
+                        request.getAutomationSettlement().toBuilder()
+                            .clearScriptPinControlPlaneRequestId())
+                    .build()));
+
+    command.setExecutionOutcome("RETRY_QUEUED");
+    response = service.getGameplayCommandStatus(request);
+    assertFalse(response.hasAutomationSettlement());
+    assertEquals("FAILED_PRECONDITION", response.getError().getCode());
+
+    command.setExecutionOutcome("FAILED");
+    command.setFailureCode("ROLLBACK_PURGED");
+    response = service.getGameplayCommandStatus(request);
+    assertEquals("FAILED", response.getAutomationSettlement().getExecutionOutcome());
+    assertEquals("ROLLBACK_PURGED", response.getAutomationSettlement().getFailureCode());
+
+    command.setCompletedAt(null);
+    assertFalse(service.getGameplayCommandStatus(request).hasAutomationSettlement());
   }
 
   private static GameSessionCommandControlPlaneService directCommandStatusService(

@@ -10,6 +10,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import net.firedevops.firemud.common.grpc.GrpcAppErrors;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.gamedesign.v1.GetPublishedPluginVersionResponse;
@@ -32,6 +33,8 @@ import net.firedevops.firemud.gamesession.service.GameplayAdmissionPointerAuthor
 import net.firedevops.firemud.gamesession.service.GameplayAdmissionPointerSnapshot;
 import net.firedevops.firemud.gamesession.service.GameplayAdmissionPointerSnapshots;
 import net.firedevops.firemud.gamesession.service.TickService;
+import net.firedevops.firemud.gamesession.v1.AutomationCommandSettlement;
+import net.firedevops.firemud.gamesession.v1.AutomationCommandSettlementBinding;
 import net.firedevops.firemud.gamesession.v1.EnqueueAutomationCommandIfAbsentRequest;
 import net.firedevops.firemud.gamesession.v1.EnqueueAutomationCommandIfAbsentResponse;
 import net.firedevops.firemud.gamesession.v1.GameplayCommandStatus;
@@ -55,6 +58,10 @@ import org.springframework.transaction.support.TransactionTemplate;
 @Service
 public final class GameSessionCommandControlPlaneService {
   private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
+  private static final Set<String> TERMINAL_AUTOMATION_OUTCOMES =
+      Set.of("APPLIED", "COMPLETED", "FAILED", "ABANDONED", "LOST_BEFORE_STAGING", "REJECTED");
+  private static final Set<String> TERMINAL_GAMEPLAY_RESULTS =
+      Set.of("APPLIED", "NOT_APPLIED", "PARTIAL", "TIMEOUT");
 
   private static final Logger logger =
       LoggerFactory.getLogger(GameSessionCommandControlPlaneService.class);
@@ -151,8 +158,99 @@ public final class GameSessionCommandControlPlaneService {
   @Timed(value = "gamesessionGrpc.controlPlane.getGameplayCommandStatus")
   public GetGameplayCommandStatusResponse getGameplayCommandStatus(
       GetGameplayCommandStatusRequest request) {
+    if (request.hasAutomationSettlement()) {
+      return readAutomationSettlement(request);
+    }
     GameplayCommand command = findGameplayCommandStatus(request);
     return GetGameplayCommandStatusResponse.newBuilder().setCommand(toStatus(command)).build();
+  }
+
+  private GetGameplayCommandStatusResponse readAutomationSettlement(
+      GetGameplayCommandStatusRequest request) {
+    var binding = request.getAutomationSettlement();
+    long tenantId = parseTenantId(request.getTenantId());
+    long instanceId = parseGameInstanceId(request.getGameInstanceId());
+    requireText(request.getCommandId(), "command_id is required");
+    requireText(request.getRegionId(), "region_id is required");
+    ControlPlaneRequestParser.requirePositive(request.getRegionEpoch(), "region_epoch");
+    requireText(request.getAutomationDispatchId(), "automation_dispatch_id is required");
+    requireText(binding.getAutomationWorkItemId(), "automation_work_item_id is required");
+    requireText(binding.getScriptId(), "script_id is required");
+    requireText(binding.getScriptPatchVersion(), "script_patch_version is required");
+    ControlPlaneRequestParser.requirePositive(binding.getScriptPinEpoch(), "script_pin_epoch");
+    ControlPlaneRequestParser.requirePositive(
+        binding.getScriptPatchBaseVersionId(), "script_patch_base_version_id");
+    requireText(
+        binding.getScriptPinControlPlaneRequestId(),
+        "script_pin_control_plane_request_id is required");
+
+    GameplayCommand command =
+        gameplayCommandRepository
+            .findByTenantIdAndGameInstanceIdAndRegionIdAndRegionEpochAndAutomationDispatchId(
+                tenantId,
+                instanceId,
+                request.getRegionId(),
+                request.getRegionEpoch(),
+                request.getAutomationDispatchId())
+            .orElseThrow(() -> new IllegalArgumentException("Exact Automation command not found"));
+    if (!request.getCommandId().equals(command.getCommandId())
+        || !"AUTOMATION".equals(command.getSourceType())
+        || !binding.getAutomationWorkItemId().equals(command.getAutomationWorkItemId())
+        || !binding.getScriptId().equals(command.getScriptId())
+        || !binding.getScriptPatchVersion().equals(command.getScriptPatchVersion())
+        || !Objects.equals(binding.getScriptPinEpoch(), command.getScriptPinEpoch())
+        || !Objects.equals(
+            binding.getScriptPatchBaseVersionId(), command.getScriptPatchBaseVersionId())
+        || !binding
+            .getScriptPinControlPlaneRequestId()
+            .equals(command.getScriptPinControlPlaneRequestId())) {
+      throw new IllegalArgumentException("Exact Automation command not found");
+    }
+    if (command.getExecutionOutcome() == null
+        || !TERMINAL_AUTOMATION_OUTCOMES.contains(command.getExecutionOutcome())
+        || command.getGameplayResult() == null
+        || !TERMINAL_GAMEPLAY_RESULTS.contains(command.getGameplayResult())
+        || command.getAcceptedAt() == null
+        || command.getCompletedAt() == null
+        || command.getCompletedAt().isBefore(command.getAcceptedAt())) {
+      return GetGameplayCommandStatusResponse.newBuilder()
+          .setError(
+              GrpcAppErrors.error(
+                  meterRegistry,
+                  "FAILED_PRECONDITION",
+                  "Committed Automation settlement is unavailable"))
+          .build();
+    }
+    var settlement =
+        AutomationCommandSettlement.newBuilder()
+            .setBinding(
+                AutomationCommandSettlementBinding.newBuilder()
+                    .setAutomationWorkItemId(command.getAutomationWorkItemId())
+                    .setScriptId(command.getScriptId())
+                    .setScriptPatchVersion(command.getScriptPatchVersion())
+                    .setScriptPinEpoch(command.getScriptPinEpoch())
+                    .setScriptPatchBaseVersionId(command.getScriptPatchBaseVersionId())
+                    .setScriptPinControlPlaneRequestId(command.getScriptPinControlPlaneRequestId()))
+            .setTenantId(Long.toString(tenantId))
+            .setGameInstanceId(Long.toString(instanceId))
+            .setRegionId(request.getRegionId())
+            .setRegionEpoch(request.getRegionEpoch())
+            .setAutomationDispatchId(request.getAutomationDispatchId())
+            .setCommandId(command.getCommandId())
+            .setAcceptedAtMs(toEpochMillis(command.getAcceptedAt()))
+            .setCompletedAtMs(toEpochMillis(command.getCompletedAt()))
+            .setExecutionOutcome(command.getExecutionOutcome())
+            .setGameplayResult(command.getGameplayResult());
+    if (command.getFailureCode() != null) {
+      settlement.setFailureCode(command.getFailureCode());
+    }
+    if (command.getAdmittedReleaseBundleId() != null && command.getAdmittedVersionId() != null) {
+      settlement.setAdmittedReleaseBundleId(command.getAdmittedReleaseBundleId());
+      settlement.setAdmittedVersionId(command.getAdmittedVersionId());
+    }
+    return GetGameplayCommandStatusResponse.newBuilder()
+        .setAutomationSettlement(settlement)
+        .build();
   }
 
   private GameplayCommand findGameplayCommandStatus(GetGameplayCommandStatusRequest request) {
