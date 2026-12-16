@@ -9,11 +9,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-
 sys.dont_write_bytecode = True
 
 from kind_local_oci_archive import verify_local_oci_archive
-
 
 REFERENCE = "docker.io/library/firemud-world:built"
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
@@ -111,9 +109,10 @@ class LocalOciArchiveTest(unittest.TestCase):
         files, _, config, _ = self.fixture()
         self.write_archive(files)
         for wrong_digest in (config["digest"], digest(b"previous build")):
-            with self.subTest(digest=wrong_digest):
-                with self.assertRaisesRegex(ValueError, "source platform manifest digest"):
-                    verify_local_oci_archive(self.archive, REFERENCE, wrong_digest)
+            with self.subTest(digest=wrong_digest), self.assertRaisesRegex(
+                ValueError, "source platform manifest digest",
+            ):
+                verify_local_oci_archive(self.archive, REFERENCE, wrong_digest)
 
     def test_docker_compatibility_manifest_requires_exact_view(self):
         files, manifest, config, _ = self.fixture()

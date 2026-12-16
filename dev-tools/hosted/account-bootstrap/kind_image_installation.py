@@ -10,7 +10,6 @@ from pathlib import Path
 from kind_application_custody import FixtureInstallationCustody
 from kind_local_oci_archive import LocalOciImage, verify_local_oci_archive
 
-
 _DOCKER_TARGET = "unix:///var/run/docker.sock"
 _CLUSTER = re.compile(r"firemud-[a-z0-9](?:[a-z0-9-]{0,47}[a-z0-9])?")
 _NODE_ID = re.compile(r"[0-9a-f]{64}")

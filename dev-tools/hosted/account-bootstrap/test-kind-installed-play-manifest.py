@@ -20,12 +20,16 @@ from kind_application_custody import FixtureCustodyUnavailable, FixtureInstallat
 from kind_application_manifest import RECEIVER_COMMAND, RUNTIME_CATALOG_PROFILE, build_kind_manifest
 from kind_catalog_output_readback import CatalogOutputReadback
 from kind_installed_play_manifest import (
-    InstalledPlayManifest, PreboundClaim, _verify_catalog_bindings,
-    build_installed_play_manifest, serve_installed_play_fixture,
+    InstalledPlayManifest,
+    PreboundClaim,
+    _verify_catalog_bindings,
+    build_installed_play_manifest,
+    serve_installed_play_fixture,
 )
 from kind_receiver_deployments import CATALOG_OUTPUT_PATH, ReceiverDeploymentInput, catalog_capture_environment
 from kind_receiver_lineage import VerifiedGameSessionPod
-from kind_shared_backing import CATALOG_OUTPUT_CLAIM, declarations as shared_backing_declarations
+from kind_shared_backing import CATALOG_OUTPUT_CLAIM
+from kind_shared_backing import declarations as shared_backing_declarations
 from kind_world_socket_backing import WORLD_SOCKET_DIR, WORLD_SOCKET_PATH, world_socket_backing
 
 

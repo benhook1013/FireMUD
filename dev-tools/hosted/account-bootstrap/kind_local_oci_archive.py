@@ -9,7 +9,6 @@ import tarfile
 from dataclasses import dataclass
 from pathlib import Path
 
-
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _TAGGED_REFERENCE = re.compile(
     r"(?P<repository>[a-z0-9][a-z0-9._:/-]*[a-z0-9]|[a-z0-9]):"
@@ -56,7 +55,7 @@ def _json_object(raw: bytes) -> dict:
         parse_constant=_invalid_constant,
     )
     if not isinstance(value, dict):
-        raise ValueError("OCI metadata must be an object")
+        raise TypeError("OCI metadata must be an object")
     return value
 
 
@@ -103,7 +102,7 @@ def _platform(document: object, *, descriptor: bool = False) -> None:
 def _matches_reference(descriptor: dict, reference: str, tag: str) -> None:
     annotations = descriptor.get("annotations")
     if not isinstance(annotations, dict):
-        raise ValueError("OCI index descriptor is missing source image annotations")
+        raise TypeError("OCI index descriptor is missing source image annotations")
     ref_name = annotations.get("org.opencontainers.image.ref.name")
     image_name = annotations.get("io.containerd.image.name")
     if (
@@ -142,7 +141,7 @@ def _read_blob(
     metadata: bool = False,
 ) -> tuple[str, bytes | None]:
     if not isinstance(descriptor, dict):
-        raise ValueError("OCI descriptor must be an object")
+        raise TypeError("OCI descriptor must be an object")
     digest = descriptor.get("digest")
     if not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
         raise ValueError("OCI descriptor must use an exact SHA-256 digest")
@@ -283,6 +282,8 @@ def verify_local_oci_archive(
                 final.st_size, final.st_mtime_ns, final.st_ctime_ns
             ):
                 raise ValueError("OCI archive changed during verification")
+    except TypeError as error:
+        raise ValueError(str(error)) from error
     except (tarfile.TarError, OSError, EOFError, RecursionError) as error:
         raise ValueError("invalid OCI archive") from error
 

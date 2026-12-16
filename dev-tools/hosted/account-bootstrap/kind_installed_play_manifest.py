@@ -21,7 +21,8 @@ from kind_application_manifest import ANNOTATION_PREFIX, RECEIVER_MARKER, build_
 from kind_catalog_output_readback import CatalogOutputReadback
 from kind_receiver_deployments import ReceiverDeploymentInput, build_receiver_deployments
 from kind_serial_hold import serve_late_pinned_installation
-from kind_shared_backing import CATALOG_OUTPUT_CLAIM, declarations as shared_backing_declarations
+from kind_shared_backing import CATALOG_OUTPUT_CLAIM
+from kind_shared_backing import declarations as shared_backing_declarations
 from kind_world_socket_backing import (
     CLAIM_NAME,
     SOCKET_NAME,

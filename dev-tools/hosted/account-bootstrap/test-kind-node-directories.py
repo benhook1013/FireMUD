@@ -55,10 +55,9 @@ class HeldNodeDirectoriesTest(unittest.TestCase):
         directory = Path(self.temp.name, "dev", CATALOG_OUTPUT_CLAIM)
         self.assertEqual(identity[1][1], directory.stat().st_ino)
         self.assertEqual(directory.stat().st_uid, writer)
-        with self.assertRaisesRegex(ValueError, "private to its pinned owner"):
-            with scope.open_catalog_output() as output:
-                self.assertEqual(os.fstat(output).st_ino, identity[1][1])
-                os.chmod(directory, 0o750)
+        with self.assertRaisesRegex(ValueError, "private to its pinned owner"), scope.open_catalog_output() as output:
+            self.assertEqual(os.fstat(output).st_ino, identity[1][1])
+            os.chmod(directory, 0o750)
 
 
 if __name__ == "__main__":
