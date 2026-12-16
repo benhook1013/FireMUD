@@ -242,9 +242,16 @@ class GameDesignGrpcServiceAuthTest {
   }
 
   @org.junit.jupiter.params.ParameterizedTest
-  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  @org.junit.jupiter.params.provider.CsvSource({
+    "false, UNAVAILABLE, UNAVAILABLE",
+    "true, UNAVAILABLE, UNAVAILABLE",
+    "true, DEADLINE_EXCEEDED, UNAVAILABLE",
+    "true, RESOURCE_EXHAUSTED, UNAVAILABLE",
+    "true, FAILED_PRECONDITION, FAILED_PRECONDITION",
+    "true, UNKNOWN, INTERNAL"
+  })
   void completeLaunchBindingReadDeniesEveryIdentityBeforeOwnerServiceAccess(
-      boolean verifierConfigured) {
+      boolean verifierConfigured, io.grpc.Status.Code ownerCode, io.grpc.Status.Code expectedCode) {
     CompleteLaunchBindingService bindingService = Mockito.mock(CompleteLaunchBindingService.class);
     GameDesignGrpcService service =
         new GameDesignGrpcService(
@@ -306,6 +313,25 @@ class GameDesignGrpcServiceAuthTest {
     }
     verifyNoInteractions(bindingService, verifier);
     if (verifierConfigured) {
+      var scopedWorld =
+          GrpcPeerIdentity.parseUri(
+                  "spiffe://firemud/ns/" + WORKLOAD_NAMESPACE + "/sa/world-management-service")
+              .orElseThrow();
+      var denied = new AtomicReference<GetCompleteLaunchBindingResponse>();
+      SessionContext.setContext("1", List.of("player"), Map.of());
+      try {
+        Context.current()
+            .withValue(GrpcPeerIdentity.CONTEXT_KEY, scopedWorld)
+            .run(() -> scopedCall.invoke(responseObserver(denied)));
+      } finally {
+        SessionContext.clear();
+      }
+      assertNotNull(denied.get());
+      assertEquals("PERMISSION_DENIED", denied.get().getError().getCode());
+      assertFalse(denied.get().hasLaunchDescriptor());
+      assertFalse(denied.get().hasReleaseAttestation());
+      verifyNoInteractions(bindingService, verifier);
+
       var descriptor =
           Mockito.mock(
               net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence.class);
@@ -329,7 +355,10 @@ class GameDesignGrpcServiceAuthTest {
                   Mockito.anyString()))
           .thenReturn(binding);
       Mockito.doNothing()
-          .doThrow(io.grpc.Status.UNAVAILABLE.asRuntimeException())
+          .doThrow(
+              io.grpc.Status.fromCode(ownerCode)
+                  .withDescription("private owner failure detail")
+                  .asRuntimeException())
           .when(verifier)
           .verify(request);
 
@@ -351,8 +380,10 @@ class GameDesignGrpcServiceAuthTest {
           .run(() -> service.getCompleteLaunchBinding(request, observer));
       Mockito.verify(verifier, Mockito.times(2)).verify(request);
       Mockito.verify(observer, Mockito.never()).onNext(Mockito.any());
-      assertEquals(
-          io.grpc.Status.Code.UNAVAILABLE, io.grpc.Status.fromThrowable(failure.get()).getCode());
+      Mockito.verify(observer, Mockito.never()).onCompleted();
+      var status = io.grpc.Status.fromThrowable(failure.get());
+      assertEquals(expectedCode, status.getCode());
+      assertFalse(status.getDescription().contains("private owner failure detail"));
     }
   }
 

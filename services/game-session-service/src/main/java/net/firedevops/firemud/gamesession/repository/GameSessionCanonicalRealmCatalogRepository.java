@@ -34,6 +34,7 @@ import org.jooq.DSLContext;
 import org.jooq.Field;
 import org.jooq.Record;
 import org.jooq.Table;
+import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -889,6 +890,11 @@ public class GameSessionCanonicalRealmCatalogRepository {
     } catch (InvalidCatalogEvidenceException | CatalogConflictException exception) {
       throw exception;
     } catch (RuntimeException exception) {
+      if (exception instanceof DataAccessException storage
+          && storage.sqlState() != null
+          && storage.sqlState().startsWith("08")) {
+        throw storage;
+      }
       throw new InvalidCatalogEvidenceException(
           "Persisted canonical realm catalog evidence is invalid", exception);
     }

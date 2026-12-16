@@ -28,10 +28,13 @@ import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.MigrationVersion;
 import org.flywaydb.core.api.configuration.FluentConfiguration;
 import org.jooq.DSLContext;
+import org.jooq.ExecuteContext;
 import org.jooq.Record;
 import org.jooq.SQLDialect;
 import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
+import org.jooq.impl.DefaultExecuteListener;
+import org.jooq.impl.DefaultExecuteListenerProvider;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -324,6 +327,48 @@ class GameSessionCanonicalRealmCatalogRepositoryIntegrationTest {
     assertThat(retainedCatalogState(fixture, historicalRequest.requestId()))
         .isEqualTo(catalogBefore);
     assertThat(retainedAssociationState(fixture, tenant(40))).isEqualTo(associationBefore);
+  }
+
+  @Test
+  void nestedCatalogConnectionFailureRemainsStorageFailureWithoutRelaxingInvalidEvidence() {
+    var fixture = fixture(false);
+    var tenantId = tenant(51);
+    var source = fixture.register(tenantId, "read-world", "Read World", "NEW_GAME_ROW");
+    var expected =
+        fixture.create(
+            request(source, uuid(1051), "read-realm", "Read Realm", "PRESEEDED_ONLY", "SHARED"));
+    assertThat(fixture.catalogRepository.readUniqueVisiblePublicProduction(NAMESPACE, tenantId))
+        .contains(expected);
+
+    for (String state : java.util.List.of("08006", "22000")) {
+      var injected =
+          new DataAccessException(
+              "test nested association read",
+              new java.sql.SQLException("test storage failure", state));
+      var listener =
+          new DefaultExecuteListener() {
+            @Override
+            public void executeStart(ExecuteContext context) {
+              if (context.sql() != null && context.sql().contains("fresh.target_namespace")) {
+                throw injected;
+              }
+            }
+          };
+      var query =
+          DSL.using(
+              fixture.dsl.configuration().derive(new DefaultExecuteListenerProvider(listener)));
+      var catalog = new GameSessionCanonicalRealmCatalogRepository(query);
+      var failure =
+          assertThatThrownBy(() -> catalog.readUniqueVisiblePublicProduction(NAMESPACE, tenantId));
+      if ("08006".equals(state)) {
+        failure.isSameAs(injected);
+      } else {
+        failure
+            .isInstanceOf(
+                GameSessionCanonicalRealmCatalogRepository.InvalidCatalogEvidenceException.class)
+            .hasCause(injected);
+      }
+    }
   }
 
   @Test

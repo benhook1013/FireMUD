@@ -1144,19 +1144,20 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
               completeLaunchBindingErrorCode(ex.getMessage()),
               ex.getMessage()));
     } catch (StatusRuntimeException ownerFailure) {
-      switch (ownerFailure.getStatus().getCode()) {
-        case UNAVAILABLE, DEADLINE_EXCEEDED, RESOURCE_EXHAUSTED -> {
-          responseObserver.onError(
-              Status.UNAVAILABLE
-                  .withDescription("Pending World launch owner read unavailable")
-                  .asRuntimeException());
-          return;
-        }
-        default ->
-            builder.setError(
-                GrpcAppErrors.internal(
-                    meterRegistry, logger, "GetCompleteLaunchBinding", ownerFailure));
-      }
+      Status status =
+          switch (ownerFailure.getStatus().getCode()) {
+            case UNAVAILABLE, DEADLINE_EXCEEDED, RESOURCE_EXHAUSTED ->
+                Status.UNAVAILABLE.withDescription("Pending World launch owner read unavailable");
+            case FAILED_PRECONDITION ->
+                Status.FAILED_PRECONDITION.withDescription("Pending World launch is not current");
+            default -> {
+              GrpcAppErrors.internal(
+                  meterRegistry, logger, "GetCompleteLaunchBinding", ownerFailure);
+              yield Status.INTERNAL.withDescription("Pending World launch owner read failed");
+            }
+          };
+      responseObserver.onError(status.asRuntimeException());
+      return;
     } catch (Exception ex) {
       builder.setError(
           GrpcAppErrors.internal(meterRegistry, logger, "GetCompleteLaunchBinding", ex));
