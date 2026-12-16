@@ -2327,7 +2327,7 @@ restart_script="$ROOT_DIR/dev-tools/verify-restart-state.sh"
 grep -q 'run-owned-compose.sh' "$restart_script"
 restart_helper_source_line="$(grep -n 'run-owned-compose.sh' "$restart_script" | head -1 | cut -d: -f1)"
 restart_guard_line="$(grep -n '^[[:space:]]*require_run_owned_compose_project$' "$restart_script" | head -1 | cut -d: -f1)"
-restart_traps_line="$(grep -n '^install_run_owned_compose_proof_traps stop_run_owned_pre_v1_compose_project$' "$restart_script" | cut -d: -f1)"
+restart_traps_line="$(grep -n '^install_run_owned_compose_proof_traps stop_run_owned_mtls_compose_project$' "$restart_script" | cut -d: -f1)"
 restart_claimed_line="$(grep -n '^FIREMUD_SMOKE_PROOF_CLAIMED=true$' "$restart_script" | cut -d: -f1)"
 restart_validation_line="$(grep -nFx "bash \"\$ENSURE_ENV_SCRIPT\"" "$restart_script" | cut -d: -f1)"
 if [[ -z "$restart_traps_line" || -z "$restart_guard_line" || -z "$restart_claimed_line" || -z "$restart_validation_line" \
@@ -2339,8 +2339,6 @@ fi
 retained_checks=(
   "bash \"\$ENSURE_CERTS_SCRIPT\" --compose-mtls \"\$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT\" reuse-only"
   "ensure_run_owned_initial_admission_capability \"\$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT\" reuse-only"
-  "reuse_pre_v1_signer_fixtures \"\$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT\""
-  "configure_run_owned_websocket_client \"\$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT\" reuse-only"
 )
 for retained_check in "${retained_checks[@]}"; do
   retained_check_line="$(grep -nFx "$retained_check" "$restart_script" | cut -d: -f1)"
@@ -2918,7 +2916,7 @@ FIREMUD_SMOKE_PROOF_CLAIMED=true
 FIREMUD_SMOKE_KEEP_RUNNING=false
 FIREMUD_SMOKE_RUNTIME_DIGESTS=
 stop_run_owned_compose_project() { printf 'ordinary\n' >"$2"; }
-stop_run_owned_pre_v1_compose_project() {
+stop_run_owned_mtls_compose_project() {
   [[ -z "${FIREMUD_PRE_V1_SIGNER_FIXTURES:-}" ]] || return 91
   printf 'config-only\n' >"$2"
 }
@@ -2926,7 +2924,7 @@ COMPOSE_FILES=(-f "$2/tag-image-stopper")
 unset FIREMUD_PRE_V1_SIGNER_FIXTURES
 case "$mode" in
   digest) FIREMUD_SMOKE_RUNTIME_DIGESTS=synthetic-digest-set ;;
-  early) unset -f stop_run_owned_pre_v1_compose_project ;;
+  early) : ;;
   unclaimed) FIREMUD_SMOKE_PROOF_CLAIMED=false ;;
   keep) FIREMUD_SMOKE_KEEP_RUNNING=true ;;
 esac
@@ -2940,8 +2938,8 @@ for image_cleanup_case in tag digest early unclaimed keep; do
     image_cleanup_status=$?
   [[ "$image_cleanup_status" == 37 ]]
   case "$image_cleanup_case" in
-    tag) [[ "$(cat "$TEST_ROOT/tag-image-stopper")" == config-only ]] ;;
-    digest|early) [[ "$(cat "$TEST_ROOT/tag-image-stopper")" == ordinary ]] ;;
+    tag|early) [[ "$(cat "$TEST_ROOT/tag-image-stopper")" == config-only ]] ;;
+    digest) [[ "$(cat "$TEST_ROOT/tag-image-stopper")" == ordinary ]] ;;
     unclaimed|keep) [[ ! -e "$TEST_ROOT/tag-image-stopper" ]] ;;
   esac
 done

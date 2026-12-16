@@ -118,11 +118,6 @@ esac
 # The proof's mTLS profile must be last so it supersedes the ordinary local
 # plaintext override and all image/MinIO-specific overlays.
 COMPOSE_FILES+=( -f "$DOCKER_DIR/docker-compose.grpc-mtls.override.yml" )
-# Pre-v1 LOGIN fixtures are for tag-only smoke only; protected digest runs keep
-# the canonical four-file stack.
-if [[ -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
-  COMPOSE_FILES+=( -f "$DOCKER_DIR/docker-compose.pre-v1-login.override.yml" )
-fi
 
 if [[ "$SMOKE_MINIO_LOCAL_ONLY" == "true" && "${SMOKE_COMPOSE_CONFIG_ONLY:-false}" != "true" ]]; then
   for image_ref_and_id in "$SMOKE_MINIO_SERVER_IMAGE|$SMOKE_MINIO_SERVER_IMAGE_ID" \
@@ -174,8 +169,8 @@ cleanup() {
       echo "Could not capture run-owned smoke service logs." >&2
     fi
   fi
-  if [[ -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]] && declare -F stop_run_owned_pre_v1_compose_project >/dev/null; then
-    stop_project=stop_run_owned_pre_v1_compose_project
+  if [[ -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
+    stop_project=stop_run_owned_mtls_compose_project
   fi
   finish_run_owned_compose_proof "$exit_status" "$stop_project" || exit_status=$?
   if [[ -n "$COMPOSE_CONFIG_FILE" ]] &&
@@ -333,20 +328,10 @@ upsert_env_var "$DOCKER_ENV_FILE" "SMOKE_IMAGE_TAG" "$SMOKE_IMAGE_TAG"
 
 claim_run_owned_compose_project
 FIREMUD_SMOKE_PROOF_CLAIMED=true
-# Make the tag-only stopper available even if retained fixture validation fails.
-# shellcheck source=dev-tools/smoke/pre-v1-signer-fixtures.sh
-source "$SMOKE_TOOLS_ROOT/dev-tools/smoke/pre-v1-signer-fixtures.sh"
 export FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls"
 bash "$ENSURE_CERTS_SCRIPT" --compose-mtls "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT"
 ensure_run_owned_initial_admission_capability "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" create-or-verify
-if [[ -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
-  # Only the tag-only pre-v1 LOGIN override consumes these fixtures.
-  prepare_pre_v1_signer_fixtures "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT"
-  configure_run_owned_websocket_client "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" create-or-verify
-else
-  # Keep the inherited-fingerprint reset the fixture helper does on the tag-only path.
-  unset FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256
-fi
+unset FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256
 
 if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
   if [[ "$SMOKE_MINIO_LOCAL_ONLY" == "true" || "${SMOKE_IMAGE_LOCAL_ONLY:-false}" == "true" ]]; then
@@ -357,10 +342,6 @@ if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
   render_pinned_runtime_config
 elif [[ "$SMOKE_MINIO_LOCAL_ONLY" == "true" ]]; then
   COMPOSE_CONFIG_FILE="$(mktemp)"
-  FIREMUD_PRE_V1_SIGNER_FIXTURES=/tmp/firemud-pre-v1-config-only \
-  FIREMUD_PRE_V1_NAMESPACE_UID=config-only \
-  FIREMUD_PRE_V1_CLUSTER_UID=config-only \
-  FIREMUD_PRE_V1_CONFIG_MAP_UID=config-only \
   FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT=/tmp/firemud-compose-grpc-mtls-config-only \
     docker compose "${COMPOSE_FILES[@]}" config --format json >"$COMPOSE_CONFIG_FILE"
   python3 - "$COMPOSE_CONFIG_FILE" "$SMOKE_MINIO_SERVER_IMAGE" "$SMOKE_MINIO_CLIENT_IMAGE" <<'PY'
@@ -382,10 +363,6 @@ for service_name, image_ref in expected.items():
 print("Verified PR-local MinIO Compose image tags and pull policies.")
 PY
 else
-  FIREMUD_PRE_V1_SIGNER_FIXTURES=/tmp/firemud-pre-v1-config-only \
-  FIREMUD_PRE_V1_NAMESPACE_UID=config-only \
-  FIREMUD_PRE_V1_CLUSTER_UID=config-only \
-  FIREMUD_PRE_V1_CONFIG_MAP_UID=config-only \
   FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT=/tmp/firemud-compose-grpc-mtls-config-only \
     docker compose "${COMPOSE_FILES[@]}" config >/dev/null
 fi
@@ -411,11 +388,6 @@ if [[ "$FIREMUD_SMOKE_ADMISSION_QUALIFICATION" == "baseline" ]]; then
   # transport identities/state and is rejected by this wrapper above.
   FIREMUD_SMOKE_LOCK_FD="$FIREMUD_SMOKE_LOCK_FD" \
     FIREMUD_SMOKE_LOCK_PROJECT_KEY="$FIREMUD_SMOKE_LOCK_PROJECT_KEY" bash "$WS_SMOKE_SCRIPT"
-  if [[ -n "${FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256:-}" ]]; then
-    reset_run_owned_fixture_for_next_transport "${COMPOSE_FILES[@]}"
-    compose_up_with_retry
-    bash "$HEALTH_CHECK_SCRIPT" "${COMPOSE_FILES[@]}"
-  fi
   bash "$TCP_SMOKE_SCRIPT"
 else
   run_held_admission_qualification "${COMPOSE_FILES[@]}"
