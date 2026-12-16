@@ -224,6 +224,7 @@ def serve_installed_play_fixture(
     after_terminal=None,
     coordination_endpoint=None,
     read_coordination_owner=None,
+    coordination_exchange_seconds=20,
     termination_request_id=None,
     execute_owner_sql=None,
 ):
@@ -292,7 +293,9 @@ def serve_installed_play_fixture(
         hold = custody.bind_initial_login_coordination(
             coordination_endpoint, protection, read_coordination_owner,
         )
-        with serve_coordination_during_play(coordination_endpoint, hold):
+        with serve_coordination_during_play(
+            coordination_endpoint, hold, exchange_seconds=coordination_exchange_seconds,
+        ):
             after_terminal(terminal)
         custody.require_current()
 
