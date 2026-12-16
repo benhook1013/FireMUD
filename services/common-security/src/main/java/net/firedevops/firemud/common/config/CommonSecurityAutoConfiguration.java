@@ -36,6 +36,7 @@ import org.springframework.grpc.server.GlobalServerInterceptor;
 @AutoConfiguration
 public class CommonSecurityAutoConfiguration {
   private static final Logger logger = LoggingUtil.getLogger(CommonSecurityAutoConfiguration.class);
+  private static final SecureRandom FIXTURE_KEY_RANDOM = new SecureRandom();
   private static final Set<String> INSTALLED_SIGNER_PROFILES =
       Set.of("installed-play-kind", "dev", "local-fixture", "run-owned-kind-runtime-catalog");
 
@@ -145,7 +146,7 @@ public class CommonSecurityAutoConfiguration {
       // Legacy beans still start in these Pods. Their process-local key cannot authenticate
       // another Pod or satisfy an Account signer readiness receipt.
       byte[] key = new byte[48];
-      new SecureRandom().nextBytes(key);
+      FIXTURE_KEY_RANDOM.nextBytes(key);
       return Base64.getEncoder().encodeToString(key);
     }
     if (secret != null && !secret.isBlank()) {
