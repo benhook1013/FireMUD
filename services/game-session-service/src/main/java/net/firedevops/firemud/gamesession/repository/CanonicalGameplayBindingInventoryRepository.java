@@ -3168,6 +3168,14 @@ public final class CanonicalGameplayBindingInventoryRepository {
     }
     return dsl.transactionResult(configuration -> {
       DSLContext transaction = DSL.using(configuration);
+      if (expectedDecision != null
+          && requiresCurrentFixtureOpenPreflight(
+              transaction,
+              expectedEvidence.transition().transitionId(),
+              expectedEvidence.candidate().bindingRef().bytes())) {
+        CanonicalInitialAdmissionRepository.requireFixtureBindingCurrentOpen(
+            transaction, expectedDecision.targetEvidence());
+      }
       BigInteger currentRevision = lockInventoryRevision(transaction);
       if (expectedDecision != null) {
         lockLeaseBoundRuntimeBeforeTransition(
@@ -3860,6 +3868,30 @@ public final class CanonicalGameplayBindingInventoryRepository {
       values.add(current.expectedPrior().bindingRef().bytes());
       values.add(decimal(current.expectedPrior().bindingGeneration()));
     }
+  }
+
+  private static boolean requiresCurrentFixtureOpenPreflight(
+      DSLContext transaction, UUID transitionId, byte[] candidateBindingRef) {
+    // Identify the immutable launch source without row locks. Historical replay already has a
+    // sealed decision; do not require present-day OPEN availability to read it again.
+    return Boolean.TRUE.equals(
+        transaction
+            .fetchSingle(
+                "SELECT EXISTS (SELECT 1 FROM "
+                    + TRANSITION
+                    + " transition JOIN "
+                    + INVENTORY
+                    + " candidate ON candidate.binding_ref = transition.candidate_binding_ref"
+                    + " JOIN game_session_canonical_instance_launch launch"
+                    + " ON launch.canonical_tenant_id = candidate.tenant_id"
+                    + " AND launch.game_instance_id = candidate.runtime_game_instance_id"
+                    + " AND launch.game_instance_uuid = candidate.game_instance_id"
+                    + " WHERE transition.transition_id = ? AND candidate.binding_ref = ?"
+                    + " AND transition.status = 'PREPARED'"
+                    + " AND launch.fixture_policy_request_bytes IS NOT NULL)",
+                transitionId,
+                candidateBindingRef)
+            .get(0, Boolean.class));
   }
 
   private static String lockLeaseBoundRuntimeBeforeTransition(

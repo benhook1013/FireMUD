@@ -20,6 +20,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Supplier;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionAdmissionProtectionEvidence;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.gamesession.dto.CanonicalClosedAdmissionPointerSnapshot;
@@ -28,6 +29,7 @@ import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionLaunchTar
 import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionOwnerProof;
 import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionRequest;
 import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionWorldProof;
+import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.dto.CanonicalRealmCatalogSnapshot;
 import net.firedevops.firemud.gamesession.repository.AccountInitialAdmissionProtectionBindingRepository.ValidatedSource;
 import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalAdmissionPointerRepository.ExpectedClosedEvidence;
@@ -725,20 +727,9 @@ public class CanonicalInitialAdmissionRepository {
             expected.canonicalTenantId(),
             expected.realmId(),
             expected.expectedCatalogRevision());
-    var rows =
-        dsl.fetch(
-            "SELECT * FROM gameplay_admission_pointer WHERE target_namespace = ? "
-                + "AND canonical_tenant_id = ? AND realm_id = ? AND representation_version = 3 "
-                + "AND admission_state = 'OPEN' FOR SHARE",
-            expected.targetNamespace(),
-            expected.canonicalTenantId(),
-            expected.realmId());
-    if (rows.size() != 1)
-      throw new CanonicalInitialAdmissionReconciliationRequiredException(
-          "Exact current OPEN pointer is unavailable under owner lock");
-    CurrentOpenPointer pointer = CurrentOpenPointer.from(rows.getFirst());
-    pointer.requireCanonicalOpen(
-        expected.targetNamespace(), expected.canonicalTenantId(), expected.realmId());
+    CurrentOpenPointer pointer =
+        lockCurrentOpenPointer(
+            expected.targetNamespace(), expected.canonicalTenantId(), expected.realmId());
     Record row =
         dsl.fetchOne(
             "SELECT * FROM "
@@ -761,6 +752,85 @@ public class CanonicalInitialAdmissionRepository {
           "Current OPEN target changed after committed qualification");
     }
     return actual;
+  }
+
+  /**
+   * Fixture binding publication owns this jOOQ transaction. Acquire the same realm fence and
+   * attempt-before-catalog order used by first OPEN, before the caller locks inventory or runtime.
+   * This only verifies retained authority; it does not publish or change the OPEN source.
+   */
+  static void requireFixtureBindingCurrentOpen(
+      DSLContext transaction, CanonicalPlayableTarget expected) {
+    transaction.connectionResult(connection -> {
+      if (connection.getAutoCommit()
+          || connection.getTransactionIsolation() != Connection.TRANSACTION_READ_COMMITTED) {
+        throw new IllegalStateException(
+            "Fixture OPEN binding requires a joined READ COMMITTED transaction");
+      }
+      return null;
+    });
+    if (!"off".equals(transaction.fetchSingle("SHOW transaction_read_only").get(0, String.class))) {
+      throw new IllegalStateException("Fixture OPEN binding requires a writable transaction");
+    }
+    var catalog = new GameSessionCanonicalRealmCatalogRepository(transaction);
+    var pointers =
+        new GameSessionCanonicalAdmissionPointerRepository(
+            transaction, catalog, new GameplayAdmissionPointerEventRepository(transaction));
+    var owner = new CanonicalInitialAdmissionRepository(transaction, catalog, pointers);
+    owner.lockTarget(expected.targetNamespace(), expected.canonicalTenantId(), expected.realmId());
+    Attempt attempt =
+        owner.findAttempt(expected.targetNamespace(), expected.initialAdmissionRequestId(), true);
+    if (attempt == null
+        || !COMMITTED.equals(attempt.status())
+        || !attempt.isRunOwnedFixture()
+        || !expected.canonicalTenantId().equals(attempt.canonicalTenantId())
+        || !expected.realmId().equals(attempt.realmId())
+        || expected.catalogRevision() != attempt.expectedCatalogRevision()) {
+      throw new CanonicalInitialAdmissionReconciliationRequiredException(
+          "Exact committed fixture initial-admission attempt is unavailable under owner lock");
+    }
+    var lockedCatalog =
+        catalog.lockCurrentOpenAdmissionTargetInTransaction(
+            expected.targetNamespace(),
+            expected.canonicalTenantId(),
+            expected.realmId(),
+            expected.catalogRevision());
+    CurrentOpenPointer pointer =
+        owner.lockCurrentOpenPointer(
+            expected.targetNamespace(), expected.canonicalTenantId(), expected.realmId());
+    owner.verifyCommittedReadback(
+        attempt,
+        lockedCatalog,
+        () ->
+            pointers.readImmutableOriginalClosedOrigin(
+                attempt.targetNamespace(), attempt.priorPointerRequestId()));
+    var proof = toProof(attempt, CanonicalInitialAdmissionOwnerProof.Outcome.COMMITTED);
+    if (!pointer.matches(proof)
+        || !expected
+            .admissionPointerSnapshotDigest()
+            .equals(snapshotDigestOrReconciliation(pointer, proof))) {
+      throw new CanonicalInitialAdmissionReconciliationRequiredException(
+          "Fixture binding does not match the exact current OPEN snapshot");
+    }
+  }
+
+  private CurrentOpenPointer lockCurrentOpenPointer(
+      String targetNamespace, UUID canonicalTenantId, UUID realmId) {
+    var rows =
+        dsl.fetch(
+            "SELECT * FROM gameplay_admission_pointer WHERE target_namespace = ? "
+                + "AND canonical_tenant_id = ? AND realm_id = ? AND representation_version = 3 "
+                + "AND admission_state = 'OPEN' FOR SHARE",
+            targetNamespace,
+            canonicalTenantId,
+            realmId);
+    if (rows.size() != 1) {
+      throw new CanonicalInitialAdmissionReconciliationRequiredException(
+          "Exact current OPEN pointer is unavailable under owner lock");
+    }
+    CurrentOpenPointer pointer = CurrentOpenPointer.from(rows.getFirst());
+    pointer.requireCanonicalOpen(targetNamespace, canonicalTenantId, realmId);
+    return pointer;
   }
 
   /** Package-private same-package test seam for malformed persisted projection evidence. */
@@ -1022,11 +1092,15 @@ public class CanonicalInitialAdmissionRepository {
   }
 
   private void lockTarget(CanonicalInitialAdmissionRequest request) {
+    lockTarget(request.targetNamespace(), request.canonicalTenantId(), request.realmId());
+  }
+
+  private void lockTarget(String targetNamespace, UUID canonicalTenantId, UUID realmId) {
     dsl.fetchOne(
         "SELECT pg_advisory_xact_lock(hashtextextended(? || ':' || ? || ':' || ?, 0))",
-        request.targetNamespace(),
-        request.canonicalTenantId().toString(),
-        request.realmId().toString());
+        targetNamespace,
+        canonicalTenantId.toString(),
+        realmId.toString());
   }
 
   // Acquire the catalog row first, matching CLOSED creation's catalog -> pointer-write order.
@@ -1349,6 +1423,13 @@ public class CanonicalInitialAdmissionRepository {
 
   private void verifyCommittedReadback(
       Attempt attempt, CanonicalRealmCatalogSnapshot catalog, boolean ownerLocked) {
+    verifyCommittedReadback(attempt, catalog, () -> readOriginalClosedOrigin(attempt, ownerLocked));
+  }
+
+  private void verifyCommittedReadback(
+      Attempt attempt,
+      CanonicalRealmCatalogSnapshot catalog,
+      Supplier<Optional<CanonicalClosedAdmissionPointerSnapshot>> originalClosedOrigin) {
     CanonicalInitialAdmissionRequest request = attempt.asRequest();
     requireRequestMatchesCatalog(request, catalog);
     Record evidence =
@@ -1521,7 +1602,7 @@ public class CanonicalInitialAdmissionRepository {
           "Committed initial-admission pointer, audit, request and catalog readback disagree");
     }
     if (request.originKind() == CanonicalInitialAdmissionRequest.OriginKind.EXPECT_CLOSED) {
-      verifyOriginalClosedOrigin(attempt, ownerLocked);
+      verifyOriginalClosedOrigin(attempt, originalClosedOrigin);
     }
     String expectedProof =
         protectedTerminalProofDigest(attempt)
@@ -1594,10 +1675,21 @@ public class CanonicalInitialAdmissionRepository {
   }
 
   private void verifyOriginalClosedOrigin(Attempt attempt) {
-    verifyOriginalClosedOrigin(attempt, false);
+    verifyOriginalClosedOrigin(attempt, () -> readOriginalClosedOrigin(attempt, false));
   }
 
-  private void verifyOriginalClosedOrigin(Attempt attempt, boolean ownerLocked) {
+  private Optional<CanonicalClosedAdmissionPointerSnapshot> readOriginalClosedOrigin(
+      Attempt attempt, boolean ownerLocked) {
+    return ownerLocked
+        ? pointerRepository.lockOriginalClosedOrigin(
+            attempt.targetNamespace(), attempt.priorPointerRequestId())
+        : pointerRepository.readOriginalClosedOrigin(
+            attempt.targetNamespace(), attempt.priorPointerRequestId());
+  }
+
+  private void verifyOriginalClosedOrigin(
+      Attempt attempt,
+      Supplier<Optional<CanonicalClosedAdmissionPointerSnapshot>> originalClosedOrigin) {
     if (attempt.priorPointerRequestId() == null
         || attempt.priorPointerRequestDigest() == null
         || attempt.priorPointerAuditEventId() == null
@@ -1606,11 +1698,8 @@ public class CanonicalInitialAdmissionRepository {
           "EXPECT_CLOSED terminal result has no exact original CLOSED origin identity");
     }
     CanonicalClosedAdmissionPointerSnapshot origin =
-        (ownerLocked
-                ? pointerRepository.lockOriginalClosedOrigin(
-                    attempt.targetNamespace(), attempt.priorPointerRequestId())
-                : pointerRepository.readOriginalClosedOrigin(
-                    attempt.targetNamespace(), attempt.priorPointerRequestId()))
+        originalClosedOrigin
+            .get()
             .orElseThrow(() ->
                 new CanonicalInitialAdmissionReconciliationRequiredException(
                     "Immutable original CLOSED request/event evidence is unavailable"));

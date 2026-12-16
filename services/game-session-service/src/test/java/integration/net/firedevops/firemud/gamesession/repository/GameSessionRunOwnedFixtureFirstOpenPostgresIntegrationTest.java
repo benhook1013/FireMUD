@@ -4,7 +4,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.common.smoke.RunOwnedInitialAdmissionFixtureWireCodec;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
@@ -20,6 +25,7 @@ import net.firedevops.firemud.gamesession.repository.CanonicalGameInstanceLaunch
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerTestFixtures;
 import net.firedevops.firemud.gamesession.repository.CanonicalInitialAdmissionIntentRepository;
 import net.firedevops.firemud.gamesession.repository.CanonicalInitialAdmissionRepository;
+import net.firedevops.firemud.gamesession.repository.FixtureBindingOpenBoundaryProbe;
 import net.firedevops.firemud.gamesession.repository.GameInstanceRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalAdmissionPointerRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalInstanceLaunchRepository;
@@ -30,6 +36,7 @@ import net.firedevops.firemud.gamesession.repository.RunOwnedFixtureRuntimeCompl
 import net.firedevops.firemud.gamesession.service.CanonicalPlayerRouteReadService;
 import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
 import net.firedevops.firemud.test.TestContainerImages;
+import org.awaitility.Awaitility;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.jooq.SQLDialect;
@@ -98,6 +105,73 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
     assertThat(runtimeStatus(f, open.runtimeTenantId(), open.runtimeInstanceId()))
         .isEqualTo("RUNNING");
     assertThat(replayCompletion(f, request, worldProof)).isEqualTo(completion);
+  }
+
+  @Test
+  void fixtureBindingBoundaryAcceptsTheCommittedOwnerSnapshot() {
+    Fixture f = fixture();
+    var open = openFixture(f, false);
+    var target =
+        new CanonicalPlayerRouteReadService(NAMESPACE, f.catalogs, f.admissions, f.launches)
+            .readCurrentTarget(open.tenantId());
+    assertThat(target.admissionPointerSnapshotDigest())
+        .isEqualTo(open.snapshot().admissionPointerSnapshotDigest());
+    f.transactions.executeWithoutResult(
+        status -> FixtureBindingOpenBoundaryProbe.requireCurrent(f.dsl, target));
+    assertThat(
+            f.admissions.readCurrentOpenSnapshotForRealm(
+                NAMESPACE, open.tenantId(), open.realmId()))
+        .isEqualTo(open.snapshot());
+  }
+
+  @Test
+  void fixtureBindingBoundaryWaitsOnRealmAdvisoryHeldByExactOpenReplay() throws Exception {
+    Fixture f = fixture();
+    var open = openFixture(f, false);
+    var target =
+        new CanonicalPlayerRouteReadService(NAMESPACE, f.catalogs, f.admissions, f.launches)
+            .readCurrentTarget(open.tenantId());
+    var waiterPid = new CompletableFuture<Integer>();
+    var waiter = new AtomicReference<CompletableFuture<Void>>();
+    try (var executor = Executors.newSingleThreadExecutor()) {
+      f.transactions.executeWithoutResult(status -> {
+        // Committed exact replay is the real OPEN owner path, acquiring the same
+        // realm/attempt locks without editing the already published receipt.
+        assertThat(f.admissions.commitFixture(open.request(), open.worldProof())).isFalse();
+        int holderPid = f.dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+        waiter.set(
+            CompletableFuture.runAsync(
+                () ->
+                    f.transactions.executeWithoutResult(waitingStatus -> {
+                      f.dsl.execute("SET LOCAL lock_timeout = '15s'");
+                      waiterPid.complete(
+                          f.dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
+                      FixtureBindingOpenBoundaryProbe.requireCurrent(f.dsl, target);
+                    }),
+                executor));
+        Awaitility.await()
+            .pollInSameThread()
+            .atMost(Duration.ofSeconds(8))
+            .until(() ->
+                waiterPid.isDone()
+                    && Boolean.TRUE.equals(
+                        f.dsl
+                            .fetchSingle(
+                                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = ? "
+                                    + "AND locktype = 'advisory' AND NOT granted) "
+                                    + "AND ? = ANY(pg_blocking_pids(?))",
+                                waiterPid.join(),
+                                holderPid,
+                                waiterPid.join())
+                            .get(0, Boolean.class)));
+        assertThat(waiter.get().isDone()).isFalse();
+      });
+      waiter.get().get(20, TimeUnit.SECONDS);
+    }
+    assertThat(
+            f.admissions.readCurrentOpenSnapshotForRealm(
+                NAMESPACE, open.tenantId(), open.realmId()))
+        .isEqualTo(open.snapshot());
   }
 
   @Test

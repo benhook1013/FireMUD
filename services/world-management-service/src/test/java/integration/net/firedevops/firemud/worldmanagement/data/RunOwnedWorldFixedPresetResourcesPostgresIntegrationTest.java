@@ -11,6 +11,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import io.grpc.Context;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -51,7 +52,9 @@ import net.firedevops.firemud.worldmanagement.WorldManagementServiceApplication;
 import net.firedevops.firemud.worldmanagement.client.EntityManagementClient;
 import net.firedevops.firemud.worldmanagement.client.GameDesignClient;
 import net.firedevops.firemud.worldmanagement.client.GameSessionClient;
+import net.firedevops.firemud.worldmanagement.client.GrpcGameSessionCanonicalInitialAdmissionOwnerClient;
 import net.firedevops.firemud.worldmanagement.client.GrpcGameSessionInitialAdmissionBindProofClient;
+import net.firedevops.firemud.worldmanagement.config.RunOwnedFixtureInitialAdmissionHoldConfiguration;
 import net.firedevops.firemud.worldmanagement.config.WorldProperties;
 import net.firedevops.firemud.worldmanagement.dto.PreparedWorldInstanceRequest;
 import net.firedevops.firemud.worldmanagement.dto.WorldInstanceLifecycleSnapshotDto;
@@ -61,7 +64,6 @@ import net.firedevops.firemud.worldmanagement.repository.RoomInstanceRepository;
 import net.firedevops.firemud.worldmanagement.service.impl.RoomServiceImpl;
 import net.firedevops.firemud.worldmanagement.service.impl.RunOwnedWorldFixtureLifecycleTestFactory;
 import net.firedevops.firemud.worldmanagement.service.impl.WorldLifecycleCommandServiceImpl;
-import net.firedevops.firemud.worldmanagement.tenant.RunOwnedFixturePendingHoldReconciler;
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredSourceIntakeReceipt;
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredSourceIntakeRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredVersionIdentityReceipt;
@@ -84,8 +86,11 @@ import org.junit.jupiter.api.Test;
 import org.postgresql.util.PSQLException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.core.env.MapPropertySource;
 import org.springframework.grpc.server.lifecycle.GrpcServerLifecycle;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
@@ -289,6 +294,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
 
   @DynamicPropertySource
   static void configure(DynamicPropertyRegistry registry) {
+    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(postgres);
     PostgresBackedServiceTestSupport.registerPostgresService(
         registry, postgres, "world_management_service");
     PostgresBackedServiceTestSupport.registerRedisService(registry, redis);
@@ -1045,18 +1051,43 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertThat(holds.readFixturePendingPage("other-fixture-namespace", null).holds()).isEmpty();
     assertThat(holds.readFixturePendingPage(namespace, hold.holdId()).holds()).doesNotContain(hold);
 
-    // Startup selects the genuine fixture association, rather than receiving a supplied identity.
-    var reconciler =
-        new RunOwnedFixturePendingHoldReconciler(
-            after -> holds.readFixturePendingPage(namespace, after),
-            selected -> {
-              if (selected.equals(hold)) owner.settleFromAuthenticatedOwnerRead(selected);
-            });
-    // Other tests can retain unrelated fixture work in the same namespace.
-    int observedPages = scanFixtureHolds(holds, namespace).pages();
-    for (int page = 0; page < observedPages; page++) {
-      reconciler.reconcile();
-      if (!scanFixtureHolds(holds, namespace).holds().contains(hold)) break;
+    var remoteOwner = mock(GrpcGameSessionCanonicalInitialAdmissionOwnerClient.class);
+    when(remoteOwner.read(hold)).thenReturn(terminal);
+    try (var context = new AnnotationConfigApplicationContext()) {
+      context
+          .getEnvironment()
+          .getPropertySources()
+          .addFirst(
+              new MapPropertySource(
+                  "scheduledFixture",
+                  java.util.Map.of(
+                      "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED",
+                      "true",
+                      "firemud.grpc.workload-namespace",
+                      namespace)));
+      context.getBeanFactory().registerSingleton("dsl", dsl);
+      context.getBeanFactory().registerSingleton("transactionManager", transactionManager);
+      context.getBeanFactory().registerSingleton("meters", new SimpleMeterRegistry());
+      // Substitute only the authenticated remote owner boundary. The actual World configuration
+      // must register its repository, owner and scheduled reconciler.
+      context.addBeanFactoryPostProcessor(
+          factory -> {
+            var name = "runOwnedFixtureGameSessionOwnerClient";
+            ((org.springframework.beans.factory.support.BeanDefinitionRegistry) factory)
+                .removeBeanDefinition(name);
+            factory.registerSingleton(name, remoteOwner);
+          });
+      context.register(
+          RunOwnedFixtureInitialAdmissionHoldConfiguration.class, FixtureScheduling.class);
+      context.refresh();
+
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+      while (holds.readState(hold, lifecycleRequest).orElseThrow().isPendingAtExpectedActiveEpoch()
+          && System.nanoTime() < deadline) {
+        Thread.sleep(100);
+      }
+      assertThat(holds.readState(hold, lifecycleRequest).orElseThrow().holdStatus().name())
+          .isEqualTo("COMMITTED");
     }
     assertThat(scanFixtureHolds(holds, namespace).holds()).doesNotContain(hold);
     var committed = owner.readState(hold, lifecycleRequest).orElseThrow();
@@ -1066,10 +1097,6 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         scalarLong(
             "SELECT row_version FROM initial_admission_bind_hold WHERE hold_id = ?", hold.holdId());
 
-    new RunOwnedFixturePendingHoldReconciler(
-            after -> holds.readFixturePendingPage(namespace, after),
-            selected -> assertThat(selected).isNotEqualTo(hold))
-        .reconcile();
     assertThat(owner.settleFromAuthenticatedOwnerRead(hold)).isEqualTo(terminal);
     assertThat(owner.readState(hold, lifecycleRequest).orElseThrow()).isEqualTo(committed);
     assertThat(
@@ -1078,6 +1105,9 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                 hold.holdId()))
         .isEqualTo(rowVersion);
   }
+
+  @EnableScheduling
+  static class FixtureScheduling {}
 
   private record FixtureScan(
       Set<WorldCanonicalInitialAdmissionHold.HoldIdentity> holds, int pages) {}

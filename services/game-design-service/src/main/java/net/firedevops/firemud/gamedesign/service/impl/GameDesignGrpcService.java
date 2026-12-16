@@ -131,7 +131,12 @@ import net.firedevops.firemud.worldmanagement.v1.WorldDesignMutationResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.dao.RecoverableDataAccessException;
+import org.springframework.dao.TransientDataAccessException;
 import org.springframework.grpc.server.service.GrpcService;
+import org.springframework.transaction.CannotCreateTransactionException;
+import org.springframework.transaction.TransactionTimedOutException;
 
 @GrpcService
 @RequiredArgsConstructor
@@ -1077,8 +1082,11 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
           || request.getExpectedRequestDigest().isBlank()
           || request.getExpectedResultDigest().isBlank()
           || !request.getUnknownFields().asMap().isEmpty()) {
-        throw new IllegalArgumentException(
-            "Canonical exact complete launch binding read is required");
+        responseObserver.onError(
+            Status.INVALID_ARGUMENT
+                .withDescription("Canonical exact complete launch binding read is required")
+                .asRuntimeException());
+        return;
       }
       if (!verifyPendingWorldLaunchRead(authorizer, request, responseObserver)) {
         return;
@@ -1099,7 +1107,11 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
               .getWorldPendingOperation()
               .getLaunchDescriptorId()
               .equals(binding.descriptor().launchDescriptorId())) {
-        throw new IllegalArgumentException("Retained launch differs from the pending operation");
+        responseObserver.onError(
+            Status.FAILED_PRECONDITION
+                .withDescription("Retained launch differs from the pending operation")
+                .asRuntimeException());
+        return;
       }
       // Revalidate after the independent owner snapshot and before disclosing its result.
       if (!verifyPendingWorldLaunchRead(authorizer, request, responseObserver)) {
@@ -1132,13 +1144,11 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
           .setLaunchDescriptor(protoDescriptor)
           .setReleaseAttestation(protoReleaseAttestation);
     } catch (AdminAuthorizationException ex) {
-      builder.setError(
-          GrpcAppErrors.error(
-              meterRegistry,
-              logger,
-              "GetCompleteLaunchBinding",
-              "PERMISSION_DENIED",
-              ex.getMessage()));
+      responseObserver.onError(
+          Status.PERMISSION_DENIED
+              .withDescription("Exact pending World launch read is not permitted")
+              .asRuntimeException());
+      return;
     } catch (IllegalArgumentException ex) {
       builder.setError(
           GrpcAppErrors.error(
@@ -1162,9 +1172,35 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
           };
       responseObserver.onError(status.asRuntimeException());
       return;
+    } catch (CannotCreateTransactionException
+        | TransactionTimedOutException
+        | DataAccessResourceFailureException
+        | RecoverableDataAccessException
+        | TransientDataAccessException unavailable) {
+      responseObserver.onError(
+          Status.UNAVAILABLE
+              .withDescription("Complete launch binding snapshot is unavailable")
+              .asRuntimeException());
+      return;
+    } catch (org.jooq.exception.DataAccessException storageFailure) {
+      String sqlState = storageFailure.sqlState();
+      Status status;
+      if (sqlState != null && sqlState.startsWith("08")) {
+        status =
+            Status.UNAVAILABLE.withDescription("Complete launch binding snapshot is unavailable");
+      } else {
+        GrpcAppErrors.internal(meterRegistry, logger, "GetCompleteLaunchBinding", storageFailure);
+        status = Status.INTERNAL.withDescription("Complete launch binding read failed");
+      }
+      responseObserver.onError(status.asRuntimeException());
+      return;
     } catch (Exception ex) {
-      builder.setError(
-          GrpcAppErrors.internal(meterRegistry, logger, "GetCompleteLaunchBinding", ex));
+      GrpcAppErrors.internal(meterRegistry, logger, "GetCompleteLaunchBinding", ex);
+      responseObserver.onError(
+          Status.INTERNAL
+              .withDescription("Complete launch binding read failed")
+              .asRuntimeException());
+      return;
     }
     responseObserver.onNext(builder.build());
     responseObserver.onCompleted();

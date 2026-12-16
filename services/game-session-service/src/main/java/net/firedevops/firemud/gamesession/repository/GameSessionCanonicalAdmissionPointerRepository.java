@@ -256,6 +256,13 @@ public class GameSessionCanonicalAdmissionPointerRepository {
       String targetNamespace, UUID originalRequestId) {
     requireReadSelector(targetNamespace, originalRequestId);
     requireCommittedRead();
+    return readImmutableOriginalClosedOrigin(targetNamespace, originalRequestId);
+  }
+
+  // Historical request/event rows are immutable; use the caller's owner transaction unchanged.
+  Optional<CanonicalClosedAdmissionPointerSnapshot> readImmutableOriginalClosedOrigin(
+      String targetNamespace, UUID originalRequestId) {
+    requireReadSelector(targetNamespace, originalRequestId);
     Record outcome = findRequest(targetNamespace, originalRequestId);
     if (outcome == null) {
       return Optional.empty();
@@ -264,7 +271,7 @@ public class GameSessionCanonicalAdmissionPointerRepository {
       CreateCanonicalClosedAdmissionPointerRequest request = requestFromOutcome(outcome);
       CanonicalRealmCatalogSnapshot catalog =
           catalogRepository
-              .readByRequest(targetNamespace, request.catalogCreationRequestId())
+              .readImmutableByRequest(targetNamespace, request.catalogCreationRequestId())
               .orElseThrow(() ->
                   new InvalidCanonicalClosedPointerEvidenceException(
                       "Canonical CLOSED origin lost its exact catalog evidence"));
