@@ -3,10 +3,9 @@
 import os
 import socket
 import time
-from tempfile import NamedTemporaryFile
 from threading import Timer
 
-from kind_installation_hold import private_hold_socket
+from kind_installation_hold import hold_digest_identity, private_hold_socket, publish_hold_digest
 
 
 class TerminalHoldUnavailable(RuntimeError):
@@ -45,7 +44,7 @@ def serve_bound_until_terminal(
 
 def serve_late_pinned_installation(
     path, custody, artifact, *, operation_id, digest, verify_installation, verify_terminal,
-    total_seconds=120, idle_seconds=5,
+    total_seconds=120, idle_seconds=5, after_terminal=None,
 ):
     """Release World only after the independent installer seals the bound listener."""
     _require_bounds(operation_id, digest, total_seconds, idle_seconds)
@@ -63,7 +62,7 @@ def serve_late_pinned_installation(
                 and os.path.samestat(entry, path.lstat())
             ):
                 raise TerminalHoldUnavailable("World installation socket backing changed")
-            if pin_identity is not None and _pin_identity(pin) != pin_identity:
+            if pin_identity is not None and hold_digest_identity(pin) != pin_identity:
                 raise TerminalHoldUnavailable("World installation pin changed")
 
         def verify_current():
@@ -72,7 +71,7 @@ def serve_late_pinned_installation(
             require_bound_listener()
 
         hold = custody.seal(operation_id, artifact, verify_current, installation_digest=digest)
-        pin_identity = _publish_pin(pin, digest)
+        pin_identity = publish_hold_digest(pin, digest)
 
         def read_terminal():
             result = verify_terminal()
@@ -80,26 +79,14 @@ def serve_late_pinned_installation(
                 custody.require_current()
             return result
 
-        return serve_bound_until_terminal(
+        terminal = serve_bound_until_terminal(
             listener, hold, operation_id=operation_id, digest=digest, verify_terminal=read_terminal,
             total_seconds=total_seconds, idle_seconds=idle_seconds,
         )
-
-
-def _publish_pin(path, digest):
-    # World must see the complete record at once, and an existing pin is never replaced.
-    with NamedTemporaryFile(dir=path.parent) as pending:
-        pending.write((digest + "\n").encode("ascii"))
-        pending.flush()
-        os.fchmod(pending.fileno(), 0o400)
-        os.fsync(pending.fileno())
-        os.link(pending.name, path, follow_symlinks=False)
-    return _pin_identity(path)
-
-
-def _pin_identity(path):
-    pin = path.lstat()
-    return pin.st_dev, pin.st_ino, pin.st_uid, pin.st_mode, pin.st_size, pin.st_mtime_ns
+        if after_terminal is not None:
+            # Keep the exact socket backing pinned while the owner exercises player flows.
+            after_terminal(terminal)
+        return terminal
 
 
 def _require_bounds(operation_id, digest, total, idle):

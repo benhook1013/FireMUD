@@ -6,6 +6,7 @@ import socket
 import stat
 from contextlib import contextmanager
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from threading import Lock
 
 MAX_ARTIFACT_BYTES = 4 * 1024 * 1024
@@ -35,6 +36,22 @@ def private_hold_socket(path: Path):
             path.unlink()
 
 
+def publish_hold_digest(path, digest):
+    # World must see the complete record at once, and an existing pin is never replaced.
+    with NamedTemporaryFile(dir=path.parent) as pending:
+        pending.write((digest + "\n").encode("ascii"))
+        pending.flush()
+        os.fchmod(pending.fileno(), 0o400)
+        os.fsync(pending.fileno())
+        os.link(pending.name, path, follow_symlinks=False)
+    return hold_digest_identity(path)
+
+
+def hold_digest_identity(path):
+    pin = path.lstat()
+    return pin.st_dev, pin.st_ino, pin.st_uid, pin.st_mode, pin.st_size, pin.st_mtime_ns
+
+
 class KindInstallationHold:
     """Serve serial handles while the independent run owner retains the seal.
 
@@ -51,6 +68,12 @@ class KindInstallationHold:
         self._require_sealed_current = require_sealed_current
         self._lock = Lock()
         self._uncertain = False
+
+    @property
+    def uncertain(self) -> bool:
+        """Report an issued exchange that ended without confirmed release."""
+        with self._lock:
+            return self._uncertain
 
     def serve(self, connection: socket.socket, *, idle_seconds: float = 120) -> None:
         """Handle one exchange. Interrupted issued scopes quarantine this owner."""

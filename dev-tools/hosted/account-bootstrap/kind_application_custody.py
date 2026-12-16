@@ -7,6 +7,7 @@ background tools or external actors that authority. These helpers do not
 establish host isolation, create a cluster, or authorize an existing one.
 """
 
+import hashlib
 import re
 import socket
 from collections.abc import Callable, Iterable
@@ -15,6 +16,7 @@ from threading import Lock, RLock
 
 from kind_application_owner import KindApplicationOwner, KindApplicationOwnerUnavailable
 from kind_installation_hold import KindInstallationHold
+from kind_login_coordination_hold import CoordinationProtection, PrivateCoordinationSocket
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 
@@ -57,6 +59,7 @@ class FixtureInstallationCustody:
         self._owner: KindApplicationOwner | None = None
         self._digest = installation_digest
         self._verify_current: Callable[[], None] | None = None
+        self._coordination_hold: KindInstallationHold | None = None
 
     def mutate_installation(self, operation: Callable[[], object]) -> object:
         with self._lock:
@@ -95,12 +98,57 @@ class FixtureInstallationCustody:
                 self._phase = "quarantined"
                 raise
 
+    def bind_initial_login_coordination(
+        self,
+        endpoint: PrivateCoordinationSocket,
+        protection: CoordinationProtection,
+        read_redis_owner: Callable[[], CoordinationProtection],
+    ) -> _GuardedHold:
+        """Issue one listener for the configured Redis binding of this sealed installation.
+
+        The installer pins protection from retained installation evidence. Its
+        owner readback must confirm continued control of primary, replica and
+        backing state, excluding every reset, restore and promotion path.
+        All owner mutations still use this custody, including terminal teardown.
+        """
+        with self._scope_lock, self._lock:
+            _require(self._phase == "sealed", "installation is not held")
+            _require(self._coordination_hold is None, "initial LOGIN Coordination hold is already bound")
+            _require(protection.scope.run_id == self._run_id
+                     and protection.installation_digest == self._digest,
+                     "Coordination protection differs from the sealed installation")
+            artifact = protection.artifact()
+
+            def require_protection_current() -> None:
+                try:
+                    endpoint.require_current()
+                    self.require_current()
+                    current = read_redis_owner()
+                    _require(type(current) is CoordinationProtection and current == protection,
+                             "retained Coordination protection changed")
+                    endpoint.require_current()
+                except Exception:
+                    with self._lock:
+                        self._phase = "quarantined"
+                    raise
+
+            require_protection_current()
+            digest = f"sha256:{hashlib.sha256(artifact).hexdigest()}"
+            endpoint.publish_digest(digest)
+            hold = KindInstallationHold(artifact, digest, require_protection_current)
+            self._coordination_hold = hold
+            return _GuardedHold(hold, self._scope_lock)
+
     def cleanup(self, verify_terminal: Callable[[], tuple[str, str, str]],
                 remove_installation: Callable[[], None]) -> None:
         """Use an independently authenticated terminal result, never CLOSE alone."""
         with self._scope_lock, self._lock:
             _require(self._phase in ("sealed", "quarantined") and self._owner is not None,
                      "installation cannot be cleaned")
+            # World can be terminal before an Account dispatch under a Redis lease.
+            # Its receipt cannot prove a disconnected caller finished that work.
+            _require(self._coordination_hold is None or not self._coordination_hold.uncertain,
+                     "installation cannot be cleaned after an uncertain Coordination release")
             operation_id, digest, outcome = verify_terminal()
             try:
                 self._owner.record_terminal(operation_id, digest, outcome)

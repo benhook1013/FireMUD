@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Test the installed custody boundary over a real private Unix socket."""
+
+import hashlib
+import json
+import socket
+import tempfile
+import unittest
+from contextlib import ExitStack
+from dataclasses import replace
+from pathlib import Path
+from threading import Event, Thread
+from uuid import UUID
+
+from kind_application_custody import FixtureCustodyUnavailable, FixtureInstallationCustody
+from kind_coordination_tls import RunScope
+from kind_login_coordination_hold import CoordinationProtection, private_coordination_socket
+
+ARTIFACT = b'{"testWorldInstallation":true}'
+PIN = f"sha256:{hashlib.sha256(ARTIFACT).hexdigest()}"
+SCOPE = RunScope("owned-run", UUID(int=71), UUID(int=72), "owned-redis-binding")
+PROTECTION = CoordinationProtection(SCOPE, PIN, 17)
+
+
+class KindLoginCoordinationHoldTest(unittest.TestCase):
+    def setUp(self):
+        self.contexts = ExitStack()
+        self.addCleanup(self.contexts.close)
+        directory = self.contexts.enter_context(tempfile.TemporaryDirectory())
+        self.path = Path(directory) / "coordination.sock"
+        self.endpoint = self.contexts.enter_context(private_coordination_socket(self.path))
+        self.custody = FixtureInstallationCustody(SCOPE.run_id)
+        self.redis = PROTECTION
+        self.world = True
+        self.redis_reads = 0
+        self.world_reads = 0
+
+    def seal(self):
+        def verify_world():
+            self.world_reads += 1
+            if not self.world:
+                raise FixtureCustodyUnavailable("retained World seal disappeared")
+
+        self.custody.seal("world-operation", ARTIFACT, verify_world, installation_digest=PIN)
+
+    def bind(self, protection=PROTECTION):
+        def read_redis():
+            self.redis_reads += 1
+            return self.redis
+
+        return self.custody.bind_initial_login_coordination(self.endpoint, protection, read_redis)
+
+    def connect(self, hold):
+        def serve():
+            with self.endpoint.listener.accept()[0] as connection:
+                hold.serve(connection, idle_seconds=3)
+
+        server = Thread(target=serve, daemon=True)
+        server.start()
+        self.addCleanup(server.join, 4)
+        client = self.contexts.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+        client.settimeout(3)
+        client.connect(str(self.path))
+        response = self.contexts.enter_context(client.makefile("rb"))
+        return server, client, response
+
+    def acquire(self, client, response):
+        client.sendall(b"ACQUIRE\n")
+        status, length = response.readline().split()
+        self.assertEqual(status, b"OK")
+        data = json.loads(response.read(int(length)))
+        self.assertEqual(data, {
+            "schema": "firemud-kind-initial-login-coordination-hold/v1",
+            "runId": "owned-run",
+            "protectedBindingId": "owned-redis-binding",
+            "familyScope": "session:game:initial-context:v1:",
+            "fence": 17,
+        })
+        self.assertIs(type(data["fence"]), int)
+
+    def test_requires_exact_sealed_world_and_owner_pins(self):
+        with self.assertRaises(FixtureCustodyUnavailable):
+            self.bind()
+        self.seal()
+        for protection in (
+            replace(PROTECTION, scope=replace(SCOPE, run_id="other-run")),
+            replace(PROTECTION, installation_digest="sha256:" + "1" * 64),
+        ):
+            with self.subTest(protection=protection), self.assertRaises(FixtureCustodyUnavailable):
+                self.bind(protection)
+        self.redis = replace(PROTECTION, scope=replace(SCOPE, protected_binding_id="other-binding"))
+        with self.assertRaises(FixtureCustodyUnavailable):
+            self.bind()
+        self.redis = PROTECTION
+        with self.assertRaises(FixtureCustodyUnavailable):
+            self.bind()
+
+    def test_rejects_non_positive_or_inexact_generation(self):
+        for generation in (False, True, 0, -1, 1.0, "1", 2**63):
+            with self.subTest(generation=generation), self.assertRaises(ValueError):
+                replace(PROTECTION, generation=generation)
+
+    def test_wire_refuses_caller_supplied_scope_and_binding(self):
+        self.seal()
+        hold = self.bind()
+        _, client, response = self.connect(hold)
+        client.sendall(b"ACQUIRE different-binding different-family\n")
+        self.assertEqual(response.readline(), b"UNAVAILABLE\n")
+
+    def test_currentness_loss_quarantines_the_issued_scope(self):
+        self.seal()
+        hold = self.bind()
+        server, client, response = self.connect(hold)
+        self.acquire(client, response)
+        self.redis = replace(PROTECTION, generation=18)
+        client.sendall(b"CURRENT\n")
+        self.assertEqual(response.readline(), b"UNAVAILABLE\n")
+        server.join(4)
+        self.assertFalse(server.is_alive())
+        self.redis = PROTECTION
+        _, _, response = self.connect(hold)
+        self.assertEqual(response.readline(), b"UNAVAILABLE\n")
+        with self.assertRaises(FixtureCustodyUnavailable):
+            self.bind()
+
+    def test_world_seal_is_checked_during_release(self):
+        self.seal()
+        hold = self.bind()
+        _, client, response = self.connect(hold)
+        self.acquire(client, response)
+        self.world = False
+        client.sendall(b"CLOSE\n")
+        self.assertEqual(response.readline(), b"UNAVAILABLE\n")
+
+    def test_listener_permissions_are_part_of_the_retained_backing(self):
+        self.seal()
+        hold = self.bind()
+        _, client, response = self.connect(hold)
+        self.acquire(client, response)
+        self.path.chmod(0o660)
+        client.sendall(b"CURRENT\n")
+        self.assertEqual(response.readline(), b"UNAVAILABLE\n")
+
+    def test_close_leaves_scope_sealed_and_rechecks_owner_each_time(self):
+        self.seal()
+        hold = self.bind()
+        for _ in range(2):
+            server, client, response = self.connect(hold)
+            self.acquire(client, response)
+            client.sendall(b"CURRENT\n")
+            self.assertEqual(response.readline(), b"OK\n")
+            client.sendall(b"CLOSE\n")
+            self.assertEqual(response.readline(), b"OK\n")
+            server.join(4)
+            self.assertFalse(server.is_alive())
+        self.assertEqual(self.world_reads, 8)
+        self.assertEqual(self.redis_reads, 7)
+        with self.assertRaises(FixtureCustodyUnavailable):
+            self.bind()
+        with self.assertRaises(FixtureCustodyUnavailable):
+            self.custody.mutate_installation(lambda: self.fail("CLOSE released installation"))
+
+    def test_live_lease_excludes_overlapping_terminal_cleanup_and_restoration(self):
+        self.seal()
+        hold = self.bind()
+        _, client, response = self.connect(hold)
+        self.acquire(client, response)
+        attempted = Event()
+        authenticated = Event()
+        restored = Event()
+
+        def verify_terminal():
+            authenticated.set()
+            return "world-operation", PIN, "committed"
+
+        def cleanup():
+            attempted.set()
+            self.custody.cleanup(verify_terminal, restored.set)
+
+        worker = Thread(target=cleanup, daemon=True)
+        self.addCleanup(worker.join, 4)
+        worker.start()
+        self.assertTrue(attempted.wait(1))
+        self.assertFalse(authenticated.wait(0.1))
+        self.assertFalse(restored.is_set())
+        with self.assertRaises(FixtureCustodyUnavailable):
+            self.custody.mutate_installation(lambda: self.fail("restored during lease"))
+        client.sendall(b"CURRENT\n")
+        self.assertEqual(response.readline(), b"OK\n")
+        self.assertFalse(restored.is_set())
+        client.sendall(b"CLOSE\n")
+        self.assertEqual(response.readline(), b"OK\n")
+        self.assertTrue(restored.wait(1))
+        self.assertTrue(authenticated.is_set())
+
+    def test_uncertain_disconnect_cannot_authorize_cleanup_with_world_terminal_evidence(self):
+        self.seal()
+        hold = self.bind()
+        server, client, response = self.connect(hold)
+        self.acquire(client, response)
+        client.shutdown(socket.SHUT_RDWR)
+        server.join(4)
+        self.assertFalse(server.is_alive())
+
+        def verify_terminal():
+            return "world-operation", PIN, "committed"
+
+        with self.assertRaisesRegex(FixtureCustodyUnavailable, "uncertain Coordination release"):
+            self.custody.cleanup(verify_terminal, lambda: self.fail("removed after uncertain release"))
+        _, _, response = self.connect(hold)
+        self.assertEqual(response.readline(), b"UNAVAILABLE\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

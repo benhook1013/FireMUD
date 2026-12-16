@@ -1,12 +1,19 @@
 import socket
 import unittest
 from contextlib import nullcontext
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from kind_application_custody import FixtureInstallationCustody
 from kind_installation_hold import private_hold_socket
-from kind_serial_hold import TerminalHoldUnavailable, _serve_serial, serve_bound_until_terminal
+from kind_serial_hold import (
+    TerminalHoldUnavailable,
+    _serve_serial,
+    serve_bound_until_terminal,
+    serve_late_pinned_installation,
+)
 
 
 class Listener:
@@ -90,6 +97,33 @@ class SerialHoldTest(unittest.TestCase):
             self.assertRaises(TerminalHoldUnavailable),
         ):
             _serve_serial(Listener(), Hold(), "op", "digest", lambda: None, 3, 1)
+
+    def test_preserves_the_verified_world_socket_through_the_post_open_continuation(self):
+        artifact = b"exact installed fixture bytes"
+        digest = "sha256:" + sha256(artifact).hexdigest()
+        exact = ("op", digest, "committed")
+        custody = FixtureInstallationCustody("run")
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "installation.sock"
+            seen = []
+
+            def verify_installation(observed, socket_path):
+                self.assertEqual(observed, artifact)
+                self.assertEqual(socket_path, path)
+                seen.append(path.lstat().st_ino)
+
+            def continue_after_open(outcome):
+                self.assertEqual(outcome, exact)
+                custody.require_current()
+                self.assertEqual(path.lstat().st_ino, seen[0])
+
+            self.assertEqual(serve_late_pinned_installation(
+                path, custody, artifact, operation_id="op", digest=digest,
+                verify_installation=verify_installation, verify_terminal=lambda: exact,
+                after_terminal=continue_after_open,
+            ), exact)
+            self.assertGreaterEqual(len(seen), 3)
+            self.assertFalse(path.exists())
 
 
 if __name__ == "__main__":

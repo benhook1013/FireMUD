@@ -2,6 +2,7 @@
 
 import re
 import subprocess
+from base64 import b64encode
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
@@ -11,7 +12,6 @@ from uuid import UUID
 
 REDIS_IMAGE = "redis:8.12.0@sha256:56a1737794e36c3ebe8a4544a8ab421af3ab1a6488fb2238aec228c404933fed"
 REDIS_ROOT = Path("/etc/firemud/coordination-redis")
-TRUSTSTORE = Path("/etc/firemud/coordination-trust/redis-ca.p12")
 PRIMARY_HOST = "redis-coord"
 REPLICA_HOST = "redis-coord-replica"
 REDIS_PORT = 6379
@@ -77,7 +77,6 @@ class CoordinationTransport:
     ca_sha256: str
     server_cert_sha256: str
     replica_cert_sha256: str
-    truststore: Path
     # ACL hashes, Redis server key, and client URIs are private installer inputs.
     redis_files: dict[str, bytes] = field(repr=False)
     replica_files: dict[str, bytes] = field(repr=False)
@@ -221,6 +220,8 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
             f"{prefix}REQUIRED_LOCAL_AOF_COUNT": "1",
             f"{prefix}REQUIRED_REPLICA_AOF_COUNT": "1",
             f"{prefix}ACKNOWLEDGEMENT_TIMEOUT_MILLIS": str(acknowledgement_timeout_ms),
+            f"{prefix}INSTALLED_CA_PEM_BASE64": b64encode(files["ca.crt"]).decode("ascii"),
+            f"{prefix}INSTALLED_CA_SHA256": pins.sha256_by_name["ca.crt"],
         }
     env["game-session-service"].update({
         f"{GAME_SESSION_PREFIX}PROTECTED_BINDING_ID": scope.protected_binding_id,
@@ -247,10 +248,8 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
         "ca.crt": files["ca.crt"], "tls.crt": files["replica.crt"], "tls.key": files["replica.key"],
         "redis.conf": replica_config, "users.acl": b"user default reset off\n",
     }
-    # Lettuce verifies the peer via JSSE. Each Pod must mount a JVM truststore at TRUSTSTORE
-    # containing this CA and select it with javax.net.ssl.trustStore and its type/password.
     return CoordinationTransport(
         REDIS_IMAGE, ("redis-server", str(REDIS_ROOT / "redis.conf")), pins.sha256_by_name["ca.crt"],
-        pins.sha256_by_name["tls.crt"], pins.sha256_by_name["replica.crt"], TRUSTSTORE,
+        pins.sha256_by_name["tls.crt"], pins.sha256_by_name["replica.crt"],
         primary_files, replica_files, env,
     )

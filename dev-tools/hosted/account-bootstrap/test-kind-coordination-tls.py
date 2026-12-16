@@ -2,6 +2,7 @@
 
 import subprocess
 import unittest
+from base64 import b64decode
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -131,6 +132,10 @@ class CoordinationTransportTest(unittest.TestCase):
         self.assertEqual("1", game_session[GAME_SESSION_PREFIX + "REQUIRED_REPLICA_AOF_COUNT"])
         self.assertEqual(SCOPE.protected_binding_id, game_session[GAME_SESSION_PREFIX + "PROTECTED_BINDING_ID"])
         self.assertEqual(sha256(transport.redis_files["ca.crt"]).hexdigest(), transport.ca_sha256)
+        for service, prefix in (("account-service", ACCOUNT_PREFIX), ("game-session-service", GAME_SESSION_PREFIX)):
+            client = transport.client_env[service]
+            self.assertEqual(transport.redis_files["ca.crt"], b64decode(client[prefix + "INSTALLED_CA_PEM_BASE64"]))
+            self.assertEqual(transport.ca_sha256, client[prefix + "INSTALLED_CA_SHA256"])
         self.assertNotIn("fixture%40account", repr(transport))
         self.assertNotIn("PRIVATE KEY", repr(transport))
 
