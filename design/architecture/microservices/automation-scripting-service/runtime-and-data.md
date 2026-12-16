@@ -55,6 +55,14 @@ The additive V1004 storage consists of explicit classification and known non-SQL
 
 Capture uses an independent owner transaction and complete retained readback in a separate read-only repeatable-read transaction. SQL guards bind the complete request/evidence frames to the latest exact sealed epoch; Java additionally compares every retained identity, byte array, and digest. Exact concurrent retries converge on one immutable snapshot. UPDATE, DELETE, and TRUNCATE of catalog declarations, epochs, or snapshots refuse; a later explicit owner revision cannot overwrite the old evidence, and an invalidated old request cannot be silently resampled. Catalog rows have no automatic expiry. These catalog retention guards neither replace existing runtime cleanup/hold rules nor grant new cleanup, clone, reset, resume, or deployment authority.
 
+### Fixed Demo owner-held NPC census
+
+The fixed Demo can qualify NPC family non-applicability only on exclusive fresh Automation backing with an authenticated installation binding. The binding records fresh provenance without imported rows, the installed release, World image and fixed preset, backing identity, schema, database identity, Automation catalog epoch and digest, tenant, namespace, scope, game instance and exclusion generation. The running workload, administrator RPC, seed and replay execution identities use restricted database roles. Schema, migration and recovery remain separate owner authority. The caller must prove the workload identities and hold the installation and role configuration against changes.
+
+The standalone [writer interlock](../../../../services/automation-scripting-service/src/main/java/net/firedevops/firemud/automationscripting/runtimecatalog/AutomationDemoNpcWriterInterlock.java) checks the actual backing and role privileges, regenerates the exact installed catalog, locks all three NPC family tables against writes, and counts every family and formation parent reference. Any retained row, extra login, writable path, changed owner binding or inconsistent catalog refuses. The owner rechecks the installed binding immediately before invoking its synchronous consumer while the database locks are held. A census captured through this source cannot authorize a later OPEN on its own.
+
+Gameplay's future integration must hold the exact installation and exclusion generation through the eligible OPEN transaction. Keep migration and recovery identity out of runtime, seed and replay, and explicitly invalidate the held source before changing roles or backing or beginning cleanup. Unwind only the newly approved isolated backing after stopping its workload and preserving required evidence. Existing retained Automation storage remains in its prior custody.
+
 ### Explicit family consequences
 
 | Installed family or component | Source disposition and owner consequence |

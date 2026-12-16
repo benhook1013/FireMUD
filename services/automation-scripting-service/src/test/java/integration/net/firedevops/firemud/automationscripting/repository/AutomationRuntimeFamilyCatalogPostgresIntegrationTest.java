@@ -13,6 +13,8 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import net.firedevops.firemud.automationscripting.runtimecatalog.AutomationDemoNpcWriterInterlock;
+import net.firedevops.firemud.automationscripting.runtimecatalog.AutomationDemoNpcWriterInterlock.Binding;
 import net.firedevops.firemud.automationscripting.runtimecatalog.AutomationRuntimeFamilyCatalogReadGrpcService;
 import net.firedevops.firemud.automationscripting.runtimecatalog.AutomationRuntimeFamilyCatalogRepository;
 import net.firedevops.firemud.automationscripting.sourceintake.AutomationEmptySelectedSourceIntakeRepository;
@@ -504,6 +506,119 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
 
   private static Request request() {
     return new Request(UUID.randomUUID(), "test");
+  }
+
+  @Test
+  void fixedDemoInterlockRequiresRestrictedRolesAndAnExactEmptyHeldCensus() throws Exception {
+    // Every database permission mutation in this case is confined to the disposable fixture.
+    try (Fixture f = fixture(null)) {
+      String role = "demo_workload_" + UUID.randomUUID().toString().replace("-", "");
+      var workload = DSL.name(role);
+      var schema = DSL.name(f.schema);
+      var memory = DSL.name(f.schema, "npc_memory");
+      var formations = DSL.name(f.schema, "npc_formations");
+      var members = DSL.name(f.schema, "npc_formation_member");
+      f.dsl.execute("CREATE ROLE {0} LOGIN PASSWORD 'fixture-only'", workload);
+      try {
+        f.dsl.execute("GRANT USAGE ON SCHEMA {0} TO {1}", schema, workload);
+        f.dsl.execute(
+            "GRANT SELECT ON {0}, {1}, {2} TO {3}", memory, formations, members, workload);
+        var catalog = f.owner().read(request()).catalog();
+        long databaseOid =
+            f.dsl
+                .fetchSingle(
+                    "SELECT oid::bigint FROM pg_catalog.pg_database WHERE datname=current_database()")
+                .get(0, Long.class);
+        var binding =
+            new Binding(
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                "ISOLATED",
+                "sha256:" + "1".repeat(64),
+                "sha256:" + "2".repeat(64),
+                "firemud-demo-topology-v1",
+                "sha256:" + "3".repeat(64),
+                "sha256:" + "4".repeat(64),
+                1L,
+                true,
+                postgres.getDatabaseName(),
+                databaseOid,
+                f.schema,
+                postgres.getUsername(),
+                List.of(role),
+                catalog.catalogEpoch(),
+                catalog.digest());
+        var reader = new AutomationDemoNpcWriterInterlock(f.dsl, f.manager);
+        var observed = new java.util.concurrent.atomic.AtomicInteger();
+        reader.withHeldCensus(
+            binding,
+            () -> binding,
+            census -> {
+              observed.incrementAndGet();
+              assertThat(census.binding()).isEqualTo(binding);
+              assertThat(census.memoryRows()).isZero();
+              assertThat(census.formationRows()).isZero();
+              assertThat(census.memberRows()).isZero();
+              assertThat(census.memberParentReferences()).isZero();
+              assertThat(
+                      f.dsl
+                          .fetchSingle(
+                              """
+                              SELECT count(*) FROM pg_catalog.pg_locks l
+                              JOIN pg_catalog.pg_class c ON c.oid=l.relation
+                              JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+                              WHERE l.pid=pg_backend_pid() AND l.granted AND l.mode='ShareLock'
+                                AND n.nspname=? AND c.relname IN ('npc_memory','npc_formations','npc_formation_member')
+                              """,
+                              f.schema)
+                          .get(0, Long.class))
+                  .isEqualTo(3L);
+            });
+        var switched = new java.util.concurrent.atomic.AtomicInteger();
+        assertThatThrownBy(() ->
+                reader.withHeldCensus(
+                    binding,
+                    () -> switched.getAndIncrement() == 0 ? binding : null,
+                    ignored -> observed.incrementAndGet()))
+            .hasMessageContaining("installation binding changed");
+
+        var workloadSource =
+            new DriverManagerDataSource(postgres.getJdbcUrl(), role, "fixture-only");
+        DSLContext workloadDsl = DSL.using(workloadSource, SQLDialect.POSTGRES);
+        assertThat(workloadDsl.fetchSingle("SELECT count(*) FROM {0}", memory).get(0, Long.class))
+            .isZero();
+        assertThatThrownBy(() ->
+                workloadDsl.execute(
+                    "INSERT INTO {0}(id,npc_id,key,tenant_id) VALUES (1,7,'fixture',1)", memory))
+            .isInstanceOf(org.jooq.exception.DataAccessException.class)
+            .hasMessageContaining("permission denied");
+
+        f.dsl.execute("GRANT INSERT ON {0} TO {1}", formations, workload);
+        assertThatThrownBy(() ->
+                reader.withHeldCensus(
+                    binding, () -> binding, ignored -> observed.incrementAndGet()))
+            .hasMessageContaining("workload role is not restricted");
+        f.dsl.execute("REVOKE INSERT ON {0} FROM {1}", formations, workload);
+
+        f.dsl.execute(
+            "INSERT INTO {0}(id,tenant_id,name,leader_npc_id,formation_type)"
+                + " VALUES (1,1,'fixture',7,'LINE')",
+            formations);
+        f.dsl.execute("INSERT INTO {0}(id,formation_id,npc_id) VALUES (1,1,8)", members);
+        assertThatThrownBy(() ->
+                reader.withHeldCensus(
+                    binding, () -> binding, ignored -> observed.incrementAndGet()))
+            .hasMessageContaining("Retained NPC state");
+        assertThat(f.count(f.schema + ".npc_formations")).isEqualTo(1);
+        assertThat(f.count(f.schema + ".npc_formation_member")).isEqualTo(1);
+        assertThat(observed.get()).isOne();
+      } finally {
+        f.dsl.execute("DROP OWNED BY {0}", workload);
+        f.dsl.execute("DROP ROLE {0}", workload);
+      }
+    }
   }
 
   private static Fixture fixture(String target) {
