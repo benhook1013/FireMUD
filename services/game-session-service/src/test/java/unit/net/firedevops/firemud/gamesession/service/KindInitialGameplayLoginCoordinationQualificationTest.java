@@ -40,11 +40,11 @@ class KindInitialGameplayLoginCoordinationQualificationTest {
         var executor = Executors.newSingleThreadExecutor()) {
       var transcript =
           executor.submit(() -> {
-            try (var peer = server.accept()) {
-              var input =
-                  new BufferedReader(
-                      new InputStreamReader(Channels.newInputStream(peer), US_ASCII));
-              var output = Channels.newOutputStream(peer);
+            try (var peer = server.accept();
+                var input =
+                    new BufferedReader(
+                        new InputStreamReader(Channels.newInputStream(peer), US_ASCII));
+                var output = Channels.newOutputStream(peer)) {
               assertThat(input.readLine()).isEqualTo("ACQUIRE");
               publish(output, OWNER_JSON);
               assertThat(input.readLine()).isEqualTo("CURRENT");
@@ -79,11 +79,11 @@ class KindInitialGameplayLoginCoordinationQualificationTest {
         var executor = Executors.newSingleThreadExecutor()) {
       var transcript =
           executor.submit(() -> {
-            try (var peer = server.accept()) {
-              var input =
-                  new BufferedReader(
-                      new InputStreamReader(Channels.newInputStream(peer), US_ASCII));
-              var output = Channels.newOutputStream(peer);
+            try (var peer = server.accept();
+                var input =
+                    new BufferedReader(
+                        new InputStreamReader(Channels.newInputStream(peer), US_ASCII));
+                var output = Channels.newOutputStream(peer)) {
               assertThat(input.readLine()).isEqualTo("ACQUIRE");
               publish(output, other);
               assertThat(input.readLine()).isEqualTo("CLOSE");
@@ -102,11 +102,11 @@ class KindInitialGameplayLoginCoordinationQualificationTest {
         var executor = Executors.newSingleThreadExecutor()) {
       var transcript =
           executor.submit(() -> {
-            try (var peer = server.accept()) {
-              var input =
-                  new BufferedReader(
-                      new InputStreamReader(Channels.newInputStream(peer), US_ASCII));
-              var output = Channels.newOutputStream(peer);
+            try (var peer = server.accept();
+                var input =
+                    new BufferedReader(
+                        new InputStreamReader(Channels.newInputStream(peer), US_ASCII));
+                var output = Channels.newOutputStream(peer)) {
               assertThat(input.readLine()).isEqualTo("ACQUIRE");
               publish(output, OWNER_JSON);
               assertThat(input.readLine()).isEqualTo("CURRENT");
