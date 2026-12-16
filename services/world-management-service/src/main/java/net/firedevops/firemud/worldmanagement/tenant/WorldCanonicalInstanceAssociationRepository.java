@@ -1116,6 +1116,14 @@ public final class WorldCanonicalInstanceAssociationRepository {
       throw new FixtureActivationPreconditionException(
           "Fixture activation replay requires the retained preparation or activation epoch");
     }
+    var fixture = association.runOwnedFixture();
+    var plan =
+        RunOwnedWorldFixedPresetResources.plan(
+            association, fixture.sourceIntakeReceipt(), association.versionIdentity());
+    if (!RunOwnedWorldFixedPresetResources.hasExactActivePreparationReplay(
+        dsl, plan, association.worldInstanceId(), fixture.worldPrivateKeys().gameInstanceId())) {
+      throw new IllegalStateException("Retained fixture activation is no longer ACTIVE");
+    }
   }
 
   /** The verified fixture's lifecycle preconditions do not match this activation attempt. */
