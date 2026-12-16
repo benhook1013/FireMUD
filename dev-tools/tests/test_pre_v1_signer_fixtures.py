@@ -501,6 +501,91 @@ class SignerPreflightTest(unittest.TestCase):
             ),
         ])
 
+    def test_fresh_redis_owner_probe_requires_exact_claim_and_native_readback(self):
+        for failure in (
+            "", "disabled", "wrong-root", "retained-project", "missing-info",
+            "malformed-info", "duplicate-info", "wrong-sha", "missing-eval", "changed-process",
+        ):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as owned:
+                fixture_root = Path(owned) / "key.grpc-mtls.pre-v1-signer"
+                probe = fixture_root / "redis-owner-process"
+                probe.mkdir(parents=True, mode=0o755)
+                result = subprocess.run(
+                    ["bash", "-eu", "-c", r"""
+                        source "$1"
+                        FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED="$2"
+                        FIREMUD_SMOKE_PROJECT_KEY=key
+                        FIREMUD_SMOKE_EXPECTED_PROJECT=firemud-smoke-test
+                        FIREMUD_SMOKE_RUN_ID=test
+                        FIREMUD_PRE_V1_SIGNER_FIXTURES="$3"
+                        failure="$4"
+                        FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED=true
+                        [[ "$failure" != disabled ]] || FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED=false
+                        [[ "$failure" != wrong-root ]] || FIREMUD_PRE_V1_SIGNER_FIXTURES="$3-other"
+                        stub_container="$(printf '%064d' 1)"
+                        stub_native="$(printf '%040d' 2)"
+                        _firemud_smoke_require_claim() { return 0; }
+                        _firemud_smoke_validate_down_arguments() { [[ "$*" == '-f owned.yml' ]]; }
+                        _firemud_smoke_resource_status() {
+                          [[ "$1" == firemud-smoke-test ]] || return 2
+                          [[ "$failure" == retained-project ]]
+                        }
+                        docker() {
+                          printf '%s\n' "${1-}" >>"$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/docker.log"
+                          case "$*" in
+                            "compose --project-name firemud-smoke-test -f owned.yml up -d --wait --wait-timeout 90 redis-coord")
+                              : ;;
+                            "compose --project-name firemud-smoke-test -f owned.yml ps --quiet redis-coord")
+                              printf '%s\n' "$stub_container" ;;
+                            "inspect --format {{.State.Running}} {{.State.StartedAt}} $stub_container")
+                              if [[ "$failure" == changed-process && -f "$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/eval" ]]; then
+                                printf 'true replacement\n'
+                              else
+                                printf 'true original\n'
+                              fi ;;
+                            "exec $stub_container redis-cli -h 127.0.0.1 --raw INFO server")
+                              case "$failure" in
+                                missing-info) printf '# Server\r\n' ;;
+                                malformed-info) printf 'run_id:invalid\r\n' ;;
+                                duplicate-info) printf 'run_id:%s\r\nrun_id:\r\n' "$stub_native" ;;
+                                *) printf '# Server\r\nrun_id:%s\r\n' "$stub_native" ;;
+                              esac ;;
+                            "exec -i $stub_container redis-cli -h 127.0.0.1 --raw -x SCRIPT LOAD")
+                              local digest
+                              digest="$(sha1sum)"
+                              printf '%s\n' "${digest%% *}" >"$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/sha"
+                              [[ "$failure" != wrong-sha ]] && printf '%s\n' "${digest%% *}" || printf 'bad sha\n' ;;
+                            "exec -i $stub_container sh -ec "*)
+                              [[ "$6" == *'--user gamesession_coord_app --raw EVALSHA "$1" 0'* ]] || return 98
+                              [[ "$8" == "$(cat "$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/sha")" ]] || return 98
+                              read -r fixture_password
+                              [[ -n "$fixture_password" ]] || return 98
+                              : >"$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/eval"
+                              [[ "$failure" == missing-eval ]] || printf '%s\n' "$stub_native" ;;
+                            *) echo "unexpected Docker invocation" >&2; return 98 ;;
+                          esac
+                        }
+                        issue_fresh_pre_v1_redis_owner_probe -f owned.yml
+                    """, "fixture", str(SMOKE / "pre-v1-signer-fixtures.sh"), owned, str(fixture_root), failure],
+                    check=False, capture_output=True, text=True,
+                )
+                receipt = probe / "process-probe.json"
+                if failure:
+                    self.assertEqual(result.returncode, 0 if failure == "disabled" else 1, result.stderr)
+                    self.assertFalse(receipt.exists())
+                    if failure in {"disabled", "wrong-root", "retained-project"}:
+                        self.assertFalse((Path(owned) / "docker.log").exists())
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(receipt.stat().st_mode & 0o777, 0o444)
+                    self.assertEqual(json.loads(receipt.read_text()), {
+                        "schema": "firemud.redis-owner-process-probe/v1",
+                        "runId": "test",
+                        "redisRunId": f"{2:040}",
+                        "scriptSha1": (Path(owned) / "sha").read_text().strip(),
+                    })
+                    self.assertTrue((Path(owned) / "eval").exists())
+
     def test_shell_requires_serving_ca_before_reusing_existing_fixtures(self):
         with tempfile.TemporaryDirectory() as owned:
             cert_root = Path(owned) / "test.grpc-mtls"

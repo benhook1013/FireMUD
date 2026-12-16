@@ -297,7 +297,9 @@ compose_up_with_retry() {
       startup_files=(--project-directory "$DOCKER_DIR" -f "$COMPOSE_CONFIG_FILE")
     fi
     COMPOSE_START_ATTEMPTED=true
-    if docker compose "${startup_files[@]}" "${COMPOSE_UP_ARGS[@]}"; then
+    if { [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]] ||
+         issue_fresh_pre_v1_redis_owner_probe "${startup_files[@]}"; } &&
+       docker compose "${startup_files[@]}" "${COMPOSE_UP_ARGS[@]}"; then
       return 0
     fi
     if (( attempt >= max_attempts )); then

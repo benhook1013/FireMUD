@@ -153,6 +153,7 @@ else
     docker compose "${COMPOSE_FILES[@]}" build "${remaining_services[@]}"
   fi
 fi
+issue_fresh_pre_v1_redis_owner_probe "${COMPOSE_FILES[@]}"
 docker compose "${COMPOSE_FILES[@]}" up -d --remove-orphans
 
 if [[ "$FIREMUD_SMOKE_ADMISSION_QUALIFICATION" == "baseline" ]]; then
@@ -163,6 +164,7 @@ if [[ "$FIREMUD_SMOKE_ADMISSION_QUALIFICATION" == "baseline" ]]; then
     FIREMUD_SMOKE_LOCK_PROJECT_KEY="$FIREMUD_SMOKE_LOCK_PROJECT_KEY" bash "$WS_SMOKE_SCRIPT"
   if [[ -n "${FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256:-}" ]]; then
     reset_run_owned_fixture_for_next_transport "${COMPOSE_FILES[@]}"
+    issue_fresh_pre_v1_redis_owner_probe "${COMPOSE_FILES[@]}"
     docker compose "${COMPOSE_FILES[@]}" up -d --remove-orphans
     bash "$HEALTH_SCRIPT" "${COMPOSE_FILES[@]}"
   fi

@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.config;
 
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisClient;
+import java.nio.file.Path;
 import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import net.firedevops.firemud.gamesession.data.PreV1CanonicalPlayBootstrapDriver;
 import net.firedevops.firemud.gamesession.repository.PreV1CanonicalPlayManualFactory;
@@ -27,6 +28,9 @@ import org.springframework.core.env.Environment;
 public class PreV1CanonicalPlayConfiguration {
   static final String PROPERTY = "firemud.game-session.canonical-play.pre-v1.enabled";
 
+  private static final String REDIS_OWNER_PROCESS_PROBE_FILE =
+      "firemud.game-session.canonical-play.pre-v1.redis-owner-process-probe-file";
+
   @Bean(destroyMethod = "shutdown")
   RedisClient preV1CanonicalPlayCoordinationRedis(
       Environment environment,
@@ -49,9 +53,17 @@ public class PreV1CanonicalPlayConfiguration {
       Environment environment,
       DSLContext dsl,
       @Qualifier("preV1CanonicalPlayCoordinationRedis") RedisClient coordination,
-      @Value("${firemud.grpc.workload-namespace:}") String workloadNamespace) {
+      @Value("${firemud.grpc.workload-namespace:}") String workloadNamespace,
+      @Value("${FIREMUD_SMOKE_RUN_ID:}") String fixtureRunId) {
+    PreV1GateWaivers waivers = requireWaivers(environment);
+    String probeFile = environment.getProperty(REDIS_OWNER_PROCESS_PROBE_FILE);
     return PreV1CanonicalPlayManualFactory.create(
-        requireWaivers(environment), dsl, coordination, workloadNamespace);
+        waivers,
+        dsl,
+        coordination,
+        workloadNamespace,
+        probeFile == null ? null : Path.of(probeFile),
+        fixtureRunId);
   }
 
   @Bean

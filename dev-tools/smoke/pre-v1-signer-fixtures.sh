@@ -79,12 +79,114 @@ _export_pre_v1_signer_fixtures() {
   FIREMUD_PRE_V1_CONFIG_MAP_UID="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["configMapUid"])' "$out/identity.json")" || return 1
   export FIREMUD_PRE_V1_SIGNER_FIXTURES FIREMUD_PRE_V1_NAMESPACE_UID FIREMUD_PRE_V1_CLUSTER_UID \
     FIREMUD_PRE_V1_CONFIG_MAP_UID
+  local probe_dir="$out/redis-owner-process"
+  if [[ ! -e "$probe_dir" && ! -L "$probe_dir" ]]; then
+    mkdir -m 755 -- "$probe_dir" || return 1
+  fi
+  if [[ -L "$probe_dir" || ! -d "$probe_dir" || ! -O "$probe_dir" ||
+        "$(stat -c '%a' -- "$probe_dir")" != 755 ]]; then
+    echo "The claimed Redis owner probe directory is invalid." >&2
+    return 1
+  fi
   _configure_pre_v1_fixture_issuer_selector || return 1
   unset FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256
   if [[ "${FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED:-false}" == true \
       && "${FIREMUD_SMOKE_ADMISSION_QUALIFICATION:-baseline}" == baseline ]]; then
     prepare_run_owned_websocket_client "$cert_root" || return 1
   fi
+}
+
+# Issue a zero-key observation only after the wrappers dispose the entire fixture.
+# A Redis restart with retained PostgreSQL is not a fresh observation boundary.
+issue_fresh_pre_v1_redis_owner_probe() (
+  [[ "${FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED:-false}" == true ]] || return 0
+  _firemud_smoke_require_claim || return 1
+  _firemud_smoke_validate_down_arguments "$@" || return 1
+  local expected="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls.pre-v1-signer"
+  local directory="$expected/redis-owner-process" status=0
+  local -a compose=(docker compose --project-name "$FIREMUD_SMOKE_EXPECTED_PROJECT" "$@")
+  if [[ "${FIREMUD_PRE_V1_SIGNER_FIXTURES:-}" != "$expected" || -L "$expected" ||
+        ! -O "$expected" || -L "$directory" || ! -d "$directory" || ! -O "$directory" ||
+        "$(stat -c '%a' -- "$directory")" != 755 ||
+        ! "$FIREMUD_SMOKE_RUN_ID" =~ ^[a-z0-9][a-z0-9-]{0,127}$ ]]; then
+    echo "Redis owner probe fixtures do not match the claimed run." >&2
+    return 1
+  fi
+  _firemud_smoke_resource_status "$FIREMUD_SMOKE_EXPECTED_PROJECT" || status=$?
+  if ((status != 1)); then
+    echo "Redis owner probe installation requires an empty claimed Compose project." >&2
+    return 1
+  fi
+
+  local receipt="$directory/process-probe.json" temporary container started current
+  local native_id nonce script sha readback
+  if [[ -e "$receipt" || -L "$receipt" ]]; then
+    if [[ -L "$receipt" || ! -f "$receipt" || ! -O "$receipt" ]]; then
+      echo "The prior Redis owner probe receipt is invalid." >&2
+      return 1
+    fi
+    unlink -- "$receipt" || return 1
+  fi
+  "${compose[@]}" up -d --wait --wait-timeout 90 redis-coord || return 1
+  container="$("${compose[@]}" ps --quiet redis-coord)" || return 1
+  [[ "$container" =~ ^[a-f0-9]{64}$ ]] || return 1
+  started="$(docker inspect --format '{{.State.Running}} {{.State.StartedAt}}' "$container")" || return 1
+  [[ "$started" == true\ * ]] || return 1
+  native_id="$(_read_pre_v1_native_redis_run_id "$container")" || return 1
+
+  nonce="$(openssl rand -hex 48)" || return 1
+  [[ "$nonce" =~ ^[a-f0-9]{96}$ ]] || return 1
+  printf -v script "return '%s' -- firemud-compose-owner-probe %s\n" "$native_id" "$nonce"
+  sha="$(printf '%s' "$script" | sha1sum)" || return 1
+  sha="${sha%% *}"
+  readback="$(printf '%s' "$script" |
+    docker exec -i "$container" redis-cli -h 127.0.0.1 --raw -x SCRIPT LOAD)" || return 1
+  if [[ ! "$sha" =~ ^[a-f0-9]{40}$ || "$readback" != "$sha" ]]; then
+    echo "Redis owner probe script digest readback did not match." >&2
+    return 1
+  fi
+
+  current="$(_read_pre_v1_native_redis_run_id "$container")" || return 1
+  if [[ "$current" != "$native_id" ]]; then
+    echo "Coordination Redis changed while loading the owner probe." >&2
+    return 1
+  fi
+
+  # Use the existing synthetic Game Session ACL user for exact execution readback.
+  # Pass its fixture password on stdin so Redis CLI and Docker argv omit it.
+  readback="$(printf '%s\n' pre-v1-game-session-coordination |
+    docker exec -i "$container" sh -ec '
+      IFS= read -r REDISCLI_AUTH
+      export REDISCLI_AUTH
+      exec redis-cli -h 127.0.0.1 --user gamesession_coord_app --raw EVALSHA "$1" 0
+    ' sh "$sha")" || return 1
+  current="$(_read_pre_v1_native_redis_run_id "$container")" || return 1
+  if [[ "$readback" != "$native_id" || "$current" != "$native_id" ||
+        "$(docker inspect --format '{{.State.Running}} {{.State.StartedAt}}' "$container")" != "$started" ||
+        "$("${compose[@]}" ps --quiet redis-coord)" != "$container" ]]; then
+    echo "Redis owner probe did not read back from the same Coordination process." >&2
+    return 1
+  fi
+
+  temporary="$(mktemp "$directory/.process-probe.XXXXXX")" || return 1
+  trap 'rm -f -- "$temporary"' EXIT
+  printf '{"schema":"firemud.redis-owner-process-probe/v1","runId":"%s","redisRunId":"%s","scriptSha1":"%s"}\n' \
+    "$FIREMUD_SMOKE_RUN_ID" "$native_id" "$sha" >"$temporary" &&
+    chmod 444 -- "$temporary" && ln -T -- "$temporary" "$receipt"
+)
+
+_read_pre_v1_native_redis_run_id() {
+  local raw run_id
+  raw="$(docker exec "$1" redis-cli -h 127.0.0.1 --raw INFO server)" || return 1
+  run_id="$(printf '%s\n' "$raw" | awk '
+    /^run_id:/ { sub(/\r$/, ""); value = substr($0, 8); count++ }
+    END { if (count == 1) print value }
+  ')"
+  if [[ ! "$run_id" =~ ^[a-f0-9]{40}$ ]]; then
+    echo "Coordination Redis native run_id readback was unavailable or malformed." >&2
+    return 1
+  fi
+  printf '%s\n' "$run_id"
 }
 
 _configure_pre_v1_fixture_issuer_selector() {

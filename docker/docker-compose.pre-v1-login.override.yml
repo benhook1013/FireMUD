@@ -57,7 +57,8 @@ services:
       - reset
       - "on"
       - ">pre-v1-game-session-coordination"
-      - resetchannels
+      # reset already clears the root channel rules when the exact PLAY selector is supplied.
+      - "${FIREMUD_PRE_V1_FIXTURE_ISSUER_SELECTOR:-resetchannels}"
       - "~session:game:initial-context:v1:*"
       - "+hello"
       - "+ping"
@@ -71,8 +72,6 @@ services:
       - "+pttl"
       - "+type"
       - "+waitaof"
-      # The claimed PLAY fixture adds one issuer partition through a separate selector.
-      - "${FIREMUD_PRE_V1_FIXTURE_ISSUER_SELECTOR:-resetchannels}"
 
   # Account LOGIN requires one replica AOF acknowledgement (WAITAOF), so Compose runs a replica.
   redis-coord-replica:
@@ -243,6 +242,7 @@ services:
       FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256: "${FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256:-}"
       FIREMUD_GAME_SESSION_AUTHENTICATED_GAMEPLAY_ENABLED: "true"
       FIREMUD_GAME_SESSION_CANONICAL_PLAY_PRE_V1_ENABLED: ${FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED:-false}
+      FIREMUD_GAME_SESSION_CANONICAL_PLAY_PRE_V1_REDIS_OWNER_PROCESS_PROBE_FILE: /etc/firemud/redis-owner-process/process-probe.json
       FIREMUD_GAME_SESSION_INITIAL_GAMEPLAY_LOGIN_PROTECTED_SOURCES_ENABLED: "true"
       FIREMUD_GAME_SESSION_INITIAL_GAMEPLAY_LOGIN_PROTECTED_SOURCES_COORDINATION_URI: redis://gamesession_coord_app:pre-v1-game-session-coordination@redis-coord:6379/0
       FIREMUD_GAME_SESSION_INITIAL_GAMEPLAY_LOGIN_PROTECTED_SOURCES_COORDINATION_COMMAND_TIMEOUT_MILLIS: "2000"
@@ -257,6 +257,12 @@ services:
       FIREMUD_GAME_SESSION_ACCOUNT_PUBLIC_JWKS_MAXIMUM_CACHE_AGE_MILLIS: "60000"
       FIREMUD_CANONICAL_GAMEPLAY_ROSTER_OWNER_READ_ENABLED: "true"
     volumes:
+      - type: bind
+        source: ${FIREMUD_PRE_V1_SIGNER_FIXTURES:?run the pre-v1 signer fixtures first}/redis-owner-process
+        target: /etc/firemud/redis-owner-process
+        read_only: true
+        bind:
+          create_host_path: false
       # Same root-owned AtomicWriter projection Account publishes through the Kubernetes stand-in.
       - pre-v1-jwks-projection:/var/run/secrets/firemud/jwks:ro
     networks:

@@ -1,6 +1,7 @@
 package net.firedevops.firemud.gamesession.repository;
 
 import io.lettuce.core.RedisClient;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Objects;
 import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
@@ -55,6 +56,17 @@ public final class PreV1CanonicalPlayManualFactory {
       DSLContext dsl,
       RedisClient coordination,
       String workloadNamespace) {
+    return create(waivers, dsl, coordination, workloadNamespace, null, null);
+  }
+
+  /** Composes the stand-ins with a run-owned process receipt when configured. */
+  public static PreV1CanonicalPlayStandIns create(
+      PreV1GateWaivers waivers,
+      DSLContext dsl,
+      RedisClient coordination,
+      String workloadNamespace,
+      Path redisOwnerProcessProbeFile,
+      String fixtureRunId) {
     if (waivers == null || !waivers.enabled()) {
       throw new IllegalStateException("Pre-v1 canonical PLAY stand-ins require the gate waivers");
     }
@@ -64,7 +76,9 @@ public final class PreV1CanonicalPlayManualFactory {
     var tags =
         new CanonicalGameplayTenantGameplayTagRepository(
             dsl, workloadNamespace, PreV1CanonicalPlayStandIns.TAG_ALLOCATION_VERSION);
-    var observer = new PreV1CoordinationStorageObserver(dsl, coordination);
+    var observer =
+        new PreV1CoordinationStorageObserver(
+            dsl, coordination, redisOwnerProcessProbeFile, fixtureRunId);
     var issuerState = new PreV1CurrentIssuerStateSource(observer::redisRunId);
     return new PreV1CanonicalPlayStandIns(
         coordination,
