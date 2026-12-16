@@ -175,8 +175,7 @@ public class CommonSecurityAutoConfiguration {
     String[] effectiveProfiles =
         activeProfiles.length == 0 ? environment.getDefaultProfiles() : activeProfiles;
     return "true".equals(environment.getProperty("FIREMUD_KIND_RECEIVER_LOCAL_LEGACY_JWT"))
-        && "true".equals(
-            environment.getProperty("FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED"))
+        && "true".equals(environment.getProperty("FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED"))
         && "dev".equals(environment.getProperty("FIREMUD_GRPC_WORKLOAD_NAMESPACE"))
         && !environment.getProperty("FIREMUD_JWT_VERIFIER_CONFIG", "").isBlank()
         && Set.of("account-service", "game-session-service").contains(service)
