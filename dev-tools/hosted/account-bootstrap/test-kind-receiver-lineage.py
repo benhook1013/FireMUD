@@ -13,6 +13,8 @@ from kind_application_manifest import (
     receiver_address_marker,
 )
 from kind_coordination_tls import receiver_coordination_prefix, receiver_coordination_reference
+from kind_first_open_storage import first_open_database_reference, first_open_storage_environment
+from kind_receiver_deployments import FIRST_OPEN_PROFILE
 from kind_receiver_lineage import ReceiverPin, verify_receiver_lineages
 
 
@@ -145,6 +147,30 @@ class FixtureReceiverTest(unittest.TestCase):
             receiver_address_marker("fixture", pod, "pod-2", "10.9.0.2", verified_receiver=verified)
         pod["metadata"]["ownerReferences"][0]["uid"] = "replica-2"
         pod["spec"]["containers"][0]["env"][0]["valueFrom"]["fieldRef"]["fieldPath"] = "metadata.name"
+        with self.assertRaises(ValueError):
+            self.verify(lambda *_: True)
+
+    def test_first_open_lineage_requires_the_pinned_storage_reference_and_profile(self):
+        name = "game-session-service"
+        deployment, replica_set, (pod,) = self.observed[name]
+        specs = (deployment["spec"]["template"]["spec"], replica_set["spec"]["template"]["spec"], pod["spec"])
+        environment = first_open_storage_environment()
+        environment["SPRING_PROFILES_INCLUDE"] = FIRST_OPEN_PROFILE
+        for spec in specs:
+            container, = spec["containers"]
+            container["command"] = RECEIVER_COMMAND
+            container["env"] = [
+                *deepcopy(RECEIVER_IDENTITY_ENV), *container["env"],
+                *({"name": key, "value": value} for key, value in environment.items()),
+                first_open_database_reference(),
+            ]
+            container["volumeMounts"] = [{"name": RECEIVER_MARKER, "mountPath": RECEIVER_MOUNT, "readOnly": True}]
+            spec["volumes"] = [{"name": RECEIVER_MARKER, "configMap": {"name": RECEIVER_MARKER, "optional": True}}]
+        literals = specs[0]["containers"][0]["env"][2:-1]
+        digest = sha256(json.dumps(literals, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        self.pins[name] = replace(self.pins[name], literal_env_sha256=digest, first_open_credential=True)
+        self.assertIn("pod-2", self.verify(lambda *_: True).staged_game_session)
+        specs[2]["containers"][0]["env"][-1]["valueFrom"]["secretKeyRef"]["name"] = "ordinary-game-session-database"
         with self.assertRaises(ValueError):
             self.verify(lambda *_: True)
 

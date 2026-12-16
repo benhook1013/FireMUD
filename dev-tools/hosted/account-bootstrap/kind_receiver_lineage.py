@@ -9,6 +9,8 @@ from ipaddress import ip_address
 from kind_application_custody import matches_pinned_runtime_image
 from kind_application_manifest import RECEIVER_COMMAND, RECEIVER_IDENTITY_ENV, RECEIVER_MARKER, RECEIVER_MOUNT
 from kind_coordination_tls import receiver_coordination_prefix, receiver_coordination_reference
+from kind_first_open_storage import first_open_database_reference, first_open_storage_environment
+from kind_receiver_deployments import FIRST_OPEN_PROFILE
 
 _RECEIVERS = frozenset(("account-service", "game-session-service"))
 _OCI = re.compile(r"[^@]+@sha256:[0-9a-f]{64}\Z")
@@ -27,6 +29,7 @@ class ReceiverPin:
     literal_env_sha256: str
     pods: dict[str, tuple[str, str]]  # Pod UID -> (canonical IP, container incarnation ID)
     coordination_credential: bool = False
+    first_open_credential: bool = False
 
 
 @dataclass(frozen=True)
@@ -136,12 +139,18 @@ def _verify_container(spec, workload, pin):
     if installed_account:
         _require(env[:2] == RECEIVER_IDENTITY_ENV)
     literals = env[2:] if staged or installed_account else env
-    credential = receiver_coordination_reference(workload)
     ca_prefix = receiver_coordination_prefix(workload) + "INSTALLED_CA_"
-    _require(type(pin.coordination_credential) is bool)
+    _require(type(pin.coordination_credential) is bool and type(pin.first_open_credential) is bool)
+    expected_references = []
     if pin.coordination_credential:
-        _require(bool(literals) and literals[-1] == credential)
-        literals = literals[:-1]
+        expected_references.append(receiver_coordination_reference(workload))
+    if pin.first_open_credential:
+        _require(staged)
+        expected_references.append(first_open_database_reference())
+    if expected_references:
+        count = len(expected_references)
+        _require(literals[-count:] == expected_references)
+        literals = literals[:-count]
     _require(
         {entry["name"] for entry in literals if isinstance(entry.get("name"), str)
              and entry["name"].startswith(ca_prefix)}
@@ -154,6 +163,11 @@ def _verify_container(spec, workload, pin):
         )
     )
     _require(any(entry["name"] == "FIREMUD_JWT_VERIFIER_CONFIG" and entry["value"] for entry in literals))
+    environment = {entry["name"]: entry["value"] for entry in literals}
+    profiles = environment.get("SPRING_PROFILES_INCLUDE", "").split(",")
+    _require((FIRST_OPEN_PROFILE in profiles) == pin.first_open_credential)
+    if pin.first_open_credential:
+        _require(all(environment.get(name) == value for name, value in first_open_storage_environment().items()))
     raw = json.dumps(literals, sort_keys=True, separators=(",", ":")).encode()
     _require(sha256(raw).hexdigest() == pin.literal_env_sha256)
     return staged

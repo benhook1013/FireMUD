@@ -27,6 +27,7 @@ _CAPTURE_PROFILE = "SPRING_PROFILES_INCLUDE"
 _CAPTURE_ENABLED = "FIREMUD_SMOKE_KINDRUNTIMECATALOG_CAPTUREENABLED"
 _CAPTURE_REQUEST = "FIREMUD_SMOKE_KINDRUNTIMECATALOG_CAPTUREREQUESTID"
 _CAPTURE_CONTROLS = {_CAPTURE_PROFILE, _CAPTURE_ENABLED, _CAPTURE_REQUEST}
+FIRST_OPEN_PROFILE = "installed-play-first-open-only"
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,7 @@ def build_receiver_deployments(
     inputs: dict[str, ReceiverDeploymentInput],
     *,
     catalog_capture_request_id: UUID | None = None,
+    first_open_only: bool = False,
 ) -> dict[str, dict]:
     """Render the two authored fixed Pod templates with independently pinned literal settings.
 
@@ -53,6 +55,8 @@ def build_receiver_deployments(
         raise ValueError("Receiver Deployments require the exact namespace and receiver pair")
     if catalog_capture_request_id is not None and namespace != "dev":
         raise ValueError("Game Session catalog capture requires the disposable dev namespace")
+    if first_open_only and catalog_capture_request_id is None:
+        raise ValueError("First OPEN requires the exact installed catalog capture")
 
     deployments = {}
     for name, pod in pods.items():
@@ -102,7 +106,7 @@ def build_receiver_deployments(
         ):
             raise ValueError(f"{name} container differs from its pinned template")
         capture = (
-            catalog_capture_environment(catalog_capture_request_id)
+            catalog_capture_environment(catalog_capture_request_id, first_open_only=first_open_only)
             if name == "game-session-service" and catalog_capture_request_id is not None
             else ()
         )
@@ -135,12 +139,13 @@ def build_receiver_deployments(
     return deployments
 
 
-def catalog_capture_environment(request_id: UUID) -> tuple[dict[str, str], ...]:
+def catalog_capture_environment(request_id: UUID, *, first_open_only: bool = False) -> tuple[dict[str, str], ...]:
     """Render narrow capture properties compatible with the signer inventory's closed env."""
     if not isinstance(request_id, UUID) or request_id.int == 0:
         raise ValueError("Game Session catalog capture requires a nonnil UUID")
+    profile = f"{RUNTIME_CATALOG_PROFILE},{FIRST_OPEN_PROFILE}" if first_open_only else RUNTIME_CATALOG_PROFILE
     return (
-        {"name": _CAPTURE_PROFILE, "value": RUNTIME_CATALOG_PROFILE},
+        {"name": _CAPTURE_PROFILE, "value": profile},
         {"name": "FIREMUD_GRPC_WORKLOAD_NAMESPACE", "value": "dev"},
         {"name": _CAPTURE_ENABLED, "value": "true"},
         {"name": _CAPTURE_REQUEST, "value": str(request_id)},

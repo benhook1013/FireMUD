@@ -33,7 +33,7 @@ from kind_coordination_tls import (
     receiver_coordination_prefix,
     receiver_coordination_reference,
 )
-from kind_fixed_demo_observers import FixedDemoObserverInput
+from kind_fixed_demo_observers import FixedDemoObserverInput, stage_fixed_demo_observers
 from kind_installed_play_manifest import (
     InstalledPlayManifest,
     PreboundClaim,
@@ -410,6 +410,28 @@ class InstalledPlayManifestTest(unittest.TestCase):
             build_installed_play_manifest(
                 **arguments, fixed_demo_observers=dict.fromkeys(observers, observers["automation-scripting-service"]),
             )
+
+        entity = "entity-management-service"
+        raw = json.loads(observers["social-groups-service"].binding)
+        raw["workload"] = entity
+        candidate = {
+            **observers,
+            entity: FixedDemoObserverInput(json.dumps(raw).encode(), observers["social-groups-service"].private_files),
+        }
+        pods = {name: yaml.safe_load(manifest.workload_stages[name]) for name in candidate}
+        services = {
+            obj["metadata"]["name"]: obj
+            for obj in yaml.safe_load_all(manifest.input_stage) if obj["kind"] == "Service"
+        }
+        with self.assertRaisesRegex(ValueError, "requires both observers"):
+            stage_fixed_demo_observers(pods, services, candidate, "node", request)
+        stage_fixed_demo_observers(pods, services, candidate, "node", request, include_entity=True)
+        container, = pods[entity]["spec"]["containers"]
+        self.assertIn(
+            "-Dloader.main=net.firedevops.firemud.entitymanagement.runtimecatalog.InstalledFixedDemoEntityObserver",
+            container["command"],
+        )
+        self.assertFalse(pods[entity]["spec"]["automountServiceAccountToken"])
 
     def test_declines_world_late_pin_without_opt_in_or_with_conflicting_environment(self):
         flag = "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED"

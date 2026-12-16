@@ -80,6 +80,8 @@ FILE_REFERENCES = {
     "run:initial-admission-capability.json",
     "run:signer/account-jwt-api/validator-inventory.json",
 }
+GAME_DESIGN_TLS_REFERENCE = "run:certificates/workloads/game-design-service"
+GAME_DESIGN_TLS_FILES = ("ca.crt", "client.crt", "client.key")
 # The Compose default network exposes these listeners to peers without publishing them.
 INTERNAL_TCP_PORTS = {
     "account-service": [6565],
@@ -408,12 +410,27 @@ def _pod_mounts(name, service, plan, references, declared_volumes):
         if volume is None:
             raise ValueError(f"{name} is missing a resolved volume")
         entry = {"name": identifier, "mountPath": target, "readOnly": mount["readOnly"]}
+        if name == "game-design-service" and reference == GAME_DESIGN_TLS_REFERENCE:
+            # The source owner opens its pinned CA without following symlinks. A
+            # directory-mounted Kubernetes projection publishes symbolic links.
+            if target != "/app/certs" or not entry["readOnly"]:
+                raise ValueError("Game Design requires its exact read-only TLS directory")
+            for filename in GAME_DESIGN_TLS_FILES:
+                mounts.append(
+                    {
+                        **entry,
+                        "mountPath": f"{target}/{filename}",
+                        "subPath": _projected_file(name, f"{reference}/{filename}", volume, read_only=True),
+                    }
+                )
+            continue
         if reference in FILE_REFERENCES:
             entry["subPath"] = _projected_file(name, reference, volume)
         mounts.append(entry)
     if (
-        len(compose_mounts) != len(mounts)
-        or len(by_target) != len(mounts)
+        len(compose_mounts) != len(plan["mounts"])
+        or by_target.keys() != {mount["target"] for mount in plan["mounts"]}
+        or len({mount["mountPath"] for mount in mounts}) != len(mounts)
         or set(by_name) != {m["name"] for m in mounts}
     ):
         raise ValueError(f"{name} requires exact mapped and resolved mount coverage")
@@ -434,7 +451,7 @@ def _matches_mount_source(rendered, source):
     return path.is_absolute() and ".." not in path.parts and path.parts[-len(suffix) :] == suffix
 
 
-def _projected_file(name, reference, volume):
+def _projected_file(name, reference, volume, *, read_only=False):
     basename = PurePosixPath(reference.split(":", 1)[1]).name
     if "projected" in volume:
         projection = volume["projected"]
@@ -446,10 +463,11 @@ def _projected_file(name, reference, volume):
     if len(entries) != 1:
         raise ValueError(f"{name} requires one explicit projected file item for its file mount")
     entry = entries[0]
-    if reference == "repo:docker/postgres-data-layout-entrypoint.sh" and not (
-        entry.get("mode", projection.get("defaultMode", 0o644)) & 0o001
-    ):
+    mode = entry.get("mode", projection.get("defaultMode", 0o644))
+    if reference == "repo:docker/postgres-data-layout-entrypoint.sh" and not mode & 0o001:
         raise ValueError("postgres requires an executable projected entrypoint")
+    if read_only and (not mode & 0o400 or mode & 0o222):
+        raise ValueError(f"{name} requires a read-only projected TLS file")
     return entry["path"]
 
 

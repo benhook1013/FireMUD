@@ -188,7 +188,9 @@ class CommonSecurityAutoConfigurationTest {
           assertThat(accountJwt.parseToken(token).getPayload().getSubject()).isEqualTo("demo");
 
           kindReceiverContext()
-              .withPropertyValues("spring.application.name=game-session-service")
+              .withPropertyValues(
+                  "spring.application.name=game-session-service",
+                  "spring.profiles.active=installed-play-kind,run-owned-kind-runtime-catalog,installed-play-first-open-only")
               .run(gameSession -> {
                 assertThat(gameSession).hasSingleBean(JwtUtil.class);
                 assertThatThrownBy(() -> gameSession.getBean(JwtUtil.class).parseToken(token))
@@ -206,6 +208,7 @@ class CommonSecurityAutoConfigurationTest {
         "FIREMUD_JWT_VERIFIER_CONFIG=",
         "spring.application.name=world-management-service",
         "spring.profiles.active=installed-play-kind,prod",
+        "spring.profiles.active=installed-play-kind,installed-play-first-open-only",
         "spring.profiles.active=dev"
       })
   void kindReceiverLegacyKeyRequiresEveryFixtureCondition(String overridingProperty) {

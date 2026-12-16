@@ -7,6 +7,8 @@ from pathlib import Path
 
 from kind_application_manifest import (
     FILE_REFERENCES,
+    GAME_DESIGN_TLS_FILES,
+    GAME_DESIGN_TLS_REFERENCE,
     RECEIVER_MARKER,
     build_kind_manifest,
     receiver_address_marker,
@@ -82,7 +84,19 @@ def _profile():
                 }
             )
             identifier = volume_name(reference)
-            if reference in FILE_REFERENCES:
+            if reference == GAME_DESIGN_TLS_REFERENCE:
+                items = [{"key": filename, "path": filename, "mode": 0o444} for filename in GAME_DESIGN_TLS_FILES]
+                volume = {"name": identifier, "secret": {"secretName": identifier, "items": items}}
+                inputs["resources"].append(
+                    {
+                        "apiVersion": "v1",
+                        "kind": "Secret",
+                        "metadata": {"name": identifier, "namespace": NAMESPACE},
+                        "immutable": True,
+                        "stringData": dict.fromkeys(GAME_DESIGN_TLS_FILES, "inert"),
+                    }
+                )
+            elif reference in FILE_REFERENCES:
                 basename = Path(source).name
                 projection = {"name": identifier, "items": [{"key": basename, "path": basename, "mode": 0o555}]}
                 volume = {"name": identifier, "configMap": projection}
@@ -229,6 +243,9 @@ class KindApplicationManifestTest(unittest.TestCase):
             declared_mounts = {
                 mount["target"]: mount["readOnly"] for mount in self.mapping["workloads"][name]["mounts"]
             }
+            if name == "game-design-service":
+                del declared_mounts["/app/certs"]
+                declared_mounts.update({f"/app/certs/{filename}": True for filename in GAME_DESIGN_TLS_FILES})
             for path in self.rendered["services"][name].get("tmpfs", []):
                 declared_mounts[path] = False
             if name == "game-session-service":
@@ -290,6 +307,26 @@ class KindApplicationManifestTest(unittest.TestCase):
             json.loads(annotations["firemud.dev/compose-start-dependencies"]), {"postgres": "service_started"}
         )
         self.assertIn("firemud.dev/compose-build", pods["pg-dump-cron"]["metadata"]["annotations"])
+
+    def test_game_design_pins_immutable_regular_tls_files(self):
+        identifier = volume_name(GAME_DESIGN_TLS_REFERENCE)
+        pod = next(
+            obj for obj in self.build() if obj["kind"] == "Pod" and obj["metadata"]["name"] == "game-design-service"
+        )
+        mounts = pod["spec"]["containers"][0]["volumeMounts"]
+        self.assertEqual(
+            [mount for mount in mounts if mount["name"] == identifier],
+            [
+                {"name": identifier, "mountPath": f"/app/certs/{filename}", "readOnly": True, "subPath": filename}
+                for filename in GAME_DESIGN_TLS_FILES
+            ],
+        )
+
+        volume = next(item for item in self.inputs["podVolumes"]["game-design-service"] if item["name"] == identifier)
+        ca = next(item for item in volume["secret"]["items"] if item["key"] == "ca.crt")
+        ca["mode"] = 0o644
+        with self.assertRaisesRegex(ValueError, "requires a read-only projected TLS file"):
+            self.build()
 
     def test_refuses_missing_and_unsafe_inputs(self):
         for name, break_inputs, expected in (
