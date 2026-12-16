@@ -20,6 +20,7 @@ import net.firedevops.firemud.test.TestContainerImages;
 import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
+import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -156,8 +157,7 @@ class SocialSagaNonAdoptionPostgresIntegrationTest {
   }
 
   @Test
-  void restoredRetainedInstallValidatesAndPreservesSagaRowsButRefusesCatalogDrift()
-      throws Exception {
+  void retainedRestoreRecoversExactCatalogOnlyForTheFourKnownCheckDefinitions() throws Exception {
     try (Fixture f = fixture()) {
       flyway(f.source, f.schema, HISTORY, "1006").migrate();
       long sagaId =
@@ -180,6 +180,12 @@ class SocialSagaNonAdoptionPostgresIntegrationTest {
       byte[] sealedEpoch = f.catalogEpochBytes();
       byte[] sealedReceipt = f.catalogSnapshotBytes();
 
+      String repair =
+          Files.readString(
+              repositoryRoot()
+                  .resolve(
+                      "services/social-groups-service/src/main/resources/db/social-retained-recovery/"
+                          + "restore-v1006-catalog-checks.sql"));
       withRestoredFixture(
           f,
           restored -> {
@@ -207,6 +213,30 @@ class SocialSagaNonAdoptionPostgresIntegrationTest {
             assertThatThrownBy(() -> restored.owner().readExact(receipt.request()))
                 .isInstanceOf(CatalogConflictException.class)
                 .hasMessageContaining("schema/classification drift");
+            String sagaTable = restored.qualified("saga_instance");
+            restored.dsl.execute(
+                "ALTER TABLE "
+                    + sagaTable
+                    + " ADD CONSTRAINT unrelated_restore_change CHECK (id > 0)");
+            assertThatThrownBy(() -> restored.dsl.execute(repair))
+                .isInstanceOf(DataAccessException.class)
+                .hasMessageContaining("drift exceeds the four qualified CHECK definitions");
+            assertThatThrownBy(() -> restored.owner().readExact(receipt.request()))
+                .isInstanceOf(CatalogConflictException.class)
+                .hasMessageContaining("schema/classification drift");
+            restored.dsl.execute(
+                "ALTER TABLE " + sagaTable + " DROP CONSTRAINT unrelated_restore_change");
+
+            restored.dsl.execute(repair);
+            flyway(restored.source, restored.schema, HISTORY, null).validate();
+            assertThat(restored.migrationHistory()).isEqualTo(histories);
+            assertThat(restored.catalogEpochBytes()).isEqualTo(sealedEpoch);
+            assertThat(restored.catalogSnapshotBytes()).isEqualTo(sealedReceipt);
+            assertThat(restored.owner().readExact(receipt.request())).isEqualTo(receipt);
+            assertThat(restored.owner().read(receipt.request())).isEqualTo(receipt);
+
+            restored.dsl.execute(repair);
+            assertThat(restored.owner().readExact(receipt.request())).isEqualTo(receipt);
           });
     }
   }
