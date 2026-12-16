@@ -2,6 +2,7 @@
 
 import os
 import stat
+from contextlib import contextmanager
 
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM, declarations
 
@@ -84,6 +85,21 @@ class HeldNodeDirectories:
                 os.close(backing)
         finally:
             os.close(current)
+
+    @contextmanager
+    def open_catalog_output(self):
+        """Read through the currently held backing, including a post-read recheck."""
+        if self.catalog_writer_uid is None:
+            raise ValueError("this run has no catalog output backing")
+        path = next(path for path, name in self.paths.items() if name == CATALOG_OUTPUT_CLAIM)
+        identity = self.owned_backing(path)
+        fd = os.dup(self.entries[CATALOG_OUTPUT_CLAIM])
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+            if self.owned_backing(path) != identity:
+                raise ValueError("catalog output directory changed")
 
     def close(self):
         """Release descriptors only; terminal-proven node teardown owns deletion."""

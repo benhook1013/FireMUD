@@ -2,6 +2,7 @@ import base64
 import hashlib
 import json
 import os
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -28,14 +29,24 @@ class CatalogOutputReadbackTest(unittest.TestCase):
             "targetNamespace": "dev",
             "readRequestId": str(self.request),
             "sources": {
-                owner: {
-                    "catalogEpoch": 1,
-                    "catalogDigest": "sha256:" + "1" * 64,
-                    "exactFrame": base64.b64encode(owner.encode()).decode(),
-                } for owner in ("automation-scripting-service", "entity-management-service",
-                                "game-session-service", "social-groups-service", "world-management-service")
+                owner: self.source(owner, tag)
+                for owner, tag in (
+                    ("automation-scripting-service", b"A"), ("entity-management-service", b"E"),
+                    ("game-session-service", b"G"), ("social-groups-service", b"S"),
+                    ("world-management-service", b"W"),
+                )
             },
         }
+
+    def source(self, owner, tag):
+        def field(data):
+            return struct.pack(">I", len(data)) + data
+
+        request = tag + b"CR1" + self.request.bytes + field(b"dev")
+        payload = json.dumps({"owner": owner, "catalogEpoch": "1"}).encode()
+        digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+        exact = tag + b"CE1" + field(request) + UUID(int=1).bytes + field(digest.encode()) + field(payload)
+        return {"catalogEpoch": 1, "catalogDigest": digest, "exactFrame": base64.b64encode(exact).decode()}
 
     def publish(self):
         raw = json.dumps(self.document).encode()
@@ -65,6 +76,18 @@ class CatalogOutputReadbackTest(unittest.TestCase):
         del self.document["sources"]["social-groups-service"]
         self.publish()
         with self.assertRaisesRegex(ValueError, "source set"):
+            self.read()
+
+    def test_refuses_a_frame_for_another_owner_or_a_changed_epoch(self):
+        owner = "world-management-service"
+        original = self.document["sources"][owner]
+        self.document["sources"][owner] = self.document["sources"]["game-session-service"]
+        self.publish()
+        with self.assertRaisesRegex(ValueError, "exact world-management-service request"):
+            self.read()
+        self.document["sources"][owner] = dict(original, catalogEpoch=2)
+        self.publish()
+        with self.assertRaisesRegex(ValueError, "owner or epoch differs"):
             self.read()
 
     def test_foreign_mode_and_symlink_never_supply_an_observation(self):

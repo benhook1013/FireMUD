@@ -176,6 +176,32 @@ class RunOwnedRuntimeCatalogCaptureTest {
   }
 
   @Test
+  void recoversTheExactOwnerSnapshotAfterAnAmbiguousDeadline() {
+    stubExactReads();
+    when(world.read(worldRequest))
+        .thenThrow(Status.DEADLINE_EXCEEDED.asRuntimeException())
+        .thenReturn(worldEvidence);
+
+    assertThat(capture.capture(REQUEST_ID).world().evidence()).isSameAs(worldEvidence);
+    verify(world, times(2)).read(worldRequest);
+    verify(entity).read(entityRequest);
+    verifyNoMoreInteractions(world, entity);
+  }
+
+  @Test
+  void stopsAfterOneExactDeadlineRetryWithoutClaimingACompleteSeries() {
+    when(world.read(worldRequest)).thenThrow(Status.DEADLINE_EXCEEDED.asRuntimeException());
+
+    assertThatThrownBy(() -> capture.capture(REQUEST_ID))
+        .isInstanceOfSatisfying(
+            StatusRuntimeException.class,
+            failure ->
+                assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+    verify(world, times(2)).read(worldRequest);
+    verifyNoInteractions(entity, automation, social, gameSession);
+  }
+
+  @Test
   void refusesStaleOwnerEvidenceEvenAfterASuccessfulCapture() {
     stubExactReads();
     capture.capture(REQUEST_ID);

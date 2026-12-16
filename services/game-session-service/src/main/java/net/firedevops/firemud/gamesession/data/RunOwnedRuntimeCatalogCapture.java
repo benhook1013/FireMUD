@@ -1,8 +1,11 @@
 package net.firedevops.firemud.gamesession.data;
 
 import com.google.protobuf.ByteString;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Supplier;
 import net.firedevops.firemud.common.automation.AutomationRuntimeFamilyCatalog;
 import net.firedevops.firemud.common.automation.AutomationRuntimeFamilyCatalogCodec;
 import net.firedevops.firemud.common.entity.EntityRuntimeFamilyCatalog;
@@ -64,7 +67,7 @@ public final class RunOwnedRuntimeCatalogCapture {
     }
 
     var worldRequest = new WorldRuntimeFamilyCatalog.Request(readRequestId, NAMESPACE);
-    var worldEvidence = world.read(worldRequest);
+    var worldEvidence = readAfterPossibleCommit(() -> world.read(worldRequest));
     requireExactRequest(worldRequest, worldEvidence == null ? null : worldEvidence.request());
     var worldSource =
         new SourceSnapshot<>(
@@ -74,7 +77,7 @@ public final class RunOwnedRuntimeCatalogCapture {
             worldEvidence.catalog().digest());
 
     var entityRequest = new EntityRuntimeFamilyCatalog.Request(readRequestId, NAMESPACE);
-    var entityEvidence = entity.read(entityRequest);
+    var entityEvidence = readAfterPossibleCommit(() -> entity.read(entityRequest));
     requireExactRequest(entityRequest, entityEvidence == null ? null : entityEvidence.request());
     var entitySource =
         new SourceSnapshot<>(
@@ -84,7 +87,7 @@ public final class RunOwnedRuntimeCatalogCapture {
             entityEvidence.catalog().digest());
 
     var automationRequest = new AutomationRuntimeFamilyCatalog.Request(readRequestId, NAMESPACE);
-    var automationEvidence = automation.read(automationRequest);
+    var automationEvidence = readAfterPossibleCommit(() -> automation.read(automationRequest));
     requireExactRequest(
         automationRequest, automationEvidence == null ? null : automationEvidence.request());
     var automationSource =
@@ -96,7 +99,7 @@ public final class RunOwnedRuntimeCatalogCapture {
             automationEvidence.catalog().digest());
 
     var socialRequest = new SocialRuntimeFamilyCatalog.Request(readRequestId, NAMESPACE);
-    var socialEvidence = social.read(socialRequest);
+    var socialEvidence = readAfterPossibleCommit(() -> social.read(socialRequest));
     requireExactRequest(socialRequest, socialEvidence == null ? null : socialEvidence.request());
     var socialSource =
         new SourceSnapshot<>(
@@ -119,6 +122,19 @@ public final class RunOwnedRuntimeCatalogCapture {
 
     return new Capture(
         worldSource, entitySource, automationSource, socialSource, gameSessionSource);
+  }
+
+  private static <E> E readAfterPossibleCommit(Supplier<E> read) {
+    try {
+      return read.get();
+    } catch (StatusRuntimeException failure) {
+      if (failure.getStatus().getCode() != Status.Code.DEADLINE_EXCEEDED) {
+        throw failure;
+      }
+    }
+    // The owner may have committed the immutable result just before the deadline.
+    // Retry once with the same bound request and the client's existing deadline.
+    return read.get();
   }
 
   private static <R> void requireExactRequest(R expected, R observed) {

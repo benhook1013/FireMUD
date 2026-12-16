@@ -135,6 +135,21 @@ class RunOwnedRuntimeCatalogOutputTest {
   }
 
   @Test
+  void refusesInheritedSetgidAndAliasedRetainedOutput() throws IOException {
+    Files.setAttribute(directory, "unix:mode", 02700);
+    assertThatThrownBy(() -> RunOwnedRuntimeCatalogOutput.publish(directory, REQUEST_ID, fixture()))
+        .isInstanceOf(IOException.class)
+        .hasMessageContaining("Expected a private fixture directory");
+    Files.setAttribute(directory, "unix:mode", 0700);
+    RunOwnedRuntimeCatalogOutput.publish(directory, REQUEST_ID, fixture());
+    Files.createLink(directory.resolve("alias"), directory.resolve("catalogs.json"));
+    assertThatThrownBy(() -> RunOwnedRuntimeCatalogOutput.publish(directory, REQUEST_ID, fixture()))
+        .isInstanceOf(IOException.class)
+        .hasMessageContaining("Invalid retained catalog capture target");
+    assertEntries("catalogs.json", "alias");
+  }
+
+  @Test
   void refusesNonprivateAndAliasedDirectories() throws IOException {
     Path alias = Files.createSymbolicLink(directory.resolve("alias"), directory);
     assertThatThrownBy(() -> RunOwnedRuntimeCatalogOutput.publish(alias, REQUEST_ID, fixture()))

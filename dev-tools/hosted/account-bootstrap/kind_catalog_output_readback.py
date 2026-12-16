@@ -6,7 +6,9 @@ import json
 import os
 import re
 import stat
+import struct
 from dataclasses import dataclass
+from io import BytesIO
 from uuid import UUID
 
 from kind_receiver_lineage import VerifiedGameSessionPod
@@ -15,13 +17,13 @@ _SCHEMA = "firemud-run-owned-runtime-catalog-capture/v1"
 _MAX_OUTPUT_BYTES = 32 * 1024 * 1024
 _MAX_FRAME_BYTES = 2 * 1024 * 1024 + 4096
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
-_OWNERS = (
-    "automation-scripting-service",
-    "entity-management-service",
-    "game-session-service",
-    "social-groups-service",
-    "world-management-service",
-)
+_OWNERS = {
+    "automation-scripting-service": b"A",
+    "entity-management-service": b"E",
+    "game-session-service": b"G",
+    "social-groups-service": b"S",
+    "world-management-service": b"W",
+}
 
 
 @dataclass(frozen=True)
@@ -31,6 +33,15 @@ class CatalogOutputReadback:
     file_identity: tuple[int, int]
     exact_bytes: bytes
     digest: str
+
+
+def read_held_catalog_output(directories, *, request_id, writer, verify_current_writer):
+    """Consume the publication through the installation owner's private backing."""
+    with directories.open_catalog_output() as output:
+        return read_catalog_output(
+            output, request_id=request_id, writer=writer,
+            writer_uid=directories.catalog_writer_uid, verify_current_writer=verify_current_writer,
+        )
 
 
 def read_catalog_output(directory_fd, *, request_id, writer, writer_uid, verify_current_writer):
@@ -99,3 +110,32 @@ def _validate(exact_bytes, request_id):
         value = base64.b64decode(source["exactFrame"], validate=True)
         if not 0 < len(value) <= _MAX_FRAME_BYTES or base64.b64encode(value).decode("ascii") != source["exactFrame"]:
             raise ValueError(f"Invalid original catalog evidence frame for {owner}")
+        _verify_frame(owner, request_id, source, value)
+
+
+def _verify_frame(owner, request_id, source, raw):
+    """Cross-check the original version-one owner frame with the installer envelope."""
+    tag = _OWNERS[owner]
+    frame = BytesIO(raw)
+
+    def field(maximum):
+        length = frame.read(4)
+        if len(length) != 4:
+            raise ValueError(f"Truncated runtime catalog frame for {owner}")
+        size, = struct.unpack(">I", length)
+        if size > maximum or size > len(raw) - frame.tell():
+            raise ValueError(f"Invalid runtime catalog frame field for {owner}")
+        return frame.read(size)
+
+    request = tag + b"CR1" + request_id.bytes + b"\x00\x00\x00\x03dev"
+    if frame.read(4) != tag + b"CE1" or field(1024) != request or frame.read(16) == bytes(16):
+        raise ValueError(f"Runtime catalog frame does not bind the exact {owner} request and snapshot")
+    digest = field(71)
+    catalog = field(_MAX_FRAME_BYTES - 4096)
+    if (frame.read(1) or digest != source["catalogDigest"].encode("ascii")
+            or digest != b"sha256:" + hashlib.sha256(catalog).hexdigest().encode("ascii")):
+        raise ValueError(f"Runtime catalog frame digest differs for {owner}")
+    document = json.loads(catalog.decode("utf-8"), object_pairs_hook=_unique_fields)
+    if (not isinstance(document, dict) or document.get("owner") != owner
+            or document.get("catalogEpoch") != str(source["catalogEpoch"])):
+        raise ValueError(f"Runtime catalog frame owner or epoch differs for {owner}")

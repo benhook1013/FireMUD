@@ -37,7 +37,7 @@ public final class RunOwnedRuntimeCatalogOutput {
     byte[] bytes = encode(requestId, capture);
     var dir = attributes(directory);
     if (!dir.isDirectory()
-        || !dir.permissions().equals(PosixFilePermissions.fromString("rwx------"))
+        || mode(directory) != 0700
         || !directory.toAbsolutePath().normalize().equals(directory.toRealPath())) {
       throw new IOException("Expected a private fixture directory without symlinks");
     }
@@ -96,7 +96,8 @@ public final class RunOwnedRuntimeCatalogOutput {
     var attributes = attributes(path);
     if (!attributes.isRegularFile()
         || !attributes.owner().equals(owner)
-        || !attributes.permissions().equals(PosixFilePermissions.fromString("rw-------"))) {
+        || mode(path) != 0600
+        || (int) Files.getAttribute(path, "unix:nlink", LinkOption.NOFOLLOW_LINKS) != 1) {
       throw new IOException("Invalid retained catalog capture target");
     }
     return attributes;
@@ -104,6 +105,10 @@ public final class RunOwnedRuntimeCatalogOutput {
 
   private static PosixFileAttributes attributes(Path path) throws IOException {
     return Files.readAttributes(path, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+  }
+
+  private static int mode(Path path) throws IOException {
+    return (int) Files.getAttribute(path, "unix:mode", LinkOption.NOFOLLOW_LINKS) & 07777;
   }
 
   private static byte[] encode(UUID requestId, Capture capture) {

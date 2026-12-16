@@ -103,7 +103,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       Map<String, String> before = f.rows(f.tables());
       var evidence = f.owner().capture(request());
       var catalog = evidence.catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(13);
+      assertThat(catalog.catalogEpoch()).isEqualTo(14);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -213,7 +213,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "catalog-installation:1065.1",
               "catalog-installation:1065.2",
               "catalog-installation:1066",
-              "catalog-installation:1066.1")
+              "catalog-installation:1066.1",
+              "catalog-installation:1066.2")
           .noneMatch(identity ->
               identity.contains(":1057:")
                   || identity.contains(":1058:")
@@ -227,7 +228,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   || identity.contains(":1065.1:")
                   || identity.contains(":1065.2:")
                   || identity.contains(":1066:")
-                  || identity.contains(":1066.1:"));
+                  || identity.contains(":1066.1:")
+                  || identity.contains(":1066.2:"));
       assertThat(
               f.dsl
                   .fetchSingle(
@@ -343,7 +345,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
             "CREATE MATERIALIZED VIEW catalog_probe_materialized AS SELECT id,description FROM game_manifest WITH NO DATA");
         migration(f.source, f.schema, f.history, null).migrate();
         var original = f.owner().capture(request());
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(13);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(14);
         assertThat(original.catalog().schemaFacts())
             .anyMatch(fact ->
                 fact.kind() == FactKind.VIEW && fact.identity().equals("catalog_probe_view"))
@@ -483,7 +485,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "1065.1",
               "1065.2",
               "1066",
-              "1066.1")) {
+              "1066.1",
+              "1066.2")) {
         String columns =
             "installed_rank,version,description,type,script,checksum,installed_by,execution_time,success";
         var original =
@@ -528,7 +531,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           f.dsl.execute("DELETE FROM " + f.history + " WHERE installed_rank=10000");
         }
       }
-      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(13);
+      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(14);
     }
   }
 
@@ -1272,6 +1275,43 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   && fact.identity().equals("catalog-installation:1066.1"));
       assertThat(f.owner().readExact(current.request())).isEqualTo(current);
       migration(f.source, f.schema, f.history, "1066.1").validate();
+    }
+  }
+
+  @Test
+  void legacyManifestRetirementPreservesRowsAndRefusesEveryWriter() {
+    try (Fixture f = fixture("1066.1")) {
+      f.dsl.execute(
+          "INSERT INTO game_manifest(version_id,description) VALUES('old-draft','original bytes')");
+      var original = f.owner().capture(request());
+      var originalRows = f.rows(List.of("game_manifest"));
+
+      migration(f.source, f.schema, f.history, "1066.2").migrate();
+
+      assertThat(f.rows(List.of("game_manifest"))).isEqualTo(originalRows);
+      assertThat(f.evidence(original.request()))
+          .isEqualTo(GameSessionRuntimeFamilyCatalogCodec.evidenceBytes(original));
+      for (String write :
+          List.of(
+              "INSERT INTO game_manifest(version_id,description) VALUES('later','new data')",
+              "UPDATE game_manifest SET description='changed'",
+              "DELETE FROM game_manifest",
+              "TRUNCATE game_manifest")) {
+        assertThatThrownBy(() -> f.dsl.execute(write))
+            .hasMessageContaining("Legacy Game Session manifests are retained read-only");
+      }
+      assertThat(f.rows(List.of("game_manifest"))).isEqualTo(originalRows);
+      var current = f.owner().capture(request());
+      assertThat(current.catalog().catalogEpoch()).isEqualTo(14);
+      assertThat(current.catalog().schemaFacts())
+          .anyMatch(fact ->
+              fact.kind() == FactKind.TRIGGER
+                  && fact.identity().equals("game_manifest.gs_legacy_manifest_retention"));
+      assertThat(current.catalog().families())
+          .anyMatch(family ->
+              family.familyId().equals("game_manifest")
+                  && family.freshDisposition() == FreshDisposition.UNSUPPORTED_SOURCE_BLOCKING);
+      assertThat(f.owner().readExact(current.request())).isEqualTo(current);
     }
   }
 
