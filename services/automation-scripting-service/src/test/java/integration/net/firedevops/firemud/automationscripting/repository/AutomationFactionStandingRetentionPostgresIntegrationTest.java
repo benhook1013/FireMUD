@@ -27,7 +27,7 @@ class AutomationFactionStandingRetentionPostgresIntegrationTest {
 
   @Test
   void upgradePreservesLegacyRowsAndEvidenceWhileRefusingFurtherStandingWrites() {
-    try (var f = fixture(postgres, "1005", HISTORY)) {
+    try (var f = fixture(postgres, "1006", HISTORY)) {
       var sql = f.dsl();
       sql.execute("INSERT INTO factions(id,tenant_id,name) VALUES (41,7001,'Retained')");
       sql.execute(
@@ -36,22 +36,22 @@ class AutomationFactionStandingRetentionPostgresIntegrationTest {
       List<byte[]> standingBefore = standingRows(sql);
 
       var previous = f.owner().read(new Request(UUID.randomUUID(), "test"));
-      assertThat(previous.catalog().catalogEpoch()).isEqualTo(2);
+      assertThat(previous.catalog().catalogEpoch()).isEqualTo(3);
       String epochsBefore =
-          f.catalogRows("automation_runtime_family_catalog_epoch WHERE catalog_epoch<=2");
+          f.catalogRows("automation_runtime_family_catalog_epoch WHERE catalog_epoch<=3");
       String snapshotsBefore = f.catalogRows("automation_runtime_family_catalog_snapshot");
       List<String> historyBefore = f.historyRows(false);
 
       migration(f.source(), f.schema(), f.history(), null).migrate();
 
       assertThat(standingRows(sql)).containsExactlyElementsOf(standingBefore);
-      assertThat(f.catalogRows("automation_runtime_family_catalog_epoch WHERE catalog_epoch<=2"))
+      assertThat(f.catalogRows("automation_runtime_family_catalog_epoch WHERE catalog_epoch<=3"))
           .isEqualTo(epochsBefore);
       assertThat(f.catalogRows("automation_runtime_family_catalog_snapshot"))
           .isEqualTo(snapshotsBefore);
       assertThat(f.historyRows(false)).startsWith(historyBefore.toArray(String[]::new));
       assertThat(f.owner().read(new Request(UUID.randomUUID(), "test")).catalog().catalogEpoch())
-          .isEqualTo(3);
+          .isEqualTo(4);
 
       var read =
           new FactionServiceImpl(new FactionRepository(sql), new FactionStandingRepository(sql));

@@ -33,11 +33,14 @@ LANGUAGE SQL STABLE SET search_path = "${serviceSchema}", pg_catalog AS $$
     AND EXISTS (SELECT 1 FROM "${flyway:table}"
         WHERE version='1005' AND script='V1005__automation_catalog_view_options.sql' AND success)
     AND EXISTS (SELECT 1 FROM "${flyway:table}"
-        WHERE version='1006' AND script='V1006__automation_faction_standing_retention.sql' AND success);
+        WHERE version='1006' AND script='V1006__automation_catalog_fixed_timezone.sql' AND success)
+    AND EXISTS (SELECT 1 FROM "${flyway:table}"
+        WHERE version='1007' AND script='V1007__automation_faction_standing_retention.sql' AND success);
 $$;
 
 CREATE OR REPLACE FUNCTION automation_runtime_family_catalog_bytes(p_epoch BIGINT) RETURNS BYTEA
-LANGUAGE plpgsql STABLE SET search_path = "${serviceSchema}", pg_catalog AS $$
+LANGUAGE plpgsql STABLE SET search_path = "${serviceSchema}", pg_catalog
+SET TimeZone = 'UTC' AS $$
 DECLARE v_families JSONB; v_facts JSONB; v_gaps JSONB;
 BEGIN
     IF p_epoch IS NULL OR p_epoch<=0 THEN
@@ -113,7 +116,7 @@ BEGIN
         UNION ALL
         SELECT 'MIGRATION',installed_rank::TEXT||':'||coalesce(version,'repeatable')||':'||script,
             jsonb_build_array(version,type,script,checksum,success)::TEXT
-        FROM "${flyway:table}" WHERE version IS DISTINCT FROM '1004' AND version IS DISTINCT FROM '1005' AND version IS DISTINCT FROM '1006'
+        FROM "${flyway:table}" WHERE version IS DISTINCT FROM '1004' AND version IS DISTINCT FROM '1005' AND version IS DISTINCT FROM '1006' AND version IS DISTINCT FROM '1007'
         UNION ALL
         -- Catalog history rows are post-transaction. Distinct stable installation markers bind
         -- those scripts; installed() separately requires all successful exact script identities.
@@ -122,7 +125,9 @@ BEGIN
         UNION ALL
         SELECT 'MIGRATION','catalog-installation:1005','V1005__automation_catalog_view_options.sql'
         UNION ALL
-        SELECT 'MIGRATION','catalog-installation:1006','V1006__automation_faction_standing_retention.sql'
+        SELECT 'MIGRATION','catalog-installation:1006','V1006__automation_catalog_fixed_timezone.sql'
+        UNION ALL
+        SELECT 'MIGRATION','catalog-installation:1007','V1007__automation_faction_standing_retention.sql'
     )
     SELECT jsonb_agg(jsonb_build_object('kind',kind,'identity',identity,
         'definitionDigest','sha256:'||encode(sha256(convert_to(definition,'UTF8')),'hex'))
