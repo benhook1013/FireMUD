@@ -3,6 +3,8 @@
 from base64 import b64encode
 
 FIRST_OPEN_DATABASE_ROLE = "game_session_first_open"
+_FIXTURE_SCHEMA = "game_session_first_open_fixture"
+_LOCK_ROUTINE = f"{_FIXTURE_SCHEMA}.lock_run_owned_first_open_admission_representations()"
 _CREDENTIAL = "game-session-first-open-database"
 _PASSWORD_ENV = "FIREMUD_POSTGRES_PASSWORD"
 _FIRST_OPEN_ENVIRONMENT = {
@@ -28,11 +30,11 @@ BEGIN
 END;
 """
 FIRST_OPEN_ADMISSION_LOCK_INSTALL = f"""
-CREATE FUNCTION game_session_service.lock_run_owned_first_open_admission_representations()
+CREATE FUNCTION {_LOCK_ROUTINE}
 RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog
 AS $lock${_ADMISSION_LOCK_BODY}$lock$;
-REVOKE ALL ON FUNCTION game_session_service.lock_run_owned_first_open_admission_representations() FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION game_session_service.lock_run_owned_first_open_admission_representations()
+REVOKE ALL ON FUNCTION {_LOCK_ROUTINE} FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION {_LOCK_ROUTINE}
 TO game_session_first_open;
 """
 
@@ -73,6 +75,12 @@ GRANT USAGE ON SEQUENCE
     game_session_service.gameplay_admission_pointer_id_seq,
     game_session_service.gameplay_admission_pointer_event_id_seq
 TO game_session_first_open;
+-- The fixture lock is outside the migrated service schema's sealed runtime catalog.
+SELECT format('CREATE SCHEMA {_FIXTURE_SCHEMA} AUTHORIZATION %I', pg_get_userbyid(relowner))
+FROM pg_class WHERE oid = 'game_session_service.gameplay_admission_pointer'::regclass
+\gexec
+REVOKE ALL ON SCHEMA {_FIXTURE_SCHEMA} FROM PUBLIC;
+GRANT USAGE ON SCHEMA {_FIXTURE_SCHEMA} TO game_session_first_open;
 SELECT format('SET LOCAL ROLE %I', pg_get_userbyid(relowner))
 FROM pg_class WHERE oid = 'game_session_service.gameplay_admission_pointer'::regclass
 \gexec
@@ -80,7 +88,7 @@ FROM pg_class WHERE oid = 'game_session_service.gameplay_admission_pointer'::reg
 COMMIT;
 """
 
-_ROLE_READBACK = """
+_ROLE_READBACK = f"""
 WITH excluded(name) AS (VALUES
     ('gameplay_command'), ('player_command_history'), ('player_command_history_retention_sweep_state'),
     ('remote_command_coordinator'), ('remote_followup'), ('remote_followup_result'), ('resume_transcript_entry'),
@@ -89,7 +97,7 @@ WITH excluded(name) AS (VALUES
 SELECT current_user = :'role' AND session_user = current_user
     AND EXISTS (
         SELECT FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang
-        WHERE p.oid = to_regprocedure('game_session_service.lock_run_owned_first_open_admission_representations()')
+        WHERE p.oid = to_regprocedure('{_LOCK_ROUTINE}')
             AND p.prosecdef AND p.prokind = 'f' AND p.prorettype = 'void'::regtype
             AND p.proowner = (SELECT relowner FROM pg_class
                 WHERE oid = 'game_session_service.gameplay_admission_pointer'::regclass)
@@ -104,12 +112,23 @@ SELECT current_user = :'role' AND session_user = current_user
     AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member = r.oid)
     AND NOT has_database_privilege(current_database(), 'CREATE')
     AND NOT has_schema_privilege('game_session_service', 'CREATE')
+    AND has_schema_privilege('{_FIXTURE_SCHEMA}', 'USAGE')
+    AND NOT has_schema_privilege('{_FIXTURE_SCHEMA}', 'CREATE')
+    AND EXISTS (
+        SELECT FROM pg_namespace n
+        WHERE n.nspname = '{_FIXTURE_SCHEMA}'
+            AND n.nspowner = (SELECT relowner FROM pg_class
+                WHERE oid = 'game_session_service.gameplay_admission_pointer'::regclass)
+            AND NOT EXISTS (
+                SELECT FROM aclexplode(coalesce(n.nspacl, acldefault('n', n.nspowner))) acl
+                WHERE acl.grantee = 0
+            )
+    )
     AND NOT EXISTS (
         SELECT FROM pg_proc p
         JOIN pg_namespace n ON n.oid = p.pronamespace
-        WHERE n.nspname = 'game_session_service' AND p.prosecdef
-            AND p.oid IS DISTINCT FROM to_regprocedure(
-                'game_session_service.lock_run_owned_first_open_admission_representations()')
+        WHERE n.nspname IN ('game_session_service', '{_FIXTURE_SCHEMA}') AND p.prosecdef
+            AND p.oid IS DISTINCT FROM to_regprocedure('{_LOCK_ROUTINE}')
             AND has_function_privilege(p.oid, 'EXECUTE')
     )
     AND NOT EXISTS (
