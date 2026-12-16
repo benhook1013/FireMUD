@@ -50,9 +50,9 @@ RUNTIME_CATALOG_READERS = {
 }
 RECEIVER_ENTRYPOINT = f"""attempt=0
 while [ "$attempt" -lt 240 ]; do
-  if test -s {RECEIVER_MOUNT}/pod-ip && test -s {RECEIVER_MOUNT}/pod-uid; then
-    test "$(cat {RECEIVER_MOUNT}/pod-ip)" = "$FIREMUD_KIND_POD_IP"
-    test "$(cat {RECEIVER_MOUNT}/pod-uid)" = "$FIREMUD_KIND_POD_UID"
+  if test -s {RECEIVER_MOUNT}/pod-ip && test -s {RECEIVER_MOUNT}/pod-uid &&
+    test "$(cat {RECEIVER_MOUNT}/pod-ip)" = "$FIREMUD_KIND_POD_IP" &&
+    test "$(cat {RECEIVER_MOUNT}/pod-uid)" = "$FIREMUD_KIND_POD_UID"; then
     exec /usr/local/bin/start-service.sh
   fi
   attempt=$((attempt + 1))
