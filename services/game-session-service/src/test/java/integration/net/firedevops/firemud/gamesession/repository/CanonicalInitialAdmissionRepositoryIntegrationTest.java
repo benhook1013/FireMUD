@@ -3,6 +3,7 @@ package integration.net.firedevops.firemud.gamesession.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -2770,6 +2771,14 @@ class CanonicalInitialAdmissionRepositoryIntegrationTest {
     var historicalCatalog = mock(GameSessionCanonicalRealmCatalogRepository.class);
     when(historicalCatalog.readByRequest(NAMESPACE, CATALOG_REQUEST))
         .thenReturn(java.util.Optional.of(prepared.catalog()));
+    var immutableCatalogLookup =
+        GameSessionCanonicalRealmCatalogRepository.class.getDeclaredMethod(
+            "readImmutableByRequest", String.class, UUID.class);
+    immutableCatalogLookup.setAccessible(true);
+    immutableCatalogLookup.invoke(
+        doReturn(java.util.Optional.of(prepared.catalog())).when(historicalCatalog),
+        NAMESPACE,
+        CATALOG_REQUEST);
     when(historicalCatalog.lockExactInitialPublicProduction(
             NAMESPACE,
             TENANT,
