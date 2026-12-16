@@ -34,6 +34,26 @@ class FixedDemoAutomationSqlCoveragePostgresIntegrationTest {
           "faction_standing",
           "script_work_items",
           "plugin_runtime_states",
+          "script_event_ingress_audit",
+          "script_event_audit",
+          "script_handoff_events",
+          "script_dead_letter_replay_requests",
+          "script_dead_letter_replay_results",
+          "plugin_runtime_request_history",
+          "plugin_runtime_events",
+          "script_patch_pin_projections",
+          "script_patch_instance_rollout_projections",
+          "script_patch_instance_rollout_events",
+          "automation_admission_states",
+          "automation_admission_request_history",
+          "scripts",
+          "script_event_bindings",
+          "script_schedule_definitions",
+          "factions",
+          "script_patch_readiness_projections",
+          "script_patch_base_bindings",
+          "saga_instance",
+          "saga_step",
           "script_schedule_instances");
 
   @Container
@@ -73,7 +93,8 @@ class FixedDemoAutomationSqlCoveragePostgresIntegrationTest {
   void populatedInstalledSourceRefusesInTheSameLimitedSession() {
     try (var db = migratedFixture()) {
       var limited = limitedLogin(db);
-      // The last relation exercises the complete traversal after six successful empty reads.
+      // The last relation exercises the full traversal of payload, authority, source and Saga
+      // tables.
       db.dsl()
           .execute(
               """
@@ -212,6 +233,7 @@ class FixedDemoAutomationSqlCoveragePostgresIntegrationTest {
     db.dsl().execute("REVOKE TEMPORARY ON DATABASE " + postgres.getDatabaseName() + " FROM PUBLIC");
     db.dsl().execute("GRANT USAGE ON SCHEMA " + db.schema() + " TO " + login);
     db.dsl().execute("GRANT SELECT ON " + String.join(", ", RELATIONS) + " TO " + login);
+    db.dsl().execute("GRANT SELECT ON automation_runtime_family_classification TO " + login);
 
     var installationIds =
         db.dsl()

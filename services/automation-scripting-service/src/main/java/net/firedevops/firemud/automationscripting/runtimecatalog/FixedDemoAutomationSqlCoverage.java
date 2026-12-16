@@ -19,6 +19,26 @@ public final class FixedDemoAutomationSqlCoverage {
           "faction_standing",
           "script_work_items",
           "plugin_runtime_states",
+          "script_event_ingress_audit",
+          "script_event_audit",
+          "script_handoff_events",
+          "script_dead_letter_replay_requests",
+          "script_dead_letter_replay_results",
+          "plugin_runtime_request_history",
+          "plugin_runtime_events",
+          "script_patch_pin_projections",
+          "script_patch_instance_rollout_projections",
+          "script_patch_instance_rollout_events",
+          "automation_admission_states",
+          "automation_admission_request_history",
+          "scripts",
+          "script_event_bindings",
+          "script_schedule_definitions",
+          "factions",
+          "script_patch_readiness_projections",
+          "script_patch_base_bindings",
+          "saga_instance",
+          "saga_step",
           "script_schedule_instances");
 
   private final DSLContext owner;
@@ -48,6 +68,7 @@ public final class FixedDemoAutomationSqlCoverage {
       tx.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
       tx.execute("SET LOCAL search_path = pg_catalog");
       requireLimitedSession(tx);
+      requireCompleteBlockingRoster(tx);
       for (String relation : RELATIONS) {
         requireEmptyRelation(tx, relation);
       }
@@ -92,6 +113,24 @@ public final class FixedDemoAutomationSqlCoverage {
         || !Boolean.TRUE.equals(session.get("limited", Boolean.class))
         || !Boolean.TRUE.equals(session.get("read_only_schema", Boolean.class))) {
       throw refused("session role or schema access is not read-only limited");
+    }
+  }
+
+  private void requireCompleteBlockingRoster(DSLContext tx) {
+    var installedBlocking =
+        tx.fetch(
+                """
+                SELECT relation_name
+                FROM {0}
+                WHERE component_name='' AND fresh_disposition IN (
+                  'STATE_CLASS_UNKNOWN_BLOCKING','NAMESPACE_MAPPING_BLOCKING',
+                  'OWNERSHIP_DRIFT_BLOCKING','RUNTIME_EVIDENCE_BLOCKING'
+                )
+                """,
+                DSL.name(installation.schema(), "automation_runtime_family_classification"))
+            .getValues("relation_name", String.class);
+    if (installedBlocking.isEmpty() || !RELATIONS.containsAll(installedBlocking)) {
+      throw refused("installed catalog has an uncovered blocking relation");
     }
   }
 
