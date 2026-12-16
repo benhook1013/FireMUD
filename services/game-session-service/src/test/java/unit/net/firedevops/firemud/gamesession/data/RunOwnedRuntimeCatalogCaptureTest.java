@@ -125,9 +125,9 @@ class RunOwnedRuntimeCatalogCaptureTest {
                "families":[{"familyId":"gameplay_command","relation":"gameplay_command","component":"",
                 "role":"RUNTIME_PAYLOAD","stateClass":"UNKNOWN","freshDisposition":"STATE_CLASS_UNKNOWN_BLOCKING","retentionDisposition":"UNRESOLVED_RETAINED","ownerConsequence":"Controlled fixture."}],
                "schemaFacts":[{"kind":"TABLE","identity":"gameplay_command",
-                 "definitionDigest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}], "nonSqlGaps":[%s]}
+                 "definitionDigest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}], "nonSqlGaps":[GAPS]}
               """
-                      .formatted(gameSessionGaps()))
+                      .replace("GAPS", gameSessionGaps()))
                   .getBytes(UTF_8)));
 
   @Test
@@ -317,9 +317,9 @@ class RunOwnedRuntimeCatalogCaptureTest {
         .sorted()
         .map(id ->
             """
-            {"id":"%s","disposition":"UNRESOLVED_BLOCKING","ownerConsequence":"Controlled fixture."}
+            {"id":"GAP_ID","disposition":"UNRESOLVED_BLOCKING","ownerConsequence":"Controlled fixture."}
             """
-                .formatted(id))
+                .replace("GAP_ID", id))
         .collect(Collectors.joining(","));
   }
 }

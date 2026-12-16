@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.data;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -21,8 +22,12 @@ import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ObjectNode;
 
 /** Publishes source observations inside the installer-owned disposable fixture mount. */
+@SuppressFBWarnings(
+    value = "DMI_HARDCODED_ABSOLUTE_FILENAME",
+    justification = "The protected fixture output requires this exact installer-owned mount.")
 public final class RunOwnedRuntimeCatalogOutput {
   private static final Path DIRECTORY = Path.of("/run/firemud-kind-runtime-catalog");
+
   private static final String FILE_NAME = "catalogs.json";
   private static final String SCHEMA = "firemud-run-owned-runtime-catalog-capture/v1";
   private static final JsonMapper JSON = JsonMapper.builder().build();

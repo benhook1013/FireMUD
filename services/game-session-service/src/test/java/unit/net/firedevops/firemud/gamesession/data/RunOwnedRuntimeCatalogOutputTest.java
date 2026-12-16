@@ -11,6 +11,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Base64;
+import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog;
 import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalogCodec;
@@ -164,7 +165,8 @@ class RunOwnedRuntimeCatalogOutputTest {
 
   private void assertEntries(String... expected) throws IOException {
     try (var entries = Files.list(directory)) {
-      assertThat(entries.map(path -> path.getFileName().toString()).toList())
+      assertThat(
+              entries.map(path -> Objects.requireNonNull(path.getFileName()).toString()).toList())
           .containsExactlyInAnyOrder(expected);
     }
   }

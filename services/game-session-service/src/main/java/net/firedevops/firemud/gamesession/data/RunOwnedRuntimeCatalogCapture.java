@@ -1,10 +1,12 @@
 package net.firedevops.firemud.gamesession.data;
 
 import com.google.protobuf.ByteString;
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.automation.AutomationRuntimeFamilyCatalog;
 import net.firedevops.firemud.common.automation.AutomationRuntimeFamilyCatalogCodec;
@@ -67,8 +69,11 @@ public final class RunOwnedRuntimeCatalogCapture {
     }
 
     var worldRequest = new WorldRuntimeFamilyCatalog.Request(readRequestId, NAMESPACE);
-    var worldEvidence = readAfterPossibleCommit(() -> world.read(worldRequest));
-    requireExactRequest(worldRequest, worldEvidence == null ? null : worldEvidence.request());
+    var worldEvidence =
+        requireExactEvidence(
+            readAfterPossibleCommit(() -> world.read(worldRequest)),
+            worldRequest,
+            WorldRuntimeFamilyCatalog.Evidence::request);
     var worldSource =
         new SourceSnapshot<>(
             worldEvidence,
@@ -77,8 +82,11 @@ public final class RunOwnedRuntimeCatalogCapture {
             worldEvidence.catalog().digest());
 
     var entityRequest = new EntityRuntimeFamilyCatalog.Request(readRequestId, NAMESPACE);
-    var entityEvidence = readAfterPossibleCommit(() -> entity.read(entityRequest));
-    requireExactRequest(entityRequest, entityEvidence == null ? null : entityEvidence.request());
+    var entityEvidence =
+        requireExactEvidence(
+            readAfterPossibleCommit(() -> entity.read(entityRequest)),
+            entityRequest,
+            EntityRuntimeFamilyCatalog.Evidence::request);
     var entitySource =
         new SourceSnapshot<>(
             entityEvidence,
@@ -87,9 +95,11 @@ public final class RunOwnedRuntimeCatalogCapture {
             entityEvidence.catalog().digest());
 
     var automationRequest = new AutomationRuntimeFamilyCatalog.Request(readRequestId, NAMESPACE);
-    var automationEvidence = readAfterPossibleCommit(() -> automation.read(automationRequest));
-    requireExactRequest(
-        automationRequest, automationEvidence == null ? null : automationEvidence.request());
+    var automationEvidence =
+        requireExactEvidence(
+            readAfterPossibleCommit(() -> automation.read(automationRequest)),
+            automationRequest,
+            AutomationRuntimeFamilyCatalog.Evidence::request);
     var automationSource =
         new SourceSnapshot<>(
             automationEvidence,
@@ -99,8 +109,11 @@ public final class RunOwnedRuntimeCatalogCapture {
             automationEvidence.catalog().digest());
 
     var socialRequest = new SocialRuntimeFamilyCatalog.Request(readRequestId, NAMESPACE);
-    var socialEvidence = readAfterPossibleCommit(() -> social.read(socialRequest));
-    requireExactRequest(socialRequest, socialEvidence == null ? null : socialEvidence.request());
+    var socialEvidence =
+        requireExactEvidence(
+            readAfterPossibleCommit(() -> social.read(socialRequest)),
+            socialRequest,
+            SocialRuntimeFamilyCatalog.Evidence::request);
     var socialSource =
         new SourceSnapshot<>(
             socialEvidence,
@@ -109,9 +122,11 @@ public final class RunOwnedRuntimeCatalogCapture {
             socialEvidence.catalog().digest());
 
     var gameSessionRequest = new GameSessionRuntimeFamilyCatalog.Request(readRequestId, NAMESPACE);
-    var gameSessionEvidence = gameSession.capture(gameSessionRequest);
-    requireExactRequest(
-        gameSessionRequest, gameSessionEvidence == null ? null : gameSessionEvidence.request());
+    var gameSessionEvidence =
+        requireExactEvidence(
+            gameSession.capture(gameSessionRequest),
+            gameSessionRequest,
+            GameSessionRuntimeFamilyCatalog.Evidence::request);
     var gameSessionSource =
         new SourceSnapshot<>(
             gameSessionEvidence,
@@ -137,11 +152,12 @@ public final class RunOwnedRuntimeCatalogCapture {
     return read.get();
   }
 
-  private static <R> void requireExactRequest(R expected, R observed) {
-    if (!expected.equals(observed)) {
+  private static <E, R> E requireExactEvidence(E evidence, R expected, Function<E, R> request) {
+    if (evidence == null || !expected.equals(request.apply(evidence))) {
       throw new IllegalStateException(
           "Missing or mismatched runtime catalog evidence for " + expected);
     }
+    return evidence;
   }
 
   public record Capture(
@@ -154,6 +170,10 @@ public final class RunOwnedRuntimeCatalogCapture {
   /**
    * The digest binds the catalog payload. The frame additionally binds the request and snapshot.
    */
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP",
+      justification =
+          "The frame is stored in an immutable protobuf ByteString created by copyFrom.")
   public record SourceSnapshot<E>(
       E evidence, ByteString exactFrame, long catalogEpoch, String catalogDigest) {}
 }
