@@ -433,14 +433,21 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
     try (Fixture f = fixture(null)) {
       Request read = request();
       var original = f.owner().read(read);
+      long installedEpoch = original.catalog().catalogEpoch();
+      assertThat(installedEpoch).isEqualTo(8);
+      long installedRows = f.count("world_runtime_family_catalog_epoch");
+      assertThat(installedRows).isEqualTo(installedEpoch);
+      long futureEpoch = installedEpoch + 1;
       // Controlled owner-local revision installation, not a runtime catalog mutation API.
       f.dsl.execute(
           "INSERT INTO world_runtime_family_classification VALUES"
               + " ('region_instance.name','region_instance','name','RUNTIME_PAYLOAD','S3','REQUIRED_TOPOLOGY')");
       f.dsl.execute(
           "INSERT INTO world_runtime_family_catalog_epoch(catalog_epoch,catalog_bytes,catalog_digest)"
-              + " SELECT 8,bytes,'sha256:'||encode(sha256(bytes),'hex') FROM"
-              + " (SELECT world_runtime_family_catalog_bytes(8) AS bytes) revised");
+              + " SELECT ?,bytes,'sha256:'||encode(sha256(bytes),'hex') FROM"
+              + " (SELECT world_runtime_family_catalog_bytes(?) AS bytes) revised",
+          futureEpoch,
+          futureEpoch);
       assertThatThrownBy(() -> f.owner().readExact(read))
           .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
       assertThatThrownBy(() -> f.owner().read(read))
@@ -453,9 +460,9 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
                   .get(0, byte[].class))
           .isEqualTo(WorldRuntimeFamilyCatalogCodec.evidenceBytes(original));
       var revised = f.owner().read(request());
-      assertThat(revised.catalog().catalogEpoch()).isEqualTo(8);
+      assertThat(revised.catalog().catalogEpoch()).isEqualTo(futureEpoch);
       assertThat(revised.catalog().digest()).isNotEqualTo(original.catalog().digest());
-      assertThat(f.count("world_runtime_family_catalog_epoch")).isEqualTo(8);
+      assertThat(f.count("world_runtime_family_catalog_epoch")).isEqualTo(installedRows + 1);
     }
   }
 

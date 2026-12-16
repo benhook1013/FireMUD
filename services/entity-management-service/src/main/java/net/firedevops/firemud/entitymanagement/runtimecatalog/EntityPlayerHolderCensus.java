@@ -101,14 +101,26 @@ final class EntityPlayerHolderCensus {
       UUID actor,
       UUID namespace,
       PlayableStateScope scope) {
-    if (physicalTenantId <= 0 || physicalCharacterId <= 0
-        || !nonNil(tenant) || !nonNil(account) || !nonNil(actor) || !nonNil(namespace)) {
+    if (physicalTenantId <= 0
+        || physicalCharacterId <= 0
+        || !nonNil(tenant)
+        || !nonNil(account)
+        || !nonNil(actor)
+        || !nonNil(namespace)) {
       throw hold();
     }
-    var player = new Player(namespace, EntityPlayerHolderRootReader.mapScope(scope), physicalCharacterId);
+    var player =
+        new Player(namespace, EntityPlayerHolderRootReader.mapScope(scope), physicalCharacterId);
     var records =
         dsl.fetch(
-            READ, physicalCharacterId, physicalTenantId, tenant, account, actor, namespace, scope.name());
+            READ,
+            physicalCharacterId,
+            physicalTenantId,
+            tenant,
+            account,
+            actor,
+            namespace,
+            scope.name());
     List<PhysicalRow> rows = new ArrayList<>(records.size());
     for (var row : records) {
       rows.add(
@@ -145,13 +157,19 @@ final class EntityPlayerHolderCensus {
     var uniqueBacking = new HashSet<Key>();
     var members = new ArrayList<Member>(rows.size());
     for (var row : rows) {
-      Key parent = row.parentContainerId() == null ? null : new Key(Family.CONTAINER, row.parentContainerId());
+      Key parent =
+          row.parentContainerId() == null
+              ? null
+              : new Key(Family.CONTAINER, row.parentContainerId());
       Key backing = row.backingItemId() == null ? null : new Key(Family.ITEM, row.backingItemId());
       if (parent != null && !seen.containsKey(parent)) throw hold();
       if (row.key().family() == Family.CONTAINER) {
         var item = backing == null ? null : seen.get(backing);
-        if (parent != null || item == null || item.parentContainerId() != null
-            || item.itemDefinitionRowId() != row.itemDefinitionRowId() || !uniqueBacking.add(backing)) {
+        if (parent != null
+            || item == null
+            || item.parentContainerId() != null
+            || item.itemDefinitionRowId() != row.itemDefinitionRowId()
+            || !uniqueBacking.add(backing)) {
           throw hold();
         }
       } else if (backing != null) {
@@ -166,7 +184,8 @@ final class EntityPlayerHolderCensus {
   }
 
   private static boolean nonNil(UUID value) {
-    return value != null && (value.getMostSignificantBits() != 0 || value.getLeastSignificantBits() != 0);
+    return value != null
+        && (value.getMostSignificantBits() != 0 || value.getLeastSignificantBits() != 0);
   }
 
   private static IllegalStateException hold() {

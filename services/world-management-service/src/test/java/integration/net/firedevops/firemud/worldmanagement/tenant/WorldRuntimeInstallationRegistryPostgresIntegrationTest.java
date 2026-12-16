@@ -389,11 +389,26 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
       var retainedSnapshots = f.retainedRows("world_runtime_family_catalog_snapshot");
       var retainedHistory = f.retainedRows(HISTORY);
 
-      migration(f.source, f.schema, null).migrate();
-
-      var current = catalog.read(new Request(UUID.randomUUID(), NAMESPACE)).catalog();
-      assertThat(current.catalogEpoch()).isEqualTo(historical.catalog().catalogEpoch() + 1);
+      assertThat(historical.catalog().catalogEpoch()).isEqualTo(6);
+      var ledgerMigration = migration(f.source, f.schema, "1070.1");
+      ledgerMigration.migrate();
+      assertThat(ledgerMigration.info().current().getVersion().getVersion()).isEqualTo("1070.1");
+      var ledger = catalog.read(new Request(UUID.randomUUID(), NAMESPACE)).catalog();
+      assertThat(ledger.catalogEpoch()).isEqualTo(historical.catalog().catalogEpoch() + 1);
+      assertThat(ledger.families())
+          .extracting(WorldRuntimeFamilyCatalog.Family::familyId)
+          .contains(
+              "world_runtime_termination_owner_snapshot", "world_runtime_termination_owner_ack");
       assertThat(f.retainedRows("world_runtime_family_catalog_epoch")).containsAll(retainedEpochs);
+      var ledgerEpochs = f.retainedRows("world_runtime_family_catalog_epoch");
+
+      var replayMigration = migration(f.source, f.schema, "1070.2");
+      replayMigration.migrate();
+      assertThat(replayMigration.info().current().getVersion().getVersion()).isEqualTo("1070.2");
+      var current = catalog.read(new Request(UUID.randomUUID(), NAMESPACE)).catalog();
+      assertThat(current.catalogEpoch()).isEqualTo(ledger.catalogEpoch() + 1);
+      assertThat(current.catalogEpoch()).isEqualTo(8);
+      assertThat(f.retainedRows("world_runtime_family_catalog_epoch")).containsAll(ledgerEpochs);
       assertThat(f.retainedRows("world_runtime_family_catalog_snapshot"))
           .containsAll(retainedSnapshots);
       assertThat(f.retainedRows(HISTORY)).containsAll(retainedHistory);

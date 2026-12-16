@@ -85,7 +85,8 @@ class EntityPlayerHolderRootReaderPostgresIntegrationTest {
             .get(0, Long.class);
 
     long templateId =
-        dsl.fetchSingle("INSERT INTO items (tenant_id, name) VALUES (73, 'Fixture Tool') RETURNING id")
+        dsl.fetchSingle(
+                "INSERT INTO items (tenant_id, name) VALUES (73, 'Fixture Tool') RETURNING id")
             .get(0, Long.class);
     long itemId =
         dsl.fetchSingle(
@@ -110,24 +111,24 @@ class EntityPlayerHolderRootReaderPostgresIntegrationTest {
                 templateId));
     var reader = new EntityPlayerHolderRootReader(dsl);
     assertThat(reader.requireCurrentRoot(73, holderRowId, tenant, account, actor, namespace, scope))
-        .isEqualTo(new EntityHolderClosure.Player(namespace, EntityHolderClosure.Scope.SHARED, holderRowId));
+        .isEqualTo(
+            new EntityHolderClosure.Player(
+                namespace, EntityHolderClosure.Scope.SHARED, holderRowId));
     assertThatIllegalStateException()
-        .isThrownBy(
-            () ->
-                reader.requireCurrentRoot(
-                    73,
-                    holderRowId,
-                    tenant,
-                    account,
-                    actor,
-                    namespace,
-                    PlayableStateScope.PLAYABLE_STATE_SCOPE_ISOLATED))
+        .isThrownBy(() ->
+            reader.requireCurrentRoot(
+                73,
+                holderRowId,
+                tenant,
+                account,
+                actor,
+                namespace,
+                PlayableStateScope.PLAYABLE_STATE_SCOPE_ISOLATED))
         .withMessage("Entity player holder root is not qualified");
     assertThatIllegalStateException()
-        .isThrownBy(
-            () ->
-                reader.requireCurrentRoot(
-                    73, holderRowId, tenant, account, actor, UUID.randomUUID(), scope))
+        .isThrownBy(() ->
+            reader.requireCurrentRoot(
+                73, holderRowId, tenant, account, actor, UUID.randomUUID(), scope))
         .withMessage("Entity player holder root is not qualified");
   }
 }

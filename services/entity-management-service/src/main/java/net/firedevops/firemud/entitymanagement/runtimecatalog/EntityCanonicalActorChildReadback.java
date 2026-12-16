@@ -100,6 +100,7 @@ final class EntityCanonicalActorChildReadback {
   }
 
   private static boolean nonNil(UUID value) {
-    return value != null && (value.getMostSignificantBits() != 0 || value.getLeastSignificantBits() != 0);
+    return value != null
+        && (value.getMostSignificantBits() != 0 || value.getLeastSignificantBits() != 0);
   }
 }

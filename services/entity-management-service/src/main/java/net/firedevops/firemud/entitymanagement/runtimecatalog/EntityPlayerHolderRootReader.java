@@ -31,29 +31,34 @@ final class EntityPlayerHolderRootReader {
       UUID characterId,
       UUID namespaceId,
       PlayableStateScope scope) {
-    if (holderTenantRowId <= 0 || characterRowId <= 0 || !nonNil(tenantId) || !nonNil(accountId)
-        || !nonNil(characterId) || !nonNil(namespaceId)) {
+    if (holderTenantRowId <= 0
+        || characterRowId <= 0
+        || !nonNil(tenantId)
+        || !nonNil(accountId)
+        || !nonNil(characterId)
+        || !nonNil(namespaceId)) {
       throw unqualified();
     }
     Scope holderScope = mapScope(scope);
     var configured = ENTITY_PLAYABLE_STATE_NAMESPACE_SCOPES;
-    var roots = dsl.select(CHARACTERS.ID, configured.PLAYABLE_STATE_NAMESPACE_ID)
-        .from(CHARACTERS)
-        .join(configured)
-        .on(configured.TENANT_UUID.eq(CHARACTERS.TENANT_UUID))
-        .and(configured.PLAYABLE_STATE_NAMESPACE_ID.eq(CHARACTERS.PLAYABLE_STATE_NAMESPACE_ID))
-        .and(configured.PLAYABLE_STATE_SCOPE.eq(CHARACTERS.PLAYABLE_STATE_SCOPE))
-        .where(CHARACTERS.ID.eq(characterRowId))
-        .and(CHARACTERS.TENANT_ID.eq(holderTenantRowId))
-        .and(CHARACTERS.TENANT_UUID.eq(tenantId))
-        .and(CHARACTERS.ACCOUNT_UUID.eq(accountId))
-        .and(CHARACTERS.CHARACTER_UUID.eq(characterId))
-        .and(configured.PLAYABLE_STATE_NAMESPACE_ID.eq(namespaceId))
-        .and(configured.PLAYABLE_STATE_SCOPE.eq(scope.name()))
-        .and(CHARACTERS.ACTOR_IDENTITY_STATUS.eq(ActorIdentityStatus.OWNER_RESOLVED.name()))
-        .and(CHARACTERS.ACTOR_IDENTITY_QUARANTINE_REASON.isNull())
-        .limit(2)
-        .fetch();
+    var roots =
+        dsl.select(CHARACTERS.ID, configured.PLAYABLE_STATE_NAMESPACE_ID)
+            .from(CHARACTERS)
+            .join(configured)
+            .on(configured.TENANT_UUID.eq(CHARACTERS.TENANT_UUID))
+            .and(configured.PLAYABLE_STATE_NAMESPACE_ID.eq(CHARACTERS.PLAYABLE_STATE_NAMESPACE_ID))
+            .and(configured.PLAYABLE_STATE_SCOPE.eq(CHARACTERS.PLAYABLE_STATE_SCOPE))
+            .where(CHARACTERS.ID.eq(characterRowId))
+            .and(CHARACTERS.TENANT_ID.eq(holderTenantRowId))
+            .and(CHARACTERS.TENANT_UUID.eq(tenantId))
+            .and(CHARACTERS.ACCOUNT_UUID.eq(accountId))
+            .and(CHARACTERS.CHARACTER_UUID.eq(characterId))
+            .and(configured.PLAYABLE_STATE_NAMESPACE_ID.eq(namespaceId))
+            .and(configured.PLAYABLE_STATE_SCOPE.eq(scope.name()))
+            .and(CHARACTERS.ACTOR_IDENTITY_STATUS.eq(ActorIdentityStatus.OWNER_RESOLVED.name()))
+            .and(CHARACTERS.ACTOR_IDENTITY_QUARANTINE_REASON.isNull())
+            .limit(2)
+            .fetch();
     if (roots.size() != 1) throw unqualified();
     var root = roots.getFirst();
     return new Player(root.value2(), holderScope, root.value1());
@@ -66,7 +71,8 @@ final class EntityPlayerHolderRootReader {
   }
 
   private static boolean nonNil(UUID value) {
-    return value != null && (value.getMostSignificantBits() != 0 || value.getLeastSignificantBits() != 0);
+    return value != null
+        && (value.getMostSignificantBits() != 0 || value.getLeastSignificantBits() != 0);
   }
 
   private static IllegalStateException unqualified() {

@@ -46,16 +46,27 @@ class EntityPlayerHolderRootReaderTest {
         context -> {
           assertThat(context.sql().toLowerCase(Locale.ROOT))
               .startsWith("select ")
-              .contains("join", "entity_playable_state_namespace_scopes", "actor_identity_quarantine_reason");
+              .contains(
+                  "join",
+                  "entity_playable_state_namespace_scopes",
+                  "actor_identity_quarantine_reason");
           assertThat(context.bindings())
-              .contains(13L, 19L, TENANT, ACCOUNT, CHARACTER, NAMESPACE,
-                  PLAYABLE_STATE_SCOPE_ISOLATED.name(), "OWNER_RESOLVED");
+              .contains(
+                  13L,
+                  19L,
+                  TENANT,
+                  ACCOUNT,
+                  CHARACTER,
+                  NAMESPACE,
+                  PLAYABLE_STATE_SCOPE_ISOLATED.name(),
+                  "OWNER_RESOLVED");
           var rows = results.newResult(CHARACTERS.ID, namespace);
           for (int i = 0; i < rowCount; i++) {
             rows.add(results.newRecord(CHARACTERS.ID, namespace).values(19L, NAMESPACE));
           }
           return new MockResult[] {new MockResult(rows.size(), rows)};
         };
-    return new EntityPlayerHolderRootReader(DSL.using(new MockConnection(provider), SQLDialect.POSTGRES));
+    return new EntityPlayerHolderRootReader(
+        DSL.using(new MockConnection(provider), SQLDialect.POSTGRES));
   }
 }

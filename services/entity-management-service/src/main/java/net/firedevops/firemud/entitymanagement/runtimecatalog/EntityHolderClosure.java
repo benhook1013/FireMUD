@@ -92,7 +92,9 @@ final class EntityHolderClosure {
       Objects.requireNonNull(holder);
       Objects.requireNonNull(templateDisposition);
       if (key.family() == Family.CONTAINER) {
-        if (backingItem == null || backingItem.family() != Family.ITEM || holder instanceof Inside) {
+        if (backingItem == null
+            || backingItem.family() != Family.ITEM
+            || holder instanceof Inside) {
           throw unqualified();
         }
       } else if (backingItem != null) {
@@ -109,7 +111,8 @@ final class EntityHolderClosure {
     var rowsByKey = new HashMap<Key, Row>();
     Set<Key> backingItems = new HashSet<>();
     for (Row row : ownerRows) {
-      if (!source.tenantId().equals(row.tenantId()) || rowsByKey.putIfAbsent(row.key(), row) != null) {
+      if (!source.tenantId().equals(row.tenantId())
+          || rowsByKey.putIfAbsent(row.key(), row) != null) {
         throw unqualified();
       }
       if (row.backingItem() != null && !backingItems.add(row.backingItem())) throw unqualified();
@@ -132,13 +135,15 @@ final class EntityHolderClosure {
           Row container = required(rowsByKey, inside.container());
           disposition = combine(disposition, container.templateDisposition());
           disposition =
-              combine(disposition, required(rowsByKey, container.backingItem()).templateDisposition());
+              combine(
+                  disposition, required(rowsByKey, container.backingItem()).templateDisposition());
         }
-        applicability = switch (disposition) {
-          case UNCHANGED -> Applicability.S1_SURVIVOR;
-          case OWNER_APPLIED_REMAP -> Applicability.S2_SURVIVOR;
-          case UNRESOLVED -> throw unqualified();
-        };
+        applicability =
+            switch (disposition) {
+              case UNCHANGED -> Applicability.S1_SURVIVOR;
+              case OWNER_APPLIED_REMAP -> Applicability.S2_SURVIVOR;
+              case UNRESOLVED -> throw unqualified();
+            };
       } else {
         throw unqualified();
       }
@@ -148,7 +153,8 @@ final class EntityHolderClosure {
   }
 
   private static Holder root(Row row, Map<Key, Row> rows) {
-    Row container = row.holder() instanceof Inside inside ? required(rows, inside.container()) : row;
+    Row container =
+        row.holder() instanceof Inside inside ? required(rows, inside.container()) : row;
     if (container.key().family() == Family.CONTAINER
         && !container.holder().equals(required(rows, container.backingItem()).holder())) {
       throw unqualified();

@@ -35,18 +35,20 @@ class EntityHolderClosureTest {
     var container = new Key(CONTAINER, 12);
     var unchanged = new Key(ITEM, 13);
     var remapped = new Key(STACK, 14);
-    var rows = List.of(
-        new Row(item, TENANT, player, null, UNCHANGED),
-        new Row(container, TENANT, player, item, UNCHANGED),
-        new Row(unchanged, TENANT, new Inside(container), null, UNCHANGED),
-        new Row(remapped, TENANT, new Inside(container), null, OWNER_APPLIED_REMAP));
+    var rows =
+        List.of(
+            new Row(item, TENANT, player, null, UNCHANGED),
+            new Row(container, TENANT, player, item, UNCHANGED),
+            new Row(unchanged, TENANT, new Inside(container), null, UNCHANGED),
+            new Row(remapped, TENANT, new Inside(container), null, OWNER_APPLIED_REMAP));
     var members = EntityHolderClosure.classify(SOURCE, rows);
     assertThat(members)
         .extracting(EntityHolderClosure.Member::applicability)
         .containsExactly(S1_SURVIVOR, S1_SURVIVOR, S1_SURVIVOR, S2_SURVIVOR);
     assertThat(members).allSatisfy(member -> assertThat(member.root()).isEqualTo(player));
-    assertThat(EntityHolderClosure.classify(
-            new Source(TENANT, NAMESPACE, ISOLATED, "instance-two"), rows))
+    assertThat(
+            EntityHolderClosure.classify(
+                new Source(TENANT, NAMESPACE, ISOLATED, "instance-two"), rows))
         .isEqualTo(members);
   }
 
@@ -55,10 +57,11 @@ class EntityHolderClosureTest {
     var ground = new Ground("instance-one", "room-one");
     var item = new Key(ITEM, 12);
     var container = new Key(CONTAINER, 12);
-    var rows = List.of(
-        new Row(item, TENANT, ground, null, UNRESOLVED),
-        new Row(container, TENANT, ground, item, UNRESOLVED),
-        new Row(new Key(STACK, 14), TENANT, new Inside(container), null, UNRESOLVED));
+    var rows =
+        List.of(
+            new Row(item, TENANT, ground, null, UNRESOLVED),
+            new Row(container, TENANT, ground, item, UNRESOLVED),
+            new Row(new Key(STACK, 14), TENANT, new Inside(container), null, UNRESOLVED));
     assertThat(EntityHolderClosure.classify(SOURCE, rows))
         .allSatisfy(member -> {
           assertThat(member.root()).isEqualTo(ground);
@@ -68,8 +71,8 @@ class EntityHolderClosureTest {
 
   @Test
   void incompleteHolderObservationCannotClassifyItsContents() {
-    var entry = new Row(
-        new Key(STACK, 14), TENANT, new Inside(new Key(CONTAINER, 12)), null, UNCHANGED);
+    var entry =
+        new Row(new Key(STACK, 14), TENANT, new Inside(new Key(CONTAINER, 12)), null, UNCHANGED);
     assertThatThrownBy(() -> EntityHolderClosure.classify(SOURCE, List.of(entry)))
         .isInstanceOf(IllegalArgumentException.class);
   }

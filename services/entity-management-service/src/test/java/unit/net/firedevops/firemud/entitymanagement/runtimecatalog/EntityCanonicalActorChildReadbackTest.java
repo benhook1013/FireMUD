@@ -38,10 +38,9 @@ class EntityCanonicalActorChildReadbackTest {
   void rejectsUnspecifiedScopeBeforeReading() {
     var dsl =
         DSL.using(
-            new MockConnection(
-                context -> {
-                  throw new AssertionError("Unqualified scope must not reach storage");
-                }),
+            new MockConnection(context -> {
+              throw new AssertionError("Unqualified scope must not reach storage");
+            }),
             SQLDialect.POSTGRES);
     assertThat(
             new EntityCanonicalActorChildReadback(dsl)
@@ -49,7 +48,8 @@ class EntityCanonicalActorChildReadbackTest {
         .isSameAs(Hold.UNPROVEN);
   }
 
-  private static EntityCanonicalActorChildReadback.Result read(EntityCanonicalActorChildReadback reader) {
+  private static EntityCanonicalActorChildReadback.Result read(
+      EntityCanonicalActorChildReadback reader) {
     return reader.read(73, 19, TENANT, ACCOUNT, ACTOR, NAMESPACE, PLAYABLE_STATE_SCOPE_SHARED);
   }
 
@@ -60,23 +60,31 @@ class EntityCanonicalActorChildReadbackTest {
     var condition = DSL.field(DSL.name("has_condition"), Boolean.class);
     var dsl =
         DSL.using(
-            new MockConnection(
-                context -> {
-                  assertThat(context.sql().toLowerCase(Locale.ROOT))
-                      .startsWith("select ")
-                      .contains(
-                          "actor_resource_states", "actor_active_conditions",
-                          "entity_tenant_identities", "entity_playable_state_namespace_scopes",
-                          "actor_identity_quarantine_reason");
-                  assertThat(context.bindings())
-                      .contains(73L, 19L, TENANT, ACCOUNT, ACTOR, NAMESPACE,
-                          PLAYABLE_STATE_SCOPE_SHARED.name(), "OWNER_RESOLVED");
-                  var rows = records.newResult(resource, condition);
-                  for (int i = 0; i < count; i++) {
-                    rows.add(records.newRecord(resource, condition).values(hasResource, hasCondition));
-                  }
-                  return new MockResult[] {new MockResult(rows.size(), rows)};
-                }),
+            new MockConnection(context -> {
+              assertThat(context.sql().toLowerCase(Locale.ROOT))
+                  .startsWith("select ")
+                  .contains(
+                      "actor_resource_states",
+                      "actor_active_conditions",
+                      "entity_tenant_identities",
+                      "entity_playable_state_namespace_scopes",
+                      "actor_identity_quarantine_reason");
+              assertThat(context.bindings())
+                  .contains(
+                      73L,
+                      19L,
+                      TENANT,
+                      ACCOUNT,
+                      ACTOR,
+                      NAMESPACE,
+                      PLAYABLE_STATE_SCOPE_SHARED.name(),
+                      "OWNER_RESOLVED");
+              var rows = records.newResult(resource, condition);
+              for (int i = 0; i < count; i++) {
+                rows.add(records.newRecord(resource, condition).values(hasResource, hasCondition));
+              }
+              return new MockResult[] {new MockResult(rows.size(), rows)};
+            }),
             SQLDialect.POSTGRES);
     return new EntityCanonicalActorChildReadback(dsl);
   }

@@ -460,7 +460,8 @@ public final class RunOwnedWorldFixedPresetResources {
     requirePositive(worldInstanceId, "worldInstanceId");
     requirePositive(privateGameInstanceKey, "privateGameInstanceKey");
     requireOriginalPreparingRow(dsl, plan, worldInstanceId, privateGameInstanceKey);
-    MaterializedFixedPreset result = readRetained(dsl, plan, worldInstanceId, privateGameInstanceKey);
+    MaterializedFixedPreset result =
+        readRetained(dsl, plan, worldInstanceId, privateGameInstanceKey);
     requireOriginalPreparingRow(dsl, plan, worldInstanceId, privateGameInstanceKey);
     return result;
   }
