@@ -66,7 +66,7 @@ reuse_pre_v1_signer_fixtures() {
   done
   root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
   python3 "$root_dir/dev-tools/smoke/pre-v1-signer-fixtures.py" "$out" "$cert_root/authority" \
-    --check-retained --validator-leaf "$cert_root/workloads/game-session-service/client.crt" \
+    --check-retained --compose-bind-mounts --validator-leaf "$cert_root/workloads/game-session-service/client.crt" \
     --account-leaf "$cert_root/workloads/account-service/client.crt" || return 1
   _export_pre_v1_signer_fixtures "$out"
 }
