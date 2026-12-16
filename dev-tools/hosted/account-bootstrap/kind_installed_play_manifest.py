@@ -252,6 +252,9 @@ def serve_installed_play_fixture(
         digest=digest,
         verify_installation=verify_current,
         verify_terminal=verify_terminal,
+        # First OPEN runs separate, bounded World preparation and activation calls under this owner.
+        total_seconds=180 if manifest.first_open_only else 120,
+        idle_seconds=15 if manifest.first_open_only else 5,
         after_terminal=complete if coordination_requested or after_terminal is not None or termination_requested else None,
     )
     return termination_result if termination_requested else first_open
