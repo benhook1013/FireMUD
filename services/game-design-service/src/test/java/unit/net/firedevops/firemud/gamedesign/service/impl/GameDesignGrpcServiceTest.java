@@ -859,7 +859,8 @@ class GameDesignGrpcServiceTest {
   void publishPluginVersionMapsImmutableTerminalConflictToTypedError() {
     Mockito.doThrow(
             new IllegalArgumentException(
-                "PLUGIN_VERSION_IMMUTABLE: terminal plugin version cannot be republished; create a new plugin version"))
+                "PLUGIN_VERSION_IMMUTABLE: terminal plugin version cannot be republished; create a"
+                    + " new plugin version"))
         .when(versionService)
         .publishPluginVersion(
             "tenant-1",
@@ -1194,8 +1195,8 @@ class GameDesignGrpcServiceTest {
 
   @Test
   void getCompleteLaunchBindingDeniesCandidateBeforeOwnerRead() {
-    AtomicReference<net.firedevops.firemud.gamedesign.v1.GetCompleteLaunchBindingResponse> ref =
-        new AtomicReference<>();
+    StreamObserver<net.firedevops.firemud.gamedesign.v1.GetCompleteLaunchBindingResponse> observer =
+        Mockito.mock();
     underLaunchPeer(
         "game-session-service",
         () ->
@@ -1208,9 +1209,9 @@ class GameDesignGrpcServiceTest {
                     .setExpectedRequestDigest("request-digest")
                     .setExpectedResultDigest("result-digest")
                     .build(),
-                observerFor(ref)));
+                observer));
 
-    assertEquals("PERMISSION_DENIED", ref.get().getError().getCode());
+    assertCompleteBindingPermissionDenied(observer);
     Mockito.verifyNoInteractions(completeLaunchBindingService);
   }
 
@@ -1371,7 +1372,8 @@ class GameDesignGrpcServiceTest {
 
     assertEquals("VERSION_STATE_MUTATION_UNAVAILABLE", ref.get().getError().getCode());
     assertEquals(
-        "VERSION_STATE_MUTATION_UNAVAILABLE: Canonical lifecycle transition and owner proof are unavailable",
+        "VERSION_STATE_MUTATION_UNAVAILABLE: Canonical lifecycle transition and owner proof are"
+            + " unavailable",
         ref.get().getError().getMessage());
   }
 
@@ -1573,7 +1575,8 @@ class GameDesignGrpcServiceTest {
     Mockito.when(launchDescriptorService.resolveLaunchDescriptor(Mockito.any()))
         .thenThrow(
             new IllegalArgumentException(
-                "LAUNCH_REMAP_REQUIRED: replacement-instance launch requires an approved remapSetId"));
+                "LAUNCH_REMAP_REQUIRED: replacement-instance launch requires an approved"
+                    + " remapSetId"));
 
     AtomicReference<ResolveLaunchDescriptorResponse> ref = new AtomicReference<>();
     underLaunchPeer(
@@ -1687,13 +1690,12 @@ class GameDesignGrpcServiceTest {
             .setExpectedRequestDigest("sha256:" + "a".repeat(64))
             .setExpectedResultDigest("sha256:" + "b".repeat(64))
             .build();
-    AtomicReference<net.firedevops.firemud.gamedesign.v1.GetCompleteLaunchBindingResponse> ref =
-        new AtomicReference<>();
+    StreamObserver<net.firedevops.firemud.gamedesign.v1.GetCompleteLaunchBindingResponse> observer =
+        Mockito.mock();
     underLaunchPeer(
-        "automation-scripting-service",
-        () -> service.getCompleteLaunchBinding(request, observerFor(ref)));
+        "automation-scripting-service", () -> service.getCompleteLaunchBinding(request, observer));
 
-    assertEquals("PERMISSION_DENIED", ref.get().getError().getCode());
+    assertCompleteBindingPermissionDenied(observer);
     Mockito.verifyNoInteractions(completeLaunchBindingService);
   }
 
@@ -1712,12 +1714,12 @@ class GameDesignGrpcServiceTest {
                     .addField(100, UnknownFieldSet.Field.newBuilder().addVarint(1).build())
                     .build())
             .build();
-    AtomicReference<net.firedevops.firemud.gamedesign.v1.GetCompleteLaunchBindingResponse> ref =
-        new AtomicReference<>();
+    StreamObserver<net.firedevops.firemud.gamedesign.v1.GetCompleteLaunchBindingResponse> observer =
+        Mockito.mock();
     underLaunchPeer(
-        "game-session-service", () -> service.getCompleteLaunchBinding(request, observerFor(ref)));
+        "game-session-service", () -> service.getCompleteLaunchBinding(request, observer));
 
-    assertEquals("PERMISSION_DENIED", ref.get().getError().getCode());
+    assertCompleteBindingPermissionDenied(observer);
     Mockito.verifyNoInteractions(completeLaunchBindingService);
   }
 
@@ -1879,6 +1881,17 @@ class GameDesignGrpcServiceTest {
         List.of(
             new TemplateRemapEntryDto(
                 "ENTITY", "CLASS_ASSIGNMENT", "class:warrior", "class:guardian")));
+  }
+
+  private static void assertCompleteBindingPermissionDenied(
+      StreamObserver<net.firedevops.firemud.gamedesign.v1.GetCompleteLaunchBindingResponse>
+          observer) {
+    var error = org.mockito.ArgumentCaptor.forClass(Throwable.class);
+    Mockito.verify(observer).onError(error.capture());
+    assertEquals(
+        io.grpc.Status.Code.PERMISSION_DENIED,
+        io.grpc.Status.fromThrowable(error.getValue()).getCode());
+    Mockito.verifyNoMoreInteractions(observer);
   }
 
   private static final class GenericObserver<T> implements StreamObserver<T> {
