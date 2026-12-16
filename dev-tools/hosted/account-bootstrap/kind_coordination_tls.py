@@ -17,6 +17,8 @@ REPLICA_HOST = "redis-coord-replica"
 REDIS_PORT = 6379
 ENDPOINT = f"{PRIMARY_HOST}:{REDIS_PORT}"
 REPLICA_PRINCIPAL = "coord_replica"
+OWNER_PRINCIPAL = "coord_fixture_owner"
+_OWNER_READ_COMMANDS = "+hello +ping +client|setinfo +client|id +info"
 BASE_CONFIG_SHA256 = "1a49d22e5a1e7572e5a06f14c9c73975fe7f1dce258ddaf8a6117ae201c9d9f0"
 
 ACCOUNT_PREFIX = "FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_COORDINATION_"
@@ -71,6 +73,17 @@ class ReplicaInput:
 
 
 @dataclass(frozen=True)
+class OwnerProbeInput:
+    scope: RunScope
+    primary_password: str = field(repr=False)
+    replica_password: str = field(repr=False)
+
+    @property
+    def key(self):
+        return f"firemud:fixture:coordination:owner-proof:{self.scope.namespace_uid}"
+
+
+@dataclass(frozen=True)
 class CoordinationTransport:
     image: str
     command: tuple[str, ...]
@@ -81,6 +94,7 @@ class CoordinationTransport:
     redis_files: dict[str, bytes] = field(repr=False)
     replica_files: dict[str, bytes] = field(repr=False)
     client_env: dict[str, dict[str, str]] = field(repr=False)
+    owner_probe_key: str | None = None
 
 
 
@@ -199,7 +213,8 @@ def _password(uri, principal):
 
 
 def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client_uris: dict[str, str],
-           command_timeout_ms: int, acknowledgement_timeout_ms: int) -> CoordinationTransport:
+           command_timeout_ms: int, acknowledgement_timeout_ms: int,
+           owner_probe: OwnerProbeInput | None = None) -> CoordinationTransport:
     """Return private install inputs. The caller retains deployment and evidence custody."""
     files = _inputs(scope, pins)
     if (
@@ -223,6 +238,17 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
         or replica.password.encode("ascii") in credentials.values()
     ):
         raise ValueError("Exact Coordination replica topology and independent credential required")
+    if owner_probe is not None and (
+        type(owner_probe) is not OwnerProbeInput
+        or owner_probe.scope != scope
+        or not all(
+            type(password) is str and _SHA256.fullmatch(password)
+            for password in (owner_probe.primary_password, owner_probe.replica_password)
+        )
+        or len({*credentials.values(), replica.password.encode(), owner_probe.primary_password.encode(),
+                owner_probe.replica_password.encode()}) != 5
+    ):
+        raise ValueError("Coordination owner observer requires independent scoped credentials")
     _verify_tls(files)
 
     acl = ["user default reset off"]
@@ -246,6 +272,15 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
     })
     replica_credential = sha256(replica.password.encode("ascii")).hexdigest()
     acl.append(f"user {REPLICA_PRINCIPAL} reset on #{replica_credential} resetchannels +ping +replconf +psync")
+    replica_acl = ["user default reset off"]
+    if owner_probe is not None:
+        primary_digest = sha256(owner_probe.primary_password.encode("ascii")).hexdigest()
+        replica_digest = sha256(owner_probe.replica_password.encode("ascii")).hexdigest()
+        acl.append(
+            f"user {OWNER_PRINCIPAL} reset on #{primary_digest} resetchannels "
+            f"~{owner_probe.key} {_OWNER_READ_COMMANDS} +get +set +waitaof"
+        )
+        replica_acl.append(f"user {OWNER_PRINCIPAL} reset on #{replica_digest} resetchannels {_OWNER_READ_COMMANDS}")
     common_config = files["redis.conf"].replace(b"appendfsync everysec\n", b"appendfsync always\n") + (
         f"port 0\ntls-port {REDIS_PORT}\n"
         f"tls-cert-file {REDIS_ROOT / 'tls.crt'}\ntls-key-file {REDIS_ROOT / 'tls.key'}\n"
@@ -263,10 +298,10 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
     }
     replica_files = {
         "ca.crt": files["ca.crt"], "tls.crt": files["replica.crt"], "tls.key": files["replica.key"],
-        "redis.conf": replica_config, "users.acl": b"user default reset off\n",
+        "redis.conf": replica_config, "users.acl": ("\n".join(replica_acl) + "\n").encode(),
     }
     return CoordinationTransport(
         REDIS_IMAGE, ("redis-server", str(REDIS_ROOT / "redis.conf")), pins.sha256_by_name["ca.crt"],
         pins.sha256_by_name["tls.crt"], pins.sha256_by_name["replica.crt"],
-        primary_files, replica_files, env,
+        primary_files, replica_files, env, None if owner_probe is None else owner_probe.key,
     )

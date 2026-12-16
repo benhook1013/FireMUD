@@ -16,6 +16,7 @@ from kind_coordination_tls import (
     REDIS_ROOT,
     REPLICA_HOST,
     REPLICA_PRINCIPAL,
+    OwnerProbeInput,
     PinnedInputs,
     ReplicaInput,
     RunScope,
@@ -97,9 +98,10 @@ class CoordinationTransportTest(unittest.TestCase):
             name: sha256((self.root / name).read_bytes()).hexdigest() for name in names
         })
 
-    def render(self, *, scope=SCOPE, pins=None, replica=REPLICA, uris=URIS, command_timeout=2000, ack_timeout=1500):
+    def render(self, *, scope=SCOPE, pins=None, replica=REPLICA, uris=URIS, command_timeout=2000,
+               ack_timeout=1500, owner_probe=None):
         return render(scope, pins or self.pins(), replica=replica, client_uris=uris,
-                      command_timeout_ms=command_timeout, acknowledgement_timeout_ms=ack_timeout)
+                      command_timeout_ms=command_timeout, acknowledgement_timeout_ms=ack_timeout, owner_probe=owner_probe)
 
     def test_fixed_tls_aof_acl_and_replicated_protected_client_wiring(self):
         transport = self.render()
@@ -161,6 +163,32 @@ class CoordinationTransportTest(unittest.TestCase):
                      "replica-read-only yes", "appendonly yes", "appendfsync always",
                      f"masteruser {REPLICA_PRINCIPAL}", f"masterauth {REPLICA.password}"):
             self.assertIn(line, replica_config)
+
+    def test_owner_probe_is_confined_to_one_expiring_test_key_and_two_distinct_observers(self):
+        primary_pass = "1" * 64
+        replica_pass = "2" * 64
+        owner = OwnerProbeInput(SCOPE, primary_pass, replica_pass)
+        transport = self.render(owner_probe=owner)
+        primary_acl = transport.redis_files["users.acl"].decode().splitlines()
+        replica_acl = transport.replica_files["users.acl"].decode().splitlines()
+        self.assertEqual(primary_acl[:-1], self.render().redis_files["users.acl"].decode().splitlines())
+        self.assertEqual(transport.owner_probe_key, owner.key)
+        self.assertEqual(
+            primary_acl[-1].split(),
+            ["user", "coord_fixture_owner", "reset", "on", "#" + sha256(primary_pass.encode()).hexdigest(),
+             "resetchannels", "~" + owner.key, "+hello", "+ping", "+client|setinfo", "+client|id", "+info",
+             "+get", "+set", "+waitaof"],
+        )
+        self.assertEqual(
+            replica_acl[-1].split(),
+            ["user", "coord_fixture_owner", "reset", "on", "#" + sha256(replica_pass.encode()).hexdigest(),
+             "resetchannels", "+hello", "+ping", "+client|setinfo", "+client|id", "+info"],
+        )
+        self.assertNotIn(primary_pass, repr(owner))
+        self.assertNotIn(replica_pass, repr(owner))
+        for invalid in (replace(owner, replica_password=primary_pass), replace(owner, primary_password=REPLICA.password)):
+            with self.assertRaisesRegex(ValueError, "independent scoped credentials"):
+                self.render(owner_probe=invalid)
 
     def test_rejects_wrong_replica_scope_endpoint_identity_and_shared_password(self):
         for override in (None, replace(REPLICA, scope=replace(SCOPE, run_id="wrong-run")),
