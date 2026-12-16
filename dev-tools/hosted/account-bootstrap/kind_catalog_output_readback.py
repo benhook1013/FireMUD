@@ -1,0 +1,101 @@
+"""Read catalog source evidence from the held fixture Game Session output mount."""
+
+import base64
+import hashlib
+import json
+import os
+import re
+import stat
+from dataclasses import dataclass
+from uuid import UUID
+
+from kind_receiver_lineage import VerifiedGameSessionPod
+
+_SCHEMA = "firemud-run-owned-runtime-catalog-capture/v1"
+_MAX_OUTPUT_BYTES = 32 * 1024 * 1024
+_MAX_FRAME_BYTES = 2 * 1024 * 1024 + 4096
+_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+_OWNERS = (
+    "automation-scripting-service",
+    "entity-management-service",
+    "game-session-service",
+    "social-groups-service",
+    "world-management-service",
+)
+
+
+@dataclass(frozen=True)
+class CatalogOutputReadback:
+    request_id: UUID
+    writer: VerifiedGameSessionPod
+    file_identity: tuple[int, int]
+    exact_bytes: bytes
+    digest: str
+
+
+def read_catalog_output(directory_fd, *, request_id, writer, writer_uid, verify_current_writer):
+    """Return original bytes while the installer independently holds the node, mount, and writer.
+
+    The four foreign owner frames and the local owner frame were authenticated by the
+    Game Session producer. File readback binds that publication to a held installation;
+    it does not supply family classifications or cleanup authority.
+    """
+    if not isinstance(request_id, UUID) or request_id.int == 0:
+        raise ValueError("A durable nonnil catalog capture request is required")
+    if (type(writer) is not VerifiedGameSessionPod or writer.namespace != "dev"
+            or type(writer_uid) is not int or writer_uid <= 0 or verify_current_writer() != writer):
+        raise ValueError("The exact disposable Game Session writer is not held")
+    directory = os.fstat(directory_fd)
+    if not stat.S_ISDIR(directory.st_mode) or stat.S_IMODE(directory.st_mode) != 0o700 or directory.st_uid != writer_uid:
+        raise ValueError("Catalog output directory is not private to the held writer")
+    name = "catalogs.json"
+    descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=directory_fd)
+    with os.fdopen(descriptor, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(before.st_mode) or stat.S_IMODE(before.st_mode) != 0o600
+                or before.st_uid != writer_uid or before.st_nlink != 1
+                or not 0 < before.st_size <= _MAX_OUTPUT_BYTES):
+            raise ValueError("Catalog output is not a bounded private file from the held writer")
+        exact_bytes = stream.read(before.st_size + 1)
+        _validate(exact_bytes, request_id)
+        current_writer = verify_current_writer()
+        after = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        if (current_writer != writer or len(exact_bytes) != before.st_size
+                or _identity(before) != _identity(after)
+                or _identity(after) != _identity(os.fstat(stream.fileno()))):
+            raise ValueError("Catalog output or writer changed during readback")
+    return CatalogOutputReadback(
+        request_id, writer, (before.st_dev, before.st_ino), exact_bytes,
+        "sha256:" + hashlib.sha256(exact_bytes).hexdigest(),
+    )
+
+
+def _identity(value):
+    return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns
+
+
+def _unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate catalog capture field")
+    return result
+
+
+def _validate(exact_bytes, request_id):
+    document = json.loads(exact_bytes.decode("utf-8"), object_pairs_hook=_unique_fields)
+    if (not isinstance(document, dict)
+            or document.keys() != {"schema", "targetNamespace", "readRequestId", "sources"}
+            or document["schema"] != _SCHEMA or document["targetNamespace"] != "dev"
+            or document["readRequestId"] != str(request_id) or not isinstance(document["sources"], dict)
+            or document["sources"].keys() != set(_OWNERS)):
+        raise ValueError("Catalog capture does not match the exact request and source set")
+    for owner, source in document["sources"].items():
+        if (not isinstance(source, dict) or source.keys() != {"catalogEpoch", "catalogDigest", "exactFrame"}
+                or type(source["catalogEpoch"]) is not int or not 0 < source["catalogEpoch"] < 2**63
+                or not isinstance(source["catalogDigest"], str) or not _DIGEST.fullmatch(source["catalogDigest"])
+                or not isinstance(source["exactFrame"], str)
+                or not 0 < len(source["exactFrame"]) <= 4 * ((_MAX_FRAME_BYTES + 2) // 3)):
+            raise ValueError(f"Invalid catalog source observation for {owner}")
+        value = base64.b64decode(source["exactFrame"], validate=True)
+        if not 0 < len(value) <= _MAX_FRAME_BYTES or base64.b64encode(value).decode("ascii") != source["exactFrame"]:
+            raise ValueError(f"Invalid original catalog evidence frame for {owner}")

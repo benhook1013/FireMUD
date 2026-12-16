@@ -3,28 +3,33 @@
 import os
 import stat
 
-from kind_shared_backing import NAMES, declarations
+from kind_shared_backing import CATALOG_OUTPUT_CLAIM, declarations
 
 _FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
 class HeldNodeDirectories:
-    """Provision only the three closed paths under a trusted open fixture root.
+    """Provision only the declared paths under a trusted open fixture root.
 
     In the owned node, root_fd must already identify /var/lib/firemud-fixture.
     This helper neither discovers nor establishes ownership of a Docker node.
     Keep its descriptors and the exclusive node authority alive through use.
     """
 
-    def __init__(self, root_fd, namespace, node, node_uid, require_held_node):
-        paths = declarations(namespace, node)
+    def __init__(self, root_fd, namespace, node, node_uid, require_held_node, *, catalog_writer_uid=None):
+        if catalog_writer_uid is not None and (type(catalog_writer_uid) is not int or catalog_writer_uid <= 0):
+            raise ValueError("catalog output needs the pinned nonroot Game Session UID")
+        paths = declarations(namespace, node, catalog_output=catalog_writer_uid is not None)
         if not node_uid or require_held_node() != node_uid:
             raise ValueError("exclusive node authority unavailable")
         self.root = os.dup(root_fd)
         self.directory = None
         self.entries = {}
-        self.paths = dict(zip((pv["spec"]["local"]["path"] for pv, _ in paths), NAMES))
+        self.paths = {
+            pv["spec"]["local"]["path"]: claim["metadata"]["name"] for pv, claim in paths
+        }
         self.namespace = namespace
+        self.catalog_writer_uid = catalog_writer_uid
         self.node_uid = node_uid
         self.require_held_node = require_held_node
         try:
@@ -32,21 +37,25 @@ class HeldNodeDirectories:
             os.mkdir(namespace, 0o700, dir_fd=self.root)
             self.directory = os.open(namespace, _FLAGS, dir_fd=self.root)
             self._identity(self.directory)
-            for name in NAMES:
+            for name in self.paths.values():
                 os.mkdir(name, 0o700, dir_fd=self.directory)
                 fd = os.open(name, _FLAGS, dir_fd=self.directory)
                 self.entries[name] = fd
                 self._identity(fd)
+                if name == CATALOG_OUTPUT_CLAIM:
+                    os.fchown(fd, catalog_writer_uid, -1)
+                    self._identity(fd, catalog_writer_uid)
             self._check_authority()
         except BaseException:
             self.close()
             raise
 
     @staticmethod
-    def _identity(fd):
+    def _identity(fd, uid=None):
         info = os.fstat(fd)
-        if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != os.geteuid():
-            raise ValueError("directory is not private to the node owner")
+        expected_uid = os.geteuid() if uid is None else uid
+        if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != expected_uid:
+            raise ValueError("directory is not private to its pinned owner")
         return info.st_dev, info.st_ino
 
     def _check_authority(self):
@@ -59,14 +68,15 @@ class HeldNodeDirectories:
         if path not in self.paths:
             raise ValueError("path outside the fixture backing roster")
         name = self.paths[path]
+        uid = self.catalog_writer_uid if name == CATALOG_OUTPUT_CLAIM else None
         current = os.open(self.namespace, _FLAGS, dir_fd=self.root)
         try:
             if self._identity(current) != self._identity(self.directory):
                 raise ValueError("fixture namespace directory changed")
             backing = os.open(name, _FLAGS, dir_fd=current)
             try:
-                identity = self._identity(backing)
-                if identity != self._identity(self.entries[name]):
+                identity = self._identity(backing, uid)
+                if identity != self._identity(self.entries[name], uid):
                     raise ValueError("fixture backing directory changed")
                 self._check_authority()
                 return self.node_uid, identity

@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 from kind_node_directories import HeldNodeDirectories
+from kind_shared_backing import CATALOG_OUTPUT_CLAIM
 
 
 class HeldNodeDirectoriesTest(unittest.TestCase):
@@ -39,6 +40,24 @@ class HeldNodeDirectoriesTest(unittest.TestCase):
         Path(self.temp.name, "fixture-one").mkdir(mode=0o700)
         with self.assertRaises(FileExistsError):
             self.create()
+
+    @unittest.skipIf(os.geteuid() == 0, "this test needs an ordinary nonroot fixture writer")
+    def test_catalog_output_is_a_separate_directory_private_to_the_pinned_writer(self):
+        writer = os.geteuid()
+        with self.assertRaises(ValueError):
+            HeldNodeDirectories(self.fd, "fixture-one", "kind-node", "node-1",
+                                lambda: self.held, catalog_writer_uid=writer)
+        scope = HeldNodeDirectories(self.fd, "dev", "kind-node", "node-1",
+                                    lambda: self.held, catalog_writer_uid=writer)
+        self.addCleanup(scope.close)
+        catalog_path = next(path for path in scope.paths if path.endswith(f"/{CATALOG_OUTPUT_CLAIM}"))
+        identity = scope.owned_backing(catalog_path)
+        directory = Path(self.temp.name, "dev", CATALOG_OUTPUT_CLAIM)
+        self.assertEqual(identity[1][1], directory.stat().st_ino)
+        self.assertEqual(directory.stat().st_uid, writer)
+        os.chmod(directory, 0o750)
+        with self.assertRaisesRegex(ValueError, "private to its pinned owner"):
+            scope.owned_backing(catalog_path)
 
 
 if __name__ == "__main__":

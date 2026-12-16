@@ -5,6 +5,8 @@ import re
 from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
+from pathlib import PurePosixPath
+from uuid import UUID
 
 from kind_application_manifest import (
     ANNOTATION_PREFIX,
@@ -13,11 +15,14 @@ from kind_application_manifest import (
     RECEIVER_COMMAND,
     RECEIVER_IDENTITY_ENV,
     RECEIVER_MARKER,
+    RUNTIME_CATALOG_PROFILE,
 )
+from kind_shared_backing import CATALOG_OUTPUT_CLAIM
 
 _RECEIVERS = {"account-service", "game-session-service"}
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _ENV_DIGEST = re.compile(r"[0-9a-f]{64}")
+CATALOG_OUTPUT_PATH = "/run/firemud-kind-runtime-catalog"
 
 
 @dataclass(frozen=True)
@@ -32,6 +37,8 @@ def build_receiver_deployments(
     namespace: str,
     pods: dict[str, dict],
     inputs: dict[str, ReceiverDeploymentInput],
+    *,
+    catalog_capture_request_id: UUID | None = None,
 ) -> dict[str, dict]:
     """Render the two authored fixed Pod templates with independently pinned literal settings.
 
@@ -40,6 +47,8 @@ def build_receiver_deployments(
     """
     if not DNS_LABEL.fullmatch(namespace) or set(pods) != _RECEIVERS or set(inputs) != _RECEIVERS:
         raise ValueError("Receiver Deployments require the exact namespace and receiver pair")
+    if catalog_capture_request_id is not None and namespace != "dev":
+        raise ValueError("Game Session catalog capture requires the disposable dev namespace")
 
     deployments = {}
     for name, pod in pods.items():
@@ -62,6 +71,10 @@ def build_receiver_deployments(
             or spec.get("initContainers")
             or spec.get("ephemeralContainers")
             or len(spec.get("containers", [])) != 1
+            or any(
+                volume.get("persistentVolumeClaim", {}).get("claimName") == CATALOG_OUTPUT_CLAIM
+                for volume in spec.get("volumes", [])
+            )
         ):
             raise ValueError(f"{name} requires its authored fixed Pod template")
 
@@ -84,7 +97,14 @@ def build_receiver_deployments(
             or "restartPolicyRules" in container
         ):
             raise ValueError(f"{name} container differs from its pinned template")
-        _verify_literal_environment(name, pin)
+        capture = (
+            catalog_capture_environment(catalog_capture_request_id)
+            if name == "game-session-service" and catalog_capture_request_id is not None
+            else None
+        )
+        if capture is not None and (not staged or capture not in pin.literal_env):
+            raise ValueError("Game Session capture requires the staged receiver and its exact pinned inputs")
+        _verify_literal_environment(name, pin, capture)
 
         template_spec = deepcopy(spec)
         template_spec["restartPolicy"] = "Always"
@@ -94,6 +114,8 @@ def build_receiver_deployments(
         template_container["env"] = deepcopy([*identity_env, *pin.literal_env])
         if staged:
             stage_protected_pod_uid(template_spec)
+        if capture is not None:
+            _mount_catalog_output(template_spec, template_container)
         template_metadata = deepcopy({"labels": labels, "annotations": annotations})
         deployments[name] = {
             "apiVersion": "apps/v1",
@@ -107,6 +129,46 @@ def build_receiver_deployments(
             },
         }
     return deployments
+
+
+def catalog_capture_environment(request_id: UUID) -> dict[str, str]:
+    """Render the exact opt-in that the installer must include in the receiver's literal pin."""
+    if not isinstance(request_id, UUID) or request_id.int == 0:
+        raise ValueError("Game Session catalog capture requires a nonnil UUID")
+    configuration = {
+        "spring": {"profiles": {"include": [RUNTIME_CATALOG_PROFILE]}},
+        "firemud": {
+            "grpc": {"workload-namespace": "dev"},
+            "smoke": {
+                "kind-runtime-catalog": {
+                    "capture-enabled": True,
+                    "capture-request-id": str(request_id),
+                },
+            },
+        },
+    }
+    return {"name": "SPRING_APPLICATION_JSON", "value": json.dumps(configuration, sort_keys=True)}
+
+
+def _mount_catalog_output(spec, container):
+    volumes = spec.setdefault("volumes", [])
+    mounts = container.setdefault("volumeMounts", [])
+    target = PurePosixPath(CATALOG_OUTPUT_PATH)
+    if any(
+        item["name"] == CATALOG_OUTPUT_CLAIM
+        or item.get("persistentVolumeClaim", {}).get("claimName") == CATALOG_OUTPUT_CLAIM
+        for item in volumes
+    ) or any(
+        item["name"] == CATALOG_OUTPUT_CLAIM
+        or target.is_relative_to(PurePosixPath(item["mountPath"]))
+        or PurePosixPath(item["mountPath"]).is_relative_to(target)
+        for item in mounts
+    ):
+        raise ValueError("Game Session catalog output must have its own exclusive volume mount")
+    volumes.append(
+        {"name": CATALOG_OUTPUT_CLAIM, "persistentVolumeClaim": {"claimName": CATALOG_OUTPUT_CLAIM}}
+    )
+    mounts.append({"name": CATALOG_OUTPUT_CLAIM, "mountPath": CATALOG_OUTPUT_PATH, "readOnly": False})
 
 
 def stage_protected_pod_uid(spec: dict) -> None:
@@ -132,7 +194,7 @@ def stage_protected_pod_uid(spec: dict) -> None:
     mounts.append({"name": volume_name, "mountPath": mount_path, "readOnly": True})
 
 
-def _verify_literal_environment(name, pin):
+def _verify_literal_environment(name, pin, capture=None):
     env = pin.literal_env
     if (
         not isinstance(env, list)
@@ -150,8 +212,7 @@ def _verify_literal_environment(name, pin):
         or len({entry["name"] for entry in env}) != len(env)
         or not any(entry["name"] == "FIREMUD_JWT_VERIFIER_CONFIG" and entry["value"] for entry in env)
         or any(
-            entry["name"]
-            in {
+            (entry["name"] in {
                 "FIREMUD_KIND_POD_IP",
                 "FIREMUD_KIND_POD_UID",
                 "SPRING_APPLICATION_JSON",
@@ -159,7 +220,7 @@ def _verify_literal_environment(name, pin):
                 "JDK_JAVA_OPTIONS",
                 "FIREMUD_AUTH_JWT_SECRET",
                 "FIREMUD_AUTH_JWT_SECRET_PATH",
-            }
+            } and entry != capture)
             or "JWT_HMAC" in entry["name"]
             or "JWT_SIGNING_KEY" in entry["name"]
             for entry in env

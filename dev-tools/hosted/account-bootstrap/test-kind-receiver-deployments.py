@@ -3,6 +3,7 @@ import unittest
 from copy import deepcopy
 from dataclasses import replace
 from hashlib import sha256
+from uuid import UUID
 
 from kind_application_manifest import (
     ANNOTATION_PREFIX,
@@ -11,7 +12,13 @@ from kind_application_manifest import (
     RECEIVER_MARKER,
     RECEIVER_MOUNT,
 )
-from kind_receiver_deployments import ReceiverDeploymentInput, build_receiver_deployments
+from kind_receiver_deployments import (
+    CATALOG_OUTPUT_PATH,
+    ReceiverDeploymentInput,
+    build_receiver_deployments,
+    catalog_capture_environment,
+)
+from kind_shared_backing import CATALOG_OUTPUT_CLAIM
 
 IMAGE = "example.invalid/image@sha256:" + "a" * 64
 
@@ -101,6 +108,42 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
         self.inputs[name] = replace(pin, literal_env=env, literal_env_sha256=pinned_digest(env))
         with self.assertRaisesRegex(ValueError, "literal environment entries"):
             build_receiver_deployments("fixture", self.pods, self.inputs)
+
+
+    def test_catalog_capture_only_mounts_on_the_exact_pinned_receiver(self):
+        for pod in self.pods.values():
+            pod["metadata"]["namespace"] = "dev"
+        name = "game-session-service"
+        request = UUID("11f4457b-e228-4ac7-a056-4869f3bb335d")
+        pin = self.inputs[name]
+        env = [*pin.literal_env, catalog_capture_environment(request)]
+        self.inputs[name] = replace(pin, literal_env=env, literal_env_sha256=pinned_digest(env))
+        deployments = build_receiver_deployments(
+            "dev", self.pods, self.inputs, catalog_capture_request_id=request,
+        )
+        writer = deployments[name]["spec"]["template"]["spec"]
+        self.assertIn(
+            {"name": CATALOG_OUTPUT_CLAIM, "persistentVolumeClaim": {"claimName": CATALOG_OUTPUT_CLAIM}},
+            writer["volumes"],
+        )
+        self.assertIn(
+            {"name": CATALOG_OUTPUT_CLAIM, "mountPath": CATALOG_OUTPUT_PATH, "readOnly": False},
+            writer["containers"][0]["volumeMounts"],
+        )
+        self.assertEqual(writer["containers"][0]["env"], RECEIVER_IDENTITY_ENV + env)
+        other = deployments["account-service"]["spec"]["template"]["spec"]
+        self.assertFalse(any(volume["name"] == CATALOG_OUTPUT_CLAIM for volume in other["volumes"]))
+        with self.assertRaisesRegex(ValueError, "pinned literal environment entries"):
+            build_receiver_deployments("dev", self.pods, self.inputs)
+        with self.assertRaisesRegex(ValueError, "exact pinned inputs"):
+            build_receiver_deployments(
+                "dev", self.pods, self.inputs, catalog_capture_request_id=UUID(int=1),
+            )
+        self.pods["account-service"]["spec"]["volumes"].append(
+            {"name": "foreign", "persistentVolumeClaim": {"claimName": CATALOG_OUTPUT_CLAIM}}
+        )
+        with self.assertRaisesRegex(ValueError, "authored fixed Pod template"):
+            build_receiver_deployments("dev", self.pods, self.inputs, catalog_capture_request_id=request)
 
 
 if __name__ == "__main__":

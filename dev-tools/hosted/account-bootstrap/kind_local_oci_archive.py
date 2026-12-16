@@ -1,0 +1,293 @@
+"""Verify one source-built OCI image archive before the disposable Kind import."""
+
+import hashlib
+import json
+import os
+import re
+import stat
+import tarfile
+from dataclasses import dataclass
+from pathlib import Path
+
+
+_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+_TAGGED_REFERENCE = re.compile(
+    r"(?P<repository>[a-z0-9][a-z0-9._:/-]*[a-z0-9]|[a-z0-9]):"
+    r"(?P<tag>[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})"
+)
+_BLOB = re.compile(r"blobs/sha256/[0-9a-f]{64}")
+_INDEX = "application/vnd.oci.image.index.v1+json"
+_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
+_CONFIG = "application/vnd.oci.image.config.v1+json"
+_LAYER_TYPES = {
+    "application/vnd.oci.image.layer.v1.tar",
+    "application/vnd.oci.image.layer.v1.tar+gzip",
+    "application/vnd.oci.image.layer.v1.tar+zstd",
+}
+_PLATFORM = ("linux", "amd64")
+_MAX_JSON = 4 * 1024 * 1024
+_MAX_MEMBERS = 4096
+_MAX_ARCHIVE = 16 * 1024**3
+_CHUNK_SIZE = 1024 * 1024
+
+
+@dataclass(frozen=True)
+class LocalOciImage:
+    image_reference: str
+    config_digest: str
+    archive_digest: str
+
+
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate field in OCI JSON")
+    return fields
+
+
+def _invalid_constant(value: str) -> None:
+    raise ValueError(f"invalid constant in OCI JSON: {value}")
+
+
+def _json_object(raw: bytes) -> dict:
+    value = json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=_unique_fields,
+        parse_constant=_invalid_constant,
+    )
+    if not isinstance(value, dict):
+        raise ValueError("OCI metadata must be an object")
+    return value
+
+
+def _members(tar: tarfile.TarFile) -> dict[str, tarfile.TarInfo]:
+    members = {}
+    seen = set()
+    for member in tar:
+        name = member.name.removeprefix("./")
+        if member.type == tarfile.DIRTYPE:
+            valid = name in {".", "blobs", "blobs/", "blobs/sha256", "blobs/sha256/"}
+            name = name.removesuffix("/")
+        else:
+            valid = member.type in {tarfile.REGTYPE, tarfile.AREGTYPE} and (
+                name in {"oci-layout", "index.json", "manifest.json"} or _BLOB.fullmatch(name)
+            )
+        if not valid or name in seen or member.sparse is not None:
+            raise ValueError(f"unexpected or duplicate OCI archive member: {member.name!r}")
+        seen.add(name)
+        if len(seen) > _MAX_MEMBERS:
+            raise ValueError("too many OCI archive members")
+        if member.type != tarfile.DIRTYPE:
+            members[name] = member
+    return members
+
+
+def _schema(document: dict, media_type: str) -> None:
+    if type(document.get("schemaVersion")) is not int or document["schemaVersion"] != 2:
+        raise ValueError("unsupported OCI schema version")
+    if document.get("mediaType", media_type) != media_type:
+        raise ValueError("unexpected OCI document media type")
+
+
+def _platform(document: object, *, descriptor: bool = False) -> None:
+    if (
+        not isinstance(document, dict)
+        or (document.get("os"), document.get("architecture")) != _PLATFORM
+        or document.get("variant", "") != ""
+        or (descriptor and document.get("os.version", "") != "")
+        or (descriptor and document.get("os.features", []) != [])
+    ):
+        raise ValueError("expected the linux/amd64 OCI platform")
+
+
+def _matches_reference(descriptor: dict, reference: str, tag: str) -> None:
+    annotations = descriptor.get("annotations")
+    if not isinstance(annotations, dict):
+        raise ValueError("OCI index descriptor is missing source image annotations")
+    ref_name = annotations.get("org.opencontainers.image.ref.name")
+    image_name = annotations.get("io.containerd.image.name")
+    if (
+        ref_name not in (None, reference, tag)
+        or image_name not in (None, reference)
+        or reference not in (ref_name, image_name)
+    ):
+        raise ValueError("OCI index descriptor does not identify the selected source image reference")
+
+
+def _read_metadata(tar: tarfile.TarFile, member: tarfile.TarInfo) -> bytes:
+    if not 0 < member.size <= _MAX_JSON:
+        raise ValueError("OCI metadata exceeds its size boundary")
+    with tar.extractfile(member) as stream:
+        return stream.read()
+
+
+def _stream_digest(stream) -> str:
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(_CHUNK_SIZE), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _blob_path(digest: str) -> str:
+    return f"blobs/sha256/{digest.removeprefix('sha256:')}"
+
+
+def _read_blob(
+    tar: tarfile.TarFile,
+    members: dict[str, tarfile.TarInfo],
+    consumed: set[str],
+    descriptor: object,
+    media_types: set[str],
+    *,
+    metadata: bool = False,
+) -> tuple[str, bytes | None]:
+    if not isinstance(descriptor, dict):
+        raise ValueError("OCI descriptor must be an object")
+    digest = descriptor.get("digest")
+    if not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
+        raise ValueError("OCI descriptor must use an exact SHA-256 digest")
+    media_type = descriptor.get("mediaType")
+    if not isinstance(media_type, str) or media_type not in media_types or {"urls", "data"} & descriptor.keys():
+        raise ValueError("unexpected or external OCI descriptor")
+    size = descriptor.get("size")
+    name = _blob_path(digest)
+    member = members.get(name)
+    if type(size) is not int or size < 0 or member is None or member.size != size:
+        raise ValueError(f"missing or incorrectly sized OCI blob: {digest}")
+    raw = None
+    if metadata:
+        raw = _read_metadata(tar, member)
+        observed = hashlib.sha256(raw).hexdigest()
+    elif name in consumed:
+        # Repeated layers share the already verified blob bytes.
+        return digest, None
+    else:
+        with tar.extractfile(member) as stream:
+            observed = _stream_digest(stream)
+    if digest != f"sha256:{observed}":
+        raise ValueError(f"OCI blob digest mismatch: {digest}")
+    consumed.add(name)
+    return digest, raw
+
+
+def _docker_manifest(
+    raw: bytes, reference: str, config_digest: str, layer_digests: list[str]
+) -> None:
+    allowed_tags = {reference}
+    library_prefix = "docker.io/library/"
+    short = reference.removeprefix(library_prefix)
+    if "/" not in short:
+        allowed_tags.update({short, f"{library_prefix}{short}"})
+    expected_files = {
+        "Config": _blob_path(config_digest),
+        "Layers": [_blob_path(digest) for digest in layer_digests],
+    }
+    entries = json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=_unique_fields,
+        parse_constant=_invalid_constant,
+    )
+    if not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict):
+        raise ValueError("Docker manifest must contain exactly one entry")
+    entry = entries[0]
+    tags = entry.pop("RepoTags", None)
+    if (
+        entry != expected_files
+        or not isinstance(tags, list)
+        or len(tags) != 1
+        or not isinstance(tags[0], str)
+        or tags[0] not in allowed_tags
+    ):
+        raise ValueError("Docker manifest differs from the selected OCI image")
+
+
+def verify_local_oci_archive(
+    archive: Path, source_reference: str, expected_platform_manifest_digest: str
+) -> LocalOciImage:
+    """Bind one uncompressed OCI-layout tar to an independently known build.
+
+    The export must identify a single tagged image with a full source name on
+    its index descriptor and the independently inspected platform manifest
+    digest. An optional Docker compatibility view must match that OCI image
+    exactly. Import and installed runtime readback are separate.
+    """
+    reference = _TAGGED_REFERENCE.fullmatch(source_reference)
+    if reference is None:
+        raise ValueError("an exact tagged source image reference is required")
+    if not _DIGEST.fullmatch(expected_platform_manifest_digest):
+        raise ValueError("an exact source platform manifest digest is required")
+
+    try:
+        with os.fdopen(os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+            initial = os.fstat(source.fileno())
+            if not stat.S_ISREG(initial.st_mode) or not 0 < initial.st_size <= _MAX_ARCHIVE:
+                raise ValueError("expected a bounded regular OCI archive")
+            with tarfile.open(fileobj=source, mode="r:") as tar:
+                members = _members(tar)
+                end_offset = tar.offset
+                consumed = {"oci-layout", "index.json"}
+                if not consumed <= members.keys():
+                    raise ValueError("OCI archive is missing oci-layout or index.json")
+                if _json_object(_read_metadata(tar, members["oci-layout"])) != {"imageLayoutVersion": "1.0.0"}:
+                    raise ValueError("unsupported OCI image layout")
+                index = _json_object(_read_metadata(tar, members["index.json"]))
+                _schema(index, _INDEX)
+                manifests = index.get("manifests")
+                if not isinstance(manifests, list) or len(manifests) != 1 or not isinstance(manifests[0], dict):
+                    raise ValueError("OCI index must identify exactly one image manifest")
+                descriptor = manifests[0]
+                _matches_reference(descriptor, source_reference, reference["tag"])
+                if "platform" in descriptor:
+                    _platform(descriptor["platform"], descriptor=True)
+                if descriptor.get("digest") != expected_platform_manifest_digest:
+                    raise ValueError("OCI descriptor differs from the source platform manifest digest")
+                manifest_digest, raw_manifest = _read_blob(
+                    tar, members, consumed, descriptor, {_MANIFEST}, metadata=True
+                )
+                manifest = _json_object(raw_manifest)
+                _schema(manifest, _MANIFEST)
+                config_digest, raw_config = _read_blob(
+                    tar, members, consumed, manifest.get("config"), {_CONFIG}, metadata=True
+                )
+                _platform(_json_object(raw_config))
+                layers = manifest.get("layers")
+                if not isinstance(layers, list) or len(layers) > _MAX_MEMBERS:
+                    raise ValueError("expected a bounded array of OCI layer descriptors")
+                layer_digests = []
+                for layer in layers:
+                    layer_digest, _ = _read_blob(tar, members, consumed, layer, _LAYER_TYPES)
+                    layer_digests.append(layer_digest)
+                if "manifest.json" in members:
+                    _docker_manifest(
+                        _read_metadata(tar, members["manifest.json"]),
+                        source_reference,
+                        config_digest,
+                        layer_digests,
+                    )
+                    consumed.add("manifest.json")
+                if consumed != members.keys():
+                    raise ValueError("OCI archive contains unreferenced blobs")
+
+            # tarfile stops at the first zero header. Reject a second archive
+            # or any other nonzero data after the last member.
+            source.seek(end_offset)
+            if initial.st_size - end_offset < 1024 or initial.st_size % 512:
+                raise ValueError("missing OCI tar end markers")
+            for chunk in iter(lambda: source.read(_CHUNK_SIZE), b""):
+                if chunk.strip(b"\0"):
+                    raise ValueError("unexpected data after the OCI tar members")
+            source.seek(0)
+            archive_digest = _stream_digest(source)
+            final = os.fstat(source.fileno())
+            if (initial.st_size, initial.st_mtime_ns, initial.st_ctime_ns) != (
+                final.st_size, final.st_mtime_ns, final.st_ctime_ns
+            ):
+                raise ValueError("OCI archive changed during verification")
+    except (tarfile.TarError, OSError, EOFError, RecursionError) as error:
+        raise ValueError("invalid OCI archive") from error
+
+    return LocalOciImage(
+        image_reference=f"{reference['repository']}@{manifest_digest}",
+        config_digest=config_digest,
+        archive_digest=f"sha256:{archive_digest}",
+    )

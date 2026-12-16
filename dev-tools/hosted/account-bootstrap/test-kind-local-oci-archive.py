@@ -1,0 +1,201 @@
+"""Focused offline OCI archive fixtures."""
+
+import hashlib
+import io
+import json
+import sys
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+
+sys.dont_write_bytecode = True
+
+from kind_local_oci_archive import verify_local_oci_archive
+
+
+REFERENCE = "docker.io/library/firemud-world:built"
+MANIFEST = "application/vnd.oci.image.manifest.v1+json"
+CONFIG = "application/vnd.oci.image.config.v1+json"
+LAYER = "application/vnd.oci.image.layer.v1.tar+gzip"
+
+
+def json_bytes(document):
+    return json.dumps(document).encode("utf-8")
+
+
+def digest(raw):
+    return f"sha256:{hashlib.sha256(raw).hexdigest()}"
+
+
+def descriptor(raw, media_type):
+    return {"digest": digest(raw), "size": len(raw), "mediaType": media_type}
+
+
+def blob_path(descriptor):
+    return f"blobs/sha256/{descriptor['digest'].split(':')[1]}"
+
+
+class LocalOciArchiveTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.archive = Path(tmp.name) / "world.tar"
+
+    def fixture(self, *, config_platform="amd64", annotation=REFERENCE, platform="amd64", mutate_index=None):
+        config = json_bytes({"os": "linux", "architecture": config_platform})
+        layer = b"layer bytes"
+        second_layer = b"second layer"
+        config_descriptor = descriptor(config, CONFIG)
+        layer_descriptor = descriptor(layer, LAYER)
+        second_layer_descriptor = descriptor(second_layer, LAYER)
+        manifest = json_bytes({
+            "schemaVersion": 2,
+            "config": config_descriptor,
+            "layers": [layer_descriptor, second_layer_descriptor],
+        })
+        manifest_descriptor = descriptor(manifest, MANIFEST)
+        manifest_descriptor["annotations"] = {
+            "org.opencontainers.image.ref.name": "built",
+            "io.containerd.image.name": annotation,
+        }
+        manifest_descriptor["platform"] = {"os": "linux", "architecture": platform}
+        index = {"schemaVersion": 2, "manifests": [manifest_descriptor]}
+        if mutate_index is not None:
+            mutate_index(index)
+        return {
+            "oci-layout": json_bytes({"imageLayoutVersion": "1.0.0"}),
+            "index.json": json_bytes(index),
+            blob_path(manifest_descriptor): manifest,
+            blob_path(config_descriptor): config,
+            blob_path(layer_descriptor): layer,
+            blob_path(second_layer_descriptor): second_layer,
+        }, manifest_descriptor, config_descriptor, layer_descriptor
+
+    def write_archive(self, files, extras=()):
+        with tarfile.open(self.archive, "w") as tar:
+            for name, raw in files.items():
+                member = tarfile.TarInfo(name)
+                member.size = len(raw)
+                tar.addfile(member, io.BytesIO(raw))
+            for member in extras:
+                tar.addfile(member)
+
+    def test_exact_oci_pins(self):
+        files, manifest, config, _ = self.fixture()
+        self.write_archive({f"./{path}": raw for path, raw in files.items()})
+        result = verify_local_oci_archive(self.archive, REFERENCE, manifest["digest"])
+        self.assertEqual(result.image_reference, f"docker.io/library/firemud-world@{manifest['digest']}")
+        self.assertEqual(result.config_digest, config["digest"])
+        self.assertEqual(result.archive_digest, digest(self.archive.read_bytes()))
+
+    def test_unambiguous_full_reference_and_platform_required(self):
+        def duplicate(index):
+            index["manifests"].append(index["manifests"][0])
+
+        for options in [
+            {"annotation": "docker.io/library/firemud-other:built"},
+            {"annotation": "built"},
+            {"platform": "arm64"},
+            {"config_platform": "arm64"},
+            {"mutate_index": duplicate},
+        ]:
+            with self.subTest(options=options):
+                files, manifest, _, _ = self.fixture(**options)
+                self.write_archive(files)
+                with self.assertRaises(ValueError):
+                    verify_local_oci_archive(self.archive, REFERENCE, manifest["digest"])
+
+    def test_independent_manifest_pin_must_match(self):
+        files, _, config, _ = self.fixture()
+        self.write_archive(files)
+        for wrong_digest in (config["digest"], digest(b"previous build")):
+            with self.subTest(digest=wrong_digest):
+                with self.assertRaisesRegex(ValueError, "source platform manifest digest"):
+                    verify_local_oci_archive(self.archive, REFERENCE, wrong_digest)
+
+    def test_docker_compatibility_manifest_requires_exact_view(self):
+        files, manifest, config, _ = self.fixture()
+        layer_paths = [blob_path(layer) for layer in json.loads(files[blob_path(manifest)])["layers"]]
+        entry = {
+            "Config": blob_path(config),
+            "Layers": layer_paths,
+            "RepoTags": ["firemud-world:built"],
+        }
+        for tag in ("firemud-world:built", REFERENCE):
+            with self.subTest(tag=tag):
+                files["manifest.json"] = json_bytes([{**entry, "RepoTags": [tag]}])
+                self.write_archive(files)
+                result = verify_local_oci_archive(self.archive, REFERENCE, manifest["digest"])
+                self.assertEqual(result.config_digest, config["digest"])
+
+        for entries in (
+            [entry, entry],
+            [{**entry, "Config": layer_paths[0]}],
+            [{**entry, "Layers": list(reversed(layer_paths))}],
+            [{**entry, "RepoTags": ["docker.io/other/firemud-world:built"]}],
+            [{**entry, "RepoTags": ["firemud-world:built", REFERENCE]}],
+            [{**entry, "Extra": "unexpected"}],
+        ):
+            with self.subTest(entries=entries):
+                files["manifest.json"] = json_bytes(entries)
+                self.write_archive(files)
+                with self.assertRaisesRegex(ValueError, "Docker manifest"):
+                    verify_local_oci_archive(self.archive, REFERENCE, manifest["digest"])
+
+        files["manifest.json"] = json_bytes([entry])
+        files["repositories"] = b"{}"
+        self.write_archive(files)
+        with self.assertRaisesRegex(ValueError, "unexpected or duplicate OCI archive member"):
+            verify_local_oci_archive(self.archive, REFERENCE, manifest["digest"])
+
+    def test_manifest_config_and_layer_require_exact_bytes_and_size(self):
+        baseline, manifest, config, layer = self.fixture()
+        for entry in (manifest, config, layer):
+            name = blob_path(entry)
+            for failure in ("missing", "size", "digest"):
+                with self.subTest(name=name, failure=failure):
+                    files = dict(baseline)
+                    if failure == "missing":
+                        del files[name]
+                    elif failure == "size":
+                        files[name] += b"x"
+                    else:
+                        files[name] = b"x" + files[name][1:]
+                    self.write_archive(files)
+                    with self.assertRaises(ValueError):
+                        verify_local_oci_archive(self.archive, REFERENCE, manifest["digest"])
+
+    def test_tar_requires_closed_safe_membership(self):
+        files, manifest, _, _ = self.fixture()
+        symlink = tarfile.TarInfo("blobs/sha256/" + "1" * 64)
+        symlink.type = tarfile.SYMTYPE
+        symlink.linkname = "/etc/passwd"
+        absolute_directory = tarfile.TarInfo("/")
+        absolute_directory.type = tarfile.DIRTYPE
+        for member in (symlink, absolute_directory, tarfile.TarInfo("../index.json"), tarfile.TarInfo("./index.json")):
+            with self.subTest(member=member.name):
+                self.write_archive(files, [member])
+                with self.assertRaisesRegex(ValueError, "unexpected or duplicate OCI archive member"):
+                    verify_local_oci_archive(self.archive, REFERENCE, manifest["digest"])
+        files["blobs/sha256/" + "1" * 64] = b"unused"
+        self.write_archive(files)
+        with self.assertRaisesRegex(ValueError, "unreferenced blobs"):
+            verify_local_oci_archive(self.archive, REFERENCE, manifest["digest"])
+
+    def test_rejects_second_tar_and_duplicate_json_fields(self):
+        files, manifest, _, _ = self.fixture()
+        self.write_archive(files)
+        with self.archive.open("ab") as stream:
+            stream.write(self.archive.read_bytes())
+        with self.assertRaisesRegex(ValueError, "unexpected data after"):
+            verify_local_oci_archive(self.archive, REFERENCE, manifest["digest"])
+        files["oci-layout"] = b'{"imageLayoutVersion":"2.0.0","imageLayoutVersion":"1.0.0"}'
+        self.write_archive(files)
+        with self.assertRaisesRegex(ValueError, "duplicate field"):
+            verify_local_oci_archive(self.archive, REFERENCE, manifest["digest"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -135,6 +135,51 @@ class KindApplicationManifestTest(unittest.TestCase):
     def build(self):
         return build_kind_manifest(NAMESPACE, self.rendered, self.mapping, self.inputs)
 
+    def test_catalog_profile_only_changes_the_four_readers_in_the_disposable_run(self):
+        for resource in self.inputs["resources"]:
+            resource["metadata"]["namespace"] = "dev"
+        baseline = build_kind_manifest("dev", self.rendered, self.mapping, self.inputs)
+        enabled = build_kind_manifest(
+            "dev", self.rendered, self.mapping, self.inputs, enable_runtime_catalog_reads=True,
+        )
+        self.assertEqual(len(baseline), len(enabled))
+        readers = {
+            "automation-scripting-service", "entity-management-service",
+            "social-groups-service", "world-management-service",
+        }
+        for before, after in zip(baseline, enabled, strict=True):
+            if after["kind"] == "Pod" and after["metadata"]["name"] in readers:
+                environment = after["spec"]["containers"][0].pop("env")
+                self.assertEqual(environment[0]["name"], "SPRING_APPLICATION_JSON")
+                self.assertEqual(
+                    json.loads(environment[0]["value"]),
+                    {
+                        "spring": {"profiles": {"include": ["run-owned-kind-runtime-catalog"]}},
+                        "firemud": {
+                            "grpc": {"workload-namespace": "dev"},
+                            "smoke": {"kind-runtime-catalog": {"enabled": True}},
+                        },
+                    },
+                )
+            self.assertEqual(before, after)
+
+    def test_catalog_profile_refuses_foreign_namespace_and_conflicting_settings(self):
+        with self.assertRaisesRegex(ValueError, "exact disposable dev namespace"):
+            build_kind_manifest(
+                NAMESPACE, self.rendered, self.mapping, self.inputs, enable_runtime_catalog_reads=True,
+            )
+        for resource in self.inputs["resources"]:
+            resource["metadata"]["namespace"] = "dev"
+        settings = next(
+            item for item in self.inputs["resources"]
+            if item["metadata"]["name"] == self.inputs["environment"]["world-management-service"]
+        )
+        settings["stringData"]["SPRING_PROFILES_INCLUDE"] = "other"
+        with self.assertRaisesRegex(ValueError, "world-management-service runtime catalog settings collide"):
+            build_kind_manifest(
+                "dev", self.rendered, self.mapping, self.inputs, enable_runtime_catalog_reads=True,
+            )
+
     def test_startup_marker_binds_the_observed_pod_and_signer_fixture(self):
         pod = {
             "metadata": {"name": "game-session-service", "namespace": NAMESPACE, "uid": "owned-pod"},

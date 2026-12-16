@@ -10,6 +10,7 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
 from kind_application_prototype import IMAGE_REFERENCE
+from kind_shared_backing import CATALOG_OUTPUT_CLAIM
 
 if TYPE_CHECKING:
     from kind_receiver_lineage import VerifiedGameSessionPod
@@ -40,6 +41,13 @@ INPUT_KINDS = {"Secret", "ConfigMap", "PersistentVolumeClaim"}
 VOLUME_SOURCES = {"configMap", "secret", "projected", "persistentVolumeClaim", "emptyDir"}
 RECEIVER_MARKER = "game-session-receiver-address"
 RECEIVER_MOUNT = "/run/firemud-kind-startup"
+RUNTIME_CATALOG_PROFILE = "run-owned-kind-runtime-catalog"
+RUNTIME_CATALOG_READERS = {
+    "automation-scripting-service",
+    "entity-management-service",
+    "social-groups-service",
+    "world-management-service",
+}
 RECEIVER_ENTRYPOINT = f"""attempt=0
 while [ "$attempt" -lt 240 ]; do
   if test -s {RECEIVER_MOUNT}/pod-ip && test -s {RECEIVER_MOUNT}/pod-uid; then
@@ -92,7 +100,14 @@ def volume_name(reference: str) -> str:
     return "input-" + hashlib.sha256(reference.encode()).hexdigest()[:20]
 
 
-def build_kind_manifest(namespace: str, rendered: dict, mapping: dict, inputs: dict) -> list[dict]:
+def build_kind_manifest(
+    namespace: str,
+    rendered: dict,
+    mapping: dict,
+    inputs: dict,
+    *,
+    enable_runtime_catalog_reads: bool = False,
+) -> list[dict]:
     """Return namespaced inputs, cluster-internal Services, and one fixed Pod per workload.
 
     The owner must act on the firemud.dev annotations before scheduling any Pod.
@@ -102,6 +117,8 @@ def build_kind_manifest(namespace: str, rendered: dict, mapping: dict, inputs: d
     services = rendered["services"]
     if not DNS_LABEL.fullmatch(namespace):
         raise ValueError("the Kind namespace must be a DNS label")
+    if enable_runtime_catalog_reads and namespace != "dev":
+        raise ValueError("Runtime catalog readers require the exact disposable dev namespace")
     if len(workloads) != 21 or any(
         keys != workloads.keys()
         for keys in (services.keys(), inputs["environment"].keys(), inputs["podVolumes"].keys())
@@ -159,6 +176,8 @@ def build_kind_manifest(namespace: str, rendered: dict, mapping: dict, inputs: d
         ):
             raise ValueError(f"{name} requires an immutable environment input")
         volumes, mounts = _pod_mounts(name, service, plan, mapping["volumes"], inputs["podVolumes"][name])
+        if any(volume.get("persistentVolumeClaim", {}).get("claimName") == CATALOG_OUTPUT_CLAIM for volume in volumes):
+            raise ValueError("Only the exact staged Game Session deployment can mount catalog output")
         container = {
             "name": name,
             "image": plan["image"],
@@ -184,6 +203,8 @@ def build_kind_manifest(namespace: str, rendered: dict, mapping: dict, inputs: d
             container["resources"] = {"limits": limits}
         if secret is not None:
             container["envFrom"] = [{"secretRef": {"name": secret["metadata"]["name"]}}]
+        if enable_runtime_catalog_reads and name in RUNTIME_CATALOG_READERS:
+            _configure_runtime_catalog_reader(container, name, secret)
         if mounts:
             container["volumeMounts"] = mounts
         readiness = _readiness(service.get("healthcheck", {}))
@@ -229,6 +250,23 @@ def build_kind_manifest(namespace: str, rendered: dict, mapping: dict, inputs: d
             )
         pods.append({"apiVersion": "v1", "kind": "Pod", "metadata": metadata, "spec": pod_spec})
     return manifest + pods
+
+
+def _configure_runtime_catalog_reader(container, name, secret):
+    projected = {} if secret is None else secret.get("stringData", {}) | secret.get("data", {})
+    reserved = {"SPRINGAPPLICATIONJSON", "SPRINGPROFILESINCLUDE",
+                "FIREMUDSMOKEKINDRUNTIMECATALOGENABLED"}
+    normalized = {re.sub(r"[_.-]", "", key).upper() for key in projected}
+    if reserved & normalized:
+        raise ValueError(f"{name} runtime catalog settings collide with a declared input")
+    settings = {
+        "spring": {"profiles": {"include": [RUNTIME_CATALOG_PROFILE]}},
+        "firemud": {
+            "grpc": {"workload-namespace": "dev"},
+            "smoke": {"kind-runtime-catalog": {"enabled": True}},
+        },
+    }
+    container["env"] = [{"name": "SPRING_APPLICATION_JSON", "value": json.dumps(settings, sort_keys=True)}]
 
 
 def _stage_receiver_address(pod_spec, container):

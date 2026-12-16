@@ -210,7 +210,14 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
       assertThat(
               f.dsl
                   .fetch(
-                      "SELECT to_jsonb(h)::TEXT||':'||xmin::TEXT value FROM flyway_schema_history_world_management_service h WHERE version IS DISTINCT FROM '1050' AND version IS DISTINCT FROM '1070' ORDER BY installed_rank")
+                      """
+                      SELECT to_jsonb(h)::TEXT||':'||xmin::TEXT value
+                      FROM flyway_schema_history_world_management_service h
+                      WHERE version IS DISTINCT FROM '1050'
+                          AND version IS DISTINCT FROM '1070'
+                          AND version IS DISTINCT FROM '1070.1'
+                      ORDER BY installed_rank
+                      """)
                   .getValues(0, String.class))
           .isEqualTo(history);
       assertThat(
