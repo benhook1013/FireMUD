@@ -116,6 +116,17 @@ class SerialHoldTest(unittest.TestCase):
                 self.assertEqual(outcome, exact)
                 custody.require_current()
                 self.assertEqual(path.lstat().st_ino, seen[0])
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as receiver:
+                    receiver.settimeout(2)
+                    receiver.connect(str(path))
+                    with receiver.makefile("rb") as stream:
+                        receiver.sendall(b"ACQUIRE\n")
+                        self.assertEqual(stream.readline(), f"OK {len(artifact)}\n".encode())
+                        self.assertEqual(stream.read(len(artifact)), artifact)
+                        receiver.sendall(b"CURRENT\n")
+                        self.assertEqual(stream.readline(), b"OK\n")
+                        receiver.sendall(b"CLOSE\n")
+                        self.assertEqual(stream.readline(), b"OK\n")
 
             self.assertEqual(serve_late_pinned_installation(
                 path, custody, artifact, operation_id="op", digest=digest,

@@ -3,7 +3,8 @@
 import os
 import socket
 import time
-from threading import Timer
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event, Timer
 
 from kind_installation_hold import hold_digest_identity, private_hold_socket, publish_hold_digest
 
@@ -84,8 +85,23 @@ def serve_late_pinned_installation(
             total_seconds=total_seconds, idle_seconds=idle_seconds,
         )
         if after_terminal is not None:
-            # Keep the exact socket backing pinned while the owner exercises player flows.
-            after_terminal(terminal)
+            # First OPEN is not the end of the owner's protected World operations.
+            finished = Event()
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="kind-world-hold") as executor:
+                receiver = executor.submit(
+                    serve_bound_until_terminal,
+                    listener, hold, operation_id=operation_id, digest=digest,
+                    verify_terminal=lambda: terminal if finished.is_set() else None,
+                    total_seconds=total_seconds, idle_seconds=idle_seconds,
+                )
+                try:
+                    after_terminal(terminal)
+                finally:
+                    finished.set()
+                receiver.result()
+            if hold.uncertain:
+                raise TerminalHoldUnavailable("World did not release an issued installation hold")
+            custody.require_current()
         return terminal
 
 
@@ -114,7 +130,7 @@ def _serve_serial(listener, hold, operation_id, digest, verify_terminal, total, 
             ):
                 raise TerminalHoldUnavailable("terminal evidence does not match the held operation")
             return terminal
-        listener.settimeout(min(idle, remaining))
+        listener.settimeout(min(0.25, idle, remaining))
         try:
             connection, _ = listener.accept()
         except TimeoutError:
