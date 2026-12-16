@@ -122,6 +122,8 @@ class StartSessionLaunchDescriptorProducerTest {
     assertThat(row.getAuthoredWorldSourceProvenanceKind()).isEqualTo("NEW_GAME_ROW");
     assertThat(row.getDescriptorSchemaVersion()).isEqualTo(evidence.schemaVersion());
     assertThat(row.getResultDigest()).isEqualTo(evidence.resultDigest());
+    assertThat(row.getOriginalRequestJson()).isEqualTo("request-json");
+    assertThat(row.getSourceEvidenceJson()).isEqualTo("source-json");
   }
 
   @Test
@@ -499,8 +501,8 @@ class StartSessionLaunchDescriptorProducerTest {
         new TargetProof(
             TENANT, VERSION, 23L, "private-owner-key", 42L, "private-owner-key", "NEW_GAME_ROW");
     String policyJson =
-        "{\"schemaVersion\":3,\"worldSlug\":\"world\",\"worldDisplayName\":\"World\","
-            + "\"realmSlug\":\"realm-z\",\"realmDisplayName\":\"Realm Z\",\"visible\":true,"
+        "{\"schemaVersion\":3,\"worldSlug\":\"world\",\"worldDisplayName\":\"World\",\"realmSlug\":\"realm-z\",\"realmDisplayName\":\"Realm"
+            + " Z\",\"visible\":true,"
             + "\"publicProduction\":true,\"stateScope\":\"SHARED\",\"entryPolicy\":\"PLAYER_CREATED\","
             + "\"creationDescriptor\":{\"schemaVersion\":1,\"descriptorId\":\"11111111-1111-4111-8111-111111111111\","
             + "\"descriptorRevisionId\":\"22222222-2222-4222-8222-222222222222\","
