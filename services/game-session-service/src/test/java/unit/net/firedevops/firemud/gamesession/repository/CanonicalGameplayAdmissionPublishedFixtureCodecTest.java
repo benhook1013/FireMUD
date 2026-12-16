@@ -2,14 +2,20 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 import com.google.protobuf.ByteString;
 import java.time.Instant;
+import java.util.Optional;
 import java.util.UUID;
+import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.OriginKind;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.OwnerProofOutcome;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.Target;
+import net.firedevops.firemud.common.publication.RealmEntryPolicy;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
 import net.firedevops.firemud.common.world.CanonicalGameplayRosterOwnerReadEvidence;
@@ -18,9 +24,19 @@ import net.firedevops.firemud.common.world.GameSessionCanonicalInitialAdmissionO
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
+import net.firedevops.firemud.gamesession.client.GameDesignPublishedRealmPolicyClient;
 import net.firedevops.firemud.gamesession.data.RunOwnedInitialAdmissionLaunchEvidence;
 import net.firedevops.firemud.gamesession.data.RunOwnedInitialAdmissionLaunchEvidenceTestFixture;
+import net.firedevops.firemud.gamesession.dto.CanonicalGameInstanceLaunchAssociation;
+import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionLaunchTarget;
+import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionOwnerProof;
+import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionRequest;
+import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
+import net.firedevops.firemud.gamesession.dto.CanonicalRealmCatalogSnapshot;
 import net.firedevops.firemud.gamesession.dto.StartSessionRequest;
+import net.firedevops.firemud.gamesession.repository.GameSessionAuthoredWorldSourceRepository.IntakeReceipt;
+import net.firedevops.firemud.gamesession.service.CanonicalPlayerRouteReadService;
+import net.firedevops.firemud.gamesession.service.CanonicalPublishedPlayerRouteReadService;
 import org.junit.jupiter.api.Test;
 
 /** Closed run-owned fixture variant of the Account published-realm owner-read wire contract. */
@@ -274,6 +290,136 @@ class CanonicalGameplayAdmissionPublishedFixtureCodecTest {
         descriptor.getRequestDigest(),
         descriptor.getResultDigest(),
         attestationDigest);
+  }
+
+  @Test
+  void realAdmissionSourceReadsRetainedFixtureSealWithoutGameDesign() {
+    var fixture = fixtureEvidence();
+    var seal = fixture.fixturePolicySeal();
+    var source = fixture.sourceEvidence();
+    var expected = fixtureSource(fixture, seal.evidenceDigest());
+    var request = expected.request();
+    var current = target(expected);
+    var proof = expected.gameSessionOwnerProof();
+    var hold = proof.holdIdentity();
+    var route =
+        new CanonicalPlayableTarget(
+            NAMESPACE,
+            "fixture-tenant",
+            TENANT,
+            request.worldSlug(),
+            "Demo World",
+            REALM,
+            request.realmSlug(),
+            "Live Realm",
+            1L,
+            71L,
+            PLAYABLE_NAMESPACE,
+            "SHARED",
+            INSTANCE,
+            VERSION,
+            current.runtimeVersionId(),
+            request.expectedCatalogRevision(),
+            request.expectedPointerVersion(),
+            expected.admissionPointerSnapshotDigest(),
+            request.expectedActiveWorldEpoch(),
+            hold.request().initialAdmissionRequestId(),
+            hold.request().initialAdmissionRequestDigest(),
+            CanonicalInitialAdmissionRequest.OriginKind.NO_PRIOR_POINTER,
+            null,
+            hold.holdId(),
+            hold.holdFence(),
+            hold.holdBindingDigest(),
+            proof.auditEventId(),
+            proof.proofDigest(),
+            CanonicalInitialAdmissionOwnerProof.Outcome.COMMITTED,
+            false,
+            proof.terminalAt(),
+            "PRESEEDED_ONLY");
+
+    var policy =
+        new CanonicalRealmCatalogSnapshot.FixturePolicy(
+            fixture.fixturePolicyRequestBytes(),
+            seal.operationId(),
+            seal.requestDigest(),
+            seal.evidenceDigest());
+    var receipt = mock(IntakeReceipt.class);
+    when(receipt.source()).thenReturn(source);
+    var catalog = mock(CanonicalRealmCatalogSnapshot.class);
+    when(catalog.targetNamespace()).thenReturn(NAMESPACE);
+    when(catalog.tenantId()).thenReturn(TENANT);
+    when(catalog.worldSlug()).thenReturn(request.worldSlug());
+    when(catalog.realmId()).thenReturn(REALM);
+    when(catalog.realmSlug()).thenReturn(request.realmSlug());
+    when(catalog.playableStateNamespaceId()).thenReturn(PLAYABLE_NAMESPACE);
+    when(catalog.stateScope()).thenReturn("SHARED");
+    when(catalog.visible()).thenReturn(true);
+    when(catalog.publicProduction()).thenReturn(true);
+    when(catalog.isRunOwnedFixture()).thenReturn(true);
+    when(catalog.characterCreationPolicy()).thenReturn("PRESEEDED_ONLY");
+    when(catalog.sourceIntakeReceipt()).thenReturn(receipt);
+    when(catalog.fixturePolicy()).thenReturn(policy);
+
+    var descriptor = mock(AuthoredWorldLaunchDescriptorEvidence.class);
+    when(descriptor.targetNamespace()).thenReturn(NAMESPACE);
+    when(descriptor.canonicalTenantId()).thenReturn(TENANT);
+    when(descriptor.worldSlug()).thenReturn(request.worldSlug());
+    when(descriptor.authoredWorldSourceOperationId()).thenReturn(source.operationId());
+    when(descriptor.authoredWorldSourceEvidenceDigest()).thenReturn(source.evidenceDigest());
+    when(descriptor.controlPlaneRequestId()).thenReturn("fixture-launch");
+    when(descriptor.launchDescriptorId()).thenReturn("fixture-descriptor");
+    when(descriptor.versionId()).thenReturn(current.runtimeVersionId());
+    when(descriptor.versionStateEpoch()).thenReturn(fixture.versionState().getVersionStateEpoch());
+    when(descriptor.publishedReleaseBundleRef())
+        .thenReturn(fixture.publishedReleaseBundle().getPublishedReleaseBundleRef());
+
+    var association = mock(CanonicalGameInstanceLaunchAssociation.class);
+    when(association.isRunOwnedFixture()).thenReturn(true);
+    when(association.targetNamespace()).thenReturn(NAMESPACE);
+    when(association.canonicalTenantId()).thenReturn(TENANT);
+    when(association.tenantAssociationOperationId()).thenReturn(SOURCE_OPERATION_ID);
+    when(association.gameInstanceUuid()).thenReturn(INSTANCE);
+    when(association.worldSlug()).thenReturn(request.worldSlug());
+    when(association.playableStateNamespaceId()).thenReturn(PLAYABLE_NAMESPACE);
+    when(association.playableStateScope()).thenReturn(RealmEntryPolicy.StateScope.SHARED);
+    when(association.publicProduction()).thenReturn(true);
+    when(association.currentGameInstanceStatus())
+        .thenReturn(CanonicalGameInstanceLaunchAssociation.CurrentGameInstanceStatus.RUNNING);
+    when(association.controlPlaneRequestId()).thenReturn("fixture-launch");
+    when(association.launchDescriptorId()).thenReturn("fixture-descriptor");
+    when(association.descriptor()).thenReturn(descriptor);
+    when(association.canonicalVersionId()).thenReturn(VERSION);
+    when(association.fixtureCanonicalVersionId()).thenReturn(VERSION);
+    when(association.fixtureProvenanceDigest()).thenReturn(seal.evidenceDigest());
+    var launch =
+        new CanonicalInitialAdmissionLaunchTarget(
+            association, REALM, route.gameInstanceId(), route.runtimeVersionId());
+
+    var routes = mock(CanonicalPlayerRouteReadService.class);
+    var catalogs = mock(GameSessionCanonicalRealmCatalogRepository.class);
+    var launches = mock(CanonicalGameInstanceLaunchAssociationRepository.class);
+    var gameDesign = mock(GameDesignPublishedRealmPolicyClient.class);
+    when(routes.readCurrentTarget(TENANT)).thenReturn(route);
+    when(catalogs.readUniqueVisiblePublicProduction(NAMESPACE, TENANT))
+        .thenReturn(Optional.of(catalog));
+    when(launches.readForInitialAdmission(NAMESPACE, TENANT, REALM, INSTANCE))
+        .thenReturn(Optional.of(launch));
+    var service =
+        new CanonicalPublishedPlayerRouteReadService(
+            NAMESPACE, routes, catalogs, launches, gameDesign);
+
+    var result = service.readCurrentAdmissionSource(request);
+    assertThat(result.isRunOwnedFixture()).isTrue();
+    assertThat(
+            CanonicalGameplayRunOwnedFixtureSourceEvidence.fromStored(
+                result.runOwnedFixture().canonicalBytes()))
+        .isEqualTo(expected);
+
+    when(association.fixtureProvenanceDigest()).thenReturn("sha256:" + "0".repeat(64));
+    assertThatThrownBy(() -> service.readCurrentAdmissionSource(request))
+        .isInstanceOf(CanonicalPublishedPlayerRouteReadService.InvalidAuthorityException.class)
+        .hasMessageContaining("Retained fixture policy");
+    verifyNoInteractions(gameDesign);
   }
 
   private static RunOwnedInitialAdmissionLaunchEvidence fixtureEvidence() {
