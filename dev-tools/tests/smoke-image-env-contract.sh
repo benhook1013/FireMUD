@@ -34,7 +34,39 @@ chmod 700 "$TEST_OWNERSHIP_DIR"
 export TEST_OWNERSHIP_DIR
 
 docker() {
+  local redis_container=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+  local redis_run_id=dddddddddddddddddddddddddddddddddddddddd
+  local redis_started="$TEST_OWNERSHIP_DIR/${GITHUB_RUN_ID:-}.redis-started"
+  local redis_script="$redis_started.sha"
   case "$1 $2" in
+    "inspect --format")
+      [[ -f "$redis_started" && $# -eq 4 &&
+        "$3" == '{{.State.Running}} {{.State.StartedAt}}' && "$4" == "$redis_container" ]] || return 90
+      printf 'true 2026-01-01T00:00:00Z\n'
+      ;;
+    "exec $redis_container")
+      [[ -f "$redis_started" && "$*" == "exec $redis_container redis-cli -h 127.0.0.1 --raw INFO server" ]] || return 90
+      printf 'run_id:%s\r\n' "$redis_run_id"
+      ;;
+    "exec -i")
+      [[ -f "$redis_started" && "$3" == "$redis_container" ]] || return 90
+      shift 3
+      case "$*" in
+        "redis-cli -h 127.0.0.1 --raw -x SCRIPT LOAD")
+          sha1sum | cut -d ' ' -f 1 | tee "$redis_script"
+          ;;
+        "sh -ec "*)
+          # The nested shell script receives the digest as its own positional argument.
+          # shellcheck disable=SC2016
+          [[ $# -eq 5 && "$3" == *'EVALSHA "$1" 0'* && "$4" == sh &&
+            "$5" == "$(<"$redis_script")" ]] || return 90
+          local password
+          IFS= read -r password && [[ "$password" == pre-v1-game-session-coordination ]] || return 90
+          printf '%s\n' "$redis_run_id"
+          ;;
+        *) return 90 ;;
+      esac
+      ;;
     "ps -a"|"network ls"|"volume ls")
       if [[ "${SMOKE_TEST_DIAGNOSTICS_MODE:-}" == true && "$1 $2" == "ps -a" \
         && -e "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources" ]]; then
@@ -98,6 +130,20 @@ docker() {
         shift 2
       done
       local operation="${1:-}"
+      if [[ "$explicit_project" == true && "${SMOKE_TEST_DIAGNOSTICS_MODE:-}" == true &&
+        -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" && "${FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED:-}" == true ]]; then
+        case "$*" in
+          "up -d --wait --wait-timeout 90 redis-coord")
+            touch "$redis_started" "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources"
+            return
+            ;;
+          "ps --quiet redis-coord")
+            [[ -f "$redis_started" ]] || return 90
+            printf '%s\n' "$redis_container"
+            return
+            ;;
+        esac
+      fi
       if [[ "$explicit_project" == true ]]; then
         [[ "$operation" == down && $# -eq 3 && "$2" == -v && "$3" == --remove-orphans ]] || return 97
       elif [[ "$operation" == -* ]]; then
@@ -166,6 +212,11 @@ docker() {
         fi
         local startup_mounts="$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.mounts"
         if [[ "$operation" == up ]]; then
+          if [[ -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" && "${FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED:-}" == true ]]; then
+            jq -e --arg run "$FIREMUD_SMOKE_RUN_ID" --arg id "$redis_run_id" --arg sha "$(<"$redis_script")" \
+              '.runId == $run and .redisRunId == $id and .scriptSha1 == $sha' \
+              "$FIREMUD_PRE_V1_SIGNER_FIXTURES/redis-owner-process/process-probe.json" >/dev/null || return 90
+          fi
           printf '%s\n' "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" \
             "$FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH" >"$startup_mounts"
           touch "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources"
@@ -211,7 +262,7 @@ docker() {
             && [[ -e "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.telnet-probed" || "${SMOKE_TEST_PROBE_STATUS:-0}" != 0 ]]; then
             return 92
           fi
-          rm -f "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources"
+          rm -f "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources" "$redis_started" "$redis_script"
         fi
         if [[ "$operation" == logs ]]; then
           if [[ $# -ne 6 || "$2" != --no-color || "$3" != --timestamps || "$4" != --tail || "$5" != 200 ]]; then
