@@ -33,17 +33,35 @@ public final class AuthenticatedCanonicalInitialAdmissionWorldVerifier
   private final WorldCanonicalInitialAdmissionHoldClient worldClient;
   private final CanonicalInitialAdmissionIntentRepository intentRepository;
   private final String workloadNamespace;
+  private final boolean runOwnedFixture;
 
   public AuthenticatedCanonicalInitialAdmissionWorldVerifier(
       WorldCanonicalInitialAdmissionHoldClient worldClient,
       CanonicalInitialAdmissionIntentRepository intentRepository,
       String workloadNamespace) {
+    this(worldClient, intentRepository, workloadNamespace, false);
+  }
+
+  public static AuthenticatedCanonicalInitialAdmissionWorldVerifier forRunOwnedFixture(
+      WorldCanonicalInitialAdmissionHoldClient worldClient,
+      CanonicalInitialAdmissionIntentRepository intentRepository,
+      String workloadNamespace) {
+    return new AuthenticatedCanonicalInitialAdmissionWorldVerifier(
+        worldClient, intentRepository, workloadNamespace, true);
+  }
+
+  private AuthenticatedCanonicalInitialAdmissionWorldVerifier(
+      WorldCanonicalInitialAdmissionHoldClient worldClient,
+      CanonicalInitialAdmissionIntentRepository intentRepository,
+      String workloadNamespace,
+      boolean runOwnedFixture) {
     this.worldClient = Objects.requireNonNull(worldClient, "worldClient");
     this.intentRepository = Objects.requireNonNull(intentRepository, "intentRepository");
     if (!GrpcPeerIdentity.isValidNamespace(workloadNamespace)) {
       throw new IllegalArgumentException("Workload namespace must be one canonical DNS label");
     }
     this.workloadNamespace = workloadNamespace;
+    this.runOwnedFixture = runOwnedFixture;
   }
 
   @Override
@@ -168,13 +186,16 @@ public final class AuthenticatedCanonicalInitialAdmissionWorldVerifier
         retained.expectedReleaseAttestationDigest());
   }
 
-  private static void requireCurrentPendingActiveState(
+  private void requireCurrentPendingActiveState(
       HoldIdentity requestedIdentity,
       WorldCanonicalInstanceLifecycleEvidence.Request requestedLifecycle,
       WorldCanonicalInitialAdmissionHoldState observed) {
     Objects.requireNonNull(observed, "World hold state");
-    if (observed.isRunOwnedFixture()) {
-      throw new IllegalStateException("This verifier requires the canonical Human World hold");
+    if (runOwnedFixture != observed.isRunOwnedFixture()) {
+      throw new IllegalStateException(
+          runOwnedFixture
+              ? "This verifier requires the canonical run-owned fixture World hold"
+              : "This verifier requires the canonical Human World hold");
     }
     if (!Arrays.equals(
         requestedIdentity.canonicalBytes(), observed.holdIdentity().canonicalBytes())) {
