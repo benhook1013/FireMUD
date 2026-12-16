@@ -6,6 +6,7 @@ import runpy
 import socket
 import tempfile
 import unittest
+from base64 import b64decode, b64encode
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from hashlib import sha256
@@ -24,12 +25,22 @@ from kind_application_manifest import (
     build_kind_manifest,
 )
 from kind_catalog_output_readback import CatalogOutputReadback
+from kind_coordination_installation import coordination_backing, coordination_data_resources
+from kind_coordination_tls import (
+    REDIS_IMAGE,
+    REDIS_ROOT,
+    CoordinationTransport,
+    receiver_coordination_prefix,
+    receiver_coordination_reference,
+)
 from kind_fixed_demo_observers import FixedDemoObserverInput
 from kind_installed_play_manifest import (
     InstalledPlayManifest,
     PreboundClaim,
+    _stage_coordination_receivers,
     _verify_catalog_bindings,
     build_installed_play_manifest,
+    installed_coordination_receiver_environment,
     installed_signer_environment,
     serve_installed_play_fixture,
 )
@@ -214,6 +225,51 @@ class InstalledPlayManifestTest(unittest.TestCase):
         self.assertIn({
             "name": COORDINATION_HOLD_CLAIM, "mountPath": SOCKET_DIRECTORY, "readOnly": True,
         }, container["volumeMounts"])
+
+    def test_coordination_data_pair_requires_distinct_exact_retained_stages(self):
+        transport = _coordination_transport()
+        namespace = self.arguments["namespace"]
+        node = self.arguments["node"]
+        left, right = coordination_backing(namespace, node)
+        self.assertNotEqual(left[0]["spec"]["local"]["path"], right[0]["spec"]["local"]["path"])
+        resources = coordination_data_resources(namespace, transport)
+        pods = {obj["metadata"]["name"]: obj for obj in resources if obj["kind"] == "Pod"}
+        primary, replica = pods["redis-coord"], pods["redis-coord-replica"]
+        self.assertEqual(primary["spec"]["containers"][0]["ports"][0]["name"], "tcp-6379")
+        self.assertNotIn("ports", replica["spec"]["containers"][0])
+        for name, pod in pods.items():
+            spec = pod["spec"]
+            self.assertEqual(spec["securityContext"]["runAsUser"], 999)
+            self.assertEqual(spec["securityContext"]["fsGroup"], 999)
+            self.assertEqual(spec["volumes"][0]["persistentVolumeClaim"]["claimName"], f"{name}-data")
+            self.assertEqual(spec["volumes"][1]["secret"]["defaultMode"], 0o440)
+        with self.assertRaisesRegex(ValueError, "backing workload roster"):
+            build_installed_play_manifest(**self.arguments, coordination_transport=transport)
+
+    def test_coordination_credentials_are_distinct_immutable_inputs_and_never_literals(self):
+        transport = _coordination_transport()
+        environment = installed_coordination_receiver_environment(transport)
+        deployments = {
+            name: {"spec": {"template": {"spec": {"containers": [{"env": [
+                {"name": field, "value": value} for field, value in variables.items()
+            ]}]}}}}
+            for name, variables in environment.items()
+        }
+        with self.assertRaisesRegex(ValueError, "pinned protected transport"):
+            _stage_coordination_receivers("dev", deployments, None, None, None)
+        with self.assertRaisesRegex(ValueError, "retained hold and signer"):
+            _stage_coordination_receivers("dev", deployments, transport, 999, None)
+        secrets = _stage_coordination_receivers("dev", deployments, transport, 999, b"pinned")
+        for (name, deployment), secret in zip(deployments.items(), secrets, strict=True):
+            (container,) = deployment["spec"]["template"]["spec"]["containers"]
+            ref = receiver_coordination_reference(name)
+            self.assertEqual(container["env"][-1], ref)
+            self.assertEqual(secret["metadata"]["name"], ref["valueFrom"]["secretKeyRef"]["name"])
+            self.assertTrue(secret["immutable"])
+            credential = transport.client_env[name][ref["name"]]
+            self.assertEqual(b64decode(secret["data"]["uri"]).decode(), credential)
+            self.assertNotIn(credential, json.dumps(container))
+        self.assertEqual(len({secret["data"]["uri"] for secret in secrets}), 2)
 
     def test_stage_order_preserves_retained_and_application_bytes(self):
         manifest = build_installed_play_manifest(**self.arguments)
@@ -490,6 +546,25 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                 self.assertFalse(path.exists())
                 self.assertFalse(path.with_name("expected-digest").exists())
                 self.assertEqual(verify.call_count, int(replacement != "UNRESOLVED"))
+
+
+
+def _coordination_transport():
+    ca = b"independent public fixture CA"
+    digest = sha256(ca).hexdigest()
+    return CoordinationTransport(
+        REDIS_IMAGE, ("redis-server", str(REDIS_ROOT / "redis.conf")), digest, "a" * 64, "b" * 64,
+        {name: ca for name in ("ca.crt", "tls.crt", "tls.key", "redis.conf", "users.acl")},
+        {name: ca for name in ("ca.crt", "tls.crt", "tls.key", "redis.conf", "users.acl")},
+        {
+            name: {
+                receiver_coordination_prefix(name) + "INSTALLED_CA_PEM_BASE64": b64encode(ca).decode(),
+                receiver_coordination_prefix(name) + "INSTALLED_CA_SHA256": digest,
+                receiver_coordination_prefix(name) + "URI": f"rediss://{name}:fixture@redis-coord:6379/0",
+            }
+            for name in ("account-service", "game-session-service")
+        },
+    )
 
 
 if __name__ == "__main__":

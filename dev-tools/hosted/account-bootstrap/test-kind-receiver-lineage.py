@@ -1,6 +1,7 @@
 import json
 import unittest
 from copy import deepcopy
+from dataclasses import replace
 from hashlib import sha256
 
 from kind_application_custody import OwnerImageIdentity, OwnerObservedImage
@@ -11,6 +12,7 @@ from kind_application_manifest import (
     RECEIVER_MOUNT,
     receiver_address_marker,
 )
+from kind_coordination_tls import receiver_coordination_prefix, receiver_coordination_reference
 from kind_receiver_lineage import ReceiverPin, verify_receiver_lineages
 
 
@@ -92,6 +94,30 @@ class FixtureReceiverTest(unittest.TestCase):
         self.observed["account-service"][2][0]["spec"]["containers"][0]["env"] = [
             {"name": "MODE", "value": "different"},
         ]
+        with self.assertRaises(ValueError):
+            self.verify(lambda *_: True)
+
+    def test_protected_coordination_requires_the_exact_pinned_credential_reference(self):
+        name = "account-service"
+        dep, rs, (pod,) = self.observed[name]
+        prefix = receiver_coordination_prefix(name)
+        ref = receiver_coordination_reference(name)
+        specs = (dep["spec"]["template"]["spec"], rs["spec"]["template"]["spec"], pod["spec"])
+        for spec in specs:
+            env = spec["containers"][0]["env"]
+            env.extend((
+                {"name": prefix + "INSTALLED_CA_PEM_BASE64", "value": "cHVibGlj"},
+                {"name": prefix + "INSTALLED_CA_SHA256", "value": "a" * 64},
+                deepcopy(ref),
+            ))
+        with self.assertRaises(ValueError):
+            self.verify(lambda *_: True)
+        literals = specs[0]["containers"][0]["env"][:-1]
+        digest = sha256(json.dumps(literals, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        self.pins[name] = replace(self.pins[name], literal_env_sha256=digest, coordination_credential=True)
+        self.assertEqual(self.verify(lambda *_: True).pods[name], self.pins[name].pods)
+        observed_ref = specs[-1]["containers"][0]["env"][-1]
+        observed_ref["valueFrom"]["secretKeyRef"]["name"] = "play-coordination-game-session-service"
         with self.assertRaises(ValueError):
             self.verify(lambda *_: True)
 

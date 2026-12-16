@@ -83,6 +83,23 @@ class CoordinationTransport:
     client_env: dict[str, dict[str, str]] = field(repr=False)
 
 
+
+def receiver_coordination_prefix(workload):
+    if workload == "account-service":
+        return ACCOUNT_PREFIX
+    if workload == "game-session-service":
+        return GAME_SESSION_PREFIX
+    raise ValueError("Coordination credentials require an exact protected receiver")
+
+
+def receiver_coordination_reference(workload):
+    """The only Secret environment reference permitted for each protected receiver."""
+    return {
+        "name": receiver_coordination_prefix(workload) + "URI",
+        "valueFrom": {"secretKeyRef": {"name": f"play-coordination-{workload}", "key": "uri"}},
+    }
+
+
 def _inputs(scope, pins):
     if (
         not isinstance(scope, RunScope)

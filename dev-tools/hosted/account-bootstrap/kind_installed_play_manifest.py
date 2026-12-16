@@ -3,7 +3,7 @@
 import json
 import re
 import runpy
-from base64 import b64decode
+from base64 import b64decode, b64encode
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
@@ -21,6 +21,14 @@ from kind_account_api_projection import (
 )
 from kind_application_manifest import ANNOTATION_PREFIX, RECEIVER_IDENTITY_ENV, RECEIVER_MARKER, build_kind_manifest
 from kind_catalog_output_readback import CatalogOutputReadback
+from kind_coordination_installation import coordination_backing, coordination_data_resources
+from kind_coordination_tls import (
+    PRIMARY_HOST,
+    REPLICA_HOST,
+    CoordinationTransport,
+    receiver_coordination_prefix,
+    receiver_coordination_reference,
+)
 from kind_fixed_demo_observers import FixedDemoObserverInput, stage_fixed_demo_observers
 from kind_login_coordination_hold import HOLD_ENABLED, mount_coordination_owner
 from kind_receiver_deployments import ReceiverDeploymentInput, build_receiver_deployments
@@ -195,11 +203,12 @@ def build_installed_play_manifest(
     account_signer_reader_gid: int | None = None,
     fixed_demo_observers: Mapping[str, FixedDemoObserverInput] | None = None,
     coordination_socket_owner_uid: int | None = None,
+    coordination_transport: CoordinationTransport | None = None,
 ) -> InstalledPlayManifest:
     """Render only the uninstalled objects while retaining the full installed workload roster.
 
     Retained stages are the original applied documents for node-local backing and
-    the five data workloads. Claim witnesses come from the run owner after
+    the authored data workloads. Claim witnesses come from the run owner after
     verifying live binding and directory custody. Later trust and receiver
     markers are separately applied by the owner after pinned Pod observation.
     """
@@ -209,7 +218,7 @@ def build_installed_play_manifest(
         or (account_stage.namespace, account_stage.pod_name) != (namespace, "account-service")
     ):
         raise ValueError("Installed PLAY requires the exact isolated dev Account stage")
-    retained = _index_retained(namespace, retained_stages)
+    retained = _index_retained(namespace, retained_stages, coordination_transport is not None)
     _verify_claim_witnesses(retained, node, node_uid, prebound_claims)
     for expected in world_socket_backing(namespace, node, enabled=True):
         if retained.get((expected["kind"], expected["metadata"]["name"])) != expected:
@@ -234,12 +243,24 @@ def build_installed_play_manifest(
                 raise ValueError("Coordination hold requires its exact retained socket backing")
     elif ("PersistentVolumeClaim", COORDINATION_HOLD_CLAIM) in retained:
         raise ValueError("Unexpected Coordination socket backing without its selected owner UID")
+    if coordination_transport is not None:
+        expected = [
+            *coordination_data_resources(namespace, coordination_transport),
+            *(resource for pair in coordination_backing(namespace, node) for resource in pair),
+        ]
+        if any(retained.get((obj["kind"], obj["metadata"]["name"])) != obj for obj in expected):
+            raise ValueError("Protected Coordination requires the exact retained transport and distinct data backing")
     baseline = build_kind_manifest(
         namespace, rendered, mapping, inputs,
         enable_runtime_catalog_reads=catalog_capture_request_id is not None,
     )
     pods = {item["metadata"]["name"]: item for item in baseline if item["kind"] == "Pod"}
-    for name in sorted(_DATA):
+    baseline_data = _DATA
+    if coordination_transport is not None:
+        baseline_data = _DATA - {PRIMARY_HOST}
+        if pods.pop(PRIMARY_HOST)["spec"]["containers"][0]["image"] != coordination_transport.image:
+            raise ValueError("Installed Coordination differs from the pinned baseline image")
+    for name in sorted(baseline_data):
         old = retained["Pod", name]["spec"]
         expected = pods.pop(name)["spec"]["containers"][0]
         if (
@@ -287,6 +308,9 @@ def build_installed_play_manifest(
         services = {obj["metadata"]["name"]: obj for obj in baseline if obj["kind"] == "Service"}
         observer_inputs = stage_fixed_demo_observers(pods, services, fixed_demo_observers, node, catalog_capture_request_id)
         baseline.extend(observer_inputs)
+    credential_secrets = _stage_coordination_receivers(
+        namespace, deployments, coordination_transport, coordination_socket_owner_uid, signer_capability,
+    )
     verify_account_api_projection_stage(
         [
             *pods.values(),
@@ -332,7 +356,7 @@ def build_installed_play_manifest(
         raise ValueError("Application storage requires an exact prebound claim witness")
 
     inputs_to_apply = []
-    for obj in baseline:
+    for obj in [*baseline, *credential_secrets]:
         kind, name = obj["kind"], obj["metadata"]["name"]
         identity = kind, name
         if kind == "Pod" or (kind == "Service" and name in _DATA):
@@ -389,6 +413,56 @@ def _verify_catalog_bindings(installation, request_id, captured):
             raise ValueError(f"Installation does not bind the installed {workload} catalog")
 
 
+
+def installed_coordination_receiver_environment(transport):
+    """Return only public TLS and durability settings, for the independent literal pins."""
+    return {
+        workload: {
+            name: value
+            for name, value in transport.client_env[workload].items()
+            if name != receiver_coordination_reference(workload)["name"]
+        }
+        for workload in sorted(_RECEIVERS)
+    }
+
+
+def _stage_coordination_receivers(namespace, deployments, transport, hold_owner_uid, signer_capability):
+    credential_secrets = []
+    if transport is not None and (
+        type(transport) is not CoordinationTransport or hold_owner_uid is None or signer_capability is None
+    ):
+        raise ValueError("Protected Coordination requires the exact retained hold and signer inputs")
+    expected = {} if transport is None else installed_coordination_receiver_environment(transport)
+    for workload, deployment in deployments.items():
+        (container,) = deployment["spec"]["template"]["spec"]["containers"]
+        prefix = receiver_coordination_prefix(workload)
+        ca_prefix = prefix + "INSTALLED_CA_"
+        literal = {
+            entry["name"]: entry["value"]
+            for entry in container["env"] if "value" in entry and entry["name"].startswith(prefix)
+        }
+        if transport is None:
+            if any(name.startswith(ca_prefix) for name in literal):
+                raise ValueError("Coordination CA requires the pinned protected transport")
+            continue
+        if (literal != expected[workload]
+                or literal.get(ca_prefix + "SHA256") != transport.ca_sha256
+                or literal.get(ca_prefix + "PEM_BASE64") != b64encode(transport.redis_files["ca.crt"]).decode("ascii")
+                or sha256(transport.redis_files["ca.crt"]).hexdigest() != transport.ca_sha256):
+            raise ValueError(f"{workload} lacks its exact pinned Coordination TLS and durability settings")
+        ref = receiver_coordination_reference(workload)
+        container["env"].append(ref)
+        credential_secrets.append({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": ref["valueFrom"]["secretKeyRef"]["name"], "namespace": namespace},
+            "type": "Opaque",
+            "immutable": True,
+            "data": {"uri": b64encode(transport.client_env[workload][ref["name"]].encode()).decode("ascii")},
+        })
+    return credential_secrets
+
+
 def _configure_world_late_pin(container, environment):
     text = environment.get("stringData", {})
     encoded = environment.get("data", {})
@@ -419,7 +493,7 @@ def _document(obj):
     return b"---\n" + json.dumps(obj, sort_keys=True).encode() + b"\n"
 
 
-def _index_retained(namespace, stages):
+def _index_retained(namespace, stages, protected_coordination):
     if (
         type(stages) is not tuple
         or not stages
@@ -442,10 +516,11 @@ def _index_retained(namespace, stages):
             ):
                 raise ValueError("Unexpected or duplicate retained-stage object")
             objects[identity] = obj
-    if {name for kind, name in objects if kind == "Pod"} != _DATA or {
+    required_pods = _DATA | ({REPLICA_HOST} if protected_coordination else set())
+    if {name for kind, name in objects if kind == "Pod"} != required_pods or {
         name for kind, name in objects if kind == "Service"
     } != _DATA - {"minio-setup"}:
-        raise ValueError("Retained data stage requires the exact five backing workloads")
+        raise ValueError("Retained data stage requires the exact backing workload roster")
     return objects
 
 
@@ -630,6 +705,9 @@ def _has_exact_signer_capability(volume, sub_path, baseline, capability_bytes):
 def _inputs_for(spec):
     for env in spec["containers"][0].get("envFrom", []):
         yield "Secret", env["secretRef"]["name"]
+    for env in spec["containers"][0].get("env", []):
+        if ref := env.get("valueFrom", {}).get("secretKeyRef"):
+            yield "Secret", ref["name"]
     for volume in spec.get("volumes", []):
         for source in volume.get("projected", {}).get("sources", [volume]):
             for key, kind, field in (

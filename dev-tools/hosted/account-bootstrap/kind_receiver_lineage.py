@@ -8,6 +8,7 @@ from ipaddress import ip_address
 
 from kind_application_custody import matches_pinned_runtime_image
 from kind_application_manifest import RECEIVER_COMMAND, RECEIVER_IDENTITY_ENV, RECEIVER_MARKER, RECEIVER_MOUNT
+from kind_coordination_tls import receiver_coordination_prefix, receiver_coordination_reference
 
 _RECEIVERS = frozenset(("account-service", "game-session-service"))
 _OCI = re.compile(r"[^@]+@sha256:[0-9a-f]{64}\Z")
@@ -25,6 +26,7 @@ class ReceiverPin:
     image: str
     literal_env_sha256: str
     pods: dict[str, tuple[str, str]]  # Pod UID -> (canonical IP, container incarnation ID)
+    coordination_credential: bool = False
 
 
 @dataclass(frozen=True)
@@ -134,6 +136,17 @@ def _verify_container(spec, workload, pin):
     if installed_account:
         _require(env[:2] == RECEIVER_IDENTITY_ENV)
     literals = env[2:] if staged or installed_account else env
+    credential = receiver_coordination_reference(workload)
+    ca_prefix = receiver_coordination_prefix(workload) + "INSTALLED_CA_"
+    _require(type(pin.coordination_credential) is bool)
+    if pin.coordination_credential:
+        _require(bool(literals) and literals[-1] == credential)
+        literals = literals[:-1]
+    _require(
+        {entry["name"] for entry in literals if isinstance(entry.get("name"), str)
+             and entry["name"].startswith(ca_prefix)}
+        == ({ca_prefix + "PEM_BASE64", ca_prefix + "SHA256"} if pin.coordination_credential else set())
+    )
     _require(
         all(
             entry.keys() == {"name", "value"} and bool(entry["name"]) and isinstance(entry["value"], str)
