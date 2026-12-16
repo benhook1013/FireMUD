@@ -98,9 +98,10 @@ class PreV1RunOwnedFixtureStandInsTest {
       assertThatThrownBy(() -> refusing.resolve(request(1L), null))
           .isInstanceOf(IllegalStateException.class);
     }
-    assertThatThrownBy(() ->
-            new PreV1RunOwnedFixturePlacementSource(
-                PreV1GateWaivers.disabled(), (request, deadline) -> lifecycle, START_ROOM))
+    assertThatThrownBy(
+            () ->
+                new PreV1RunOwnedFixturePlacementSource(
+                    PreV1GateWaivers.disabled(), (request, deadline) -> lifecycle, START_ROOM))
         .isInstanceOf(IllegalStateException.class);
   }
 
@@ -124,19 +125,20 @@ class PreV1RunOwnedFixtureStandInsTest {
             CanonicalGameplayRegionRuntimeStatusRepository.RUN_OWNED_FIXTURE_SOURCE_KIND);
     assertThat(fixture.runOwnedFixture()).isTrue();
     assertThat(fixture.worldSourceKind()).isEqualTo("RUN_OWNED_FIXTURE");
-    assertThatThrownBy(() ->
-            new CanonicalGameplayRegionRuntimeStatusRepository.Source(
-                TENANT,
-                GAME,
-                UUID.randomUUID(),
-                region,
-                lifecycle.lifecycleEpoch(),
-                lifecycle.rowVersion(),
-                lifecycleRequest,
-                UUID.randomUUID(),
-                null,
-                lifecycle.preparationInputDigest(),
-                CanonicalGameplayRegionRuntimeStatusRepository.RUN_OWNED_FIXTURE_SOURCE_KIND))
+    assertThatThrownBy(
+            () ->
+                new CanonicalGameplayRegionRuntimeStatusRepository.Source(
+                    TENANT,
+                    GAME,
+                    UUID.randomUUID(),
+                    region,
+                    lifecycle.lifecycleEpoch(),
+                    lifecycle.rowVersion(),
+                    lifecycleRequest,
+                    UUID.randomUUID(),
+                    null,
+                    lifecycle.preparationInputDigest(),
+                    CanonicalGameplayRegionRuntimeStatusRepository.RUN_OWNED_FIXTURE_SOURCE_KIND))
         .isInstanceOf(IllegalStateException.class);
     var human =
         new CanonicalGameplayRegionRuntimeStatusRepository.Source(

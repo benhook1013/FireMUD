@@ -28,8 +28,10 @@ class PreV1CanonicalPlayStandInsTest {
     assertThatThrownBy(() -> PreV1CanonicalPlayManualFactory.create(null, dsl, redis, "test"))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("gate waivers");
-    assertThatThrownBy(() ->
-            PreV1CanonicalPlayManualFactory.create(PreV1GateWaivers.disabled(), dsl, redis, "test"))
+    assertThatThrownBy(
+            () ->
+                PreV1CanonicalPlayManualFactory.create(
+                    PreV1GateWaivers.disabled(), dsl, redis, "test"))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("gate waivers");
     verifyNoInteractions(dsl, redis);
@@ -84,8 +86,10 @@ class PreV1CanonicalPlayStandInsTest {
         .isInstanceOf(IllegalStateException.class);
     assertThatThrownBy(() -> new PreV1CurrentIssuerStateSource(() -> null).readFreshCurrentState())
         .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(() ->
-            new PreV1LocalIncarnationAttestor(() -> RUN_ID.toUpperCase()).trustedConfiguration())
+    assertThatThrownBy(
+            () ->
+                new PreV1LocalIncarnationAttestor(() -> RUN_ID.toUpperCase())
+                    .trustedConfiguration())
         .isInstanceOf(IllegalStateException.class);
   }
 

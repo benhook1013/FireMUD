@@ -1,0 +1,107 @@
+import json
+import unittest
+from copy import deepcopy
+from dataclasses import replace
+from hashlib import sha256
+
+from kind_application_manifest import (
+    ANNOTATION_PREFIX,
+    RECEIVER_COMMAND,
+    RECEIVER_IDENTITY_ENV,
+    RECEIVER_MARKER,
+    RECEIVER_MOUNT,
+)
+from kind_receiver_deployments import ReceiverDeploymentInput, build_receiver_deployments
+
+IMAGE = "example.invalid/image@sha256:" + "a" * 64
+
+
+def pinned_digest(env):
+    return sha256(json.dumps(env, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+class KindReceiverDeploymentsTest(unittest.TestCase):
+    def setUp(self):
+        self.pods = {}
+        self.inputs = {}
+        for name in ("account-service", "game-session-service"):
+            source = "env-" + name
+            mount = {"name": "runtime", "mountPath": "/run/fixture", "readOnly": True}
+            container = {
+                "name": name,
+                "image": IMAGE,
+                "envFrom": [{"secretRef": {"name": source}}],
+                "volumeMounts": [mount],
+            }
+            spec = {
+                "restartPolicy": "Never",
+                "enableServiceLinks": False,
+                "automountServiceAccountToken": False,
+                "containers": [container],
+                "volumes": [{"name": "runtime", "secret": {"secretName": "runtime"}}],
+            }
+            metadata = {"name": name, "namespace": "fixture", "labels": {"firemud.dev/workload": name}}
+            if name == "game-session-service":
+                metadata["annotations"] = {ANNOTATION_PREFIX + "receiver-address-marker": RECEIVER_MARKER}
+                container["command"] = RECEIVER_COMMAND.copy()
+                container["env"] = deepcopy(RECEIVER_IDENTITY_ENV)
+                container["volumeMounts"].append(
+                    {"name": RECEIVER_MARKER, "mountPath": RECEIVER_MOUNT, "readOnly": True}
+                )
+                spec["volumes"].append(
+                    {"name": RECEIVER_MARKER, "configMap": {"name": RECEIVER_MARKER, "optional": True}}
+                )
+            self.pods[name] = {"apiVersion": "v1", "kind": "Pod", "metadata": metadata, "spec": spec}
+            env = [{"name": "FIREMUD_JWT_VERIFIER_CONFIG", "value": "{}"}]
+            self.inputs[name] = ReceiverDeploymentInput(IMAGE, source, env, pinned_digest(env))
+
+    def test_preserves_templates_and_stages_only_game_session_identity(self):
+        original = deepcopy(self.pods)
+        result = build_receiver_deployments("fixture", self.pods, self.inputs)
+        self.assertEqual(self.pods, original)
+        for name, deployment in result.items():
+            self.assertEqual(deployment["kind"], "Deployment")
+            self.assertEqual(deployment["spec"]["replicas"], 1)
+            self.assertEqual(deployment["spec"]["selector"]["matchLabels"], self.pods[name]["metadata"]["labels"])
+            spec = deployment["spec"]["template"]["spec"]
+            before = original[name]["spec"]["containers"][0]
+            container = spec["containers"][0]
+            self.assertEqual(spec["restartPolicy"], "Always")
+            self.assertEqual(container["restartPolicy"], "Never")
+            self.assertEqual(container["image"], before["image"])
+            mounts = list(container["volumeMounts"])
+            volumes = list(spec["volumes"])
+            if name == "game-session-service":
+                self.assertEqual(
+                    mounts.pop(),
+                    {"name": "protected-pod-identity", "mountPath": "/var/run/secrets/firemud/pod-identity", "readOnly": True},
+                )
+                self.assertEqual(
+                    volumes.pop(),
+                    {
+                        "name": "protected-pod-identity",
+                        "downwardAPI": {
+                            "defaultMode": 0o444,
+                            "items": [{"path": "uid", "fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.uid"}}],
+                        },
+                    },
+                )
+            self.assertEqual(mounts, before["volumeMounts"])
+            self.assertEqual(volumes, original[name]["spec"]["volumes"])
+            self.assertNotIn("envFrom", container)
+            self.assertEqual(container["env"], before.get("env", []) + self.inputs[name].literal_env)
+
+    def test_refuses_unpinned_values_and_signing_material(self):
+        name = "account-service"
+        pin = self.inputs[name]
+        self.inputs[name] = replace(pin, literal_env_sha256="0" * 64)
+        with self.assertRaisesRegex(ValueError, "independent pin"):
+            build_receiver_deployments("fixture", self.pods, self.inputs)
+        env = [*pin.literal_env, {"name": "FIREMUD_AUTH_JWT_SECRET", "value": "inert"}]
+        self.inputs[name] = replace(pin, literal_env=env, literal_env_sha256=pinned_digest(env))
+        with self.assertRaisesRegex(ValueError, "literal environment entries"):
+            build_receiver_deployments("fixture", self.pods, self.inputs)
+
+
+if __name__ == "__main__":
+    unittest.main()

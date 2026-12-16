@@ -1,0 +1,45 @@
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from kind_node_directories import HeldNodeDirectories
+
+
+class HeldNodeDirectoriesTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.fd = os.open(self.temp.name, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, self.fd)
+        self.held = "node-1"
+
+    def create(self):
+        scope = HeldNodeDirectories(self.fd, "fixture-one", "kind-node", "node-1", lambda: self.held)
+        self.addCleanup(scope.close)
+        return scope
+
+    def test_exact_directories_hold_distinct_identities_and_refuse_reuse(self):
+        scope = self.create()
+        identities = {scope.owned_backing(path)[1] for path in scope.paths}
+        self.assertEqual(len(identities), 3)
+        with self.assertRaises(FileExistsError):
+            self.create()
+        with self.assertRaises(ValueError):
+            scope.owned_backing("/other")
+        self.held = None
+        with self.assertRaises(ValueError):
+            scope.owned_backing(next(iter(scope.paths)))
+
+    def test_nonprivate_root_and_preexisting_namespace_are_refused(self):
+        os.chmod(self.temp.name, 0o755)
+        with self.assertRaises(ValueError):
+            self.create()
+        os.chmod(self.temp.name, 0o700)
+        Path(self.temp.name, "fixture-one").mkdir(mode=0o700)
+        with self.assertRaises(FileExistsError):
+            self.create()
+
+
+if __name__ == "__main__":
+    unittest.main()

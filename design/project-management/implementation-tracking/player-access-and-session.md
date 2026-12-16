@@ -18,7 +18,7 @@ This is a non-normative implementation tracker for player access and session. Ca
 
 ## Current Status
 
-The run-owned fixture wires canonical LOGIN, WORLDS, REALMS, JOIN, PLAY, and LOOK for Telnet and the dedicated mTLS WebSocket. The installed stack still needs a committed first OPEN and fresh proof on both transports. The fixture confines its pre-v1 stand-ins to the claimed deployment. Public browser admission, paid hosting, and production qualification remain open.
+The run-owned Compose demo completes canonical LOGIN, WORLDS, REALMS, JOIN, PLAY, and LOOK over Telnet and the dedicated mTLS WebSocket in #3481. The fixture confines the pre-v1 stand-ins to the claimed deployment. Public browser admission, paid hosting, and production qualification remain open.
 
 Account initial/current/final creation owners, explicit initial billing-owner consent, private Game Design create/close receivers, and original-bound dispatch/recovery are locally composed and unregistered. Focused receiving proof passes, while physical cross-owner qualification, protected Redis/source custody and public/default registration remain incomplete; proof limits are recorded below.
 

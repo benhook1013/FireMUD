@@ -51,3 +51,9 @@ Input bindings are explicitly captured name/version/digest facts; this tool does
 Inputs are bounded to 16 MiB of rendered YAML and 4 MiB of declarations, with at most 1,024 members; emitted JSON is bounded to 4 MiB. The focused offline vectors are `python3 dev-tools/deploy/test-runtime-installation-inventory.py`; they exercise candidate generation and refusal, not protected installation delivery.
 
 The files under `fixtures/runtime-installation/` are controlled interoperability vectors, including synthetic catalog/input facts. The Python producer reproduces the exact candidate bytes and World’s parser consumes that same vector; they are not installed authority or a deployable enrollment.
+
+## Held LOGIN Compose inventory
+
+The [held LOGIN inventory](held-login-compose-inventory.json) records the workloads, migration source references, image selectors, environment keys, bind mounts, volumes and networks of the PR smoke profile. Run `python3 dev-tools/deploy/test-held-login-compose-inventory.py` with Docker Compose installed to check it against the six effective Compose files. The check renders configuration with sample interpolation and run-scoped placeholder paths.
+
+Protected installation evidence remains a separate deployment prerequisite. It requires the actual runtime identities and input bindings, complete owner-family and cleanup declarations, and custody through the World commit under the [installation contract](../../design/architecture/system-architecture-deployment-runbook.md#runtime-ownership-installation-inventory).

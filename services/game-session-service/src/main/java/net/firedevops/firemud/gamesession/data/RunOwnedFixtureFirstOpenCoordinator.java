@@ -307,20 +307,8 @@ public final class RunOwnedFixtureFirstOpenCoordinator {
       long gameTemplateId,
       LaunchDescriptor descriptor) {
     var prepared =
-        world.prepareWorldInstance(
-            gameSessionTenantId,
-            gameInstanceId,
-            gameTemplateId,
-            descriptor.getControlPlaneRequestId(),
-            descriptor.getLaunchDescriptorId(),
-            descriptor.getVersionId(),
-            descriptor.getScriptPatchVersion(),
-            descriptor.getRuntimeFlagsJson(),
-            descriptor.getGenerationConfigRevision(),
-            descriptor.getReleaseBundleId(),
-            descriptor.getPublishedReleaseBundleRef(),
-            descriptor.getVersionStateEpoch(),
-            descriptor.getRemapSetId());
+        world.prepareRunOwnedFixtureWorldInstance(
+            gameSessionTenantId, gameInstanceId, gameTemplateId, descriptor);
     if (prepared.hasError() || !prepared.hasWorldInstance()) {
       throw new IllegalStateException(
           "Fixture World preparation failed: "
@@ -330,7 +318,7 @@ public final class RunOwnedFixtureFirstOpenCoordinator {
     if (snapshot.getStatus()
         == WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_PREPARING) {
       var activated =
-          world.activatePreparedWorldInstance(
+          world.activatePreparedRunOwnedFixtureWorldInstance(
               gameSessionTenantId, gameInstanceId, snapshot.getLifecycleEpoch());
       if (activated.hasError() || !activated.hasWorldInstance()) {
         throw new IllegalStateException(

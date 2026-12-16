@@ -9,7 +9,11 @@ import net.firedevops.firemud.common.grpc.AbstractBlockingGrpcClient;
 import net.firedevops.firemud.common.grpc.BlockingGrpcStubCustomizer;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
+import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
+import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
+import net.firedevops.firemud.common.smoke.RunOwnedInitialAdmissionFixtureWireCodec;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
+import net.firedevops.firemud.gamedesign.v1.LaunchDescriptor;
 import net.firedevops.firemud.worldmanagement.v1.AcquireInitialAdmissionBindHoldRequest;
 import net.firedevops.firemud.worldmanagement.v1.AcquireInitialAdmissionBindHoldResponse;
 import net.firedevops.firemud.worldmanagement.v1.ActivatePreparedWorldInstanceRequest;
@@ -36,12 +40,20 @@ public final class WorldManagementClient
         WorldManagementServiceGrpc.WorldManagementServiceBlockingStub> {
   private static final long CALL_DEADLINE_SECONDS = 5L;
 
+  private final boolean workloadMtlsConfigured;
+  private WorldManagementServiceGrpc.WorldManagementServiceBlockingStub fixtureLifecycleStub;
+
   public WorldManagementClient(
       ServiceEndpointsProperties endpoints,
       CommonGrpcClientProperties tlsProps,
       GrpcChannelFactory channelFactory,
       BlockingGrpcStubCustomizer stubCustomizer) {
     super(endpoints, tlsProps, channelFactory, stubCustomizer);
+    workloadMtlsConfigured =
+        !tlsProps.isPlaintext()
+            && hasPath(tlsProps.getCertChain())
+            && hasPath(tlsProps.getPrivateKey())
+            && hasPath(tlsProps.getCaCert());
   }
 
   @PostConstruct
@@ -62,8 +74,15 @@ public final class WorldManagementClient
   @Override
   protected WorldManagementServiceGrpc.WorldManagementServiceBlockingStub buildStub(
       io.grpc.ManagedChannel channel) {
-    return applyStubCustomizer(
-        WorldManagementServiceGrpc.newBlockingStub(channel).withCompression("gzip"));
+    var rawStub = WorldManagementServiceGrpc.newBlockingStub(channel).withCompression("gzip");
+    if (workloadMtlsConfigured) {
+      String worldPeer = RunOwnedInitialAdmissionFixtureWireCodec.WORLD_MANAGEMENT_URI_SAN;
+      fixtureLifecycleStub =
+          rawStub
+              .withCallCredentials(new GrpcServerPeerIdentityCallCredentials(worldPeer))
+              .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(worldPeer));
+    }
+    return applyStubCustomizer(rawStub);
   }
 
   /** Simple ping to verify connectivity. */
@@ -114,6 +133,58 @@ public final class WorldManagementClient
       String publishedReleaseBundleRef,
       long versionStateEpoch,
       String remapSetId) {
+    return callStub()
+        .prepareWorldInstance(
+            buildPrepareRequest(
+                tenantId,
+                gameInstanceId,
+                gameTemplateId,
+                controlPlaneRequestId,
+                launchDescriptorId,
+                versionId,
+                scriptPatchVersion,
+                runtimeFlagsJson,
+                generationConfigRevision,
+                releaseBundleId,
+                publishedReleaseBundleRef,
+                versionStateEpoch,
+                remapSetId));
+  }
+
+  public PrepareWorldInstanceResponse prepareRunOwnedFixtureWorldInstance(
+      long tenantId, long gameInstanceId, long gameTemplateId, LaunchDescriptor descriptor) {
+    return fixtureLifecycleCallStub()
+        .prepareWorldInstance(
+            buildPrepareRequest(
+                tenantId,
+                gameInstanceId,
+                gameTemplateId,
+                descriptor.getControlPlaneRequestId(),
+                descriptor.getLaunchDescriptorId(),
+                descriptor.getVersionId(),
+                descriptor.getScriptPatchVersion(),
+                descriptor.getRuntimeFlagsJson(),
+                descriptor.getGenerationConfigRevision(),
+                descriptor.getReleaseBundleId(),
+                descriptor.getPublishedReleaseBundleRef(),
+                descriptor.getVersionStateEpoch(),
+                descriptor.getRemapSetId()));
+  }
+
+  private static PrepareWorldInstanceRequest buildPrepareRequest(
+      long tenantId,
+      long gameInstanceId,
+      long gameTemplateId,
+      String controlPlaneRequestId,
+      String launchDescriptorId,
+      long versionId,
+      String scriptPatchVersion,
+      String runtimeFlagsJson,
+      String generationConfigRevision,
+      long releaseBundleId,
+      String publishedReleaseBundleRef,
+      long versionStateEpoch,
+      String remapSetId) {
     PrepareWorldInstanceRequest.Builder builder =
         PrepareWorldInstanceRequest.newBuilder()
             .setTenantId(Long.toString(tenantId))
@@ -133,18 +204,30 @@ public final class WorldManagementClient
     if (remapSetId != null && !remapSetId.isBlank()) {
       builder.setRemapSetId(remapSetId);
     }
-    return callStub().prepareWorldInstance(builder.build());
+    return builder.build();
   }
 
   public ActivatePreparedWorldInstanceResponse activatePreparedWorldInstance(
       long tenantId, long gameInstanceId, long expectedLifecycleEpoch) {
     return callStub()
         .activatePreparedWorldInstance(
-            ActivatePreparedWorldInstanceRequest.newBuilder()
-                .setTenantId(Long.toString(tenantId))
-                .setGameInstanceId(Long.toString(gameInstanceId))
-                .setExpectedLifecycleEpoch(expectedLifecycleEpoch)
-                .build());
+            buildActivateRequest(tenantId, gameInstanceId, expectedLifecycleEpoch));
+  }
+
+  public ActivatePreparedWorldInstanceResponse activatePreparedRunOwnedFixtureWorldInstance(
+      long tenantId, long gameInstanceId, long expectedLifecycleEpoch) {
+    return fixtureLifecycleCallStub()
+        .activatePreparedWorldInstance(
+            buildActivateRequest(tenantId, gameInstanceId, expectedLifecycleEpoch));
+  }
+
+  private static ActivatePreparedWorldInstanceRequest buildActivateRequest(
+      long tenantId, long gameInstanceId, long expectedLifecycleEpoch) {
+    return ActivatePreparedWorldInstanceRequest.newBuilder()
+        .setTenantId(Long.toString(tenantId))
+        .setGameInstanceId(Long.toString(gameInstanceId))
+        .setExpectedLifecycleEpoch(expectedLifecycleEpoch)
+        .build();
   }
 
   public FailPreparedWorldInstanceResponse failPreparedWorldInstance(
@@ -267,6 +350,17 @@ public final class WorldManagementClient
       builder.setRemapSetId(remapSetId);
     }
     return callStub().validateWorldUpgradeMappings(builder.build());
+  }
+
+  private WorldManagementServiceGrpc.WorldManagementServiceBlockingStub fixtureLifecycleCallStub() {
+    if (fixtureLifecycleStub == null) {
+      throw new IllegalStateException("Run-owned World lifecycle calls require workload mTLS");
+    }
+    return fixtureLifecycleStub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS);
+  }
+
+  private static boolean hasPath(String path) {
+    return path != null && !path.isBlank();
   }
 
   private WorldManagementServiceGrpc.WorldManagementServiceBlockingStub callStub() {

@@ -3,8 +3,6 @@ package net.firedevops.firemud.gamesession.data;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -74,20 +72,8 @@ class RunOwnedFixtureFirstOpenCoordinatorTest {
         .thenReturn(new CommittedFixtureLaunchOwnerEvidence(f.evidence, starting));
     when(f.evidence.gameTemplateId()).thenReturn(6L);
     when(f.evidence.launchDescriptor()).thenReturn(LaunchDescriptor.getDefaultInstance());
-    when(f.world.prepareWorldInstance(
-            anyLong(),
-            anyLong(),
-            anyLong(),
-            anyString(),
-            anyString(),
-            anyLong(),
-            anyString(),
-            anyString(),
-            anyString(),
-            anyLong(),
-            anyString(),
-            anyLong(),
-            anyString()))
+    when(f.world.prepareRunOwnedFixtureWorldInstance(
+            TENANT_ROW, INSTANCE_ROW, 6L, LaunchDescriptor.getDefaultInstance()))
         .thenReturn(
             PrepareWorldInstanceResponse.newBuilder()
                 .setWorldInstance(

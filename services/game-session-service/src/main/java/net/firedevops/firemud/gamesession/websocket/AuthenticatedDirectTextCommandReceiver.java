@@ -150,63 +150,66 @@ public final class AuthenticatedDirectTextCommandReceiver {
         || request.characterSelector() != null) {
       return failure("INVALID_ARGUMENT", "Usage: PLAY <world> [realm]");
     }
-    return connection.withLogin((original, login) -> {
-      var scope = connection.selectedScope;
-      if (connection.menu == null || scope == null) {
-        return failure("INVALID_ARGUMENT", "Run WORLDS and REALMS <world> before PLAY <world>");
-      }
-      var selected =
-          required(selections).resolve(connection.menu, request.worldSelector()).orElseThrow();
-      if (!selected.equals(scope.publicTarget())
-          || request.realmSelector() != null
-              && !request.realmSelector().equalsIgnoreCase(selected.realmSlug())) {
-        return failure("INVALID_ARGUMENT", "Select the current world and realm before PLAY");
-      }
-      return required(lobbies)
-          .withCurrentScope(
-              original,
-              login,
-              connection,
-              scope,
-              transport -> {
-                if (!connection.beginPlay()) return admissionUnavailable();
-                try {
-                  connection.admitted =
-                      owner.play(
-                          scope,
-                          original,
-                          login,
-                          transport,
-                          () -> connection.isCurrent() && connection.selectedScope == scope);
-                  return success("Entered world: " + selected.worldSlug());
-                } catch (IllegalStateException unavailable) {
-                  return admissionUnavailable();
-                }
-              });
-    });
+    return connection.withLogin(
+        (original, login) -> {
+          var scope = connection.selectedScope;
+          if (connection.menu == null || scope == null) {
+            return failure("INVALID_ARGUMENT", "Run WORLDS and REALMS <world> before PLAY <world>");
+          }
+          var selected =
+              required(selections).resolve(connection.menu, request.worldSelector()).orElseThrow();
+          if (!selected.equals(scope.publicTarget())
+              || request.realmSelector() != null
+                  && !request.realmSelector().equalsIgnoreCase(selected.realmSlug())) {
+            return failure("INVALID_ARGUMENT", "Select the current world and realm before PLAY");
+          }
+          return required(lobbies)
+              .withCurrentScope(
+                  original,
+                  login,
+                  connection,
+                  scope,
+                  transport -> {
+                    if (!connection.beginPlay()) return admissionUnavailable();
+                    try {
+                      connection.admitted =
+                          owner.play(
+                              scope,
+                              original,
+                              login,
+                              transport,
+                              () -> connection.isCurrent() && connection.selectedScope == scope);
+                      return success("Entered world: " + selected.worldSlug());
+                    } catch (IllegalStateException unavailable) {
+                      return admissionUnavailable();
+                    }
+                  });
+        });
   }
 
   private TextCommandInterpretationResult look(
       AuthenticatedDirectTextSessions.Connection connection, TextCommand command) {
     if (!command.args().isEmpty()) return failure("INVALID_ARGUMENT", "Usage: LOOK");
-    return connection.withLogin((original, login) -> {
-      var admitted = connection.admitted;
-      if (admitted == null) return failure("PLAY_REQUIRED", "Use PLAY to enter a world");
-      if (!connection.isCurrent()) return admissionUnavailable();
-      var owner = admissions.getIfAvailable();
-      if (owner == null) return admissionUnavailable();
-      try {
-        var result = owner.look(admitted);
-        if (!connection.isCurrent() || connection.admitted != admitted) {
-          return admissionUnavailable();
-        }
-        return new TextCommandInterpretationResult(CommandEnqueueResult.success(), List.of(result));
-      } catch (PreV1CanonicalPlayAdmissionOwner.LookAdmissionUnavailableException unavailable) {
-        return admissionUnavailable();
-      } catch (RuntimeException unavailable) {
-        return failure("ROOM_UNAVAILABLE", "The current room is unavailable");
-      }
-    });
+    return connection.withLogin(
+        (original, login) -> {
+          var admitted = connection.admitted;
+          if (admitted == null) return failure("PLAY_REQUIRED", "Use PLAY to enter a world");
+          if (!connection.isCurrent()) return admissionUnavailable();
+          var owner = admissions.getIfAvailable();
+          if (owner == null) return admissionUnavailable();
+          try {
+            var result = owner.look(admitted);
+            if (!connection.isCurrent() || connection.admitted != admitted) {
+              return admissionUnavailable();
+            }
+            return new TextCommandInterpretationResult(
+                CommandEnqueueResult.success(), List.of(result));
+          } catch (PreV1CanonicalPlayAdmissionOwner.LookAdmissionUnavailableException unavailable) {
+            return admissionUnavailable();
+          } catch (RuntimeException unavailable) {
+            return failure("ROOM_UNAVAILABLE", "The current room is unavailable");
+          }
+        });
   }
 
   private static TextCommandInterpretationResult admissionUnavailable() {
