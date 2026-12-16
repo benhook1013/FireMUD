@@ -655,6 +655,13 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
         different_game_session = ["22222222-2222-4222-8222-222222222222", *world[1:]]
         read_sql = Mock(side_effect=(json.dumps(world), ""))
         self.assertIsNone(read_committed_first_open(read_sql, operation, digest))
+        world_call, game_session_call = [call.args for call in read_sql.call_args_list]
+        self.assertEqual(world_call[0], "world-management-service")
+        self.assertIn("FROM world_management_service.world_canonical_instance_association", world_call[1])
+        self.assertEqual(world_call[2], {"operation": str(operation), "digest": digest})
+        self.assertEqual(game_session_call[0], "game-session-service")
+        self.assertIn("FROM game_session_service.game_session_run_owned_fixture_runtime_completion", game_session_call[1])
+        self.assertEqual(game_session_call[2], {"operation": str(operation)})
         read_sql = Mock(side_effect=(json.dumps(world), json.dumps(different_game_session)))
         with self.assertRaisesRegex(ValueError, "first-OPEN identities differ"):
             read_committed_first_open(read_sql, operation, digest)

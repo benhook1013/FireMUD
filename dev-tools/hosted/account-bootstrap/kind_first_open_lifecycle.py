@@ -5,7 +5,7 @@ import re
 from hashlib import sha256
 from uuid import UUID
 
-_WORLD = """
+_WORLD_FIRST_OPEN_QUERY = """
 SELECT jsonb_build_array(a.canonical_game_instance_id, a.canonical_tenant_id,
     a.canonical_realm_id, a.playable_state_namespace_id, a.canonical_version_id,
     a.game_session_tenant_id, a.game_session_game_instance_id, w.lifecycle_epoch,
@@ -32,7 +32,7 @@ WHERE a.canonical_target_namespace = 'dev'
     AND snapshot.artifact_digest = :'digest';
 """
 
-_GAME_SESSION = """
+_GAME_SESSION_FIRST_OPEN_QUERY = """
 SELECT jsonb_build_array(c.canonical_game_instance_id, c.canonical_tenant_id,
     c.realm_id, c.playable_state_namespace_id, c.canonical_version_id,
     c.game_session_tenant_id, c.game_instance_id, c.active_lifecycle_epoch,
@@ -193,8 +193,10 @@ def read_committed_first_open(read_sql, operation_id: UUID, installation_digest:
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", installation_digest):
         raise ValueError("First OPEN requires the exact installation digest")
     operation = str(operation_id)
-    world = read_sql("world-management-service", _WORLD, {"operation": operation, "digest": installation_digest})
-    game_session = read_sql("game-session-service", _GAME_SESSION, {"operation": operation})
+    world = read_sql(
+        _WORLD, _WORLD_FIRST_OPEN_QUERY, {"operation": operation, "digest": installation_digest},
+    )
+    game_session = read_sql(_GAME_SESSION, _GAME_SESSION_FIRST_OPEN_QUERY, {"operation": operation})
     if not world or not game_session:
         return None
     world_identity = json.loads(world)
