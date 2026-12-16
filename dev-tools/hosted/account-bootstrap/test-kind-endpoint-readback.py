@@ -11,6 +11,7 @@ from kind_endpoint_readback import (
     verify_kind_internal_endpoint_readback,
     verify_kind_off_cluster_dispositions,
 )
+from kind_receiver_lineage import VerifiedGameSessionPod
 
 
 def _uid(value):
@@ -96,12 +97,52 @@ class KindInternalEndpointReadbackTest(unittest.TestCase):
                 }],
             })
 
-    def _read(self):
+    def _read(self, held_receiver=None):
         return verify_kind_internal_endpoint_readback(
             namespace=self.namespace, namespace_uid=self.uid, pins=self.pins,
             namespace_resource=self.ns, services=self.services,
             pod_list=self.pods, endpoint_slice_list=self.slices,
+            held_game_session=held_receiver,
         )
+
+    def test_pre_open_session_receiver_requires_exact_lineage_and_closed_traffic(self):
+        pod = self.pods["items"][-1]
+        endpoint = self.slices["items"][-1]["endpoints"][0]
+        container_id = "containerd://" + "a" * 64
+        replica = "game-session-service-pinned"
+        replica_uid = _uid(9876)
+        pod["metadata"]["name"] = replica + "-current"
+        pod["metadata"]["ownerReferences"] = [
+            {"apiVersion": "apps/v1", "name": replica, "uid": replica_uid,
+             "controller": True, "kind": "ReplicaSet"}
+        ]
+        pod["spec"]["restartPolicy"] = "Always"
+        pod["spec"]["containers"][0]["restartPolicy"] = "Never"
+        pod["status"]["conditions"][0]["status"] = "False"
+        pod["status"]["containerStatuses"] = [
+            {"name": "game-session-service", "containerID": container_id, "state": {"running": {}}}
+        ]
+        endpoint["targetRef"]["name"] = pod["metadata"]["name"]
+        endpoint["conditions"] = {"ready": False, "serving": False, "terminating": False}
+        held = VerifiedGameSessionPod(
+            self.namespace, pod["metadata"]["name"], pod["metadata"]["uid"], pod["status"]["podIP"],
+            container_id, replica, replica_uid,
+        )
+        historical = deepcopy(pod)
+        historical["metadata"]["name"] = replica + "-expired"
+        historical["metadata"]["uid"] = _uid(9976)
+        historical["status"]["phase"] = "Failed"
+        historical["status"]["containerStatuses"][0]["state"] = {"terminated": {}}
+        self.pods["items"].append(historical)
+
+        self.assertTrue(self._read(held)["game-session-service"]["trafficHeld"])
+        endpoint["conditions"]["ready"] = True
+        with self.assertRaisesRegex(ValueError, "readiness differs"):
+            self._read(held)
+        endpoint["conditions"]["ready"] = False
+        pod["status"]["containerStatuses"][0]["containerID"] = "containerd://" + "b" * 64
+        with self.assertRaisesRegex(ValueError, "independently pinned held receiver"):
+            self._read(held)
 
     def test_exact_ready_api_views_yield_all_required_internal_pins(self):
         result = self._read()

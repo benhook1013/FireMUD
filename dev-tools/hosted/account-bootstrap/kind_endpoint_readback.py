@@ -13,6 +13,8 @@ import json
 import re
 from uuid import UUID
 
+from kind_receiver_lineage import VerifiedGameSessionPod
+
 REQUIRED_PORTS = {
     "postgres": 5432,
     "redis-coord": 6379,
@@ -163,17 +165,28 @@ def _verify_service(service, namespace, name, pin):
     )
 
 
-def _verify_pod(pod, namespace, name, pin):
+def _verify_pod(pod, namespace, name, pin, held_receiver):
     meta = _metadata(pod, "v1", "Pod", namespace, listed=True)
     spec = _object(pod.get("spec"))
     status = _object(pod.get("status"))
     containers = _array(spec.get("containers"))
+    if held_receiver is None:
+        _require(
+            meta.get("name") == name and not meta.get("ownerReferences") and spec.get("restartPolicy") == "Never",
+            f"{name} is not the pinned ready fixed Pod",
+        )
+    else:
+        _require(
+            held_receiver.matches({"apiVersion": "v1", "kind": "Pod", **pod})
+            and held_receiver.namespace == namespace
+            and len(containers) == 1
+            and containers[0].get("restartPolicy") == "Never",
+            f"{name} is not the independently pinned held receiver",
+        )
+    readiness = "False" if held_receiver is not None else "True"
     _require(
-        meta.get("name") == name
-        and meta.get("uid") == pin["podUid"]
+        meta.get("uid") == pin["podUid"]
         and _object(meta.get("labels")).get(_WORKLOAD_LABEL) == name
-        and not meta.get("ownerReferences")
-        and spec.get("restartPolicy") == "Never"
         and not spec.get("hostNetwork")
         and type(spec.get("nodeName")) is str
         and bool(spec["nodeName"])
@@ -181,7 +194,7 @@ def _verify_pod(pod, namespace, name, pin):
         and status.get("podIP") == pin["podIp"]
         and status.get("podIPs") == [{"ip": pin["podIp"]}]
         and [item.get("status") for item in _array(status.get("conditions"))
-             if item.get("type") == "Ready"] == ["True"]
+             if item.get("type") == "Ready"] == [readiness]
         and len(containers) == 1
         and containers[0].get("name") == name
         and _named_ports(containers[0].get("ports"), "name", "containerPort") == pin["ports"],
@@ -189,7 +202,7 @@ def _verify_pod(pod, namespace, name, pin):
     )
 
 
-def _verify_endpoint_slice(resource, namespace, name, pin, node_name):
+def _verify_endpoint_slice(resource, namespace, name, pin, node_name, pod_name, ready):
     meta = _metadata(resource, "discovery.k8s.io/v1", "EndpointSlice", namespace, listed=True)
     _uid(meta.get("uid"))
     labels = _object(meta.get("labels"))
@@ -222,24 +235,27 @@ def _verify_endpoint_slice(resource, namespace, name, pin, node_name):
             ref.get(key) == value
             for key, value in {
                 "kind": "Pod", "namespace": namespace,
-                "name": name, "uid": pin["podUid"],
+                "name": pod_name, "uid": pin["podUid"],
             }.items()
         )
-        and condition.get("ready") is True
-        and condition.get("serving", True) is True
+        and condition.get("ready") is ready
+        and condition.get("serving", ready) is ready
         and condition.get("terminating", False) is False,
         f"{name} endpoint address, Pod ownership or readiness differs",
     )
 
 
 def verify_kind_internal_endpoint_readback(
-    *, namespace, namespace_uid, pins, namespace_resource, services, pod_list, endpoint_slice_list
+    *, namespace, namespace_uid, pins, namespace_resource, services, pod_list, endpoint_slice_list,
+    held_game_session=None,
 ):
     """Check the complete namespace readback against separately captured owner pins.
 
     `services` maps the six exact names to fresh API Service reads. Both lists must
     be read from that namespace without selectors or pagination. The caller must
     ensure same protected observation/exclusion; this function only checks data.
+    The known pre-OPEN Game Session receiver must be supplied from independent
+    deployment lineage verification. That endpoint must still be closed to traffic.
     """
     _require(type(namespace) is str and _DNS.fullmatch(namespace), "invalid fixture namespace")
     _uid(namespace_uid)
@@ -261,17 +277,32 @@ def verify_kind_internal_endpoint_readback(
 
     pods = _complete_items(pod_list, "v1", "PodList")
     slices = _complete_items(endpoint_slice_list, "discovery.k8s.io/v1", "EndpointSliceList")
+    _require(
+        held_game_session is None or type(held_game_session) is VerifiedGameSessionPod,
+        "held Game Session requires an independently verified receiver",
+    )
     result = {}
     for name, pin in pins.items():
         _verify_service(services[name], namespace, name, pin)
+        held_receiver = held_game_session if name == "game-session-service" else None
         candidates = []
         for pod in pods:
             meta = _metadata(pod, "v1", "Pod", namespace, listed=True, require_current=False)
+            if (
+                held_receiver is not None
+                and meta.get("uid") != held_receiver.uid
+                and _object(pod.get("status")).get("phase") in {"Failed", "Succeeded"}
+                and not any(
+                    "running" in status.get("state", {})
+                    for status in pod.get("status", {}).get("containerStatuses", [])
+                )
+            ):
+                continue
             if meta.get("name") == name or _object(meta.get("labels", {})).get(_WORKLOAD_LABEL) == name:
                 candidates.append(pod)
         _require(len(candidates) == 1, f"{name} selector does not select exactly one fixture Pod")
         pod = candidates[0]
-        _verify_pod(pod, namespace, name, pin)
+        _verify_pod(pod, namespace, name, pin, held_receiver)
         matches = []
         for resource in slices:
             meta = _metadata(
@@ -287,12 +318,17 @@ def verify_kind_internal_endpoint_readback(
             if label_match or owner_match:
                 matches.append(resource)
         _require(len(matches) == 1, f"{name} has incomplete or competing EndpointSlices")
-        _verify_endpoint_slice(matches[0], namespace, name, pin, pod["spec"]["nodeName"])
+        _verify_endpoint_slice(
+            matches[0], namespace, name, pin, pod["spec"]["nodeName"],
+            pod["metadata"]["name"], held_receiver is None,
+        )
         result[name] = {
             **pin,
             "ports": dict(pin["ports"]),
             "endpointSliceUid": matches[0]["metadata"]["uid"],
         }
+        if held_receiver is not None:
+            result[name]["trafficHeld"] = True
     return result
 
 
