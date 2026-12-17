@@ -1,6 +1,7 @@
 package net.firedevops.firemud.worldmanagement.service.impl;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import io.grpc.StatusRuntimeException;
 import io.micrometer.core.annotation.Timed;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -527,9 +528,14 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
     if (!canonicalFixtureModeEnabled()) throw fixtureWritesUnavailable();
     fixtureEvidence.requireMatches(originalGameSessionRequest);
     RunOwnedWorldFixtureOwners owners = requireRunOwnedWorldFixtureOwners();
-    var sourceReceipt = owners.sourceIntakeService().intakeRunOwnedFixture(fixtureEvidence);
+    var sourceReceipt =
+        fixturePreparationOwnerStage(
+            () -> owners.sourceIntakeService().intakeRunOwnedFixture(fixtureEvidence));
     var versionIdentity =
-        owners.versionIdentityService().associateRunOwnedFixture(fixtureEvidence, sourceReceipt);
+        fixturePreparationOwnerStage(() ->
+            owners
+                .versionIdentityService()
+                .associateRunOwnedFixture(fixtureEvidence, sourceReceipt));
     // Check the current owner observation before resource writes. Allocation retains the original
     // GS response bytes; that retained response, rather than a fresh read nonce, seals the plan.
     RunOwnedWorldFixedPresetResources.plan(fixtureEvidence, sourceReceipt, versionIdentity);
@@ -667,6 +673,14 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
         throw new FixtureStorageUnavailableException();
       }
       throw failure;
+    }
+  }
+
+  private static <T> T fixturePreparationOwnerStage(Supplier<T> operation) {
+    try {
+      return fixtureStorage(operation);
+    } catch (StatusRuntimeException failure) {
+      throw RunOwnedCanonicalWorldLaunchEvidenceProvider.sanitizeRetryableOwnerRead(failure);
     }
   }
 
@@ -920,15 +934,16 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
     fixtureEvidence.requireGameSessionAllocation(tenantId, gameInstanceId);
     RunOwnedWorldFixtureOwners owners = requireRunOwnedWorldFixtureOwners();
     WorldCanonicalInstanceAssociation retained =
-        owners
-            .associationRepository()
-            .readOwnerAssociation(fixtureEvidence.gameSessionAssociation().gameInstanceUuid())
+        fixtureStorage(() ->
+                owners
+                    .associationRepository()
+                    .readOwnerAssociation(
+                        fixtureEvidence.gameSessionAssociation().gameInstanceUuid()))
             .orElseThrow(() ->
                 new IllegalArgumentException(
                     "WORLD_INSTANCE_NOT_FOUND: run-owned fixture World association is not prepared"));
     WorldInstance prepared =
-        worldInstanceRepository
-            .findById(retained.worldInstanceId())
+        fixtureStorage(() -> worldInstanceRepository.findById(retained.worldInstanceId()))
             .orElseThrow(() ->
                 new IllegalStateException(
                     "RUN_OWNED_WORLD_INSTANCE_MISSING: fixture World row is missing"));

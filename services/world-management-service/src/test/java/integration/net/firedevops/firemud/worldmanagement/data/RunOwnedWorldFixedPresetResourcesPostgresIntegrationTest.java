@@ -89,6 +89,8 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldCompleteLaunchBindingR
 import net.firedevops.firemud.worldmanagement.tenant.WorldDesignPublicationFenceEvidence.OwnerBinding;
 import net.firedevops.firemud.worldmanagement.tenant.WorldDesignPublicationFenceRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationRegistry;
+import net.firedevops.firemud.worldmanagement.v1.ActivatePreparedWorldInstanceRequest;
+import net.firedevops.firemud.worldmanagement.v1.ActivatePreparedWorldInstanceResponse;
 import net.firedevops.firemud.worldmanagement.v1.PrepareWorldInstanceRequest;
 import net.firedevops.firemud.worldmanagement.v1.PrepareWorldInstanceResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleStatus;
@@ -995,6 +997,33 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertThat(internal.hasError()).isTrue();
     assertThat(internal.hasWorldInstance()).isFalse();
     assertThat(internal.getError().getCode()).isEqualTo("INTERNAL");
+
+    var activate =
+        ActivatePreparedWorldInstanceRequest.newBuilder()
+            .setTenantId(request.getTenantId())
+            .setGameInstanceId(request.getGameInstanceId())
+            .setExpectedLifecycleEpoch(1L)
+            .build();
+    org.mockito.Mockito.doThrow(connectionLoss, nonconnection).when(instances).findById(rowId);
+    StreamObserver<ActivatePreparedWorldInstanceResponse> unavailableActivate = mock();
+    grpc.activatePreparedWorldInstance(activate, unavailableActivate);
+    ArgumentCaptor<Throwable> activationError = ArgumentCaptor.forClass(Throwable.class);
+    verify(unavailableActivate).onError(activationError.capture());
+    var activationStatus = Status.fromThrowable(activationError.getValue());
+    assertThat(activationStatus.getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+    assertThat(activationStatus.getDescription())
+        .isEqualTo("World fixture storage temporarily unavailable");
+    verifyNoMoreInteractions(unavailableActivate);
+
+    StreamObserver<ActivatePreparedWorldInstanceResponse> internalActivate = mock();
+    grpc.activatePreparedWorldInstance(activate, internalActivate);
+    ArgumentCaptor<ActivatePreparedWorldInstanceResponse> internalResult =
+        ArgumentCaptor.forClass(ActivatePreparedWorldInstanceResponse.class);
+    verify(internalActivate).onNext(internalResult.capture());
+    verify(internalActivate).onCompleted();
+    verifyNoMoreInteractions(internalActivate);
+    assertThat(internalResult.getValue().hasWorldInstance()).isFalse();
+    assertThat(internalResult.getValue().getError().getCode()).isEqualTo("INTERNAL");
     assertThat(allRows(dsl)).isEqualTo(activeRows);
   }
 
