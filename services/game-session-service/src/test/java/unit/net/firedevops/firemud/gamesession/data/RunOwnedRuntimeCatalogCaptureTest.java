@@ -189,6 +189,24 @@ class RunOwnedRuntimeCatalogCaptureTest {
   }
 
   @Test
+  void recoversExactEntitySnapshotWhenListenerStartsAfterWorldRead() {
+    stubExactReads();
+    when(entity.read(entityRequest))
+        .thenThrow(Status.UNAVAILABLE.asRuntimeException())
+        .thenReturn(entityEvidence);
+
+    var captured = capture.capture(REQUEST_ID);
+    assertThat(captured.world().evidence()).isSameAs(worldEvidence);
+    assertThat(captured.entity().evidence()).isSameAs(entityEvidence);
+    verify(world).read(worldRequest);
+    verify(entity, times(2)).read(entityRequest);
+    verify(automation).read(automationRequest);
+    verify(social).read(socialRequest);
+    verify(gameSession).capture(gameSessionRequest);
+    verifyNoMoreInteractions(world, entity, automation, social, gameSession);
+  }
+
+  @Test
   void stopsAfterOneExactDeadlineRetryWithoutClaimingACompleteSeries() {
     when(world.read(worldRequest)).thenThrow(Status.DEADLINE_EXCEEDED.asRuntimeException());
 

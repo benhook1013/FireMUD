@@ -156,7 +156,8 @@ class InstalledPlayManifestTest(unittest.TestCase):
         # Add the native Redis, PostgreSQL and MinIO Services to the fake old stage.
         for item in inputs["resources"]:
             item["metadata"]["namespace"] = namespace
-        base = build_kind_manifest(namespace, rendered, mapping, inputs)
+        roots = {"repo_root": "/fixture/repo", "run_root": "/fixture/run"}
+        base = build_kind_manifest(namespace, rendered, mapping, inputs, **roots)
         storage = [obj for obj in inputs["resources"] if obj["kind"] == "PersistentVolumeClaim"]
         world_pv, world_claim = world_socket_backing(namespace, "node", enabled=True)
         retained = [world_pv, world_claim]
@@ -199,11 +200,12 @@ class InstalledPlayManifestTest(unittest.TestCase):
             obj["stringData"] for obj in inputs["resources"]
             if obj["kind"] == "Secret" and obj["metadata"]["name"] == inputs["environment"]["world-management-service"]
         )
-        world_environment["FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED"] = "true"
-        rendered["services"]["world-management-service"]["environment"] = world_environment
         self.world_environment = world_environment
+        self.rendered_world_environment = rendered["services"]["world-management-service"]["environment"]
+        self.set_world_input("FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED", "true")
         self.arguments = {
             "namespace": namespace,
+            **roots,
             "node": "node",
             "node_uid": "node-uid",
             "rendered": rendered,
@@ -216,6 +218,21 @@ class InstalledPlayManifestTest(unittest.TestCase):
                 namespace, "account-service", "fixture-account", "test-api", 600, "api-token", "api-trust", "api-trust"
             ),
         }
+
+    def set_world_input(self, key, value):
+        self.world_environment[key] = value
+        self.rendered_world_environment[key] = value
+
+    def test_installed_admission_capability_has_exact_five_authored_consumers(self):
+        reference = "run:initial-admission-capability.json"
+        consumers = {
+            name for name, workload in self.arguments["mapping"]["workloads"].items()
+            if any(mount["volumeRef"] == reference for mount in workload["mounts"])
+        }
+        self.assertEqual(consumers, {
+            "account-service", "entity-management-service", "game-design-service",
+            "game-session-service", "world-management-service",
+        })
 
     def test_installed_websocket_seals_the_client_pin_in_the_same_run(self):
         pin = "a" * 64
@@ -421,6 +438,7 @@ class InstalledPlayManifestTest(unittest.TestCase):
         self.assertEqual(spring["name"], "SPRING_APPLICATION_JSON")
         configuration = json.loads(spring["value"])
         self.assertEqual(configuration["spring"]["profiles"]["include"], "run-owned-kind-world-installation")
+        self.assertEqual(configuration["firemud"]["grpc"]["workload-namespace"], "dev")
         self.assertEqual(
             configuration["firemud"]["world"]["kind-installation"],
             {"socket": WORLD_SOCKET_PATH, "late-pin": True},
@@ -431,6 +449,13 @@ class InstalledPlayManifestTest(unittest.TestCase):
         self.assertIs(trust["optional"], True)
         receiver = workloads["game-session-service"]["spec"]["template"]["spec"]
         self.assertEqual(receiver["containers"][0]["command"], RECEIVER_COMMAND)
+
+    def test_trust_and_receiver_marker_must_have_distinct_names(self):
+        from kind_application_manifest import RECEIVER_MARKER
+
+        stage = replace(self.arguments["account_stage"], trust_config_map=RECEIVER_MARKER)
+        with self.assertRaisesRegex(ValueError, "must not share the Game Session startup marker"):
+            build_installed_play_manifest(**dict(self.arguments, account_stage=stage))
 
     def test_missing_claim_or_unapplied_stage_refuses_manifest(self):
         arguments = dict(self.arguments, prebound_claims={})
@@ -478,6 +503,7 @@ class InstalledPlayManifestTest(unittest.TestCase):
             world_config["spring"]["profiles"]["include"],
             [RUNTIME_CATALOG_PROFILE, "run-owned-kind-world-installation"],
         )
+        self.assertEqual(world_config["firemud"]["grpc"]["workload-namespace"], "dev")
         self.assertTrue(world_config["firemud"]["smoke"]["kind-runtime-catalog"]["enabled"])
         self.assertTrue(world_config["firemud"]["world"]["kind-installation"]["late-pin"])
         receiver = yaml.safe_load(manifest.workload_stages["game-session-service"])
@@ -564,11 +590,11 @@ class InstalledPlayManifestTest(unittest.TestCase):
 
     def test_declines_world_late_pin_without_opt_in_or_with_conflicting_environment(self):
         flag = "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED"
-        self.world_environment[flag] = "false"
+        self.set_world_input(flag, "false")
         with self.assertRaisesRegex(ValueError, "explicitly enabled"):
             build_installed_play_manifest(**self.arguments)
-        self.world_environment[flag] = "true"
-        self.world_environment["SPRING_APPLICATION_JSON"] = "{}"
+        self.set_world_input(flag, "true")
+        self.set_world_input("SPRING_APPLICATION_JSON", "{}")
         with self.assertRaisesRegex(ValueError, "settings collide"):
             build_installed_play_manifest(**self.arguments)
 

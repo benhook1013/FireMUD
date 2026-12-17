@@ -12,6 +12,7 @@ from kind_catalog_output_readback import read_catalog_output
 from kind_receiver_lineage import VerifiedGameSessionPod
 
 
+@unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() != 0, "requires a nonroot POSIX fixture writer")
 class CatalogOutputReadbackTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
