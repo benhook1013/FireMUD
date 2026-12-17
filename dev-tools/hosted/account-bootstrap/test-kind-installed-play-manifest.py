@@ -237,13 +237,27 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
             "members": [
                 {
                     "workloadName": workload, "containerName": workload, "ownership": "RUNTIME_OWNER",
-                    "catalogSources": [{"epoch": "2", "digest": source["catalogDigest"]}],
+                    "catalogSources": [
+                        {"sourceId": "captured", "epoch": "2", "digest": source["catalogDigest"]},
+                    ],
+                    "families": [{"catalogSourceId": "captured"}],
                 } for workload in workloads
             ],
         }
         _verify_catalog_bindings(installation, request, capture)
         with self.assertRaisesRegex(ValueError, "does not match the applied capture request"):
             _verify_catalog_bindings(installation, request, replace(capture, exact_bytes=raw + b" "))
+        world_owner = installation["members"][-1]
+        world_owner["catalogSources"].append(
+            {"sourceId": "other", "epoch": "2", "digest": "sha256:" + "c" * 64},
+        )
+        _verify_catalog_bindings(installation, request, capture)
+        world_owner["families"][0]["catalogSourceId"] = "other"
+        with self.assertRaisesRegex(ValueError, "world-management-service family.*uncaptured catalog source"):
+            _verify_catalog_bindings(installation, request, capture)
+        world_owner["families"][0]["catalogSourceId"] = "captured"
+        _verify_catalog_bindings(installation, request, capture)
+        world_owner["catalogSources"].pop()
         installation["members"][-1]["catalogSources"][0]["epoch"] = "3"
         with self.assertRaisesRegex(ValueError, "world-management-service catalog"):
             _verify_catalog_bindings(installation, request, capture)

@@ -299,11 +299,18 @@ def _verify_catalog_bindings(installation, request_id, captured):
             if member["workloadName"] == workload and member["containerName"] == workload
             and member["ownership"] == "RUNTIME_OWNER"
         ]
-        if len(owners) != 1 or not any(
-            entry["epoch"] == str(source["catalogEpoch"]) and entry["digest"] == source["catalogDigest"]
-            for entry in owners[0]["catalogSources"]
-        ):
+        if len(owners) != 1:
             raise ValueError(f"Installation does not bind the installed {workload} catalog")
+        member = owners[0]
+        captured_source_ids = {
+            entry["sourceId"]
+            for entry in member["catalogSources"]
+            if entry["epoch"] == str(source["catalogEpoch"]) and entry["digest"] == source["catalogDigest"]
+        }
+        if not captured_source_ids:
+            raise ValueError(f"Installation does not bind the installed {workload} catalog")
+        if any(family["catalogSourceId"] not in captured_source_ids for family in member["families"]):
+            raise ValueError(f"Installation {workload} family refers to an uncaptured catalog source")
 
 
 def _configure_world_late_pin(container, environment):

@@ -156,15 +156,20 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
       server.bind(UnixDomainSocketAddress.of(path));
       Path alias = Files.createSymbolicLink(runDir.resolve("alias.sock"), path);
       assertThatThrownBy(new LocalKindProtectedInstallationSource(alias, PIN)::acquireCurrent)
-          .isInstanceOf(RegistryUnavailableException.class);
+          .isInstanceOf(RegistryUnavailableException.class)
+          .hasRootCauseMessage(
+              "Owner socket requires a private same-user run directory and socket");
       Path dirAlias = Files.createSymbolicLink(runDir.resolve("dir-alias"), runDir);
       assertThatThrownBy(
               new LocalKindProtectedInstallationSource(dirAlias.resolve("owner.sock"), PIN)
                   ::acquireCurrent)
-          .isInstanceOf(RegistryUnavailableException.class);
+          .isInstanceOf(RegistryUnavailableException.class)
+          .hasRootCauseMessage("Owner socket requires a directory without symlink traversal");
       Files.setPosixFilePermissions(runDir, PosixFilePermissions.fromString("rwxr-x---"));
       assertThatThrownBy(new LocalKindProtectedInstallationSource(path, PIN)::acquireCurrent)
-          .isInstanceOf(RegistryUnavailableException.class);
+          .isInstanceOf(RegistryUnavailableException.class)
+          .hasRootCauseMessage(
+              "Owner socket requires a private same-user run directory and socket");
     }
   }
 
