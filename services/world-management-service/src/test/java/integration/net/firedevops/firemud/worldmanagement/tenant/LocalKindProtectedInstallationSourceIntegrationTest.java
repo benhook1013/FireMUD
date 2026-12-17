@@ -138,7 +138,7 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
   private static Stream<Arguments> invalidAcquisitionReplies() {
     return Stream.of(
         Arguments.of("OK\n", "Invalid acquisition acknowledgement"),
-        Arguments.of("OK 4194305\n", "Artifact exceeds the World parser byte limit"),
+        Arguments.of("OK 4194305\n", "Fixture lease record exceeds its parser byte limit"),
         Arguments.of("OK 2\nx", "Owner closed the connection during an exchange"),
         Arguments.of("OK 1\nx", "Artifact digest differs from the required pin"));
   }
