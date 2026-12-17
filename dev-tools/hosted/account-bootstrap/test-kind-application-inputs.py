@@ -237,6 +237,26 @@ class KindApplicationInputsTest(unittest.TestCase):
             self.bindings[ref]["projected"]["sources"].append({"serviceAccountToken": {"path": "token"}})
             self.resolve()
 
+    def test_projected_file_conflicts_are_component_based(self):
+        ref = "run:initial-admission-capability.json"
+        fixture = resource("Secret", "fixture-paths", immutable=True, stringData={
+            "first": "inert", "second": "inert", "third": "inert",
+        })
+        self.resources.append(fixture)
+        items = [
+            {"key": "first", "path": "a"},
+            {"key": "second", "path": "a-x"},
+            {"key": "third", "path": "a/b"},
+        ]
+        self.bindings[ref] = {"secret": {"secretName": "fixture-paths", "items": items}}
+        with self.assertRaisesRegex(ValueError, "non-conflicting files"):
+            self.resolve()
+        items[-1]["path"] = "a"
+        with self.assertRaisesRegex(ValueError, "non-conflicting files"):
+            self.resolve()
+        items[-1]["path"] = "ab/c"
+        self.resolve()
+
     def test_projected_resources_require_immutability_and_exact_namespace(self):
         config = next(item for item in self.resources if item["kind"] == "ConfigMap")
         config["immutable"] = False

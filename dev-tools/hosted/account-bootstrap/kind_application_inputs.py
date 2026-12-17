@@ -221,6 +221,16 @@ def _selected_paths(kind, source, indexed, *, projected):
     return paths
 
 
+def _has_projected_file_ancestor(paths):
+    for path in paths:
+        ancestor, _, _ = path.rpartition("/")
+        while ancestor:
+            if ancestor in paths:
+                return True
+            ancestor, _, _ = ancestor.rpartition("/")
+    return False
+
+
 def _validate_volume(kind, source, volume, indexed, used_claims):
     writers, readers = set(volume["writers"]), set(volume["readers"])
     shared = len(writers | readers) > 1
@@ -243,11 +253,8 @@ def _validate_volume(kind, source, volume, indexed, used_claims):
                 paths.extend(_selected_paths(projection_kind, projection_source, indexed, projected=True))
         else:
             raise ValueError("A projected input requires a named immutable resource")
-        if (
-            not paths
-            or len(paths) != len(set(paths))
-            or any(other.startswith(path + "/") for path in paths for other in paths)
-        ):
+        unique_paths = set(paths)
+        if not paths or len(paths) != len(unique_paths) or _has_projected_file_ancestor(unique_paths):
             raise ValueError("Projected volume must resolve to non-conflicting files")
         return
 
