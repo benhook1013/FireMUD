@@ -110,6 +110,8 @@ def build_kind_manifest(
     mapping: dict,
     inputs: dict,
     *,
+    repo_root: str,
+    run_root: str,
     enable_runtime_catalog_reads: bool = False,
 ) -> list[dict]:
     """Return namespaced inputs, cluster-internal Services, and one fixed Pod per workload.
@@ -117,6 +119,7 @@ def build_kind_manifest(
     The owner must act on the firemud.dev annotations before scheduling any Pod.
     This function does not establish a build receipt, runtime readiness, or installation authority.
     """
+    roots = {"repo": _pinned_bind_root(repo_root), "run": _pinned_bind_root(run_root)}
     workloads = mapping["workloads"]
     services = rendered["services"]
     if not valid_kind_namespace(namespace):
@@ -180,7 +183,9 @@ def build_kind_manifest(
             or (secret is not None and not _matches_environment(secret, environment))
         ):
             raise ValueError(f"{name} requires an immutable environment input")
-        volumes, mounts = _pod_mounts(name, service, plan, mapping["volumes"], inputs["podVolumes"][name])
+        volumes, mounts = _pod_mounts(
+            name, service, plan, mapping["volumes"], inputs["podVolumes"][name], roots
+        )
         if any(volume.get("persistentVolumeClaim", {}).get("claimName") == CATALOG_OUTPUT_CLAIM for volume in volumes):
             raise ValueError("Only the exact staged Game Session deployment can mount catalog output")
         container = {
@@ -393,7 +398,7 @@ def _owner_annotations(name, service, services):
     return annotations
 
 
-def _pod_mounts(name, service, plan, references, declared_volumes):
+def _pod_mounts(name, service, plan, references, declared_volumes, roots):
     by_name = {}
     for volume in declared_volumes:
         sources = set(volume) - {"name"}
@@ -416,7 +421,7 @@ def _pod_mounts(name, service, plan, references, declared_volumes):
             rendered is None
             or rendered["type"] != source["sourceKind"]
             or rendered.get("read_only", False) != mount["readOnly"]
-            or not _matches_mount_source(rendered["source"], source)
+            or not _matches_mount_source(rendered["source"], source, roots)
             or not PurePosixPath(target).is_absolute()
             or ".." in PurePosixPath(target).parts
             or any(target == path or target.startswith(path + "/") for path in reserved_targets)
@@ -466,12 +471,27 @@ def _pod_mounts(name, service, plan, references, declared_volumes):
     return volumes, mounts
 
 
-def _matches_mount_source(rendered, source):
+def _pinned_bind_root(value):
+    root = PurePosixPath(value)
+    if root.anchor != "/" or len(root.parts) < 2 or ".." in root.parts or str(root) != value:
+        raise ValueError("bind roots must be explicit canonical absolute paths")
+    return root
+
+
+def _matches_mount_source(rendered, source, roots):
     if source["sourceKind"] == "volume":
         return rendered == source["source"]
-    path = PurePosixPath(rendered)
-    suffix = PurePosixPath(source["source"].split(":", 1)[1]).parts
-    return path.is_absolute() and ".." not in path.parts and path.parts[-len(suffix) :] == suffix
+    origin, _, relative = source["source"].partition(":")
+    suffix = PurePosixPath(relative)
+    root = roots.get(origin)
+    return (
+        root is not None
+        and not suffix.is_absolute()
+        and bool(suffix.parts)
+        and ".." not in suffix.parts
+        and str(suffix) == relative
+        and rendered == str(root / suffix)
+    )
 
 
 def _projected_file(name, reference, volume, *, read_only=False):
@@ -482,8 +502,10 @@ def _projected_file(name, reference, volume, *, read_only=False):
     else:
         projection = volume.get("secret", volume.get("configMap", {}))
         sources = [projection]
-    entries = [item for source in sources for item in source.get("items", []) if item["key"] == basename]
-    if len(entries) != 1:
+    entries = [item for source in sources for item in source.get("items", [])]
+    if read_only:
+        entries = [item for item in entries if item["key"] == basename]
+    if len(entries) != 1 or any(not source.get("items") for source in sources):
         raise ValueError(f"{name} requires one explicit projected file item for its file mount")
     entry = entries[0]
     mode = entry.get("mode", projection.get("defaultMode", 0o644))
@@ -530,7 +552,7 @@ def _readiness(health):
     if type(retries) is not int or retries < 1:
         raise ValueError("Compose healthcheck retries must be a positive integer")
     return {
-        "exec": {"command": command},
+        "exec": {"command": [arg.replace("$", "$$") for arg in command]},
         "initialDelaySeconds": _whole_seconds(health.get("start_period", "0s")),
         "periodSeconds": _whole_seconds(health.get("interval", "30s"), minimum=1),
         "timeoutSeconds": _whole_seconds(health.get("timeout", "30s"), minimum=1),

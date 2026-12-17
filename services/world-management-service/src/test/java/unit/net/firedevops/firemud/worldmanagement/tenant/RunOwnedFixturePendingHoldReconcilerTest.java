@@ -65,6 +65,16 @@ class RunOwnedFixturePendingHoldReconcilerTest {
             null,
             false,
             null);
+    var nextHold = new HoldIdentity(request, UUID.randomUUID(), UUID.randomUUID());
+    var nextProof =
+        new GameSessionCanonicalInitialAdmissionOwnerProof(
+            nextHold,
+            GameSessionCanonicalInitialAdmissionOwnerProof.Outcome.PENDING,
+            null,
+            null,
+            null,
+            false,
+            null);
     var visits = new ArrayList<HoldIdentity>();
     var meters = new SimpleMeterRegistry();
     try {
@@ -73,10 +83,10 @@ class RunOwnedFixturePendingHoldReconcilerTest {
               after ->
                   after == null
                       ? new FixturePendingPage(List.of(hold), holdId, Set.of(holdId))
-                      : new FixturePendingPage(List.of(), null),
+                      : new FixturePendingPage(List.of(nextHold), null),
               identity -> {
                 visits.add(identity);
-                return proof;
+                return identity.equals(hold) ? proof : nextProof;
               },
               meters);
       var counter =
@@ -86,11 +96,12 @@ class RunOwnedFixturePendingHoldReconcilerTest {
               "GS_OWNER_PENDING");
       reconciler.reconcile();
       assertThat(counter.count()).isEqualTo(1.0);
+      assertThat(visits).containsExactly(hold);
       reconciler.reconcile();
       assertThat(counter.count()).isEqualTo(1.0);
       reconciler.reconcile();
       assertThat(counter.count()).isEqualTo(2.0);
-      assertThat(visits).containsExactly(hold, hold);
+      assertThat(visits).containsExactly(hold, nextHold, hold);
     } finally {
       meters.close();
     }

@@ -127,7 +127,9 @@ def _serve_serial(listener, hold, operation_id, digest, verify_terminal, total, 
             ):
                 raise TerminalHoldUnavailable("terminal evidence does not match the held operation")
             return terminal
-        listener.settimeout(min(0.25, idle, remaining))
+        # Check owner-side evidence even when no receiver connects again.
+        # Leave room for another read near the end of the same hard deadline.
+        listener.settimeout(min(idle, 0.25, remaining / 2))
         try:
             connection, _ = listener.accept()
         except TimeoutError:
