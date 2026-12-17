@@ -3,8 +3,10 @@
 import json
 import re
 import runpy
+import time
 from base64 import b64decode, b64encode
 from collections.abc import Mapping
+from contextlib import contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
@@ -209,6 +211,19 @@ class InstalledPlayManifest:
         return b"".join((*self.retained_stages, *applied_stages))
 
 
+@contextmanager
+def _post_open_stage(stage):
+    start = time.monotonic_ns()
+    outcome = "raised"
+    try:
+        yield
+        outcome = "returned"
+    finally:
+        elapsed_ms = (time.monotonic_ns() - start) // 1_000_000
+        with suppress(OSError):
+            print(f"Installed post-OPEN stage={stage} outcome={outcome} elapsed_ms={elapsed_ms}", flush=True)
+
+
 def serve_installed_play_fixture(
     custody,
     manifest: InstalledPlayManifest,
@@ -293,11 +308,12 @@ def serve_installed_play_fixture(
         hold = custody.bind_initial_login_coordination(
             coordination_endpoint, protection, read_coordination_owner,
         )
-        with serve_coordination_during_play(
+        with _post_open_stage("held-client-and-coordination"), serve_coordination_during_play(
             coordination_endpoint, hold, exchange_seconds=coordination_exchange_seconds,
         ):
             after_terminal(terminal)
-        custody.require_current()
+        with _post_open_stage("post-client-custody"):
+            custody.require_current()
 
     termination_result = None
 
@@ -310,10 +326,11 @@ def serve_installed_play_fixture(
         if termination_requested:
             if terminal[2] != "committed":
                 raise ValueError("Fixture cleanup requires an independently committed first OPEN")
-            termination_result = terminate_installed_first_open(
-                read_first_open_sql, execute_owner_sql, custody.require_current,
-                operation_id=operation_id, digest=digest, termination_request_id=termination_request_id,
-            )
+            with _post_open_stage("native-termination-before-receiver-join"):
+                termination_result = terminate_installed_first_open(
+                    read_first_open_sql, execute_owner_sql, custody.require_current,
+                    operation_id=operation_id, digest=digest, termination_request_id=termination_request_id,
+                )
 
     first_open = serve_late_pinned_installation(
         socket_path, custody, artifact,

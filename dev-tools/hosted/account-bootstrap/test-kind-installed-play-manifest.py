@@ -1105,5 +1105,26 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
         remove.assert_not_called()
 
 
+class PostOpenStageDiagnosticTest(unittest.TestCase):
+    def test_outcomes_do_not_expose_exceptions_or_claim_completion(self):
+        import kind_installed_play_manifest as installed
+
+        with (
+            patch.object(installed.time, "monotonic_ns", side_effect=(1_000_000, 3_000_000, 4_000_000, 9_000_000)),
+            patch("builtins.print") as output,
+        ):
+            with installed._post_open_stage("post-client-custody"):
+                pass
+            with (
+                self.assertRaisesRegex(ValueError, "private-fixture-sentinel"),
+                installed._post_open_stage("native-termination-before-receiver-join"),
+            ):
+                raise ValueError("private-fixture-sentinel")
+        self.assertEqual([record.args[0] for record in output.call_args_list], [
+            "Installed post-OPEN stage=post-client-custody outcome=returned elapsed_ms=2",
+            "Installed post-OPEN stage=native-termination-before-receiver-join outcome=raised elapsed_ms=5",
+        ])
+
+
 if __name__ == "__main__":
     unittest.main()
