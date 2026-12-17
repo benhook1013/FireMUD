@@ -69,14 +69,16 @@ class SerialHoldTest(unittest.TestCase):
     def test_two_legitimate_scopes_then_exact_terminal(self):
         hold = Hold()
         exact = ("op", "digest", "committed")
-        reads = iter((None, None, exact))
+        def observe():
+            return exact if hold.scopes == ["register", "launch"] else None
+
         self.assertEqual(
             _serve_serial(
                 Listener(nullcontext("register"), nullcontext("launch")),
                 hold,
                 "op",
                 "digest",
-                lambda: next(reads),
+                observe,
                 3,
                 1,
             ),

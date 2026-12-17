@@ -13,11 +13,37 @@ ROOT = HERE.parent.parent
 FIXTURE = Path("/run/firemud-inventory-fixture")
 
 
+def isolated_compose_config(home, environ):
+    """Mirror only Compose discovery; never copy Docker config or contexts."""
+    isolated = home / "docker-config"
+    isolated.mkdir()
+    config = environ.get("DOCKER_CONFIG")
+    source_home = environ.get("HOME")
+    source = Path(config) if config else (Path(source_home) / ".docker" if source_home else None)
+    if source is None:
+        return isolated
+    try:
+        settings = json.loads((source / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        settings = {}
+    extra = settings.get("cliPluginsExtraDirs") if isinstance(settings, dict) else None
+    directories = [Path(path) for path in extra if isinstance(path, str) and path] if isinstance(extra, list) else []
+    for directory in [*directories, source / "cli-plugins"]:
+        plugin = directory / "docker-compose"
+        if plugin.is_file() and os.access(plugin, os.X_OK):
+            destination = isolated / "cli-plugins"
+            destination.mkdir()
+            (destination / "docker-compose").symlink_to(plugin.resolve())
+            break
+    return isolated
+
+
 def render(compose_files):
     with tempfile.TemporaryDirectory() as home:
         env = {
             "PATH": os.environ["PATH"],
             "HOME": home,
+            "DOCKER_CONFIG": str(isolated_compose_config(Path(home), os.environ)),
             "SMOKE_IMAGE_TAG": "inventory",
             "SMOKE_IMAGE_PULL_POLICY": "never",
             "SMOKE_MINIO_SERVER_IMAGE": "firemud-minio-server-smoke:inventory",
@@ -82,6 +108,38 @@ def config_census(config):
 
 class HeldLoginComposeInventoryTest(unittest.TestCase):
     maxDiff = None
+
+    def test_isolation_exposes_only_selected_compose_plugin(self):
+        for customized in (False, True):
+            with self.subTest(customized=customized), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                home = root / "home"
+                home.mkdir()
+                source = root / "configured" if customized else home / ".docker"
+                usual = source / "cli-plugins"
+                usual.mkdir(parents=True)
+                extra = root / "extra"
+                extra.mkdir()
+                for directory in (usual, extra):
+                    plugin = directory / "docker-compose"
+                    plugin.write_text("test executable; never invoked")
+                    plugin.chmod(0o700)
+                (source / "config.json").write_text(json.dumps({
+                    "currentContext": "must-not-copy",
+                    "cliPluginsExtraDirs": [str(extra)] if customized else [],
+                }))
+                (source / "unrelated").touch()
+                isolated_home = root / "isolated"
+                isolated_home.mkdir()
+                environ = {"HOME": str(home)}
+                if customized:
+                    environ["DOCKER_CONFIG"] = str(source)
+                config = isolated_compose_config(isolated_home, environ)
+                self.assertEqual(sorted(path.name for path in config.iterdir()), ["cli-plugins"])
+                self.assertEqual(sorted(path.name for path in (config / "cli-plugins").iterdir()), ["docker-compose"])
+                selected = config / "cli-plugins" / "docker-compose"
+                self.assertTrue(selected.is_symlink())
+                self.assertEqual(selected.resolve(), (extra if customized else usual) / "docker-compose")
 
     def test_authored_inputs_cover_the_normalized_compose_profile(self):
         inventory = json.loads((HERE / "held-login-compose-inventory.json").read_text())
