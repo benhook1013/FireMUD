@@ -5,7 +5,7 @@ import json
 import unittest
 from pathlib import Path
 
-from kind_application_inputs import decode_interpolated_compose_json
+from kind_application_inputs import decode_interpolated_compose_json, resolve_kind_inputs
 from kind_application_manifest import (
     FILE_REFERENCES,
     RECEIVER_MARKER,
@@ -135,6 +135,61 @@ class KindApplicationManifestTest(unittest.TestCase):
 
     def build(self):
         return build_kind_manifest(NAMESPACE, self.rendered, self.mapping, self.inputs)
+
+    def test_resolved_file_projection_uses_explicit_item_path(self):
+        bindings = {}
+        for workload, plan in self.mapping["workloads"].items():
+            by_name = {volume["name"]: volume for volume in self.inputs["podVolumes"][workload]}
+            for mount in plan["mounts"]:
+                reference = mount["volumeRef"]
+                bindings[reference] = {
+                    key: value for key, value in by_name[volume_name(reference)].items() if key != "name"
+                }
+        resources = [resource for resource in self.inputs["resources"] if resource["kind"] != "Secret"]
+        for resource in resources:
+            if resource["kind"] == "PersistentVolumeClaim":
+                resource["spec"]["storageClassName"] = "disposable-local"
+        reference = "run:initial-admission-capability.json"
+        bindings[reference] = {
+            "projected": {
+                "sources": [
+                    {
+                        "secret": {
+                            "name": "fixture-projected",
+                            "items": [
+                                {"key": "token", "path": "capability.json"},
+                            ],
+                        }
+                    }
+                ],
+                "defaultMode": 0o440,
+            }
+        }
+        resources.append(
+            {
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": "fixture-projected", "namespace": NAMESPACE},
+                "immutable": True,
+                "stringData": {"token": "inert"},
+            }
+        )
+        self.inputs = resolve_kind_inputs(NAMESPACE, self.rendered, self.mapping, bindings, resources=resources)
+        mounts = {
+            pod["metadata"]["name"]: (mount["subPath"], mount["mountPath"], mount["readOnly"])
+            for pod in self.build()
+            if pod["kind"] == "Pod"
+            for container in pod["spec"]["containers"]
+            for mount in container.get("volumeMounts", [])
+            if mount["name"] == volume_name(reference)
+        }
+        self.assertEqual(
+            mounts,
+            {
+                name: ("capability.json", "/app/run-owned-initial-admission-capability.json", True)
+                for name in ("game-design-service", "game-session-service", "world-management-service")
+            },
+        )
 
     def test_startup_marker_binds_the_observed_pod_and_signer_fixture(self):
         pod = {
