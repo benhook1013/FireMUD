@@ -1,3 +1,4 @@
+import hashlib
 import socket
 import unittest
 from contextlib import nullcontext
@@ -5,8 +6,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from kind_application_custody import FixtureCustodyUnavailable, FixtureInstallationCustody
 from kind_installation_hold import private_hold_socket
-from kind_serial_hold import TerminalHoldUnavailable, _serve_serial, serve_bound_until_terminal
+from kind_serial_hold import (
+    TerminalHoldUnavailable,
+    _serve_serial,
+    serve_bound_until_terminal,
+    serve_late_pinned_installation,
+)
 
 
 class Listener:
@@ -80,6 +87,56 @@ class SerialHoldTest(unittest.TestCase):
                         served.assert_called_once()
                 self.assertEqual(path.lstat().st_ino, sealed_inode)
             self.assertFalse(path.exists())
+
+    def test_quarantine_still_returns_only_exact_independent_terminal_proof(self):
+        artifact = b"fixture evidence"
+        digest = "sha256:" + hashlib.sha256(artifact).hexdigest()
+        exact = ("operation", digest, "aborted")
+        for proof in (exact, ("different-operation", digest, "aborted")):
+            with self.subTest(proof=proof):
+                self._assert_quarantine_terminal(artifact, digest, exact, proof)
+
+    def _assert_quarantine_terminal(self, artifact, digest, exact, proof):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "installation.sock"
+            custody = FixtureInstallationCustody("run", digest)
+            reads = iter((True, False))
+            cleanups = []
+
+            def verify_installation(_artifact, _path):
+                if not next(reads):
+                    raise FixtureCustodyUnavailable("fixture no longer current")
+
+            def read_terminal():
+                with self.assertRaisesRegex(FixtureCustodyUnavailable, "fixture no longer current"):
+                    custody.require_current()
+                return proof
+
+            def serve():
+                # Only the socket transport is substituted. The seal, pin,
+                # terminal validation, and cleanup custody are the real ones.
+                path.touch()
+                with patch("kind_serial_hold.private_hold_socket", return_value=nullcontext(Listener())):
+                    return serve_late_pinned_installation(
+                        path, custody, artifact, operation_id=exact[0], digest=digest,
+                        verify_installation=verify_installation, verify_terminal=read_terminal,
+                    )
+
+            if proof == exact:
+                self.assertEqual(serve(), exact)
+            else:
+                with self.assertRaisesRegex(TerminalHoldUnavailable, "does not match"):
+                    serve()
+
+            with self.assertRaisesRegex(FixtureCustodyUnavailable, "not held"):
+                custody.require_current()
+            self.assertFalse(cleanups)
+            with self.assertRaisesRegex(FixtureCustodyUnavailable, "exact terminal evidence"):
+                custody.cleanup(lambda: ("different-operation", digest, "aborted"), lambda: cleanups.append(True))
+            self.assertFalse(cleanups)
+            if proof == exact:
+                custody.cleanup(lambda: exact, lambda: cleanups.append(True))
+                self.assertEqual(cleanups, [True])
 
     def test_no_or_wrong_terminal_never_returns_cleanup_evidence(self):
         for invalid in (False, ("other", "digest", "committed"), ("op", "digest", "open")):

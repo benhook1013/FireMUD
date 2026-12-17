@@ -74,14 +74,11 @@ def serve_late_pinned_installation(
         hold = custody.seal(operation_id, artifact, verify_current, installation_digest=digest)
         pin_identity = _publish_pin(pin, digest)
 
-        def read_terminal():
-            result = verify_terminal()
-            if result is not None:
-                custody.require_current()
-            return result
-
+        # Currentness gates socket scopes, not the independently authenticated
+        # terminal proof. The exact tuple can end a quarantined hold without
+        # reviving it or granting teardown; custody checks cleanup separately.
         return serve_bound_until_terminal(
-            listener, hold, operation_id=operation_id, digest=digest, verify_terminal=read_terminal,
+            listener, hold, operation_id=operation_id, digest=digest, verify_terminal=verify_terminal,
             total_seconds=total_seconds, idle_seconds=idle_seconds,
         )
 
