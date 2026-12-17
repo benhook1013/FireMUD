@@ -212,6 +212,31 @@ def _docker_manifest(
         raise ValueError("Docker manifest differs from the selected OCI image")
 
 
+class _OpenedArchive:
+    """Keep all reads within the size witnessed on the open descriptor."""
+
+    def __init__(self, source, size):
+        self.source = source
+        self.size = size
+
+    def tell(self):
+        return self.source.tell()
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        base = {os.SEEK_SET: 0, os.SEEK_CUR: self.tell(), os.SEEK_END: self.size}[whence]
+        if not 0 <= base + offset <= self.size:
+            raise ValueError("OCI archive read exceeds its opened size")
+        return self.source.seek(base + offset)
+
+    def read(self, count=-1):
+        remaining = self.size - self.tell()
+        expected = remaining if count < 0 else min(count, remaining)
+        chunk = self.source.read(expected)
+        if len(chunk) != expected:
+            raise ValueError("OCI archive shortened during verification")
+        return chunk
+
+
 def verify_local_oci_archive(
     archive: Path, source_reference: str, expected_platform_manifest_digest: str
 ) -> LocalOciImage:
@@ -230,10 +255,11 @@ def verify_local_oci_archive(
         raise ValueError("an exact source platform manifest digest is required")
 
     try:
-        with os.fdopen(os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
-            initial = os.fstat(source.fileno())
+        with os.fdopen(os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb", buffering=0) as opened:
+            initial = os.fstat(opened.fileno())
             if not stat.S_ISREG(initial.st_mode) or not 0 < initial.st_size <= _MAX_ARCHIVE:
                 raise ValueError("expected a bounded regular OCI archive")
+            source = _OpenedArchive(opened, initial.st_size)
             with tarfile.open(fileobj=source, mode="r:", tarinfo=_OciTarInfo) as tar:
                 members = _members(tar)
                 end_offset = tar.offset
@@ -290,7 +316,7 @@ def verify_local_oci_archive(
                     raise ValueError("unexpected data after the OCI tar members")
             source.seek(0)
             archive_digest = _stream_digest(source)
-            final = os.fstat(source.fileno())
+            final = os.fstat(opened.fileno())
             if (initial.st_size, initial.st_mtime_ns, initial.st_ctime_ns) != (
                 final.st_size, final.st_mtime_ns, final.st_ctime_ns
             ):
