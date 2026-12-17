@@ -1070,13 +1070,12 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
       context.getBeanFactory().registerSingleton("meters", new SimpleMeterRegistry());
       // Substitute only the authenticated remote owner boundary. The actual World configuration
       // must register its repository, owner and scheduled reconciler.
-      context.addBeanFactoryPostProcessor(
-          factory -> {
-            var name = "runOwnedFixtureGameSessionOwnerClient";
-            ((org.springframework.beans.factory.support.BeanDefinitionRegistry) factory)
-                .removeBeanDefinition(name);
-            factory.registerSingleton(name, remoteOwner);
-          });
+      context.addBeanFactoryPostProcessor(factory -> {
+        var name = "runOwnedFixtureGameSessionOwnerClient";
+        ((org.springframework.beans.factory.support.BeanDefinitionRegistry) factory)
+            .removeBeanDefinition(name);
+        factory.registerSingleton(name, remoteOwner);
+      });
       context.register(
           RunOwnedFixtureInitialAdmissionHoldConfiguration.class, FixtureScheduling.class);
       context.refresh();

@@ -2768,7 +2768,7 @@ class CanonicalInitialAdmissionRepositoryIntegrationTest {
     // Only this historical catalog boundary is controlled; the real CLOSED writer, database
     // catalog constraints, append-only event and original receipt readback remain in use.
     var historicalCatalog = mock(GameSessionCanonicalRealmCatalogRepository.class);
-    when(historicalCatalog.readByRequest(NAMESPACE, CATALOG_REQUEST))
+    when(historicalCatalog.readImmutableByRequest(NAMESPACE, CATALOG_REQUEST))
         .thenReturn(java.util.Optional.of(prepared.catalog()));
     when(historicalCatalog.lockExactInitialPublicProduction(
             NAMESPACE,
