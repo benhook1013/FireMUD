@@ -2,6 +2,7 @@
 """Exercise exact retained bytes and the actual staged PLAY workload shapes."""
 
 import json
+import os
 import runpy
 import socket
 import struct
@@ -21,7 +22,7 @@ import yaml
 from kind_account_api_projection import AccountApiProjectionStage, verify_account_api_projection_stage
 from kind_application_custody import FixtureCustodyUnavailable, FixtureInstallationCustody
 from kind_application_manifest import RECEIVER_COMMAND, RUNTIME_CATALOG_PROFILE, build_kind_manifest
-from kind_catalog_output_readback import CatalogOutputReadback
+from kind_catalog_output_readback import CatalogOutputReadback, read_catalog_output
 from kind_installed_play_manifest import (
     InstalledPlayManifest,
     PreboundClaim,
@@ -284,7 +285,7 @@ class InstalledPlayManifestTest(unittest.TestCase):
 
 
 class ProtectedPlayFixtureTest(unittest.TestCase):
-    def test_owner_binding_requires_publication_digest_and_each_workload_source(self):
+    def captured_installation(self):
         request = UUID("c4c43eb3-7359-473f-880c-166192a8c922")
         tags = {
             "automation-scripting-service": b"A",
@@ -362,6 +363,11 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                 } for workload in tags
             ],
         }
+        return installation, capture
+
+    def test_owner_binding_requires_publication_digest_and_each_workload_source(self):
+        installation, capture = self.captured_installation()
+        request, raw = capture.request_id, capture.exact_bytes
         _verify_catalog_bindings(installation, request, capture)
         with self.assertRaisesRegex(ValueError, "does not match the applied capture request"):
             _verify_catalog_bindings(installation, request, replace(capture, exact_bytes=raw + b" "))
@@ -520,6 +526,90 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
         self.assertTrue(all(entry[0] == artifact and entry[1] == observed[0][1] for entry in observed))
         with self.assertRaises(FixtureCustodyUnavailable):
             custody.mutate_installation(lambda: None)
+
+    @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() != 0, "requires a nonroot POSIX fixture writer")
+    def test_capture_current_rejects_only_changed_publication_identity(self):
+        installation, fixture = self.captured_installation()
+        installation.update(environment="local-dev", namespace="dev")
+        raw_artifact = json.dumps(installation).encode()
+        manifest, stages, declarations = self.installed_inputs()
+        manifest = replace(manifest, catalog_capture_request_id=fixture.request_id)
+        custody = FixtureInstallationCustody("controlled-catalog-currentness")
+        installed = custody.mutate_installation(lambda: stages)
+        listening, committed, abort_test = Event(), Event(), Event()
+
+        # Existing tests cover parsing the installation inventory. Here only the
+        # producer's inert bytes are supplied; digest binding, readback and socket are real.
+        def produce(rendered, declared):
+            self.assertEqual(rendered, b"".join(stages))
+            self.assertEqual(declared, declarations)
+            return raw_artifact
+
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch("kind_installed_play_manifest.runpy.run_path", return_value={"produce": produce}),
+            ExitStack() as owner,
+            ThreadPoolExecutor() as worker,
+            ExitStack() as cleanup,
+        ):
+            cleanup.callback(abort_test.set)
+            root = Path(temp)
+            path = root / "world-installation.sock"
+            pin = root / "expected-digest"
+            publication = root / "catalogs.json"
+            publication.write_bytes(fixture.exact_bytes)
+            publication.chmod(0o600)
+            directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            # Keep the native directory descriptor open until the worker has exited.
+            owner.callback(os.close, directory)
+
+            def read_capture():
+                return read_catalog_output(
+                    directory, request_id=fixture.request_id, writer=fixture.writer,
+                    writer_uid=os.geteuid(), verify_current_writer=lambda: fixture.writer,
+                )
+
+            def verify_installation(artifact, mounted_socket):
+                self.assertEqual(artifact, raw_artifact)
+                self.assertEqual(mounted_socket, path)
+
+            def read_terminal():
+                listening.set()
+                if abort_test.is_set():
+                    raise RuntimeError("Fixture test stopped before terminal evidence")
+                if committed.is_set():
+                    return "operation", pin.read_text().strip(), "committed"
+                return None
+
+            initial = read_capture()
+            future = worker.submit(
+                serve_installed_play_fixture, custody, manifest, installed, declarations,
+                socket_path=path, operation_id="operation", verify_installation=verify_installation,
+                verify_terminal=read_terminal, read_catalog_capture=read_capture,
+            )
+            self.assertTrue(listening.wait(5), "Capture-enabled listener never published its pin")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client, client.makefile("rb") as reader:
+                client.settimeout(3)
+                client.connect(str(path))
+                client.sendall(b"ACQUIRE\n")
+                status, size = reader.readline().split()
+                self.assertEqual(status, b"OK")
+                self.assertEqual(reader.read(int(size)), raw_artifact)
+                client.sendall(b"CURRENT\n")
+                self.assertEqual(reader.readline(), b"OK\n")
+
+                replacement = root / "new-ordinary-publication"
+                replacement.write_bytes(fixture.exact_bytes)
+                replacement.chmod(0o600)
+                replacement.replace(publication)
+                changed = read_capture()
+                self.assertNotEqual(initial.file_identity, changed.file_identity)
+                self.assertEqual(replace(changed, file_identity=initial.file_identity), initial)
+
+                client.sendall(b"CURRENT\n")
+                self.assertEqual(reader.readline(), b"UNAVAILABLE\n")
+            committed.set()
+            self.assertEqual(future.result(timeout=5), ("operation", pin.read_text().strip(), "committed"))
 
     def test_does_not_publish_a_pin_for_unresolved_owner_or_failed_custody(self):
         for replacement, expected in (("UNRESOLVED", "runtime owners are unresolved"), ("S1", "owner_changed")):
