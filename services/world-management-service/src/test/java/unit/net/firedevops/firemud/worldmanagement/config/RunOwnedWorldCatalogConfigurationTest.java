@@ -2,6 +2,7 @@ package net.firedevops.firemud.worldmanagement.config;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.grpc.BindableService;
@@ -92,7 +93,7 @@ class RunOwnedWorldCatalogConfigurationTest {
           ServerCall<PingRequest, PingResponse> call = mock(ServerCall.class);
           when(call.getMethodDescriptor()).thenReturn(WorldManagementServiceGrpc.getPingMethod());
           var headers = new Metadata();
-          var listener = new ServerCall.Listener<PingRequest>() {};
+          ServerCall.Listener<PingRequest> listener = mock(ServerCall.Listener.class);
           var returned =
               interceptor.interceptCall(
                   call,
@@ -103,7 +104,8 @@ class RunOwnedWorldCatalogConfigurationTest {
                     assertThat(forwardedHeaders).isSameAs(headers);
                     return listener;
                   });
-          assertThat(returned).isSameAs(listener);
+          returned.onHalfClose();
+          verify(listener).onHalfClose();
         });
   }
 
