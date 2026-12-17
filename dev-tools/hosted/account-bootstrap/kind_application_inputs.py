@@ -119,10 +119,15 @@ def _index_resources(namespace, resources):
                 }
                 if payload:
                     resource["data"] = payload
-            elif not data or not extra:
-                # Empty optional ConfigMap maps are omitted in API readback.
-                empty_maps = {key for key in ("data", "binaryData") if not resource.get(key)}
-                resource = {key: value for key, value in resource.items() if key not in empty_maps}
+            else:
+                # Keep API readback's canonical binary representation and omit empty maps.
+                resource = {key: value for key, value in resource.items() if key not in {"data", "binaryData"}}
+                if data:
+                    resource["data"] = data
+                if decoded_extra:
+                    resource["binaryData"] = {
+                        key: base64.b64encode(value).decode("ascii") for key, value in decoded_extra.items()
+                    }
         elif kind == "PersistentVolumeClaim":
             if resource.keys() != {"apiVersion", "kind", "metadata", "spec"}:
                 raise ValueError("Storage claims require an explicit local spec")
@@ -166,8 +171,19 @@ def _quantity(value):
         return value > 0
     if not isinstance(value, str):
         return False
-    match = re.fullmatch(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+|[numkMGTPE]|[KMGTPE]i)?", value)
-    return bool(match and any(digit in "123456789" for digit in match[1]))
+    match = re.fullmatch(
+        r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE]([+-]?[0-9]+)|[numkMGTPE]|[KMGTPE]i)?", value
+    )
+    if not match or not any(digit in "123456789" for digit in match[1]):
+        return False
+    exponent = match[2]
+    if exponent is None:
+        return True
+    # The Kubernetes decimal exponent suffix is parsed as signed int64.
+    # Compare at most 19 significant digits without converting unbounded input.
+    digits = exponent.lstrip("+-").lstrip("0")
+    bound = "9223372036854775808" if exponent.startswith("-") else "9223372036854775807"
+    return len(digits) < len(bound) or (len(digits) == len(bound) and digits <= bound)
 
 
 def _validate_mode(mode):
@@ -221,6 +237,16 @@ def _selected_paths(kind, source, indexed, *, projected):
     return paths
 
 
+def _has_projected_file_ancestor(paths):
+    for path in paths:
+        ancestor, _, _ = path.rpartition("/")
+        while ancestor:
+            if ancestor in paths:
+                return True
+            ancestor, _, _ = ancestor.rpartition("/")
+    return False
+
+
 def _validate_volume(kind, source, volume, indexed, used_claims):
     writers, readers = set(volume["writers"]), set(volume["readers"])
     shared = len(writers | readers) > 1
@@ -243,11 +269,8 @@ def _validate_volume(kind, source, volume, indexed, used_claims):
                 paths.extend(_selected_paths(projection_kind, projection_source, indexed, projected=True))
         else:
             raise ValueError("A projected input requires a named immutable resource")
-        if (
-            not paths
-            or len(paths) != len(set(paths))
-            or any(other.startswith(path + "/") for path in paths for other in paths)
-        ):
+        unique_paths = set(paths)
+        if not paths or len(paths) != len(unique_paths) or _has_projected_file_ancestor(unique_paths):
             raise ValueError("Projected volume must resolve to non-conflicting files")
         return
 

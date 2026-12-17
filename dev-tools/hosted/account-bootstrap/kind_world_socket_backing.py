@@ -6,6 +6,7 @@ Docker resources or creates a Kubernetes hostPath, grants, or installations.
 """
 
 import os
+import posixpath
 import re
 import stat
 from copy import deepcopy
@@ -123,6 +124,16 @@ def _mount():
     return {"name": CLAIM_NAME, "mountPath": WORLD_SOCKET_DIR, "readOnly": True}
 
 
+def _canonical_mount_path(value):
+    return (
+        isinstance(value, str)
+        and value.startswith("/")
+        and not value.startswith("//")
+        and "\x00" not in value
+        and posixpath.normpath(value) == value
+    )
+
+
 def _paths_overlap(left, right):
     left, right = left.rstrip("/"), right.rstrip("/")
     return left == right or left.startswith(right + "/") or right.startswith(left + "/")
@@ -154,7 +165,7 @@ def _require_isolated_mount(spec, world, *, attached):
         (actual == [_volume()] and exposed == [_mount()] if attached else not actual and not exposed)
         and not any("hostPath" in entry for entry in volumes)
         and all(
-            "mountPath" in item and not _paths_overlap(item["mountPath"], WORLD_SOCKET_DIR)
+            _canonical_mount_path(item.get("mountPath")) and not _paths_overlap(item["mountPath"], WORLD_SOCKET_DIR)
             for item in mounts if item.get("name") != CLAIM_NAME
         )
         and not any(

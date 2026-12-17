@@ -51,6 +51,7 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
             if name == "game-session-service":
                 metadata["annotations"] = {ANNOTATION_PREFIX + "receiver-address-marker": RECEIVER_MARKER}
                 container["command"] = RECEIVER_COMMAND.copy()
+                container["readinessProbe"] = {"exec": {"command": ["/bin/check-ready"]}}
                 container["env"] = deepcopy(RECEIVER_IDENTITY_ENV)
                 container["volumeMounts"].append(
                     {"name": RECEIVER_MARKER, "mountPath": RECEIVER_MOUNT, "readOnly": True}
@@ -124,6 +125,19 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
                     container["args"] = ["extra"]
                 with self.assertRaisesRegex(ValueError, "authored staged entrypoint"):
                     build_receiver_deployments("fixture", pods, self.inputs)
+
+    def test_readiness_probe_is_required_only_for_the_staged_receiver(self):
+        spec = self.pods["game-session-service"]["spec"]
+        (container,) = spec["containers"]
+        readiness = container.pop("readinessProbe")
+        with self.assertRaisesRegex(ValueError, "exec readiness probe"):
+            build_receiver_deployments("fixture", self.pods, self.inputs)
+        container["readinessProbe"] = readiness
+        deployments = build_receiver_deployments("fixture", self.pods, self.inputs)
+        staged = deployments["game-session-service"]["spec"]["template"]["spec"]["containers"][0]
+        normal = deployments["account-service"]["spec"]["template"]["spec"]["containers"][0]
+        self.assertEqual(staged["readinessProbe"], readiness)
+        self.assertNotIn("readinessProbe", normal)
 
     def test_refuses_unpinned_values_and_signing_material(self):
         name = "account-service"
