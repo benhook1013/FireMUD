@@ -12,7 +12,7 @@ ALTER TABLE game_instances
 DO $migration$
 DECLARE
     definition TEXT;
-    original TEXT := $needle$        ('1066.2','V1066.2__retain_legacy_game_manifest_without_writers.sql');$needle$;
+    original TEXT := $needle$        ('1066.1','V1066.1__transferred_capacity_origin_recovery.sql');$needle$;
     replacement TEXT := left(original,-1)||E',\n'||
         $entry$        ('1067','V1067__retain_ordinary_world_stop_dispatch.sql');$entry$;
 BEGIN
