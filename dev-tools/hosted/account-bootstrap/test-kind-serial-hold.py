@@ -1,0 +1,170 @@
+import hashlib
+import socket
+import unittest
+from contextlib import nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from kind_application_custody import FixtureCustodyUnavailable, FixtureInstallationCustody
+from kind_installation_hold import private_hold_socket
+from kind_serial_hold import (
+    TerminalHoldUnavailable,
+    _serve_serial,
+    serve_bound_until_terminal,
+    serve_late_pinned_installation,
+)
+
+
+class Listener:
+    def __init__(self, *connections):
+        self.connections = iter(connections)
+
+    def settimeout(self, value):
+        self.timeout = value
+
+    def accept(self):
+        try:
+            return next(self.connections), None
+        except StopIteration:
+            raise TimeoutError from None
+
+
+class Hold:
+    def __init__(self):
+        self.scopes = []
+
+    def serve(self, connection, *, idle_seconds):
+        self.scopes.append(connection.enter_result)
+
+
+class SerialHoldTest(unittest.TestCase):
+    def test_two_legitimate_scopes_then_exact_terminal(self):
+        hold = Hold()
+        exact = ("op", "digest", "committed")
+        reads = iter((None, None, exact))
+        self.assertEqual(
+            _serve_serial(
+                Listener(nullcontext("register"), nullcontext("launch")),
+                hold,
+                "op",
+                "digest",
+                lambda: next(reads),
+                3,
+                1,
+            ),
+            exact,
+        )
+        self.assertEqual(hold.scopes, ["register", "launch"])
+
+    def test_uses_the_open_listener_after_the_owner_seals_its_inode(self):
+        exact = ("op", "digest", "committed")
+        with TemporaryDirectory() as directory:
+            path = Path(directory).resolve() / "installation.sock"
+            with private_hold_socket(path) as listener:
+                sealed_inode = path.lstat().st_ino
+
+                outcomes = iter((None, exact))
+
+                def verify_terminal():
+                    self.assertEqual(path.lstat().st_ino, sealed_inode)
+                    return next(outcomes)
+
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as receiver:
+                    receiver.connect(str(path))
+                    hold = Hold()
+                    with patch.object(hold, "serve") as served:
+                        self.assertEqual(
+                            serve_bound_until_terminal(
+                                listener,
+                                hold,
+                                operation_id="op",
+                                digest="digest",
+                                verify_terminal=verify_terminal,
+                            ),
+                            exact,
+                        )
+                        served.assert_called_once()
+                self.assertEqual(path.lstat().st_ino, sealed_inode)
+            self.assertFalse(path.exists())
+
+    def test_quarantine_still_returns_only_exact_independent_terminal_proof(self):
+        artifact = b"fixture evidence"
+        digest = "sha256:" + hashlib.sha256(artifact).hexdigest()
+        exact = ("operation", digest, "aborted")
+        for proof in (exact, ("different-operation", digest, "aborted")):
+            with self.subTest(proof=proof):
+                self._assert_quarantine_terminal(artifact, digest, exact, proof)
+
+    def _assert_quarantine_terminal(self, artifact, digest, exact, proof):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "installation.sock"
+            custody = FixtureInstallationCustody("run", digest)
+            reads = iter((True, False))
+            cleanups = []
+
+            def verify_installation(_artifact, _path):
+                if not next(reads):
+                    raise FixtureCustodyUnavailable("fixture no longer current")
+
+            def read_terminal():
+                with self.assertRaisesRegex(FixtureCustodyUnavailable, "fixture no longer current"):
+                    custody.require_current()
+                return proof
+
+            def serve():
+                # Only the socket transport is substituted. The seal, pin,
+                # terminal validation, and cleanup custody are the real ones.
+                path.touch()
+                with patch("kind_serial_hold.private_hold_socket", return_value=nullcontext(Listener())):
+                    return serve_late_pinned_installation(
+                        path, custody, artifact, operation_id=exact[0], digest=digest,
+                        verify_installation=verify_installation, verify_terminal=read_terminal,
+                    )
+
+            if proof == exact:
+                self.assertEqual(serve(), exact)
+            else:
+                with self.assertRaisesRegex(TerminalHoldUnavailable, "does not match"):
+                    serve()
+
+            with self.assertRaisesRegex(FixtureCustodyUnavailable, "not held"):
+                custody.require_current()
+            self.assertFalse(cleanups)
+            with self.assertRaisesRegex(FixtureCustodyUnavailable, "exact terminal evidence"):
+                custody.cleanup(lambda: ("different-operation", digest, "aborted"), lambda: cleanups.append(True))
+            self.assertFalse(cleanups)
+            if proof == exact:
+                custody.cleanup(lambda: exact, lambda: cleanups.append(True))
+                self.assertEqual(cleanups, [True])
+
+    def test_terminal_is_observed_without_another_receiver_before_deadline(self):
+        now = 0.0
+        exact = ("op", "digest", "committed")
+
+        class IdleListener(Listener):
+            def accept(self):
+                nonlocal now
+                now += self.timeout
+                raise TimeoutError
+
+        def read_terminal():
+            return exact if now >= 4.1 else None
+
+        with patch("kind_serial_hold.time.monotonic", side_effect=lambda: now):
+            self.assertEqual(_serve_serial(IdleListener(), Hold(), "op", "digest", read_terminal, 5, 5), exact)
+        self.assertLess(now, 5)
+
+    def test_no_or_wrong_terminal_never_returns_cleanup_evidence(self):
+        for invalid in (False, ("other", "digest", "committed"), ("op", "digest", "open")):
+            with self.subTest(invalid=invalid), self.assertRaises(TerminalHoldUnavailable):
+                _serve_serial(Listener(), Hold(), "op", "digest", lambda value=invalid: value, 3, 1)
+        with (
+            patch("kind_serial_hold.time.monotonic", side_effect=[0, 0, 0, 4]),
+            self.assertRaises(TerminalHoldUnavailable),
+        ):
+            _serve_serial(Listener(), Hold(), "op", "digest", lambda: None, 3, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

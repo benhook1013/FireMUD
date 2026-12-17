@@ -1,0 +1,172 @@
+"""Render receiver Deployment templates for an owner-controlled Kind installation."""
+
+import json
+import re
+from copy import deepcopy
+from dataclasses import dataclass
+from hashlib import sha256
+
+from kind_application_manifest import (
+    ANNOTATION_PREFIX,
+    DNS_LABEL,
+    RECEIVER_COMMAND,
+    RECEIVER_IDENTITY_ENV,
+    RECEIVER_MARKER,
+)
+from kind_application_prototype import valid_image_reference
+
+_RECEIVERS = {"account-service", "game-session-service"}
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_ENV_DIGEST = re.compile(r"[0-9a-f]{64}")
+
+
+@dataclass(frozen=True)
+class ReceiverDeploymentInput:
+    image: str
+    environment_source: str | None
+    literal_env: list[dict[str, str]]
+    literal_env_sha256: str
+
+
+def build_receiver_deployments(
+    namespace: str,
+    pods: dict[str, dict],
+    inputs: dict[str, ReceiverDeploymentInput],
+) -> dict[str, dict]:
+    """Render the two authored fixed Pod templates with independently pinned literal settings.
+
+    Supply only values the run owner authorizes for display in Pod and Deployment specs.
+    The owner retains responsibility for admission, live lineage and mutation exclusion.
+    """
+    if not DNS_LABEL.fullmatch(namespace) or set(pods) != _RECEIVERS or set(inputs) != _RECEIVERS:
+        raise ValueError("Receiver Deployments require the exact namespace and receiver pair")
+
+    deployments = {}
+    for name, pod in pods.items():
+        pin = inputs[name]
+        labels = {"firemud.dev/workload": name}
+        metadata = pod["metadata"]
+        spec = pod["spec"]
+        annotations = metadata.get("annotations", {})
+        if (
+            pod.get("apiVersion") != "v1"
+            or pod.get("kind") != "Pod"
+            or set(pod) != {"apiVersion", "kind", "metadata", "spec"}
+            or set(metadata) - {"name", "namespace", "labels", "annotations"}
+            or metadata.get("name") != name
+            or metadata.get("namespace") != namespace
+            or metadata.get("labels") != labels
+            or spec.get("restartPolicy") != "Never"
+            or spec.get("automountServiceAccountToken") is not False
+            or spec.get("enableServiceLinks") is not False
+            or spec.get("initContainers")
+            or spec.get("ephemeralContainers")
+            or len(spec.get("containers", [])) != 1
+        ):
+            raise ValueError(f"{name} requires its authored fixed Pod template")
+
+        container = spec["containers"][0]
+        staged = (
+            name == "game-session-service"
+            and annotations.get(ANNOTATION_PREFIX + "receiver-address-marker") == RECEIVER_MARKER
+        )
+        if staged and container.get("command") != RECEIVER_COMMAND:
+            raise ValueError("Game Session startup marker requires the authored entrypoint")
+        identity_env = RECEIVER_IDENTITY_ENV if staged else []
+        expected_source = [] if pin.environment_source is None else [{"secretRef": {"name": pin.environment_source}}]
+        if (
+            container.get("name") != name
+            or not valid_image_reference(pin.image)
+            or container.get("image") != pin.image
+            or container.get("envFrom", []) != expected_source
+            or container.get("env", []) != identity_env
+            or "restartPolicy" in container
+            or "restartPolicyRules" in container
+        ):
+            raise ValueError(f"{name} container differs from its pinned template")
+        _verify_literal_environment(name, pin)
+
+        template_spec = deepcopy(spec)
+        template_spec["restartPolicy"] = "Always"
+        template_container = template_spec["containers"][0]
+        template_container["restartPolicy"] = "Never"
+        template_container.pop("envFrom", None)
+        template_container["env"] = deepcopy([*identity_env, *pin.literal_env])
+        if staged:
+            stage_protected_pod_uid(template_spec)
+        template_metadata = deepcopy({"labels": labels, "annotations": annotations})
+        deployments[name] = {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": name, "namespace": namespace, **deepcopy(template_metadata)},
+            "spec": {
+                "replicas": 1,
+                "strategy": {"type": "Recreate"},
+                "selector": {"matchLabels": labels},
+                "template": {"metadata": template_metadata, "spec": template_spec},
+            },
+        }
+    return deployments
+
+
+def stage_protected_pod_uid(spec: dict) -> None:
+    """Add the kubelet-owned identity that the authenticated receiver reads."""
+    volume_name = "protected-pod-identity"
+    mount_path = "/var/run/secrets/firemud/pod-identity"
+    (container,) = spec["containers"]
+    volumes = spec.setdefault("volumes", [])
+    mounts = container.setdefault("volumeMounts", [])
+    if any(volume["name"] == volume_name for volume in volumes) or any(
+        mount["name"] == volume_name or mount["mountPath"] == mount_path for mount in mounts
+    ):
+        raise ValueError("Game Session protected Pod identity projection collides with a declared input")
+    volumes.append(
+        {
+            "name": volume_name,
+            "downwardAPI": {
+                "defaultMode": 0o444,
+                "items": [{"path": "uid", "fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.uid"}}],
+            },
+        }
+    )
+    mounts.append({"name": volume_name, "mountPath": mount_path, "readOnly": True})
+
+
+def _verify_literal_environment(name, pin):
+    env = pin.literal_env
+    if (
+        not isinstance(env, list)
+        or not all(
+            isinstance(entry, dict)
+            and entry.keys() == {"name", "value"}
+            and isinstance(entry["name"], str)
+            and _ENV_NAME.fullmatch(entry["name"])
+            and isinstance(entry["value"], str)
+            and "$(" not in entry["value"]
+            and "$$" not in entry["value"]
+            and "\x00" not in entry["value"]
+            for entry in env
+        )
+        or len({entry["name"] for entry in env}) != len(env)
+        or not any(entry["name"] == "FIREMUD_JWT_VERIFIER_CONFIG" and entry["value"] for entry in env)
+        or any(
+            entry["name"]
+            in {
+                "FIREMUD_KIND_POD_IP",
+                "FIREMUD_KIND_POD_UID",
+                "SPRING_APPLICATION_JSON",
+                "JAVA_TOOL_OPTIONS",
+                "JDK_JAVA_OPTIONS",
+                "FIREMUD_AUTH_JWT_SECRET",
+                "FIREMUD_AUTH_JWT_SECRET_PATH",
+            }
+            or "JWT_HMAC" in entry["name"]
+            or "JWT_SIGNING_KEY" in entry["name"]
+            for entry in env
+        )
+        or not _ENV_DIGEST.fullmatch(pin.literal_env_sha256)
+    ):
+        raise ValueError(f"{name} requires unambiguous pinned literal environment entries")
+    encoded = json.dumps(env, sort_keys=True, separators=(",", ":")).encode()
+    if sha256(encoded).hexdigest() != pin.literal_env_sha256:
+        raise ValueError(f"{name} literal environment differs from its independent pin")
