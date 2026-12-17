@@ -911,7 +911,7 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
                 patch.object(self.scope_module, "port_forward", return_value=nullcontext(Mock(port=6379))),
                 patch.object(coordination, "private_coordination_socket", return_value=nullcontext(Mock())),
             ):
-                for outcome in ("empty", "visible", "receiver-mismatch"):
+                for outcome in ("empty", "visible", "receiver-mismatch", "upstream-refusal"):
                     with self.subTest(outcome=outcome):
                         self._check_before_open_diagnostic(finish, smoke_world, outcome)
 
@@ -933,6 +933,15 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
             self.assertFalse((self.root / "first-open-terminal-receipt.json").exists())
             if outcome == "receiver-mismatch":
                 raise ValueError("Installed Smoke observed a different current Pod")
+            if outcome == "upstream-refusal":
+                smoke = importlib.import_module("smoke_common")
+                smoke.raise_for_explicit_failure(
+                    "ERROR UNAVAILABLE private-fixture-sentinel",
+                    ("ERROR ",),
+                    ["OK WORLDS"],
+                    True,
+                    None,
+                )
             return ["OK WORLDS"] if outcome == "empty" else ["OK WORLDS fixture/exact-world"]
 
         def hold(_repo, _root, *, after_terminal, **_scope):
@@ -945,6 +954,10 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
             events.append("authenticated-cleanup")
 
         def log(line, **_kwargs):
+            self.assertNotIn("private-fixture-sentinel", line)
+            if line.endswith(": TransientUpstreamSmokeFailure"):
+                self.assertEqual(line, "Unqualified before-first-OPEN diagnostic unavailable: TransientUpstreamSmokeFailure")
+                events.append("diagnostic-refusal")
             if line.startswith("Unqualified installed before-first-OPEN diagnostic: "):
                 self.assertTrue((self.root / "smoke-cleanup-receipt.json").exists())
                 self.assertIn('"world": "fixture/exact-world"', line)
@@ -965,6 +978,8 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
         expected = ["WORLDS", "OPEN", "held-clients", "authenticated-cleanup"]
         if outcome == "empty":
             expected.append("diagnostic-success")
+        if outcome == "upstream-refusal":
+            expected.insert(1, "diagnostic-refusal")
         self.assertEqual(events, expected)
 
     def test_cleanup_retry_reuses_durable_exact_intent_after_partial_failure(self):
