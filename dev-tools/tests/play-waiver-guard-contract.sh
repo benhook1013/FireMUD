@@ -236,6 +236,12 @@ const label = [{name: "canonical-play-transition"}];
   assert.deepEqual(r.failures, [], "out-of-scope smoke passes");
   r = await run({RUNTIME_SMOKE_REQUIRED: ""}, []);
   assert.equal(r.failures.length, 1, "unknown scope fails");
+  for (const phase of ["before-first-open", "login"]) {
+    r = await run({RUNTIME_SMOKE_OUTCOME: "success", RUNTIME_HELD_PLAY_PHASE: phase}, label);
+    assert.equal(r.failures.length, 1, `partial ${phase} phase cannot qualify full Smoke`);
+    assert.deepEqual(r.reads, [], "a partial phase does not consult waiver labels");
+  }
+
 
   r = await run(waiver, label);
   assert.deepEqual([r.failures, r.reads, r.warnings.length], [[], [42], 1], "labelled exact PLAY failure is waived");
@@ -248,8 +254,6 @@ const label = [{name: "canonical-play-transition"}];
     {...waiver, RUNTIME_CLEANUP_OUTCOME: "failure"},
     {...waiver, RUNTIME_SMOKE_OUTCOME: "cancelled"},
     {RUNTIME_SMOKE_OUTCOME: "success", RUNTIME_CLEANUP_OUTCOME: "skipped"},
-    {RUNTIME_SMOKE_OUTCOME: "success", RUNTIME_HELD_PLAY_PHASE: "before-first-open"},
-    {RUNTIME_SMOKE_OUTCOME: "success", RUNTIME_HELD_PLAY_PHASE: "login"},
   ]) {
     r = await run(env, label);
     assert.equal(r.failures.length, 1, `must fail: ${JSON.stringify(env)}`);

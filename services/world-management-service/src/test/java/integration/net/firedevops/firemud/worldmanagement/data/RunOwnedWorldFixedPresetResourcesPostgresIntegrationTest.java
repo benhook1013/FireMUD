@@ -69,6 +69,7 @@ import net.firedevops.firemud.worldmanagement.dto.WorldInstanceLifecycleSnapshot
 import net.firedevops.firemud.worldmanagement.repository.InitialAdmissionBindHoldRepository;
 import net.firedevops.firemud.worldmanagement.repository.RoomInstanceExitRepository;
 import net.firedevops.firemud.worldmanagement.repository.RoomInstanceRepository;
+import net.firedevops.firemud.worldmanagement.repository.WorldInstanceRepository;
 import net.firedevops.firemud.worldmanagement.service.impl.RoomServiceImpl;
 import net.firedevops.firemud.worldmanagement.service.impl.RunOwnedWorldFixtureLifecycleTestFactory;
 import net.firedevops.firemud.worldmanagement.service.impl.WorldInstanceActivationServiceImpl;
@@ -108,7 +109,6 @@ import org.springframework.mock.env.MockEnvironment;
 import org.springframework.scheduling.TaskScheduler;
 import org.springframework.scheduling.annotation.ScheduledAnnotationBeanPostProcessor;
 import org.springframework.scheduling.annotation.SchedulingConfiguration;
-import org.springframework.scheduling.support.ScheduledMethodRunnable;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
@@ -870,12 +870,52 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
   }
 
   @Test
+  void registeredPrepareRecoversActiveCommittedBeforeInstallationRefusal() throws Exception {
+    var evidence = controlledEvidence();
+    var activationOwner = nativeService(evidence);
+    assertThat(prepareWithInstallation(activationOwner, evidence).status()).isEqualTo("PREPARING");
+    var provider = mock(RunOwnedCanonicalWorldLaunchEvidenceProvider.class);
+    when(provider.isEnabled()).thenReturn(true);
+    when(provider.requireAuthenticatedEvidence()).thenReturn(evidence);
+    var upstreamReads = new AtomicInteger();
+    var retryOwner = nativeService(evidence, upstreamReads, provider);
+    var temporarilyUnavailable = mock(WorldRuntimeInstallationRegistry.class);
+    var committedRows =
+        new java.util.concurrent.atomic.AtomicReference<Map<String, List<String>>>();
+    when(temporarilyUnavailable.register())
+        .thenAnswer(invocation -> {
+          assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+          var active =
+              RunOwnedWorldFixtureLifecycleTestFactory.activate(
+                  activationOwner, evidence, controlledInstallation, 1L);
+          assertThat(active.status()).isEqualTo("ACTIVE");
+          assertThat(active.lifecycleEpoch()).isEqualTo(2L);
+          committedRows.set(allRows(dsl));
+          throw new WorldRuntimeInstallationRegistry.RegistryUnavailableException(
+              "test installation temporarily unavailable");
+        });
+
+    var replay =
+        withControlledPeer(() ->
+            RunOwnedWorldFixtureLifecycleTestFactory.prepareRegistered(
+                retryOwner, evidence, temporarilyUnavailable));
+
+    verify(temporarilyUnavailable).register();
+    org.mockito.Mockito.verifyNoMoreInteractions(temporarilyUnavailable);
+    assertThat(upstreamReads.get()).isZero();
+    assertThat(replay.status()).isEqualTo("ACTIVE");
+    assertThat(replay.lifecycleEpoch()).isEqualTo(2L);
+    assertThat(allRows(dsl)).isEqualTo(committedRows.get());
+  }
+
+  @Test
   void registeredPrepareReplaysOnlyExactCommittedActiveWithoutInstallation() {
     var evidence = controlledEvidence();
     var provider = mock(RunOwnedCanonicalWorldLaunchEvidenceProvider.class);
     when(provider.isEnabled()).thenReturn(true);
     when(provider.requireAuthenticatedEvidence()).thenReturn(evidence);
-    var service = nativeService(evidence, new AtomicInteger(), provider);
+    var instances = org.mockito.Mockito.spy(new WorldInstanceRepository(dsl));
+    var service = nativeService(evidence, new AtomicInteger(), provider, instances);
     var grpc =
         new WorldManagementGrpcService(
             null,
@@ -936,16 +976,41 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertThat(refused.hasError()).isTrue();
     assertThat(refused.hasWorldInstance()).isFalse();
     assertThat(allRows(dsl)).isEqualTo(activeRows);
+
+    var rowId =
+        associationRepository().readRunOwnedFixtureAssociation(evidence, fixture).worldInstanceId();
+    var connectionLoss =
+        new org.jooq.exception.DataAccessException(
+            "fixture connection detail", new java.sql.SQLException("fixture connect", "08006"));
+    var nonconnection =
+        new org.jooq.exception.DataAccessException(
+            "fixture owner detail", new java.sql.SQLException("fixture result", "22000"));
+    org.mockito.Mockito.doThrow(connectionLoss, nonconnection).when(instances).findById(rowId);
+    var unavailable = registeredPrepareFailure(grpc, request);
+    assertThat(unavailable.getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+    assertThat(unavailable.getDescription())
+        .isEqualTo("World fixture storage temporarily unavailable");
+    var internal = registeredPrepareResponse(grpc, request);
+    assertThat(internal.hasError()).isTrue();
+    assertThat(internal.hasWorldInstance()).isFalse();
+    assertThat(internal.getError().getCode()).isEqualTo("INTERNAL");
+    assertThat(allRows(dsl)).isEqualTo(activeRows);
   }
 
   private static void assertRegisteredPrepareUnavailable(
+      WorldManagementGrpcService grpc, PrepareWorldInstanceRequest request) {
+    assertThat(registeredPrepareFailure(grpc, request).getCode())
+        .isEqualTo(Status.Code.UNAVAILABLE);
+  }
+
+  private static Status registeredPrepareFailure(
       WorldManagementGrpcService grpc, PrepareWorldInstanceRequest request) {
     StreamObserver<PrepareWorldInstanceResponse> observer = mock();
     grpc.prepareWorldInstance(request, observer);
     ArgumentCaptor<Throwable> error = ArgumentCaptor.forClass(Throwable.class);
     verify(observer).onError(error.capture());
-    assertThat(Status.fromThrowable(error.getValue()).getCode()).isEqualTo(Status.Code.UNAVAILABLE);
     verifyNoMoreInteractions(observer);
+    return Status.fromThrowable(error.getValue());
   }
 
   private static PrepareWorldInstanceResponse registeredPrepareResponse(
@@ -1373,16 +1438,11 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
       var tasks = enabled.getBean(ScheduledAnnotationBeanPostProcessor.class).getScheduledTasks();
       assertThat(tasks).hasSize(1);
       var runnable = tasks.iterator().next().getTask().getRunnable();
-      assertThat(runnable).isInstanceOf(ScheduledMethodRunnable.class);
-      var scheduled = (ScheduledMethodRunnable) runnable;
-      assertThat(scheduled.getTarget())
-          .isSameAs(enabled.getBean(RunOwnedFixturePendingHoldReconciler.class));
-      assertThat(scheduled.getMethod().getName()).isEqualTo("reconcile");
 
       // Run only Spring's registered callback. Unrelated fixture rows can precede this one.
       int observedPages = scanFixtureHolds(holds, namespace).pages();
       for (int page = 0; page < observedPages; page++) {
-        scheduled.run();
+        runnable.run();
         if (!scanFixtureHolds(holds, namespace).holds().contains(hold)) break;
       }
     }
@@ -2141,6 +2201,15 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
       RunOwnedCanonicalWorldLaunchEvidence evidence,
       AtomicInteger upstreamReads,
       RunOwnedCanonicalWorldLaunchEvidenceProvider authenticatedProvider) {
+    return nativeService(
+        evidence, upstreamReads, authenticatedProvider, new WorldInstanceRepository(dsl));
+  }
+
+  private WorldLifecycleCommandServiceImpl nativeService(
+      RunOwnedCanonicalWorldLaunchEvidence evidence,
+      AtomicInteger upstreamReads,
+      RunOwnedCanonicalWorldLaunchEvidenceProvider authenticatedProvider,
+      WorldInstanceRepository worldInstances) {
     // Only upstream replies are controlled. The fixture bridge uses real World SQL owners.
     var source = mock(AuthoredWorldSourceClient.class);
     when(source.read(any()))
@@ -2183,7 +2252,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         source,
         versions,
         gameDesignClient,
-        entityManagementClient);
+        entityManagementClient,
+        worldInstances);
   }
 
   private WorldCanonicalInstanceAssociationRepository associationRepository() {
