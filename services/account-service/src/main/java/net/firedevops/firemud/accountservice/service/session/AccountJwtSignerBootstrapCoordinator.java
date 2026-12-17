@@ -450,6 +450,7 @@ public final class AccountJwtSignerBootstrapCoordinator {
                   trust,
                   expectedPromotion.generationOperationId(),
                   liveInventory)
+              .filter(ReadinessPromotionProof::receiverAuthenticated)
               .orElseThrow(() ->
                   new AccountJwtSignerDesiredStateRepository
                       .PromotionPrerequisitesIncompleteException(
@@ -491,6 +492,7 @@ public final class AccountJwtSignerBootstrapCoordinator {
                       trust,
                       expectedPromotion.generationOperationId(),
                       liveInventory)
+                  .filter(ReadinessPromotionProof::receiverAuthenticated)
                   .orElseThrow(() ->
                       new AccountJwtSignerDesiredStateRepository
                           .PromotionPrerequisitesIncompleteException(

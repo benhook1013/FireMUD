@@ -2,6 +2,7 @@ package net.firedevops.firemud.accountservice.service.session;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.mock;
@@ -176,7 +177,12 @@ class PreV1SelfAttestedReadinessDriverTest {
     verify(f.probes, times(2))
         .issueCurrentPlan(eq(f.binding), eq(f.trust), eq(f.operation), same(claim), any());
     verify(f.probes)
-        .recordPodAcceptance(eq(f.binding), eq(f.trust), same(firstIssued), same(firstPod), any());
+        .recordPodAcceptance(
+            eq(f.binding),
+            eq(f.trust),
+            same(firstIssued),
+            same(firstPod),
+            argThat(acceptance -> !acceptance.receiverAuthenticated()));
     verify(f.probes)
         .recordPodAcceptance(
             eq(f.binding), eq(f.trust), same(secondIssued), same(secondPod), any());

@@ -1,9 +1,6 @@
 package net.firedevops.firemud.accountservice.config;
 
 import java.time.Clock;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.accountservice.repository.AccountJwtJwksPublicationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountJwtReadinessProbeRepository;
 import net.firedevops.firemud.accountservice.repository.AccountJwtSignerDesiredStateRepository;
@@ -12,7 +9,6 @@ import net.firedevops.firemud.accountservice.service.session.AccountJwtJwksPrepu
 import net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessProbeService;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtSignerBootstrapCoordinator;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtValidatorInventorySource;
-import net.firedevops.firemud.accountservice.service.session.PreV1SelfAttestedReadinessDriver;
 import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -28,8 +24,8 @@ import org.springframework.transaction.support.TransactionTemplate;
  *
  * <p>Nothing in production composes the bootstrap coordinator, validator inventory or readiness
  * probe service yet. Under the pre-v1 gate waiver this wires them against the Compose stand-ins and
- * runs the self-attested readiness driver so the materializer stand-in can promote a signer. The
- * real orchestration and per-Pod verification are owed before v1.
+ * never schedules fixture-authored readiness. Installed qualification owns genuine per-Pod
+ * invocation and promotion proof.
  */
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnProperty(name = PreV1GateWaivers.PROPERTY, havingValue = "true")
@@ -85,38 +81,5 @@ public class PreV1JwtSignerLifecycleConfiguration {
         readiness,
         inventory,
         new TransactionTemplate(transactions));
-  }
-
-  @Bean
-  PreV1SelfAttestedReadinessDriver preV1SelfAttestedReadinessDriver(
-      PreV1GateWaivers waivers,
-      AccountJwtSignerMaterializerTrustBinding materializerTrust,
-      AccountJwtReadinessTrustBinding readinessTrust,
-      AccountJwtSignerDesiredStateRepository desiredState,
-      AccountJwtReadinessProbeRepository readiness,
-      AccountJwtReadinessProbeService probes,
-      @Qualifier("transactionManager") PlatformTransactionManager transactions) {
-    return new PreV1SelfAttestedReadinessDriver(
-        waivers,
-        materializerTrust,
-        readinessTrust,
-        desiredState,
-        readiness,
-        probes,
-        new TransactionTemplate(transactions),
-        Clock.systemUTC());
-  }
-
-  @Bean(destroyMethod = "shutdownNow")
-  ScheduledExecutorService preV1SelfAttestedReadinessSchedule(
-      PreV1SelfAttestedReadinessDriver driver) {
-    ScheduledExecutorService executor =
-        Executors.newSingleThreadScheduledExecutor(task -> {
-          Thread thread = new Thread(task, "pre-v1-self-attested-readiness");
-          thread.setDaemon(true);
-          return thread;
-        });
-    executor.scheduleWithFixedDelay(driver::driveOnce, 10, 5, TimeUnit.SECONDS);
-    return executor;
   }
 }
