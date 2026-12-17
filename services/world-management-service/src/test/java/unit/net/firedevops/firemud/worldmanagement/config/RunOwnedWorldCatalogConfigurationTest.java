@@ -5,16 +5,16 @@ import static org.mockito.Mockito.mock;
 
 import io.grpc.BindableService;
 import net.firedevops.firemud.common.config.CommonSecurityAutoConfiguration;
-import net.firedevops.firemud.common.security.AuthTokenInterceptor;
 import net.firedevops.firemud.common.runtimecatalog.RunOwnedRuntimeCatalogTransport;
+import net.firedevops.firemud.common.security.AuthTokenInterceptor;
 import net.firedevops.firemud.common.security.GrpcAuthProperties;
 import net.firedevops.firemud.common.security.JwtUtil;
 import net.firedevops.firemud.worldmanagement.v1.WorldRuntimeFamilyCatalogReadServiceGrpc;
 import org.jooq.DSLContext;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
-import org.springframework.grpc.server.GlobalServerInterceptor;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.grpc.server.GlobalServerInterceptor;
 import org.springframework.transaction.PlatformTransactionManager;
 
 class RunOwnedWorldCatalogConfigurationTest {

@@ -616,7 +616,8 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
       firstWorldAck[5] = 2L;
       var worldReceipt = db.fetchSingle(recordAck, firstWorldAck);
       assertThat(worldReceipt.get("evidence_digest", String.class)).isEqualTo(evidenceDigest);
-      assertThat(retainedRows(db, "world_runtime_termination_owner_ack")).hasSize(retained.size() + 1);
+      assertThat(retainedRows(db, "world_runtime_termination_owner_ack"))
+          .hasSize(retained.size() + 1);
     }
   }
 
