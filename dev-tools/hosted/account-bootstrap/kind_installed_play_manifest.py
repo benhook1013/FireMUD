@@ -302,18 +302,19 @@ def serve_installed_play_fixture(
     termination_result = None
 
     def complete(terminal):
-        nonlocal termination_result
         if coordination_requested:
             check_players(terminal)
         elif after_terminal is not None:
             after_terminal(terminal)
-        if termination_requested:
-            if terminal[2] != "committed":
-                raise ValueError("Fixture cleanup requires an independently committed first OPEN")
-            termination_result = terminate_installed_first_open(
-                read_first_open_sql, execute_owner_sql, custody.require_current,
-                operation_id=operation_id, digest=digest, termination_request_id=termination_request_id,
-            )
+
+    def terminate_after_receiver(terminal):
+        nonlocal termination_result
+        if terminal[2] != "committed":
+            raise ValueError("Fixture cleanup requires an independently committed first OPEN")
+        termination_result = terminate_installed_first_open(
+            read_first_open_sql, execute_owner_sql, custody.require_current,
+            operation_id=operation_id, digest=digest, termination_request_id=termination_request_id,
+        )
 
     first_open = serve_late_pinned_installation(
         socket_path, custody, artifact,
@@ -325,6 +326,7 @@ def serve_installed_play_fixture(
         total_seconds=180 if manifest.first_open_only else 120,
         idle_seconds=15 if manifest.first_open_only else 5,
         after_terminal=complete if coordination_requested or after_terminal is not None or termination_requested else None,
+        after_receiver=terminate_after_receiver if termination_requested else None,
     )
     return termination_result if termination_requested else first_open
 

@@ -45,10 +45,12 @@ def serve_bound_until_terminal(
 
 def serve_late_pinned_installation(
     path, custody, artifact, *, operation_id, digest, verify_installation, verify_terminal,
-    total_seconds=120, idle_seconds=5, after_terminal=None,
+    total_seconds=120, idle_seconds=5, after_terminal=None, after_receiver=None,
 ):
     """Release World only after the independent installer seals the bound listener."""
     _require_bounds(operation_id, digest, total_seconds, idle_seconds)
+    if after_receiver is not None and after_terminal is None:
+        raise ValueError("Post-receiver work requires a bounded post-OPEN continuation")
     pin = path.with_name("expected-digest")
     if os.path.lexists(pin):
         raise TerminalHoldUnavailable("World installation pin already exists")
@@ -99,6 +101,11 @@ def serve_late_pinned_installation(
             if hold.uncertain:
                 raise TerminalHoldUnavailable("World did not release an issued installation hold")
             custody.require_current()
+            # Finish the bounded receiver before independent owner work. Keep the
+            # exact listener and installation sealed; no new World scope is served.
+            if after_receiver is not None:
+                after_receiver(terminal)
+                custody.require_current()
         return terminal
 
 
