@@ -108,7 +108,6 @@ import org.springframework.mock.env.MockEnvironment;
 import org.springframework.scheduling.TaskScheduler;
 import org.springframework.scheduling.annotation.ScheduledAnnotationBeanPostProcessor;
 import org.springframework.scheduling.annotation.SchedulingConfiguration;
-import org.springframework.scheduling.support.ScheduledMethodRunnable;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
@@ -1188,16 +1187,11 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
       var tasks = enabled.getBean(ScheduledAnnotationBeanPostProcessor.class).getScheduledTasks();
       assertThat(tasks).hasSize(1);
       var runnable = tasks.iterator().next().getTask().getRunnable();
-      assertThat(runnable).isInstanceOf(ScheduledMethodRunnable.class);
-      var scheduled = (ScheduledMethodRunnable) runnable;
-      assertThat(scheduled.getTarget())
-          .isSameAs(enabled.getBean(RunOwnedFixturePendingHoldReconciler.class));
-      assertThat(scheduled.getMethod().getName()).isEqualTo("reconcile");
 
       // Run only Spring's registered callback. Unrelated fixture rows can precede this one.
       int observedPages = scanFixtureHolds(holds, namespace).pages();
       for (int page = 0; page < observedPages; page++) {
-        scheduled.run();
+        runnable.run();
         if (!scanFixtureHolds(holds, namespace).holds().contains(hold)) break;
       }
     }

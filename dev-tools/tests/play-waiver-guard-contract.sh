@@ -25,6 +25,7 @@ assert str(guard.get("continue-on-error", "false")).lower() == "false"
 assert guard["env"] == {
     "RUNTIME_SMOKE_REQUIRED": "${{ needs.image-meta.outputs.runtime_smoke_required }}",
     "RUNTIME_SMOKE_OUTCOME": "${{ steps.runtime-smoke.outcome }}",
+    "RUNTIME_HELD_PLAY_PHASE": "${{ steps.runtime-smoke.outputs.held_play_phase }}",
     "RUNTIME_CLEANUP_OUTCOME": "${{ steps.runtime-cleanup.outcome }}",
     "KNOWN_PLAY_EXCEPTION_OUTCOME": "${{ steps.canonical-play-transition.outcome }}",
     "PR_NUMBER": "${{ needs.image-meta.outputs.pr_number }}",
@@ -235,6 +236,12 @@ const label = [{name: "canonical-play-transition"}];
   assert.deepEqual(r.failures, [], "out-of-scope smoke passes");
   r = await run({RUNTIME_SMOKE_REQUIRED: ""}, []);
   assert.equal(r.failures.length, 1, "unknown scope fails");
+  for (const phase of ["before-first-open", "login"]) {
+    r = await run({RUNTIME_SMOKE_OUTCOME: "success", RUNTIME_HELD_PLAY_PHASE: phase}, label);
+    assert.equal(r.failures.length, 1, `partial ${phase} phase cannot qualify full Smoke`);
+    assert.deepEqual(r.reads, [], "a partial phase does not consult waiver labels");
+  }
+
 
   r = await run(waiver, label);
   assert.deepEqual([r.failures, r.reads, r.warnings.length], [[], [42], 1], "labelled exact PLAY failure is waived");
