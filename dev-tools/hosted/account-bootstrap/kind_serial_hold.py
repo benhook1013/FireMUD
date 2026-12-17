@@ -14,6 +14,13 @@ class TerminalHoldUnavailable(RuntimeError):
     """No exact independently verified terminal outcome was obtained."""
 
 
+def terminal_read_seconds(deadline, cap):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TerminalHoldUnavailable("native terminal read exceeded the fixture hold deadline")
+    return min(cap, remaining)
+
+
 def _interrupt(connection):
     try:
         connection.shutdown(socket.SHUT_RDWR)
@@ -33,7 +40,8 @@ def serve_until_terminal(path, hold, *, operation_id, digest, verify_terminal, t
 
 
 def serve_bound_until_terminal(
-    listener, hold, *, operation_id, digest, verify_terminal, total_seconds=120, idle_seconds=5
+    listener, hold, *, operation_id, digest, verify_terminal, total_seconds=120, idle_seconds=5,
+    terminal_deadline=False,
 ):
     """Serve the same private listener that the run owner verified before sealing.
 
@@ -41,12 +49,13 @@ def serve_bound_until_terminal(
     with the rest of the installed bindings before supplying the sealed hold.
     """
     _require_bounds(operation_id, digest, total_seconds, idle_seconds)
-    return _serve_serial(listener, hold, operation_id, digest, verify_terminal, total_seconds, idle_seconds)
+    return _serve_serial(listener, hold, operation_id, digest, verify_terminal, total_seconds, idle_seconds,
+                         terminal_deadline=terminal_deadline)
 
 
 def serve_late_pinned_installation(
     path, custody, artifact, *, operation_id, digest, verify_installation, verify_terminal,
-    total_seconds=120, idle_seconds=5, after_terminal=None,
+    total_seconds=120, idle_seconds=5, after_terminal=None, terminal_deadline=False,
 ):
     """Release World only after the independent installer seals the bound listener."""
     _require_bounds(operation_id, digest, total_seconds, idle_seconds)
@@ -79,7 +88,7 @@ def serve_late_pinned_installation(
         # Offering another protected World operation still requires current custody.
         terminal = serve_bound_until_terminal(
             listener, hold, operation_id=operation_id, digest=digest, verify_terminal=verify_terminal,
-            total_seconds=total_seconds, idle_seconds=idle_seconds,
+            total_seconds=total_seconds, idle_seconds=idle_seconds, terminal_deadline=terminal_deadline,
         )
         if after_terminal is not None:
             custody.require_current()
@@ -108,10 +117,10 @@ def _require_bounds(operation_id, digest, total, idle):
         raise ValueError("bounded hold and an exact operation identity are required")
 
 
-def _observe_terminal(verify_terminal, operation_id, digest, deadline):
+def _observe_terminal(verify_terminal, operation_id, digest, deadline, *, terminal_deadline=False):
     if time.monotonic() >= deadline:
         return None
-    terminal = verify_terminal()
+    terminal = verify_terminal(deadline) if terminal_deadline else verify_terminal()
     if time.monotonic() >= deadline or terminal is None:
         return None
     if not is_exact_terminal_evidence(terminal, operation_id, digest):
@@ -119,13 +128,13 @@ def _observe_terminal(verify_terminal, operation_id, digest, deadline):
     return terminal
 
 
-def _serve_serial(listener, hold, operation_id, digest, verify_terminal, total, idle):
+def _serve_serial(listener, hold, operation_id, digest, verify_terminal, total, idle, *, terminal_deadline=False):
     deadline = time.monotonic() + total
     # Join the sole receiver worker before its socket or custody goes out of scope.
     # Socket interruption bounds exchanges, not a verifier doing external I/O.
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="kind-hold-receiver") as executor:
         while time.monotonic() < deadline:
-            terminal = _observe_terminal(verify_terminal, operation_id, digest, deadline)
+            terminal = _observe_terminal(verify_terminal, operation_id, digest, deadline, terminal_deadline=terminal_deadline)
             if terminal is not None:
                 return terminal
             remaining = deadline - time.monotonic()
@@ -149,7 +158,7 @@ def _serve_serial(listener, hold, operation_id, digest, verify_terminal, total, 
                         remaining = deadline - time.monotonic()
                         if remaining <= 0 or wait((receiver,), timeout=min(0.025, remaining)).done:
                             break
-                        terminal = _observe_terminal(verify_terminal, operation_id, digest, deadline)
+                        terminal = _observe_terminal(verify_terminal, operation_id, digest, deadline, terminal_deadline=terminal_deadline)
                 finally:
                     try:
                         # Terminal evidence does not cancel an active scope.

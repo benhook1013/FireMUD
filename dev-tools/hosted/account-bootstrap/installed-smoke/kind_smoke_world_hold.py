@@ -24,6 +24,7 @@ from kind_first_open_lifecycle import first_open_owner_families
 from kind_installed_play_manifest import InstalledPlayManifest, serve_installed_play_fixture
 from kind_play_mutation_fence import FenceIdentity, denial_probe, render_fence, verify_fence
 from kind_receiver_lineage import VerifiedGameSessionPod
+from kind_serial_hold import terminal_read_seconds
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
 from kind_smoke_catalog_provenance import write_catalog_provenance
 from kind_smoke_catalog_publication import METADATA_FORMAT, PROBE, Publication, parse_probe, wait_for_publication
@@ -527,7 +528,9 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
         uid = int(run(kube + ["exec", "world-management-service", "--", "id", "-u"]).strip())
         return OwnerSocketWitness(node_uid, directory, socket_identity, os.getuid(), directory_mode, socket_mode, uid)
 
-    def pg(owner, statement, fields, *, restricted=False, read_only=True):
+    def pg(owner, statement, fields, *, restricted=False, read_only=True, deadline=None):
+        if deadline is not None and not read_only:
+            raise ValueError("terminal deadline applies only to native read-only SQL")
         schema = owner.replace("-", "_")
         role = "game_session_first_open" if restricted else schema
         password = (
@@ -556,8 +559,17 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
         ]
         bindings = [f"--set={key}={value}" for key, value in fields.items()]
         opening = "BEGIN READ ONLY;" if read_only else "BEGIN;"
-        payload = f"{password}\n{opening}\n{statement}\nCOMMIT;\n".encode()
-        return run(args + bindings, payload).decode().strip()
+        if deadline is None:
+            payload = f"{password}\n{opening}\n{statement}\nCOMMIT;\n".encode()
+            return run(args + bindings, payload).decode().strip()
+        timeout = terminal_read_seconds(deadline, 15)
+        # Bound the read on the PostgreSQL side as well as reaping local kubectl.
+        statement_ms = int(timeout * 1_000)
+        if statement_ms <= 0:
+            raise TimeoutError("native terminal SQL budget exhausted")
+        payload = (f"{password}\n{opening}\nSET LOCAL statement_timeout = {statement_ms};\n"
+                   f"{statement}\nCOMMIT;\n").encode()
+        return subprocess.check_output(args + bindings, input=payload, timeout=timeout).decode().strip()
 
     def fence_probe(policy):
         return read_fence_status(root, encoded(denial_probe(policy)))
@@ -801,6 +813,7 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
             operation_id=operation,
             verify_installation=verify_installation,
             read_first_open_sql=pg,
+            read_first_open_sql_until=lambda deadline, *args: pg(*args, deadline=deadline),
             read_game_session_runtime_sql=lambda *args: pg(*args, restricted=True),
             read_catalog_capture=lambda: catalog(actual_objects(), retained_backing=retained_catalog_backing),
             after_terminal=check_clients,
