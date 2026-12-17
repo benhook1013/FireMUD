@@ -181,6 +181,17 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
             build_receiver_deployments(
                 "dev", self.pods, self.inputs, catalog_capture_request_id=UUID(int=1),
             )
+        for selector in ("SPRING_PROFILES_ACTIVE", "SPRING_PROFILES_INCLUDE"):
+            with self.subTest(selector=selector):
+                prod = [*env, {"name": selector, "value": "local, prod"}]
+                self.inputs[name] = replace(pin, literal_env=prod, literal_env_sha256=pinned_digest(prod))
+                with self.assertRaisesRegex(ValueError, "refuses the prod Spring profile"):
+                    build_receiver_deployments("dev", self.pods, self.inputs, catalog_capture_request_id=request)
+        ordinary = [*pin.literal_env, {"name": "SPRING_PROFILES_ACTIVE", "value": "prod"}]
+        self.inputs[name] = replace(pin, literal_env=ordinary, literal_env_sha256=pinned_digest(ordinary))
+        result = build_receiver_deployments("dev", self.pods, self.inputs)
+        self.assertIn(ordinary[-1], result[name]["spec"]["template"]["spec"]["containers"][0]["env"])
+        self.inputs[name] = replace(pin, literal_env=env, literal_env_sha256=pinned_digest(env))
         self.pods["account-service"]["spec"]["volumes"].append(
             {"name": "foreign", "persistentVolumeClaim": {"claimName": CATALOG_OUTPUT_CLAIM}}
         )

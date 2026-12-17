@@ -19,7 +19,7 @@ from kind_account_api_projection import (
 )
 from kind_application_manifest import ANNOTATION_PREFIX, RECEIVER_MARKER, build_kind_manifest
 from kind_catalog_output_readback import CatalogOutputReadback, captured_catalog_bindings
-from kind_receiver_deployments import ReceiverDeploymentInput, build_receiver_deployments
+from kind_receiver_deployments import ReceiverDeploymentInput, build_receiver_deployments, selects_production_profile
 from kind_serial_hold import serve_late_pinned_installation
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
 from kind_shared_backing import declarations as shared_backing_declarations
@@ -210,6 +210,15 @@ def build_installed_play_manifest(
         raise ValueError("Game Session requires its authored, still-unpublished startup marker")
     if account_stage.trust_config_map == marker:
         raise ValueError("Account trust must not share the Game Session startup marker name")
+    if catalog_capture_request_id is not None:
+        source = receiver_inputs["game-session-service"].environment_source
+        for obj in baseline:
+            if obj["kind"] == "Secret" and obj["metadata"]["name"] == source:
+                env = obj.get("stringData", {}) | {
+                    key: b64decode(value, validate=True).decode("utf-8") for key, value in obj.get("data", {}).items()
+                }
+                if any(selects_production_profile(key, value) for key, value in env.items()):
+                    raise ValueError("Game Session catalog capture refuses the prod Spring profile")
     deployments = build_receiver_deployments(
         namespace, receiver_pods, receiver_inputs,
         catalog_capture_request_id=catalog_capture_request_id,

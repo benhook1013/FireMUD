@@ -225,6 +225,18 @@ class InstalledPlayManifestTest(unittest.TestCase):
             receiver_spec["containers"][0]["volumeMounts"],
         )
         self.assertTrue(_uses_catalog_output_claim(receiver_spec))
+        config = self.arguments["rendered"]["services"]["game-session-service"]["environment"]
+        source = next(
+            obj["stringData"] for obj in self.arguments["inputs"]["resources"]
+            if obj["kind"] == "Secret" and obj["metadata"]["name"] == previous.environment_source
+        )
+        config["SPRING_PROFILES_ACTIVE"] = source["SPRING_PROFILES_ACTIVE"] = "prod"
+        with self.assertRaisesRegex(ValueError, "refuses the prod Spring profile"):
+            build_installed_play_manifest(
+                **dict(self.arguments, retained_stages=retained, prebound_claims=claims, receiver_inputs=receivers),
+                catalog_capture_request_id=request, world_socket_owner_uid=10001,
+            )
+
         self.assertFalse(_uses_catalog_output_claim(world["spec"]))
 
     def test_catalog_claim_validation_includes_retained_data_pods(self):
