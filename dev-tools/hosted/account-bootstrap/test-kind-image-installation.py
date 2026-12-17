@@ -55,12 +55,15 @@ class KindImageInstallationTest(unittest.TestCase):
             patch("kind_image_installation._run", side_effect=[inspect, "", inspect, images]) as run,
         ):
             self.assertEqual(self.install(), self.image)
-        verify.assert_called_once_with(self.archive, "example.test/firemud/world:source", self.digest)
+        snapshot = verify.call_args.args[0]
+        verify.assert_called_once_with(snapshot, "example.test/firemud/world:source", self.digest)
+        self.assertNotEqual(snapshot, self.archive)
+        self.assertFalse(snapshot.exists())
         invocations = [call.args[0] for call in run.call_args_list]
         self.assertEqual(invocations[0], invocations[2])
         self.assertEqual(
             invocations[1],
-            (str(self.kind_binary), "load", "image-archive", str(self.archive),
+            (str(self.kind_binary), "load", "image-archive", str(snapshot),
              "--name", self.node.cluster_name, "--nodes", self.node.node_name),
         )
         self.assertIn(self.node.container_id, invocations[3])
@@ -120,20 +123,29 @@ class KindImageInstallationTest(unittest.TestCase):
                 self.install()
             self.assertEqual(run.call_count, 4)
 
-    def test_archive_replacement_during_import_prevents_positive_readback(self):
+    def test_native_import_only_receives_the_verified_private_copy(self):
+        received = []
+
         def command(args, _environment, _timeout):
             if args[0] == str(self.kind_binary):
-                self.archive.write_bytes(b"replacement")
+                received.append(Path(args[3]).read_bytes())
                 return ""
+            if args[-1] == "list":
+                return f"{self.image.image_reference} image {self.digest}\n"
             return json.dumps([self.claim])
 
+        def verify(snapshot, _reference, _digest):
+            self.assertEqual(snapshot.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(snapshot.read_bytes(), b"controlled archive object")
+            self.archive.write_bytes(b"new producer output")
+            return self.image
+
         with (
-            patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
-            patch("kind_image_installation._run", side_effect=command) as run,
-            self.assertRaisesRegex(ValueError, "archive changed during installation"),
+            patch("kind_image_installation.verify_local_oci_archive", side_effect=verify),
+            patch("kind_image_installation._run", side_effect=command),
         ):
-            self.install()
-        self.assertEqual(run.call_count, 2)
+            self.assertEqual(self.install(), self.image)
+        self.assertEqual(received, [b"controlled archive object"])
 
 
 if __name__ == "__main__":

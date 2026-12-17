@@ -3,12 +3,14 @@
 import json
 import os
 import re
+import stat
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 from kind_application_custody import FixtureInstallationCustody
-from kind_local_oci_archive import LocalOciImage, verify_local_oci_archive
+from kind_local_oci_archive import _CHUNK_SIZE, _MAX_ARCHIVE, LocalOciImage, _OpenedArchive, verify_local_oci_archive
 
 _DOCKER_TARGET = "unix:///var/run/docker.sock"
 _CLUSTER = re.compile(r"firemud-[a-z0-9](?:[a-z0-9-]{0,47}[a-z0-9])?")
@@ -57,17 +59,19 @@ def install_verified_oci_image(
     docker = ("docker", "--host", _DOCKER_TARGET)
 
     def load_and_readback():
-        archive_identity = _file_identity(archive)
-        image = verify_local_oci_archive(archive, source_reference, platform_manifest_digest)
-        _require_node(docker, environment, node)
-        _run(
-            (str(kind_binary), "load", "image-archive", str(archive),
-             "--name", node.cluster_name, "--nodes", node.node_name),
-            environment,
-            180,
-        )
-        if _file_identity(archive) != archive_identity:
-            raise ValueError("Fixture OCI archive changed during installation")
+        # Kind reopens its input by pathname. Only pass a snapshot owned
+        # by this invocation, never the producer's original pathname.
+        with tempfile.TemporaryDirectory(prefix="firemud-image-") as directory:
+            snapshot = Path(directory, "verified.oci.tar")
+            _snapshot_archive(archive, snapshot)
+            image = verify_local_oci_archive(snapshot, source_reference, platform_manifest_digest)
+            _require_node(docker, environment, node)
+            _run(
+                (str(kind_binary), "load", "image-archive", str(snapshot),
+                 "--name", node.cluster_name, "--nodes", node.node_name),
+                environment,
+                180,
+            )
         _require_node(docker, environment, node)
         images = (*docker, "exec", node.container_id, "ctr", "--namespace", "k8s.io", "images")
         rows = _run((*images, "list"), environment, 15)
@@ -95,9 +99,20 @@ def _image_digest(rows, reference, expected):
     return True
 
 
-def _file_identity(path):
-    value = path.lstat()
-    return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns
+def _snapshot_archive(archive, snapshot):
+    with os.fdopen(os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb", buffering=0) as incoming:
+        initial = os.fstat(incoming.fileno())
+        if not stat.S_ISREG(initial.st_mode) or not 0 < initial.st_size <= _MAX_ARCHIVE:
+            raise ValueError("expected a bounded regular OCI archive")
+        source = _OpenedArchive(incoming, initial.st_size)
+        with snapshot.open("xb") as destination:
+            for chunk in iter(lambda: source.read(_CHUNK_SIZE), b""):
+                destination.write(chunk)
+        final = os.fstat(incoming.fileno())
+        if (initial.st_size, initial.st_mtime_ns, initial.st_ctime_ns) != (
+            final.st_size, final.st_mtime_ns, final.st_ctime_ns
+        ):
+            raise ValueError("OCI archive changed during snapshot")
 
 
 def _require_node(docker, environment, node):
