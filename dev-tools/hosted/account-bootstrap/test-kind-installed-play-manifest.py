@@ -35,7 +35,7 @@ from kind_receiver_deployments import CATALOG_OUTPUT_PATH, ReceiverDeploymentInp
 from kind_receiver_lineage import VerifiedGameSessionPod
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
 from kind_shared_backing import declarations as shared_backing_declarations
-from kind_world_socket_backing import WORLD_SOCKET_DIR, WORLD_SOCKET_PATH, world_socket_backing
+from kind_world_socket_backing import CLAIM_NAME, WORLD_SOCKET_DIR, WORLD_SOCKET_PATH, world_socket_backing
 
 
 class InstalledPlayManifestTest(unittest.TestCase):
@@ -242,30 +242,26 @@ class InstalledPlayManifestTest(unittest.TestCase):
         self.assertFalse(_uses_catalog_output_claim(world["spec"]))
 
     def test_world_socket_claim_validation_includes_retained_data_pods(self):
-        retained_spec = next(
-            item["spec"] for item in yaml.safe_load_all(self.arguments["retained_stages"][1])
-            if item["kind"] == "Pod" and item["metadata"]["name"] == "postgres"
-        )
-        with (
-            patch("kind_installed_play_manifest._uses_world_socket_claim", side_effect=lambda spec: spec == retained_spec),
-            self.assertRaisesRegex(ValueError, "postgres.*exclusive World socket claim"),
-        ):
-            build_installed_play_manifest(**self.arguments)
+        with self.assertRaisesRegex(ValueError, "postgres.*exclusive World socket claim"):
+            build_installed_play_manifest(**self.retained_postgres_with_claim(CLAIM_NAME))
 
     def test_catalog_claim_validation_includes_retained_data_pods(self):
-        retained_pod = next(
-            item["spec"] for item in yaml.safe_load_all(self.arguments["retained_stages"][1])
+        with self.assertRaisesRegex(ValueError, "postgres.*exclusive Game Session catalog output claim"):
+            build_installed_play_manifest(**self.retained_postgres_with_claim(CATALOG_OUTPUT_CLAIM))
+
+    def retained_postgres_with_claim(self, claim_name):
+        stages = list(self.arguments["retained_stages"])
+        backing = list(yaml.safe_load_all(stages[1]))
+        postgres = next(
+            item["spec"] for item in backing
             if item["kind"] == "Pod" and item["metadata"]["name"] == "postgres"
         )
-
-        def observes_claim(spec):
-            return spec == retained_pod
-
-        with (
-            patch("kind_installed_play_manifest._uses_catalog_output_claim", side_effect=observes_claim),
-            self.assertRaisesRegex(ValueError, "postgres.*exclusive Game Session catalog output claim"),
-        ):
-            build_installed_play_manifest(**self.arguments)
+        postgres.setdefault("volumes", []).append({
+            "name": "ordinary-postgres-data-alias",
+            "persistentVolumeClaim": {"claimName": claim_name},
+        })
+        stages[1] = yaml.safe_dump_all(backing, explicit_start=True).encode()
+        return dict(self.arguments, retained_stages=tuple(stages))
 
     def test_declines_world_late_pin_without_opt_in_or_with_conflicting_environment(self):
         flag = "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED"
@@ -395,9 +391,7 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
             "familyId": "termination_ledger", "catalogSourceId": "other-exact-source", "replacementClass": "UNRESOLVED",
         }
         world_families.append(supplemental)
-        self.assertEqual(_verify_catalog_bindings(installation, request, capture), {(id(world_owner), "termination_ledger")})
-        supplemental["catalogSourceId"] = "captured"
-        with self.assertRaisesRegex(ValueError, "World S3 roster.*one exact"):
+        with self.assertRaisesRegex(ValueError, "runtime owners are unresolved"):
             _verify_catalog_bindings(installation, request, capture)
         world_families.pop()
         world_families[1]["replacementClass"] = "UNRESOLVED"
