@@ -146,6 +146,14 @@ class FixtureReceiverTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.verify(lambda *_: True)
             uid_mount["readOnly"] = True
+        required_items = [{"key": name, "path": name} for name in ("pod-uid", "pod-ip")]
+        for spec in (dep["spec"]["template"]["spec"], rs["spec"]["template"]["spec"], pod["spec"]):
+            marker = spec["volumes"][0]["configMap"]
+            for items in (required_items[:1], [required_items[0], {"key": "pod-ip", "path": "other-ip"}]):
+                marker["items"] = items
+                with self.assertRaises(ValueError):
+                    self.verify(lambda *_: True)
+            marker["items"] = deepcopy(required_items)
         lineage = self.verify(lambda *_: True)
         verified = lineage.staged_game_session["pod-2"]
         marker = receiver_address_marker("fixture", pod, "pod-2", "10.9.0.2", verified_receiver=verified)
