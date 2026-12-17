@@ -156,6 +156,7 @@ class SerialHoldTest(unittest.TestCase):
             def read_terminal():
                 with self.assertRaisesRegex(FixtureCustodyUnavailable, "fixture no longer current"):
                     custody.require_current()
+                self.assertEqual(path.with_name("expected-digest").read_bytes(), (digest + "\n").encode("ascii"))
                 return proof
 
             def serve():
