@@ -48,6 +48,11 @@ assert gate["env"] == {
 Path(sys.argv[2], "gate.sh").write_text(gate["run"])
 
 metadata = workflow["jobs"]["image-meta"]
+assert metadata["concurrency"] == {
+    "group": "runtime-smoke-admission-${{ github.event_name == 'pull_request' && format('pr-{0}-merge-{1}', github.event.pull_request.number, github.sha) || format('run-{0}', github.run_id) }}",
+    "cancel-in-progress": "false",
+    "queue": "max",
+}
 election, = (step for step in metadata["steps"] if step.get("id") == "smoke_admission")
 assert metadata["outputs"]["smoke_owner"] == "${{ steps.smoke_admission.outputs.owner }}"
 assert election["if"] == "${{ github.event_name == 'pull_request' && steps.meta.outputs.head_current == 'true' }}"
@@ -157,7 +162,16 @@ async function decide(options = {}) {
   assert.equal((await decide(second)).owner, "90");
   assert.equal((await decide({runs: [later, earlier, current, earliest],
     jobs: {...second.jobs, [earliest.id]: [attested(earliest, identity)]}})).owner, "91");
-  assert.equal((await decide({runs: [later, current], jobs: {[later.id]: [attested(later, identity)]}})).owner, undefined);
+  // A newer run can acquire the metadata queue first. The waiting run
+  // cannot own proof until it has a completed admission of its own.
+  const reversed = {runs: [later, current], jobs: {[later.id]: [attested(later, identity)]}};
+  assert.equal((await decide({...reversed, context: {...context, runId: later.id}})).owner, undefined);
+  assert.equal((await decide(reversed)).owner, "101");
+  for (const jobs of [[], [{...attested(earlier, identity), status: "queued"}],
+    [attested(earlier, "different")], [{...attested(earlier, identity), steps: []}]]) {
+    assert.equal((await decide({runs: [earlier, current, later],
+      jobs: {...reversed.jobs, [earlier.id]: jobs}})).owner, "101");
+  }
   assert.equal((await decide({...second, total: 101})).owner, undefined);
   assert.equal((await decide({...second, failLookup: true})).owner, undefined);
   assert.equal((await decide({...second, jobs: {[earlier.id]: [{...attested(earlier, identity), status: "in_progress"}]}})).owner, undefined);
