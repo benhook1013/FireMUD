@@ -97,6 +97,19 @@ def captured_catalog_bindings(captured):
     return _validate(captured.exact_bytes, captured.request_id, include_bindings=True)
 
 
+def _blocks_s3(owner, family):
+    # Automation's owner contract has no S3 disposition. Preserve its
+    # retained facts, but never infer replacement authority from their IDs.
+    if owner == "automation-scripting-service":
+        return True
+    state = family.get("stateClass")
+    disposition = family.get("freshDisposition")
+    return state in ("UNKNOWN", "UNRESOLVED") or (
+        isinstance(disposition, str)
+        and (disposition.startswith("BLOCKING_") or disposition.endswith("_BLOCKING"))
+    )
+
+
 def _catalog_family_ids(owner, catalog):
     families = catalog.get("families")
     if families is None or not isinstance(families, list):
@@ -104,11 +117,14 @@ def _catalog_family_ids(owner, catalog):
     seen = set()
     identifiers = set()
     non_payload = set()
+    blocking = set()
     for family in families:
         identifier = family.get("familyId") if isinstance(family, dict) else None
         if not isinstance(identifier, str) or not identifier or identifier in seen:
             raise ValueError(f"Invalid or duplicate runtime catalog family ID for {owner}")
         seen.add(identifier)
+        if _blocks_s3(owner, family):
+            blocking.add(identifier)
         # The authenticated owner catalog, not the installation's proposed
         # replacement labels, decides whether a captured source can qualify.
         if owner == "game-session-service" and (
@@ -127,7 +143,7 @@ def _catalog_family_ids(owner, catalog):
                 non_payload.add(identifier)
                 continue
         identifiers.add(identifier)
-    return identifiers, non_payload
+    return identifiers, non_payload, blocking
 
 
 def _validate(exact_bytes, request_id, *, include_bindings=False):
@@ -151,8 +167,8 @@ def _validate(exact_bytes, request_id, *, include_bindings=False):
             raise ValueError(f"Invalid original catalog evidence frame for {owner}")
         catalog = _verify_frame(owner, request_id, source, value)
         if include_bindings:
-            payload, non_payload = _catalog_family_ids(owner, catalog)
-            bindings[owner] = source["catalogEpoch"], source["catalogDigest"], payload, non_payload
+            payload, non_payload, blocking = _catalog_family_ids(owner, catalog)
+            bindings[owner] = source["catalogEpoch"], source["catalogDigest"], payload, non_payload, blocking
     return bindings
 
 

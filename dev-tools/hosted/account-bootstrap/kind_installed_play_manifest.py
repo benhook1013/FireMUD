@@ -322,7 +322,7 @@ def _verify_catalog_bindings(installation, request_id, captured):
     }
     if binding not in installation["inputBindings"]["configurations"]:
         raise ValueError("Installation must bind the exact catalog publication")
-    for workload, (epoch, digest, captured_family_ids, _non_payload_ids) in captured_catalog_bindings(captured).items():
+    for workload, (epoch, digest, captured_family_ids, _non_payload_ids, blocked_s3) in captured_catalog_bindings(captured).items():
         owners = [
             member for member in installation["members"]
             if member["workloadName"] == workload and member["containerName"] == workload
@@ -346,6 +346,11 @@ def _verify_catalog_bindings(installation, request_id, captured):
             raise ValueError(f"Installation {workload} family refers to an uncaptured catalog source")
         if any(family["replacementClass"] == "UNRESOLVED" for family in member["families"]):
             raise ValueError("Fixture installation runtime owners are unresolved")
+        if any(
+            family["replacementClass"] == "S3" and family["familyId"] in blocked_s3
+            for family in member["families"]
+        ):
+            raise ValueError(f"Installation {workload} S3 roster conflicts with its owner catalog")
         # Capture retains the complete World owner frame and digest; the
         # consumer's resolved artifact roster contains only the World S3 set.
         declared_ids = [family["familyId"] for family in member["families"]]

@@ -353,7 +353,10 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                         else f"{workload}-catalog/v1",
                     }],
                     "families": [
-                        {"familyId": identifier, "catalogSourceId": "captured", "replacementClass": "S3"}
+                        {
+                            "familyId": identifier, "catalogSourceId": "captured",
+                            "replacementClass": "S2" if workload == "automation-scripting-service" else "S3",
+                        }
                         for identifier in family_ids[workload]
                     ],
                 } for workload in tags

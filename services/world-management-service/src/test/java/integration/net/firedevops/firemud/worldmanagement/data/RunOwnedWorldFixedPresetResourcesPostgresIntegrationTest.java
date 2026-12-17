@@ -884,6 +884,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     var temporarilyUnavailable = mock(WorldRuntimeInstallationRegistry.class);
     var committedRows =
         new java.util.concurrent.atomic.AtomicReference<Map<String, List<String>>>();
+    var committedAllocation =
+        new java.util.concurrent.atomic.AtomicReference<WorldInstanceLifecycleSnapshotDto>();
     when(temporarilyUnavailable.register())
         .thenAnswer(invocation -> {
           assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
@@ -892,6 +894,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                   activationOwner, evidence, controlledInstallation, 1L);
           assertThat(active.status()).isEqualTo("ACTIVE");
           assertThat(active.lifecycleEpoch()).isEqualTo(2L);
+          committedAllocation.set(active);
           committedRows.set(allRows(dsl));
           throw new WorldRuntimeInstallationRegistry.RegistryUnavailableException(
               "test installation temporarily unavailable");
@@ -907,6 +910,11 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertThat(upstreamReads.get()).isZero();
     assertThat(replay.status()).isEqualTo("ACTIVE");
     assertThat(replay.lifecycleEpoch()).isEqualTo(2L);
+    var committed = committedAllocation.get();
+    assertThat(committed).isNotNull();
+    assertThat(replay.tenantId()).isEqualTo(committed.tenantId());
+    assertThat(replay.gameInstanceId()).isEqualTo(committed.gameInstanceId());
+    assertThat(replay.versionId()).isEqualTo(committed.versionId());
     assertThat(allRows(dsl)).isEqualTo(committedRows.get());
   }
 
@@ -963,6 +971,10 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
 
     var replay = registeredPrepareResponse(grpc, request);
     assertThat(replay.hasError()).isFalse();
+    assertThat(replay.getWorldInstance().getTenantId()).isEqualTo(request.getTenantId());
+    assertThat(replay.getWorldInstance().getGameInstanceId())
+        .isEqualTo(request.getGameInstanceId());
+    assertThat(replay.getWorldInstance().getVersionId()).isEqualTo(request.getVersionId());
     assertThat(replay.getWorldInstance().getStatus())
         .isEqualTo(WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_ACTIVE);
     assertThat(replay.getWorldInstance().getLifecycleEpoch())
@@ -1388,9 +1400,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
   private PreparedFixtureHold prepareActiveFixtureHold() throws Exception {
     var evidence = controlledEvidence();
     var service = nativeService(evidence);
-    prepareWithInstallation(service, evidence);
-    RunOwnedWorldFixtureLifecycleTestFactory.activate(
-        service, evidence, controlledInstallation, 1L);
+    assertThat(prepareWithInstallation(service, evidence).status()).isEqualTo("PREPARING");
     var association =
         associationRepository()
             .readRunOwnedFixtureAssociation(
@@ -1434,6 +1444,18 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     var holds =
         new WorldCanonicalInitialAdmissionHoldRepository(
             dsl, transactionManager, associationRepository(), lifecycleRepository);
+    var preparingRows = allRows(dsl);
+    assertThatThrownBy(() -> holds.acquire(holdRequest, lifecycleRequest))
+        .isInstanceOf(
+            WorldCanonicalInitialAdmissionHoldRepository.InvalidHoldEvidenceException.class)
+        .hasMessageContaining("requires the exact current ACTIVE lifecycle epoch");
+    assertThat(allRows(dsl)).isEqualTo(preparingRows);
+
+    assertThat(
+            RunOwnedWorldFixtureLifecycleTestFactory.activate(
+                    service, evidence, controlledInstallation, 1L)
+                .status())
+        .isEqualTo("ACTIVE");
     return new PreparedFixtureHold(
         association, lifecycleRepository, lifecycleRequest, holds, holdRequest);
   }

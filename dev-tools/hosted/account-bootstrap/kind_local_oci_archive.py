@@ -251,9 +251,12 @@ def verify_local_oci_archive(
     reference = _TAGGED_REFERENCE.fullmatch(source_reference)
     if reference is None:
         raise ValueError("an exact tagged source image reference is required")
-    registry, separator, _ = reference["repository"].partition("/")
+    registry, separator, repository_path = reference["repository"].partition("/")
     if not separator or (registry != "localhost" and "." not in registry and ":" not in registry):
         raise ValueError("a registry-qualified source image reference is required")
+    # Refuse Docker Hub aliases that CRI normalizes to another repository.
+    if registry == "index.docker.io" or (registry == "docker.io" and "/" not in repository_path):
+        raise ValueError("an exact canonical source image repository is required")
     if not _DIGEST.fullmatch(expected_platform_manifest_digest):
         raise ValueError("an exact source platform manifest digest is required")
 
