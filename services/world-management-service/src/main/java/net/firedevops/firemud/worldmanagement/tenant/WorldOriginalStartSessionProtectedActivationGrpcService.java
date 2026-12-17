@@ -83,7 +83,8 @@ public final class WorldOriginalStartSessionProtectedActivationGrpcService
     } catch (IllegalArgumentException invalid) {
       fail(observer, Status.INTERNAL, "World protected activation owner evidence is invalid");
       return;
-    } catch (TransientDataAccessException unavailable) {
+    } catch (TransientDataAccessException
+        | WorldRuntimeInstallationRegistry.RegistryUnavailableException unavailable) {
       fail(observer, Status.UNAVAILABLE, "World protected activation storage is unavailable");
       return;
     } catch (DataAccessException failure) {

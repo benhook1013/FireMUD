@@ -355,9 +355,7 @@ assert runtime_job["outputs"]["publishable"] == (
 assert run_smoke_step["id"] == "runtime-smoke"
 assert run_smoke_step["continue-on-error"] is True
 assert run_smoke_step["env"]["FIREMUD_SMOKE_ADMISSION_QUALIFICATION"] == "held"
-assert run_smoke_step["env"]["FIREMUD_SMOKE_HELD_PLAY_PHASE"] == (
-    "${{ github.event_name == 'pull_request' && 'before-first-open' || '' }}"
-)
+assert "FIREMUD_SMOKE_HELD_PLAY_PHASE" not in run_smoke_step["env"]
 smoke_gate = "${{ needs.image-meta.outputs.runtime_smoke_required == 'true' }}"
 assert setup_smoke_python_step["if"] == smoke_gate
 assert setup_smoke_python_step["uses"] == "./.github/actions/setup-python"
@@ -394,6 +392,7 @@ assert guard["if"] == "${{ always() }}"
 assert guard["env"] == {
     "RUNTIME_SMOKE_REQUIRED": "${{ needs.image-meta.outputs.runtime_smoke_required }}",
     "RUNTIME_SMOKE_OUTCOME": "${{ steps.runtime-smoke.outcome }}",
+    "RUNTIME_HELD_PLAY_PHASE": "${{ steps.runtime-smoke.outputs.held_play_phase }}",
     "RUNTIME_CLEANUP_OUTCOME": "${{ steps.runtime-cleanup.outcome }}",
     "KNOWN_PLAY_EXCEPTION_OUTCOME": "${{ steps.canonical-play-transition.outcome }}",
     "PR_NUMBER": "${{ needs.image-meta.outputs.pr_number }}",

@@ -38,6 +38,38 @@ class FixtureApplicationCustodyTest(unittest.TestCase):
         with self.assertRaises(FixtureCustodyUnavailable):
             custody.cleanup(lambda: ("operation", PIN, "committed"), lambda: calls.append("duplicate"))
 
+    def test_sealing_waits_for_all_nested_mutations_to_return(self):
+        custody = FixtureInstallationCustody("run", PIN)
+        writes = []
+
+        def verify():
+            self.assertEqual(writes, ["inner", "outer"])
+
+        def try_seal():
+            with self.assertRaisesRegex(FixtureCustodyUnavailable, "mutation is still active"):
+                custody.seal("operation", ARTIFACT, verify)
+            writes.append("inner")
+
+        def install():
+            custody.mutate_installation(try_seal)
+            with self.assertRaisesRegex(FixtureCustodyUnavailable, "mutation is still active"):
+                custody.seal("operation", ARTIFACT, verify)
+            writes.append("outer")
+
+        custody.mutate_installation(install)
+        custody.seal("operation", ARTIFACT, verify)
+        custody.require_current()
+
+    def test_exception_releases_mutation_tracking(self):
+        custody = FixtureInstallationCustody("run", PIN)
+
+        def fail():
+            raise RuntimeError("installation operation failed")
+
+        with self.assertRaisesRegex(RuntimeError, "operation failed"):
+            custody.mutate_installation(fail)
+        custody.seal("operation", ARTIFACT, lambda: None)
+
     def test_currentness_loss_quarantines_but_retains_exact_terminal_cleanup(self):
         custody = FixtureInstallationCustody("run", PIN)
         reads = iter([True, False])

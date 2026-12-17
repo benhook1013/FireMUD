@@ -20,6 +20,7 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceActiv
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceActivationService;
 import net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionProtectedActivationGrpcService;
 import net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionProtectedActivationService;
+import net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationRegistry;
 import net.firedevops.firemud.worldmanagement.v1.ActivateOriginalStartSessionProtectedRequest;
 import net.firedevops.firemud.worldmanagement.v1.ActivateOriginalStartSessionProtectedResponse;
 import org.jooq.exception.DataAccessException;
@@ -186,6 +187,11 @@ class WorldOriginalStartSessionProtectedActivationGrpcServiceTest {
                 "World protected activation is not admissible"),
             new FailureCase(
                 new TransientDataAccessResourceException("private transient storage detail"),
+                Status.Code.UNAVAILABLE,
+                "World protected activation storage is unavailable"),
+            new FailureCase(
+                new WorldRuntimeInstallationRegistry.RegistryUnavailableException(
+                    "private registry dependency detail"),
                 Status.Code.UNAVAILABLE,
                 "World protected activation storage is unavailable"),
             new FailureCase(

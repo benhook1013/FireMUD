@@ -1157,8 +1157,17 @@ jobs:
           ref: ${{ needs.image-meta.outputs.checkout_ref }}
           persist-credentials: false
 
+      - name: Configure Docker Hub mirror
+        # Historical exact checkouts may predate this action.
+        if: ${{ hashFiles('.github/actions/docker-hub-mirror/action.yml') != '' }}
+        uses: ./.github/actions/docker-hub-mirror
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
 
       - name: Login to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -1255,6 +1264,11 @@ jobs:
           ref: ${{ needs.image-meta.outputs.checkout_ref }}
           persist-credentials: false
 
+      - name: Configure Docker Hub mirror
+        # Historical exact checkouts may predate this action.
+        if: ${{ hashFiles('.github/actions/docker-hub-mirror/action.yml') != '' }}
+        uses: ./.github/actions/docker-hub-mirror
+
       - name: ⚙️ Set Up Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
@@ -1279,6 +1293,10 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
 
       - name: Login to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -1351,6 +1369,11 @@ jobs:
         with:
           ref: ${{ needs.image-meta.outputs.checkout_ref }}
           persist-credentials: false
+
+      - name: Configure Docker Hub mirror
+        # Historical exact checkouts may predate this action.
+        if: ${{ hashFiles('.github/actions/docker-hub-mirror/action.yml') != '' }}
+        uses: ./.github/actions/docker-hub-mirror
 
       - name: Load workflow tool versions
         id: workflow-tool-versions
@@ -1492,6 +1515,11 @@ jobs:
         with:
           ref: ${{ needs.image-meta.outputs.checkout_ref }}
           persist-credentials: false
+
+      - name: Configure Docker Hub mirror
+        # Historical exact checkouts may predate this action.
+        if: ${{ hashFiles('.github/actions/docker-hub-mirror/action.yml') != '' }}
+        uses: ./.github/actions/docker-hub-mirror
 
       - name: Set up Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -1678,6 +1706,11 @@ jobs:
           ref: ${{ needs.image-meta.outputs.checkout_ref }}
           persist-credentials: false
 
+      - name: Configure Docker Hub mirror
+        # Historical exact checkouts may predate this action.
+        if: ${{ hashFiles('.github/actions/docker-hub-mirror/action.yml') != '' }}
+        uses: ./.github/actions/docker-hub-mirror
+
       - name: Load workflow tool versions
         id: workflow-tool-versions
         uses: ./.github/actions/load-workflow-tool-versions
@@ -1768,7 +1801,6 @@ jobs:
         env:
           # Keep the existing held edge and direct backend proof.
           FIREMUD_SMOKE_ADMISSION_QUALIFICATION: held
-          FIREMUD_SMOKE_HELD_PLAY_PHASE: ${{ github.event_name == 'pull_request' && 'before-first-open' || '' }}
           SMOKE_MINIO_SERVER_IMAGE_ID: >-
             ${{ steps.minio-source.outputs.server_image_id }}
           SMOKE_MINIO_CLIENT_IMAGE_ID: >-
@@ -1947,6 +1979,7 @@ jobs:
         env:
           RUNTIME_SMOKE_REQUIRED: ${{ needs.image-meta.outputs.runtime_smoke_required }}
           RUNTIME_SMOKE_OUTCOME: ${{ steps.runtime-smoke.outcome }}
+          RUNTIME_HELD_PLAY_PHASE: ${{ steps.runtime-smoke.outputs.held_play_phase }}
           RUNTIME_CLEANUP_OUTCOME: ${{ steps.runtime-cleanup.outcome }}
           KNOWN_PLAY_EXCEPTION_OUTCOME: ${{ steps.canonical-play-transition.outcome }}
           PR_NUMBER: ${{ needs.image-meta.outputs.pr_number }}
@@ -1961,6 +1994,10 @@ jobs:
             if (required === "false") return;
             if (env.RUNTIME_CLEANUP_OUTCOME !== "success") {
               core.setFailed("Required runtime smoke needs successful authenticated cleanup.");
+              return;
+            }
+            if (env.RUNTIME_HELD_PLAY_PHASE) {
+              core.setFailed("A staged held PLAY milestone does not qualify the required runtime Smoke Gate.");
               return;
             }
             if (env.RUNTIME_SMOKE_OUTCOME === "success") return;
@@ -2010,6 +2047,11 @@ jobs:
           ref: ${{ needs.image-meta.outputs.checkout_ref }}
           persist-credentials: false
 
+      - name: Configure Docker Hub mirror
+        # Historical exact checkouts may predate this action.
+        if: ${{ hashFiles('.github/actions/docker-hub-mirror/action.yml') != '' }}
+        uses: ./.github/actions/docker-hub-mirror
+
       - name: Set up Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
@@ -2026,6 +2068,10 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
 
       - name: Build exact local runtime base image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
