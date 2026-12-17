@@ -1338,8 +1338,31 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
     try (Fixture f = fixture("1066.1")) {
       f.populatePredecessor();
       migration(f.source, f.schema, f.history, "1066.2").migrate();
+      String retainedInstances = f.rows(List.of("game_instances")).get("game_instances");
+
+      migration(f.source, f.schema, f.history, "1067").migrate();
+
+      assertThat(
+              f.dsl
+                  .fetchSingle(
+                      """
+                      SELECT jsonb_agg(retained ORDER BY retained::text)::text
+                      FROM (
+                          SELECT to_jsonb(instance)-'stop_request_id'-'stop_expected_active_epoch' AS retained
+                          FROM game_instances instance
+                      ) retained_rows
+                      """)
+                  .get(0, String.class))
+          .isEqualTo(retainedInstances);
+      assertThat(
+              f.dsl.fetchCount(
+                  f.dsl
+                      .selectFrom("game_instances")
+                      .where(
+                          "stop_request_id IS NOT NULL OR stop_expected_active_epoch IS NOT NULL")))
+          .isZero();
       var original = f.owner().capture(request());
-      assertThat(original.catalog().catalogEpoch()).isEqualTo(14);
+      assertThat(original.catalog().catalogEpoch()).isEqualTo(15);
       var before = f.rows(f.tables());
       before.remove(f.history);
       before.remove(CLASSIFICATIONS);
@@ -1350,13 +1373,13 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       String priorEpochs =
           "SELECT to_jsonb(e)::text||':'||xmin::text FROM "
               + EPOCHS
-              + " e WHERE catalog_epoch<=14 ORDER BY catalog_epoch";
+              + " e WHERE catalog_epoch<=15 ORDER BY catalog_epoch";
       var epochs = f.dsl.fetch(priorEpochs).getValues(0, String.class);
 
       migration(f.source, f.schema, f.history, "1070").migrate();
 
       assertThat(f.rows(before.keySet())).isEqualTo(before);
-      assertThat(f.historyRows(false)).hasSize(history.size() + 2);
+      assertThat(f.historyRows(false)).hasSize(history.size() + 1);
       assertThat(f.historyRows(false).subList(0, history.size())).isEqualTo(history);
       assertThat(f.classificationRows())
           .containsAllEntriesOf(classifications)
