@@ -77,10 +77,10 @@ class EntityHolderClosureTest {
             new Row(container, TENANT, ground, item, UNRESOLVED),
             new Row(new Key(STACK, 14), TENANT, new Inside(container), null, UNRESOLVED));
     assertThat(EntityHolderClosure.classify(SOURCE, rows))
-        .allSatisfy(member -> {
-          assertThat(member.root()).isEqualTo(ground);
-          assertThat(member.applicability()).isEqualTo(S3_SOURCE_INSTANCE);
-        });
+        .containsExactlyInAnyOrder(
+            new EntityHolderClosure.Member(item, ground, S3_SOURCE_INSTANCE),
+            new EntityHolderClosure.Member(container, ground, S3_SOURCE_INSTANCE),
+            new EntityHolderClosure.Member(new Key(STACK, 14), ground, S3_SOURCE_INSTANCE));
   }
 
   @Test
