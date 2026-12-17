@@ -82,5 +82,4 @@ public class PreV1JwtSignerLifecycleConfiguration {
         inventory,
         new TransactionTemplate(transactions));
   }
-
 }

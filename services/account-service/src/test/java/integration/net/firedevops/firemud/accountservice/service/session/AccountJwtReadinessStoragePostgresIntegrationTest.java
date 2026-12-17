@@ -233,14 +233,19 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
             () -> owner.readiness().readCurrentInventoryObservationContext(BINDING, owner.trust()));
     Instant plannedAt =
         Instant.ofEpochSecond(
-            databaseNow(context) - AccountJwtReadinessProbeRepository.MAX_VALIDATOR_CACHE_AGE_SECONDS);
+            databaseNow(context)
+                - AccountJwtReadinessProbeRepository.MAX_VALIDATOR_CACHE_AGE_SECONDS);
     InventorySnapshot planningInventory = completeInventorySnapshot(plannedAt, observationContext);
     ReadinessProbePlan plan =
         inTransaction(
             context,
-            () -> owner.readiness().planCurrent(BINDING, owner.trust(), plannedAt, planningInventory));
+            () ->
+                owner
+                    .readiness()
+                    .planCurrent(BINDING, owner.trust(), plannedAt, planningInventory));
     InventorySnapshot freshInventory =
-        completeInventorySnapshot(Instant.ofEpochSecond(databaseClockNow(context)), observationContext);
+        completeInventorySnapshot(
+            Instant.ofEpochSecond(databaseClockNow(context)), observationContext);
     Path privateMount = Files.createDirectory(tempDirectory.resolve("mixed-private"));
     Path publicMount = Files.createDirectory(tempDirectory.resolve("mixed-public"));
     Files.writeString(
@@ -258,12 +263,22 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
             owner.result().publicKeyFingerprint());
     assertThat(
             completeRemainingProbes(
-                context, owner, plan, freshInventory, privateMount, publicMount, expectedIdentity, true))
+                context,
+                owner,
+                plan,
+                freshInventory,
+                privateMount,
+                publicMount,
+                expectedIdentity,
+                true))
         .isEqualTo(12L);
     ReadinessProbePlan retained =
         inTransaction(
             context,
-            () -> owner.readiness().readCurrentPlan(BINDING, owner.trust(), owner.result().operationId()));
+            () ->
+                owner
+                    .readiness()
+                    .readCurrentPlan(BINDING, owner.trust(), owner.result().operationId()));
     assertThat(retained.entries())
         .allSatisfy(entry -> {
           assertThat(entry.state()).isEqualTo(ProbeState.VERIFIED);
@@ -273,8 +288,10 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
             inTransaction(
                 context,
                 () ->
-                    owner.readiness().readCurrentPromotionPrerequisites(
-                        BINDING, owner.trust(), owner.result().operationId(), freshInventory)))
+                    owner
+                        .readiness()
+                        .readCurrentPromotionPrerequisites(
+                            BINDING, owner.trust(), owner.result().operationId(), freshInventory)))
         .isEmpty();
     assertThat(count(context, "account_jwt_readiness_pod_receipts")).isEqualTo(12L);
     assertThat(count(context, "account_jwt_signer_promotion_operations")).isZero();

@@ -1846,8 +1846,9 @@ public class AccountJwtReadinessProbeRepository {
         throw new QuarantinedStateException(
             "V2 readiness entry closure differs from retained per-Pod receipts");
       }
-      allAuthenticated &= podReceipts.stream()
-          .allMatch(AccountJwtReadinessProbeRepository::authenticatedPodReceipt);
+      allAuthenticated &=
+          podReceipts.stream()
+              .allMatch(AccountJwtReadinessProbeRepository::authenticatedPodReceipt);
       totalReceipts = Math.addExact(totalReceipts, podReceipts.size());
       if (totalReceipts > MAX_POD_RECEIPTS_PER_OPERATION) {
         throw new QuarantinedStateException("Readiness Pod receipt closure exceeds its bound");
@@ -1862,8 +1863,8 @@ public class AccountJwtReadinessProbeRepository {
   }
 
   /**
-   * Last reversible dispatch check, against every immutable expected Pod in the exact plan.
-   * A left join retains missing targets as refusals instead of dropping them from the count.
+   * Last reversible dispatch check, against every immutable expected Pod in the exact plan. A left
+   * join retains missing targets as refusals instead of dropping them from the count.
    */
   static boolean hasAuthenticatedPodReceiptsForDispatch(
       DSLContext dsl, UUID operationId, String planDigest) {

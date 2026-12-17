@@ -1268,7 +1268,8 @@ class AccountJwtSignerDesiredStateRepositoryTest {
       UUID podUid = UUID.fromString("77777777-7777-4777-8777-777777777777");
       UUID jti = UUID.fromString("88888888-8888-4888-8888-888888888888");
       String targetKid = (String) preparedPromotionValues.get("target_kid");
-      long targetGeneration = ((Number) preparedPromotionValues.get("target_generation")).longValue();
+      long targetGeneration =
+          ((Number) preparedPromotionValues.get("target_generation")).longValue();
       String tokenDigest = "1".repeat(64);
       String image = "example.invalid/validator@sha256:" + "2".repeat(64);
       String verifierDigest = "3".repeat(64);
@@ -1278,7 +1279,8 @@ class AccountJwtSignerDesiredStateRepositoryTest {
       // Model the persisted receiver-authenticated row; no service call or real token.
       Map<String, Object> preimage =
           Map.ofEntries(
-              Map.entry("domain", "account-jwt-readiness-per-pod-receipt/receiver-authenticated-v2"),
+              Map.entry(
+                  "domain", "account-jwt-readiness-per-pod-receipt/receiver-authenticated-v2"),
               Map.entry("rotationOperationId", generationOperationId.toString()),
               Map.entry("planDigest", planDigest),
               Map.entry("validatorId", "account-service"),
@@ -1332,7 +1334,6 @@ class AccountJwtSignerDesiredStateRepositoryTest {
               Map.entry("observed_at_epoch_seconds", 140L),
               Map.entry("receipt_sha256", receiptDigest)));
     }
-
 
     private GenerationRequest ensureRequest() {
       return repository.ensureCurrentGenerationRequest(BINDING, TRUST);
