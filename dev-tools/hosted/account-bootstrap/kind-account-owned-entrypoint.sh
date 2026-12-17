@@ -80,7 +80,7 @@ protected=/var/run/secrets/firemud/account-jwt-api-token
 install -d -o root -g firemud -m 0750 "$protected"
 
 refresh_bearer() {
-  local generation current file staging temporary
+  local generation current file staging temporary published
   generation=$(readlink "$projected/..data") || return 1
   [[ "$generation" =~ ^\.\.[a-zA-Z0-9._-]+$ ]] || return 1
   current=$(readlink "$protected/token") || current=
@@ -88,21 +88,27 @@ refresh_bearer() {
   file="$projected/$generation/token"
   [[ -f "$file" && ! -L "$file" && -s "$file" ]] || return 1
   [[ "$(stat -c '%u' "$file")" == 0 ]] || return 1
-  install -d -o root -g firemud -m 0750 "$protected/$generation" || return 1
-  if ! install -o root -g firemud -m 0440 "$file" "$protected/$generation/token" ||
-      [[ "$(readlink "$projected/..data")" != "$generation" ]]; then
-    rm -f -- "$protected/$generation/token"
-    rmdir -- "$protected/$generation"
-    return 1
-  fi
-  # Stage on the same filesystem in a directory owned by this refresh.
-  # Do not reuse a path an interrupted or failed refresh may have left behind.
+  # Reserve same-filesystem staging before copying any bearer bytes.
   staging=$(mktemp -d -- "$protected/.token-publish.XXXXXXXX") || return 1
   temporary="$staging/token"
-  if ! ln -s -- "$generation/token" "$temporary" ||
+  if ! install -d -o root -g firemud -m 0750 "$protected/$generation"; then
+    rmdir -- "$staging"
+    return 1
+  fi
+  if ! install -o root -g firemud -m 0440 "$file" "$protected/$generation/token" ||
+      [[ "$(readlink "$projected/..data")" != "$generation" ]] ||
+      ! ln -s -- "$generation/token" "$temporary" ||
       ! mv -Tf -- "$temporary" "$protected/token"; then
     rm -f -- "$temporary"
     rmdir -- "$staging"
+    # Never remove a published target, or guess when the current link is unreadable.
+    if published=$(readlink "$protected/token"); then
+      [[ "$published" != "$generation/token" ]] || return 1
+    elif [[ -e "$protected/token" || -L "$protected/token" ]]; then
+      return 1
+    fi
+    rm -f -- "$protected/$generation/token"
+    rmdir -- "$protected/$generation"
     return 1
   fi
   rmdir -- "$staging"
