@@ -36,6 +36,7 @@ class FixtureReceiverTest(unittest.TestCase):
             spec = {
                 "restartPolicy": "Always",
                 "automountServiceAccountToken": False,
+                "enableServiceLinks": False,
                 "containers": [{"name": name, "image": image, "env": env, "restartPolicy": "Never"}],
             }
             dep = object_("Deployment", "apps/v1", name, duid, "fixture")
@@ -115,6 +116,20 @@ class FixtureReceiverTest(unittest.TestCase):
                         self.verify(lambda *_: True)
                 finally:
                     spec["automountServiceAccountToken"] = token_opt_out
+        self.verify(lambda *_: True)
+
+    def test_explicit_service_link_opt_out_is_required_at_each_level(self):
+        for workload, (dep, rs, (pod,)) in self.observed.items():
+            specs = (dep["spec"]["template"]["spec"], rs["spec"]["template"]["spec"], pod["spec"])
+            for level, spec in enumerate(specs):
+                with self.subTest(workload=workload, level=level):
+                    del spec["enableServiceLinks"]
+                    with self.assertRaises(ValueError):
+                        self.verify(lambda *_: True)
+                    spec["enableServiceLinks"] = True
+                    with self.assertRaises(ValueError):
+                        self.verify(lambda *_: True)
+                    spec["enableServiceLinks"] = False
         self.verify(lambda *_: True)
 
     def test_kubernetes_omitted_empty_literal_matches_canonical_digest(self):
