@@ -322,7 +322,8 @@ public final class WorldAuthoredSourceIntakeGrpcService
           Status.INVALID_ARGUMENT
               .withDescription("Canonical World intake binding is required")
               .asRuntimeException());
-    } else if (hasUnavailableSqlState(exception)) {
+    } else if (WorldPreparationStorageFailureStatus.isLockUnavailable(exception)
+        || hasUnavailableSqlState(exception)) {
       responseObserver.onError(
           Status.UNAVAILABLE
               .withDescription("World intake is temporarily unavailable")
@@ -356,10 +357,7 @@ public final class WorldAuthoredSourceIntakeGrpcService
     for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
       if (cause instanceof SQLException exception) {
         String sqlState = exception.getSQLState();
-        if (sqlState != null
-            && (sqlState.startsWith("08")
-                || "55P03".equals(sqlState)
-                || "40P01".equals(sqlState))) {
+        if (sqlState != null && (sqlState.startsWith("08") || "40P01".equals(sqlState))) {
           return true;
         }
       }
