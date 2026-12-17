@@ -242,6 +242,14 @@ def selects_production_profile(key, value):
     )
 
 
+def has_signer_reader_gid(env):
+    """Use the launcher's exact numeric syntax; live backing still owns the GID."""
+    return any(
+        entry["name"] == "FIREMUD_PRE_V1_SIGNER_READER_GID" and re.fullmatch(r"[1-9][0-9]{0,8}", entry["value"])
+        for entry in env
+    )
+
+
 def _verify_literal_environment(name, pin, capture=None):
     env = pin.literal_env
     if (
@@ -276,6 +284,8 @@ def _verify_literal_environment(name, pin, capture=None):
         or not _ENV_DIGEST.fullmatch(pin.literal_env_sha256)
     ):
         raise ValueError(f"{name} requires unambiguous pinned literal environment entries")
+    if name == "account-service" and not has_signer_reader_gid(env):
+        raise ValueError("Account requires a pinned signer reader GID")
     if capture is not None and any(selects_production_profile(entry["name"], entry["value"]) for entry in env):
         raise ValueError("Game Session catalog capture refuses the prod Spring profile")
     encoded = json.dumps(env, sort_keys=True, separators=(",", ":")).encode()

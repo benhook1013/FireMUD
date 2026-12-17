@@ -80,12 +80,13 @@ class InstalledPlayManifestTest(unittest.TestCase):
             )
             for index, claim in enumerate((*storage, world_claim))
         }
-        literal_env = [{"name": "FIREMUD_JWT_VERIFIER_CONFIG", "value": "/app/fixture.json"}]
-        digest = sha256(json.dumps(literal_env, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        receivers = {
-            name: ReceiverDeploymentInput(profile["IMAGE"], inputs["environment"][name], literal_env, digest)
-            for name in ("account-service", "game-session-service")
-        }
+        receivers = {}
+        for name in ("account-service", "game-session-service"):
+            literal_env = [{"name": "FIREMUD_JWT_VERIFIER_CONFIG", "value": "/app/fixture.json"}]
+            if name == "account-service":
+                literal_env.append({"name": "FIREMUD_PRE_V1_SIGNER_READER_GID", "value": "27001"})
+            digest = sha256(json.dumps(literal_env, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            receivers[name] = ReceiverDeploymentInput(profile["IMAGE"], inputs["environment"][name], literal_env, digest)
         world_environment = next(
             obj["stringData"] for obj in inputs["resources"]
             if obj["kind"] == "Secret" and obj["metadata"]["name"] == inputs["environment"]["world-management-service"]
@@ -238,6 +239,17 @@ class InstalledPlayManifestTest(unittest.TestCase):
             )
 
         self.assertFalse(_uses_catalog_output_claim(world["spec"]))
+
+    def test_world_socket_claim_validation_includes_retained_data_pods(self):
+        retained_spec = next(
+            item["spec"] for item in yaml.safe_load_all(self.arguments["retained_stages"][1])
+            if item["kind"] == "Pod" and item["metadata"]["name"] == "postgres"
+        )
+        with (
+            patch("kind_installed_play_manifest._uses_world_socket_claim", side_effect=lambda spec: spec == retained_spec),
+            self.assertRaisesRegex(ValueError, "postgres.*exclusive World socket claim"),
+        ):
+            build_installed_play_manifest(**self.arguments)
 
     def test_catalog_claim_validation_includes_retained_data_pods(self):
         retained_pod = next(

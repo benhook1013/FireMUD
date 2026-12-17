@@ -192,6 +192,8 @@ def build_installed_play_manifest(
         old = retained["Pod", name]["spec"]
         if _uses_catalog_output_claim(old):
             raise ValueError(f"{name} must not reference the exclusive Game Session catalog output claim")
+        if _uses_world_socket_claim(old):
+            raise ValueError(f"{name} must not reference the exclusive World socket claim")
         expected = pods.pop(name)["spec"]["containers"][0]
         if (
             old["restartPolicy"] != "Never"
@@ -269,6 +271,8 @@ def build_installed_play_manifest(
         )
         if _uses_catalog_output_claim(spec) != expects_catalog_output:
             raise ValueError("Only the staged Game Session Deployment may reference the catalog output claim")
+        if _uses_world_socket_claim(spec) != ((workload["kind"], workload["metadata"]["name"]) == ("Pod", WORLD_NAME)):
+            raise ValueError("Only the exact World Pod may reference the World socket claim")
         used.update(_inputs_for(spec))
     if ("PersistentVolumeClaim", CLAIM_NAME) not in used or any(
         kind == "PersistentVolumeClaim" and name not in prebound_claims for kind, name in used
@@ -524,6 +528,13 @@ def _stage_account(deployment, stage):
             },
         },
     ]
+
+
+def _uses_world_socket_claim(spec):
+    return any(
+        volume.get("persistentVolumeClaim", {}).get("claimName") == CLAIM_NAME
+        for volume in spec.get("volumes", [])
+    )
 
 
 def _uses_catalog_output_claim(spec):

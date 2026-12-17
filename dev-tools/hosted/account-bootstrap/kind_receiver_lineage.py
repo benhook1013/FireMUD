@@ -8,7 +8,7 @@ from ipaddress import ip_address
 
 from kind_application_custody import matches_pinned_runtime_image
 from kind_application_manifest import RECEIVER_COMMAND, RECEIVER_IDENTITY_ENV
-from kind_receiver_deployments import stage_protected_pod_uid, valid_receiver_startup_projection
+from kind_receiver_deployments import has_signer_reader_gid, stage_protected_pod_uid, valid_receiver_startup_projection
 
 _RECEIVERS = frozenset(("account-service", "game-session-service"))
 _OCI = re.compile(r"[^@]+@sha256:[0-9a-f]{64}\Z")
@@ -147,6 +147,8 @@ def _verify_container(spec, workload, pin):
     )
     literals = [{"name": entry["name"], "value": entry.get("value", "")} for entry in literals]
     _require(any(entry["name"] == "FIREMUD_JWT_VERIFIER_CONFIG" and entry["value"] for entry in literals))
+    if workload == "account-service":
+        _require(has_signer_reader_gid(literals))
     raw = json.dumps(literals, sort_keys=True, separators=(",", ":")).encode()
     _require(sha256(raw).hexdigest() == pin.literal_env_sha256)
     return staged
