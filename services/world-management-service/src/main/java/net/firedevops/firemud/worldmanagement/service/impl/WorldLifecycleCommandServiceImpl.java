@@ -920,15 +920,16 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
     fixtureEvidence.requireGameSessionAllocation(tenantId, gameInstanceId);
     RunOwnedWorldFixtureOwners owners = requireRunOwnedWorldFixtureOwners();
     WorldCanonicalInstanceAssociation retained =
-        owners
-            .associationRepository()
-            .readOwnerAssociation(fixtureEvidence.gameSessionAssociation().gameInstanceUuid())
+        fixtureStorage(() ->
+                owners
+                    .associationRepository()
+                    .readOwnerAssociation(
+                        fixtureEvidence.gameSessionAssociation().gameInstanceUuid()))
             .orElseThrow(() ->
                 new IllegalArgumentException(
                     "WORLD_INSTANCE_NOT_FOUND: run-owned fixture World association is not prepared"));
     WorldInstance prepared =
-        worldInstanceRepository
-            .findById(retained.worldInstanceId())
+        fixtureStorage(() -> worldInstanceRepository.findById(retained.worldInstanceId()))
             .orElseThrow(() ->
                 new IllegalStateException(
                     "RUN_OWNED_WORLD_INSTANCE_MISSING: fixture World row is missing"));
