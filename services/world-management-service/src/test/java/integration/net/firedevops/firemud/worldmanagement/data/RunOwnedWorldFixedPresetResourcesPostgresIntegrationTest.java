@@ -1155,6 +1155,53 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
   }
 
   @Test
+  void activePreparationAndActivationReplayRefusePhysicalRoomMismatch() throws Exception {
+    var evidence = controlledEvidence();
+    var service = nativeService(evidence);
+    prepareWithInstallation(service, evidence);
+    var exact =
+        RunOwnedWorldFixtureLifecycleTestFactory.activate(
+            service, evidence, controlledInstallation, 1L);
+    assertThat(exact.status()).isEqualTo("ACTIVE");
+    assertThat(prepareWithInstallation(service, evidence)).isEqualTo(exact);
+    var before = allRows(dsl);
+    String schema = dsl.fetchSingle("SELECT current_schema()").get(0, String.class);
+    String routine =
+        DSL.name(schema, "world_read_run_owned_fixed_preset") + "(text,text,bigint,bigint)";
+    String installed =
+        dsl.fetchSingle("SELECT pg_get_functiondef(?::regprocedure)", routine).get(0, String.class);
+    // On the disposable native fixture, change only one comparator expectation. No resource
+    // write, guard bypass, or change of the installed function's ownership/ACL is necessary.
+    String withRoomMismatch =
+        replaceExactlyOnce(
+            installed,
+            "r.name = 'Candle-lit Antechamber'",
+            "r.name = 'Candle-lit Antechamber (test-only mismatch)'",
+            "ACTIVE physical room expectation");
+    try {
+      dsl.execute(withRoomMismatch);
+      assertSqlState(
+          () -> prepareWithInstallation(service, evidence),
+          "23514",
+          "RUN_OWNED_WORLD_FIXED_PRESET_TOPOLOGY_MISMATCH");
+      assertSqlState(
+          () ->
+              RunOwnedWorldFixtureLifecycleTestFactory.activate(
+                  service, evidence, controlledInstallation, 1L),
+          "23514",
+          "RUN_OWNED_WORLD_FIXED_PRESET_TOPOLOGY_MISMATCH");
+      assertThat(allRows(dsl)).isEqualTo(before);
+    } finally {
+      dsl.execute(installed);
+    }
+    assertThat(prepareWithInstallation(service, evidence)).isEqualTo(exact);
+    assertThat(
+            RunOwnedWorldFixtureLifecycleTestFactory.activate(
+                service, evidence, controlledInstallation, 1L))
+        .isEqualTo(exact);
+  }
+
+  @Test
   void activeFixtureAcquiresAndReadsTypedInitialAdmissionHoldWithFixtureLifecycle()
       throws Exception {
     var fixture = prepareActiveFixtureHold();
