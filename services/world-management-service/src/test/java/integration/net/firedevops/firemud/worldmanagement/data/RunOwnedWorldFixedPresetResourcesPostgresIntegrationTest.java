@@ -885,6 +885,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     var temporarilyUnavailable = mock(WorldRuntimeInstallationRegistry.class);
     var committedRows =
         new java.util.concurrent.atomic.AtomicReference<Map<String, List<String>>>();
+    var committedAllocation =
+        new java.util.concurrent.atomic.AtomicReference<WorldInstanceLifecycleSnapshotDto>();
     when(temporarilyUnavailable.register())
         .thenAnswer(invocation -> {
           assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
@@ -893,6 +895,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                   activationOwner, evidence, controlledInstallation, 1L);
           assertThat(active.status()).isEqualTo("ACTIVE");
           assertThat(active.lifecycleEpoch()).isEqualTo(2L);
+          committedAllocation.set(active);
           committedRows.set(allRows(dsl));
           throw new WorldRuntimeInstallationRegistry.RegistryUnavailableException(
               "test installation temporarily unavailable");
@@ -908,6 +911,11 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertThat(upstreamReads.get()).isZero();
     assertThat(replay.status()).isEqualTo("ACTIVE");
     assertThat(replay.lifecycleEpoch()).isEqualTo(2L);
+    var committed = committedAllocation.get();
+    assertThat(committed).isNotNull();
+    assertThat(replay.tenantId()).isEqualTo(committed.tenantId());
+    assertThat(replay.gameInstanceId()).isEqualTo(committed.gameInstanceId());
+    assertThat(replay.versionId()).isEqualTo(committed.versionId());
     assertThat(allRows(dsl)).isEqualTo(committedRows.get());
   }
 
@@ -964,6 +972,10 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
 
     var replay = registeredPrepareResponse(grpc, request);
     assertThat(replay.hasError()).isFalse();
+    assertThat(replay.getWorldInstance().getTenantId()).isEqualTo(request.getTenantId());
+    assertThat(replay.getWorldInstance().getGameInstanceId())
+        .isEqualTo(request.getGameInstanceId());
+    assertThat(replay.getWorldInstance().getVersionId()).isEqualTo(request.getVersionId());
     assertThat(replay.getWorldInstance().getStatus())
         .isEqualTo(WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_ACTIVE);
     assertThat(replay.getWorldInstance().getLifecycleEpoch())
@@ -1094,6 +1106,17 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertThat(state.get(0, String.class)).isEqualTo("ACTIVE");
     assertThat(state.get(1, Long.class)).isEqualTo(2L).isEqualTo(state.get(3, Long.class));
     assertThat(state.get(2, Long.class)).isEqualTo(1L).isEqualTo(state.get(4, Long.class));
+    ownerTransaction(evidence)
+        .executeWithoutResult(status -> {
+          assertThat(repository.hasRetainedFixtureActivationInOwnerTransaction(association, 1L))
+              .isTrue();
+          assertThat(repository.activateRunOwnedFixtureInOwnerTransaction(association, 1L, 0L))
+              .isFalse();
+          assertThat(repository.hasRetainedFixtureActivationInOwnerTransaction(association, 2L))
+              .isTrue();
+          assertThat(repository.activateRunOwnedFixtureInOwnerTransaction(association, 2L, 1L))
+              .isFalse();
+        });
   }
 
   @Test
@@ -1341,6 +1364,53 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
   }
 
   @Test
+  void activePreparationAndActivationReplayRefusePhysicalRoomMismatch() throws Exception {
+    var evidence = controlledEvidence();
+    var service = nativeService(evidence);
+    prepareWithInstallation(service, evidence);
+    var exact =
+        RunOwnedWorldFixtureLifecycleTestFactory.activate(
+            service, evidence, controlledInstallation, 1L);
+    assertThat(exact.status()).isEqualTo("ACTIVE");
+    assertThat(prepareWithInstallation(service, evidence)).isEqualTo(exact);
+    var before = allRows(dsl);
+    String schema = dsl.fetchSingle("SELECT current_schema()").get(0, String.class);
+    String routine =
+        DSL.name(schema, "world_read_run_owned_fixed_preset") + "(text,text,bigint,bigint)";
+    String installed =
+        dsl.fetchSingle("SELECT pg_get_functiondef(?::regprocedure)", routine).get(0, String.class);
+    // On the disposable native fixture, change only one comparator expectation. No resource
+    // write, guard bypass, or change of the installed function's ownership/ACL is necessary.
+    String withRoomMismatch =
+        replaceExactlyOnce(
+            installed,
+            "r.name = 'Candle-lit Antechamber'",
+            "r.name = 'Candle-lit Antechamber (test-only mismatch)'",
+            "ACTIVE physical room expectation");
+    try {
+      dsl.execute(withRoomMismatch);
+      assertSqlState(
+          () -> prepareWithInstallation(service, evidence),
+          "23514",
+          "RUN_OWNED_WORLD_FIXED_PRESET_TOPOLOGY_MISMATCH");
+      assertSqlState(
+          () ->
+              RunOwnedWorldFixtureLifecycleTestFactory.activate(
+                  service, evidence, controlledInstallation, 1L),
+          "23514",
+          "RUN_OWNED_WORLD_FIXED_PRESET_TOPOLOGY_MISMATCH");
+      assertThat(allRows(dsl)).isEqualTo(before);
+    } finally {
+      dsl.execute(installed);
+    }
+    assertThat(prepareWithInstallation(service, evidence)).isEqualTo(exact);
+    assertThat(
+            RunOwnedWorldFixtureLifecycleTestFactory.activate(
+                service, evidence, controlledInstallation, 1L))
+        .isEqualTo(exact);
+  }
+
+  @Test
   void activeFixtureAcquiresAndReadsTypedInitialAdmissionHoldWithFixtureLifecycle()
       throws Exception {
     var fixture = prepareActiveFixtureHold();
@@ -1523,9 +1593,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
   private PreparedFixtureHold prepareActiveFixtureHold() throws Exception {
     var evidence = controlledEvidence();
     var service = nativeService(evidence);
-    prepareWithInstallation(service, evidence);
-    RunOwnedWorldFixtureLifecycleTestFactory.activate(
-        service, evidence, controlledInstallation, 1L);
+    assertThat(prepareWithInstallation(service, evidence).status()).isEqualTo("PREPARING");
     var association =
         associationRepository()
             .readRunOwnedFixtureAssociation(
@@ -1569,6 +1637,18 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     var holds =
         new WorldCanonicalInitialAdmissionHoldRepository(
             dsl, transactionManager, associationRepository(), lifecycleRepository);
+    var preparingRows = allRows(dsl);
+    assertThatThrownBy(() -> holds.acquire(holdRequest, lifecycleRequest))
+        .isInstanceOf(
+            WorldCanonicalInitialAdmissionHoldRepository.InvalidHoldEvidenceException.class)
+        .hasMessageContaining("requires the exact current ACTIVE lifecycle epoch");
+    assertThat(allRows(dsl)).isEqualTo(preparingRows);
+
+    assertThat(
+            RunOwnedWorldFixtureLifecycleTestFactory.activate(
+                    service, evidence, controlledInstallation, 1L)
+                .status())
+        .isEqualTo("ACTIVE");
     return new PreparedFixtureHold(
         association, lifecycleRepository, lifecycleRequest, holds, holdRequest);
   }

@@ -31,6 +31,20 @@ public final class WorldPreparationStorageFailureStatus {
     return Status.Code.INTERNAL;
   }
 
+  public static boolean isLockUnavailable(Throwable failure) {
+    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      if (cause instanceof SQLException sqlException
+          && isLockUnavailable(sqlException.getSQLState())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean isLockUnavailable(String sqlState) {
+    return "55P03".equals(sqlState);
+  }
+
   private static Status.Code fromSqlState(String sqlState) {
     if (sqlState == null || sqlState.length() < 2) return null;
     if (sqlState.startsWith("23") || sqlState.startsWith("P0") || "55000".equals(sqlState)) {
@@ -39,7 +53,7 @@ public final class WorldPreparationStorageFailureStatus {
     if ("40001".equals(sqlState) || "40P01".equals(sqlState)) {
       return Status.Code.ABORTED;
     }
-    if (sqlState.startsWith("08") || sqlState.startsWith("57") || "55P03".equals(sqlState)) {
+    if (sqlState.startsWith("08") || sqlState.startsWith("57") || isLockUnavailable(sqlState)) {
       return Status.Code.UNAVAILABLE;
     }
     if (sqlState.startsWith("22") || sqlState.startsWith("42") || sqlState.startsWith("XX")) {

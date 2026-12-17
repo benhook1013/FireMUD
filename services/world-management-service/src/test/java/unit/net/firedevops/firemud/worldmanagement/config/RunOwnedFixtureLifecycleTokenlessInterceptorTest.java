@@ -15,6 +15,7 @@ import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
 import io.grpc.Status;
 import net.firedevops.firemud.worldmanagement.v1.RunOwnedFixtureLookWorldServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInitialAdmissionHoldServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInstanceLifecycleReadServiceGrpc;
 import org.junit.jupiter.api.Test;
 
@@ -51,6 +52,28 @@ class RunOwnedFixtureLifecycleTokenlessInterceptorTest {
   void callerAuthorizationDeniesFixtureLookBeforeTheWorkloadHandler() {
     assertRejectsCallerCredentials(
         RunOwnedFixtureLookWorldServiceGrpc.getReadRunOwnedFixtureLookRoomMethod());
+  }
+
+  @Test
+  void tokenlessHoldRpcsRejectCallerMetadataAndStillAcceptWorkloadOnlyCalls() {
+    assertRejectsCallerCredentials(
+        WorldCanonicalInitialAdmissionHoldServiceGrpc
+            .getAcquireCanonicalInitialAdmissionHoldMethod());
+    assertRejectsCallerCredentials(
+        WorldCanonicalInitialAdmissionHoldServiceGrpc
+            .getReadCanonicalInitialAdmissionHoldIdentityMethod());
+    assertRejectsCallerCredentials(
+        WorldCanonicalInitialAdmissionHoldServiceGrpc
+            .getReadCanonicalInitialAdmissionHoldStateMethod());
+    assertPassesWithoutCallerCredentials(
+        WorldCanonicalInitialAdmissionHoldServiceGrpc
+            .getAcquireCanonicalInitialAdmissionHoldMethod());
+    assertPassesWithoutCallerCredentials(
+        WorldCanonicalInitialAdmissionHoldServiceGrpc
+            .getReadCanonicalInitialAdmissionHoldIdentityMethod());
+    assertPassesWithoutCallerCredentials(
+        WorldCanonicalInitialAdmissionHoldServiceGrpc
+            .getReadCanonicalInitialAdmissionHoldStateMethod());
   }
 
   @SuppressWarnings("unchecked") // Mockito cannot receive a parameterized class literal.

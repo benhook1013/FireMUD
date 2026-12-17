@@ -2013,6 +2013,7 @@ jobs:
           name: installed-pr-smoke-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/firemud-installed-smoke/first-open-terminal-receipt.json
+            ${{ runner.temp }}/firemud-installed-smoke/catalog-provenance-receipt.json
             ${{ runner.temp }}/firemud-installed-smoke/held-player-smoke-receipt.json
             ${{ runner.temp }}/firemud-installed-smoke/first-open-termination-receipt.json
             ${{ runner.temp }}/firemud-installed-smoke/smoke-cleanup-receipt.json
