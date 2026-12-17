@@ -49,7 +49,7 @@ RUNTIME_CATALOG_READERS = {
     "world-management-service",
 }
 RECEIVER_ENTRYPOINT = f"""attempt=0
-while [ "$attempt" -lt 240 ]; do
+while [ "$attempt" -lt 420 ]; do
   if test -s {RECEIVER_MOUNT}/pod-ip && test -s {RECEIVER_MOUNT}/pod-uid &&
     test "$(cat {RECEIVER_MOUNT}/pod-ip)" = "$FIREMUD_KIND_POD_IP" &&
     test "$(cat {RECEIVER_MOUNT}/pod-uid)" = "$FIREMUD_KIND_POD_UID"; then
