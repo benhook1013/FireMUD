@@ -4,6 +4,7 @@ import unittest
 from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest.mock import patch
 
 from kind_application_custody import FixtureCustodyUnavailable, FixtureInstallationCustody
@@ -39,6 +40,32 @@ class Hold:
 
 
 class SerialHoldTest(unittest.TestCase):
+    def test_observes_terminal_during_live_scope_before_return(self):
+        entered = Event()
+        observed = Event()
+        ended = Event()
+        exact = ("op", "digest", "committed")
+
+        class LiveHold:
+            def serve(self, connection, *, idle_seconds):
+                entered.set()
+                if not observed.wait(1):
+                    raise AssertionError("owner stopped observing while receiver was active")
+                ended.set()
+
+        def observe():
+            if not entered.is_set():
+                return None
+            self.assertFalse(ended.is_set())
+            observed.set()
+            return exact
+
+        self.assertEqual(
+            _serve_serial(Listener(nullcontext()), LiveHold(), "op", "digest", observe, 2, 0.25),
+            exact,
+        )
+        self.assertTrue(ended.is_set())
+
     def test_two_legitimate_scopes_then_exact_terminal(self):
         hold = Hold()
         exact = ("op", "digest", "committed")
@@ -160,7 +187,7 @@ class SerialHoldTest(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(TerminalHoldUnavailable):
                 _serve_serial(Listener(), Hold(), "op", "digest", lambda value=invalid: value, 3, 1)
         with (
-            patch("kind_serial_hold.time.monotonic", side_effect=[0, 0, 0, 4]),
+            patch("kind_serial_hold.time.monotonic", side_effect=[0, 0, 0, 0, 4]),
             self.assertRaises(TerminalHoldUnavailable),
         ):
             _serve_serial(Listener(), Hold(), "op", "digest", lambda: None, 3, 1)
