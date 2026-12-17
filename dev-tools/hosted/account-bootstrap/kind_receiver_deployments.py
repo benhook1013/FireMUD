@@ -9,11 +9,11 @@ from hashlib import sha256
 from kind_application_manifest import (
     ANNOTATION_PREFIX,
     DNS_LABEL,
-    IMAGE_REFERENCE,
     RECEIVER_COMMAND,
     RECEIVER_IDENTITY_ENV,
     RECEIVER_MARKER,
 )
+from kind_application_prototype import valid_image_reference
 
 _RECEIVERS = {"account-service", "game-session-service"}
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -76,7 +76,7 @@ def build_receiver_deployments(
         expected_source = [] if pin.environment_source is None else [{"secretRef": {"name": pin.environment_source}}]
         if (
             container.get("name") != name
-            or not IMAGE_REFERENCE.fullmatch(pin.image)
+            or not valid_image_reference(pin.image)
             or container.get("image") != pin.image
             or container.get("envFrom", []) != expected_source
             or container.get("env", []) != identity_env

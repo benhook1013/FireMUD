@@ -53,6 +53,7 @@ class FixtureInstallationCustody:
         self._lock = RLock()
         self._scope_lock = Lock()
         self._phase = "installing"
+        self._active_mutations = 0
         self._run_id = run_id
         self._owner: KindApplicationOwner | None = None
         self._digest = installation_digest
@@ -61,7 +62,11 @@ class FixtureInstallationCustody:
     def mutate_installation(self, operation: Callable[[], object]) -> object:
         with self._lock:
             _require(self._phase == "installing", "installation is no longer mutable")
-            return operation()
+            self._active_mutations += 1
+            try:
+                return operation()
+            finally:
+                self._active_mutations -= 1
 
     def seal(self, operation_id: str, artifact: bytes,
              verify_exclusive_installation: Callable[[], None], *,
@@ -69,6 +74,7 @@ class FixtureInstallationCustody:
         """Bind the manifest only after the installer proves complete isolation."""
         with self._lock:
             _require(self._phase == "installing", "installation already sealed")
+            _require(not self._active_mutations, "installation mutation is still active")
             # Neither a failed/uncertain seal nor a badly composed
             # verifier may unfreeze installation mutation.
             self._phase = "quarantined"

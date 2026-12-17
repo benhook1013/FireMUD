@@ -15,6 +15,7 @@ import static org.mockito.Mockito.when;
 import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
+import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -45,8 +46,10 @@ import net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateEvidenc
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcPeerCertificateEvidence;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceClient;
 import net.firedevops.firemud.common.world.GameSessionCanonicalInitialAdmissionOwnerProof;
+import net.firedevops.firemud.common.world.GameSessionCanonicalInitialAdmissionOwnerProofCodec;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHoldState;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
@@ -57,7 +60,9 @@ import net.firedevops.firemud.worldmanagement.WorldManagementServiceApplication;
 import net.firedevops.firemud.worldmanagement.client.EntityManagementClient;
 import net.firedevops.firemud.worldmanagement.client.GameDesignClient;
 import net.firedevops.firemud.worldmanagement.client.GameSessionClient;
+import net.firedevops.firemud.worldmanagement.client.GrpcGameSessionCanonicalInitialAdmissionOwnerClient;
 import net.firedevops.firemud.worldmanagement.client.GrpcGameSessionInitialAdmissionBindProofClient;
+import net.firedevops.firemud.worldmanagement.config.RunOwnedFixtureInitialAdmissionHoldConfiguration;
 import net.firedevops.firemud.worldmanagement.config.WorldProperties;
 import net.firedevops.firemud.worldmanagement.dto.PreparedWorldInstanceRequest;
 import net.firedevops.firemud.worldmanagement.dto.WorldInstanceLifecycleSnapshotDto;
@@ -96,8 +101,14 @@ import org.mockito.ArgumentCaptor;
 import org.postgresql.util.PSQLException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.grpc.server.lifecycle.GrpcServerLifecycle;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.mock.env.MockEnvironment;
+import org.springframework.scheduling.TaskScheduler;
+import org.springframework.scheduling.annotation.ScheduledAnnotationBeanPostProcessor;
+import org.springframework.scheduling.annotation.SchedulingConfiguration;
+import org.springframework.scheduling.support.ScheduledMethodRunnable;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
@@ -1148,23 +1159,62 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertThat(holds.readFixturePendingPage("other-fixture-namespace", null).holds()).isEmpty();
     assertThat(holds.readFixturePendingPage(namespace, hold.holdId()).holds()).doesNotContain(hold);
 
-    // Startup selects the genuine fixture association, rather than receiving a supplied identity.
-    var reconciler =
-        new RunOwnedFixturePendingHoldReconciler(
-            after -> holds.readFixturePendingPage(namespace, after),
-            selected -> {
-              if (selected.equals(hold)) owner.settleFromAuthenticatedOwnerRead(selected);
-            });
-    // Other tests can retain unrelated fixture work in the same namespace.
-    int observedPages = scanFixtureHolds(holds, namespace).pages();
-    for (int page = 0; page < observedPages; page++) {
-      reconciler.reconcile();
-      if (!scanFixtureHolds(holds, namespace).holds().contains(hold)) break;
+    var gameSession = mock(GrpcGameSessionCanonicalInitialAdmissionOwnerClient.class);
+    when(gameSession.read(hold)).thenReturn(terminal);
+    try (var disabled = new AnnotationConfigApplicationContext()) {
+      disabled.setEnvironment(new MockEnvironment());
+      disabled.register(
+          SchedulingConfiguration.class, RunOwnedFixtureInitialAdmissionHoldConfiguration.class);
+      disabled.refresh();
+      assertThat(disabled.getBeansOfType(RunOwnedFixturePendingHoldReconciler.class)).isEmpty();
+      assertThat(disabled.getBean(ScheduledAnnotationBeanPostProcessor.class).getScheduledTasks())
+          .isEmpty();
     }
+    try (var enabled = new AnnotationConfigApplicationContext()) {
+      enabled.setEnvironment(
+          new MockEnvironment()
+              .withProperty("FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED", "true")
+              .withProperty("firemud.grpc.workload-namespace", namespace)
+              .withProperty(PreV1GateWaivers.PROPERTY, "false"));
+      enabled.register(
+          SchedulingConfiguration.class, RunOwnedFixtureInitialAdmissionHoldConfiguration.class);
+      enabled.registerBean(DSLContext.class, () -> dsl);
+      enabled.registerBean(PlatformTransactionManager.class, () -> transactionManager);
+      enabled.registerBean(MeterRegistry.class, () -> new SimpleMeterRegistry());
+      enabled.registerBean(TaskScheduler.class, () -> mock(TaskScheduler.class));
+      enabled.addBeanFactoryPostProcessor(factory ->
+          factory.registerSingleton("runOwnedFixtureGameSessionOwnerClient", gameSession));
+      enabled.refresh();
+      var tasks = enabled.getBean(ScheduledAnnotationBeanPostProcessor.class).getScheduledTasks();
+      assertThat(tasks).hasSize(1);
+      var runnable = tasks.iterator().next().getTask().getRunnable();
+      assertThat(runnable).isInstanceOf(ScheduledMethodRunnable.class);
+      var scheduled = (ScheduledMethodRunnable) runnable;
+      assertThat(scheduled.getTarget())
+          .isSameAs(enabled.getBean(RunOwnedFixturePendingHoldReconciler.class));
+      assertThat(scheduled.getMethod().getName()).isEqualTo("reconcile");
+
+      // Run only Spring's registered callback. Unrelated fixture rows can precede this one.
+      int observedPages = scanFixtureHolds(holds, namespace).pages();
+      for (int page = 0; page < observedPages; page++) {
+        scheduled.run();
+        if (!scanFixtureHolds(holds, namespace).holds().contains(hold)) break;
+      }
+    }
+    verify(gameSession).read(hold);
     assertThat(scanFixtureHolds(holds, namespace).holds()).doesNotContain(hold);
     var committed = owner.readState(hold, lifecycleRequest).orElseThrow();
     assertThat(committed.isRunOwnedFixture()).isTrue();
     assertThat(committed.holdStatus().name()).isEqualTo("COMMITTED");
+    assertThat(
+            dsl.fetchSingle(
+                    "SELECT canonical_owner_proof_bytes FROM initial_admission_bind_hold "
+                        + "WHERE hold_id = ? AND hold_fence = ?",
+                    hold.holdId(),
+                    hold.holdFence())
+                .get(0, byte[].class))
+        .containsExactly(
+            GameSessionCanonicalInitialAdmissionOwnerProofCodec.canonicalBytes(terminal));
     long rowVersion =
         scalarLong(
             "SELECT row_version FROM initial_admission_bind_hold WHERE hold_id = ?", hold.holdId());

@@ -5,6 +5,7 @@ import json
 import unittest
 from pathlib import Path
 
+from kind_application_inputs import decode_interpolated_compose_json
 from kind_application_manifest import (
     FILE_REFERENCES,
     RECEIVER_MARKER,
@@ -147,6 +148,74 @@ class KindApplicationManifestTest(unittest.TestCase):
             receiver_address_marker(NAMESPACE, pod, "owned-pod", "10.244.0.21")
         with self.assertRaisesRegex(ValueError, "does not match"):
             receiver_address_marker(NAMESPACE, pod, "replacement", "10.244.0.20")
+
+    def test_compose_extensions_are_not_resource_kinds(self):
+        expected = self.build()
+        self.rendered["x-service-healthcheck"] = {"test": ["CMD", "inert"]}
+        self.assertEqual(self.build(), expected)
+        self.rendered["configs"] = {}
+        with self.assertRaisesRegex(ValueError, "resource inventory"):
+            self.build()
+
+    def test_namespace_accepts_a_digit_but_service_labels_still_require_letters(self):
+        namespace = "1-fixture"
+        for resource in self.inputs["resources"]:
+            resource["metadata"]["namespace"] = namespace
+        manifest = build_kind_manifest(namespace, self.rendered, self.mapping, self.inputs)
+        self.assertTrue(all(item["metadata"]["namespace"] == namespace for item in manifest))
+        pod = {
+            "metadata": {"name": "game-session-service", "namespace": namespace, "uid": "owned-pod"},
+            "status": {"podIP": "10.244.0.20"},
+        }
+        marker = receiver_address_marker(namespace, pod, "owned-pod", "10.244.0.20")
+        self.assertEqual(marker["metadata"]["namespace"], namespace)
+        with self.assertRaises(ValueError):
+            build_kind_manifest("Uppercase", self.rendered, self.mapping, self.inputs)
+        for workloads in (
+            self.rendered["services"],
+            self.mapping["workloads"],
+            self.inputs["environment"],
+            self.inputs["podVolumes"],
+        ):
+            workloads["0-invalid"] = workloads.pop("minio-setup")
+        with self.assertRaisesRegex(ValueError, "0-invalid has unsupported"):
+            build_kind_manifest(namespace, self.rendered, self.mapping, self.inputs)
+
+    def test_interpolated_compose_argv_is_decoded_before_kubernetes_escaping(self):
+        self.rendered["services"]["minio-setup"]["entrypoint"][-1] = "echo $$ASSET_STORE_BUCKET"
+        self.rendered = decode_interpolated_compose_json(json.dumps(self.rendered))
+        minio_setup = next(
+            item for item in self.build() if item["kind"] == "Pod" and item["metadata"]["name"] == "minio-setup"
+        )
+        self.assertEqual(minio_setup["spec"]["containers"][0]["command"], ["sh", "-c", "echo $$ASSET_STORE_BUCKET"])
+
+    def test_staged_receiver_marker_is_reserved(self):
+        self.inputs["resources"].append(
+            {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "game-session-receiver-address", "namespace": NAMESPACE},
+                "immutable": True,
+            }
+        )
+        with self.assertRaisesRegex(ValueError, "marker is reserved"):
+            self.build()
+
+    def test_environment_secret_matches_current_render_without_disclosure(self):
+        env = self.rendered["services"]["account-service"]["environment"]
+        key = next(iter(env))
+        env[key] = "inert-current-value"
+        with self.assertRaises(ValueError) as rejected:
+            self.build()
+        self.assertNotIn(env[key], str(rejected.exception))
+
+    def test_digest_pinning_requires_a_complete_image_reference(self):
+        for prefix in ("registry.example:5000/workload:release", "example.invalid/team/workload"):
+            self.mapping["workloads"]["minio-setup"]["image"] = prefix + "@sha256:" + ("a" * 64)
+            self.build()
+        self.mapping["workloads"]["minio-setup"]["image"] = "workload:one:two@sha256:" + ("a" * 64)
+        with self.assertRaisesRegex(ValueError, "digest-pinned image"):
+            self.build()
 
     def test_resolved_env_file_can_introduce_an_environment_mapping(self):
         redis = self.rendered["services"]["redis-cache"]

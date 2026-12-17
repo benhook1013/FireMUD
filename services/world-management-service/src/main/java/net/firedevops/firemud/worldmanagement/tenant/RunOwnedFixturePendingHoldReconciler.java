@@ -70,6 +70,8 @@ public final class RunOwnedFixturePendingHoldReconciler {
       } catch (StatusRuntimeException ownerReadFailure) {
         if (ownerReadFailure.getStatus().getCode() == Status.Code.UNAVAILABLE) {
           code = "GS_OWNER_READ_UNAVAILABLE";
+        } else if (ownerReadFailure.getStatus().getCode() == Status.Code.NOT_FOUND) {
+          code = "GS_OWNER_NOT_FOUND";
         } else if (ownerReadFailure.getStatus().getCode() == Status.Code.DEADLINE_EXCEEDED) {
           code = "GS_OWNER_READ_FAILED";
         }

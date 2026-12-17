@@ -11,6 +11,7 @@ from kind_application_manifest import (
     RECEIVER_MOUNT,
     receiver_address_marker,
 )
+from kind_receiver_deployments import stage_protected_pod_uid
 from kind_receiver_lineage import ReceiverPin, verify_receiver_lineages
 
 
@@ -30,7 +31,7 @@ class FixtureReceiverTest(unittest.TestCase):
             image, ip, cid = "example.invalid/receiver@sha256:" + ("a" * 64), f"10.9.0.{n}", f"cri-{n}"
             plain = {"app": name}
             hashed = {**plain, "pod-template-hash": "fixture"}
-            env = [{"name": "FIREMUD_JWT_VERIFIER_CONFIG", "value": "{}"}]
+            env = [{"name": "FIREMUD_JWT_VERIFIER_CONFIG", "value": "{}"}, {"name": "OPTIONAL_SETTING", "value": ""}]
             env_digest = sha256(json.dumps(env, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             spec = {
                 "restartPolicy": "Always",
@@ -86,6 +87,16 @@ class FixtureReceiverTest(unittest.TestCase):
         self.assertEqual(self.verify(witness).pods, {name: pin.pods for name, pin in self.pins.items()})
         self.assertEqual(calls, [("ns", "node", frozenset(("deployment-1", "deployment-2")))] * 2)
 
+    def test_kubernetes_omitted_empty_literal_matches_canonical_digest(self):
+        dep, rs, (pod,) = self.observed["account-service"]
+        specs = (dep["spec"]["template"]["spec"], rs["spec"]["template"]["spec"], pod["spec"])
+        for spec in specs:
+            spec["containers"][0]["env"][-1].pop("value")
+        self.verify(lambda *_: True)
+        specs[-1]["containers"][0]["env"][-1]["valueFrom"] = {}
+        with self.assertRaises(ValueError):
+            self.verify(lambda *_: True)
+
     def test_witness_and_literal_config_are_required(self):
         with self.assertRaises(ValueError):
             self.verify(lambda *_: False)
@@ -107,9 +118,20 @@ class FixtureReceiverTest(unittest.TestCase):
             spec["volumes"] = [
                 {"name": RECEIVER_MARKER, "configMap": {"name": RECEIVER_MARKER, "optional": True}},
             ]
+            stage_protected_pod_uid(spec)
         pod["metadata"]["name"] = "game-session-service-fixture-abcde"
         with self.assertRaises(ValueError):
             receiver_address_marker("fixture", pod, "pod-2", "10.9.0.2")
+        for spec in (dep["spec"]["template"]["spec"], rs["spec"]["template"]["spec"], pod["spec"]):
+            uid_volume = spec["volumes"].pop()
+            with self.assertRaises(ValueError):
+                self.verify(lambda *_: True)
+            spec["volumes"].append(uid_volume)
+            uid_mount = spec["containers"][0]["volumeMounts"][-1]
+            uid_mount["readOnly"] = False
+            with self.assertRaises(ValueError):
+                self.verify(lambda *_: True)
+            uid_mount["readOnly"] = True
         lineage = self.verify(lambda *_: True)
         verified = lineage.staged_game_session["pod-2"]
         marker = receiver_address_marker("fixture", pod, "pod-2", "10.9.0.2", verified_receiver=verified)

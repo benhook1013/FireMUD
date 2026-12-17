@@ -16,7 +16,9 @@ class HeldNodeDirectories:
     Keep its descriptors and the exclusive node authority alive through use.
     """
 
-    def __init__(self, root_fd, namespace, node, node_uid, require_held_node):
+    def __init__(self, root_fd, namespace, node, node_uid, require_held_node, *, signer_reader_gid):
+        if type(signer_reader_gid) is not int or not 0 < signer_reader_gid < 2**32 - 1:
+            raise ValueError("exact non-root signer reader group required")
         paths = declarations(namespace, node)
         if not node_uid or require_held_node() != node_uid:
             raise ValueError("exclusive node authority unavailable")
@@ -24,6 +26,14 @@ class HeldNodeDirectories:
         self.directory = None
         self.entries = {}
         self.paths = dict(zip((pv["spec"]["local"]["path"] for pv, _ in paths), NAMES))
+        self.policies = {
+            "authored-world-source": (os.getegid(), 0o700),
+            "pre-v1-jwt-secret": (signer_reader_gid, 0o750),
+            # The AtomicWriter makes public JWKS files readable and retains
+            # its internal state at 0600. Both consumers need traversal;
+            # neither gets directory write permission.
+            "pre-v1-jwks-projection": (os.getegid(), 0o755),
+        }
         self.namespace = namespace
         self.node_uid = node_uid
         self.require_held_node = require_held_node
@@ -36,17 +46,21 @@ class HeldNodeDirectories:
                 os.mkdir(name, 0o700, dir_fd=self.directory)
                 fd = os.open(name, _FLAGS, dir_fd=self.directory)
                 self.entries[name] = fd
-                self._identity(fd)
+                group, mode = self.policies[name]
+                os.fchown(fd, -1, group)
+                os.fchmod(fd, mode)
+                self._identity(fd, mode=mode, group=group)
             self._check_authority()
         except BaseException:
             self.close()
             raise
 
     @staticmethod
-    def _identity(fd):
+    def _identity(fd, *, mode=0o700, group=None):
         info = os.fstat(fd)
-        if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != os.geteuid():
-            raise ValueError("directory is not private to the node owner")
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != mode
+                or info.st_uid != os.geteuid() or (group is not None and info.st_gid != group)):
+            raise ValueError("directory differs from the node owner's backing policy")
         return info.st_dev, info.st_ino
 
     def _check_authority(self):
@@ -65,8 +79,9 @@ class HeldNodeDirectories:
                 raise ValueError("fixture namespace directory changed")
             backing = os.open(name, _FLAGS, dir_fd=current)
             try:
-                identity = self._identity(backing)
-                if identity != self._identity(self.entries[name]):
+                group, mode = self.policies[name]
+                identity = self._identity(backing, mode=mode, group=group)
+                if identity != self._identity(self.entries[name], mode=mode, group=group):
                     raise ValueError("fixture backing directory changed")
                 self._check_authority()
                 return self.node_uid, identity
