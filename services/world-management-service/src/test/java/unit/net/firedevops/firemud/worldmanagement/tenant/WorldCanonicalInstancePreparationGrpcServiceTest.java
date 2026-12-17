@@ -452,7 +452,8 @@ class WorldCanonicalInstancePreparationGrpcServiceTest {
     when(harness.lifecycle.canonicalBytes()).thenReturn(responseLifecycleBytes);
     var originalRequest = request(harness.selector);
 
-    Collector result = call(harness.service, originalRequest, peer("game-session-service", NAMESPACE));
+    Collector result =
+        call(harness.service, originalRequest, peer("game-session-service", NAMESPACE));
 
     assertThat(result.error).isNull();
     assertThat(result.completed).isTrue();
@@ -469,7 +470,8 @@ class WorldCanonicalInstancePreparationGrpcServiceTest {
     assertThat(operation.getValue())
         .usingRecursiveComparison()
         .isEqualTo(
-            CanonicalWorldInstancePreparationGrpcCodec.fromOriginalOperationRequest(originalRequest));
+            CanonicalWorldInstancePreparationGrpcCodec.fromOriginalOperationRequest(
+                originalRequest));
     ordered.verify(harness.lifecycleRepository).read(harness.lifecycleRequest);
   }
 
