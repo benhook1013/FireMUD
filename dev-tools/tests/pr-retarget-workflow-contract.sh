@@ -1035,12 +1035,18 @@ async function runDispatcher({
   const runtimeDispatches = (result) => result.dispatches.filter((item) => item.event_type === "pr-runtime-base-refresh");
   const previewDispatches = (result) => result.dispatches.filter((item) => item.event_type === "preview-deploy");
   const source = { ...tuple, headRef: "feature/parent" };
-  const child = { ...tupleFor(102, "d", "e", source.headSha), baseRef: source.headRef };
+  // Stacked PRs need no Smoke unless preview:priority asks for a preview, so
+  // the feature-base child carries the label to keep its refresh path.
+  const plainChild = { ...tupleFor(102, "d", "e", source.headSha), baseRef: source.headRef };
+  const child = { ...plainChild, labels: [{ name: "preview:priority" }] };
   const prCallback = { event: "pull_request", head_branch: source.headRef, head_sha: source.headSha };
+  const plain = await runDispatcher({ tuples: [plainChild], sourceTuples: [source], callback: prCallback });
+  assert.deepEqual(runtimeDispatches(plain).map((item) => item.client_payload.pr_number),
+    [source.prNumber], "a stacked child without preview:priority needs no Smoke refresh");
+  assert.equal(previewDispatches(plain).length, 1, "ordinary feature child has no preview eligibility");
   const reconcile = await runDispatcher({ tuples: [child], sourceTuples: [source], callback: prCallback });
   assert.deepEqual(runtimeDispatches(reconcile).map((item) => item.client_payload.pr_number).sort(),
     [source.prNumber, child.prNumber].sort(), "parent PR CI completion must refresh its own exact tuple and dependent feature-base child");
-  assert.equal(previewDispatches(reconcile).length, 1, "ordinary feature child has runtime proof without preview eligibility");
   for (const candidate of [source, child]) {
     const payload = runtimeDispatches(reconcile).find((item) => item.client_payload.pr_number === candidate.prNumber).client_payload;
     assert.deepEqual(payload, {
@@ -1078,7 +1084,7 @@ async function runDispatcher({
     }
   }
   for (const baseRef of ["feature/topic+fix", "feature/@/parent", "feature/世界", "feature/#fragment", "feature/%encoded", "feature/$(literal)"]) {
-    const refSource = { ...source, baseRef, headRef: `${baseRef}/child` };
+    const refSource = { ...source, baseRef, headRef: `${baseRef}/child`, labels: [{ name: "preview:priority" }] };
     const refChild = { ...child, baseRef: refSource.headRef };
     const refCallback = { ...prCallback, head_branch: refSource.headRef };
     const args = { tuples: [refChild], sourceTuples: [refSource], callback: refCallback };
@@ -1174,7 +1180,8 @@ async function runDispatcher({
     const feature = { ...child, labels, author };
     // Use the dependent path alone to isolate preview admission from source reconciliation.
     const featureResult = await runDispatcher({ tuples: [feature], callback: prCallback });
-    assert.equal(runtimeDispatches(featureResult).length, 1, "feature and dependency-bot artifact refresh is independent of preview eligibility");
+    assert.equal(runtimeDispatches(featureResult).length, labels?.length ? 1 : 0,
+      "a stacked PR refreshes its Smoke artifacts only under preview:priority, whoever the author");
     assert.equal(previewDispatches(featureResult).length, expectedPreviews, "preview reconciliation retains canonical priority/bot/label policy");
   }
   // Duplicate refreshes queue behind each other in the receiver's group (they

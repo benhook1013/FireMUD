@@ -30,6 +30,7 @@ jobs:
     name: Detect Smoke-Relevant Changes
     runs-on: ubuntu-latest
     permissions:
+      actions: write # Cancel this PR's superseded runs.
       contents: read
       pull-requests: read
     # Runs for every event except a metadata-only PR edit: a skipped ancestor
@@ -43,6 +44,39 @@ jobs:
         with:
           egress-policy: audit
 
+      # The workflow group queues (queue: max cannot cancel), so a new push or
+      # base refresh cancels this PR's older runs here. Runs for the same merge
+      # stay: one may own the Smoke the others follow.
+      - name: Cancel superseded runs for this PR
+        if: ${{ github.event_name == 'pull_request' || (github.event_name == 'repository_dispatch' && github.event.action == 'pr-runtime-base-refresh') }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const pr = context.eventName === "pull_request"
+              ? context.payload.pull_request.number
+              : context.payload.client_payload?.pr_number;
+            const merge = context.eventName === "pull_request"
+              ? context.sha
+              : context.payload.client_payload?.merge_sha;
+            if (!/^[1-9][0-9]*$/.test(String(pr ?? "")) || !/^[0-9a-f]{40}$/.test(merge ?? "")) return;
+            const title = new RegExp(`^Build Runtime Images pr-${pr} base-[0-9a-f]{40} head-[0-9a-f]{40} merge-([0-9a-f]{40}) mode-required$`);
+            for (const status of ["in_progress", "queued", "pending", "waiting"]) {
+              const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                ...context.repo, workflow_id: "runtime-images.yml", status, per_page: 100,
+              });
+              for (const run of runs) {
+                const match = title.exec(run.display_title ?? "");
+                if (!match || match[1] === merge || run.id >= context.runId ||
+                    !["pull_request", "repository_dispatch"].includes(run.event)) continue;
+                try {
+                  await github.rest.actions.cancelWorkflowRun({...context.repo, run_id: run.id});
+                  core.info(`Cancelled superseded run ${run.id} (${run.display_title}).`);
+                } catch (error) {
+                  core.warning(`Could not cancel run ${run.id}: ${error.message}`);
+                }
+              }
+            }
+
       - name: Compute smoke scope
         id: compute
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
@@ -51,6 +85,14 @@ jobs:
             // Non-PR events classify nothing here; their own jobs decide scope.
             if (context.eventName !== "pull_request") {
               core.setOutput("run_smoke_full", "true");
+              return;
+            }
+            // Smoke gates only main. Develop PRs and preview:priority PRs keep it
+            // because previews deploy their published images; stacked PRs skip it.
+            const pullRequest = context.payload.pull_request;
+            if (!["main", "develop"].includes(pullRequest.base.ref) &&
+                !(pullRequest.labels ?? []).some((label) => label?.name === "preview:priority")) {
+              core.setOutput("run_smoke_full", "false");
               return;
             }
             // Classify the exact test merge this run builds. The live PR file list
@@ -1115,13 +1157,17 @@ jobs:
                 head_sha: tuple.headSha,
                 merge_sha: tuple.mergeSha,
               };
-              if (await hasRuntimeChange(pullRequest)) {
+              // Stacked PRs need no Smoke: only main gates on it, and only
+              // develop or preview:priority PRs publish images for previews.
+              const smokeNeeded = ["main", "develop"].includes(tuple.baseRef) ||
+                (pullRequest.labels ?? []).some((label) => label?.name === "preview:priority");
+              if (smokeNeeded && await hasRuntimeChange(pullRequest)) {
                 // The receiver's concurrency group collapses duplicates and it
                 // skips the build when the pr-merge tags already exist.
                 core.info(`Dispatching PR runtime refresh for #${tuple.prNumber} (${tuple.baseRef} / ${tuple.mergeSha}).`);
                 await dispatch("pr-runtime-base-refresh", target);
               } else {
-                core.info(`Skipping PR runtime image refresh for #${tuple.prNumber}: no runtime-changing files.`);
+                core.info(`Skipping PR runtime image refresh for #${tuple.prNumber}: no Smoke needed or no runtime-changing files.`);
               }
               if (!isPreviewEligible(pullRequest)) {
                 core.info(`Skipping preview deploy reconciliation for #${tuple.prNumber}: target is not preview-eligible.`);
