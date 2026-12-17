@@ -6,12 +6,13 @@ from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
 
+from kind_application_inputs import valid_kind_namespace
 from kind_application_manifest import (
     ANNOTATION_PREFIX,
-    DNS_LABEL,
     RECEIVER_COMMAND,
     RECEIVER_IDENTITY_ENV,
     RECEIVER_MARKER,
+    RECEIVER_MOUNT,
 )
 from kind_application_prototype import valid_image_reference
 
@@ -38,7 +39,7 @@ def build_receiver_deployments(
     Supply only values the run owner authorizes for display in Pod and Deployment specs.
     The owner retains responsibility for admission, live lineage and mutation exclusion.
     """
-    if not DNS_LABEL.fullmatch(namespace) or set(pods) != _RECEIVERS or set(inputs) != _RECEIVERS:
+    if not valid_kind_namespace(namespace) or set(pods) != _RECEIVERS or set(inputs) != _RECEIVERS:
         raise ValueError("Receiver Deployments require the exact namespace and receiver pair")
 
     deployments = {}
@@ -70,8 +71,11 @@ def build_receiver_deployments(
             name == "game-session-service"
             and annotations.get(ANNOTATION_PREFIX + "receiver-address-marker") == RECEIVER_MARKER
         )
-        if staged and container.get("command") != RECEIVER_COMMAND:
-            raise ValueError("Game Session startup marker requires the authored entrypoint")
+        reserved_command = container.get("command") == RECEIVER_COMMAND
+        if staged != reserved_command or (
+            staged and (container.get("args") or not valid_receiver_startup_projection(spec, container))
+        ):
+            raise ValueError("Game Session startup marker requires the exact authored staged entrypoint and projection")
         identity_env = RECEIVER_IDENTITY_ENV if staged else []
         expected_source = [] if pin.environment_source is None else [{"secretRef": {"name": pin.environment_source}}]
         if (
@@ -107,6 +111,26 @@ def build_receiver_deployments(
             },
         }
     return deployments
+
+
+def valid_receiver_startup_projection(spec: dict, container: dict) -> bool:
+    mount = {"name": RECEIVER_MARKER, "mountPath": RECEIVER_MOUNT, "readOnly": True}
+    mounts = [
+        entry for entry in container.get("volumeMounts", [])
+        if entry.get("name") == RECEIVER_MARKER or entry.get("mountPath") == RECEIVER_MOUNT
+    ]
+    volumes = [entry for entry in spec.get("volumes", []) if entry.get("name") == RECEIVER_MARKER]
+    if mounts != [mount] or len(volumes) != 1 or volumes[0].keys() != {"name", "configMap"}:
+        return False
+    config = volumes[0]["configMap"]
+    if not isinstance(config, dict) or config.get("name") != RECEIVER_MARKER or config.get("optional") is not True:
+        return False
+    items = config.get("items", [])
+    required = ("pod-ip", "pod-uid")
+    return isinstance(items, list) and (
+        not items
+        or (len(items) == len(required) and all({"key": name, "path": name} in items for name in required))
+    )
 
 
 def stage_protected_pod_uid(spec: dict) -> None:

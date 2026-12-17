@@ -137,6 +137,21 @@ class FixtureApplicationCustodyTest(unittest.TestCase):
             ("fixture", "APPLICATION", "app"): ("pod-1", "app-1"),
             ("fixture", "INIT", "init"): ("pod-1", "init-1"),
         })
+        for member_type in ("containers", "initContainers"):
+            never = deepcopy(pod)
+            never["spec"][member_type][0].update(restartPolicy="Never", restartPolicyRules=[])
+            self.assertEqual(len(verify_fixed_pod_incarnations(expected, [never], NS)), 2)
+            for override in (
+                {"restartPolicy": "Always"},
+                {"restartPolicy": "OnFailure"},
+                {"restartPolicy": "Never", "restartPolicyRules": [{"action": "Restart"}]},
+                {"restartPolicyRules": None},
+            ):
+                with self.subTest(member_type=member_type, override=override):
+                    changed = deepcopy(pod)
+                    changed["spec"][member_type][0].update(override)
+                    with self.assertRaisesRegex(FixtureCustodyUnavailable, "must not enable container restarts"):
+                        verify_fixed_pod_incarnations(expected, [changed], NS)
         changed = deepcopy(pod)
         changed["metadata"]["ownerReferences"] = [{"name": "controller"}]
         with self.assertRaises(FixtureCustodyUnavailable):

@@ -212,6 +212,9 @@ def verify_fixed_pod_incarnations(
                      and {entry["name"] for entry in declared} == set(status_by_name),
                      "Pod member and status inventory differ")
             for entry in declared:
+                _require(entry.get("restartPolicy", "Never") == "Never"
+                         and entry.get("restartPolicyRules", []) == [],
+                         "fixed Pod member must not enable container restarts")
                 name, image = entry["name"], entry["image"]
                 installed = status_by_name[name]
                 container_id = installed.get("containerID")
