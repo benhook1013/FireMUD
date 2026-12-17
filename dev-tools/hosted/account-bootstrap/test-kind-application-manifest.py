@@ -58,6 +58,8 @@ def _profile():
         }
         services[name] = {key: fields[key] for key in plan["composeConfigFields"]}
         environment = services[name].get("environment", {})
+        if "FIREMUD_GRPC_WORKLOAD_NAMESPACE" in environment:
+            environment["FIREMUD_GRPC_WORKLOAD_NAMESPACE"] = "dev"
         if environment:
             inputs["resources"].append(
                 {
@@ -170,6 +172,7 @@ class KindApplicationManifestTest(unittest.TestCase):
                     {
                         "spring": {"profiles": {"include": ["run-owned-kind-runtime-catalog"]}},
                         "firemud": {
+                            "auth": {"grpc": {"interceptor-enabled": True}},
                             "grpc": {"workload-namespace": "dev"},
                             "smoke": {"kind-runtime-catalog": {"enabled": True}},
                         },
@@ -189,13 +192,26 @@ class KindApplicationManifestTest(unittest.TestCase):
             item for item in self.inputs["resources"]
             if item["metadata"]["name"] == self.inputs["environment"]["world-management-service"]
         )
-        settings["stringData"]["SPRING_PROFILES_INCLUDE"] = "other"
-        self.rendered["services"]["world-management-service"]["environment"]["SPRING_PROFILES_INCLUDE"] = "other"
-        with self.assertRaisesRegex(ValueError, "world-management-service runtime catalog settings collide"):
-            build_kind_manifest(
-                "dev", self.rendered, self.mapping, self.inputs,
-                repo_root="/fixture/repo", run_root="/fixture/run", enable_runtime_catalog_reads=True,
-            )
+        environment = self.rendered["services"]["world-management-service"]["environment"]
+        for key, value in (
+            ("SPRING_PROFILES_INCLUDE", "other"),
+            ("FIREMUD_AUTH_GRPC_INTERCEPTOR_ENABLED", "false"),
+            ("FIREMUD_GRPC_WORKLOAD_NAMESPACE", "foreign"),
+        ):
+            with self.subTest(key=key):
+                original = settings["stringData"].get(key)
+                settings["stringData"][key] = environment[key] = value
+                try:
+                    with self.assertRaisesRegex(ValueError, "world-management-service runtime catalog settings collide"):
+                        build_kind_manifest(
+                            "dev", self.rendered, self.mapping, self.inputs,
+                            repo_root="/fixture/repo", run_root="/fixture/run", enable_runtime_catalog_reads=True,
+                        )
+                finally:
+                    if original is None:
+                        del settings["stringData"][key], environment[key]
+                    else:
+                        settings["stringData"][key] = environment[key] = original
 
     def test_resolved_file_projection_uses_explicit_item_path(self):
         bindings = {}

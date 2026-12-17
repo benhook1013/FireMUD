@@ -103,6 +103,7 @@ def _catalog_family_ids(owner, catalog):
         raise ValueError(f"Missing runtime catalog family inventory for {owner}")
     seen = set()
     identifiers = set()
+    non_payload = set()
     for family in families:
         identifier = family.get("familyId") if isinstance(family, dict) else None
         if not isinstance(identifier, str) or not identifier or identifier in seen:
@@ -115,9 +116,10 @@ def _catalog_family_ids(owner, catalog):
             if classification not in ("S3", "NOT_PAYLOAD"):
                 raise ValueError(f"Invalid runtime catalog family class for {owner}")
             if classification == "NOT_PAYLOAD":
+                non_payload.add(identifier)
                 continue
         identifiers.add(identifier)
-    return identifiers
+    return identifiers, non_payload
 
 
 def _validate(exact_bytes, request_id, *, include_bindings=False):
@@ -141,7 +143,8 @@ def _validate(exact_bytes, request_id, *, include_bindings=False):
             raise ValueError(f"Invalid original catalog evidence frame for {owner}")
         catalog = _verify_frame(owner, request_id, source, value)
         if include_bindings:
-            bindings[owner] = source["catalogEpoch"], source["catalogDigest"], _catalog_family_ids(owner, catalog)
+            payload, non_payload = _catalog_family_ids(owner, catalog)
+            bindings[owner] = source["catalogEpoch"], source["catalogDigest"], payload, non_payload
     return bindings
 
 

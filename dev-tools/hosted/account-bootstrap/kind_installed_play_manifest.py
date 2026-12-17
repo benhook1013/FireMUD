@@ -103,15 +103,20 @@ def serve_installed_play_fixture(
     if installation["environment"] != "local-dev" or installation["namespace"] != "dev":
         raise ValueError("Invalid fixture installation scope")
     owners = [member for member in installation["members"] if member["ownership"] == "RUNTIME_OWNER"]
-    if not owners or any(
+    if not owners or (manifest.catalog_capture_request_id is None and any(
         family["replacementClass"] == "UNRESOLVED" for owner in owners for family in owner["families"]
-    ):
+    )):
         raise ValueError("Fixture installation runtime owners are unresolved")
     if manifest.catalog_capture_request_id is not None:
         if read_catalog_capture is None:
             raise ValueError("Fixture installation requires readback of the installed owner catalogs")
         captured = read_catalog_capture()
-        _verify_catalog_bindings(installation, manifest.catalog_capture_request_id, captured)
+        supplemental = _verify_catalog_bindings(installation, manifest.catalog_capture_request_id, captured)
+        if any(
+            family["replacementClass"] == "UNRESOLVED" and (id(owner), family["familyId"]) not in supplemental
+            for owner in owners for family in owner["families"]
+        ):
+            raise ValueError("Fixture installation runtime owners are unresolved")
 
         def verify_current(artifact, path):
             if read_catalog_capture() != captured:
@@ -302,7 +307,8 @@ def _verify_catalog_bindings(installation, request_id, captured):
     }
     if binding not in installation["inputBindings"]["configurations"]:
         raise ValueError("Installation must bind the exact catalog publication")
-    for workload, (epoch, digest, captured_family_ids) in captured_catalog_bindings(captured).items():
+    accepted_supplemental = set()
+    for workload, (epoch, digest, captured_family_ids, non_payload_ids) in captured_catalog_bindings(captured).items():
         owners = [
             member for member in installation["members"]
             if member["workloadName"] == workload and member["containerName"] == workload
@@ -324,17 +330,32 @@ def _verify_catalog_bindings(installation, request_id, captured):
             raise ValueError(f"Installation does not bind the installed {workload} catalog")
         if any(family["catalogSourceId"] not in captured_source_ids for family in member["families"]):
             raise ValueError(f"Installation {workload} family refers to an uncaptured catalog source")
+        supplemental = {
+            family["familyId"] for family in member["families"]
+            if family["replacementClass"] == "UNRESOLVED" and family["familyId"] in non_payload_ids
+        }
+        if any(
+            family["replacementClass"] == "UNRESOLVED" and family["familyId"] not in supplemental
+            for family in member["families"]
+        ):
+            raise ValueError("Fixture installation runtime owners are unresolved")
         declared_ids = [family["familyId"] for family in member["families"]]
-        if len(declared_ids) != len(set(declared_ids)) or set(declared_ids) != captured_family_ids:
+        if len(declared_ids) != len(set(declared_ids)) or set(declared_ids) - supplemental != captured_family_ids:
             raise ValueError(f"Installation {workload} families differ from the exact captured family inventory")
         if workload == WORLD_NAME and not any(
             {
                 family["familyId"] for family in member["families"]
                 if family["catalogSourceId"] == source_id and family.get("replacementClass") == "S3"
             } == captured_family_ids
+            and not any(
+                family["catalogSourceId"] == source_id and family["familyId"] in supplemental
+                for family in member["families"]
+            )
             for source_id in captured_source_ids
         ):
             raise ValueError("Installation World S3 roster must be covered by one exact captured catalog source")
+        accepted_supplemental.update((id(member), identifier) for identifier in supplemental)
+    return accepted_supplemental
 
 
 def _configure_world_late_pin(container, environment):

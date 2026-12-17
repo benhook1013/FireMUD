@@ -279,15 +279,29 @@ def build_kind_manifest(
 
 
 def _configure_runtime_catalog_reader(container, name, secret):
-    projected = {} if secret is None else secret.get("stringData", {}) | secret.get("data", {})
-    reserved = {"SPRINGAPPLICATIONJSON", "SPRINGPROFILESINCLUDE",
-                "FIREMUDSMOKEKINDRUNTIMECATALOGENABLED"}
-    normalized = {re.sub(r"[_.-]", "", key).upper() for key in projected}
-    if reserved & normalized:
-        raise ValueError(f"{name} runtime catalog settings collide with a declared input")
+    projected = {} if secret is None else (
+        {key: base64.b64decode(value, validate=True).decode("utf-8") for key, value in secret.get("data", {}).items()}
+        | secret.get("stringData", {})
+    )
+    reserved = {
+        "SPRINGAPPLICATIONJSON", "SPRINGPROFILESINCLUDE", "FIREMUDSMOKEKINDRUNTIMECATALOGENABLED",
+    }
+    fixed_inputs = {
+        "FIREMUDAUTHGRPCINTERCEPTORENABLED": "true",
+        "FIREMUDGRPCWORKLOADNAMESPACE": "dev",
+    }
+    observed = set()
+    for key, value in projected.items():
+        normalized = re.sub(r"[_.-]", "", key).upper()
+        if normalized in reserved or (
+            normalized in fixed_inputs and (normalized in observed or value != fixed_inputs[normalized])
+        ):
+            raise ValueError(f"{name} runtime catalog settings collide with a declared input")
+        observed.add(normalized)
     settings = {
         "spring": {"profiles": {"include": [RUNTIME_CATALOG_PROFILE]}},
         "firemud": {
+            "auth": {"grpc": {"interceptor-enabled": True}},
             "grpc": {"workload-namespace": "dev"},
             "smoke": {"kind-runtime-catalog": {"enabled": True}},
         },

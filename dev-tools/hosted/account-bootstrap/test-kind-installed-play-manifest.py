@@ -349,6 +349,19 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
         world_families.pop()
         world_owner["catalogSources"].append({**world_source, "sourceId": "other-exact-source"})
         _verify_catalog_bindings(installation, request, capture)
+        supplemental = {
+            "familyId": "termination_ledger", "catalogSourceId": "other-exact-source", "replacementClass": "UNRESOLVED",
+        }
+        world_families.append(supplemental)
+        self.assertEqual(_verify_catalog_bindings(installation, request, capture), {(id(world_owner), "termination_ledger")})
+        supplemental["catalogSourceId"] = "captured"
+        with self.assertRaisesRegex(ValueError, "World S3 roster.*one exact"):
+            _verify_catalog_bindings(installation, request, capture)
+        world_families.pop()
+        world_families[1]["replacementClass"] = "UNRESOLVED"
+        with self.assertRaisesRegex(ValueError, "runtime owners are unresolved"):
+            _verify_catalog_bindings(installation, request, capture)
+        world_families[1]["replacementClass"] = "S3"
         world_families[1]["catalogSourceId"] = "other-exact-source"
         with self.assertRaisesRegex(ValueError, "World S3 roster.*one exact"):
             _verify_catalog_bindings(installation, request, capture)
