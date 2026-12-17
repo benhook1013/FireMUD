@@ -6,13 +6,9 @@ import hashlib
 import json
 import os
 import re
-import ssl
 import subprocess
 import sys
-import tempfile
 import time
-import urllib.error
-import urllib.request
 from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
@@ -28,6 +24,7 @@ from kind_installed_play_manifest import InstalledPlayManifest, serve_installed_
 from kind_play_mutation_fence import FenceIdentity, denial_probe, render_fence, verify_fence
 from kind_receiver_lineage import VerifiedGameSessionPod
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
+from kind_smoke_fence_http import read_fence_status
 from kind_world_socket_backing import (
     NODE_SOCKET_DIR,
     SOCKET_NAME,
@@ -501,31 +498,7 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
         return run(args + bindings, payload).decode().strip()
 
     def fence_probe(policy):
-        config = yaml.safe_load((root / "kubeconfig").read_bytes())
-        (cluster,) = config["clusters"]
-        (user,) = config["users"]
-        endpoint = cluster["cluster"]["server"]
-        assert endpoint.startswith("https://127.0.0.1:")
-        context = ssl.create_default_context(
-            cadata=base64.b64decode(cluster["cluster"]["certificate-authority-data"]).decode()
-        )
-        with tempfile.TemporaryDirectory(dir=root) as directory:
-            credential = Path(directory) / "tls.pem"
-            credential.write_bytes(
-                base64.b64decode(user["user"]["client-certificate-data"])
-                + base64.b64decode(user["user"]["client-key-data"])
-            )
-            context.load_cert_chain(credential)
-        url = endpoint + "/api/v1/namespaces/dev/configmaps?dryRun=All"
-        req = urllib.request.Request(
-            url, data=encoded(denial_probe(policy)), headers={"Content-Type": "application/json"}
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=5, context=context) as response:
-                return json.load(response)
-        except urllib.error.HTTPError as failure:
-            with failure:
-                return json.load(failure)
+        return read_fence_status(root, encoded(denial_probe(policy)))
 
     request = UUID((root / "catalog-request").read_text().strip())
     operation = UUID(json.loads((root / "capability.json").read_bytes())["operationId"])
